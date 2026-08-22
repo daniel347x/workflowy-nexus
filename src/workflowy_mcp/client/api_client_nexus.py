@@ -3462,9 +3462,9 @@ def _is_notes_name(raw_name: str, note: str | None = None) -> bool:
 class NotesSalvageContext:
     """Shared NOTES salvage/restore metadata for a single FILE node.
 
-    This context is produced before we mutate a Cartographer-mapped FILE subtree
-    (legacy full-rebuild path) and is also used in the incremental F12 path
-    as belt-and-suspenders protection.
+    This context is produced before incremental reconciliation mutates a
+    Cartographer-mapped FILE subtree and provides belt-and-suspenders Notes
+    protection around the id-keyed reconcile plan.
     """
 
     # Beacon-based salvage: beacon_id -> [notes_root_id, ...]
@@ -3473,12 +3473,6 @@ class NotesSalvageContext:
     stashed_notes_by_path: dict[str | None, list[str]] = field(default_factory=dict)
     # Notes under non-FILE, non-beacon parents keyed by original parent_id
     generic_notes_by_parent: dict[str, list[str]] = field(default_factory=dict)
-
-    # Parking node used only in the legacy path when we temporarily move
-    # NOTES subtrees out from under beacon nodes while we delete/rebuild the
-    # structural subtree.
-    parking_node_id: str | None = None
-    parking_created_here: bool = False
 
     # Counters for telemetry
     total_notes_to_salvage: int = 0
@@ -12416,453 +12410,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   show_span=false,
     # ]
     # @beacon[
-    #   id=auto-beacon@WorkFlowyClientNexus._refresh_file_node_beacons_legacy-zjoy,
-    #   role=⚡ _refresh_file_node_beacons_legacy(self, file_node_id: str),
-    #   slice_labels=ra-notes,ra-notes-salvage,ra-notes-cartographer,ra-reconcile,f9-f12-handlers,nexus-path-resolution-logic,core-v1-keep,
-    #   kind=ast,
-    # ]
-    async def _refresh_file_node_beacons_legacy(
-        self,
-        file_node_id: str,
-        *,
-        dry_run: bool = False,
-    ) -> dict[str, Any]:
-        """Per-file beacon-aware refresh of a Cartographer-mapped FILE node.
-
-        Legacy implementation: full structural rebuild under the FILE node using
-        Cartographer in single-file mode, with hash guard and robust NOTES
-        salvage/restore semantics.
-
-        This method intentionally DOES NOT touch siblings of the file node, and
-        it preserves top-level "Notes" manual roots under the file.
-
-        NOTE: file_node_id may point to any descendant under a Cartographer-mapped
-        FILE node (e.g. a beacon node). In that case we walk the ancestor chain
-        via the cached /nodes-export snapshot to locate the nearest ancestor whose
-        note contains a 'Path:' line and treat THAT node as the file node to
-        refresh.
-        """
-        logger = _ClientLogger()
-        log_event(
-            f"refresh_file_node_beacons (legacy) start (file_node_id={file_node_id}, dry_run={dry_run})",
-            "BEACON",
-        )
-
-        # 1) Optional: resolve arbitrary descendant UUID → enclosing FILE node UUID.
-        # This mirrors beacon_get_code_snippet semantics so callers can pass a
-        # beacon or child node UUID and still refresh the correct FILE node.
-        try:
-            raw_cache = await export_nodes_impl(
-                self,
-                node_id=None,
-                use_cache=True,
-                force_refresh=False,
-            )
-            all_nodes_cache = raw_cache.get("nodes", []) or []
-            nodes_by_id_cache: dict[str, dict[str, Any]] = {
-                str(n.get("id")): n for n in all_nodes_cache if n.get("id")
-            }
-        except Exception:
-            nodes_by_id_cache = {}
-
-        if nodes_by_id_cache and str(file_node_id) in nodes_by_id_cache:
-            current_id: str | None = str(file_node_id)
-            visited_ids: set[str] = set()
-            resolved_file_node_id: str | None = None
-
-            while current_id and current_id not in visited_ids:
-                visited_ids.add(current_id)
-                node = nodes_by_id_cache.get(current_id)
-                if not node:
-                    break
-
-                n_note = node.get("note") or node.get("no") or ""
-                if isinstance(n_note, str) and "Path:" in n_note:
-                    resolved_file_node_id = current_id
-                    break
-
-                parent_id_val = node.get("parent_id") or node.get("parentId")
-                current_id = str(parent_id_val) if parent_id_val else None
-
-            if resolved_file_node_id and resolved_file_node_id != file_node_id:
-                log_event(
-                    "refresh_file_node_beacons (legacy): resolved descendant UUID "
-                    f"{file_node_id} → FILE node {resolved_file_node_id}",
-                    "BEACON",
-                )
-                file_node_id = resolved_file_node_id
-
-        # 2) Resolve file node & source path
-        try:
-            raw = await export_nodes_impl(self, file_node_id)
-        except Exception as e:  # noqa: BLE001
-            raise NetworkError(f"export_nodes failed for {file_node_id}: {e}") from e
-
-        flat_nodes = raw.get("nodes") or []
-        if not flat_nodes:
-            return {
-                "success": False,
-                "error": f"File node {file_node_id} not found or has empty subtree",
-            }
-
-        file_node: dict[str, Any] | None = None
-        for n in flat_nodes:
-            if str(n.get("id")) == str(file_node_id):
-                file_node = n
-                break
-
-        if not file_node:
-            return {
-                "success": False,
-                "error": f"File node {file_node_id} not present in exported subtree",
-            }
-
-        note_text = str(file_node.get("note") or "")
-        source_path = parse_path_or_root_from_note(note_text)
-        existing_sha1: str | None = None
-        for line in note_text.splitlines():
-            stripped = line.strip()
-            if stripped.startswith("Source-SHA1:"):
-                existing_sha1 = stripped.split(":", 1)[1].strip() or None
-
-        if not source_path:
-            raise NetworkError(
-                f"File node {file_node_id} note is missing 'Path:'/'Root:' line; cannot refresh",
-            )
-
-        # Normalize/cleanse the stored Path:/Root: value without machine-specific rewrites.
-        source_path = normalize_cartographer_path(source_path) or source_path
-
-        # Relative Path:/Root: notes in portable Cartographer trees require
-        # ancestor-chain resolution, not just drive/prefix normalization.
-        if not os.path.isfile(source_path) and nodes_by_id_cache:
-            try:
-                resolved_path = resolve_cartographer_path_from_node(
-                    node_id=str(file_node_id),
-                    nodes_by_id=nodes_by_id_cache,
-                )
-                source_path = str(resolved_path.get("abs_path") or source_path)
-                source_path = normalize_cartographer_path(source_path) or source_path
-            except Exception as e:  # noqa: BLE001
-                log_event(
-                    "refresh_file_node_beacons (legacy): failed relative-path resolution "
-                    f"for file_node_id={file_node_id}: {e}",
-                    "BEACON",
-                )
-
-        if not os.path.isfile(source_path):
-            raise NetworkError(f"Source file not found at Path: {source_path}")
-
-        # 3) Hash guard
-        def _compute_sha1(path: str) -> str:
-            import hashlib
-
-            h = hashlib.sha1()
-            with open(path, "rb") as f:
-                for chunk in iter(lambda: f.read(8192), b""):
-                    h.update(chunk)
-            return h.hexdigest()
-
-        def _compute_line_count(path: str) -> int | None:
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    return sum(1 for _ in f)
-            except Exception:
-                return None
-
-        file_sha1 = _compute_sha1(source_path)
-
-        if existing_sha1 and existing_sha1 == file_sha1:
-            log_event(
-                f"refresh_file_node_beacons (legacy): unchanged (hash match) for {source_path}",
-                "BEACON",
-            )
-            return {
-                "success": True,
-                "file_node_id": file_node_id,
-                "source_path": source_path,
-                "previous_sha1": existing_sha1,
-                "file_sha1": file_sha1,
-                "changed": False,
-                "structural_nodes_deleted": 0,
-                "structural_nodes_created": 0,
-                "notes_salvaged": 0,
-                "notes_orphaned": 0,
-            }
-
-        previous_sha1 = existing_sha1
-
-        # 4) Build parent->children index for current subtree (used for structural
-        # deletion; salvage helpers build their own view as needed).
-        children_by_parent: dict[str, list[dict[str, Any]]] = {}
-        for n in flat_nodes:
-            nid = n.get("id")
-            if not nid:
-                continue
-            parent_id = n.get("parent_id") or n.get("parentId")
-            if parent_id:
-                children_by_parent.setdefault(str(parent_id), []).append(n)
-
-        file_children = children_by_parent.get(str(file_node_id), [])
-
-        # 5) Collect NOTES salvage context (shared with incremental F12 path).
-        salvage_ctx = await self._collect_notes_salvage_context_for_file(
-            flat_nodes=flat_nodes,
-            file_node_id=str(file_node_id),
-            source_path=source_path,
-            dry_run=dry_run,
-            mode="legacy",
-        )
-
-        # Markdown opt-out (May 2026, extended): the legacy structural-delete loop
-        # below preserves any child whose name matches the _is_notes_name heuristic,
-        # so that user-authored Notes subtrees survive the full-rebuild bulldozer
-        # under a source-code FILE node. For Markdown, this rule does not apply —
-        # every direct child of a Markdown FILE node is a real H1/H2/.../Hn heading
-        # that must be torn down and rebuilt along with the rest of the file, even
-        # if its heading text happens to begin with a NOTES marker emoji
-        # (📝 / 💡 / 📌 / 🧠 / etc.). Without this gate, the legacy fallback
-        # reproduces the same zombie-sibling bug that the incremental path's
-        # opt-out (see is_markdown_file in refresh_file_node_beacons) was added to
-        # eliminate.
-        is_markdown_file_legacy = isinstance(source_path, str) and source_path.lower().endswith(".md")
-
-        # @beacon[
-        #   id=auto-beacon@_refresh_file_node_beacons_legacy-s800-inner1,
-        #   role=_is_notes_name is called here (Markdown opt-out: always treat as structural),
-        #   slice_labels=ra-notes,ra-notes-salvage,
-        #   kind=span,
-        # ]
-        # 6) Delete structural subtree under file node (non-Notes and non-parking)
-        structural_deleted = 0
-        if file_children:
-            for child in file_children:
-                cid = child.get("id")
-                if not cid:
-                    continue
-                sid = str(cid)
-                if salvage_ctx.parking_node_id and sid == salvage_ctx.parking_node_id:
-                    continue
-                cname = str(child.get("name") or "")
-                cnote = child.get("note") or child.get("no") or ""
-                # For non-Markdown files preserve user-authored Notes roots as before.
-                # For Markdown files (is_markdown_file_legacy=True), every child is
-                # treated as a structural heading and gets torn down along with the
-                # rest of the subtree.
-                if (not is_markdown_file_legacy) and _is_notes_name(cname, cnote):
-                    # Manual Notes root – preserve (non-Markdown only)
-                    continue
-                structural_deleted += 1
-                if not dry_run:
-                    try:
-                        await self.delete_node(sid)
-                    except Exception as e:  # noqa: BLE001
-                        log_event(
-                            f"Failed to delete child {sid} under file node {file_node_id}: {e}",
-                            "BEACON",
-                        )
-            # @beacon-close[
-            #   id=auto-beacon@_refresh_file_node_beacons_legacy-s800-inner1,
-            # ]
-
-        # 7) Rebuild structural subtree from Cartographer single-file map
-        try:
-            import importlib
-
-            client_dir = os.path.dirname(os.path.abspath(__file__))
-            wf_mcp_dir = os.path.dirname(client_dir)
-            mcp_servers_dir = os.path.dirname(wf_mcp_dir)
-            project_root = os.path.dirname(mcp_servers_dir)
-            if project_root not in sys.path:
-                sys.path.insert(0, project_root)
-            cartographer = importlib.import_module("nexus_map_codebase")
-        except Exception as e:  # noqa: BLE001
-            raise NetworkError(f"Failed to import nexus_map_codebase: {e}") from e
-
-        # Best-effort canonicalization: normalize legacy `comments=` key to `comment=`
-        # inside beacon metadata before mapping.
-        try:
-            if hasattr(cartographer, "normalize_beacon_comment_field_aliases_in_file"):
-                norm_comment_res = cartographer.normalize_beacon_comment_field_aliases_in_file(source_path)  # type: ignore[attr-defined]
-                if isinstance(norm_comment_res, dict) and norm_comment_res.get("changed"):
-                    log_event(
-                        "refresh_file_node_beacons (legacy): normalized beacon key alias "
-                        f"comments= -> comment= in {source_path}",
-                        "BEACON",
-                    )
-        except Exception as e:  # noqa: BLE001
-            log_event(
-                "refresh_file_node_beacons (legacy): comment-field alias normalization failed "
-                f"for {source_path}: {e}",
-                "BEACON",
-            )
-
-        try:
-            file_map = cartographer.map_codebase(source_path)  # type: ignore[attr-defined]
-        except Exception as e:  # noqa: BLE001
-            raise NetworkError(
-                f"Cartographer map_codebase failed for {source_path}: {e}",
-            ) from e
-
-        new_children = file_map.get("children") or []
-        structural_created = 0
-
-        if not dry_run:
-            async def _create_subtree(parent_uuid: str, node: dict[str, Any]) -> None:
-                nonlocal structural_created
-                name = str(node.get("name") or "").strip() or "..."
-                note = node.get("note")
-                data = node.get("data") or {}
-                layout_mode = data.get("layoutMode")
-
-                req = NodeCreateRequest(
-                    name=name,
-                    parent_id=parent_uuid,
-                    note=note,
-                    layoutMode=layout_mode,
-                    position="bottom",
-                )
-                wf_node = await self.create_node(
-                    req,
-                    _internal_call=True,
-                    fetch_created_node=False,
-                )
-                structural_created += 1
-
-                for child in node.get("children") or []:
-                    await _create_subtree(wf_node.id, child)
-
-            for child in new_children:
-                await _create_subtree(str(file_node_id), child)
-        else:
-            # Dry run: only count structural nodes that would be created
-            def _count_nodes(nodes: list[dict[str, Any]]) -> int:
-                total = 0
-                for node in nodes or []:
-                    total += 1
-                    total += _count_nodes(node.get("children") or [])
-                return total
-
-            structural_created = _count_nodes(new_children)
-
-        # 8) Update file node note header with unified Path/LINE COUNT/Source-SHA1
-        file_line_count: int | None = None
-        if not dry_run:
-            file_line_count = _compute_line_count(source_path)
-
-            # Split existing note into header (Path/LINE COUNT/Source-SHA1) and tail
-            lines = note_text.splitlines() if note_text else []
-            header_lines: list[str] = []
-            tail_lines: list[str] = []
-            in_header = True
-            for line in lines:
-                stripped = line.strip()
-                if in_header and (
-                    stripped.startswith("Path:")
-                    or stripped.startswith("LINE COUNT:")
-                    or stripped.startswith("Source-SHA1:")
-                    or stripped == ""
-                ):
-                    header_lines.append(line)
-                else:
-                    in_header = False
-                    tail_lines.append(line)
-
-            try:
-                # Use shared formatter from Cartographer to build canonical header
-                header = cartographer.format_file_note(  # type: ignore[attr-defined]
-                    source_path,
-                    line_count=file_line_count,
-                    sha1=file_sha1,
-                )
-            except Exception as e:  # noqa: BLE001
-                # Fallback: preserve legacy hash-only behavior to avoid breaking refresh
-                log_event(
-                    "refresh_file_node_beacons (legacy): format_file_note failed "
-                    f"({e}); falling back to legacy hash-only header update",
-                    "BEACON",
-                )
-                new_line = f"Source-SHA1: {file_sha1}"
-                if lines:
-                    replaced = False
-                    for idx, line in enumerate(lines):
-                        if line.strip().startswith("Source-SHA1:"):
-                            lines[idx] = new_line
-                            replaced = True
-                            break
-                    if not replaced:
-                        if lines and lines[-1].strip():
-                            lines.append("")
-                        lines.append(new_line)
-                    new_note = "\n".join(lines)
-                else:
-                    new_note = new_line
-            else:
-                # Append any non-header tail content exactly as-is, separated by a blank line.
-                if tail_lines:
-                    new_note = header + "\n\n" + "\n".join(tail_lines)
-                else:
-                    new_note = header
-
-            try:
-                update_req = NodeUpdateRequest(
-                    name=file_node.get("name"),
-                    note=new_note,
-                    layoutMode=(file_node.get("data") or {}).get("layoutMode"),
-                )
-                await self.update_node(str(file_node_id), update_req)
-            except Exception as e:  # noqa: BLE001
-                raise NetworkError(f"Failed to update file node note: {e}") from e
-
-            # Mark nodes-export cache dirty for this subtree
-            try:
-                self._mark_nodes_export_dirty([str(file_node_id)])
-            except Exception:
-                pass
-
-        # 9) Restore NOTES from salvage context (beacon-based + path-based) and
-        # optionally clean up any parking node that was created.
-        restore_counts = await self._restore_notes_for_file(
-            file_node_id=str(file_node_id),
-            source_path=source_path,
-            salvage_ctx=salvage_ctx,
-            dry_run=dry_run,
-        )
-
-        notes_salvaged = restore_counts.get("notes_salvaged", 0)
-        notes_orphaned = restore_counts.get("notes_orphaned", 0)
-        total_notes_stashed_by_path = restore_counts.get("notes_stashed_by_path", 0)
-        notes_path_reattached = restore_counts.get("notes_path_reattached", 0)
-        notes_path_unmatched = restore_counts.get("notes_path_unmatched", 0)
-
-        log_event(
-            "refresh_file_node_beacons (legacy) complete for "
-            f"{source_path} (deleted={structural_deleted}, created={structural_created}, "
-            f"notes_salvaged={notes_salvaged}, notes_orphaned={notes_orphaned}, "
-            f"notes_stashed_by_path={total_notes_stashed_by_path}, "
-            f"notes_path_reattached={notes_path_reattached}, notes_path_unmatched={notes_path_unmatched})",
-            "BEACON",
-        )
-
-        return {
-            "success": True,
-            "file_node_id": file_node_id,
-            "source_path": source_path,
-            "previous_sha1": previous_sha1,
-            "file_sha1": file_sha1,
-            "changed": True,
-            "dry_run": dry_run,
-            "structural_nodes_deleted": structural_deleted,
-            "structural_nodes_created": structural_created,
-            "notes_identified_for_salvage": salvage_ctx.total_notes_to_salvage,
-            "notes_salvaged": notes_salvaged,
-            "notes_orphaned": notes_orphaned,
-            "notes_stashed_by_path": total_notes_stashed_by_path,
-            "notes_path_reattached": notes_path_reattached,
-            "notes_path_unmatched": notes_path_unmatched,
-        }
-
-    # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.refresh_file_node_beacons-wgth,
     #   role=⚡ refresh_file_node_beacons(self, file_node_id: str),
     #   slice_labels=ra-notes,ra-notes-cartographer,ra-notes-salvage,ra-reconcile,f9-f12-handlers,ra-logging,ra-carto-jobs,nexus--config,nexus-path-resolution-logic,core-v1-keep,
@@ -12888,12 +12435,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         - Persists the per-file ``source_json`` to ``temp/cartographer_file_refresh``
           for inspection and debugging.
 
-        If the incremental pipeline fails for any reason, this method falls back
-        to ``_refresh_file_node_beacons_legacy`` as a safety net, preserving the
-        previous full-rebuild behavior only as an error-path fallback.
-
-        This keeps the normal path fully incremental while retaining the legacy
-        implementation for rare failure cases.
+        If the incremental pipeline fails for any reason, the failure is raised
+        with probe metadata and traceback so the owning CARTO job becomes visibly
+        failed. There is no destructive full-rebuild fallback.
 
         ``source_path_override`` (F12+4 temporary-file regime, Dan 2026): when
         provided, ``file_node_id`` is treated as the reconcile PARENT verbatim
@@ -12940,8 +12484,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         source_path_override = (source_path_override or "").strip() or None
 
         # 0) Optional descendant→FILE resolution so callers may pass a beacon or AST
-        # child UUID and still get a file-scoped incremental refresh, matching the
-        # behavior of _refresh_file_node_beacons_legacy.
+        # child UUID and still get a file-scoped incremental refresh.
         # SKIPPED entirely under source_path_override (see note above): the
         # override node deliberately has no Path: header and must be treated as
         # the reconcile parent verbatim, not resolved to an enclosing FILE node.
@@ -13191,8 +12734,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 file_node_id=str(file_node_id),
                 source_path=source_path,
                 dry_run=dry_run,
-                mode="incremental",
-            )
+                )
 
             # 2) Build an in-memory hierarchy for the existing Workflowy subtree
             hierarchical_tree = self._build_hierarchy(flat_nodes, True)
@@ -13521,7 +13063,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # eliminates).
             #
             # The matching opt-outs in `_collect_notes_salvage_context_for_file` and
-            # `_restore_notes_for_file` (May 2026) already disable the parking/restore
+            # `_restore_notes_for_file` (May 2026) already disable the salvage/restore
             # moves for Markdown. This block extends the opt-out to the
             # explicitly_preserved_ids population and the protect_notes_emoji_delete_guard
             # flag so the full carve-out is consistently off for Markdown.
@@ -13892,11 +13434,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         except (APIResponseError, OperationCancelledError) as e:
             # A permanent API 4xx or explicit CARTO cancellation is not an
-            # incremental-algorithm failure. Re-running the destructive legacy
-            # rebuild cannot heal it and historically doubled the retry/backoff
-            # delay. Propagate immediately so the detached job finalizes.
+            # incremental-algorithm failure. No alternate rebuild path can heal
+            # it; propagate immediately so the detached job finalizes.
             log_event(
-                "refresh_file_node_beacons incremental path stopped without legacy fallback "
+                "refresh_file_node_beacons incremental path stopped without fallback "
                 f"(file_node_id_effective={file_node_id}): {e}",
                 "BEACON",
             )
@@ -13906,9 +13447,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             import traceback
 
             tb = traceback.format_exc()
-            # Incremental scaffold is strictly best-effort. Any error falls back
-            # to the legacy implementation while still recording the failure in
-            # the probe metadata so we can debug later.
+            # Fail loud. Preserve the complete probe and traceback on the raised
+            # error so the detached worker records actionable job diagnostics.
             incremental_probe = {
                 "success": False,
                 "error": str(e),
@@ -13917,19 +13457,21 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "traceback": tb,
             }
             _log_to_file_helper(
-                "refresh_file_node_beacons incremental scaffold failed (falling back to legacy): "
+                "refresh_file_node_beacons incremental scaffold failed; no fallback exists: "
                 f"{e}\n{tb}",
                 "reconcile",
             )
             log_event(
-                "refresh_file_node_beacons incremental scaffold failed; falling back to legacy "
+                "refresh_file_node_beacons incremental scaffold failed; raising job failure "
                 f"(file_node_id_effective={file_node_id}): {e}",
                 "BEACON",
             )
+            raise NetworkError(
+                "Incremental Cartographer reconciliation failed; no legacy fallback exists",
+                details=incremental_probe,
+            ) from e
 
-        # 8) If incremental scaffold succeeded, return its result directly without
-        # calling the legacy full-rebuild path. Legacy remains available as a
-        # fallback when the incremental path fails.
+        # 8) The only successful terminal path returns the incremental result.
         if incremental_probe is not None and incremental_probe.get("success"):
             result: dict[str, Any] = {
                 "success": True,
@@ -13994,21 +13536,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     pass
             return result
 
-        # 9) Incremental scaffold failed – delegate mutation to the existing
-        # legacy implementation while preserving probe metadata for debugging.
-        legacy_result = await self._refresh_file_node_beacons_legacy(
-            file_node_id=file_node_id,
-            dry_run=dry_run,
+        raise NetworkError(
+            "Incremental Cartographer reconciliation ended without a success result",
+            details=incremental_probe,
         )
-
-        if isinstance(legacy_result, dict) and incremental_probe is not None:
-            legacy_result.setdefault("_incremental_probe", incremental_probe)
-
-        return legacy_result
 
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.update_beacon_from_node-enct,
-    #   role=⚡ update_beacon_from_node(self, node_id: str, name: str, note: str, skip_auto_refresh: bool),
+    #   role=⚡ update_beacon_from_node(self, node_id: str, name: str, note: str),
     #   slice_labels=f9-f12-handlers,ra-reconcile,nexus-path-resolution-logic,carto-rev-markdown-quick,core-v1-keep,nexus--tags,
     #   kind=ast,
     # ]
@@ -14017,7 +13552,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         node_id: str,
         name: str,
         note: str,
-        skip_auto_refresh: bool = False,
     ) -> dict[str, Any]:
         """Update/create/delete a Cartographer beacon from a single Workflowy node.
 
@@ -14029,18 +13563,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
           from tags, or delete a stale beacon.
         - Returns a small JSON summary for the client.
 
-        NOTE: This method does not mutate Workflowy directly; it only updates
-        the underlying source files. The client should separately update the
-        local /nodes-export cache name (e.g., via update_cached_node_name)
-        based on the "base_name" returned by the helper.
-
-        Args:
-            skip_auto_refresh: When True, suppresses the auto-refresh of the
-                enclosing FILE node at step 6. This is used by bulk-apply
-                workflows (F12+2) which call this method many times in
-                sequence and then perform ONE final FILE refresh at the end
-                to avoid N redundant (and destructive) intermediate
-                reconciliations.
+        This low-level primitive is literally disk-only. It performs no
+        /nodes-export cache patch and no automatic Workflowy reconciliation;
+        the owning boundary decides whether a claimed refresh follows.
         """
         logger = _ClientLogger()
         log_event(
@@ -14155,234 +13680,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             "BEACON",
         )
 
-        # 4) Update local /nodes-export cache name + note to reflect on-disk state.
-        #
-        # IMPORTANT F12+2 SAFETY RULE (Dan, May 2026): when skip_auto_refresh=True
-        # (bulk-apply paths), DO NOT patch the in-memory /nodes-export cache here.
-        # The outer F12+2 runner will call refresh_file_node_beacons exactly once
-        # after the per-candidate loop. Patching cache names inside the loop is
-        # hazardous because helper base_name is intentionally tag-stripped; if the
-        # disk write failed/no-oped, the subsequent disk→Workflowy reconcile can
-        # treat the tag-stripped cache as target state and delete the user's tag.
-        #
-        # For non-bulk single-node F12 paths, cache patching remains useful as a
-        # local mirror optimization after a confirmed successful disk-side op.
-        should_patch_cache = (
-            (not skip_auto_refresh)
-            and bool(result.get("success"))
-            and operation in {"updated_beacon", "created_beacon", "deleted_beacon"}
-        )
-
-        base_name_from_helper = result.get("base_name")
-        if should_patch_cache and base_name_from_helper and isinstance(base_name_from_helper, str):
-            # For AST/beacon nodes, the helper stripped trailing tags.
-            # Update the cached node name to match only outside bulk-apply paths.
-            try:
-                updated = await self.update_cached_node_name(
-                    str(node_id),
-                    base_name_from_helper,
-                )
-                result["cache_name_updated"] = updated
-            except Exception as e:  # noqa: BLE001
-                log_event(
-                    f"update_beacon_from_node: failed to update cached name for {node_id!r}: {e}",
-                    "BEACON",
-                )
-                result["cache_name_updated"] = False
-        elif skip_auto_refresh:
-            result["cache_name_updated"] = False
-            result["cache_name_update_skipped_reason"] = "skip_auto_refresh_bulk_apply"
-
-        # 5) Optionally update the cached note with the updated beacon metadata.
-        # This is more involved, so for now we only do it when the helper
-        # explicitly returned beacon metadata in the result and we are not in a
-        # bulk-apply path.
-        if should_patch_cache and operation in {"updated_beacon", "created_beacon"}:
-            beacon_id_from_helper = result.get("beacon_id")
-            role_from_helper = result.get("role") or ""
-            slice_labels_from_helper = result.get("slice_labels") or ""
-            comment_from_helper = result.get("comment") or ""
-
-            if beacon_id_from_helper:
-                # Rebuild the BEACON (...) block that should be in the note.
-                # Match the language-specific header format used by apply_*_beacons.
-                lang = result.get("language") or "python"
-                if lang == "python":
-                    beacon_header = "BEACON (AST)"
-                elif lang == "js_ts":
-                    beacon_header = "BEACON (JS/TS AST)"
-                elif lang == "markdown":
-                    beacon_header = "BEACON (MD AST)"
-                elif lang == "sql":
-                    beacon_header = "BEACON (SQL SPAN)"
-                elif lang == "shell":
-                    beacon_header = "BEACON (SH SPAN)"
-                elif lang == "yaml":
-                    beacon_header = "BEACON (YAML SPAN)"
-                else:
-                    beacon_header = "BEACON (AST)"
-
-                # Preserve "kind: span" if already present in the original cached note.
-                # Otherwise default to "kind: ast" (for AST-backed beacons).
-                original_kind = "ast"
-                original_note = str(wf_node.get("note") or wf_node.get("no") or "")
-                if isinstance(original_note, str):
-                    for line in original_note.splitlines():
-                        stripped = line.strip()
-                        if stripped.startswith("kind:"):
-                            # Extract the kind value (e.g., "span" or "ast")
-                            kind_val = stripped.split(":", 1)[1].strip()
-                            if kind_val:
-                                original_kind = kind_val
-                            break
-
-                beacon_meta_lines = [
-                    beacon_header,
-                    f"id: {beacon_id_from_helper}",
-                    f"role: {role_from_helper}",
-                    f"slice_labels: {slice_labels_from_helper}",
-                    f"kind: {original_kind}",
-                ]
-                if comment_from_helper:
-                    beacon_meta_lines.append(f"comment: {comment_from_helper}")
-
-                # For AST nodes, the note structure is:
-                #   AST_QUALNAME: ...
-                #   ---
-                #   [optional docstring or body]
-                #
-                #   BEACON (...)
-                #   id: ...
-                #   role: ...
-                #   slice_labels: ...
-                #   kind: ast
-                #   comment: ...
-                #
-                # We rebuild the note by:
-                # - Keeping the AST_QUALNAME / MD_PATH header and any existing body.
-                # - Replacing or appending the BEACON block.
-                original_note = str(wf_node.get("note") or wf_node.get("no") or "")
-                note_lines = original_note.splitlines()
-
-                # @beacon[
-                #   id=auto-beacon@WorkFlowyClientNexus.update_beacon_from_node._strip_existing_beacon_blocks-fl5t,
-                #   role=WorkFlowyClientNexus.update_beacon_from_node._strip_existing_beacon_blocks,
-                #   slice_labels=carto-rev-markdown-quick,
-                #   kind=ast,
-                # ]
-                def _strip_existing_beacon_blocks(lines_in: list[str]) -> list[str]:
-                    """Remove BEACON (...) metadata blocks from a node note.
-
-                    We strip:
-                    - "BEACON (...)" header line
-                    - id:/role:/slice_labels:/kind:/comment: lines (and blank lines within)
-                    - For MD beacon notes, an optional '---' separator immediately after the block
-                    """
-                    out: list[str] = []
-                    i = 0
-                    while i < len(lines_in):
-                        header = lines_in[i].strip()
-                        if header.startswith("BEACON ("):
-                            beacon_header_line = header
-                            i += 1
-
-                            # Consume metadata lines that belong to the beacon block.
-                            while i < len(lines_in):
-                                s = lines_in[i].strip()
-                                if not s:
-                                    i += 1
-                                    continue
-                                if any(
-                                    s.startswith(p)
-                                    for p in ("id:", "role:", "slice_labels:", "kind:", "comment:")
-                                ):
-                                    i += 1
-                                    continue
-
-                                # Markdown beacon notes sometimes include a literal '---'
-                                # separator immediately after the BEACON block.
-                                if s == "---" and "(MD" in beacon_header_line:
-                                    i += 1
-                                break
-
-                            # Strip a single blank line after the beacon block (if present).
-                            if i < len(lines_in) and not lines_in[i].strip():
-                                i += 1
-                            continue
-
-                        out.append(lines_in[i])
-                        i += 1
-                    return out
-
-                # @beacon[
-                #   id=auto-beacon@WorkFlowyClientNexus.update_beacon_from_node._compute_beacon_insert_idx-wx94,
-                #   role=WorkFlowyClientNexus.update_beacon_from_node._compute_beacon_insert_idx,
-                #   slice_labels=carto-rev-markdown-quick,
-                #   kind=ast,
-                # ]
-                def _compute_beacon_insert_idx(lines_in: list[str]) -> int:
-                    """Return the insertion index for the BEACON block.
-
-                    Policy (Dan):
-                    - Keep the identifier at the top (AST_QUALNAME or MD_PATH)
-                    - Place BEACON metadata directly beneath the identifier
-                    - Place all other content (docstring, context, span text) beneath BEACON
-                    """
-                    if not lines_in:
-                        return 0
-
-                    first = lines_in[0].strip()
-                    if first.startswith("AST_QUALNAME:"):
-                        # Single-line identifier for most code nodes.
-                        return 1
-
-                    if first == "MD_PATH:" or first.startswith("MD_PATH:"):
-                        # Multi-line identifier: MD_PATH block ends at first '---' after MD_PATH.
-                        saw_md_path = False
-                        for idx, line in enumerate(lines_in):
-                            t = line.strip()
-                            if t == "MD_PATH:" or t.startswith("MD_PATH:"):
-                                saw_md_path = True
-                            elif saw_md_path and t == "---":
-                                return idx + 1
-                        return len(lines_in)
-
-                    return 0
-
-                cleaned_lines = _strip_existing_beacon_blocks(note_lines)
-                insert_idx = _compute_beacon_insert_idx(cleaned_lines)
-
-                new_note_lines: list[str] = []
-                new_note_lines.extend(cleaned_lines[:insert_idx])
-                new_note_lines.extend(beacon_meta_lines)
-
-                # Ensure a blank line between the BEACON block and the remaining body.
-                if insert_idx < len(cleaned_lines):
-                    if cleaned_lines[insert_idx].strip():
-                        new_note_lines.append("")
-                    new_note_lines.extend(cleaned_lines[insert_idx:])
-
-                new_note = "\n".join(new_note_lines)
-
-                # Update the cached note via _apply_update_to_nodes_export_cache.
-                # This is a bit indirect, but it's the existing mechanism.
-                try:
-                    # Build a minimal node update dict.
-                    from ..models import WorkFlowyNode
-
-                    updated_node = WorkFlowyNode(
-                        id=str(node_id),
-                        name=base_name_from_helper or name,
-                        note=new_note,
-                    )
-                    self._apply_update_to_nodes_export_cache(updated_node)
-                    result["cache_note_updated"] = True
-                except Exception as e:  # noqa: BLE001
-                    log_event(
-                        f"update_beacon_from_node: failed to update cached note for {node_id!r}: {e}",
-                        "BEACON",
-                    )
-                    result["cache_note_updated"] = False
+        # Cache name/note patching was intentionally deleted: this primitive is disk-only.
 
         # Emit a concise summary log for this beacon operation.
         try:
@@ -14399,74 +13697,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # Logging must never interfere with tool behavior.
             pass
 
-        # 6) Auto-refresh the enclosing FILE node so the Ether rendering updates immediately.
-        # This mirrors the manual F12-on-FILE workflow but happens automatically after
-        # the beacon update completes, giving immediate visual feedback in Workflowy.
-        #
-        # When skip_auto_refresh=True (bulk-apply path), we skip this step. The bulk
-        # caller is responsible for invoking refresh_file_node_beacons exactly once
-        # at the end of the per-file batch. This avoids N redundant + destructive
-        # intermediate reconciliations that would each wipe the still-pending tags
-        # of other AST nodes in the same file.
-        if skip_auto_refresh:
-            log_event(
-                f"update_beacon_from_node: skip_auto_refresh=True for {node_id!r}; "
-                "caller will refresh FILE node manually.",
-                "BEACON",
-            )
-            result["auto_refresh"] = {
-                "success": False,
-                "reason": "skip_auto_refresh",
-            }
-            return result
-
-        file_node_id_for_refresh = str(file_node.get("id"))
-        try:
-            # Safety check: ensure source_path points to a file, not a directory.
-            if os.path.isfile(source_path):
-                log_event(
-                    f"update_beacon_from_node: auto-refreshing FILE node {file_node_id_for_refresh} "
-                    f"(path={source_path!r})",
-                    "BEACON",
-                )
-                refresh_result = await self.refresh_file_node_beacons(
-                    file_node_id=file_node_id_for_refresh,
-                    dry_run=False,
-                )
-                result["auto_refresh"] = {
-                    "success": True,
-                    "file_node_id": file_node_id_for_refresh,
-                    "stats": {
-                        "nodes_created": refresh_result.get("nodes_created"),
-                        "nodes_updated": refresh_result.get("nodes_updated"),
-                        "nodes_deleted": refresh_result.get("nodes_deleted"),
-                        "nodes_moved": refresh_result.get("nodes_moved"),
-                    },
-                }
-            else:
-                # source_path is not a file (possibly a directory or missing);
-                # skip auto-refresh without error.
-                log_event(
-                    f"update_beacon_from_node: skipping auto-refresh (source_path={source_path!r} "
-                    f"is not a file)",
-                    "BEACON",
-                )
-                result["auto_refresh"] = {
-                    "success": False,
-                    "reason": "source_path_not_a_file",
-                }
-        except Exception as e:  # noqa: BLE001
-            # Auto-refresh is best-effort; failures are logged but do not break
-            # the beacon update itself.
-            log_event(
-                f"update_beacon_from_node: auto-refresh failed for FILE {file_node_id_for_refresh}: {e}",
-                "BEACON",
-            )
-            result["auto_refresh"] = {
-                "success": False,
-                "error": str(e),
-            }
-
+        # Automatic FILE reconciliation was intentionally deleted.
+        # The caller owns any subsequent governed refresh.
         return result
 
     # @beacon[
@@ -14534,11 +13766,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.commit_beacon_write_plan-cbwp,
-    #   role=⚡ commit_beacon_write_plan(self, *, plan, note, skip_auto_refresh),
+    #   role=⚡ commit_beacon_write_plan(self, *, plan, note),
     #   slice_labels=carto-rev-markdown-quick,
     #   kind=ast,
     # ]
-    async def commit_beacon_write_plan(self, *, plan: "BeaconWritePlan", note: str, skip_auto_refresh: bool) -> dict:
+    async def commit_beacon_write_plan(self, *, plan: "BeaconWritePlan", note: str) -> dict:
         """The Lightning Rod mutation path's ONLY disk-write entry point (§6).
 
         Re-runs the factored ``_resolve_beacon_target_from_cache``; a
@@ -16564,23 +15796,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         file_node_id: str,
         source_path: str,
         dry_run: bool,
-        mode: str = "legacy",
     ) -> NotesSalvageContext:
         """Collect NOTES salvage metadata for a single Cartographer FILE node.
 
-        In "legacy" mode this mirrors the prior behavior of
-        _refresh_file_node_beacons_legacy by:
-        - Identifying beacon-scoped Notes[...] subtrees and, when not dry_run,
-          moving them under a temporary 🅿️ Notes (parking) node.
-        - Recording immediate FILE-level Notes[...] roots keyed by canonical
-          Path so they can be reattached after structural changes.
-
-        In "incremental" mode we still avoid a parking node, but when not
-        dry_run we *do* physically move Notes[...] subtrees up under the FILE
-        node before reconcile_tree runs (both beacon-scoped and generic
-        non-beacon Notes). This fully decouples NOTES from structural
-        mutations while still relying on explicitly_preserved_ids as the
-        primary deletion guard.
+        When not dry_run, beacon-scoped and generic Notes[...] roots are
+        moved temporarily under the FILE node before reconcile_tree runs.
+        This decouples NOTES from structural mutations while retaining
+        explicitly_preserved_ids as the primary deletion guard.
 
         Markdown opt-out (May 2026)
         ---------------------------
@@ -16774,102 +15996,38 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         #   id=auto-beacon@WorkFlowyClientNexus._collect_notes_salvage_context_for_file-lj4d-1002,
         # ]
 
-        # 4) Optional: pre-salvage moves.
-        #
-        # In legacy mode we use a dedicated 🅿️ Notes (parking) node under the
-        # FILE and move beacon-scoped NOTES there before deleting the
-        # structural subtree. In incremental mode we avoid a parking node but
-        # still physically move NOTES up under the FILE node so they are
-        # decoupled from any reconcile_tree mutations.
-        # @beacon[
-        #   id=auto-beacon@WorkFlowyClientNexus._collect_notes_salvage_context_for_file-lj4d-1003,
-        #   role=_is_notes_name is called here,
-        #   slice_labels=ra-notes,ra-notes-salvage,
-        #   kind=span,
-        # ]
-        if mode == "legacy":
-            # Locate existing parking node if present.
-            for child in file_children:
-                cid = child.get("id")
-                if not cid:
-                    continue
-                cname = str(child.get("name") or "")
-                if _is_notes_name(cname) and "parking" in cname.lower():
-                    ctx.parking_node_id = str(cid)
-                    break
-
-            # Create parking node when needed.
-            if (
-                ctx.total_notes_to_salvage
-                and ctx.parking_node_id is None
-                and not dry_run
-            ):
-                req = NodeCreateRequest(
-                    name="🅿️ Notes (parking)",
-                    parent_id=str(file_node_id),
-                    note=None,
-                    layoutMode=None,
-                    position="bottom",
-                )
-                try:
-                    created = await self.create_node(req, _internal_call=True)
-                    ctx.parking_node_id = created.id
-                    ctx.parking_created_here = True
-                except Exception as e:  # noqa: BLE001
-                    raise NetworkError(
-                        f"Failed to create 'Notes (parking)' node: {e}",
-                    ) from e
-
-            # Move beacon-scoped Notes[...] under parking.
-            if not dry_run and ctx.parking_node_id and ctx.saved_notes_by_beacon:
-                for notes_list in ctx.saved_notes_by_beacon.values():
-                    for nid in notes_list:
-                        try:
-                            await self.move_node(nid, ctx.parking_node_id, "bottom")
-                            ctx.notes_moved_to_parking += 1
-                        except Exception as e:  # noqa: BLE001
-                            log_event(
-                                f"Failed to move notes node {nid} to parking: {e}",
-                                "BEACON",
-                            )
-            # @beacon-close[
-            #   id=auto-beacon@WorkFlowyClientNexus._collect_notes_salvage_context_for_file-lj4d-1003,
-            # ]
-        elif mode == "incremental":
-            # In incremental mode we skip a parking node but still, when not
-            # dry_run, move beacon-scoped and generic Notes[...] roots directly
-            # under the FILE node. This ensures reconcile_tree never sees them
-            # as children of a structural parent that might be moved or
-            # deleted.
-            if not dry_run:
-                # Beacon-scoped first
-                for notes_list in ctx.saved_notes_by_beacon.values():
-                    for nid in notes_list:
-                        try:
-                            await self.move_node(nid, str(file_node_id), "bottom")
-                            ctx.notes_moved_to_parking += 1
-                        except Exception as e:  # noqa: BLE001
-                            log_event(
-                                f"Failed to move notes node {nid} to file root {file_node_id}: {e}",
-                                "BEACON",
-                            )
-                # Then generic Notes under non-FILE, non-beacon parents
-                for notes_list in ctx.generic_notes_by_parent.values():
-                    for nid in notes_list:
-                        try:
-                            await self.move_node(nid, str(file_node_id), "bottom")
-                            ctx.notes_moved_to_parking += 1
-                        except Exception as e:  # noqa: BLE001
-                            log_event(
-                                f"Failed to move generic notes node {nid} to file root {file_node_id}: {e}",
-                                "BEACON",
-                            )
+        # 4) Pre-salvage moves. No parking-node/full-rebuild mode remains.
+        # Move beacon-scoped and generic Notes roots directly under the FILE
+        # node so reconcile_tree cannot mutate them through a structural parent.
+        if not dry_run:
+            # Beacon-scoped first
+            for notes_list in ctx.saved_notes_by_beacon.values():
+                for nid in notes_list:
+                    try:
+                        await self.move_node(nid, str(file_node_id), "bottom")
+                        ctx.notes_moved_to_parking += 1
+                    except Exception as e:  # noqa: BLE001
+                        log_event(
+                            f"Failed to move notes node {nid} to file root {file_node_id}: {e}",
+                            "BEACON",
+                        )
+            # Then generic Notes under non-FILE, non-beacon parents
+            for notes_list in ctx.generic_notes_by_parent.values():
+                for nid in notes_list:
+                    try:
+                        await self.move_node(nid, str(file_node_id), "bottom")
+                        ctx.notes_moved_to_parking += 1
+                    except Exception as e:  # noqa: BLE001
+                        log_event(
+                            f"Failed to move generic notes node {nid} to file root {file_node_id}: {e}",
+                            "BEACON",
+                        )
 
         # 5) Log summary for observability.
         try:
             log_event(
                 "collect_notes_salvage_context_for_file "
-                f"mode={mode} file={file_node_id} path={source_path} "
+                f"mode=incremental file={file_node_id} path={source_path} "
                 f"beacon_roots={sum(len(v) for v in ctx.saved_notes_by_beacon.values())} "
                 f"generic_parents={len(ctx.generic_notes_by_parent)} "
                 f"notes_moved_pre_reconcile={ctx.notes_moved_to_parking}",
@@ -16905,11 +16063,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         - Reattach generic Notes[...] that were temporarily moved off
           non-FILE, non-beacon parents in the incremental path, or salvage
           them under 🧩 Notes (salvaged) when their original parents vanish.
-        - Clean up a parking node created during collection when appropriate.
 
-        This helper is used by both the legacy full-rebuild path and the
-        incremental F12 path (as a belt-and-suspenders layer on top of
-        explicitly_preserved_ids).
+        This helper is used by the incremental F12 path as a
+        belt-and-suspenders layer on top of explicitly_preserved_ids.
 
         Markdown opt-out (May 2026)
         ---------------------------
@@ -17186,15 +16342,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     else:
                         notes_path_unmatched += len(ids_list)
 
-        # 6) Clean up parking node if we created it during collection.
-        if not dry_run and salvage_ctx.parking_created_here and salvage_ctx.parking_node_id:
-            try:
-                await self.delete_node(salvage_ctx.parking_node_id)
-            except Exception:
-                # Non-fatal; at worst the parking node remains in the tree.
-                pass
-
-        # 7) Log summary and return counts.
+        # 6) Log summary and return counts.
         try:
             log_event(
                 "_restore_notes_for_file "

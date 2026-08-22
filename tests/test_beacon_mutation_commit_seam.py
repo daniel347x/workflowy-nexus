@@ -345,7 +345,7 @@ def test_commit_beacon_write_plan_end_to_end(tmp_path, monkeypatch):
     assert plan.success, plan.error
     assert plan.planned_operation == "create"
 
-    res = asyncio.run(client.commit_beacon_write_plan(plan=plan, note=note, skip_auto_refresh=True))
+    res = asyncio.run(client.commit_beacon_write_plan(plan=plan, note=note))
     assert res.get("success"), res
     assert res.get("operation") == "created_beacon"
     assert res.get("file_node_id") == _FILE
@@ -381,7 +381,7 @@ def test_commit_beacon_write_plan_path_divergence_is_plan_mismatch(tmp_path, mon
     bad_plan = BeaconWritePlan(
         **{**plan.to_dict(), "write_intent": plan.write_intent, "source_path": str(tmp_path / "other.py")}
     )
-    res = asyncio.run(client.commit_beacon_write_plan(plan=bad_plan, note=note, skip_auto_refresh=True))
+    res = asyncio.run(client.commit_beacon_write_plan(plan=bad_plan, note=note))
     assert res.get("success") is False
     assert res.get("error_kind") == "plan_mismatch"
     assert res.get("disk_changed") is False

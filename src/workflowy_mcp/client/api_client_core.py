@@ -23,6 +23,7 @@ from ..models import (
     RateLimitError,
     TimeoutError,
     WorkFlowyNode,
+    parse_retry_after_header,
 )
 
 # Rate limit protection: delay between API operations (seconds)
@@ -1056,6 +1057,33 @@ class WorkFlowyClientCore:
             remaining -= step
             self._raise_if_operation_cancelled(operation)
 
+    # @beacon[
+    #   id=carto-safety@bounded-crud-retry,
+    #   slice_labels=ra-carto-jobs,nexus-core-v1,
+    #   kind=ast,
+    #   comment=Shared Phase-0 selector for all eight CRUD loops: valid Retry-After values above 30 seconds re-raise immediately; absent or zero retains exponential local backoff.,
+    # ]
+    @staticmethod
+    def _bounded_rate_limit_retry_delay(
+        error: RateLimitError,
+        exponential_delay: float,
+        operation: str,
+    ) -> float:
+        """Select a local retry delay without permitting multi-hour callers."""
+
+        retry_after = getattr(error, "retry_after", None)
+        if retry_after is None or retry_after == 0:
+            return max(0.0, float(exponential_delay))
+
+        delay = max(0.0, float(retry_after))
+        if delay > 30.0:
+            _ClientLogger().warning(
+                f"{operation}: server Retry-After {delay:g}s exceeds the 30s "
+                "local caller-wait ceiling; re-raising without sleeping."
+            )
+            raise error
+        return delay
+
     async def _handle_response(self, response: httpx.Response) -> dict[str, Any]:
         """Handle API response and errors."""
         if response.status_code == 401:
@@ -1067,8 +1095,19 @@ class WorkFlowyClientCore:
             )
 
         if response.status_code == 429:
-            retry_after = response.headers.get("Retry-After")
-            raise RateLimitError(retry_after=int(retry_after) if retry_after else None)
+            raw_retry_after = response.headers.get("Retry-After")
+            parsed_retry_after = parse_retry_after_header(
+                raw_retry_after,
+                fallback_seconds=60.0,
+            )
+            retry_after = float(parsed_retry_after["delay_seconds"])
+            if parsed_retry_after["used_fallback"]:
+                _ClientLogger().warning(
+                    "Workflowy 429 carried a missing or malformed Retry-After; "
+                    f"raw={raw_retry_after!r} diagnostic={parsed_retry_after['diagnostic']!r}; "
+                    "using the Phase-0 conservative 60s fallback."
+                )
+            raise RateLimitError(retry_after=retry_after)
 
         if response.status_code >= 500:
             raise NetworkError(f"Server error: {response.status_code}")
@@ -1895,7 +1934,11 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
             except RateLimitError as e:
                 retry_count += 1
-                retry_after = getattr(e, 'retry_after', None) or (base_delay * (2 ** retry_count))
+                retry_after = self._bounded_rate_limit_retry_delay(
+                    e,
+                    base_delay * (2 ** retry_count),
+                    "Workflowy CRUD retry",
+                )
                 logger.warning(
                     f"Rate limited on create_node. Retry after {retry_after}s. "
                     f"Attempt {retry_count}/{max_retries}"
@@ -2022,7 +2065,11 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                     
             except RateLimitError as e:
                 retry_count += 1
-                retry_after = getattr(e, 'retry_after', None) or (base_delay * (2 ** retry_count))
+                retry_after = self._bounded_rate_limit_retry_delay(
+                    e,
+                    base_delay * (2 ** retry_count),
+                    "Workflowy CRUD retry",
+                )
                 logger.warning(
                     f"Rate limited on update_node. Retry after {retry_after}s. "
                     f"Attempt {retry_count}/{max_retries}"
@@ -2587,7 +2634,11 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                     
             except RateLimitError as e:
                 retry_count += 1
-                retry_after = getattr(e, 'retry_after', None) or (base_delay * (2 ** retry_count))
+                retry_after = self._bounded_rate_limit_retry_delay(
+                    e,
+                    base_delay * (2 ** retry_count),
+                    "Workflowy CRUD retry",
+                )
                 logger.warning(
                     f"Rate limited on get_node. Retry after {retry_after}s. "
                     f"Attempt {retry_count}/{max_retries}"
@@ -2676,7 +2727,11 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 
             except RateLimitError as e:
                 retry_count += 1
-                retry_after = getattr(e, 'retry_after', None) or (base_delay * (2 ** retry_count))
+                retry_after = self._bounded_rate_limit_retry_delay(
+                    e,
+                    base_delay * (2 ** retry_count),
+                    "Workflowy CRUD retry",
+                )
                 logger.warning(
                     f"Rate limited on list_nodes. Retry after {retry_after}s. "
                     f"Attempt {retry_count}/{max_retries}"
@@ -2799,7 +2854,11 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
             except RateLimitError as e:
                 retry_count += 1
-                retry_after = getattr(e, 'retry_after', None) or (base_delay * (2 ** retry_count))
+                retry_after = self._bounded_rate_limit_retry_delay(
+                    e,
+                    base_delay * (2 ** retry_count),
+                    "Workflowy CRUD retry",
+                )
                 retry_msg = (
                     f"Rate limited on delete_node {node_id}. Retry after {retry_after}s. "
                     f"Attempt {retry_count}/{max_retries}"
@@ -2895,7 +2954,11 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
             except RateLimitError as e:
                 retry_count += 1
-                retry_after = getattr(e, 'retry_after', None) or (base_delay * (2 ** retry_count))
+                retry_after = self._bounded_rate_limit_retry_delay(
+                    e,
+                    base_delay * (2 ** retry_count),
+                    "Workflowy CRUD retry",
+                )
                 logger.warning(
                     f"Rate limited on complete_node. Retry after {retry_after}s. "
                     f"Attempt {retry_count}/{max_retries}"
@@ -2981,7 +3044,11 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
             except RateLimitError as e:
                 retry_count += 1
-                retry_after = getattr(e, 'retry_after', None) or (base_delay * (2 ** retry_count))
+                retry_after = self._bounded_rate_limit_retry_delay(
+                    e,
+                    base_delay * (2 ** retry_count),
+                    "Workflowy CRUD retry",
+                )
                 logger.warning(
                     f"Rate limited on uncomplete_node. Retry after {retry_after}s. "
                     f"Attempt {retry_count}/{max_retries}"
@@ -3088,7 +3155,11 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 
             except RateLimitError as e:
                 retry_count += 1
-                retry_after = getattr(e, 'retry_after', None) or (base_delay * (2 ** retry_count))
+                retry_after = self._bounded_rate_limit_retry_delay(
+                    e,
+                    base_delay * (2 ** retry_count),
+                    "Workflowy CRUD retry",
+                )
                 logger.warning(
                     f"Rate limited on move_node. Retry after {retry_after}s. "
                     f"Attempt {retry_count}/{max_retries}"

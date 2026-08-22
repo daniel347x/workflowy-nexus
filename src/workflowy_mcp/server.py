@@ -2462,25 +2462,17 @@ async def _maybe_create_ast_beacon_from_tags(
 async def _handle_refresh_file_node(data: dict[str, Any], websocket) -> None:
     """Handle F12-driven request to refresh a Cartographer FILE/AST/beacon node.
 
-    This is the WebSocket entry point for F12 refresh; it delegates directly to
-    client.refresh_file_node_beacons (for synchronous paths) or to
-    _start_carto_refresh_job (for detached CARTO_REFRESH jobs).
-
-    Behavior matrix:
-    - True FILE node + carto_async=true: launch detached CARTO_REFRESH job
-      via _start_carto_refresh_job. The job worker sets cache_refresh_required
-      so the job tracker schedules a /nodes-export refresh on completion.
-    - True FILE node + sync: refresh_file_node_beacons synchronously, then
-      explicitly schedule a /nodes-export cache refresh after.
-    - AST/beacon node + carto_async=true: run synchronous beacon update first,
-      then launch detached CARTO_REFRESH job (worker handles cache refresh).
-    - AST/beacon node + sync: run synchronous beacon update + per-file refresh,
-      then explicitly schedule a /nodes-export cache refresh after.
+    Every FILE/AST request normalizes to a detached CARTO_REFRESH launch.
+    Legacy false/missing ``carto_async`` values are compatibility inputs only;
+    they never authorize an in-process reconcile. AST preparation launches the
+    follow-on refresh only after an explicit recognized disk-write success.
 
     Cache-refresh policy (Dan, 2026-04-30, REVISED):
       This handler is the OUTERMOST owner of cache refreshes for its operation.
 
-      Pre-flight: MANDATORY for ALL paths (FILE-node + AST-node, sync + async).
+      Phase-0 pre-flight remains mandatory before both FILE and AST launch
+      paths. Phase C will split its freshness placement by normalized launch
+      type while preserving the same data-loss guard.
       Reason: refresh_file_node_beacons reads /nodes-export cache to:
         (a) resolve descendant UUIDs to enclosing FILE nodes,
         (b) resolve relative Path:/Root: notes to absolute disk paths,
@@ -2494,10 +2486,9 @@ async def _handle_refresh_file_node(data: dict[str, Any], websocket) -> None:
       come from cache for reconciliation purposes. Pay the rate-limit cost
       to avoid silent data loss.
 
-      Post-flight: schedule /nodes-export refresh (sync paths) OR rely on
-      cache_refresh_required flag on the spawned CARTO job (async paths).
-      Either way, the cache reflects post-mutation state by the time the
-      next operation runs.
+      Post-flight cache refresh belongs only to the spawned CARTO job via its
+      cache_refresh_required flag; the request handler has no synchronous
+      reconcile or post-flight branch.
     """
     node_id = data.get("node_id") or data.get("target_uuid") or data.get("uuid")
     node_name = data.get("node_name") or ""
@@ -2593,21 +2584,6 @@ async def _handle_refresh_file_node(data: dict[str, Any], websocket) -> None:
 
     client = get_client()
 
-    # Opportunistically patch the /nodes-export cache name for this node, if provided,
-    # so auto-beacon and Cartographer can see fresh tags without requiring a full
-    # cache refresh. This must never affect F12 behavior; failures are logged only.
-    if node_name:
-        try:
-            await client.update_cached_node_name(
-                node_id=str(node_id),
-                new_name=str(node_name),
-            )
-        except Exception as e:  # noqa: BLE001
-            log_event(
-                f"_handle_refresh_file_node: update_cached_node_name failed for {node_id}: {e}",
-                "WS_HANDLER",
-            )
-
     # Decide whether this node is a FILE node (note starts with Path:/Root:)
     # vs an AST/heading node. For FILE nodes we bypass beacon update entirely
     # and go straight to a single per-file refresh (sync or async).
@@ -2634,12 +2610,16 @@ async def _handle_refresh_file_node(data: dict[str, Any], websocket) -> None:
                 is_file_node = True
                 break
 
-    # Async CARTO_REFRESH path is only valid for true FILE nodes. For AST/beacon
-    # nodes we must run the synchronous update-beacon pipeline so that source
-    # code and Workflowy metadata stay in lockstep.
-    # NOTE: pre-flight cache refresh + quiescent wait already happened at the
-    # top of this handler; no second wait needed here.
-    if is_file_node and data.get("carto_async"):
+    # Phase 0 compatibility normalization: FILE and AST actions are always
+    # detached CARTO_REFRESH jobs. A false or missing carto_async flag never
+    # re-enters an in-process reconcile path.
+    if is_file_node:
+        if not data.get("carto_async"):
+            log_event(
+                f"_handle_refresh_file_node: normalizing legacy carto_async={data.get('carto_async')!r} "
+                f"to detached FILE refresh for {node_id}",
+                "WS_HANDLER",
+            )
         async_result = await _start_carto_refresh_job(root_uuid=str(node_id), mode="file")
         payload: dict[str, Any] = {
             "action": "refresh_file_node_result",
@@ -2650,195 +2630,34 @@ async def _handle_refresh_file_node(data: dict[str, Any], websocket) -> None:
         await websocket.send(json.dumps(payload))
         return
 
-    if is_file_node:
-        # FILE node (no async requested): skip beacon update entirely; perform a
-        # single per-file Cartographer refresh only once.
-        # NOTE: pre-flight cache refresh + quiescent wait already happened at
-        # the top of this handler; no second wait needed here.
-        try:
-            result = await client.refresh_file_node_beacons(
-                file_node_id=node_id,
-                dry_run=False,
-            )
-        except Exception as e:  # noqa: BLE001
-            log_event(
-                f"_handle_refresh_file_node: refresh_file_node_beacons failed for {node_id}: {e}",
-                "WS_HANDLER",
-            )
-            await websocket.send(
-                json.dumps(
-                    {
-                        "action": "refresh_file_node_result",
-                        "success": False,
-                        "node_id": node_id,
-                        "error": f"Failed to refresh file node {node_id}: {e}",
-                    }
-                )
-            )
-            return
-
-        if not isinstance(result, dict):
-            result = {"success": False, "error": "refresh_file_node_beacons returned non-dict"}
-
-        # Post-flight cache refresh (Dan, 2026-04-30, REVISED): only when the
-        # reconciliation actually mutated Workflowy state. See AST-node sync
-        # path below for the same logic and rationale.
-        cache_refresh_request: dict[str, Any] | None = None
-        mutated = _result_indicates_workflowy_mutation(result)
-        if mutated:
-            try:
-                cache_refresh_request = await _request_nodes_export_cache_refresh_async(
-                    reason=f"FILE-node F12 completed for {node_id}",
-                    source="refresh_file_node:file",
-                )
-            except Exception as e:  # noqa: BLE001
-                log_event(
-                    f"_handle_refresh_file_node: failed to schedule async cache refresh for {node_id}: {e}",
-                    "WS_HANDLER",
-                )
-                cache_refresh_request = {"success": False, "error": str(e)}
-        else:
-            log_event(
-                f"FILE-node F12 for {node_id} produced no Workflowy mutations "
-                "(stats all zero); skipping post-flight cache refresh.",
-                "WS_HANDLER",
-            )
-            cache_refresh_request = {
-                "success": True,
-                "skipped": True,
-                "reason": "no_workflowy_mutation",
-            }
-
-        result["action"] = "refresh_file_node_result"
-        result["node_id"] = node_id
-        result["cache_refresh_request"] = cache_refresh_request
-        result["cache_refresh_requested"] = bool(
-            isinstance(cache_refresh_request, dict) and cache_refresh_request.get("success")
-            and not cache_refresh_request.get("skipped")
+    # AST/beacon compatibility path. Phase C moves this disk preparation under
+    # the eventual claim; Phase 0 at least makes the follow-on reconcile async
+    # and refuses to launch it unless the disk writer reports one of the three
+    # explicit safe success operations.
+    note_val = data.get("node_note")
+    if note_val is None:
+        all_nodes_for_note = client._get_nodes_export_cache_nodes()
+        nodes_by_id_for_note: dict[str, dict[str, Any]] = {
+            str(n.get("id")): n for n in all_nodes_for_note if n.get("id")
+        }
+        node_for_note = nodes_by_id_for_note.get(str(node_id))
+        note_val = (
+            str(node_for_note.get("note") or node_for_note.get("no") or "")
+            if node_for_note
+            else ""
         )
-        await websocket.send(json.dumps(result))
-        return
+    else:
+        note_val = str(note_val)
 
-    # Special-case: AST/beacon node with metadata/tags in name/note.
-    # Use the new update_beacon_from_node method which supports Python/JS/TS/Markdown.
-    # This handles:
-    # - Creating beacons from tags for AST nodes (all languages)
-    # - Updating existing beacon metadata from note changes
-    # - Local cache sync (name + note)
-    beacon_update_result: dict[str, Any] | None = None
     try:
-        # Get the node's current note from WebSocket payload (fresh from DOM).
-        # Only fall back to cache if not provided.
-        note_val = data.get("node_note")
-        if note_val is None:
-            # Fallback to cache for backwards compatibility
-            all_nodes_for_note = client._get_nodes_export_cache_nodes()
-            nodes_by_id_for_note: dict[str, dict[str, Any]] = {
-                str(n.get("id")): n for n in all_nodes_for_note if n.get("id")
-            }
-            node_for_note = nodes_by_id_for_note.get(str(node_id))
-            if node_for_note:
-                note_val = str(node_for_note.get("note") or node_for_note.get("no") or "")
-            else:
-                note_val = ""
-        else:
-            note_val = str(note_val)
-
-        # Call the new unified beacon update method (supports Python/JS/TS/Markdown).
-        # The handler owns the FILE refresh below, so suppress the helper's
-        # auto-refresh to avoid double disk→Workflowy reconciliation for
-        # AST-node F12+1.
         beacon_update_result = await client.update_beacon_from_node(
             node_id=str(node_id),
             name=str(node_name),
             note=note_val,
-            skip_auto_refresh=True,
         )
     except Exception as e:  # noqa: BLE001
         log_event(
             f"_handle_refresh_file_node: update_beacon_from_node failed for {node_id}: {e}",
-            "WS_HANDLER",
-        )
-        beacon_update_result = None
-
-    # After synchronous beacon update for AST nodes, trigger a FILE-level
-    # refresh either synchronously or via a CARTO_REFRESH job, depending on
-    # whether the client requested async behavior.
-    if data.get("carto_async"):
-        # Use the same CARTO_REFRESH file job path as FILE-node F12, but
-        # allow the root_uuid to be a descendant; refresh_file_node_beacons
-        # will resolve the enclosing FILE node.
-        async_result = await _start_carto_refresh_job(root_uuid=str(node_id), mode="file")
-        payload: dict[str, Any] = {
-            "action": "refresh_file_node_result",
-            "node_id": node_id,
-            "beacon_update": beacon_update_result,
-        }
-        if isinstance(async_result, dict):
-            payload.update(async_result)
-        await websocket.send(json.dumps(payload))
-        return
-
-    # Default path for non-FILE nodes when async is not requested:
-    # per-file Cartographer refresh in Workflowy. This is synchronous but
-    # limited to a single file, so it should remain reasonably fast even
-    # for large codebases.
-    try:
-        result = await client.refresh_file_node_beacons(
-            file_node_id=node_id,
-            dry_run=False,
-        )
-        if not isinstance(result, dict):
-            result = {"success": False, "error": "refresh_file_node_beacons returned non-dict"}
-
-        # Post-flight cache refresh (Dan, 2026-04-30, REVISED): schedule a
-        # /nodes-export cache refresh after the synchronous AST-node F12 path
-        # completes -- BUT only when the reconciliation actually mutated
-        # Workflowy state. If stats show zero creates/updates/deletes/moves,
-        # the cache is still up-to-date from the pre-flight refresh and a
-        # post-flight is wasted (~30-60s of rate-limit pain for nothing).
-        cache_refresh_request: dict[str, Any] | None = None
-        mutated = _result_indicates_workflowy_mutation(result)
-        if mutated:
-            try:
-                cache_refresh_request = await _request_nodes_export_cache_refresh_async(
-                    reason=f"AST-node F12 completed for {node_id}",
-                    source="refresh_file_node:ast",
-                )
-            except Exception as e:  # noqa: BLE001
-                log_event(
-                    f"_handle_refresh_file_node: failed to schedule async cache refresh for {node_id}: {e}",
-                    "WS_HANDLER",
-                )
-                cache_refresh_request = {"success": False, "error": str(e)}
-        else:
-            log_event(
-                f"AST-node F12 for {node_id} produced no Workflowy mutations "
-                "(stats all zero); skipping post-flight cache refresh.",
-                "WS_HANDLER",
-            )
-            cache_refresh_request = {
-                "success": True,
-                "skipped": True,
-                "reason": "no_workflowy_mutation",
-            }
-
-        # Forward result back to the extension (success + counts or error),
-        # and include any beacon_update_result for additional context.
-        result["action"] = "refresh_file_node_result"
-        result["node_id"] = node_id
-        if beacon_update_result is not None:
-            result["beacon_update"] = beacon_update_result
-        result["cache_refresh_request"] = cache_refresh_request
-        result["cache_refresh_requested"] = bool(
-            isinstance(cache_refresh_request, dict) and cache_refresh_request.get("success")
-            and not cache_refresh_request.get("skipped")
-        )
-        await websocket.send(json.dumps(result))
-
-    except Exception as e:  # noqa: BLE001
-        log_event(
-            f"_handle_refresh_file_node: refresh_file_node_beacons failed for {node_id}: {e}",
             "WS_HANDLER",
         )
         await websocket.send(
@@ -2847,10 +2666,60 @@ async def _handle_refresh_file_node(data: dict[str, Any], websocket) -> None:
                     "action": "refresh_file_node_result",
                     "success": False,
                     "node_id": node_id,
-                    "error": f"Failed to refresh file node {node_id}: {e}",
+                    "error": f"Beacon preparation failed; no FILE refresh was launched: {e}",
                 }
             )
         )
+        return
+
+    safe_operations = {"updated_beacon", "created_beacon", "deleted_beacon"}
+    operation = (
+        beacon_update_result.get("operation")
+        if isinstance(beacon_update_result, dict)
+        else None
+    )
+    if not (
+        isinstance(beacon_update_result, dict)
+        and beacon_update_result.get("success") is True
+        and operation in safe_operations
+    ):
+        log_event(
+            "_handle_refresh_file_node: AST beacon preparation did not report an explicit "
+            f"safe disk operation for {node_id}; result={beacon_update_result!r}; ZERO refresh launched.",
+            "WS_HANDLER",
+        )
+        await websocket.send(
+            json.dumps(
+                {
+                    "action": "refresh_file_node_result",
+                    "success": False,
+                    "node_id": node_id,
+                    "error": (
+                        "Beacon preparation did not complete a recognized disk mutation; "
+                        "no FILE refresh was launched."
+                    ),
+                    "beacon_update": beacon_update_result,
+                }
+            )
+        )
+        return
+
+    if not data.get("carto_async"):
+        log_event(
+            f"_handle_refresh_file_node: normalizing legacy carto_async={data.get('carto_async')!r} "
+            f"to detached AST follow-on refresh for {node_id}",
+            "WS_HANDLER",
+        )
+    async_result = await _start_carto_refresh_job(root_uuid=str(node_id), mode="file")
+    payload = {
+        "action": "refresh_file_node_result",
+        "node_id": node_id,
+        "beacon_update": beacon_update_result,
+    }
+    if isinstance(async_result, dict):
+        payload.update(async_result)
+    await websocket.send(json.dumps(payload))
+    return
 
 
 # @beacon[
@@ -2862,12 +2731,9 @@ async def _handle_refresh_file_node(data: dict[str, Any], websocket) -> None:
 async def _handle_refresh_folder_node(data: dict[str, Any], websocket) -> None:
     """Handle F12-driven request to refresh a Cartographer FOLDER subtree.
 
-    New behavior (NEXUS Core v1 async F12):
-    - If data.carto_async is truthy, we launch a detached CARTO_REFRESH job
-      via _start_carto_refresh_job(mode="folder") and return a small
-      result containing job_id / mode / root_uuid.
-    - Otherwise, we fall back to the legacy synchronous behavior using
-      refresh_folder_cartographer_sync.
+    Every request launches a detached CARTO_REFRESH folder job. Legacy
+    false/missing ``carto_async`` values are normalized rather than treated as
+    permission to reconcile inline.
     """
     node_id = data.get("node_id") or data.get("target_uuid") or data.get("uuid")
 
@@ -2883,70 +2749,26 @@ async def _handle_refresh_folder_node(data: dict[str, Any], websocket) -> None:
         )
         return
 
-    # Async CARTO_REFRESH path when requested by the client.
-    if data.get("carto_async"):
-        await _await_nodes_export_cache_quiescent(
-            f"refresh_folder_node async launch for {node_id}",
-        )
-        async_result = await _start_carto_refresh_job(root_uuid=str(node_id), mode="folder")
-        payload: dict[str, Any] = {
-            "action": "refresh_folder_node_result",
-            "node_id": node_id,
-        }
-        if isinstance(async_result, dict):
-            payload.update(async_result)
-        await websocket.send(json.dumps(payload))
-        return
-
-    client = get_client()
-
-    try:
-        await _await_nodes_export_cache_quiescent(
-            f"refresh_folder_node sync path for {node_id}",
-        )
-        result = await client.refresh_folder_cartographer_sync(
-            folder_node_id=node_id,
-            dry_run=False,
-        )
-        if not isinstance(result, dict):
-            result = {"success": False, "error": "refresh_folder_cartographer_sync returned non-dict"}
-
-        cache_refresh_request: dict[str, Any] | None = None
-        try:
-            cache_refresh_request = await _request_nodes_export_cache_refresh_async(
-                reason=f"FOLDER-node F12 completed for {node_id}",
-                source="refresh_folder_node:folder",
-            )
-        except Exception as e:  # noqa: BLE001
-            log_event(
-                f"_handle_refresh_folder_node: failed to schedule async cache refresh for {node_id}: {e}",
-                "WS_HANDLER",
-            )
-            cache_refresh_request = {"success": False, "error": str(e)}
-
-        result["action"] = "refresh_folder_node_result"
-        result["node_id"] = node_id
-        result["cache_refresh_request"] = cache_refresh_request
-        result["cache_refresh_requested"] = bool(
-            isinstance(cache_refresh_request, dict) and cache_refresh_request.get("success")
-        )
-        await websocket.send(json.dumps(result))
-
-    except Exception as e:  # noqa: BLE001
+    # Phase 0 compatibility normalization: every FOLDER action launches the
+    # detached worker, even for old clients that omit or clear carto_async.
+    if not data.get("carto_async"):
         log_event(
-            f"_handle_refresh_folder_node: refresh_folder_cartographer_sync failed for {node_id}: {e}",
+            f"_handle_refresh_folder_node: normalizing legacy carto_async={data.get('carto_async')!r} "
+            f"to detached FOLDER refresh for {node_id}",
             "WS_HANDLER",
         )
-        await websocket.send(
-            json.dumps(
-                {
-                    "action": "refresh_folder_node_result",
-                    "success": False,
-                    "node_id": node_id,
-                    "error": f"Failed to refresh folder subtree {node_id}: {e}",
-                }
-            )
-        )
+    await _await_nodes_export_cache_quiescent(
+        f"refresh_folder_node async launch for {node_id}",
+    )
+    async_result = await _start_carto_refresh_job(root_uuid=str(node_id), mode="folder")
+    payload: dict[str, Any] = {
+        "action": "refresh_folder_node_result",
+        "node_id": node_id,
+    }
+    if isinstance(async_result, dict):
+        payload.update(async_result)
+    await websocket.send(json.dumps(payload))
+    return
 
 
 # @beacon[
@@ -10936,7 +10758,6 @@ async def _bulk_apply_per_file_inner_loop(
                 node_id=node_id,
                 name=node_name,
                 note=node_note,
-                skip_auto_refresh=True,
             )
             if isinstance(node_result, dict):
                 log(
@@ -16263,7 +16084,7 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
             # 2. commit (exactly ONE atomic replacement, or NOTHING mutates).
             try:
                 commit_res = await client.commit_beacon_write_plan(
-                    plan=plan, note=cached_note, skip_auto_refresh=True
+                    plan=plan, note=cached_note
                 )
             except Exception as e:  # noqa: BLE001
                 commit_res = {
@@ -27998,7 +27819,7 @@ def _resolve_beacon_graph_handle(node_handle: str) -> tuple[str | None, dict[str
 #   role=async _beacon_sync_node_impl(node_handle),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--tags,carto-rev-markdown-quick,
 #   kind=ast,
-#   comment=S08 node-handle-only disk beacon writer. Resolves the graph handle, performs one live structured node read, decodes the note exactly once into semantic bytes, then calls the legacy writer with skip_auto_refresh=True so no Workflowy/cache mutation occurs.
+#   comment=S08 node-handle-only disk beacon writer. Resolves the graph handle, performs one live structured node read, decodes the note exactly once into semantic bytes, then calls the literally disk-only low-level writer; no Workflowy/cache mutation follows.
 # ]
 async def _beacon_sync_node_impl(node_handle: str) -> dict[str, Any]:
     """Write one node's current live semantic name/note to its disk beacon."""
@@ -28026,7 +27847,6 @@ async def _beacon_sync_node_impl(node_handle: str) -> dict[str, Any]:
             node_id=resolved,
             name=live_name,
             note=live_note,
-            skip_auto_refresh=True,
         )
     except Exception as exc:  # noqa: BLE001
         raise _BeaconOperationError(
@@ -28144,7 +27964,8 @@ def build_beacon_registry() -> OperationRegistry:
 
     registry = OperationRegistry(
         "beacon",
-        "Disk-backed Cartographer source-map reads, mapping, and beacon metadata mutation; a mapped symbol needs no beacon block merely to be read.",
+        "Disk-backed Cartographer source-map reads, mapping, and beacon metadata mutation; a mapped symbol needs no beacon block merely to be read.\n\n"
+        "⚠️ DANGER — map.refresh launches a detached, bulk Workflowy-rewriting job whose write volume multiplies (one inserted symbol ≈ up to N sequential move calls). Over-use HAS CAUSED a full account-level write-lockout (403 WFB(3)). NEVER loop it, NEVER launch overlapping refreshes, and NEVER re-fire because the cache still looks stale — poll system.job.status instead (a stale cache is NOT a failed refresh). Prefer ONE whole-repository refresh over many per-file refreshes; non-overlapping repositories MAY run concurrently (all writes are globally paced account-wide), but you rarely need to.",
         handle_grammar=(
             "source_handle = mapped source symbol | mapped-node UUID (operation-specific); "
             "node_handle = exact UUID | unique UUID prefix | [ap:CORE]"
@@ -28370,7 +28191,7 @@ def build_beacon_registry() -> OperationRegistry:
             },
             returns={
                 "description": (
-                    "Standardized disk-only acknowledgement. The server resolves node_handle, performs one live structured Workflowy read, decodes the note exactly once to semantic bytes, and routes the exact live name/note to the disk writer with auto-refresh and cache patching disabled. "
+                    "Standardized disk-only acknowledgement. The server resolves node_handle, performs one live structured Workflowy read, decodes the note exactly once to semantic bytes, and routes the exact live name/note to the disk-only writer. "
                     "Unlike the legacy auto-refreshing tool, this operation does not reconcile Workflowy; run beacon.map.refresh or F12+1 afterward to update visuals and metadata."
                 )
             },
@@ -28389,7 +28210,7 @@ def build_beacon_registry() -> OperationRegistry:
         OperationSpec(
             family="beacon",
             verb="map.refresh",
-            summary="Launch an authoritative disk-to-Workflowy Cartographer FILE/FOLDER refresh.",
+            summary="Launch a high-blast-radius authoritative disk-to-Workflowy Cartographer FILE/FOLDER refresh; never loop or overlap it.",
             side_effects=("workflowy_mutation", "disk_mutation", "local_state_mutation"),
             async_mode="always",
             params_schema={
@@ -28403,8 +28224,11 @@ def build_beacon_registry() -> OperationRegistry:
             },
             returns={
                 "description": (
-                    "Normalized job record. map.refresh normally treats disk as authoritative and reconciles Workflowy from it. "
-                    "It may rewrite a Markdown source only when repairing illegal C0 control characters that would otherwise corrupt parser line mapping; ordinary refreshes do not modify source bytes. "
+                    "Normalized detached job record. map.refresh is a bulk Workflowy rewrite: one inserted symbol can require up to N sequential move calls. "
+                    "NEVER loop it, NEVER launch overlapping refreshes, and NEVER re-fire because the cache still looks stale; poll system.job.status or the widget, and cancel with system.job.cancel. A stale cache is not a failed refresh. Prefer one whole-repository refresh over many per-file jobs; non-overlapping repositories may run concurrently but rarely need to. "
+                    "The governance contract is one active job per overlapping disk/Workflowy region, a 60-second cooldown with retry_after, account-wide write pacing, and an account write-block circuit breaker; admission refusals explain the conflict and recovery action. "
+                    "map.refresh normally treats disk as authoritative and reconciles Workflowy from it. "
+                    "Phase 0 makes Markdown parsing read-only; persistent C0 repair moves to an explicit claimed mutation in Phase C. "
                     "Unpersisted Workflowy-side edits under the mapped subtree are overwritten."
                 )
             },

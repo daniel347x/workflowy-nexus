@@ -1,5 +1,9 @@
 """Error response models and exception classes."""
 
+from datetime import timezone
+from email.utils import parsedate_to_datetime
+import math
+import time
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -79,15 +83,71 @@ class ValidationError(WorkFlowyError):
         super().__init__(message, "VALIDATION_ERROR", details)
 
 
+# @beacon[
+#   id=carto-safety@parse-retry-after,
+#   slice_labels=ra-carto-jobs,nexus-core-v1,
+#   kind=ast,
+#   comment=Single strict Retry-After grammar authority for delta-seconds and HTTP-date forms; malformed or missing input returns the caller-supplied conservative fallback with diagnostics.,
+# ]
+def parse_retry_after_header(
+    raw_header: str | None,
+    now_epoch: float | None = None,
+    *,
+    fallback_seconds: float = 60.0,
+) -> dict[str, Any]:
+    """Parse Retry-After without throwing, preserving zero as a valid delay."""
+
+    raw = "" if raw_header is None else str(raw_header).strip()
+    now = time.time() if now_epoch is None else float(now_epoch)
+    fallback = max(0.0, float(fallback_seconds))
+
+    if raw:
+        try:
+            delay = float(raw)
+        except (TypeError, ValueError):
+            delay = math.nan
+        else:
+            if math.isfinite(delay) and delay >= 0:
+                return {
+                    "delay_seconds": delay,
+                    "used_fallback": False,
+                    "diagnostic": "delta_seconds",
+                }
+
+        try:
+            parsed = parsedate_to_datetime(raw)
+            if parsed is None:
+                raise ValueError("HTTP-date parser returned no value")
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            delay = max(0.0, parsed.timestamp() - now)
+            if math.isfinite(delay):
+                return {
+                    "delay_seconds": delay,
+                    "used_fallback": False,
+                    "diagnostic": "http_date",
+                }
+        except (TypeError, ValueError, OverflowError):
+            pass
+
+    reason = "missing_or_blank" if not raw else "malformed_negative_or_non_finite"
+    return {
+        "delay_seconds": fallback,
+        "used_fallback": True,
+        "diagnostic": reason,
+    }
+
+
 class RateLimitError(WorkFlowyError):
     """Raised when API rate limit is exceeded."""
 
-    def __init__(self, retry_after: int | None = None):
-        """Initialize rate limit error."""
+    def __init__(self, retry_after: float | None = None):
+        """Initialize rate limit error and expose the parsed delay to retry loops."""
         message = "Rate limit exceeded"
-        details = {}
-        if retry_after:
-            message += f". Retry after {retry_after} seconds"
+        details: dict[str, Any] = {}
+        self.retry_after = retry_after
+        if retry_after is not None:
+            message += f". Retry after {retry_after:g} seconds"
             details["retry_after"] = retry_after
         super().__init__(message, "RATE_LIMIT_ERROR", details)
 

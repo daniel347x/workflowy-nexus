@@ -633,7 +633,7 @@ class _PipelineClient:
             self.cache_by_id, node_id, operation, mode, include_fingerprint=True
         )
 
-    async def commit_beacon_write_plan(self, *, plan, note, skip_auto_refresh):
+    async def commit_beacon_write_plan(self, *, plan, note):
         self.commit_calls.append(plan.node_id)
         if plan.node_id in self.commit_fail:
             return {

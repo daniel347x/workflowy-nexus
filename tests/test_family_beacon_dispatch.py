@@ -63,15 +63,21 @@ def test_beacon_registry_inventory_effects_errors_examples_and_registration():
             validate_params(spec, example["call"].get("params") or {})
 
     map_description = registry.describe_full("map.refresh")["returns"]["description"]
-    assert "illegal C0 control characters" in map_description
+    assert "bulk Workflowy rewrite" in map_description
+    assert "NEVER loop it" in map_description
+    assert "60-second cooldown" in map_description
+    assert "system.job.cancel" in map_description
+    assert "Phase 0 makes Markdown parsing read-only" in map_description
     assert "Unpersisted Workflowy-side edits" in map_description
+    assert "403 WFB(3)" in index["summary"]
+    assert "stale cache is NOT a failed refresh" in index["summary"]
     ensure_description = registry.describe_full("tags.ensure")["returns"]["description"]
     assert "zero Workflowy API mutations" in ensure_description
     assert "Vue template/style spans" in ensure_description
     assert "run F12+2 first" in ensure_description
     sync_description = registry.describe_full("sync_node")["returns"]["description"]
     assert "live structured Workflowy read" in sync_description
-    assert "auto-refresh and cache patching disabled" in sync_description
+    assert "disk-only writer" in sync_description
 
     tools = asyncio.run(server.mcp.list_tools())
     names = {tool.name for tool in tools}
@@ -416,10 +422,8 @@ def test_beacon_sync_node_uses_structured_live_read_and_exact_semantic_bytes(mon
         return node
 
     class Client:
-        async def update_beacon_from_node(
-            self, *, node_id, name, note, skip_auto_refresh=False
-        ):
-            writes.append((node_id, name, note, skip_auto_refresh))
+        async def update_beacon_from_node(self, *, node_id, name, note):
+            writes.append((node_id, name, note))
             return {
                 "success": True,
                 "operation": "updated_beacon",
@@ -435,7 +439,6 @@ def test_beacon_sync_node_uses_structured_live_read_and_exact_semantic_bytes(mon
             "UUID",
             "🔱 exact live name #topic",
             "<token> https://example.test",
-            True,
         )
     ]
     assert result["operation"] == "beacon.sync_node"

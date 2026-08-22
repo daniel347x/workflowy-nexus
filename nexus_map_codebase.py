@@ -2082,13 +2082,9 @@ def parse_markdown_structure(file_path: str) -> List[Dict[str, Any]]:
         with open(file_path, 'r', encoding='utf-8') as f:
             original_content_raw = f.read()
         original_content = _strip_disallowed_markdown_control_chars(original_content_raw)
-        if original_content != original_content_raw:
-            # F12+1 treats disk as source of truth, but illegal C0 controls are
-            # never legitimate Markdown source in Dan's workflow. Remove them
-            # from disk before parsing so downstream token maps and body-line
-            # extraction cannot be poisoned by VT/BEL/etc.
-            with open(file_path, 'w', encoding='utf-8') as f:
-                f.write(original_content)
+        # Parsing is a pure read. Illegal C0 controls are repaired only in the
+        # in-memory parse buffer; a claimed CARTO owner will gain an explicit
+        # atomic repair primitive in Phase C.
 
         # STEP 1.1: Detect YAML frontmatter and per-file IGNORE_MDFORMAT flag.
         # NOTE: this detection is preserved as suspenders, but mdformat is now

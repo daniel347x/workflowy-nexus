@@ -149,16 +149,26 @@ class AdaptiveRateLimiter(RateLimiter):
                 self.requests_per_second = new_rate
                 self.consecutive_successes = 0
 
-    def on_rate_limit(self, retry_after: int | None = None) -> None:
-        """Called when we hit a rate limit."""
+    def on_rate_limit(self, retry_after: float | None = None) -> None:
+        """Adapt the local token rate without adopting server defer state.
+
+        ``retry_after`` is intentionally ignored. Phase 0 severs this legacy
+        propagation because ``RateLimiter.acquire`` sleeps under its process-wide
+        lock; account-wide Retry-After authority belongs exclusively to the
+        cross-process write governor introduced in Phase B.
+        """
         self.consecutive_failures += 1
         self.consecutive_successes = 0
 
-        # Reduce rate on rate limit
+        # Reduce rate on rate limit. Keep this pre-existing adaptation exactly;
+        # only the dangerous retry-after sleep axis is retired.
         new_rate = max(self.requests_per_second * 0.5, self.min_rate)
         if new_rate != self.requests_per_second:
             logger.warning(f"Reducing rate limit to {new_rate:.1f} req/s")
             self.requests_per_second = new_rate
 
-        if retry_after:
-            self.set_retry_after(retry_after)
+        if retry_after is not None:
+            logger.warning(
+                "Ignoring Retry-After on AdaptiveRateLimiter; the local limiter "
+                "must never create a process-wide server-duration stall."
+            )
