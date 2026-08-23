@@ -3238,6 +3238,13 @@
   let uuidNavigatorHeaderMainEl = null;
   // Container for async CARTO_REFRESH job summaries (F12)
   let cartoJobsEl = null;
+  // Dedicated transient launch-feedback line (refusals/acks) inside cartoJobsEl.
+  // Kept as a distinct child div so the ~1Hz carto_list_jobs poll repaint never
+  // stomps it (handleCartoJobsResult re-inserts it at the top of each repaint).
+  let cartoLaunchFeedbackEl = null;
+  // Pending transient launch-feedback text, held in closure so the poll's
+  // repaint (which destroys child elements via textContent) can re-render it.
+  let _cartoLaunchFeedbackText = '';
   // Polling interval handle for CARTO job status
   let cartoJobsInterval = null;
   // Snapshot of the CARTO status line(s) currently displayed in the widget,
@@ -4771,11 +4778,32 @@
     return true;
   }
 
+  // Re-insert the transient launch-feedback line as the first child of
+  // cartoJobsEl. The poll clears the container via textContent (which DESTROYS
+  // child elements), so after a repaint we must re-create the div if it was
+  // torn down; the handler holds the pending text in closure state so the
+  // message survives the ~1Hz repaint cycle.
+  function _ensureCartoLaunchFeedbackLine() {
+    if (!cartoJobsEl) return;
+    if (cartoLaunchFeedbackEl && cartoLaunchFeedbackEl.parentNode === cartoJobsEl) {
+      return; // already in place
+    }
+    const el = document.createElement('div');
+    el.id = 'glimpse-carto-launch-feedback';
+    el.style.color = '#f0c36d';
+    el.style.fontSize = '10px';
+    el.style.marginBottom = '2px';
+    el.textContent = _cartoLaunchFeedbackText || '';
+    el.style.display = _cartoLaunchFeedbackText ? 'block' : 'none';
+    cartoJobsEl.insertBefore(el, cartoJobsEl.firstChild);
+    cartoLaunchFeedbackEl = el;
+  }
+
   // @beacon[
   //   id=carto-launch-feedback@handleCartoLaunchResult,
   //   slice_labels=f9-f12-handlers,ra-carto-jobs,nexus--glimpse-extension,ra-websocket,
   //   kind=ast,
-  //   comment=Shared refusal/ack feedback for the four single-shot CARTO launch results (F12+1 file/folder, F12+3 single, F12+4/+5). Surfaces governance outcomes that otherwise appear to do nothing: cooldown_active (with retry_after), overlap_conflict (with conflicting job id), dedupe reuse, governance_state_unclassifiable, launch_preflight_failed, and success acks. Transient: fades the status line after ~8s; does NOT create a persistent job row.
+  //   comment=Shared refusal/ack feedback for the four single-shot CARTO launch results (F12+1 file/folder, F12+3 single, F12+4/+5). Surfaces governance outcomes that otherwise appear to do nothing: cooldown_active (with retry_after), overlap_conflict (with conflicting job id), dedupe reuse, governance_state_unclassifiable, launch_preflight_failed, and success acks. Writes a DEDICATED child line at the top of cartoJobsEl (not textContent, which the ~1Hz poll repaint would stomp); the poll re-inserts the line each repaint so the message survives. Transient: fades after ~8s; never fabricates a persistent job row.
   // ]
   function handleCartoLaunchResult(message) {
     if (!message) return;
@@ -4817,13 +4845,21 @@
       text = `Refused: ${err || 'Unknown error'}.`;
     }
 
-    cartoJobsEl.textContent = text;
-    cartoJobsEl.style.color = '#f0c36d'; // protection-positive amber
+    // Store the pending text so the poll's repaint can re-render the line.
+    _cartoLaunchFeedbackText = text;
+    _ensureCartoLaunchFeedbackLine();
+    if (cartoLaunchFeedbackEl) {
+      cartoLaunchFeedbackEl.textContent = text;
+      cartoLaunchFeedbackEl.style.display = 'block';
+    }
     clearTimeout(cartoJobsEl._launchFeedbackTimer);
     cartoJobsEl._launchFeedbackTimer = setTimeout(() => {
       try {
-        cartoJobsEl.style.color = '#ccc';
-        cartoJobsEl.textContent = 'No active CARTO jobs.';
+        _cartoLaunchFeedbackText = '';
+        if (cartoLaunchFeedbackEl) {
+          cartoLaunchFeedbackEl.textContent = '';
+          cartoLaunchFeedbackEl.style.display = 'none';
+        }
       } catch (e) { /* best-effort */ }
     }, 8000);
   }
@@ -4840,7 +4876,12 @@
     if (!message) return;
     if (!message.success) {
       if (cartoJobsEl) {
-        cartoJobsEl.textContent = `Bulk F12+3 failed: ${message.error || 'Unknown error'}`;
+        _cartoLaunchFeedbackText = `Bulk F12+3 failed: ${message.error || 'Unknown error'}`;
+        _ensureCartoLaunchFeedbackLine();
+        if (cartoLaunchFeedbackEl) {
+          cartoLaunchFeedbackEl.textContent = _cartoLaunchFeedbackText;
+          cartoLaunchFeedbackEl.style.display = 'block';
+        }
       }
       return;
     }
@@ -4856,10 +4897,17 @@
       ? ` retry in ${Math.ceil(Number(firstErr.retry_after))}s` : '';
     const errs = firstErr ? ` (${message.errors.length} error(s)${errKind}${errRetry})` : '';
     if (cartoJobsEl) {
+      let _txt;
       if (n === 0) {
-        cartoJobsEl.textContent = 'Bulk F12+3: no Markdown FILE nodes found under this node.';
+        _txt = 'Bulk F12+3: no Markdown FILE nodes found under this node.';
       } else {
-        cartoJobsEl.textContent = `Bulk F12+3: launched ${launched}/${n} F12+3 job(s)${errs}.`;
+        _txt = `Bulk F12+3: launched ${launched}/${n} F12+3 job(s)${errs}.`;
+      }
+      _cartoLaunchFeedbackText = _txt;
+      _ensureCartoLaunchFeedbackLine();
+      if (cartoLaunchFeedbackEl) {
+        cartoLaunchFeedbackEl.textContent = _txt;
+        cartoLaunchFeedbackEl.style.display = 'block';
       }
     }
   }
@@ -4876,7 +4924,12 @@
     if (!message) return;
     if (!message.success) {
       if (cartoJobsEl) {
-        cartoJobsEl.textContent = `Bulk F12+4 failed: ${message.error || 'Unknown error'}`;
+        _cartoLaunchFeedbackText = `Bulk F12+4 failed: ${message.error || 'Unknown error'}`;
+        _ensureCartoLaunchFeedbackLine();
+        if (cartoLaunchFeedbackEl) {
+          cartoLaunchFeedbackEl.textContent = _cartoLaunchFeedbackText;
+          cartoLaunchFeedbackEl.style.display = 'block';
+        }
       }
       return;
     }
@@ -4889,10 +4942,17 @@
       ? ` retry in ${Math.ceil(Number(firstErr.retry_after))}s` : '';
     const errs = firstErr ? ` (${message.errors.length} error(s)${errKind}${errRetry})` : '';
     if (cartoJobsEl) {
+      let _txt;
       if (n === 0) {
-        cartoJobsEl.textContent = 'Bulk F12+4: no qualifying Markdown leaves found under this node.';
+        _txt = 'Bulk F12+4: no qualifying Markdown leaves found under this node.';
       } else {
-        cartoJobsEl.textContent = `Bulk F12+4: launched ${launched}/${n} F12+1 job(s)${errs}.`;
+        _txt = `Bulk F12+4: launched ${launched}/${n} F12+1 job(s)${errs}.`;
+      }
+      _cartoLaunchFeedbackText = _txt;
+      _ensureCartoLaunchFeedbackLine();
+      if (cartoLaunchFeedbackEl) {
+        cartoLaunchFeedbackEl.textContent = _txt;
+        cartoLaunchFeedbackEl.style.display = 'block';
       }
     }
   }
@@ -7610,6 +7670,7 @@
 
     if (active.length === 0) {
       cartoJobsEl.textContent = 'No active CARTO jobs.';
+      _ensureCartoLaunchFeedbackLine();
       lastRenderedCartoStatusLines = ['No active CARTO jobs.'];
       // Clear a stale bulk-apply acknowledgment left in the separate output
       // line. handleBulkApplyVisibleResult writes 'Bulk apply queued: <id>' to
@@ -7629,6 +7690,9 @@
     }
 
     cartoJobsEl.textContent = '';
+    // Re-insert the transient launch-feedback line at the top so it survives
+    // this repaint (the poll clears the container every second).
+    _ensureCartoLaunchFeedbackLine();
     // Reset the copyable snapshot; we re-accumulate one line per active job as
     // we build each row below (from the SAME composed text shown on screen).
     lastRenderedCartoStatusLines = [];
