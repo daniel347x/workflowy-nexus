@@ -43,6 +43,7 @@ def test_beacon_registry_inventory_effects_errors_examples_and_registration():
         "beacon_write_failed",
         "map_target_invalid",
         "job_launch_failed",
+        "governance_cleanup_required",
     }
     assert expected_domain.issubset(set(registry.error_codes()))
     index = registry.describe_index()
@@ -604,6 +605,27 @@ def test_beacon_map_refresh_launch_failure_and_undeclared_error_guard(monkeypatc
         dispatch_operation(registry, "map.refresh", {"node_handle": "FILE", "mode": "file"})
     )
     assert result["error"]["code"] == "job_launch_failed"
+
+    cleanup_payload = {
+        "success": False,
+        "error_kind": "governance_cleanup_required",
+        "error": "claim cleanup remains blocked",
+        "blocking_artifacts": ["claim.lock.json"],
+        "primary_error": "initial job JSON write failed",
+        "root_uuid": "FILE",
+        "mode": "file",
+    }
+
+    async def cleanup_required(**_kwargs):
+        return dict(cleanup_payload)
+
+    monkeypatch.setattr(server, "_start_carto_refresh_job", cleanup_required)
+    cleanup_result = asyncio.run(
+        dispatch_operation(registry, "map.refresh", {"node_handle": "FILE", "mode": "file"})
+    )
+    assert cleanup_result["success"] is False
+    assert cleanup_result["error"]["code"] == "governance_cleanup_required"
+    assert cleanup_result["error"]["extra"] == cleanup_payload
 
     spec = registry.resolve("snippet")
     try:

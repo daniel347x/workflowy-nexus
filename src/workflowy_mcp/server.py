@@ -9303,7 +9303,7 @@ def _carto_footprint_from_selection(
 #   id=carto-governance@server-refresh-wrapper,
 #   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-workflowy-cache,f9-f12-handlers,core-v1-keep,
 #   kind=ast,
-#   comment=Thin server compatibility wrapper over the dependency-light shared CARTO_REFRESH launch authority; supplies credentials, explicit snapshot freshness, and path/graph footprint resolution.,
+#   comment=Thin server compatibility wrapper over the dependency-light shared CARTO_REFRESH launch authority; supplies credentials, explicit snapshot freshness, and path/graph footprint resolution while preserving structured governance_cleanup_required launch failures unchanged.,
 # ]
 async def _start_carto_refresh_job(
     root_uuid: str,
@@ -27818,8 +27818,14 @@ async def _beacon_map_refresh_impl(node_handle: str, mode: str) -> dict[str, Any
 
     legacy = await _start_carto_refresh_job(root_uuid=resolved, mode=mode)
     if not isinstance(legacy, dict) or not legacy.get("success"):
+        error_kind = (
+            str(legacy.get("error_kind") or "job_launch_failed")
+            if isinstance(legacy, dict)
+            and legacy.get("error_kind") == "governance_cleanup_required"
+            else "job_launch_failed"
+        )
         raise _BeaconOperationError(
-            "job_launch_failed",
+            error_kind,
             str(
                 legacy.get("error")
                 if isinstance(legacy, dict)
@@ -28130,7 +28136,11 @@ def build_beacon_registry() -> OperationRegistry:
             related=("system.job.status", "system.job.cancel"),
             handler=_map_refresh,
             param_aliases={"root_uuid": "node_handle"},
-            domain_error_codes=("map_target_invalid", "job_launch_failed"),
+            domain_error_codes=(
+                "map_target_invalid",
+                "job_launch_failed",
+                "governance_cleanup_required",
+            ),
         )
     )
     return registry

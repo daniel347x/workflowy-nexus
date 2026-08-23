@@ -3787,11 +3787,32 @@ async def _spawn_governed_worker(
         }
 
 
+def _governance_cleanup_launch_result(
+    exc: GovernanceCleanupError,
+    *,
+    root_uuid: str,
+    mode: str,
+) -> dict[str, Any]:
+    """Preserve cleanup-required classification at the public launch boundary."""
+
+    result: dict[str, Any] = {
+        "success": False,
+        "error_kind": exc.code,
+        "error": str(exc),
+        "blocking_artifacts": list(exc.artifact_paths),
+        "root_uuid": str(root_uuid),
+        "mode": str(mode),
+    }
+    if exc.__cause__ is not None:
+        result["primary_error"] = str(exc.__cause__)
+    return result
+
+
 # @beacon[
 #   id=carto-governance@refresh-launch-authority,
 #   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-workflowy-cache,f9-f12-handlers,core-v1-keep,
 #   kind=ast,
-#   comment=Only CARTO_REFRESH detached-worker launch authority: exact negative gate, PRE/B0/INHERIT freshness, admission, prepared background task, structured launcher rollback with exact blocked-cleanup supervision, universal finalize, and launcher-to-worker handoff.,
+#   comment=Only CARTO_REFRESH detached-worker launch authority: exact negative gate, PRE/B0/INHERIT freshness, admission, prepared background task, structured launcher rollback with exact blocked-cleanup supervision, public governance_cleanup_required classification with blocking artifacts, universal finalize, and launcher-to-worker handoff.,
 # ]
 async def launch_carto_refresh_job(
     *,
@@ -3931,6 +3952,12 @@ async def launch_carto_refresh_job(
             )
         except AdmissionRefusal as exc:
             return exc.to_result()
+        except GovernanceCleanupError as exc:
+            return _governance_cleanup_launch_result(
+                exc,
+                root_uuid=root_uuid,
+                mode=mode,
+            )
         except BaseException as exc:
             if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
                 raise
@@ -3978,6 +4005,12 @@ async def launch_carto_refresh_job(
         )
     except AdmissionRefusal as exc:
         return exc.to_result()
+    except GovernanceCleanupError as exc:
+        return _governance_cleanup_launch_result(
+            exc,
+            root_uuid=root_uuid,
+            mode=mode,
+        )
     except BaseException as exc:
         if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
             raise
