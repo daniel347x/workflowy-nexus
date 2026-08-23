@@ -3013,6 +3013,20 @@
             })();
           } else if (request.action === 'bulk_generate_markdown_result') {
             handleBulkGenerateMarkdownResult(request);
+          } else if (request.action === 'refresh_file_node_result'
+              || request.action === 'refresh_folder_node_result'
+              || request.action === 'generate_markdown_file_result'
+              || request.action === 'materialize_markdown_file_result') {
+            // @beacon[
+            //   id=carto-launch-feedback@ws-result-branches,
+            //   slice_labels=f9-f12-handlers,ra-carto-jobs,nexus--glimpse-extension,ra-websocket,
+            //   kind=span,
+            //   comment=Dispatch the four single-shot CARTO launch result actions (F12+1 file/folder, F12+3 single, F12+4/+5) to the ONE shared refusal/ack handler. Before this branch these replies were dropped silently, so an overlap/cooldown refusal appeared to do nothing.
+            // ]
+            handleCartoLaunchResult(request);
+            // @beacon-close[
+            //   id=carto-launch-feedback@ws-result-branches,
+            // ]
           } else if (request.action === 'classify_bulk_materialize_result') {
             // F12+4 bulk eligibility verdict (the FIRST server-queried menu-
             // visibility decision). Resolve the pending popup promise keyed by
@@ -4758,6 +4772,63 @@
   }
 
   // @beacon[
+  //   id=carto-launch-feedback@handleCartoLaunchResult,
+  //   slice_labels=f9-f12-handlers,ra-carto-jobs,nexus--glimpse-extension,ra-websocket,
+  //   kind=ast,
+  //   comment=Shared refusal/ack feedback for the four single-shot CARTO launch results (F12+1 file/folder, F12+3 single, F12+4/+5). Surfaces governance outcomes that otherwise appear to do nothing: cooldown_active (with retry_after), overlap_conflict (with conflicting job id), dedupe reuse, governance_state_unclassifiable, launch_preflight_failed, and success acks. Transient: fades the status line after ~8s; does NOT create a persistent job row.
+  // ]
+  function handleCartoLaunchResult(message) {
+    if (!message) return;
+    if (!cartoJobsEl) return;
+    // Transient feedback ONLY. Never fabricate a persistent job row; admitted
+    // jobs continue to use the normal carto_list_jobs poll lifecycle.
+    let text = '';
+    const kind = String(message.error_kind || '');
+    const err = String(message.error || '');
+    const conflict = (message.conflict && typeof message.conflict === 'object') ? message.conflict : null;
+    const conflictJobId = conflict ? String(conflict.job_id || conflict.id || conflict.lease_id || '') : '';
+    const conflictPath = conflict && conflict.footprint && conflict.footprint.path
+      ? String(conflict.footprint.path)
+      : (conflict && conflict.path ? String(conflict.path) : '');
+
+    if (message.success === true) {
+      if (message.deduplicated) {
+        text = `Already running — reused job ${message.job_id || ''}.`;
+      } else {
+        text = `Launched ${message.mode || 'job'} ${message.job_id ? `(${message.job_id})` : ''}.`;
+      }
+    } else if (kind === 'cooldown_active') {
+      const retry = Number(message.retry_after);
+      const retryText = Number.isFinite(retry) ? `; retry in ${Math.ceil(retry)}s` : '';
+      text = `Refused: cooldown active${retryText}.`;
+    } else if (kind === 'overlap_conflict') {
+      const owner = conflictJobId ? ` by job ${conflictJobId}` : '';
+      const where = conflictPath ? ` (${conflictPath})` : '';
+      text = `Refused: overlap conflict${owner}${where}.`;
+    } else if (kind === 'governance_state_unclassifiable') {
+      const artifact = message.blocking_artifacts && message.blocking_artifacts.length
+        ? ` at ${message.blocking_artifacts[0]}` : '';
+      text = `Refused: governance state unclassifiable${artifact}.`;
+    } else if (kind === 'governance_cleanup_required') {
+      text = `Refused: governance cleanup required${err ? ` — ${err}` : ''}.`;
+    } else if (kind) {
+      text = `Refused (${kind}): ${err}`;
+    } else {
+      text = `Refused: ${err || 'Unknown error'}.`;
+    }
+
+    cartoJobsEl.textContent = text;
+    cartoJobsEl.style.color = '#f0c36d'; // protection-positive amber
+    clearTimeout(cartoJobsEl._launchFeedbackTimer);
+    cartoJobsEl._launchFeedbackTimer = setTimeout(() => {
+      try {
+        cartoJobsEl.style.color = '#ccc';
+        cartoJobsEl.textContent = 'No active CARTO jobs.';
+      } catch (e) { /* best-effort */ }
+    }, 8000);
+  }
+
+  // @beacon[
   //   id=glimpse-path@handleBulkGenerateMarkdownResult,
   //   role=function handleBulkGenerateMarkdownResult(message),
   //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-full,
@@ -4775,7 +4846,15 @@
     }
     const n = message.file_count || 0;
     const launched = message.launched || 0;
-    const errs = (message.errors && message.errors.length) ? ` (${message.errors.length} error(s))` : '';
+    // Surface the first per-file refusal dialect (cooldown_active /
+    // overlap_conflict with retry_after) so bulk launches don't appear to do
+    // nothing when governance refuses individual children.
+    const firstErr = (Array.isArray(message.errors) && message.errors.length)
+      ? message.errors[0] : null;
+    const errKind = firstErr && firstErr.error_kind ? ` [${firstErr.error_kind}]` : '';
+    const errRetry = firstErr && Number.isFinite(Number(firstErr.retry_after))
+      ? ` retry in ${Math.ceil(Number(firstErr.retry_after))}s` : '';
+    const errs = firstErr ? ` (${message.errors.length} error(s)${errKind}${errRetry})` : '';
     if (cartoJobsEl) {
       if (n === 0) {
         cartoJobsEl.textContent = 'Bulk F12+3: no Markdown FILE nodes found under this node.';
@@ -4803,7 +4882,12 @@
     }
     const n = message.leaf_count || 0;
     const launched = message.launched || 0;
-    const errs = (message.errors && message.errors.length) ? ` (${message.errors.length} error(s))` : '';
+    const firstErr = (Array.isArray(message.errors) && message.errors.length)
+      ? message.errors[0] : null;
+    const errKind = firstErr && firstErr.error_kind ? ` [${firstErr.error_kind}]` : '';
+    const errRetry = firstErr && Number.isFinite(Number(firstErr.retry_after))
+      ? ` retry in ${Math.ceil(Number(firstErr.retry_after))}s` : '';
+    const errs = firstErr ? ` (${message.errors.length} error(s)${errKind}${errRetry})` : '';
     if (cartoJobsEl) {
       if (n === 0) {
         cartoJobsEl.textContent = 'Bulk F12+4: no qualifying Markdown leaves found under this node.';

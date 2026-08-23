@@ -4250,7 +4250,19 @@ async def _handle_bulk_generate_markdown(data: dict[str, Any], websocket) -> Non
                 launched += 1
             else:
                 entry["launch_error"] = async_result.get("error")
-                errors.append({"id": fid, "error": async_result.get("error")})
+                # Preserve the governance refusal dialect (error_kind +
+                # retry_after) so the bulk feedback can surface protection-
+                # positive wording instead of a bare error string.
+                if async_result.get("error_kind"):
+                    entry["error_kind"] = async_result.get("error_kind")
+                if async_result.get("retry_after") is not None:
+                    entry["retry_after"] = async_result.get("retry_after")
+                err_entry = {"id": fid, "error": async_result.get("error")}
+                if async_result.get("error_kind"):
+                    err_entry["error_kind"] = async_result.get("error_kind")
+                if async_result.get("retry_after") is not None:
+                    err_entry["retry_after"] = async_result.get("retry_after")
+                errors.append(err_entry)
         results.append(entry)
 
     log_event(
