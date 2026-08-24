@@ -40,6 +40,24 @@ from workflowy_mcp.client.api_client_nexus import (  # noqa: E402
 # ---------------------------------------------------------------------------
 
 
+def test_compact_is_the_default_at_every_surface():
+    """Dan, 2026: compact is THE default everywhere (single-user system).
+
+    Locks the default flip at every level: the three impls default
+    ``detail='compact'`` (the consolidated registry handlers also default
+    compact, locked by the family dispatch suites), and the legacy
+    ``list_anchors`` / ``list_slice_groups`` delegates flip too.
+    """
+    import inspect as _inspect
+
+    for fn in (
+        srv._anchor_dock_list_impl,
+        srv._anchor_dock_peek_impl,
+        srv._slice_group_list_impl,
+    ):
+        assert _inspect.signature(fn).parameters["detail"].default == "compact"
+
+
 def test_normalize_inventory_view_detail_enum_and_budget_rules():
     assert srv._normalize_inventory_view("compact", None) == ("compact", 256, None)
     assert srv._normalize_inventory_view("full", 0) == ("full", 0, None)

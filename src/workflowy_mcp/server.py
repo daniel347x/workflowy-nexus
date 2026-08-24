@@ -21827,7 +21827,11 @@ def _resolve_slice_group_handle(groups: list[dict], supplied: str):
         "in its descendants -- in Workflowy top-to-bottom visual order. Also returns "
         "the configured global tag list. Does NO selection filtering (the skill owns "
         "tag-selection policy). Reads the live anchor tag list from the target "
-        "Workflowy tab; fails loudly if no tab is reachable."
+        "Workflowy tab; fails loudly if no tab is reachable. COMPACT DEFAULT "
+        "(2026): detail omitted/'compact' returns ONE raw-text inventory string "
+        "instead (8-char resolver-compatible [prefix] column, Dock-ancestry "
+        "indents, Ⓛ local markers); pass detail='full' for the structured "
+        "payload described here."
     ),
 )
 # @beacon[
@@ -21836,15 +21840,30 @@ def _resolve_slice_group_handle(groups: list[dict], supplied: str):
 #   kind=ast,
 #   comment=MCP tool wrapper: resolve live config from the target tab, then delegate to client.list_note_sessions (cache walk + nested-priority DFS). Exposed publicly as 'list_anchors' (anchor = the user-facing name for what the internals still call note_session).
 # ]
-async def list_anchors(target_tab: str | None = None) -> dict:
-    """Return all active anchors in Workflowy visual order.
+async def list_anchors(
+    target_tab: str | None = None,
+    detail: str | None = None,
+    max_chars: int | None = None,
+) -> Any:
+    """Return the Anchor Dock inventory -- compact raw text by default.
 
-    Args:
-        target_tab: Optional Workflowy tab alias/endpoint_id to read config
-            from when multiple tabs are connected (omit for the single-tab
-            case; the broker auto-selects).
+    ``detail`` omitted or ``'compact'`` returns the one raw-text inventory
+    string (the SAME serializer as consolidated ``anchor.dock.list``);
+    ``detail='full'`` returns the established structured payload
+    byte-for-byte (``_list_anchors_internal`` with all flags False).
     """
-    return await _list_anchors_internal(target_tab=target_tab)
+    view = (str(detail).strip() if detail is not None else "") or "compact"
+    if view == "full":
+        if max_chars is not None:
+            raise ValueError(
+                "list_anchors: max_chars is a compact-mode knob; omit it or "
+                "pass detail='compact'."
+            )
+        return await _list_anchors_internal(target_tab=target_tab)
+    # Invalid detail values raise loudly inside the impl (invalid_enum_value).
+    return await _anchor_dock_list_impl(
+        False, target_tab, detail=view, max_chars=max_chars
+    )
 
 
 # @beacon[
@@ -25339,16 +25358,19 @@ def _anchor_result_warnings(result: Any) -> tuple[Any, ...]:
 # ---------------------------------------------------------------------------
 # COMPACT INVENTORY VIEWS -- output-side progressive disclosure (2026).
 # The three INVENTORY operations (anchor.dock.list / anchor.dock.peek /
-# slice_group.list) gain detail='compact' as the CONSOLIDATED-registry
-# default: one raw-text inventory string instead of the full structured
-# dictionary (detail='full' is the explicit escape hatch, byte-for-byte the
-# established payload). These are inventory SERIALIZERS, not document
-# renderers: they never enter RenderProjectionSpec / Stage 1 / Stage 2 / the
-# Markdown composer, and they stay pure_read. Shared PURE interpretation
-# lives in _normalize_inventory_view (boundary knobs) plus the
-# api_client_nexus primitives (_short_handle_prefix / _middle_ellipsis) and
-# the f8_slice_policy nested-display builder; the three domain serializers
-# and their transports stay per-origin (Stage-0 doctrine).
+# slice_group.list) return one raw-text inventory string under
+# detail='compact' -- THE DEFAULT AT EVERY SURFACE: the consolidated registry
+# handlers, the impls, AND the legacy list_anchors / list_slice_groups
+# delegates (Dan, 2026: single-user system; the byte-compat guard for legacy
+# surfaces is deliberately waived). detail='full' is the explicit escape
+# hatch everywhere, byte-for-byte the established payloads. These are
+# inventory SERIALIZERS, not document renderers: they never enter
+# RenderProjectionSpec / Stage 1 / Stage 2 / the Markdown composer, and they
+# stay pure_read. Shared PURE interpretation lives in
+# _normalize_inventory_view (boundary knobs) plus the api_client_nexus
+# primitives (_short_handle_prefix / _middle_ellipsis) and the
+# f8_slice_policy nested-display builder; the three domain serializers and
+# their transports stay per-origin (Stage-0 doctrine).
 # ---------------------------------------------------------------------------
 
 
@@ -25537,23 +25559,24 @@ def _render_slice_group_inventory_raw_text(
 #   role=⚡ _anchor_dock_list_impl(include_local, target_tab, detail, max_chars),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
 #   kind=ast,
-#   comment=Anchor Dock inventory front. detail='full' (the impl-level default) returns the established structured payload byte-for-byte; detail='compact' (the consolidated registry default) returns ONE raw-text inventory string from the SAME single acquisition -- one _list_anchors_internal(tree_view=True) call, serialized by the ONE shared _render_anchor_tree_raw_text compact mode. An inventory serializer, never a document render: no RenderProjectionSpec, no Stage 1/2, no composer.,
+#   comment=Anchor Dock inventory front. detail='compact' (THE default everywhere -- consolidated registry, impl, and the legacy list_anchors delegate) returns ONE raw-text inventory string from one _list_anchors_internal(tree_view=True) acquisition, serialized by the ONE shared _render_anchor_tree_raw_text compact mode; detail='full' is the explicit escape hatch returning the established structured payload byte-for-byte. An inventory serializer, never a document render: no RenderProjectionSpec, no Stage 1/2, no composer.,
 # ]
 async def _anchor_dock_list_impl(
     include_local: bool = False,
     target_tab: str | None = None,
     *,
-    detail: str = "full",
+    detail: str = "compact",
     max_chars: int | None = None,
 ) -> Any:
     """Return the configured Anchor Dock inventory in Workflowy visual order.
 
-    ``detail='full'`` (the impl-level default) returns the established
-    structured payload byte-for-byte. ``detail='compact'`` (the consolidated
-    registry default) returns one raw-text inventory string from the SAME
-    single acquisition path -- one ``_list_anchors_internal(tree_view=True)``
-    call, serialized by the ONE shared ``_render_anchor_tree_raw_text``
-    compact mode. This is an inventory serializer, never a document render.
+    ``detail='compact'`` (the default everywhere -- consolidated registry,
+    impl, and the legacy ``list_anchors`` delegate alike) returns one raw-text
+    inventory string from the SAME single acquisition path -- one
+    ``_list_anchors_internal(tree_view=True)`` call, serialized by the ONE
+    shared ``_render_anchor_tree_raw_text`` compact mode. ``detail='full'``
+    is the explicit escape hatch returning the established structured payload
+    byte-for-byte. This is an inventory serializer, never a document render.
     """
     detail, max_chars, view_error = _normalize_inventory_view(detail, max_chars)
     if view_error:
@@ -25946,13 +25969,13 @@ async def _anchor_dock_demote_impl(
 #   role=⚡ _anchor_dock_peek_impl(dock_handle, target_tab, detail, show_ids, show_counts, show_description, max_chars),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
 #   kind=ast,
-#   comment=Anchor Dock direct-child inventory front. Builds the priority-ordered row set ONCE (one config read + one cache map -- exactly the established acquisition path); detail='full' (the impl-level default) returns the established structured payload byte-for-byte, detail='compact' (the consolidated registry default) passes the semantic rows + the already-loaded root to the pure _render_dock_peek_raw_text serializer (AP-ID separation via the ONE _split_leading_ap_handle, never a new regex).,
+#   comment=Anchor Dock direct-child inventory front. Builds the priority-ordered row set ONCE (one config read + one cache map -- exactly the established acquisition path); detail='compact' (THE default everywhere) passes the semantic rows + the already-loaded root to the pure _render_dock_peek_raw_text serializer (AP-ID separation via the ONE _split_leading_ap_handle, never a new regex); detail='full' is the explicit escape hatch returning the established structured payload byte-for-byte.,
 # ]
 async def _anchor_dock_peek_impl(
     dock_handle: str,
     target_tab: str | None = None,
     *,
-    detail: str = "full",
+    detail: str = "compact",
     show_ids: bool = False,
     show_counts: bool = True,
     show_description: bool = True,
@@ -25960,10 +25983,10 @@ async def _anchor_dock_peek_impl(
 ) -> Any:
     """Return the direct-child inventory of one Dock; child Docks are signposts.
 
-    ``detail='full'`` (the impl-level default) returns the established
-    structured payload byte-for-byte. ``detail='compact'`` (the consolidated
-    registry default) returns one raw-text outline from the SAME single
-    config read + cache map + row build.
+    ``detail='compact'`` (the default everywhere) returns one raw-text
+    outline from the SAME single config read + cache map + row build as the
+    full path. ``detail='full'`` is the explicit escape hatch returning the
+    established structured payload byte-for-byte.
     """
     detail, max_chars, view_error = _normalize_inventory_view(detail, max_chars)
     if view_error:
@@ -29932,30 +29955,6 @@ def _find_groups_by_name(groups: list[dict], name: str) -> list[dict]:
     return [g for g in groups if str(g.get("name") or "").strip().lower() == want]
 
 
-@_legacy_tool(
-    name="list_slice_groups",
-    description=(
-        "List all F8 SLICE GROUPS with full detail. A slice group is a named, "
-        "id-keyed set of tag PREFIXES that F8 (and the forthcoming no-DOM "
-        "server-side GLIMPSE-slice projector) expand. Returns, for every group: "
-        "id (stable opaque UUID - the safe handle), name (the FULL stored "
-        "name, pipe-delimited category path + trailing [n] order index "
-        "included), short_name (the semantic name: final pipe segment, [n] "
-        "index stripped), name_segments, order_index, is_expander, "
-        "description, tags "
-        "(the group's slice-tag prefixes, '#'-less base form), root_uuid (the "
-        "node that scopes the server-side slice projection; may be empty), and "
-        "active (whether it is the currently-active F8 group). Also returns "
-        "active_group_id and the live postfix config. Reads live config from "
-        "the target Workflowy tab; fails loudly if no tab is reachable."
-    ),
-)
-# @beacon[
-#   id=slice-groups@tool_list_slice_groups,
-#   slice_labels=f8-expand,nexus--config,ra-websocket,core-v1-keep,
-#   kind=ast,
-#   comment=MCP tool: read live slice-group config from the target tab and return every group's {id,name,short_name,name_segments,order_index,is_expander,description,tags,root_uuid,active} + active_group_id + postfixes. The list complement to get/create/update.
-# ]
 async def _slice_group_list_core(target_tab: str | None = None) -> dict:
     """Return every F8 slice group with full detail.
 
@@ -29981,18 +29980,19 @@ async def _slice_group_list_core(target_tab: str | None = None) -> dict:
 async def _slice_group_list_impl(
     target_tab: str | None = None,
     *,
-    detail: str = "full",
+    detail: str = "compact",
     show_tags: bool = True,
     max_chars: int | None = None,
 ) -> Any:
     """Internal consolidated entry for slice_group.list.
 
-    ``detail='full'`` (the impl-level default) delegates to the established
-    legacy core byte-for-byte. ``detail='compact'`` (the consolidated
-    registry default) returns one raw-text nested outline from the SAME
-    single config read + the ONE public row projection, serialized by the
-    pure ``_render_slice_group_inventory_raw_text`` over the Python twin of
-    the client's nested-display builder.
+    ``detail='compact'`` (the default everywhere -- consolidated registry,
+    impl, and the legacy ``list_slice_groups`` delegate alike) returns one
+    raw-text nested outline from the SAME single config read + the ONE public
+    row projection, serialized by the pure
+    ``_render_slice_group_inventory_raw_text`` over the Python twin of the
+    client's nested-display builder. ``detail='full'`` is the explicit escape
+    hatch delegating to the established legacy core byte-for-byte.
     """
     detail, max_chars, view_error = _normalize_inventory_view(detail, max_chars)
     if view_error:
@@ -30014,10 +30014,46 @@ async def _slice_group_list_impl(
     )
 
 
-async def list_slice_groups(target_tab: str | None = None) -> dict:
-    """Legacy delegate: always the FULL structured payload (byte-compatible)."""
+@_legacy_tool(
+    name="list_slice_groups",
+    description=(
+        "List all F8 SLICE GROUPS. COMPACT DEFAULT (2026): detail "
+        "omitted/'compact' returns ONE raw-text nested outline (▾ categories "
+        "auto-vivified from the pipe-path name grammar, bare 8-hex "
+        "group-handle prefixes that resolve via group_handle, ✅ on the "
+        "active group, tag prefixes capped at four with '+N more'). Pass "
+        "detail='full' for the full structured payload: every group's {id "
+        "(stable opaque UUID - the safe handle), name (the FULL stored name, "
+        "pipe-delimited category path + trailing [n] order index included), "
+        "short_name, name_segments, order_index, is_expander, description, "
+        "tags ('#'-less base prefixes), root_uuid, active} + active_group_id "
+        "+ the live postfix config. Reads live config from the target "
+        "Workflowy tab; fails loudly if no tab is reachable."
+    ),
+)
+# @beacon[
+#   id=slice-groups@tool_list_slice_groups,
+#   slice_labels=f8-expand,nexus--config,ra-websocket,core-v1-keep,
+#   kind=ast,
+#   comment=MCP tool: read live slice-group config from the target tab and return the slice-group inventory. COMPACT DEFAULT (2026): detail omitted/'compact' returns one raw-text nested outline (▾ categories, bare 8-hex group prefixes, ✅ active, tag prefixes capped at four); detail='full' returns every group's full record + active_group_id + postfixes byte-for-byte.
+# ]
+async def list_slice_groups(
+    target_tab: str | None = None,
+    detail: str | None = None,
+    max_chars: int | None = None,
+) -> Any:
+    """Legacy slice-group inventory: compact raw text by default, full on request."""
 
-    return await _slice_group_list_core(target_tab)
+    view = (str(detail).strip() if detail is not None else "") or "compact"
+    if view == "full":
+        if max_chars is not None:
+            raise ValueError(
+                "list_slice_groups: max_chars is a compact-mode knob; omit it "
+                "or pass detail='compact'."
+            )
+        return await _slice_group_list_core(target_tab)
+    # Invalid detail values raise loudly inside the impl (invalid_enum_value).
+    return await _slice_group_list_impl(target_tab, detail=view, max_chars=max_chars)
 
 
 @_legacy_tool(

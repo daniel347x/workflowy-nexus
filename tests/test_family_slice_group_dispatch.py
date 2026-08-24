@@ -192,14 +192,25 @@ def test_slice_group_list_defaults_compact_and_full_escape_hatch(monkeypatch):
     assert bad_enum["error"]["code"] == "invalid_enum_value"
 
 
-def test_legacy_list_slice_groups_remains_structured(monkeypatch):
+def test_legacy_list_slice_groups_defaults_compact_with_full_escape(monkeypatch):
+    # Dan, 2026: compact is the default at EVERY surface -- the legacy
+    # delegate included (single-user system; byte-compat guard waived).
+    # detail='full' remains the byte-identical structured escape hatch.
     calls = []
 
     async def core(tab=None):
-        calls.append(tab)
+        calls.append(("core", tab))
         return {"success": True, "slice_groups": [{"id": "grp-x"}], "postfixes": {}}
 
+    async def impl(tab=None, **kwargs):
+        calls.append(("impl", tab, kwargs))
+        return "COMPACT TEXT"
+
     monkeypatch.setattr(server, "_slice_group_list_core", core)
-    result = asyncio.run(server.list_slice_groups("t"))
-    assert isinstance(result, dict) and result["slice_groups"][0]["id"] == "grp-x"
-    assert calls == ["t"]
+    monkeypatch.setattr(server, "_slice_group_list_impl", impl)
+
+    assert asyncio.run(server.list_slice_groups("t")) == "COMPACT TEXT"
+    assert calls[0] == ("impl", "t", {"detail": "compact", "max_chars": None})
+    full = asyncio.run(server.list_slice_groups("t", detail="full"))
+    assert isinstance(full, dict) and full["slice_groups"][0]["id"] == "grp-x"
+    assert calls[1] == ("core", "t")

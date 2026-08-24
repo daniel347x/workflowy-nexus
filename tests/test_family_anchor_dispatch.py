@@ -146,7 +146,7 @@ def test_dock_list_include_local_and_canonical_rows(monkeypatch):
         return {"success": True, "sessions": [{"id": "D", "name": "Dock", "is_local": True}]}
 
     monkeypatch.setattr(server, "_list_anchors_internal", listing)
-    result = asyncio.run(server._anchor_dock_list_impl(True, "tab"))
+    result = asyncio.run(server._anchor_dock_list_impl(True, "tab", detail="full"))
     assert seen[0]["show_local_anchors"] is True
     assert result["dock_count"] == 1
     assert result["docks"][0]["dock_handle"] == "D"
@@ -302,7 +302,7 @@ def test_peek_priority_shape_and_child_dock_signpost(monkeypatch):
             "AA": {"id": "AA", "name": "Grandchild", "parent_id": "A", "priority": 1},
         },
     )
-    result = asyncio.run(server._anchor_dock_peek_impl("D"))
+    result = asyncio.run(server._anchor_dock_peek_impl("D", detail="full"))
     assert [row["uuid"] for row in result["rows"]] == ["A", "B"]
     first = result["rows"][0]
     assert first == {
@@ -593,3 +593,23 @@ def test_compact_inventory_describe_documents_both_shapes():
     assert "show_ids" in peek_doc["params_schema"]["properties"]
     sg_doc = server.SLICE_GROUP_REGISTRY.describe_full("list")
     assert "show_tags" in sg_doc["params_schema"]["properties"]
+
+
+def test_legacy_list_anchors_defaults_compact_with_full_escape(monkeypatch):
+    # Dan, 2026: compact is the default at EVERY surface -- the legacy
+    # list_anchors delegate included (single-user system; byte-compat guard
+    # waived). detail='full' remains the byte-identical structured escape.
+    async def impl(include_local=False, target_tab=None, **kwargs):
+        return "ANCHOR INVENTORY TEXT"
+
+    async def internal(**kwargs):
+        return {"success": True, "sessions": []}
+
+    monkeypatch.setattr(server, "_anchor_dock_list_impl", impl)
+    monkeypatch.setattr(server, "_list_anchors_internal", internal)
+
+    assert asyncio.run(server.list_anchors()) == "ANCHOR INVENTORY TEXT"
+    full = asyncio.run(server.list_anchors(detail="full"))
+    assert full == {"success": True, "sessions": []}
+    with pytest.raises(ValueError, match="compact-mode knob"):
+        asyncio.run(server.list_anchors(detail="full", max_chars=10))
