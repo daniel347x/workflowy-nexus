@@ -58,6 +58,9 @@ from .client.api_client_nexus import (
     LeadingEmojiMutation,
     ProtectedNameViolation,
     _compose_protected_name,
+    _middle_ellipsis,
+    _render_anchor_tree_raw_text,
+    _short_handle_prefix,
     _split_leading_ap_handle,
 )
 from .carto_job_governance import (  # noqa: E402
@@ -144,6 +147,7 @@ from .f8_slice_policy import (
     parse_slice_policy_config,
     parse_slice_group_name,
     parse_search_string_to_base_prefixes,
+    build_slice_group_display_items,
     # MergeSliceGroups: the merge orchestrator references these directly
     # (audit fix: they were used but never imported -- every merge crashed
     # with NameError before reaching the mutation phase).
@@ -25332,18 +25336,252 @@ def _anchor_result_warnings(result: Any) -> tuple[Any, ...]:
     return tuple(items)
 
 
+# ---------------------------------------------------------------------------
+# COMPACT INVENTORY VIEWS -- output-side progressive disclosure (2026).
+# The three INVENTORY operations (anchor.dock.list / anchor.dock.peek /
+# slice_group.list) gain detail='compact' as the CONSOLIDATED-registry
+# default: one raw-text inventory string instead of the full structured
+# dictionary (detail='full' is the explicit escape hatch, byte-for-byte the
+# established payload). These are inventory SERIALIZERS, not document
+# renderers: they never enter RenderProjectionSpec / Stage 1 / Stage 2 / the
+# Markdown composer, and they stay pure_read. Shared PURE interpretation
+# lives in _normalize_inventory_view (boundary knobs) plus the
+# api_client_nexus primitives (_short_handle_prefix / _middle_ellipsis) and
+# the f8_slice_policy nested-display builder; the three domain serializers
+# and their transports stay per-origin (Stage-0 doctrine).
+# ---------------------------------------------------------------------------
+
+
+def _normalize_inventory_view(
+    detail: Any,
+    max_chars: Any,
+) -> tuple[str | None, int | None, tuple[str, str] | None]:
+    """Shared boundary normalizer for the compact-inventory view knobs.
+
+    Validates the two knobs every compact inventory operation carries:
+    ``detail`` (exact, case-sensitive ``'compact'``|``'full'`` -- the family
+    ``describe(detail=...)`` idiom) and ``max_chars`` (an integer ``>= 0``;
+    ``0`` disables truncation; ``None`` maps to the public default 256).
+    Returns ``(detail, max_chars, error)`` where ``error`` is ``None`` or a
+    ``(code, message)`` pair the caller wraps in its own family error type.
+    Deliberately NOT an orchestrator: each inventory operation keeps its own
+    transport/data path (Stage-0 doctrine -- share pure interpretation only).
+    """
+    if not isinstance(detail, str) or detail not in ("compact", "full"):
+        return None, None, (
+            "invalid_enum_value",
+            "detail must be 'compact' or 'full' (exact, case-sensitive).",
+        )
+    if max_chars is None:
+        return detail, 256, None
+    if isinstance(max_chars, bool) or (
+        not isinstance(max_chars, int)
+        and not (isinstance(max_chars, float) and max_chars.is_integer())
+    ):
+        return None, None, (
+            "invalid_parameter_type",
+            "max_chars must be an integer >= 0 (0 disables truncation).",
+        )
+    max_chars = int(max_chars)
+    if max_chars < 0:
+        return None, None, (
+            "invalid_parameter_combination",
+            "max_chars must be >= 0 (0 disables truncation).",
+        )
+    return detail, max_chars, None
+
+
 # @beacon[
-#   id=mcp-api@anchor-dock-list,
-#   role=⚡ _anchor_dock_list_impl(include_local, target_tab),
+#   id=mcp-api@render-dock-peek-raw-text,
+#   role=ƒ _render_dock_peek_raw_text(dock_name, root_note, rows, show_ids, show_counts, show_description, max_chars),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
 #   kind=ast,
+#   comment=Pure compact serializer for anchor.dock.peek: one raw-text outline of a Dock's direct children. The header carries the Dock name + child count + the id-mode teaching note and always ends detail='full' for JSON; an optional one-line description excerpt below the header is metadata-stripped via the established preview helper, whitespace-collapsed, and middle-ellipsised. The ID column holds [ap:CORE] when present (default) or the bare 8-char UUID prefix (show_ids=true); its width is computed from the widest displayed id string (AP cores are VARIABLE-length base36 -- no fixed-width assumptions), and the whole column + separator is omitted when no row carries an AP-ID. In AP mode the leading AP token is removed from the displayed name via the ONE _split_leading_ap_handle (decoration/title rejoined with ONE display space) so the handle appears exactly once; in UUID mode the name keeps its AP-ID. Suffixes: ' ▸N' child count (show_counts), ' ⚓' child Dock, ' Ⓛ' local child Dock. Pure; no I/O.,
+# ]
+def _render_dock_peek_raw_text(
+    *,
+    dock_name: str,
+    root_note: str,
+    rows: list[dict[str, Any]],
+    show_ids: bool = False,
+    show_counts: bool = True,
+    show_description: bool = True,
+    max_chars: int = 256,
+) -> str:
+    """Serialize one Dock's direct-child rows as the compact peek outline."""
+    count = len(rows)
+    child_noun = "child" if count == 1 else "children"
+    id_note = (
+        "8-char UUID prefixes · AP-IDs stay in the name"
+        if show_ids
+        else "AP-IDs shown when present · show_ids=true for UUIDs"
+    )
+    header = (
+        f"{_middle_ellipsis(dock_name, max_chars)} — {count} {child_noun} · "
+        f"{id_note} · detail='full' for JSON"
+    )
+    lines: list[str] = [header]
+    if show_description:
+        excerpt = WorkFlowyClient._strip_cartographer_metadata_from_note_for_preview(
+            str(root_note or "")
+        )
+        one_line = " ".join(str(excerpt).split())
+        if one_line:
+            lines.append(f"> {_middle_ellipsis(one_line, max_chars)}")
+    lines.append("")
+    if not rows:
+        lines.append("(no direct children)")
+        return "\n".join(lines)
+
+    id_strings: list[str] = []
+    names: list[str] = []
+    for row in rows:
+        name = str(row.get("name") or "")
+        if show_ids:
+            # The ID column carries the bare 8-char UUID prefix, so a leading
+            # [ap:CORE] stays inside the displayed name (both handles visible
+            # without a second column).
+            id_strings.append(_short_handle_prefix(row.get("uuid")))
+        else:
+            ap_id = str(row.get("ap_id") or "")
+            id_strings.append(ap_id)
+            if ap_id:
+                # The ID column shows the AP-ID; remove the leading AP token
+                # from the displayed name so the handle appears EXACTLY ONCE.
+                # Split via the ONE shared AP grammar; rejoin decoration and
+                # title with a single display space.
+                parts = _split_leading_ap_handle(name)
+                if parts.get("core"):
+                    regions = [
+                        region.strip()
+                        for region in (
+                            parts.get("decoration") or "",
+                            parts.get("title") or "",
+                        )
+                        if region and region.strip()
+                    ]
+                    name = " ".join(regions)
+        names.append(name)
+    width = max(len(value) for value in id_strings)
+    # Default mode with zero AP-IDs: omit the entirely-empty column AND its
+    # separator rather than emitting a page of ' | ' prefixes.
+    omit_column = not show_ids and width == 0
+    for row, id_str, name in zip(rows, id_strings, names):
+        suffix = ""
+        child_count = int(row.get("child_count") or 0)
+        if show_counts and child_count > 0:
+            suffix += f" ▸{child_count}"
+        if row.get("is_dock"):
+            suffix += " ⚓"
+        if row.get("is_local_dock"):
+            suffix += " Ⓛ"
+        name = _middle_ellipsis(name, max_chars)
+        if omit_column:
+            lines.append(f"{name}{suffix}")
+        else:
+            lines.append(f"{id_str.ljust(width)} | {name}{suffix}")
+    return "\n".join(lines)
+
+
+# @beacon[
+#   id=mcp-api@render-slice-group-inventory-raw-text,
+#   role=ƒ _render_slice_group_inventory_raw_text(records, show_tags, max_chars),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--config,
+#   kind=ast,
+#   comment=Pure compact serializer for slice_group.list: one raw-text nested outline of the persisted slice groups. Rows come from build_slice_group_display_items -- the exact Python twin of the client's buildNestedDisplayItems (auto-vivified synthetic categories, the lowest-indexed canonical expander owning descendants, duplicate expander rows marked ' ⚠ duplicate category', null-index-last case-insensitive ordering, every category expanded). Category rows are bare '▾ name' (organizational; no ID, and hidden category-group tags are never exposed); leaf rows are '[<bare 8-hex group prefix>] short-name — up to 4 #tags (+N more) ✅' (✅ on the active group only). The header counts every stored record and ends detail='full' for JSON. Pure; no I/O.,
+# ]
+def _render_slice_group_inventory_raw_text(
+    records: list[dict[str, Any]],
+    *,
+    show_tags: bool = True,
+    max_chars: int = 256,
+) -> str:
+    """Serialize persisted slice-group records as the compact nested outline."""
+    header = (
+        f"Slice Groups — {len(records)} · [xxxxxxxx] = bare 8-char "
+        "group-handle prefix ('grp-' elided) · short names resolve · "
+        "▾ = category · ✅ = active · detail='full' for JSON"
+    )
+    lines: list[str] = [header, ""]
+    rows = build_slice_group_display_items(records)
+    if not rows:
+        lines.append("(none)")
+        return "\n".join(lines)
+    for row in rows:
+        indent = "  " * int(row.get("depth") or 0)
+        if row["kind"] == "expander":
+            marker = " ⚠ duplicate category" if row.get("duplicate") else ""
+            lines.append(f"{indent}▾ {row['name']}{marker}")
+            continue
+        record = row.get("group") or {}
+        gid = _short_handle_prefix(record.get("id"), key_prefix="grp-")
+        name = _middle_ellipsis(row.get("name"), max_chars)
+        line = f"{indent}[{gid}] {name}"
+        if show_tags:
+            tags = [str(tag) for tag in (record.get("tags") or [])]
+            shown = tags[:4]
+            tag_text = " ".join(f"#{tag}" for tag in shown)
+            extra = len(tags) - len(shown)
+            if extra > 0:
+                tag_text += f" +{extra} more"
+            if tag_text:
+                line += f" — {tag_text}"
+        if record.get("active"):
+            line += " ✅"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+# @beacon[
+#   id=mcp-api@anchor-dock-list,
+#   role=⚡ _anchor_dock_list_impl(include_local, target_tab, detail, max_chars),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   kind=ast,
+#   comment=Anchor Dock inventory front. detail='full' (the impl-level default) returns the established structured payload byte-for-byte; detail='compact' (the consolidated registry default) returns ONE raw-text inventory string from the SAME single acquisition -- one _list_anchors_internal(tree_view=True) call, serialized by the ONE shared _render_anchor_tree_raw_text compact mode. An inventory serializer, never a document render: no RenderProjectionSpec, no Stage 1/2, no composer.,
 # ]
 async def _anchor_dock_list_impl(
     include_local: bool = False,
     target_tab: str | None = None,
-) -> dict:
-    """Return the configured Anchor Dock inventory in Workflowy visual order."""
+    *,
+    detail: str = "full",
+    max_chars: int | None = None,
+) -> Any:
+    """Return the configured Anchor Dock inventory in Workflowy visual order.
 
+    ``detail='full'`` (the impl-level default) returns the established
+    structured payload byte-for-byte. ``detail='compact'`` (the consolidated
+    registry default) returns one raw-text inventory string from the SAME
+    single acquisition path -- one ``_list_anchors_internal(tree_view=True)``
+    call, serialized by the ONE shared ``_render_anchor_tree_raw_text``
+    compact mode. This is an inventory serializer, never a document render.
+    """
+    detail, max_chars, view_error = _normalize_inventory_view(detail, max_chars)
+    if view_error:
+        code, message = view_error
+        raise _AnchorOperationError(code, message)
+    if detail == "compact":
+        result = await _list_anchors_internal(
+            target_tab=target_tab,
+            show_local_anchors=bool(include_local),
+            tree_view=True,
+            include_raw_text=False,
+        )
+        if not isinstance(result, dict) or not result.get("success"):
+            return result
+        session_count = int(result.get("session_count") or 0)
+        local_count = int(result.get("local_anchor_count") or 0)
+        # sessions hold the INCLUDED anchors only: global + (local when shown).
+        global_count = (
+            session_count - local_count if include_local else session_count
+        )
+        return _render_anchor_tree_raw_text(
+            result.get("anchor_tree"),
+            global_count=global_count,
+            local_count=local_count,
+            show_local=bool(include_local),
+            compact=True,
+            max_chars=max_chars,
+        )
     result = await _list_anchors_internal(
         target_tab=target_tab,
         show_local_anchors=bool(include_local),
@@ -25705,15 +25943,32 @@ async def _anchor_dock_demote_impl(
 
 # @beacon[
 #   id=mcp-api@anchor-dock-peek,
-#   role=⚡ _anchor_dock_peek_impl(dock_handle, target_tab),
+#   role=⚡ _anchor_dock_peek_impl(dock_handle, target_tab, detail, show_ids, show_counts, show_description, max_chars),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
 #   kind=ast,
+#   comment=Anchor Dock direct-child inventory front. Builds the priority-ordered row set ONCE (one config read + one cache map -- exactly the established acquisition path); detail='full' (the impl-level default) returns the established structured payload byte-for-byte, detail='compact' (the consolidated registry default) passes the semantic rows + the already-loaded root to the pure _render_dock_peek_raw_text serializer (AP-ID separation via the ONE _split_leading_ap_handle, never a new regex).,
 # ]
 async def _anchor_dock_peek_impl(
     dock_handle: str,
     target_tab: str | None = None,
-) -> dict:
-    """Return a compact direct-child inventory; child Docks are leaf signposts."""
+    *,
+    detail: str = "full",
+    show_ids: bool = False,
+    show_counts: bool = True,
+    show_description: bool = True,
+    max_chars: int | None = None,
+) -> Any:
+    """Return the direct-child inventory of one Dock; child Docks are signposts.
+
+    ``detail='full'`` (the impl-level default) returns the established
+    structured payload byte-for-byte. ``detail='compact'`` (the consolidated
+    registry default) returns one raw-text outline from the SAME single
+    config read + cache map + row build.
+    """
+    detail, max_chars, view_error = _normalize_inventory_view(detail, max_chars)
+    if view_error:
+        code, message = view_error
+        raise _AnchorOperationError(code, message)
 
     from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
 
@@ -25770,12 +26025,22 @@ async def _anchor_dock_peek_impl(
                 "child_count": child_count,
             }
         )
-    return {
-        "success": True,
-        "dock_handle": resolved,
-        "count": len(rows),
-        "rows": rows,
-    }
+    if detail == "full":
+        return {
+            "success": True,
+            "dock_handle": resolved,
+            "count": len(rows),
+            "rows": rows,
+        }
+    return _render_dock_peek_raw_text(
+        dock_name=_root_base,
+        root_note=str(root.get("note") or root.get("no") or ""),
+        rows=rows,
+        show_ids=bool(show_ids),
+        show_counts=bool(show_counts),
+        show_description=bool(show_description),
+        max_chars=max_chars,
+    )
 
 
 # @beacon[
@@ -26162,9 +26427,26 @@ def build_anchor_registry() -> OperationRegistry:
         )
 
     async def _list(params: dict[str, Any]) -> Any:
-        return await _anchor_dock_list_impl(
-            params.get("include_local", False), params.get("target_tab")
-        )
+        # Compact-inventory default flip: the consolidated surface defaults
+        # detail to 'compact'; 'full' is the explicit escape hatch.
+        detail = params.get("detail") or "compact"
+        if detail == "full" and params.get("max_chars") is not None:
+            return _error(
+                "dock.list",
+                _AnchorOperationError(
+                    "invalid_parameter_combination",
+                    "max_chars is a compact-mode knob; omit it or pass detail='compact'.",
+                ),
+            )
+        try:
+            return await _anchor_dock_list_impl(
+                params.get("include_local", False),
+                params.get("target_tab"),
+                detail=detail,
+                max_chars=params.get("max_chars"),
+            )
+        except _AnchorOperationError as exc:
+            return _error("dock.list", exc)
 
     async def _create(params: dict[str, Any]) -> dict:
         result = await _anchor_dock_create_impl(
@@ -26226,9 +26508,36 @@ def build_anchor_registry() -> OperationRegistry:
         )
 
     async def _peek(params: dict[str, Any]) -> Any:
-        return await _anchor_dock_peek_impl(
-            params["dock_handle"], params.get("target_tab")
-        )
+        # Compact-inventory default flip: the consolidated surface defaults
+        # detail to 'compact'; 'full' is the explicit escape hatch.
+        detail = params.get("detail") or "compact"
+        compact_only = [
+            key
+            for key in ("show_ids", "show_counts", "show_description")
+            if key in params
+        ]
+        if params.get("max_chars") is not None:
+            compact_only.append("max_chars")
+        if detail == "full" and compact_only:
+            return _error(
+                "dock.peek",
+                _AnchorOperationError(
+                    "invalid_parameter_combination",
+                    f"{', '.join(compact_only)} are compact-mode knobs; omit them or pass detail='compact'.",
+                ),
+            )
+        try:
+            return await _anchor_dock_peek_impl(
+                params["dock_handle"],
+                params.get("target_tab"),
+                detail=detail,
+                show_ids=params.get("show_ids", False),
+                show_counts=params.get("show_counts", True),
+                show_description=params.get("show_description", True),
+                max_chars=params.get("max_chars"),
+            )
+        except _AnchorOperationError as exc:
+            return _error("dock.peek", exc)
 
     async def _render(params: dict[str, Any]) -> Any:
         try:
@@ -26302,11 +26611,17 @@ def build_anchor_registry() -> OperationRegistry:
     specs = (
         OperationSpec(
             family="anchor", verb="dock.list",
-            summary="List Anchor Docks in Workflowy visual order.",
+            summary=(
+                "List Anchor Docks in Workflowy visual order. detail='compact' "
+                "(default) returns one raw-text inventory string: a "
+                "resolver-compatible 8-char [prefix] column (never indented), "
+                "names indented by Dock ancestry, Ⓛ marking local Docks. "
+                "detail='full' returns the established structured dictionary."
+            ),
             side_effects=("pure_read",), async_mode="never",
-            params_schema={"type":"object","properties":{"include_local":{"type":"boolean"},"target_tab":string_null},"additionalProperties":False},
-            returns={"description":"Structured Anchor Dock inventory."},
-            examples=({"call":{"verb":"dock.list","params":{"include_local":True}}},),
+            params_schema={"type":"object","properties":{"include_local":{"type":"boolean"},"detail":{"type":["string","null"],"enum":["compact","full",None],"description":"compact (default): one raw-text inventory string; full: the established structured dictionary."},"max_chars":{"type":["integer","null"],"description":"Compact-mode middle-ellipsis budget per displayed name (default 256; 0 disables truncation). Compact-only: rejected with detail='full'."},"target_tab":string_null},"additionalProperties":False},
+            returns={"description":"Raw-text inventory string (detail='compact', the default) or the established structured Anchor Dock inventory dictionary (detail='full')."},
+            examples=({"call":{"verb":"dock.list","params":{}}},{"call":{"verb":"dock.list","params":{"detail":"full","include_local":True}}},),
             related=("anchor.dock.peek",), handler=_list,
         ),
         OperationSpec(
@@ -26351,11 +26666,19 @@ def build_anchor_registry() -> OperationRegistry:
         ),
         OperationSpec(
             family="anchor", verb="dock.peek",
-            summary="Inspect direct Dock children as a compact structured inventory.",
+            summary=(
+                "Inspect direct Dock children as a compact inventory; child "
+                "Docks are ⚓ leaf signposts. detail='compact' (default) "
+                "returns one raw-text outline: an [ap:CORE] ID column when "
+                "present (show_ids=true switches it to bare 8-char UUID "
+                "prefixes and keeps AP-IDs inside the names), ▸N child "
+                "counts, and the Dock's one-line description excerpt. "
+                "detail='full' returns the established structured rows."
+            ),
             side_effects=("pure_read",), async_mode="never",
-            params_schema={"type":"object","properties":{"dock_handle":handle,"target_tab":string_null},"required":["dock_handle"],"additionalProperties":False},
-            returns={"description":"Priority-ordered direct-child rows; child Docks are signposts."},
-            examples=({"call":{"verb":"dock.peek","params":{"dock_handle":"UUID"}}},),
+            params_schema={"type":"object","properties":{"dock_handle":handle,"detail":{"type":["string","null"],"enum":["compact","full",None],"description":"compact (default): one raw-text inventory string; full: the established structured payload."},"show_ids":{"type":"boolean","description":"Compact-mode: the ID column carries bare 8-char UUID prefixes instead of [ap:CORE] handles (AP-IDs stay inside the names)."},"show_counts":{"type":"boolean","description":"Compact-mode: append ▸N direct-child counts (default true)."},"show_description":{"type":"boolean","description":"Compact-mode: show the Dock's one-line description excerpt (default true)."},"max_chars":{"type":["integer","null"],"description":"Compact-mode middle-ellipsis budget per displayed name/description (default 256; 0 disables). Compact-only: rejected with detail='full'."},"target_tab":string_null},"required":["dock_handle"],"additionalProperties":False},
+            returns={"description":"Raw-text inventory outline (detail='compact', the default) or the established priority-ordered direct-child payload (detail='full')."},
+            examples=({"call":{"verb":"dock.peek","params":{"dock_handle":"UUID"}}},{"call":{"verb":"dock.peek","params":{"dock_handle":"UUID","detail":"full"}}},),
             related=("anchor.dock.render",), handler=_peek,
         ),
         OperationSpec(
@@ -26975,7 +27298,30 @@ def build_slice_group_registry() -> OperationRegistry:
     )
 
     async def _list(params: dict[str, Any]) -> Any:
-        return await _slice_group_list_impl(params.get("target_tab"))
+        # Compact-inventory default flip: the consolidated surface defaults
+        # detail to 'compact'; 'full' is the explicit escape hatch.
+        detail = params.get("detail") or "compact"
+        compact_only = ["show_tags"] if "show_tags" in params else []
+        if params.get("max_chars") is not None:
+            compact_only.append("max_chars")
+        if detail == "full" and compact_only:
+            return _s07_error_result(
+                registry,
+                "list",
+                _S07OperationError(
+                    "invalid_parameter_combination",
+                    f"{', '.join(compact_only)} are compact-mode knobs; omit them or pass detail='compact'.",
+                ),
+            )
+        try:
+            return await _slice_group_list_impl(
+                params.get("target_tab"),
+                detail=detail,
+                show_tags=params.get("show_tags", True),
+                max_chars=params.get("max_chars"),
+            )
+        except _S07OperationError as exc:
+            return _s07_error_result(registry, "list", exc)
 
     async def _get(params: dict[str, Any]) -> Any:
         return await _slice_group_get_impl(
@@ -27213,11 +27559,20 @@ def build_slice_group_registry() -> OperationRegistry:
     registry.register(
         OperationSpec(
             family="slice_group", verb="list",
-            summary="List persisted slice groups with active and policy metadata.",
+            summary=(
+                "List persisted slice groups with active and policy metadata. "
+                "detail='compact' (default) returns one raw-text nested "
+                "outline: ▾ categories (auto-vivified from the pipe-path name "
+                "grammar; ⚠ duplicate category on non-canonical expanders), "
+                "bare 8-hex group-handle prefixes ('grp-' elided) that "
+                "resolve via group_handle, ✅ on the active group, and tag "
+                "prefixes capped at four with '+N more'. detail='full' "
+                "returns the established structured payload."
+            ),
             side_effects=("pure_read",), async_mode="never",
-            params_schema={"type":"object","properties":{"target_tab":string_null},"additionalProperties":False},
-            returns={"description":"Established slice-group inventory payload."},
-            examples=({"call":{"verb":"list","params":{}}},),
+            params_schema={"type":"object","properties":{"detail":{"type":["string","null"],"enum":["compact","full",None],"description":"compact (default): one raw-text nested outline; full: the established structured payload."},"show_tags":{"type":"boolean","description":"Compact-mode: show the group's tag prefixes on leaf rows (default true)."},"max_chars":{"type":["integer","null"],"description":"Compact-mode middle-ellipsis budget per displayed name (default 256; 0 disables). Compact-only: rejected with detail='full'."},"target_tab":string_null},"additionalProperties":False},
+            returns={"description":"Raw-text nested outline (detail='compact', the default) or the established slice-group inventory payload (detail='full')."},
+            examples=({"call":{"verb":"list","params":{}}},{"call":{"verb":"list","params":{"detail":"full"}}},),
             related=("slice_group.get",), handler=_list,
         )
     )
@@ -29623,16 +29978,46 @@ async def _slice_group_list_core(target_tab: str | None = None) -> dict:
         return {"success": False, "error": str(e)}
 
 
-async def _slice_group_list_impl(target_tab: str | None = None) -> dict:
-    """Internal consolidated entry for slice_group.list."""
+async def _slice_group_list_impl(
+    target_tab: str | None = None,
+    *,
+    detail: str = "full",
+    show_tags: bool = True,
+    max_chars: int | None = None,
+) -> Any:
+    """Internal consolidated entry for slice_group.list.
 
-    return await _slice_group_list_core(target_tab)
+    ``detail='full'`` (the impl-level default) delegates to the established
+    legacy core byte-for-byte. ``detail='compact'`` (the consolidated
+    registry default) returns one raw-text nested outline from the SAME
+    single config read + the ONE public row projection, serialized by the
+    pure ``_render_slice_group_inventory_raw_text`` over the Python twin of
+    the client's nested-display builder.
+    """
+    detail, max_chars, view_error = _normalize_inventory_view(detail, max_chars)
+    if view_error:
+        code, message = view_error
+        raise _S07OperationError(code, message)
+    if detail == "full":
+        return await _slice_group_list_core(target_tab)
+    try:
+        groups, active_id, _postfixes, _global_never, _reply = (
+            await _resolve_slice_group_config(target_tab)
+        )
+        records = [_slice_group_public_view(group, active_id) for group in groups]
+    except Exception as e:  # noqa: BLE001
+        return {"success": False, "error": str(e)}
+    return _render_slice_group_inventory_raw_text(
+        records,
+        show_tags=bool(show_tags),
+        max_chars=max_chars,
+    )
 
 
 async def list_slice_groups(target_tab: str | None = None) -> dict:
-    """Legacy delegate to the shared slice-group list implementation."""
+    """Legacy delegate: always the FULL structured payload (byte-compatible)."""
 
-    return await _slice_group_list_impl(target_tab)
+    return await _slice_group_list_core(target_tab)
 
 
 @_legacy_tool(

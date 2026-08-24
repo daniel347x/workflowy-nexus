@@ -9,7 +9,7 @@ from workflowy_mcp.mcp_api_registry import dispatch_operation
 def test_slice_group_registry_routes_crud_and_wraps_mutations(monkeypatch):
     calls = []
 
-    async def list_impl(tab=None):
+    async def list_impl(tab=None, **_kwargs):
         calls.append(("list", tab))
         return {"success": True, "slice_groups": []}
 
@@ -150,3 +150,56 @@ def test_slice_group_fastmcp_tool_is_registered_without_legacy_tools():
         "list", "get", "create", "update", "delete", "render", "sift",
         "merge.render", "merge.persist", "purge.preview", "purge.apply"
     ]
+
+
+# ---------------------------------------------------------------------------
+# Compact inventory views (output-side progressive disclosure): slice_group.list
+# defaults to detail='compact' (one raw-text nested outline), with detail='full'
+# as the escape hatch; legacy list_slice_groups stays structured forever.
+# ---------------------------------------------------------------------------
+
+
+def test_slice_group_list_defaults_compact_and_full_escape_hatch(monkeypatch):
+    seen = []
+
+    async def list_impl(tab=None, **kwargs):
+        seen.append(kwargs)
+        return "INVENTORY TEXT"
+
+    monkeypatch.setattr(server, "_slice_group_list_impl", list_impl)
+    registry = server.build_slice_group_registry()
+
+    assert asyncio.run(dispatch_operation(registry, "list", {})) == "INVENTORY TEXT"
+    assert seen[0]["detail"] == "compact"
+    assert seen[0]["show_tags"] is True
+
+    async def full_impl(tab=None, **kwargs):
+        return {"success": True, "slice_groups": []}
+
+    monkeypatch.setattr(server, "_slice_group_list_impl", full_impl)
+    result = asyncio.run(dispatch_operation(registry, "list", {"detail": "full"}))
+    assert result == {"success": True, "slice_groups": []}
+
+    rejected_tags = asyncio.run(
+        dispatch_operation(registry, "list", {"detail": "full", "show_tags": False})
+    )
+    assert rejected_tags["error"]["code"] == "invalid_parameter_combination"
+    rejected_budget = asyncio.run(
+        dispatch_operation(registry, "list", {"detail": "full", "max_chars": 100})
+    )
+    assert rejected_budget["error"]["code"] == "invalid_parameter_combination"
+    bad_enum = asyncio.run(dispatch_operation(registry, "list", {"detail": "FULL"}))
+    assert bad_enum["error"]["code"] == "invalid_enum_value"
+
+
+def test_legacy_list_slice_groups_remains_structured(monkeypatch):
+    calls = []
+
+    async def core(tab=None):
+        calls.append(tab)
+        return {"success": True, "slice_groups": [{"id": "grp-x"}], "postfixes": {}}
+
+    monkeypatch.setattr(server, "_slice_group_list_core", core)
+    result = asyncio.run(server.list_slice_groups("t"))
+    assert isinstance(result, dict) and result["slice_groups"][0]["id"] == "grp-x"
+    assert calls == ["t"]

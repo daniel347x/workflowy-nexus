@@ -147,3 +147,21 @@ def test_matches_id_kernel_on_exact_and_prefix():
         group, err = srv._resolve_slice_group_handle(groups, supplied)
         assert id_err is None and err is None
         assert group is groups[idx]
+
+
+# --- BARE 8-hex prefix (the compact-inventory displayed handle) -----------
+def test_bare_8_hex_group_prefix_resolves_without_grp():
+    """Compact-inventory regression lock (slice_group.list detail='compact').
+
+    The compact slice-group inventory displays the BARE first-8-hex group
+    prefix with the 'grp-' key prefix elided. The shared id kernel tolerates
+    the absent 'grp-' (it strips the prefix when present and hyphen-normalizes
+    otherwise), so the displayed form must resolve back to its group today.
+    """
+    groups = _groups()
+    group, err = srv._resolve_slice_group_handle(groups, "c3333333")
+    assert err is None
+    assert group is groups[2]
+    idx, id_err = srv._resolve_slice_group_id(groups, "c3333333")
+    assert id_err is None
+    assert groups[idx] is groups[2]

@@ -3608,16 +3608,102 @@ def _detect_duplicate_source_beacon_ids(
 # for the canonical, fuller explanation).
 # ---------------------------------------------------------------------------
 # This is the TOP / most-derived link: Core <- Etch <- Nexus. server.py
+# ---- Compact-inventory shared display primitives (module-level, pure) -------
+# The pure formatting primitives shared by ALL THREE compact inventory views
+# (anchor.dock.list / anchor.dock.peek / slice_group.list): the short
+# resolver-compatible handle prefix and the 60/40 middle ellipsis. Stage-0
+# doctrine: share PURE interpretation primitives; the three domain serializers
+# and their per-family transports stay per-origin.
+# @beacon[
+#   id=inventory@short-handle-prefix,
+#   role=ƒ _short_handle_prefix(raw_id, key_prefix='', length=8),
+#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   kind=ast,
+#   comment=Pure short-handle display primitive for the compact inventory views: strip an optional literal key prefix ('grp-' for slice-group ids), hyphen-normalize, and return the first 8 characters -- exactly the prefix form the shared resolvers (_resolve_uuid_with_prefix_fallback / _resolve_slice_group_id) already accept, so a displayed short handle can be pasted back as a handle. Deliberately never labeled 'unique': a colliding prefix resolves to a loud candidate list, never a wrong pick.,
+# ]
+def _short_handle_prefix(raw_id: Any, *, key_prefix: str = "", length: int = 8) -> str:
+    """Return the first ``length`` normalized characters of a handle.
+
+    The compact-inventory short-handle form: strip the optional literal
+    ``key_prefix`` (``'grp-'`` for slice-group ids), hyphen-normalize, and
+    take the leading characters (8 by default -- the full first UUID
+    segment). This is exactly the prefix form the shared resolvers
+    (:func:`_resolve_uuid_with_prefix_fallback` and, with
+    ``key_prefix='grp-'``, the slice-group id kernel) already accept, so a
+    displayed short handle can be pasted straight back as a handle. The value
+    is a resolver-COMPATIBLE prefix, never a promised-unique identifier.
+    Pure; no I/O.
+    """
+    text = str(raw_id or "").strip()
+    if key_prefix and text.startswith(key_prefix):
+        text = text[len(key_prefix):]
+    return text.replace("-", "")[: max(0, int(length))]
+
+
+# @beacon[
+#   id=inventory@middle-ellipsis,
+#   role=ƒ _middle_ellipsis(text, max_chars),
+#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   kind=ast,
+#   comment=THE shared middle-ellipsis truncation for the compact inventory views: when len(text) > max_chars, emit exactly max_chars characters as head...tail with a 60/40 head bias (floor(budget*0.60) head, remainder tail); max_chars 0/None disables truncation and 1 yields a bare ellipsis. Both cut boundaries are adjusted through the ONE _emoji_component_end authority so a recognized emoji/ZWJ/variation-selector component is never bisected (a straddling component is dropped from the head entirely; the tail never begins mid-component). Pure; no I/O.,
+# ]
+def _middle_ellipsis(text: Any, max_chars: int | None) -> str:
+    """Middle-ellipsis ``text`` to exactly ``max_chars`` chars (0/None = off).
+
+    The shared 60/40 truncation policy for the compact inventory views. When
+    ``len(text) > max_chars`` the result is exactly ``max_chars`` characters:
+    ``budget = max_chars - 1``; ``head = floor(budget * 0.60)``; ``tail =
+    budget - head``; output ``text[:head] + '…' + text[-tail:]``. Tiny
+    budgets are explicit: ``0``/None means unbounded and ``1`` becomes the
+    bare ``'…'``.
+
+    Both cut boundaries are emoji-safe via the ONE
+    :func:`_emoji_component_end` authority: a recognized component (ZWJ
+    sequence, variation selector, keycap, trident, ...) straddling the head
+    cut is dropped from the head entirely, and the tail never begins with a
+    detached combining/variation character. Pure; no I/O.
+    """
+    s = str(text or "")
+    if max_chars is None:
+        return s
+    limit = int(max_chars)
+    if limit <= 0:
+        return s
+    if len(s) <= limit:
+        return s
+    if limit == 1:
+        return "…"
+    budget = limit - 1
+    head = (budget * 3) // 5  # floor(budget * 0.60)
+    tail = budget - head
+    tail_start = len(s) - tail
+    # Walk recognized emoji components once, left to right, and move each cut
+    # off any component it would bisect. Components starting at/after the
+    # tail cut cannot straddle either boundary, so the scan may stop there.
+    i = 0
+    while i < tail_start:
+        end = _emoji_component_end(s, i)
+        if end is None:
+            i += 1
+            continue
+        if i < head < end:
+            head = i  # drop a straddling component out of the head entirely
+        if i < tail_start < end:
+            tail_start = end  # never begin the tail mid-component
+        i = end
+    return s[:head] + "…" + s[tail_start:]
+
+
 # ---- Anchor-inventory raw-text serializer (module-level, pure) --------------
 # The anchor-inventory sibling of Lightning Rod gather's raw-text serializer:
 # a domain object (the anchor tree) becomes one human-readable string. It is
 # not a Markdown/node-tree render and does not go through Stage-1/Stage-2.
 # @beacon[
 #   id=anchor-widget@render-anchor-tree-raw-text,
-#   role=_render_anchor_tree_raw_text(anchor_tree, global_count, local_count, show_local),
+#   role=_render_anchor_tree_raw_text(anchor_tree, global_count, local_count, show_local, compact, max_chars),
 #   slice_labels=nexus--note-sessions,nexus--glimpse-extension,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Pure anchor-inventory raw-text serializer: renders the anchor-only tree as a UUID-left / indented-name-right text outline for clipboard use. Domain serializer like Lightning Rod gather, deliberately NOT a Markdown/node-tree render or Stage-1/Stage-2 path.
+#   comment=Pure anchor-inventory raw-text serializer: renders the anchor-only tree as a UUID-left / indented-name-right text outline. Domain serializer like Lightning Rod gather, deliberately NOT a Markdown/node-tree render or Stage-1/Stage-2 path. TWO modes: legacy (the defaults -- byte-for-byte the established widget clipboard format: full 36-char UUID column, blank line per row, '  [local]' suffix) and compact=True (the consolidated anchor.dock.list default: an 8-char resolver-compatible [prefix] column that NEVER indents -- only the Dock name receives two spaces per Dock-ancestry level -- plus ' Ⓛ' local markers, no blank spacer rows, and a one-line teaching header ending detail='full' for JSON).,
 # ]
 def _render_anchor_tree_raw_text(
     anchor_tree: dict[str, Any] | None,
@@ -3625,8 +3711,51 @@ def _render_anchor_tree_raw_text(
     global_count: int,
     local_count: int,
     show_local: bool,
+    compact: bool = False,
+    max_chars: int | None = None,
 ) -> str:
-    """Render an anchor tree as UUID-left, indented-name-right raw text."""
+    """Render an anchor tree as UUID-left, indented-name-right raw text.
+
+    Legacy mode (the defaults) is byte-for-byte the established widget
+    clipboard format. ``compact=True`` is the consolidated
+    ``anchor.dock.list`` default view: an 8-char resolver-compatible
+    ``[prefix]`` column that NEVER indents (only the Dock name receives two
+    spaces per Dock-ancestry level), ``Ⓛ`` marking local Docks, no blank
+    spacer rows, and a one-line teaching header ending ``detail='full' for
+    JSON``. Names are middle-ellipsised to ``max_chars`` (None/0 unbounded).
+    """
+    if compact:
+        if show_local:
+            compact_hdr = (
+                f"Anchor Docks — {global_count + local_count} shown "
+                f"({global_count} global · {local_count} local)"
+            )
+        else:
+            compact_hdr = f"Anchor Docks — {global_count} global"
+            if local_count:
+                compact_hdr += (
+                    f" · {local_count} local hidden (include_local=true to show)"
+                )
+        compact_hdr += " · [xxxxxxxx] = 8-char handle prefix · detail='full' for JSON"
+        compact_lines: list[str] = [compact_hdr, ""]
+
+        def _emit_compact(node: dict[str, Any], depth: int) -> None:
+            uid = _short_handle_prefix(node.get("id"))
+            name = _middle_ellipsis(
+                str(node.get("name", "")).strip() or "(unnamed)", max_chars
+            )
+            local_mark = " Ⓛ" if node.get("is_local") else ""
+            compact_lines.append(f"[{uid}] {'  ' * depth}{name}{local_mark}")
+            for child in node.get("children", []):
+                _emit_compact(child, depth + 1)
+
+        compact_children = (anchor_tree or {}).get("children", [])
+        if not compact_children:
+            compact_lines.append("(none)")
+        for compact_child in compact_children:
+            _emit_compact(compact_child, 0)
+        return "\n".join(compact_lines)
+
     lines: list[str] = []
     hdr = f"Anchors ({global_count} global"
     if show_local:

@@ -1090,6 +1090,175 @@ def parse_slice_group_name(name: Any) -> dict[str, Any]:
 
 
 # @beacon[
+#   id=f8policy@build-slice-group-display-items,
+#   slice_labels=f8-expand,nexus--config,nexus--mcp-api,
+#   kind=ast,
+#   comment=THE server-side Python twin of the client's buildNestedDisplayItems(..., expandAll=true) nested display builder (glimpse-cache-client.js) -- the exact tree/flatten policy behind the compact slice_group.list inventory. Faithful to the GUI grammar, not a resort-by-path: (1) every stored name is parsed through the ONE parse_slice_group_name grammar; (2) missing intermediate category paths are AUTO-VIVIFIED as synthetic category nodes; (3) a leaf attaches to the category node of ALL BUT its final segment; (4) a leading-[n] record is an explicit expander definition for its category path; (5) when several expander definitions target one path, the lowest-indexed definition is canonical and owns the descendants; the rest render as empty duplicate rows; (6) leaves and categories intermix per level, sorted by (order index, nulls last; case-insensitive display name) -- negative indices and gaps are valid; (7) every category is expanded (the server keeps no persisted collapse state). Returns a flat list of {kind:'leaf'|'expander', name, depth, group, duplicate, synthetic} rows in display order. Pure; no I/O. If the GUI builder ever changes, BOTH runtimes must change together.,
+# ]
+def build_slice_group_display_items(groups: Iterable[dict]) -> list[dict[str, Any]]:
+    """Flatten stored slice groups into the GUI's nested display order.
+
+    The exact Python twin of the client's ``buildNestedDisplayItems(items,
+    parseSliceGroupName, expandedPaths, /* expandAll */ true)``
+    (glimpse-cache-client.js) -- deliberately bug-for-bug, not a re-read of
+    the name grammar:
+
+      * every record's stored ``name`` is parsed through the ONE
+        :func:`parse_slice_group_name`;
+      * intermediate category paths referenced only by descendants are
+        AUTO-VIVIFIED as synthetic category nodes;
+      * a leaf group attaches to the category node of ALL BUT its final
+        segment (the final segment is its display name);
+      * a leading-``[n]`` record is an explicit expander definition for its
+        category path;
+      * when multiple expander definitions target one category path, the
+        lowest-indexed definition is CANONICAL and owns the descendants
+        (a definition with all-null indices resolves canonical by insertion
+        order); every other definition renders as an empty duplicate row;
+      * leaves and categories intermix at each level, sorted by
+        ``(index with null last, case-insensitive display name)`` --
+        negative indices and gaps are valid;
+      * every category is emitted expanded (the server keeps no persisted
+        collapse state, so ``expandAll`` is the only mode).
+
+    Returns the flat display-order row list: ``{kind: 'leaf'|'expander',
+    name, depth, group, duplicate, synthetic}`` (``group`` is the source
+    record for leaf rows and explicit-expander rows, None for synthetic
+    categories). Pure; no I/O.
+    """
+
+    def _make_node(name: str, path: list[str]) -> dict[str, Any]:
+        return {
+            "name": name,
+            "path": path,
+            "path_key": "|".join(path),
+            "expander_defs": [],
+            "leaves": [],
+            "children": {},
+        }
+
+    root = _make_node("", [])
+
+    def _walk_create(segments: list[str]) -> dict[str, Any]:
+        node = root
+        for seg in segments:
+            if seg not in node["children"]:
+                node["children"][seg] = _make_node(seg, node["path"] + [seg])
+            node = node["children"][seg]
+        return node
+
+    for group in groups or []:
+        if not isinstance(group, dict):
+            continue
+        parsed = parse_slice_group_name(group.get("name"))
+        segments = list(parsed["segments"])
+        if parsed["is_expander"]:
+            _walk_create(segments)["expander_defs"].append(
+                {"group": group, "index": parsed["index"]}
+            )
+        elif len(segments) <= 1:
+            root["leaves"].append(
+                {
+                    "group": group,
+                    "index": parsed["index"],
+                    "name": (segments[0] if segments else "")
+                    or str(group.get("name") or ""),
+                }
+            )
+        else:
+            parent = _walk_create(segments[:-1])
+            parent["leaves"].append(
+                {"group": group, "index": parsed["index"], "name": segments[-1]}
+            )
+
+    out: list[dict[str, Any]] = []
+
+    def _emit(node: dict[str, Any], depth: int) -> None:
+        entries: list[dict[str, Any]] = []
+        for leaf in node["leaves"]:
+            entries.append(
+                {
+                    "kind": "leaf",
+                    "index": leaf["index"],
+                    "name": leaf["name"],
+                    "group": leaf["group"],
+                }
+            )
+        for child in node["children"].values():
+            if child["expander_defs"]:
+                indices = [
+                    d["index"]
+                    for d in child["expander_defs"]
+                    if d["index"] is not None
+                ]
+                min_index = min(indices) if indices else None
+                canonical_assigned = False
+                for definition in child["expander_defs"]:
+                    is_canonical = (not canonical_assigned) and (
+                        definition["index"] == min_index
+                    )
+                    if is_canonical:
+                        canonical_assigned = True
+                    entries.append(
+                        {
+                            "kind": "expander",
+                            "index": definition["index"],
+                            "name": child["name"],
+                            "group": definition["group"],
+                            "child": child if is_canonical else None,
+                            "duplicate": not is_canonical,
+                            "synthetic": False,
+                        }
+                    )
+            else:
+                entries.append(
+                    {
+                        "kind": "expander",
+                        "index": None,
+                        "name": child["name"],
+                        "group": None,
+                        "child": child,
+                        "duplicate": False,
+                        "synthetic": True,
+                    }
+                )
+        entries.sort(
+            key=lambda entry: (
+                float("inf") if entry["index"] is None else entry["index"],
+                str(entry["name"] or "").lower(),
+            )
+        )
+        for entry in entries:
+            if entry["kind"] == "leaf":
+                out.append(
+                    {
+                        "kind": "leaf",
+                        "group": entry["group"],
+                        "name": entry["name"],
+                        "depth": depth,
+                        "duplicate": False,
+                        "synthetic": False,
+                    }
+                )
+            else:
+                out.append(
+                    {
+                        "kind": "expander",
+                        "group": entry["group"],
+                        "name": entry["name"],
+                        "depth": depth,
+                        "duplicate": entry["duplicate"],
+                        "synthetic": entry["synthetic"],
+                    }
+                )
+                if entry["child"] is not None:
+                    _emit(entry["child"], depth + 1)
+
+    _emit(root, 0)
+    return out
+
+
+# @beacon[
 #   id=f8policy@parse-search-string-to-base-prefixes,
 #   slice_labels=f8-expand,
 #   kind=ast,

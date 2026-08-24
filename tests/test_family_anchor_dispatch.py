@@ -20,7 +20,7 @@ from workflowy_mcp.mcp_api_registry import (
 def test_anchor_registry_routes_all_eleven_verbs_and_wraps_mutations(monkeypatch):
     calls = []
 
-    async def dock_list(include_local=False, target_tab=None):
+    async def dock_list(include_local=False, target_tab=None, **_kwargs):
         calls.append(("list", include_local, target_tab))
         return {"success": True, "docks": []}
 
@@ -40,7 +40,7 @@ def test_anchor_registry_routes_all_eleven_verbs_and_wraps_mutations(monkeypatch
         calls.append(("demote", handle, tab))
         return {"success": True, "no_op": False}
 
-    async def peek(handle, tab):
+    async def peek(handle, tab, **_kwargs):
         calls.append(("peek", handle, tab))
         return {"success": True, "rows": []}
 
@@ -508,3 +508,88 @@ def _async_value(value):
         return value
 
     return _value()
+
+
+# ---------------------------------------------------------------------------
+# Compact inventory views (output-side progressive disclosure): the
+# consolidated anchor.dock.list / anchor.dock.peek default to detail='compact'
+# (one raw-text inventory string), with detail='full' as the escape hatch.
+# ---------------------------------------------------------------------------
+
+
+def test_dock_list_and_peek_default_to_compact_strings(monkeypatch):
+    calls = []
+
+    async def list_impl(include_local=False, target_tab=None, **kwargs):
+        calls.append(("list", include_local, target_tab, kwargs))
+        return "DOCK INVENTORY"
+
+    async def peek_impl(handle, tab=None, **kwargs):
+        calls.append(("peek", handle, tab, kwargs))
+        return "PEEK INVENTORY"
+
+    monkeypatch.setattr(server, "_anchor_dock_list_impl", list_impl)
+    monkeypatch.setattr(server, "_anchor_dock_peek_impl", peek_impl)
+    registry = server.build_anchor_registry()
+
+    assert asyncio.run(dispatch_operation(registry, "dock.list", {})) == "DOCK INVENTORY"
+    assert calls[0][3]["detail"] == "compact"
+    assert asyncio.run(
+        dispatch_operation(registry, "dock.peek", {"dock_handle": "D"})
+    ) == "PEEK INVENTORY"
+    assert calls[1][3]["detail"] == "compact"
+    assert calls[1][3]["show_ids"] is False
+    assert calls[1][3]["show_counts"] is True
+    assert calls[1][3]["show_description"] is True
+
+
+def test_dock_list_full_escape_hatch_and_compact_only_rejections(monkeypatch):
+    async def list_impl(include_local=False, target_tab=None, **kwargs):
+        return {"success": True, "docks": [], "dock_count": 0}
+
+    monkeypatch.setattr(server, "_anchor_dock_list_impl", list_impl)
+    registry = server.build_anchor_registry()
+
+    full = asyncio.run(dispatch_operation(registry, "dock.list", {"detail": "full"}))
+    assert full == {"success": True, "docks": [], "dock_count": 0}
+    rejected = asyncio.run(
+        dispatch_operation(registry, "dock.list", {"detail": "full", "max_chars": 40})
+    )
+    assert rejected["error"]["code"] == "invalid_parameter_combination"
+    bad_enum = asyncio.run(
+        dispatch_operation(registry, "dock.list", {"detail": "Compact"})
+    )
+    assert bad_enum["error"]["code"] == "invalid_enum_value"
+    bad_budget = asyncio.run(
+        dispatch_operation(registry, "dock.list", {"max_chars": True})
+    )
+    assert bad_budget["error"]["code"] == "invalid_parameter_type"
+
+
+def test_dock_peek_compact_only_knobs_rejected_in_full_mode(monkeypatch):
+    async def peek_impl(handle, tab=None, **kwargs):
+        return {"success": True, "rows": []}
+
+    monkeypatch.setattr(server, "_anchor_dock_peek_impl", peek_impl)
+    registry = server.build_anchor_registry()
+
+    for knob in ("show_ids", "show_counts", "show_description", "max_chars"):
+        value = 40 if knob == "max_chars" else True
+        rejected = asyncio.run(
+            dispatch_operation(
+                registry, "dock.peek", {"dock_handle": "D", "detail": "full", knob: value}
+            )
+        )
+        assert rejected["error"]["code"] == "invalid_parameter_combination", knob
+
+
+def test_compact_inventory_describe_documents_both_shapes():
+    registry = server.ANCHOR_REGISTRY
+    list_doc = registry.describe_full("dock.list")
+    assert "detail" in list_doc["params_schema"]["properties"]
+    returns_text = list_doc["returns"]["description"]
+    assert "compact" in returns_text and "full" in returns_text
+    peek_doc = registry.describe_full("dock.peek")
+    assert "show_ids" in peek_doc["params_schema"]["properties"]
+    sg_doc = server.SLICE_GROUP_REGISTRY.describe_full("list")
+    assert "show_tags" in sg_doc["params_schema"]["properties"]

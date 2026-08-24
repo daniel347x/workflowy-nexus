@@ -1,0 +1,472 @@
+"""Pure serializer/policy locks for the compact inventory views.
+
+The compact inventory views (output-side progressive disclosure) turn the
+three INVENTORY operations -- ``anchor.dock.list``, ``anchor.dock.peek``, and
+``slice_group.list`` -- into raw-text serializers under ``detail='compact'``
+(the consolidated-registry default), with ``detail='full'`` returning the
+established structured dictionaries byte-for-byte.
+
+These tests lock the PURE half of the feature, end to end without any
+transport: the shared boundary normalizer and display primitives, the legacy
+widget serializer's byte-for-byte compatibility, the Dock-list and Dock-peek
+serializers, and the slice-group nested-display builder (the exact Python
+twin of the client's ``buildNestedDisplayItems``).
+
+All tests here are pure object-graph calls into ``workflowy_mcp.server``,
+``workflowy_mcp.client.api_client_nexus``, and
+``workflowy_mcp.f8_slice_policy``.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+import pytest  # noqa: E402
+
+import workflowy_mcp.server as srv  # noqa: E402
+from workflowy_mcp.f8_slice_policy import build_slice_group_display_items  # noqa: E402
+from workflowy_mcp.client.api_client_nexus import (  # noqa: E402
+    _middle_ellipsis,
+    _render_anchor_tree_raw_text,
+    _short_handle_prefix,
+)
+
+
+# ---------------------------------------------------------------------------
+# Shared boundary normalizer + display primitives
+# ---------------------------------------------------------------------------
+
+
+def test_normalize_inventory_view_detail_enum_and_budget_rules():
+    assert srv._normalize_inventory_view("compact", None) == ("compact", 256, None)
+    assert srv._normalize_inventory_view("full", 0) == ("full", 0, None)
+    assert srv._normalize_inventory_view("COMPACT", None)[2] is not None
+    assert srv._normalize_inventory_view(None, None)[2] is not None
+    assert srv._normalize_inventory_view("compact", -1)[2][0] == "invalid_parameter_combination"
+    assert srv._normalize_inventory_view("compact", True)[2][0] == "invalid_parameter_type"
+    assert srv._normalize_inventory_view("compact", 40.0) == ("compact", 40, None)
+
+
+def test_short_handle_prefix_is_resolver_compatible_form():
+    # Node/Dock handles: first eight normalized UUID hex characters.
+    assert srv._short_handle_prefix("1126f2b0-aaaa-bbbb-cccc-dddddddddddd") == "1126f2b0"
+    # Slice-group ids: the 'grp-' key prefix is stripped, leaving bare hex.
+    assert srv._short_handle_prefix("grp-2577886fabcdef", key_prefix="grp-") == "2577886f"
+
+
+def test_middle_ellipsis_6040_split_budgets_and_unbounded():
+    assert srv._middle_ellipsis("short", 256) == "short"
+    assert srv._middle_ellipsis("anything at all", 0) == "anything at all"
+    assert srv._middle_ellipsis("anything at all", None) == "anything at all"
+    assert srv._middle_ellipsis("abcdef", 1) == "…"
+    text = "x" * 100
+    out = srv._middle_ellipsis(text, 11)
+    # Exactly 11 characters: 60/40 split of the 10-char budget around one '…'.
+    assert len(out) == 11
+    assert out == "xxxxxx…xxxx"
+    assert out.count("…") == 1
+
+
+def test_middle_ellipsis_never_bisects_an_emoji_component():
+    # A recognized emoji component (e.g. a variation-selector pair or a
+    # supplementary-plane glyph) must never be bisected: a head/tail cut that
+    # lands mid-component moves the boundary OFF the component, so neither the
+    # head nor the tail ends/starts with a detached combining/variation char.
+    emoji = "\u2705\ufe0f"  # ✅ = U+2705 U+FE0F (a VS16-fallback pair)
+    s = "x" * 10 + emoji + "y" * 10
+    out = srv._middle_ellipsis(s, 11)
+    assert out.count("…") == 1
+    # No detached variation selector on either side of the ellipsis.
+    assert "\ufe0f…" not in out
+    assert "…\ufe0f" not in out
+    # The component is dropped whole from the truncated head (never split).
+    assert "\u2705…" not in out or out.split("…")[0].endswith("\u2705")
+
+
+def test_middle_ellipsis_tail_never_begins_with_a_combining_char():
+    # The tail cut must also move off a straddling component (never begin the
+    # tail with a detached variation selector).
+    emoji = "\u2705\ufe0f"
+    s = "x" * 10 + emoji + "y" * 10
+    out = srv._middle_ellipsis(s, 11)
+    tail_part = out.split("…", 1)[1]
+    assert not tail_part.startswith("\ufe0f")
+
+
+# ---------------------------------------------------------------------------
+# anchor.dock.list -- the compact tree serializer (and the legacy byte lock)
+# ---------------------------------------------------------------------------
+
+
+def _anchor_tree():
+    return {
+        "root_uuid": "ROOT",
+        "root_name": "Root",
+        "children": [
+            {
+                "id": "1126f2b0-aaaa-bbbb-cccc-dddddddddddd",
+                "name": "System Architecture",
+                "is_local": False,
+                "children": [
+                    {
+                        "id": "0fd089ea-1111-2222-3333-444444444444",
+                        "name": "NEXUS architecture",
+                        "is_local": False,
+                        "children": [],
+                    }
+                ],
+            },
+            {
+                "id": "77a69aa8-5555-6666-7777-888888888888",
+                "name": "Local sub-dock",
+                "is_local": True,
+                "children": [],
+            },
+        ],
+    }
+
+
+def test_anchor_tree_legacy_render_stays_byte_identical():
+    tree = _anchor_tree()
+    expected = (
+        "Anchors (5 global; 2 local shown)\n"
+        "UUID                                  Anchor\n"
+        "------------------------------------  ------\n"
+        "1126f2b0-aaaa-bbbb-cccc-dddddddddddd  System Architecture\n"
+        "\n"
+        "0fd089ea-1111-2222-3333-444444444444    NEXUS architecture\n"
+        "\n"
+        "77a69aa8-5555-6666-7777-888888888888  Local sub-dock  [local]\n"
+    )
+    assert srv._render_anchor_tree_raw_text(
+        tree, global_count=5, local_count=2, show_local=True
+    ) == expected
+
+
+def test_anchor_tree_compact_geometry_local_markers_and_header_counts():
+    tree = _anchor_tree()
+    shown = srv._render_anchor_tree_raw_text(
+        tree,
+        global_count=1,
+        local_count=1,
+        show_local=True,
+        compact=True,
+        max_chars=256,
+    )
+    lines = shown.splitlines()
+    assert lines[0] == (
+        "Anchor Docks — 2 shown (1 global · 1 local) · [xxxxxxxx] = 8-char "
+        "handle prefix · detail='full' for JSON"
+    )
+    assert lines[2] == "[1126f2b0] System Architecture"
+    # UUID column NEVER indents; only the Dock name indents by Dock ancestry.
+    assert lines[3] == "[0fd089ea]   NEXUS architecture"
+    assert lines[4] == "[77a69aa8] Local sub-dock Ⓛ"
+
+    hidden = srv._render_anchor_tree_raw_text(
+        tree,
+        global_count=1,
+        local_count=3,
+        show_local=False,
+        compact=True,
+        max_chars=256,
+    )
+    assert hidden.splitlines()[0] == (
+        "Anchor Docks — 1 global · 3 local hidden (include_local=true to show) "
+        "· [xxxxxxxx] = 8-char handle prefix · detail='full' for JSON"
+    )
+
+
+# ---------------------------------------------------------------------------
+# anchor.dock.peek -- the compact direct-child serializer
+# ---------------------------------------------------------------------------
+
+
+def test_peek_compact_variable_ap_padding_blank_rows_and_suffixes():
+    out = srv._render_dock_peek_raw_text(
+        dock_name="TODO",
+        root_note="",
+        rows=[
+            {
+                "uuid": "11111111-0000-0000-0000-000000000000",
+                "ap_id": "[ap:LONGERCORE9]",
+                "name": "Decorated task",
+                "is_dock": False,
+                "is_local_dock": False,
+                "child_count": 0,
+            },
+            {
+                "uuid": "22222222-0000-0000-0000-000000000000",
+                "ap_id": "[ap:S]",
+                "name": "Sub Dock",
+                "is_dock": True,
+                "is_local_dock": False,
+                "child_count": 4,
+            },
+            {
+                "uuid": "33333333-0000-0000-0000-000000000000",
+                "ap_id": None,
+                "name": "Local child Dock",
+                "is_dock": True,
+                "is_local_dock": True,
+                "child_count": 0,
+            },
+        ],
+    )
+    lines = out.splitlines()
+    assert lines[0] == (
+        "TODO — 3 children · AP-IDs shown when present · show_ids=true for "
+        "UUIDs · detail='full' for JSON"
+    )
+    body = lines[2:]
+    # Variable-length AP cores pad to the widest displayed id string.
+    assert body[0] == "[ap:LONGERCORE9] | Decorated task"
+    assert body[1] == "[ap:S]           | Sub Dock ▸4 ⚓"
+    # A blank AP row keeps the column aligned (no separator loss).
+    assert body[2] == "                 | Local child Dock ⚓ Ⓛ"
+
+
+def test_peek_compact_omits_an_entirely_blank_ap_column():
+    out = srv._render_dock_peek_raw_text(
+        dock_name="Empty Dock",
+        root_note="",
+        rows=[
+            {
+                "uuid": "44444444-0000-0000-0000-000000000000",
+                "ap_id": None,
+                "name": "Plain child",
+                "is_dock": False,
+                "is_local_dock": False,
+                "child_count": 1,
+            }
+        ],
+    )
+    body = out.splitlines()[2:]
+    # No row carried an AP-ID: the column AND its ' | ' separator vanish.
+    assert body == ["Plain child ▸1"]
+    assert all("|" not in line for line in body)
+
+
+def test_peek_compact_ap_shows_once_and_emoji_before_ap_survives():
+    # '_split_leading_ap_handle' reuse: the AP token is removed from the
+    # displayed name (it already sits in the ID column) while the leading
+    # emoji decoration and the ordinary title are rejoined with ONE space.
+    out = srv._render_dock_peek_raw_text(
+        dock_name="D",
+        root_note="",
+        rows=[
+            {
+                "uuid": "55555555-0000-0000-0000-000000000000",
+                "ap_id": "[ap:ABC123]",
+                "name": "🔱 [ap:ABC123] Decorated task",
+                "is_dock": False,
+                "is_local_dock": False,
+                "child_count": 0,
+            }
+        ],
+    )
+    assert out.splitlines()[2] == "[ap:ABC123] | 🔱 Decorated task"
+    assert out.count("[ap:ABC123]") == 1
+
+
+def test_peek_compact_uuid_mode_keeps_ap_inside_the_name():
+    out = srv._render_dock_peek_raw_text(
+        dock_name="D",
+        root_note="",
+        rows=[
+            {
+                "uuid": "66666666-aaaa-bbbb-cccc-dddddddddddd",
+                "ap_id": "[ap:ABC123]",
+                "name": "[ap:ABC123] Named point",
+                "is_dock": False,
+                "is_local_dock": False,
+                "child_count": 0,
+            }
+        ],
+        show_ids=True,
+    )
+    assert out.splitlines()[0].startswith(
+        "D — 1 child · 8-char UUID prefixes · AP-IDs stay in the name"
+    )
+    # Both handles visible with no second column: bare 8-char UUID prefix in
+    # the ID column, the AP-ID preserved inside the displayed name.
+    assert out.splitlines()[2] == "66666666 | [ap:ABC123] Named point"
+
+
+def test_peek_compact_description_excerpt_and_knobs():
+    note = "MD_PATH: a/b.md\n---\nThe live   TODO list\nfor the project."
+    out = srv._render_dock_peek_raw_text(
+        dock_name="D",
+        root_note=note,
+        rows=[],
+        show_description=True,
+    )
+    # Metadata-stripped, whitespace-collapsed one-line excerpt below the header.
+    assert out.splitlines()[1] == "> The live TODO list for the project."
+    assert "(no direct children)" in out
+
+    no_desc = srv._render_dock_peek_raw_text(
+        dock_name="D", root_note=note, rows=[], show_description=False
+    )
+    assert ">" not in no_desc
+
+    no_counts = srv._render_dock_peek_raw_text(
+        dock_name="D",
+        root_note="",
+        rows=[
+            {
+                "uuid": "77777777-0000-0000-0000-000000000000",
+                "ap_id": None,
+                "name": "Kid",
+                "is_dock": False,
+                "is_local_dock": False,
+                "child_count": 9,
+            }
+        ],
+        show_counts=False,
+    )
+    assert "▸" not in no_counts
+
+
+# ---------------------------------------------------------------------------
+# slice_group.list -- the nested-display builder twin + the compact serializer
+# ---------------------------------------------------------------------------
+
+
+def _group(gid, name, tags=(), active=False, order_index=None):
+    return {
+        "id": gid,
+        "name": name,
+        "short_name": name,
+        "tags": list(tags),
+        "active": active,
+        "order_index": order_index,
+    }
+
+
+def test_slice_group_builder_synthetic_categories_and_attachments():
+    # No explicit expander rows at all: 'Work' and 'Work|Communications' are
+    # auto-vivified synthetic categories; leaves attach to ALL BUT their
+    # final segment.
+    rows = build_slice_group_display_items(
+        [
+            _group("grp-1", "Work|Communications|Jim"),
+            _group("grp-2", "Work|Onboarding|ONBOARDING"),
+        ]
+    )
+    assert [(r["kind"], r["name"], r["depth"]) for r in rows] == [
+        ("expander", "Work", 0),
+        ("expander", "Communications", 1),
+        ("leaf", "Jim", 2),
+        ("expander", "Onboarding", 1),
+        ("leaf", "ONBOARDING", 2),
+    ]
+    assert all(r["synthetic"] for r in rows if r["kind"] == "expander")
+
+
+def test_slice_group_builder_explicit_expander_index_wins_and_duplicates():
+    rows = build_slice_group_display_items(
+        [
+            _group("grp-hi", "[9]Work"),
+            _group("grp-lo", "[2]Work"),
+            _group("grp-leaf", "Work|Leaf"),
+        ]
+    )
+    expanders = [r for r in rows if r["kind"] == "expander"]
+    assert len(expanders) == 2
+    # The LOWEST-indexed definition is canonical and owns the descendants.
+    canonical = expanders[0]
+    assert canonical["group"]["id"] == "grp-lo"
+    assert canonical["duplicate"] is False
+    duplicate = expanders[1]
+    assert duplicate["group"]["id"] == "grp-hi"
+    assert duplicate["duplicate"] is True
+    # The leaf hangs under the canonical definition's subtree only.
+    leaf = [r for r in rows if r["kind"] == "leaf"][0]
+    assert leaf["depth"] == 1 and leaf["name"] == "Leaf"
+
+
+def test_slice_group_builder_mixed_ordering_negative_null_last():
+    rows = build_slice_group_display_items(
+        [
+            _group("grp-b", "NoIndex"),
+            _group("grp-a", "Alpha [-1]"),
+            _group("grp-c", "[3]Work"),
+            _group("grp-d", "Work|Zed [0]"),
+        ]
+    )
+    names = [r["name"] for r in rows]
+    # Negative index first, unindexed leaf last at its level; alpha tie-break
+    # is case-insensitive; the expander rows intermix with leaves and recurse.
+    assert names == ["Alpha", "Work", "Zed", "NoIndex"]
+
+
+def test_slice_group_inventory_compact_rows_and_caps():
+    records = [
+        _group(
+            "grp-2577886faaaaaaaaaaaaaaaaaaaaaaaa",
+            "Load GLIMPSE|Load GLIMPSE - SIMPLE [1]",
+            tags=("nexus--overview", "nexus--skills"),
+            active=True,
+        ),
+        _group(
+            "grp-9b11892dbbbbbbbbbbbbbbbbbbbbbbbb",
+            "Load GLIMPSE|Source Code [2]",
+            tags=("a", "b", "c", "d", "e"),
+        ),
+        _group("grp-cccccccccccccccccccccccccccccccc", "[0]Load GLIMPSE"),
+    ]
+    out = srv._render_slice_group_inventory_raw_text(records)
+    lines = out.splitlines()
+    assert lines[0] == (
+        "Slice Groups — 3 · [xxxxxxxx] = bare 8-char group-handle prefix "
+        "('grp-' elided) · short names resolve · ▾ = category · ✅ = active "
+        "· detail='full' for JSON"
+    )
+    # The explicit '[0]Load GLIMPSE' expander sorts first and owns the leaves.
+    assert lines[2] == "▾ Load GLIMPSE"
+    # Bare 8-hex group prefix (no 'grp-'), tags restored with '#', ✅ active.
+    assert (
+        lines[3]
+        == "  [2577886f] Load GLIMPSE - SIMPLE — #nexus--overview #nexus--skills ✅"
+    )
+    # Four-tag cap with the '+N more' overflow.
+    assert lines[4] == "  [9b11892d] Source Code — #a #b #c #d +1 more"
+    # Category rows never carry ids, tags, or the active marker.
+
+    no_tags = srv._render_slice_group_inventory_raw_text(records, show_tags=False)
+    assert "#nexus--overview" not in no_tags
+    assert "Load GLIMPSE - SIMPLE ✅" in no_tags
+
+
+def test_slice_group_inventory_duplicate_category_marker_is_visible():
+    records = [
+        _group("grp-dddddddd000000000000000000000001", "[1]Work"),
+        _group("grp-dddddddd000000000000000000000002", "[2]Work"),
+    ]
+    out = srv._render_slice_group_inventory_raw_text(records)
+    assert "▾ Work ⚠ duplicate category" in out
+
+
+# ---------------------------------------------------------------------------
+# Boundary: full-mode compact-knob rejection at the impl layer
+# ---------------------------------------------------------------------------
+
+
+def test_peek_impl_rejects_a_negative_budget_loudly():
+    import asyncio
+
+    with pytest.raises(srv._AnchorOperationError) as excinfo:
+        asyncio.run(srv._anchor_dock_peek_impl("D", detail="compact", max_chars=-1))
+    assert excinfo.value.code == "invalid_parameter_combination"
+
+
+def test_slice_group_list_impl_rejects_a_bool_budget_loudly():
+    import asyncio
+
+    with pytest.raises(srv._S07OperationError) as excinfo:
+        asyncio.run(srv._slice_group_list_impl(detail="compact", max_chars=True))
+    assert excinfo.value.code == "invalid_parameter_type"
