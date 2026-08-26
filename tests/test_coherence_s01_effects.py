@@ -143,8 +143,54 @@ def test_child_order_canonical_records_require_same_transaction_authority():
         validate_transaction_effects([order], _by_id(cache), mode=STRICT)
     create = SemanticEffect.node_create({"id": "C", "name": "gamma"})
     validate_transaction_effects([create, order], _by_id(cache), mode=STRICT)
+    # Content-verified (node_fields) authorization: the canonical record is
+    # cargo, NOT supply — a pre-existing id must still exist in the cache.
     fields = SemanticEffect.node_fields("C", ["name"], {"name": "gamma"})
-    validate_transaction_effects([fields, order], _by_id(cache), mode=STRICT)
+    with pytest.raises(EffectValidationError):  # C absent from cache AND not created
+        validate_transaction_effects([fields, order], _by_id(cache), mode=STRICT)
+    cache_with_c = _cache()
+    cache_with_c["nodes"].append({"id": "C", "name": "gamma-old", "parent_id": "P", "priority": 300})
+    validate_transaction_effects([fields, order], _by_id(cache_with_c), mode=STRICT)
+
+
+def test_canonical_record_cannot_overwrite_unmasked_content():
+    """A3: authorization via a node_fields effect covers ONLY the masked
+    fields — a canonical record carrying unverified content fields must be
+    rejected before anything is applied."""
+    cache = _cache()
+    records = {
+        "A": {
+            "id": "A",
+            "name": "record-name",
+            "note": "UNVERIFIED-OVERWRITE",
+            "completedAt": 123,
+        }
+    }
+    order = SemanticEffect.child_order("P", ["A", "B"], canonical_records=records)
+    fields = SemanticEffect.node_fields("A", ["name"], {"name": "record-name"})
+    with pytest.raises(EffectValidationError):
+        apply_semantic_effects(cache, [fields, order], mode=STRICT)
+    with pytest.raises(EffectValidationError):
+        apply_semantic_effects(cache, [fields, order], mode=REPLAY)
+    # A record whose content exactly matches the mask is accepted and is
+    # order-independent (cargo only; node_fields owns the content write).
+    good_records = {"A": {"id": "A", "name": "record-name"}}
+    good_order = SemanticEffect.child_order("P", ["A", "B"], canonical_records=good_records)
+    for effects in ([fields, good_order], [good_order, fields]):
+        out = apply_semantic_effects(cache, effects, mode=STRICT)
+        nodes = _by_id(out)
+        assert nodes["A"]["name"] == "record-name"
+        assert nodes["A"]["note"] == "a-note"  # pre-existing content preserved
+        assert "completedAt" not in nodes["A"]
+
+
+def test_canonical_record_disagreeing_with_content_effect_rejected():
+    cache = _cache()
+    records = {"A": {"id": "A", "name": "DIFFERENT"}}
+    order = SemanticEffect.child_order("P", ["A", "B"], canonical_records=records)
+    fields = SemanticEffect.node_fields("A", ["name"], {"name": "record-name"})
+    with pytest.raises(EffectValidationError):
+        apply_semantic_effects(cache, [fields, order], mode=STRICT)
 
 
 # ---------------------------------------------------------------------------
@@ -217,13 +263,11 @@ def test_child_order_preserves_valid_server_priorities():
         {"A": 100, "B": True},  # bool
         {"A": 100, "B": "x"},  # non-integer
         {"A": 200, "B": 100},  # order-inconsistent (cannot reproduce A,B)
-        {"A": 100, "B": 100},  # duplicate-but-consistent is OK; see separate test
+        {"A": 100, "B": 100},  # duplicate (cannot impose strict order)
     ],
 )
 def test_child_order_synthetic_rank_fallback(priority_by_id):
     cache = _cache()
-    if priority_by_id == {"A": 100, "B": 100}:
-        pytest.skip("handled in test_child_order_duplicate_priorities_allowed_when_consistent")
     order = SemanticEffect.child_order("P", ["A", "B"], priority_by_id=priority_by_id)
     out = apply_semantic_effects(cache, [order], mode=STRICT)
     nodes = _by_id(out)
@@ -232,12 +276,25 @@ def test_child_order_synthetic_rank_fallback(priority_by_id):
     assert [k["id"] for k in kids] == ["A", "B"]
 
 
-def test_child_order_duplicate_priorities_allowed_when_consistent():
-    cache = _cache()
+def test_duplicate_priorities_trigger_synthetic_with_contrary_source_order():
+    """The contractually required A4 case: cache STORAGE order [B, A],
+    declared order [A, B], duplicate priorities {A: 100, B: 100}.  Valid
+    server priorities must impose an unambiguous strict ordering —
+    duplicates trigger all-sibling synthetic ranks, and priority-sort then
+    reproduces the declared [A, B] rather than the storage-tie-broken [B, A]."""
+    cache = {
+        "nodes": [
+            {"id": "P", "name": "parent", "priority": 1},
+            {"id": "B", "name": "beta", "parent_id": "P", "priority": 200},
+            {"id": "A", "name": "alpha", "parent_id": "P", "priority": 100},
+        ]
+    }
     order = SemanticEffect.child_order("P", ["A", "B"], priority_by_id={"A": 100, "B": 100})
     out = apply_semantic_effects(cache, [order], mode=STRICT)
+    nodes = _by_id(out)
+    assert nodes["A"]["priority"] == 100 and nodes["B"]["priority"] == 200  # synthetic
     kids = sorted((n for n in out["nodes"] if n.get("parent_id") == "P"), key=lambda n: n["priority"])
-    assert [k["id"] for k in kids] == ["A", "B"]
+    assert [k["id"] for k in kids] == ["A", "B"]  # declared order, not storage order
 
 
 def test_synthetic_rank_helper_frozen_contract():

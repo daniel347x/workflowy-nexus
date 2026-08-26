@@ -99,7 +99,16 @@ def coherence_paths(
 
     scope = validate_account_scope_id(account_scope_id)
     root = gov.get_jobs_root(jobs_root)
-    account_root = (root / _COHERENCE_DIRNAME / scope).resolve(strict=False)
+    coherence_root = (root / _COHERENCE_DIRNAME).resolve(strict=False)
+    account_root = (coherence_root / scope).resolve(strict=False)
+    try:
+        account_root.relative_to(coherence_root)
+    except ValueError as exc:
+        raise CoherenceSchemaError(
+            "account root escapes the coherence directory",
+            path=account_root,
+            account_scope_id=scope,
+        ) from exc
     paths = CoherencePaths(
         account_root=account_root,
         manifest_path=account_root / _MANIFEST_NAME,
@@ -158,6 +167,12 @@ from contextlib import asynccontextmanager, contextmanager  # noqa: E402
 from .errors import CoherenceLockError  # noqa: E402
 
 
+# @beacon[
+#   id=coherence@lock-facades,
+#   slice_labels=nexus--architecture,carto-governance,core-v1-keep,
+#   kind=ast,
+#   comment=S01 sync/async cross-process coherence mutex facades over the audited os_lock authority; busy-vs-broken taxonomy preserved through CoherenceLockError; fixed lock order documented (coherence mutex -> CacheView publisher mutex; no network I/O under a filesystem mutex).,
+# ]
 @contextmanager
 def coherence_lock(
     paths: CoherencePaths,

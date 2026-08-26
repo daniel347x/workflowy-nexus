@@ -30,6 +30,7 @@ from workflowy_mcp.coherence.errors import (
     CoherenceAccountMismatchError,
     CoherenceSchemaError,
     CoherenceStateMissingError,
+    EffectValidationError,
     ManifestConflictError,
     UnsupportedCoherenceSchemaError,
 )
@@ -354,7 +355,7 @@ def test_account_scope_validation_and_isolation(tmp_path):
 def test_no_api_key_bytes_on_disk(tmp_path):
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
     secret = "sk-test-SECRET-api-key"
-    manifest = read_manifest(paths)
+    read_manifest(paths)
     write_external_dirt(
         paths,
         ExternalDirtState(
@@ -371,7 +372,6 @@ def test_no_api_key_bytes_on_disk(tmp_path):
     )
     for artifact in (paths.manifest_path, paths.external_dirt_path):
         assert secret.encode() not in artifact.read_bytes()
-        assert manifest.account_scope_id in artifact.read_text(encoding="utf-8") or True
 
 
 def test_missing_manifest_is_bootstrap_error(tmp_path):
@@ -431,4 +431,128 @@ except CoherenceLockError as exc:
         assert "BUSY" in result.stdout, result.stdout + result.stderr
         assert "WRONGLY_ACQUIRED" not in result.stdout
     finally:
-        holder.wait(timeout=10)
+        try:
+            holder.wait(timeout=10)
+        except Exception:
+            holder.kill()
+            holder.wait(timeout=10)
+
+
+# ---------------------------------------------------------------------------
+# Audit-gate additions (A1, A6, A9, secondary #5)
+# ---------------------------------------------------------------------------
+
+
+def test_concurrent_first_manifest_initialization(tmp_path):
+    """A1: N racing initializers all return the ONE persisted first manifest."""
+    jobs_root = tmp_path / "jobs"
+    jobs_root.mkdir()
+    code = """
+import sys
+from workflowy_mcp.coherence import (
+    coherence_paths, initialize_manifest_if_absent, new_bootstrap_manifest,
+)
+paths = coherence_paths(sys.argv[1], jobs_root=sys.argv[2])
+manifest = initialize_manifest_if_absent(paths, new_bootstrap_manifest(sys.argv[1]))
+print(manifest.epoch_id)
+"""
+    workers = [
+        subprocess.Popen(
+            [sys.executable, "-c", code, ACCOUNT_A, str(jobs_root)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(8)
+    ]
+    epochs: list[str] = []
+    try:
+        for worker in workers:
+            out, err = worker.communicate(timeout=60)
+            assert worker.returncode == 0, err
+            epochs.append(out.strip().splitlines()[-1])
+    except BaseException:
+        for worker in workers:
+            worker.kill()
+        for worker in workers:
+            worker.communicate(timeout=10)
+        raise
+    assert len(set(epochs)) == 1, f"distinct epochs returned: {set(epochs)}"
+    persisted = read_manifest(coherence_paths(ACCOUNT_A, jobs_root=jobs_root))
+    assert epochs[0] == persisted.epoch_id
+
+
+def test_wrong_account_artifacts_under_path_rejected(tmp_path):
+    """A6: valid account-B artifacts beneath account-A paths fail closed."""
+    paths_a = make_coherence_root(tmp_path, ACCOUNT_A)
+    paths_b = coherence_paths(ACCOUNT_B, jobs_root=paths_a.account_root.parent.parent)
+    # Plant account-B artifacts under account-A paths.
+    paths_a.manifest_path.write_text(
+        __import__("json").dumps(new_bootstrap_manifest(ACCOUNT_B).to_dict()), encoding="utf-8"
+    )
+    with pytest.raises(CoherenceAccountMismatchError):
+        read_manifest(paths_a)
+    dirt_b = ExternalDirtState.clean(ACCOUNT_B)
+    paths_a.external_dirt_path.write_text(
+        __import__("json").dumps(dirt_b.to_dict()), encoding="utf-8"
+    )
+    with pytest.raises(CoherenceAccountMismatchError):
+        read_external_dirt(paths_a)
+    with pytest.raises(CoherenceAccountMismatchError):
+        write_external_dirt(paths_a, dirt_b)
+    del paths_b  # paths for B were never materialized; A stays authoritative
+
+
+def test_constructor_strictness_direct():
+    """A9: direct constructors reject schema violations, not just from_dict."""
+    with pytest.raises(CoherenceSchemaError):
+        JournalProducer(
+            pid=1, pid_create_time=1.0, owner_kind="process",
+            ownership_kind="lease", ownership_token=123,
+        )
+    with pytest.raises(CoherenceSchemaError):
+        JournalProducer(
+            pid=1, pid_create_time=1.0, owner_kind="process",
+            ownership_kind="none", job_id=object(),
+        )
+    with pytest.raises(CoherenceSchemaError):
+        VerificationEvidence(kind="k", outcome="ok", node_uuid=42)
+    with pytest.raises(CoherenceSchemaError):
+        DirtyBarrierState(
+            schema_version=1, account_scope_id=ACCOUNT_A, active=True, generation=1,
+            reason_code=42, detail=None, transaction_id=None, affected_region=None,
+            raised_at=NOW,
+        )
+    with pytest.raises(CoherenceSchemaError):
+        ExternalDirtState(
+            schema_version=1, account_scope_id=ACCOUNT_A, active=False, generation=0,
+            observed_at=None, mutation_kind=None, node_uuid=7, parent_uuid=None, detail=None,
+        )
+    with pytest.raises(CoherenceSchemaError):
+        JournalTransaction(
+            schema_version=1, account_scope_id=ACCOUNT_A, sequence=1, previous_sequence=0,
+            transaction_id="t" * 32, published_epoch_id="e" * 32, operation_kind="op",
+            committed_at=NOW, producer=_producer(),
+            verification=("not-evidence",),
+            effects=(SemanticEffect.tombstone(["x"]),),
+        )
+    with pytest.raises(CoherenceSchemaError):
+        JournalTransaction(
+            schema_version=1, account_scope_id=ACCOUNT_A, sequence=1, previous_sequence=0,
+            transaction_id="t" * 32, published_epoch_id="e" * 32, operation_kind="op",
+            committed_at=NOW, producer=_producer(), verification=(),
+            effects=("not-an-effect",),
+        )
+    with pytest.raises(EffectValidationError):  # non-JSON-safe node payload
+        SemanticEffect.node_create({"id": "n", "name": object()})
+
+
+def test_malformed_artifact_errors_carry_path_context(tmp_path):
+    """Secondary #5: a malformed on-disk artifact never reports path=None."""
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    doc = read_manifest(paths).to_dict()
+    doc["journal_floor_seq"] = 99  # lineage violation
+    paths.manifest_path.write_text(__import__("json").dumps(doc), encoding="utf-8")
+    with pytest.raises(CoherenceSchemaError) as excinfo:
+        read_manifest(paths)
+    assert excinfo.value.path == str(paths.manifest_path)

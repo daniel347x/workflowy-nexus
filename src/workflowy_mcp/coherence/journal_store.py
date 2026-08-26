@@ -46,7 +46,7 @@ from .effects import (
 )
 from .errors import (
     CoherenceAccountMismatchError,
-    CoherenceSchemaError,
+    CoherenceError,
     JournalIntegrityError,
     JournalPublicationError,
 )
@@ -91,9 +91,13 @@ def _read_record_file(path: Path, paths: CoherencePaths) -> JournalTransaction:
         )
     try:
         record = JournalTransaction.from_dict(payload, effect_decoder=effect_from_dict, path=path)
-    except CoherenceSchemaError as exc:
+    except CoherenceError as exc:
+        # A7: EVERY typed invalid-record failure (malformed schema, unknown
+        # version, invalid effect payload/version) normalizes into journal
+        # integrity handling, with the root cause preserved in the message
+        # and exception chain.
         raise JournalIntegrityError(
-            f"journal record failed schema validation: {exc}", path=path
+            f"journal record invalid ({type(exc).__name__}): {exc}", path=path
         ) from exc
     filename_seq = parse_journal_record_filename(path.name)
     if filename_seq is None or filename_seq != record.sequence:
@@ -112,13 +116,22 @@ def _epoch_lineage_valid(
 ) -> bool:
     """The lineage rule (F2): the record names the current epoch, or — after
     an S02 epoch cut — a known immediately-preceding epoch while the record's
-    sequence lies above the new base incorporation watermark."""
+    sequence lies above the new base incorporation watermark.
+
+    The predecessor set is the manifest's DURABLE ``previous_epoch_id`` (set
+    by the epoch publisher at a cut) plus any caller-supplied ids — a
+    restarted process never depends on process-local caller knowledge to
+    validate the active post-cut tail (S02 forward-blocking lineage fix).
+    """
 
     if record.published_epoch_id == manifest.epoch_id:
         return True
+    prior = set(prior_epoch_ids)
+    if manifest.previous_epoch_id:
+        prior.add(manifest.previous_epoch_id)
     return (
         record.sequence > manifest.base_incorporated_through_seq
-        and record.published_epoch_id in prior_epoch_ids
+        and record.published_epoch_id in prior
     )
 
 
@@ -219,11 +232,28 @@ def _recover_orphans_locked(
     while True:
         head = current.journal_head_seq
         above: list[tuple[int, Path]] = []
+        seen_sequences: dict[int, Path] = {}
+        duplicate_sequences: list[tuple[int, Path]] = []
         if paths.journal_dir.exists():
             for entry in paths.journal_dir.iterdir():
                 sequence = parse_journal_record_filename(entry.name)
-                if sequence is not None and sequence > head:
+                if sequence is None:
+                    continue
+                if sequence in seen_sequences:
+                    duplicate_sequences.append((sequence, entry))
+                    continue
+                seen_sequences[sequence] = entry
+                if sequence > head:
                     above.append((sequence, entry))
+        if duplicate_sequences:
+            sequence, path = sorted(duplicate_sequences)[0]
+            _quarantine(path, paths, reason="duplicate_sequence_artifact")
+            raise JournalIntegrityError(
+                f"duplicate journal sequence artifact for seq {sequence}",
+                path=path,
+                epoch_id=current.epoch_id,
+                sequence=sequence,
+            )
         if not above:
             return current
         above.sort(key=lambda item: item[0])
@@ -270,12 +300,18 @@ def inspect_journal(
 
     present: list[int] = []
     unparsed: list[str] = []
+    seen: dict[int, str] = {}
+    duplicates: list[int] = []
     if paths.journal_dir.exists():
         for entry in sorted(paths.journal_dir.iterdir()):
             sequence = parse_journal_record_filename(entry.name)
             if sequence is None:
                 unparsed.append(entry.name)
             else:
+                if sequence in seen:
+                    duplicates.append(sequence)
+                else:
+                    seen[sequence] = entry.name
                 present.append(sequence)
     present.sort()
     floor = manifest.journal_floor_seq
@@ -297,6 +333,7 @@ def inspect_journal(
         "above_head": above_head,
         "below_floor_residue": below_floor,
         "unparsed_filenames": unparsed,
+        "duplicate_sequence_artifacts": sorted(set(duplicates)),
         "quarantined": quarantine,
         "contiguous_active_range": not missing,
     }

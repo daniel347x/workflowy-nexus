@@ -36,6 +36,7 @@ from enum import Enum
 from typing import Any
 
 from .errors import (
+    CoherenceAccountMismatchError,
     CoherenceSchemaError,
     EffectApplicationError,
     EffectValidationError,
@@ -114,9 +115,11 @@ class SemanticEffect:
     Payload node records are canonical plain dicts; unknown node/cache
     metadata keys inside them are preserved (the documented extensibility
     surface).  Effect ENVELOPE keys are exact and fail closed on extras.
+    The payload is deeply immutable by ownership: it never escapes except
+    as a deep copy (audit amendment A9).
     """
 
-    __slots__ = ("effect_type", "payload")
+    __slots__ = ("effect_type", "_payload")
 
     _PAYLOAD_KEYS: dict[str, frozenset[str]] = {
         NODE_CREATE: frozenset({"node"}),
@@ -132,10 +135,16 @@ class SemanticEffect:
         if effect_type not in EFFECT_TYPES:
             raise EffectValidationError(f"unknown effect_type {effect_type!r}")
         object.__setattr__(self, "effect_type", effect_type)
-        object.__setattr__(self, "payload", self._validate(effect_type, payload))
+        object.__setattr__(self, "_payload", self._validate(effect_type, payload))
 
     def __setattr__(self, key: str, value: Any) -> None:  # immutability
         raise AttributeError("SemanticEffect is immutable")
+
+    @property
+    def payload(self) -> dict[str, Any]:
+        """Deeply immutable by ownership: every read returns a deep copy."""
+
+        return copy.deepcopy(self._payload)
 
     def __eq__(self, other: Any) -> bool:
         return (
@@ -212,6 +221,7 @@ class SemanticEffect:
             if isinstance(node_id, bool) or node_id is None or not str(node_id).strip():
                 raise EffectValidationError("node_create: node.id required and nonblank")
             node["id"] = str(node_id)
+            _require_json_safe_payload(node, "node_create.node")
             return {"node": node}
 
         if effect_type == NODE_FIELDS:
@@ -241,6 +251,7 @@ class SemanticEffect:
                 raise EffectValidationError(
                     "node_fields: values keys must equal the field mask exactly"
                 )
+            _require_json_safe_payload(dict(values), "node_fields.values")
             return {
                 "node_id": node_id,
                 "field_mask": mask_list,
@@ -293,6 +304,7 @@ class SemanticEffect:
                         raise EffectValidationError(
                             f"child_order: canonical record {record_id!r} is not a listed child"
                         )
+                    _require_json_safe_payload(record, "child_order.canonical_records entry")
                     records[record_id] = record
                 canonical_records = records
             return {
@@ -328,6 +340,15 @@ def _required_payload_keys(effect_type: str) -> frozenset[str]:
     return SemanticEffect._PAYLOAD_KEYS[effect_type]
 
 
+def _require_json_safe_payload(value: Any, what: str) -> None:
+    import json as _json
+
+    try:
+        _json.dumps(value)
+    except (TypeError, ValueError) as exc:
+        raise EffectValidationError(f"{what} must be JSON-safe: {exc}") from exc
+
+
 def effect_from_dict(payload: Mapping[str, Any]) -> SemanticEffect:
     """Strict effect-envelope decode.  Unknown types/versions fail closed."""
 
@@ -356,9 +377,20 @@ def effect_from_dict(payload: Mapping[str, Any]) -> SemanticEffect:
 
 def _transaction_authority(
     effects: Sequence[SemanticEffect],
-) -> tuple[set[str], set[str], set[str], set[str]]:
+) -> tuple[set[str], dict[str, set[str]], dict[str, dict[str, Any]], set[str], set[str]]:
+    """Transaction-level authority analysis (A3).
+
+    Returns (created, content_masks, content_values, tombstoned, reparented):
+    - created: ids installed by same-transaction node_create effects;
+    - content_masks: id -> union of content fields owned by node_fields;
+    - content_values: id -> field -> after-value (conflicting same-field
+      values inside one transaction are a validation error);
+    - tombstoned / reparented: ids owned by tombstone / node_parentage.
+    """
+
     created: set[str] = set()
-    content_verified: set[str] = set()
+    content_masks: dict[str, set[str]] = {}
+    content_values: dict[str, dict[str, Any]] = {}
     tombstoned: set[str] = set()
     reparented: set[str] = set()
     for effect in effects:
@@ -370,12 +402,23 @@ def _transaction_authority(
                 )
             created.add(node_id)
         elif effect.effect_type == NODE_FIELDS:
-            content_verified.add(effect.payload["node_id"])
+            node_id = effect.payload["node_id"]
+            mask = content_masks.setdefault(node_id, set())
+            values = content_values.setdefault(node_id, {})
+            for field_name in effect.payload["field_mask"]:
+                mask.add(field_name)
+                new_value = effect.payload["values"][field_name]
+                if field_name in values and values[field_name] != new_value:
+                    raise EffectValidationError(
+                        f"transaction carries conflicting node_fields values for "
+                        f"{node_id!r}.{field_name}"
+                    )
+                values[field_name] = new_value
         elif effect.effect_type == TOMBSTONE:
             tombstoned.update(effect.payload["node_ids"])
         elif effect.effect_type == NODE_PARENTAGE:
             reparented.add(effect.payload["node_id"])
-    return created, content_verified, tombstoned, reparented
+    return created, content_masks, content_values, tombstoned, reparented
 
 
 def validate_transaction_effects(
@@ -399,27 +442,53 @@ def validate_transaction_effects(
     for effect in effects:
         if not isinstance(effect, SemanticEffect):
             raise EffectValidationError("transaction effects must be SemanticEffect objects")
-    created, content_verified, _tombstoned, _reparented = _transaction_authority(effects)
-    authorized_records = created | content_verified
-    tombstoned = _tombstoned
-    reparented = _reparented
+    created, content_masks, content_values, tombstoned, reparented = _transaction_authority(effects)
+    verified = set(content_masks)
 
     for effect in effects:
         if effect.effect_type != CHILD_ORDER:
             continue
         records = effect.payload.get("canonical_records") or {}
-        unauthorized = sorted(set(records) - authorized_records)
+        unauthorized = sorted(set(records) - created - verified)
         if unauthorized:
             raise EffectValidationError(
                 "child_order canonical records are accepted only for ids the same "
                 f"transaction created or content-verified: {unauthorized}"
             )
+        for record_id, record in records.items():
+            if record_id in created:
+                continue  # full installation allowed for transaction-created ids
+            mask = content_masks[record_id]
+            values = content_values[record_id]
+            # A canonical record for a PRE-EXISTING id is verification cargo:
+            # every content field it carries must be explicitly owned by a
+            # same-transaction node_fields mask (never an unverified overwrite),
+            # and any owned value must agree with the content effect (the
+            # transaction is order-independent).
+            unverified = sorted(
+                key for key in record if key in CONTENT_FIELDS and key not in mask
+            )
+            if unverified:
+                raise EffectValidationError(
+                    f"child_order canonical record for {record_id!r} carries content "
+                    f"fields not owned by any same-transaction node_fields mask: "
+                    f"{unverified}"
+                )
+            conflicts = sorted(
+                field_name
+                for field_name in mask
+                if field_name in record and record[field_name] != values[field_name]
+            )
+            if conflicts:
+                raise EffectValidationError(
+                    f"child_order canonical record for {record_id!r} disagrees with "
+                    f"same-transaction node_fields values on: {conflicts}"
+                )
         if mode is ApplicationMode.PUBLICATION_STRICT and cache_by_id is not None:
             parent_uuid = effect.payload["parent_uuid"]
             ordered = effect.payload["ordered_child_ids"]
             listed = set(ordered)
-            supplied = created | set(records)
-            missing = [cid for cid in ordered if cid not in cache_by_id and cid not in supplied]
+            missing = [cid for cid in ordered if cid not in cache_by_id and cid not in created]
             if missing:
                 raise EffectValidationError(
                     f"child_order lists children absent from cache and not created "
@@ -458,7 +527,10 @@ def _resolve_ranks(
     if priority_by_id is not None and set(priority_by_id) == set(ordered):
         values = [priority_by_id[cid] for cid in ordered]
         if all(isinstance(v, int) and not isinstance(v, bool) for v in values):
-            if all(values[i] <= values[i + 1] for i in range(len(values) - 1)):
+            # The map must impose an UNAMBIGUOUS strict ordering that
+            # reproduces the declared order exactly; duplicate values would
+            # let cache storage order break the tie (A4).
+            if all(values[i] < values[i + 1] for i in range(len(values) - 1)):
                 return list(values)
     return synthetic_priority_ranks(len(ordered))
 
@@ -507,7 +579,7 @@ def apply_semantic_effects(
         if isinstance(node, Mapping) and node.get("id") is not None:
             input_index[str(node["id"])] = node
     validate_transaction_effects(effects, input_index, mode=mode)
-    created, _verified, tombstoned, reparented = _transaction_authority(effects)
+    created, _masks, _values, tombstoned, reparented = _transaction_authority(effects)
 
     # Private working copies (all-or-none purity).
     work: list[dict[str, Any]] = [copy.deepcopy(dict(n)) for n in source_nodes]
@@ -601,18 +673,33 @@ def apply_semantic_effects(
         listed = set(ordered)
         records = payload.get("canonical_records") or {}
 
-        # Install/replace authorized full canonical records first (they may
-        # themselves be listed children; only ids this transaction created
-        # or content-verified can appear here — validated above).
+        # Install authorized canonical records (they may themselves be
+        # listed children; only ids this transaction created or
+        # content-verified can appear here — validated above).
         for record_id, record in records.items():
-            record_node = copy.deepcopy(record)
-            existing = index.get(record_id)
-            if existing is not None:
-                existing.clear()
-                existing.update(record_node)
-            else:
-                work.append(record_node)
-                index[record_id] = record_node
+            if record_id in created:
+                # Full installation is allowed for transaction-created ids
+                # (A3): install fresh or replace the same-transaction node.
+                record_node = copy.deepcopy(record)
+                existing = index.get(record_id)
+                if existing is not None:
+                    existing.clear()
+                    existing.update(record_node)
+                else:
+                    work.append(record_node)
+                    index[record_id] = record_node
+                continue
+            # A canonical record for a PRE-EXISTING (content-verified) id is
+            # verification cargo ONLY (A3): node_fields effects own content,
+            # child_order owns parentage/order.  Never a wholesale replace.
+            if index.get(record_id) is None:
+                _diagnostic(
+                    diagnostics,
+                    "canonical_record_absent_preexisting",
+                    f"child_order canonical record for pre-existing id {record_id!r} "
+                    "absent from cache: skipped (refresh heals)",
+                    node_id=record_id,
+                )
 
         resolved: list[tuple[str, dict[str, Any]]] = []
         missing: list[str] = []
@@ -680,27 +767,57 @@ def apply_journal_transaction(
     *,
     expected_sequence: int,
     mode: ApplicationMode = ApplicationMode.REPLAY_AUTHORITATIVE,
+    expected_account: str | None = None,
     diagnostics: list[dict[str, Any]] | None = None,
 ) -> Any:
     """Apply one committed journal transaction to a cache view or payload.
 
-    Sequence discipline: ``transaction.sequence`` must equal
-    ``expected_sequence`` — gaps, reversals, and older-after-newer
-    application are rejected; exact duplicate application with a matching
-    expectation is harmless (idempotent upsert).  Adopted sequence advances
-    only after the complete private apply succeeds.
+    Sequence discipline (audit amendment A2): for a CacheView, legal sequence
+    movement is DERIVED from ``view.adopted_sequence`` — normal replay is
+    exactly ``adopted_sequence + 1``; a duplicate at the already-adopted
+    sequence is a harmless no-op under the immutable-journal identity rule;
+    any older sequence or gap fails REGARDLESS of the caller-supplied
+    ``expected_sequence`` (which must still equal the transaction's own
+    sequence as a caller-consistency check).  For a raw mapping payload (no
+    adopted marker), the ``expected_sequence`` contract is the authority.
+    Adopted sequence advances only after the complete private apply
+    succeeds.  Account mismatches fail closed in BOTH modes when the view
+    or caller binds an expected account (A6).
     """
 
     if transaction.sequence != expected_sequence:
         raise JournalIntegrityError(
             f"journal sequence {transaction.sequence} does not match expected "
-            f"{expected_sequence} (gap, reversal, or older-after-newer)",
+            f"{expected_sequence} (caller-consistency check)",
             sequence=transaction.sequence,
         )
     from .cache_view import CacheView  # lazy: avoids an import cycle
 
     if isinstance(cache_view_or_payload, CacheView):
         view = cache_view_or_payload
+        if (
+            view.account_scope_id is not None
+            and view.account_scope_id != transaction.account_scope_id
+        ):
+            raise CoherenceAccountMismatchError(
+                "journal transaction account does not match the cache view account",
+                account_scope_id=view.account_scope_id,
+                epoch_id=view.epoch_id,
+                sequence=transaction.sequence,
+            )
+        adopted = view.adopted_sequence
+        if transaction.sequence == adopted:
+            # Immutable-journal identity rule: the same sequence IS the same
+            # already-applied transaction — a duplicate is a harmless no-op.
+            return view
+        if transaction.sequence != adopted + 1:
+            raise JournalIntegrityError(
+                f"journal sequence {transaction.sequence} is not the contiguous "
+                f"next record for adopted sequence {adopted} (gap, reversal, or "
+                "older-after-newer)",
+                epoch_id=view.epoch_id,
+                sequence=transaction.sequence,
+            )
         new_payload = apply_semantic_effects(
             view.nodes_export, transaction.effects, mode=mode, diagnostics=diagnostics
         )
@@ -709,8 +826,15 @@ def apply_journal_transaction(
             epoch_id=view.epoch_id,
             adopted_sequence=transaction.sequence,
             nodes_export=new_payload,
+            account_scope_id=view.account_scope_id,
         )
     if isinstance(cache_view_or_payload, Mapping):
+        if expected_account is not None and transaction.account_scope_id != expected_account:
+            raise CoherenceAccountMismatchError(
+                "journal transaction account does not match the expected account",
+                account_scope_id=expected_account,
+                sequence=transaction.sequence,
+            )
         return apply_semantic_effects(
             cache_view_or_payload, transaction.effects, mode=mode, diagnostics=diagnostics
         )

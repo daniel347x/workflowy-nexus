@@ -43,7 +43,9 @@ class CacheView:
 
     ``nodes_export`` and ``nodes_by_id`` reference the SAME owned node
     objects within one view, but no object is aliased to caller-owned input
-    or to another view.
+    or to another view.  ``account_scope_id`` is optional in S01 scaffold
+    use; replay/adoption (S03) binds it so journal application can reject
+    cross-account records (audit amendment A6).
     """
 
     epoch_number: int
@@ -51,6 +53,7 @@ class CacheView:
     adopted_sequence: int
     nodes_export: dict[str, Any]
     nodes_by_id: dict[str, dict[str, Any]]
+    account_scope_id: str | None = None
 
     @classmethod
     def build(
@@ -60,10 +63,14 @@ class CacheView:
         epoch_id: str,
         adopted_sequence: int,
         nodes_export: Mapping[str, Any],
+        account_scope_id: str | None = None,
     ) -> CacheView:
         """Deep-copy/normalize ownership and build exactly one ID index.
 
-        Duplicate or missing node IDs fail before publication.
+        Deep-owns the ENTIRE payload — nodes AND top-level nested metadata —
+        while retaining one shared node identity between ``nodes_export``
+        and ``nodes_by_id``.  Duplicate or missing node IDs fail before
+        publication.
         """
 
         if isinstance(epoch_number, bool) or not isinstance(epoch_number, int) or epoch_number < 0:
@@ -76,18 +83,22 @@ class CacheView:
             or adopted_sequence < 0
         ):
             raise CacheViewError("CacheView: adopted_sequence must be a non-negative integer")
+        if account_scope_id is not None:
+            from .paths import validate_account_scope_id
+
+            validate_account_scope_id(account_scope_id)
         if not isinstance(nodes_export, Mapping):
             raise CacheViewError("CacheView: nodes_export must be a mapping")
         nodes = nodes_export.get("nodes")
         if not isinstance(nodes, list):
             raise CacheViewError("CacheView: nodes_export is missing its 'nodes' list")
 
-        owned_nodes: list[dict[str, Any]] = []
+        owned_export = copy.deepcopy(dict(nodes_export))
+        owned_nodes = owned_export["nodes"]
         index: dict[str, dict[str, Any]] = {}
-        for raw in nodes:
-            if not isinstance(raw, Mapping):
+        for node in owned_nodes:
+            if not isinstance(node, dict):
                 raise CacheViewError("CacheView: node entries must be objects")
-            node = copy.deepcopy(dict(raw))
             node_id = node.get("id")
             if node_id is None or not str(node_id).strip():
                 raise CacheViewError("CacheView: node with missing/blank id")
@@ -95,17 +106,15 @@ class CacheView:
             node["id"] = node_id
             if node_id in index:
                 raise CacheViewError(f"CacheView: duplicate node id {node_id!r}")
-            owned_nodes.append(node)
             index[node_id] = node
 
-        owned_export = dict(nodes_export)
-        owned_export["nodes"] = owned_nodes
         return cls(
             epoch_number=epoch_number,
             epoch_id=epoch_id,
             adopted_sequence=adopted_sequence,
             nodes_export=owned_export,
             nodes_by_id=index,
+            account_scope_id=account_scope_id,
         )
 
 
@@ -156,8 +165,11 @@ class CacheViewPublisher:
     ) -> CacheView:
         """Capture, transform privately, and atomically publish the result.
 
-        The transform receives the captured immutable view and MUST return
-        a NEW CacheView (never a mutated alias of its input).
+        The transform runs OUTSIDE the publisher mutex (audit amendment
+        A5.2): the mutex only ever covers reference reads and the final
+        identity compare-and-swap, so a slow transform never blocks
+        concurrent captures.  The transform receives the captured immutable
+        view and MUST return a NEW CacheView (never a mutated alias).
         """
 
         with self._mutex:
@@ -166,10 +178,15 @@ class CacheViewPublisher:
                 raise CacheViewError(
                     "stale publication: expected current view no longer current"
                 )
-            new_view = transform(current)
-            if not isinstance(new_view, CacheView):
-                raise CacheViewError("transform must return a CacheView")
-            if new_view is current:
-                raise CacheViewError("transform must not return its input view")
+        new_view = transform(current)
+        if not isinstance(new_view, CacheView):
+            raise CacheViewError("transform must return a CacheView")
+        if new_view is current:
+            raise CacheViewError("transform must not return its input view")
+        with self._mutex:
+            if self._view is not current:
+                raise CacheViewError(
+                    "stale publication: view changed while the new view was building"
+                )
             self._view = new_view
             return new_view

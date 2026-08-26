@@ -77,7 +77,12 @@ def test_kill_at_every_named_fault_point(tmp_path, point):
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
     jobs_root = str(paths.account_root.parent.parent)
     proc = launch_subprocess(_CHILD_CODE, ACCOUNT_A, jobs_root, str(TESTS_DIR), point)
-    out, err = proc.communicate(timeout=60)
+    try:
+        out, err = proc.communicate(timeout=60)
+    except BaseException:
+        proc.kill()
+        proc.communicate(timeout=10)
+        raise
     assert proc.returncode == 42, (out, err)
     assert "SURVIVED" not in out
 
@@ -118,7 +123,7 @@ def test_reader_loop_observes_only_complete_old_or_new_json(tmp_path):
     def reader() -> None:
         result_holder["result"] = run_reader_loop(target, stop, acceptable=[gen_a, gen_b])
 
-    thread = threading.Thread(target=reader)
+    thread = threading.Thread(target=reader, daemon=True)
     thread.start()
     for _ in range(100):
         atomic_write_json_durable(target, gen_b)
@@ -164,3 +169,22 @@ def test_transport_outcome_seam():
         script(None)
     with pytest.raises(ValueError):
         TransportOutcome("bogus_kind")
+
+
+# ---------------------------------------------------------------------------
+# Audit-gate addition (A8)
+# ---------------------------------------------------------------------------
+
+
+def test_import_coherence_does_not_import_server():
+    """Importing the dependency-light coherence package must not pull the
+    FastMCP server, credentials, or broker machinery."""
+    code = (
+        "import workflowy_mcp.coherence, sys; "
+        "print('server-imported:', 'workflowy_mcp.server' in sys.modules)"
+    )
+    result = launch_subprocess(code)
+    out, err = result.communicate(timeout=30)
+    assert result.returncode == 0, err
+    assert "server-imported: False" in out
+    assert "server.py" not in err

@@ -93,9 +93,9 @@ class CoherenceLockError(CoherenceError):
     ) -> None:
         self.busy = busy
         self.detail = detail
-        recovery = "retry" if busy else "refresh"
+        # recovery_class must be set BEFORE the base formats the context.
+        self.recovery_class = "retry" if busy else "refresh"
         super().__init__(message, **kwargs)
-        self.recovery_class = recovery
 
 
 class ManifestConflictError(CoherenceError):

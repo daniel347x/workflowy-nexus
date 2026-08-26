@@ -22,7 +22,6 @@ from __future__ import annotations
 from .cache_view import CacheView, CacheViewPublisher
 from .canonical_node import (
     CANONICAL_KEYS,
-    MISSING,
     IngestionProfile,
     canonicalize_cache_node,
     canonicalize_nodes_export,
@@ -91,7 +90,6 @@ from .schema import (
 __all__ = [
     "CANONICAL_KEYS",
     "CHILD_ORDER",
-    "MISSING",
     "NODE_CREATE",
     "NODE_FIELDS",
     "NODE_PARENTAGE",

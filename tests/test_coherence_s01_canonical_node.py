@@ -64,15 +64,21 @@ def test_explicit_null_vs_absent():
 
 
 def test_cp_completion_flag_semantics():
+    """The explicit schema decision (S01 amendment): `completed` is a
+    first-class canonical key; legacy `cp` is its alias; `completedAt` is
+    never fabricated from the flag."""
     # completedAt present -> cp redundant, consumed
     node = canonicalize_cache_node({"id": "n", "completedAt": 42, "cp": True}, FULL)
     assert node["completedAt"] == 42 and "cp" not in node
-    # cp falsy -> explicit not-completed
+    # canonical `completed` wins over cp by presence
+    node = canonicalize_cache_node({"id": "n", "completed": True, "cp": False}, FULL)
+    assert node["completed"] is True and "cp" not in node
+    # cp falsy -> completed=False (consumed); completedAt untouched/absent
     node = canonicalize_cache_node({"id": "n", "cp": False}, FULL)
-    assert node["completedAt"] is None and "cp" not in node
-    # cp truthy without completedAt -> flag preserved, no fabricated timestamp
+    assert node["completed"] is False and "cp" not in node and "completedAt" not in node
+    # cp truthy -> completed=True (consumed); no fabricated timestamp
     node = canonicalize_cache_node({"id": "n", "cp": True}, FULL)
-    assert "completedAt" not in node and node["cp"] is True
+    assert node["completed"] is True and "cp" not in node and "completedAt" not in node
 
 
 def test_unknown_keys_preserved_and_input_not_mutated():

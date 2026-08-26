@@ -258,10 +258,17 @@ print('DONE')
         )
         for _ in range(3)
     ]
-    for worker in workers:
-        out, err = worker.communicate(timeout=60)
-        assert worker.returncode == 0, err
-        assert "DONE" in out
+    try:
+        for worker in workers:
+            out, err = worker.communicate(timeout=60)
+            assert worker.returncode == 0, err
+            assert "DONE" in out
+    except BaseException:
+        for worker in workers:
+            worker.kill()
+        for worker in workers:
+            worker.communicate(timeout=10)
+        raise
     report = inspect_journal(paths, read_manifest(paths))
     assert read_manifest(paths).journal_head_seq == 12
     assert report["active_range_records"] == list(range(1, 13))
@@ -281,3 +288,129 @@ def test_two_account_scopes_have_independent_streams(tmp_path):
     assert read_manifest(paths_a).journal_head_seq == 2
     assert read_manifest(paths_b).journal_head_seq == 1
     assert paths_a.journal_dir != paths_b.journal_dir
+
+
+# ---------------------------------------------------------------------------
+# Audit-gate additions (A7, lineage)
+# ---------------------------------------------------------------------------
+
+
+def _plant_orphan(paths, sequence, epoch_id, mutate=None, account=ACCOUNT_A):
+    from workflowy_mcp.coherence.durable_io import atomic_write_json_durable
+    from workflowy_mcp.coherence.schema import JournalTransaction
+
+    orphan = JournalTransaction(
+        schema_version=1,
+        account_scope_id=account,
+        sequence=sequence,
+        previous_sequence=sequence - 1,
+        transaction_id=f"orphan{sequence:026d}",
+        published_epoch_id=epoch_id,
+        operation_kind="test",
+        committed_at="2026-11-01T00:00:00+00:00",
+        producer=_producer(),
+        verification=(),
+        effects=tuple(_effects()),
+    )
+    doc = orphan.to_dict()
+    if mutate is not None:
+        doc = mutate(doc)
+    atomic_write_json_durable(paths.journal_dir / journal_record_filename(sequence), doc)
+
+
+def test_unknown_transaction_version_orphan_quarantined(tmp_path):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    record1, _ = _append(paths)
+    _plant_orphan(paths, 2, record1.published_epoch_id,
+                  mutate=lambda d: {**d, "schema_version": 99})
+    with pytest.raises(JournalIntegrityError):
+        _append(paths)
+    report = inspect_journal(paths, read_manifest(paths))
+    assert len(report["quarantined"]) == 1
+    assert read_manifest(paths).journal_head_seq == 1
+
+
+def test_unknown_effect_version_orphan_quarantined(tmp_path):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    record1, _ = _append(paths)
+
+    def mutate(doc):
+        doc["effects"][0]["effect_version"] = 99
+        return doc
+
+    _plant_orphan(paths, 2, record1.published_epoch_id, mutate=mutate)
+    with pytest.raises(JournalIntegrityError):
+        _append(paths)
+    assert len(inspect_journal(paths, read_manifest(paths))["quarantined"]) == 1
+
+
+def test_invalid_effect_payload_orphan_quarantined(tmp_path):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    record1, _ = _append(paths)
+
+    def mutate(doc):
+        doc["effects"] = [{
+            "effect_type": "node_fields",
+            "effect_version": 1,
+            "payload": {"node_id": "A", "field_mask": ["priority"], "values": {"priority": 1}},
+        }]
+        return doc
+
+    _plant_orphan(paths, 2, record1.published_epoch_id, mutate=mutate)
+    with pytest.raises(JournalIntegrityError):
+        _append(paths)
+    assert len(inspect_journal(paths, read_manifest(paths))["quarantined"]) == 1
+
+
+def test_post_epoch_cut_lineage_from_fresh_process(tmp_path):
+    """After an S02-style epoch cut, a FRESH process validates the post-cut
+    tail via the manifest's DURABLE previous_epoch_id — no caller whitelist."""
+    from workflowy_mcp.coherence import manifest_with_updates, write_manifest
+
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    record1, manifest1 = _append(paths)
+    old_epoch = manifest1.epoch_id
+    # Simulate an epoch cut: new epoch, base incorporated through seq 1,
+    # journal floor 2, durable predecessor recorded.
+    cut = manifest_with_updates(
+        manifest1,
+        epoch_number=1,
+        epoch_id="f" * 32,
+        base_snapshot_path=str(tmp_path / "base.json"),
+        base_incorporated_through_seq=1,
+        journal_floor_seq=2,
+        journal_head_seq=1,
+        coherence_mode="transition",
+        previous_epoch_id=old_epoch,
+    )
+    write_manifest(paths, cut, expected_epoch_id=manifest1.epoch_id,
+                   expected_head_seq=manifest1.journal_head_seq)
+    # Post-cut orphan at seq 2 naming the PREVIOUS epoch: lineage-valid.
+    _plant_orphan(paths, 2, old_epoch)
+    # A second fresh process appends: adopts the orphan, appends seq 3.
+    code = """
+import os, sys
+from workflowy_mcp.coherence import (
+    JournalProducer, SemanticEffect, append_journal_transaction, coherence_paths,
+)
+paths = coherence_paths(sys.argv[1], jobs_root=sys.argv[2])
+producer = JournalProducer(pid=os.getpid(), pid_create_time=1.0,
+                           owner_kind='process', ownership_kind='none')
+record, manifest = append_journal_transaction(
+    paths, operation_kind='test',
+    effects=[SemanticEffect.tombstone(['x'])], producer=producer,
+    cache_by_id={'x': {'id': 'x'}},
+)
+print(manifest.journal_head_seq)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code, ACCOUNT_A, str(paths.account_root.parent.parent)],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip().splitlines()[-1] == "3"
+    # A random-epoch post-cut orphan is lineage-INVALID: quarantined.
+    _plant_orphan(paths, 4, "0" * 32)
+    with pytest.raises(JournalIntegrityError):
+        _append(paths)
+    assert len(inspect_journal(paths, read_manifest(paths))["quarantined"]) == 1

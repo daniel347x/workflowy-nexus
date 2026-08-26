@@ -30,12 +30,13 @@ from typing import Any, Literal
 from .. import carto_job_governance as gov
 from .errors import (
     CoherenceAccountMismatchError,
+    CoherenceError,
     CoherenceSchemaError,
     CoherenceStateMissingError,
     ManifestConflictError,
     UnsupportedCoherenceSchemaError,
 )
-from .paths import CoherencePaths, validate_account_scope_id
+from .paths import CoherencePaths, coherence_lock, validate_account_scope_id
 
 SCHEMA_VERSION = 1
 
@@ -161,6 +162,35 @@ def _bound_detail(value: str | None) -> str | None:
     return value
 
 
+def _optional_str_field(value: Any, key: str, artifact: str) -> str | None:
+    """Constructor-side strict optional-string validation (A9)."""
+
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise CoherenceSchemaError(f"{artifact}: {key} must be a string or null")
+    return value
+
+
+def _attach_context(
+    exc: BaseException, *, path: Any = None, account: str | None = None
+) -> BaseException:
+    """Re-attach known artifact context to constructor-raised errors (so a
+    malformed on-disk artifact never reports path=None)."""
+
+    if isinstance(exc, CoherenceError):
+        additions: list[str] = []
+        if exc.path is None and path is not None:
+            exc.path = str(path)
+            additions.append(f"path={exc.path}")
+        if exc.account_scope_id is None and account is not None:
+            exc.account_scope_id = account
+            additions.append(f"account={account}")
+        if additions and exc.args:
+            exc.args = (f"{exc.args[0]} (+{', '.join(additions)})",)
+    return exc
+
+
 def _new_epoch_id() -> str:
     return secrets.token_hex(16)
 
@@ -209,6 +239,9 @@ class DirtyBarrierState:
             raise CoherenceSchemaError("dirty barrier: active must be a boolean")
         if isinstance(self.generation, bool) or not isinstance(self.generation, int) or self.generation < 0:
             raise CoherenceSchemaError("dirty barrier: generation must be a non-negative integer")
+        _optional_str_field(self.reason_code, "reason_code", "dirty barrier")
+        _optional_str_field(self.detail, "detail", "dirty barrier")
+        _optional_str_field(self.transaction_id, "transaction_id", "dirty barrier")
         if self.active:
             if not self.reason_code:
                 raise CoherenceSchemaError("dirty barrier: active state requires reason_code")
@@ -218,6 +251,11 @@ class DirtyBarrierState:
             if not isinstance(self.affected_region, dict):
                 raise CoherenceSchemaError("dirty barrier: affected_region must be an object or null")
             _require_json_safe(self.affected_region, "affected_region", "dirty barrier")
+            # Deep-own the region so the frozen model cannot be mutated
+            # through the caller's dict (A9 deep immutability).
+            import copy as _copy
+
+            object.__setattr__(self, "affected_region", _copy.deepcopy(self.affected_region))
         if self.raised_at is not None:
             _require_timestamp(self.raised_at, "raised_at", "dirty barrier")
 
@@ -238,6 +276,8 @@ class DirtyBarrierState:
         )
 
     def to_dict(self) -> dict[str, Any]:
+        import copy as _copy
+
         return {
             "schema_version": self.schema_version,
             "account_scope_id": self.account_scope_id,
@@ -246,7 +286,7 @@ class DirtyBarrierState:
             "reason_code": self.reason_code,
             "detail": self.detail,
             "transaction_id": self.transaction_id,
-            "affected_region": self.affected_region,
+            "affected_region": _copy.deepcopy(self.affected_region),
             "raised_at": self.raised_at,
         }
 
@@ -257,19 +297,22 @@ class DirtyBarrierState:
         account = payload.get("account_scope_id")
         if not isinstance(account, str):
             raise CoherenceSchemaError("dirty barrier: account_scope_id required", path=path)
-        return cls(
-            schema_version=SCHEMA_VERSION,
-            account_scope_id=validate_account_scope_id(account),
-            active=_require_bool(payload, "active", "dirty barrier", path=path),
-            generation=_require_int(payload, "generation", "dirty barrier", minimum=0, path=path),
-            reason_code=_optional_str(payload, "reason_code", "dirty barrier", path=path),
-            detail=_optional_str(payload, "detail", "dirty barrier", path=path),
-            transaction_id=_optional_str(payload, "transaction_id", "dirty barrier", path=path),
-            affected_region=payload.get("affected_region"),
-            raised_at=_optional_timestamp(
-                payload.get("raised_at"), "raised_at", "dirty barrier", path=path
-            ),
-        )
+        try:
+            return cls(
+                schema_version=SCHEMA_VERSION,
+                account_scope_id=validate_account_scope_id(account),
+                active=_require_bool(payload, "active", "dirty barrier", path=path),
+                generation=_require_int(payload, "generation", "dirty barrier", minimum=0, path=path),
+                reason_code=_optional_str(payload, "reason_code", "dirty barrier", path=path),
+                detail=_optional_str(payload, "detail", "dirty barrier", path=path),
+                transaction_id=_optional_str(payload, "transaction_id", "dirty barrier", path=path),
+                affected_region=payload.get("affected_region"),
+                raised_at=_optional_timestamp(
+                    payload.get("raised_at"), "raised_at", "dirty barrier", path=path
+                ),
+            )
+        except CoherenceError as exc:
+            raise _attach_context(exc, path=path, account=account) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -316,6 +359,9 @@ class ExternalDirtState:
             raise CoherenceSchemaError(
                 f"external dirt: mutation_kind must be one of {sorted(_DIRT_MUTATION_KINDS)} or null"
             )
+        _optional_str_field(self.node_uuid, "node_uuid", "external dirt")
+        _optional_str_field(self.parent_uuid, "parent_uuid", "external dirt")
+        _optional_str_field(self.detail, "detail", "external dirt")
         if self.active and not self.observed_at:
             raise CoherenceSchemaError("external dirt: active state requires observed_at")
         if self.observed_at is not None:
@@ -375,6 +421,12 @@ class ExternalDirtState:
 # ---------------------------------------------------------------------------
 
 
+# @beacon[
+#   id=coherence@schema-models,
+#   slice_labels=nexus--architecture,carto-governance,core-v1-keep,
+#   kind=ast,
+#   comment=S01 durable manifest authority model: account/epoch identity (with durable previous_epoch_id for post-cut lineage), base incorporation watermark, journal floor/head, coherence mode, nested hard dirty barrier; strict v1 validation with every lineage invariant fail-closed.,
+# ]
 @dataclass(frozen=True)
 class CoherenceManifest:
     """The Coherence Manifest: account/epoch identity, base snapshot lineage,
@@ -392,6 +444,9 @@ class CoherenceManifest:
     dirty_status: DirtyBarrierState
     created_at: str
     updated_at: str
+    # Durable immediate-predecessor epoch identity (S02 forward-blocking
+    # lineage fix): set by the epoch publisher at a cut; None in bootstrap.
+    previous_epoch_id: str | None = None
 
     _KEYS = (
         "schema_version",
@@ -406,6 +461,7 @@ class CoherenceManifest:
         "dirty_status",
         "created_at",
         "updated_at",
+        "previous_epoch_id",
     )
 
     def __post_init__(self) -> None:
@@ -423,6 +479,12 @@ class CoherenceManifest:
                 raise CoherenceSchemaError(f"manifest: {key} must be a non-negative integer")
         if not isinstance(self.epoch_id, str) or not self.epoch_id:
             raise CoherenceSchemaError("manifest: epoch_id must be a nonempty string")
+        if self.previous_epoch_id is not None and (
+            not isinstance(self.previous_epoch_id, str) or not self.previous_epoch_id
+        ):
+            raise CoherenceSchemaError(
+                "manifest: previous_epoch_id must be a nonempty string or null"
+            )
         if self.coherence_mode not in _COHERENCE_MODES:
             raise CoherenceSchemaError(
                 f"manifest: coherence_mode must be one of {sorted(_COHERENCE_MODES)}"
@@ -479,6 +541,7 @@ class CoherenceManifest:
             "dirty_status": self.dirty_status.to_dict(),
             "created_at": self.created_at,
             "updated_at": self.updated_at,
+            "previous_epoch_id": self.previous_epoch_id,
         }
 
     @classmethod
@@ -496,30 +559,36 @@ class CoherenceManifest:
             raise CoherenceSchemaError(
                 "manifest: base_snapshot_path must be a string or null", path=path
             )
-        return cls(
-            schema_version=SCHEMA_VERSION,
-            account_scope_id=validate_account_scope_id(account),
-            epoch_number=_require_int(payload, "epoch_number", "manifest", minimum=0, path=path),
-            epoch_id=_require_str(payload, "epoch_id", "manifest", path=path),
-            base_snapshot_path=base_path,
-            base_incorporated_through_seq=_require_int(
-                payload, "base_incorporated_through_seq", "manifest", minimum=0, path=path
-            ),
-            journal_floor_seq=_require_int(
-                payload, "journal_floor_seq", "manifest", minimum=0, path=path
-            ),
-            journal_head_seq=_require_int(
-                payload, "journal_head_seq", "manifest", minimum=0, path=path
-            ),
-            coherence_mode=payload.get("coherence_mode"),
-            dirty_status=DirtyBarrierState.from_dict(dirty, path=path),
-            created_at=_require_timestamp(
-                payload.get("created_at"), "created_at", "manifest", path=path
-            ),
-            updated_at=_require_timestamp(
-                payload.get("updated_at"), "updated_at", "manifest", path=path
-            ),
-        )
+        try:
+            return cls(
+                schema_version=SCHEMA_VERSION,
+                account_scope_id=validate_account_scope_id(account),
+                epoch_number=_require_int(payload, "epoch_number", "manifest", minimum=0, path=path),
+                epoch_id=_require_str(payload, "epoch_id", "manifest", path=path),
+                base_snapshot_path=base_path,
+                base_incorporated_through_seq=_require_int(
+                    payload, "base_incorporated_through_seq", "manifest", minimum=0, path=path
+                ),
+                journal_floor_seq=_require_int(
+                    payload, "journal_floor_seq", "manifest", minimum=0, path=path
+                ),
+                journal_head_seq=_require_int(
+                    payload, "journal_head_seq", "manifest", minimum=0, path=path
+                ),
+                coherence_mode=payload.get("coherence_mode"),
+                dirty_status=DirtyBarrierState.from_dict(dirty, path=path),
+                created_at=_require_timestamp(
+                    payload.get("created_at"), "created_at", "manifest", path=path
+                ),
+                updated_at=_require_timestamp(
+                    payload.get("updated_at"), "updated_at", "manifest", path=path
+                ),
+                previous_epoch_id=_optional_str(
+                    payload, "previous_epoch_id", "manifest", path=path
+                ),
+            )
+        except CoherenceError as exc:
+            raise _attach_context(exc, path=path, account=account) from exc
 
 
 # @beacon[
@@ -604,6 +673,12 @@ def read_manifest(paths: CoherencePaths, *, required: bool = True) -> CoherenceM
             "manifest: top-level JSON must be an object", path=paths.manifest_path
         )
     manifest = CoherenceManifest.from_dict(payload, path=paths.manifest_path)
+    if manifest.account_scope_id != _account_from_paths(paths):
+        raise CoherenceAccountMismatchError(
+            "manifest account does not match the coherence paths account root",
+            path=paths.manifest_path,
+            account_scope_id=manifest.account_scope_id,
+        )
     return manifest
 
 
@@ -655,11 +730,13 @@ def write_manifest(
 def initialize_manifest_if_absent(
     paths: CoherencePaths, manifest: CoherenceManifest
 ) -> CoherenceManifest:
-    """O_EXCL/lock-protected first-writer initialization.
+    """Lock-protected first-writer initialization.
 
-    Creates the coherence directory skeleton and writes the manifest only
-    when absent.  An existing manifest is validated for account agreement
-    and returned unchanged.
+    Creates the coherence directory skeleton, seeds the mutex, then — under
+    the held coherence mutex — writes the manifest ONLY when absent.  Every
+    concurrent initializer returns the ONE persisted first manifest (never
+    its own discarded candidate), so bootstrap lineage is deterministic
+    across processes (audit amendment A1).
     """
 
     from .paths import ensure_coherence_directories
@@ -672,19 +749,20 @@ def initialize_manifest_if_absent(
             path=paths.manifest_path,
             account_scope_id=manifest.account_scope_id,
         )
-    existing = read_manifest(paths, required=False)
-    if existing is not None:
-        if existing.account_scope_id != manifest.account_scope_id:
-            raise CoherenceAccountMismatchError(
-                "existing manifest belongs to another account scope",
-                path=paths.manifest_path,
-                account_scope_id=manifest.account_scope_id,
-            )
-        return existing
-    from .durable_io import atomic_write_json_durable
+    with coherence_lock(paths):
+        existing = read_manifest(paths, required=False)
+        if existing is not None:
+            if existing.account_scope_id != manifest.account_scope_id:
+                raise CoherenceAccountMismatchError(
+                    "existing manifest belongs to another account scope",
+                    path=paths.manifest_path,
+                    account_scope_id=manifest.account_scope_id,
+                )
+            return existing
+        from .durable_io import atomic_write_json_durable
 
-    atomic_write_json_durable(paths.manifest_path, manifest.to_dict())
-    return manifest
+        atomic_write_json_durable(paths.manifest_path, manifest.to_dict())
+        return manifest
 
 
 # ---------------------------------------------------------------------------
@@ -716,12 +794,25 @@ def read_external_dirt(
         raise CoherenceSchemaError(
             "external dirt: top-level JSON must be an object", path=paths.external_dirt_path
         )
-    return ExternalDirtState.from_dict(payload, path=paths.external_dirt_path)
+    state = ExternalDirtState.from_dict(payload, path=paths.external_dirt_path)
+    if state.account_scope_id != _account_from_paths(paths):
+        raise CoherenceAccountMismatchError(
+            "external dirt account does not match the coherence paths account root",
+            path=paths.external_dirt_path,
+            account_scope_id=state.account_scope_id,
+        )
+    return state
 
 
 def write_external_dirt(paths: CoherencePaths, state: ExternalDirtState) -> ExternalDirtState:
     from .durable_io import atomic_write_json_durable
 
+    if state.account_scope_id != _account_from_paths(paths):
+        raise CoherenceAccountMismatchError(
+            "external dirt account does not match the coherence paths account root",
+            path=paths.external_dirt_path,
+            account_scope_id=state.account_scope_id,
+        )
     atomic_write_json_durable(paths.external_dirt_path, state.to_dict())
     return state
 
@@ -732,17 +823,21 @@ def _ensure_mutex_seed(paths: CoherencePaths) -> None:
     msvcrt byte-range locking cannot lock an empty file, and the audited
     ``_open_lock_handle`` writes the seed byte when the file is empty — so
     seeding at initialization keeps first-use contention from racing the
-    seed write itself (a create-time PermissionError that would otherwise
-    surface as a broken-mutex classification).
+    seed write itself.  Race-safe by construction: append-mode open never
+    truncates, a concurrent seeder writes the same single byte, and any
+    OS-level contention (e.g. another process already holding the lock) is
+    advisory-swallowed — the audited opener also seeds on open when empty.
     """
 
+    import os as _os
+
     try:
-        if paths.coherence_mutex.exists() and paths.coherence_mutex.stat().st_size >= 1:
-            return
+        with paths.coherence_mutex.open("ab") as handle:
+            handle.seek(0, _os.SEEK_END)
+            if handle.tell() < 1:
+                handle.write(b"\0")
     except OSError:
         pass
-    with paths.coherence_mutex.open("wb") as handle:
-        handle.write(b"\0")
 
 
 def _account_from_paths(paths: CoherencePaths) -> str:
@@ -754,6 +849,12 @@ def _account_from_paths(paths: CoherencePaths) -> str:
 # ---------------------------------------------------------------------------
 
 
+# @beacon[
+#   id=coherence@journal-models,
+#   slice_labels=nexus--architecture,carto-governance,core-v1-keep,
+#   kind=ast,
+#   comment=S01 journal envelope models: JournalProducer (secret-free ownership/governance provenance), bounded VerificationEvidence (diagnostic, never reducer authority), immutable JournalTransaction with construction-time JSON-safety.,
+# ]
 @dataclass(frozen=True)
 class JournalProducer:
     """Who produced a record.  Carries no secret; supports later
@@ -792,6 +893,8 @@ class JournalProducer:
             raise CoherenceSchemaError(
                 f"producer: ownership_kind must be one of {sorted(_OWNERSHIP_KINDS)}"
             )
+        _optional_str_field(self.ownership_token, "ownership_token", "producer")
+        _optional_str_field(self.job_id, "job_id", "producer")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -836,6 +939,9 @@ class VerificationEvidence:
             raise CoherenceSchemaError("verification: kind must be a nonempty string")
         if not isinstance(self.outcome, str) or not self.outcome:
             raise CoherenceSchemaError("verification: outcome must be a nonempty string")
+        _optional_str_field(self.node_uuid, "node_uuid", "verification")
+        _optional_str_field(self.parent_uuid, "parent_uuid", "verification")
+        _optional_str_field(self.detail, "detail", "verification")
         object.__setattr__(self, "detail", _bound_detail(self.detail))
 
     def to_dict(self) -> dict[str, Any]:
@@ -921,8 +1027,27 @@ class JournalTransaction:
         _require_timestamp(self.committed_at, "committed_at", "journal transaction")
         if not isinstance(self.producer, JournalProducer):
             raise CoherenceSchemaError("journal transaction: producer invalid")
+        for entry in self.verification:
+            if not isinstance(entry, VerificationEvidence):
+                raise CoherenceSchemaError(
+                    "journal transaction: verification entries must be VerificationEvidence"
+                )
         if not self.effects:
             raise CoherenceSchemaError("journal transaction: effects must be nonempty")
+        for effect in self.effects:
+            if not (hasattr(effect, "effect_type") and hasattr(effect, "to_dict")):
+                raise CoherenceSchemaError(
+                    "journal transaction: effects entries must be SemanticEffect objects"
+                )
+        # The whole envelope must be JSON-safe at CONSTRUCTION (A9): caller
+        # schema bugs surface as typed schema errors here, never as physical
+        # JournalPublicationError during the durable write.
+        try:
+            json.dumps(self.to_dict())
+        except (TypeError, ValueError) as exc:
+            raise CoherenceSchemaError(
+                f"journal transaction: envelope is not JSON-safe: {exc}"
+            ) from exc
 
     def to_dict(self) -> dict[str, Any]:
         return {

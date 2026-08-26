@@ -123,6 +123,7 @@ CANONICAL_KEYS: tuple[str, ...] = (
     "createdAt",
     "modifiedAt",
     "completedAt",
+    "completed",
 )
 
 # Alias chains in precedence order (canonical key first).  Presence, never
@@ -136,6 +137,16 @@ _ALIAS_CHAINS: dict[str, tuple[str, ...]] = {
     "createdAt": ("createdAt", "created"),
     "modifiedAt": ("modifiedAt", "modified"),
     "completedAt": ("completedAt",),
+    # EXPLICIT SCHEMA DECISION (S01 amendment): `completed` (bool|null) is a
+    # first-class canonical key — the v1 wire carries it alongside
+    # `completedAt` (P6) — and the legacy `cp` flag is its alias.  The flag
+    # is consumed into the canonical key: cp truthy -> completed=True;
+    # cp falsy -> completed=False.  `completedAt` is NEVER fabricated from
+    # the flag (no invented timestamps); the two coexist exactly as the
+    # wire carries them.  `completed` is canonical but NOT a maskable
+    # content field in S01 effects (completion flows through the production
+    # mechanism; masking is a deliberate S12 decision).
+    "completed": ("completed", "cp"),
 }
 _KNOWN_ALIAS_KEYS = frozenset(
     alias for chain in _ALIAS_CHAINS.values() for alias in chain[1:]
@@ -193,7 +204,7 @@ class _ProfileSpec:
 _ALL_NODE_FIELDS = frozenset(key for key in CANONICAL_KEYS if key != "id")
 # The P6-probed child-listing field set (every canonical field except id).
 _LISTING_FIELDS = frozenset(
-    {"name", "note", "parent_id", "priority", "data", "createdAt", "modifiedAt", "completedAt"}
+    {"name", "note", "parent_id", "priority", "data", "createdAt", "modifiedAt", "completedAt", "completed"}
 )
 
 _PROFILE_TABLE: dict[IngestionProfile, _ProfileSpec] = {
@@ -296,21 +307,8 @@ def canonicalize_cache_node(
             value = _decode_text(value, profile, field=key)
         canonical[key] = value
 
-    # `cp` (legacy completion flag): consumed as completion-STATE evidence.
-    # - explicit completedAt present -> cp is redundant, consumed.
-    # - cp falsy -> canonical completedAt = None (explicit not-completed).
-    # - cp truthy with no completedAt -> completion at an unknown time: the
-    #   flag is preserved verbatim (no fabricated timestamps) and
-    #   completedAt stays ABSENT (distinct from explicit not-completed).
-    if "cp" in raw and "completedAt" not in raw:
-        flag = raw.get("cp")
-        if flag:
-            canonical["cp"] = flag
-        else:
-            canonical["completedAt"] = None
-
     for key, value in raw.items():
-        if key in CANONICAL_KEYS or key in _KNOWN_ALIAS_KEYS or key in ("id", "cp"):
+        if key in CANONICAL_KEYS or key in _KNOWN_ALIAS_KEYS or key == "id":
             continue
         canonical[key] = value
     return canonical
