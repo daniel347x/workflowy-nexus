@@ -583,3 +583,87 @@ def test_contradictory_transaction_combinations_rejected():
             [SemanticEffect.tombstone(["A"]), SemanticEffect.node_parentage("A", "Q")],
             _by_id(cache), mode=STRICT,
         )
+
+
+# ---------------------------------------------------------------------------
+# Audit residual — structural inter-effect conflict matrix
+# ---------------------------------------------------------------------------
+
+
+def test_conflicting_node_parentage_values_rejected():
+    cache = _cache()
+    effects = [
+        SemanticEffect.node_parentage("A", "Q"),
+        SemanticEffect.node_parentage("A", "P"),
+    ]
+    for mode in (STRICT, REPLAY):
+        with pytest.raises(EffectValidationError):
+            validate_transaction_effects(effects, _by_id(cache), mode=mode)
+    # identical duplicate is harmless
+    validate_transaction_effects(
+        [SemanticEffect.node_parentage("A", "Q"), SemanticEffect.node_parentage("A", "Q")],
+        _by_id(cache), mode=STRICT,
+    )
+
+
+def test_conflicting_child_order_declarations_rejected():
+    cache = _cache()
+    effects = [
+        SemanticEffect.child_order("P", ["A", "B"]),
+        SemanticEffect.child_order("P", ["B", "A"]),
+    ]
+    for mode in (STRICT, REPLAY):
+        with pytest.raises(EffectValidationError):
+            validate_transaction_effects(effects, _by_id(cache), mode=mode)
+    # identical duplicate is harmless
+    validate_transaction_effects(
+        [SemanticEffect.child_order("P", ["A", "B"]), SemanticEffect.child_order("P", ["A", "B"])],
+        _by_id(cache), mode=STRICT,
+    )
+
+
+def test_tombstoned_id_listed_in_child_order_rejected_both_orders():
+    cache = _cache()
+    order = SemanticEffect.child_order("P", ["A", "B"])
+    tombstone = SemanticEffect.tombstone(["A"])
+    for effects in ([tombstone, order], [order, tombstone]):
+        for mode in (STRICT, REPLAY):
+            with pytest.raises(EffectValidationError):
+                validate_transaction_effects(effects, _by_id(cache), mode=mode)
+
+
+def test_parentage_and_child_order_must_agree():
+    cache = _cache()
+    # node_parentage A->Q but child_order lists A under P
+    with pytest.raises(EffectValidationError):
+        validate_transaction_effects(
+            [SemanticEffect.node_parentage("A", "Q"), SemanticEffect.child_order("P", ["A", "B"])],
+            _by_id(cache), mode=STRICT,
+        )
+    # node_parentage A->P but the child_order for P omits A
+    with pytest.raises(EffectValidationError):
+        validate_transaction_effects(
+            [SemanticEffect.node_parentage("A", "P"), SemanticEffect.child_order("P", ["B"])],
+            _by_id(cache), mode=REPLAY,
+        )
+    # agreement is accepted: parentage A->Q with A listed under Q
+    cache2 = _cache()
+    cache2["nodes"].append({"id": "Q", "name": "q-parent", "priority": 2})
+    validate_transaction_effects(
+        [SemanticEffect.node_parentage("A", "Q"), SemanticEffect.child_order("Q", ["A"])],
+        _by_id(cache2), mode=STRICT,
+    )
+
+
+def test_accepted_transaction_never_fails_from_static_contradiction():
+    """A transaction accepted by strict validation against an authoritative
+    cache must not later fail application from static inter-effect
+    contradictions (membership changes here are all explained)."""
+    cache = _cache()
+    effects = [
+        SemanticEffect.node_fields("A", ["name"], {"name": "renamed"}),
+        SemanticEffect.child_order("P", ["B", "A"]),
+    ]
+    validate_transaction_effects(effects, _by_id(cache), mode=STRICT)
+    out = apply_semantic_effects(cache, effects, mode=STRICT)  # must not raise
+    assert _by_id(out)["A"]["name"] == "renamed"

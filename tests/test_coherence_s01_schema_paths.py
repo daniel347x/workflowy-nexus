@@ -82,7 +82,7 @@ def test_dirty_barrier_roundtrip_and_active_requires_reason():
         reason_code="ambiguous_commit",
         detail="d",
         transaction_id="t",
-        _affected_region={"parent_uuid": "p"},
+        affected_region={"parent_uuid": "p"},
         raised_at=NOW,
     )
     assert DirtyBarrierState.from_dict(active.to_dict()) == active
@@ -95,7 +95,7 @@ def test_dirty_barrier_roundtrip_and_active_requires_reason():
             reason_code=None,
             detail=None,
             transaction_id=None,
-            _affected_region=None,
+            affected_region=None,
             raised_at=None,
         )
 
@@ -520,7 +520,7 @@ def test_constructor_strictness_direct():
     with pytest.raises(CoherenceSchemaError):
         DirtyBarrierState(
             schema_version=1, account_scope_id=ACCOUNT_A, active=True, generation=1,
-            reason_code=42, detail=None, transaction_id=None, _affected_region=None,
+            reason_code=42, detail=None, transaction_id=None, affected_region=None,
             raised_at=NOW,
         )
     with pytest.raises(CoherenceSchemaError):
@@ -568,7 +568,7 @@ def test_dirty_barrier_affected_region_deeply_immutable():
     barrier = DirtyBarrierState(
         schema_version=1, account_scope_id=ACCOUNT_A, active=True, generation=1,
         reason_code="ambiguous_commit", detail=None, transaction_id=None,
-        _affected_region=region, raised_at=NOW,
+        affected_region=region, raised_at=NOW,
     )
     # Caller mutation after construction cannot affect the model.
     region["x"].append(3)
@@ -594,3 +594,20 @@ def test_previous_epoch_invariants():
         **_manifest_kwargs(epoch_number=1, epoch_id="f" * 32, previous_epoch_id="e" * 32)
     )
     assert manifest.previous_epoch_id == "e" * 32
+
+
+def test_dirty_barrier_public_constructor_surface():
+    """The SPECIFIED public constructor surface: ``affected_region=`` works
+    directly (S04 will construct production barriers this way), while the
+    stored value stays deep-owned and escapes only as a copy."""
+    region = {"parent_uuid": "P", "tags": ["a"]}
+    barrier = DirtyBarrierState(
+        schema_version=1, account_scope_id=ACCOUNT_A, active=True, generation=1,
+        reason_code="ambiguous_commit", detail=None, transaction_id=None,
+        affected_region=region, raised_at=NOW,
+    )
+    region["tags"].append("MUTATED")
+    assert barrier.affected_region == {"parent_uuid": "P", "tags": ["a"]}
+    barrier.affected_region["tags"].append("x")
+    assert barrier.affected_region == {"parent_uuid": "P", "tags": ["a"]}
+    assert DirtyBarrierState.from_dict(barrier.to_dict()) == barrier

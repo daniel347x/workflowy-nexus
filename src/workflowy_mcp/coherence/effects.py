@@ -461,6 +461,66 @@ def validate_transaction_effects(
         for index, effect in enumerate(effects)
         if effect.effect_type == NODE_CREATE
     }
+    # Structural owner maps (audit residual: inter-effect conflict matrix).
+    # Two effects owning the same final structural state must AGREE.
+    parentage_owner: dict[str, Any] = {}
+    order_owner: dict[str, tuple] = {}
+    listed_owner: dict[str, str] = {}
+    for effect in effects:
+        if effect.effect_type == NODE_PARENTAGE:
+            target = effect.payload["node_id"]
+            value = effect.payload["parent_id"]
+            if target in parentage_owner and parentage_owner[target] != value:
+                raise EffectValidationError(
+                    f"conflicting node_parentage values for {target!r}: "
+                    f"{parentage_owner[target]!r} vs {value!r}"
+                )
+            parentage_owner[target] = value
+        elif effect.effect_type == CHILD_ORDER:
+            parent_uuid = effect.payload["parent_uuid"]
+            declaration = (
+                tuple(effect.payload["ordered_child_ids"]),
+                None
+                if effect.payload.get("priority_by_id") is None
+                else tuple(sorted(effect.payload["priority_by_id"].items())),
+                None
+                if effect.payload.get("canonical_records") is None
+                else tuple(sorted(effect.payload["canonical_records"].keys())),
+            )
+            if parent_uuid in order_owner and order_owner[parent_uuid] != declaration:
+                raise EffectValidationError(
+                    f"conflicting child_order declarations for parent {parent_uuid!r}"
+                )
+            order_owner[parent_uuid] = declaration
+            for child_id in effect.payload["ordered_child_ids"]:
+                if child_id in listed_owner and listed_owner[child_id] != parent_uuid:
+                    raise EffectValidationError(
+                        f"child {child_id!r} listed under two parents: "
+                        f"{listed_owner[child_id]!r} and {parent_uuid!r}"
+                    )
+                listed_owner[child_id] = parent_uuid
+    # tombstone absence authority vs child_order membership authority.
+    listed_and_tombstoned = sorted(set(listed_owner) & tombstoned)
+    if listed_and_tombstoned:
+        raise EffectValidationError(
+            f"tombstoned ids listed in a child_order effect: {listed_and_tombstoned}"
+        )
+    # node_parentage vs child_order agreement (both own final parentage).
+    for node_id, parent_value in parentage_owner.items():
+        listing_parent = listed_owner.get(node_id)
+        if listing_parent is not None and listing_parent != parent_value:
+            raise EffectValidationError(
+                f"node_parentage({node_id!r} -> {parent_value!r}) disagrees with "
+                f"child_order listing under {listing_parent!r}"
+            )
+        if (
+            listing_parent is None
+            and parent_value in order_owner
+        ):
+            raise EffectValidationError(
+                f"node_parentage({node_id!r} -> {parent_value!r}) but the "
+                f"child_order for {parent_value!r} does not list it"
+            )
     for index, effect in enumerate(effects):
         if effect.effect_type in (NODE_FIELDS, NODE_PARENTAGE):
             # ORDER-AWARE: update-then-delete is coherent; writing to an id

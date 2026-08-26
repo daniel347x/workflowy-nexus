@@ -24,9 +24,11 @@ Recovery authority ranking (audit amendment F2): account identity, global
 sequence contiguity, ``previous_sequence`` chaining, the base incorporation
 watermark, and record schema validity are the LOAD-BEARING validation;
 ``published_epoch_id`` is publication-time provenance consulted only
-through the lineage rule.  S02's epoch-cut publication must be
-implementable WITHOUT amending this protocol: callers pass the epoch
-publisher's known predecessor epoch ids via ``prior_epoch_ids``.
+through the lineage rule.  S02's epoch-cut publication is implementable
+WITHOUT amending this protocol and WITHOUT any caller-side lineage input:
+the epoch publisher records the predecessor in the manifest's durable
+``previous_epoch_id`` field at each cut, and the manifest is the SOLE
+lineage authority (no caller whitelist exists).
 """
 
 from __future__ import annotations

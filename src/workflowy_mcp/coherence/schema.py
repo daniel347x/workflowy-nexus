@@ -204,10 +204,15 @@ def utc_now() -> str:
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class DirtyBarrierState:
     """Durable hard coherence failure state.  S01 validates/constructs only;
-    S04 owns production writes/enforcement."""
+    S04 owns production writes/enforcement.
+
+    The public constructor surface is the SPECIFIED ``affected_region=``
+    keyword; the value is stored deep-owned in a private field and escapes
+    only as a deep copy through the ``affected_region`` property.
+    """
 
     schema_version: int
     account_scope_id: str
@@ -233,6 +238,36 @@ class DirtyBarrierState:
         "raised_at",
     )
 
+    def __init__(
+        self,
+        *,
+        schema_version: int,
+        account_scope_id: str,
+        active: bool,
+        generation: int,
+        reason_code: str | None,
+        detail: str | None,
+        transaction_id: str | None,
+        affected_region: dict | None,
+        raised_at: str | None,
+    ) -> None:
+        import copy as _copy
+
+        object.__setattr__(self, "schema_version", schema_version)
+        object.__setattr__(self, "account_scope_id", account_scope_id)
+        object.__setattr__(self, "active", active)
+        object.__setattr__(self, "generation", generation)
+        object.__setattr__(self, "reason_code", reason_code)
+        object.__setattr__(self, "detail", detail)
+        object.__setattr__(self, "transaction_id", transaction_id)
+        object.__setattr__(
+            self,
+            "_affected_region",
+            None if affected_region is None else _copy.deepcopy(affected_region),
+        )
+        object.__setattr__(self, "raised_at", raised_at)
+        self._validate()
+
     @property
     def affected_region(self) -> dict | None:
         """Deeply immutable by ownership: every read returns a deep copy."""
@@ -241,7 +276,7 @@ class DirtyBarrierState:
 
         return _copy.deepcopy(self._affected_region)
 
-    def __post_init__(self) -> None:
+    def _validate(self) -> None:
         if isinstance(self.schema_version, bool) or self.schema_version != SCHEMA_VERSION:
             raise CoherenceSchemaError("dirty barrier: schema_version must be 1")
         validate_account_scope_id(self.account_scope_id)
@@ -261,11 +296,6 @@ class DirtyBarrierState:
             if not isinstance(self._affected_region, dict):
                 raise CoherenceSchemaError("dirty barrier: affected_region must be an object or null")
             _require_json_safe(self._affected_region, "affected_region", "dirty barrier")
-            # Deep-own the region so the frozen model cannot be mutated
-            # through the caller's dict (A9/S1 deep immutability).
-            import copy as _copy
-
-            object.__setattr__(self, "_affected_region", _copy.deepcopy(self._affected_region))
         if self.raised_at is not None:
             _require_timestamp(self.raised_at, "raised_at", "dirty barrier")
 
@@ -281,7 +311,7 @@ class DirtyBarrierState:
             reason_code=None,
             detail=None,
             transaction_id=None,
-            _affected_region=None,
+            affected_region=None,
             raised_at=None,
         )
 
@@ -314,7 +344,7 @@ class DirtyBarrierState:
                 reason_code=_optional_str(payload, "reason_code", "dirty barrier", path=path),
                 detail=_optional_str(payload, "detail", "dirty barrier", path=path),
                 transaction_id=_optional_str(payload, "transaction_id", "dirty barrier", path=path),
-                _affected_region=payload.get("affected_region"),
+                affected_region=payload.get("affected_region"),
                 raised_at=_optional_timestamp(
                     payload.get("raised_at"), "raised_at", "dirty barrier", path=path
                 ),
