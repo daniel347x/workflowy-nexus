@@ -521,3 +521,65 @@ def test_update_vs_sibling_create_commutativity_matrix():
         mode=REPLAY,
     )
     assert _by_id(state_uc) == _by_id(state_cu)
+
+
+# ---------------------------------------------------------------------------
+# Audit residual R1 — created-node canonical-record agreement + ordering
+# ---------------------------------------------------------------------------
+
+
+def test_created_record_must_agree_with_node_create():
+    cache = _cache()
+    create = SemanticEffect.node_create({"id": "C", "name": "create-name", "parent_id": "P"})
+    conflict_order = SemanticEffect.child_order(
+        "P", ["A", "B", "C"],
+        canonical_records={"C": {"id": "C", "name": "DIFFERENT", "parent_id": "P"}},
+    )
+    for effects in ([create, conflict_order], [conflict_order, create]):
+        with pytest.raises(EffectValidationError):
+            apply_semantic_effects(cache, effects, mode=STRICT)
+        with pytest.raises(EffectValidationError):
+            apply_semantic_effects(cache, effects, mode=REPLAY)
+
+
+def test_created_record_agreement_converges_both_modes():
+    cache = _cache()
+    create = SemanticEffect.node_create({"id": "C", "name": "create-name", "parent_id": "P"})
+    agree_order = SemanticEffect.child_order(
+        "P", ["A", "B", "C"],
+        priority_by_id={"A": 100, "B": 200, "C": 300},
+        canonical_records={"C": {"id": "C", "name": "create-name", "parent_id": "P", "priority": 300}},
+    )
+    for mode in (STRICT, REPLAY):
+        out = apply_semantic_effects(cache, [create, agree_order], mode=mode)
+        nodes = _by_id(out)
+        assert nodes["C"]["name"] == "create-name" and nodes["C"]["priority"] == 300
+
+
+def test_order_before_create_is_noncanonical_and_rejected():
+    cache = _cache()
+    create = SemanticEffect.node_create({"id": "C", "name": "create-name", "parent_id": "P"})
+    agree_order = SemanticEffect.child_order(
+        "P", ["A", "B", "C"],
+        canonical_records={"C": {"id": "C", "name": "create-name", "parent_id": "P"}},
+    )
+    for mode in (STRICT, REPLAY):
+        with pytest.raises(EffectValidationError):
+            apply_semantic_effects(cache, [agree_order, create], mode=mode)
+
+
+def test_contradictory_transaction_combinations_rejected():
+    cache = _cache()
+    create = SemanticEffect.node_create({"id": "C", "name": "x"})
+    with pytest.raises(EffectValidationError):  # create + tombstone same id
+        validate_transaction_effects([create, SemanticEffect.tombstone(["C"])], _by_id(cache), mode=STRICT)
+    with pytest.raises(EffectValidationError):  # node_fields on tombstoned
+        validate_transaction_effects(
+            [SemanticEffect.tombstone(["A"]), SemanticEffect.node_fields("A", ["name"], {"name": "x"})],
+            _by_id(cache), mode=STRICT,
+        )
+    with pytest.raises(EffectValidationError):  # node_parentage on tombstoned
+        validate_transaction_effects(
+            [SemanticEffect.tombstone(["A"]), SemanticEffect.node_parentage("A", "Q")],
+            _by_id(cache), mode=STRICT,
+        )

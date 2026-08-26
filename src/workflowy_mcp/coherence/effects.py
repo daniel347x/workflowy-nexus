@@ -445,6 +445,53 @@ def validate_transaction_effects(
     created, content_masks, content_values, tombstoned, reparented = _transaction_authority(effects)
     verified = set(content_masks)
 
+    # Whole-transaction conflict/order discipline (audit residual R1).
+    contradictions = sorted(created & tombstoned)
+    if contradictions:
+        raise EffectValidationError(
+            f"transaction both creates and tombstones: {contradictions}"
+        )
+    tombstone_positions: dict[str, int] = {}
+    for index, effect in enumerate(effects):
+        if effect.effect_type == TOMBSTONE:
+            for tombstoned_id in effect.payload["node_ids"]:
+                tombstone_positions.setdefault(tombstoned_id, index)
+    create_positions = {
+        effect.payload["node"]["id"]: index
+        for index, effect in enumerate(effects)
+        if effect.effect_type == NODE_CREATE
+    }
+    for index, effect in enumerate(effects):
+        if effect.effect_type in (NODE_FIELDS, NODE_PARENTAGE):
+            # ORDER-AWARE: update-then-delete is coherent; writing to an id
+            # AFTER its tombstone in the same transaction is contradictory.
+            target = effect.payload["node_id"]
+            tombstone_index = tombstone_positions.get(target)
+            if tombstone_index is not None and index > tombstone_index:
+                raise EffectValidationError(
+                    f"{effect.effect_type} targets id {target!r} after its tombstone "
+                    "in the same transaction"
+                )
+        if effect.effect_type == NODE_CREATE:
+            continue
+        if effect.effect_type == CHILD_ORDER:
+            referenced = list(effect.payload["ordered_child_ids"])
+        elif effect.effect_type in (NODE_FIELDS, NODE_PARENTAGE):
+            referenced = [effect.payload["node_id"]]
+        else:
+            referenced = []
+        for referenced_id in referenced:
+            create_index = create_positions.get(referenced_id)
+            if create_index is not None and index < create_index:
+                raise EffectValidationError(
+                    f"effect references transaction-created id {referenced_id!r} "
+                    "before its node_create (noncanonical ordering)"
+                )
+    creates_by_id = {
+        effect.payload["node"]["id"]: effect.payload["node"]
+        for effect in effects
+        if effect.effect_type == NODE_CREATE
+    }
     for effect in effects:
         if effect.effect_type != CHILD_ORDER:
             continue
@@ -457,7 +504,22 @@ def validate_transaction_effects(
             )
         for record_id, record in records.items():
             if record_id in created:
-                continue  # full installation allowed for transaction-created ids
+                # A canonical record for a TRANSACTION-CREATED id must AGREE
+                # with the node_create record on every non-structural key
+                # (R1): structure (parent_id/priority) belongs to child_order;
+                # everything else has exactly one owner.
+                created_node = creates_by_id[record_id]
+                structural = {"parent_id", "priority"}
+                record_keys = set(record) - structural
+                create_keys = set(created_node) - structural
+                if record_keys != create_keys or any(
+                    record[key] != created_node[key] for key in record_keys
+                ):
+                    raise EffectValidationError(
+                        f"child_order canonical record for transaction-created id "
+                        f"{record_id!r} does not agree with its node_create record"
+                    )
+                continue
             mask = content_masks[record_id]
             values = content_values[record_id]
             # A canonical record for a PRE-EXISTING id is verification cargo:

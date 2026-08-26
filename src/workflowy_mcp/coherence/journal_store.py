@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -99,6 +99,14 @@ def _read_record_file(path: Path, paths: CoherencePaths) -> JournalTransaction:
         raise JournalIntegrityError(
             f"journal record invalid ({type(exc).__name__}): {exc}", path=path
         ) from exc
+    except (TypeError, ValueError, KeyError, AttributeError) as exc:
+        # R3: malformed record SHAPES (scalar/list/null nested entries) can
+        # raise raw Python errors before a typed coherence error exists;
+        # they normalize identically.  Process-control exceptions
+        # (KeyboardInterrupt/SystemExit) are deliberately NOT caught.
+        raise JournalIntegrityError(
+            f"journal record malformed ({type(exc).__name__}): {exc}", path=path
+        ) from exc
     filename_seq = parse_journal_record_filename(path.name)
     if filename_seq is None or filename_seq != record.sequence:
         raise JournalIntegrityError(
@@ -112,26 +120,21 @@ def _read_record_file(path: Path, paths: CoherencePaths) -> JournalTransaction:
 def _epoch_lineage_valid(
     record: JournalTransaction,
     manifest: CoherenceManifest,
-    prior_epoch_ids: frozenset[str],
 ) -> bool:
     """The lineage rule (F2): the record names the current epoch, or — after
-    an S02 epoch cut — a known immediately-preceding epoch while the record's
-    sequence lies above the new base incorporation watermark.
+    an S02 epoch cut — the manifest's DURABLE ``previous_epoch_id`` while the
+    record's sequence lies above the new base incorporation watermark.
 
-    The predecessor set is the manifest's DURABLE ``previous_epoch_id`` (set
-    by the epoch publisher at a cut) plus any caller-supplied ids — a
-    restarted process never depends on process-local caller knowledge to
-    validate the active post-cut tail (S02 forward-blocking lineage fix).
+    The manifest is the ONLY lineage authority (audit residual R2): no
+    caller-supplied whitelist can bless a foreign epoch.
     """
 
     if record.published_epoch_id == manifest.epoch_id:
         return True
-    prior = set(prior_epoch_ids)
-    if manifest.previous_epoch_id:
-        prior.add(manifest.previous_epoch_id)
-    return (
-        record.sequence > manifest.base_incorporated_through_seq
-        and record.published_epoch_id in prior
+    return bool(
+        manifest.previous_epoch_id
+        and record.sequence > manifest.base_incorporated_through_seq
+        and record.published_epoch_id == manifest.previous_epoch_id
     )
 
 
@@ -139,7 +142,6 @@ def _validate_record_against_manifest(
     record: JournalTransaction,
     manifest: CoherenceManifest,
     *,
-    prior_epoch_ids: frozenset[str],
     path: Path,
 ) -> None:
     if record.account_scope_id != manifest.account_scope_id:
@@ -154,7 +156,7 @@ def _validate_record_against_manifest(
         raise JournalIntegrityError(
             "journal record predecessor chain broken", path=path, sequence=record.sequence
         )
-    if not _epoch_lineage_valid(record, manifest, prior_epoch_ids):
+    if not _epoch_lineage_valid(record, manifest):
         raise JournalIntegrityError(
             f"journal record names lineage-invalid epoch {record.published_epoch_id!r}",
             path=path,
@@ -171,8 +173,6 @@ def _validate_record_against_manifest(
 def _validate_committed_range(
     paths: CoherencePaths,
     manifest: CoherenceManifest,
-    *,
-    prior_epoch_ids: frozenset[str],
 ) -> None:
     """Every record in the ACTIVE range floor..head must exist, parse, chain,
     and match account/lineage.  Fail closed; never auto-heal."""
@@ -187,14 +187,7 @@ def _validate_committed_range(
                 sequence=sequence,
             )
         record = _read_record_file(path, paths)
-        try:
-            _validate_record_against_manifest(
-                record, manifest, prior_epoch_ids=prior_epoch_ids, path=path
-            )
-        except CoherenceAccountMismatchError:
-            raise
-        except JournalIntegrityError:
-            raise
+        _validate_record_against_manifest(record, manifest, path=path)
 
 
 def _quarantine(path: Path, paths: CoherencePaths, *, reason: str) -> Path:
@@ -216,7 +209,6 @@ def _recover_orphans_locked(
     paths: CoherencePaths,
     manifest: CoherenceManifest,
     *,
-    prior_epoch_ids: frozenset[str],
     fs_ops: DurableFileOps | None,
 ) -> CoherenceManifest:
     """Deterministic above-head recovery (§9.3).
@@ -268,9 +260,7 @@ def _recover_orphans_locked(
             )
         try:
             record = _read_record_file(path, paths)
-            _validate_record_against_manifest(
-                record, current, prior_epoch_ids=prior_epoch_ids, path=path
-            )
+            _validate_record_against_manifest(record, current, path=path)
             if record.previous_sequence != head:
                 raise JournalIntegrityError(
                     f"orphan record predecessor {record.previous_sequence} != head {head}",
@@ -361,7 +351,6 @@ def append_journal_transaction(
     committed_at: str | None = None,
     mode: ApplicationMode = ApplicationMode.PUBLICATION_STRICT,
     cache_by_id: Mapping[str, Mapping[str, Any]] | None = None,
-    prior_epoch_ids: Iterable[str] = (),
     fs_ops: DurableFileOps | None = None,
 ) -> tuple[JournalTransaction, CoherenceManifest]:
     """Append one verified semantic transaction to the journal.
@@ -371,14 +360,11 @@ def append_journal_transaction(
     activates replay/adoption; S07+ activate mutation publication).
     """
 
-    prior = frozenset(prior_epoch_ids)
     with coherence_lock(paths):
         manifest = read_manifest(paths, required=True)
         assert manifest is not None
-        _validate_committed_range(paths, manifest, prior_epoch_ids=prior)
-        manifest = _recover_orphans_locked(
-            paths, manifest, prior_epoch_ids=prior, fs_ops=fs_ops
-        )
+        _validate_committed_range(paths, manifest)
+        manifest = _recover_orphans_locked(paths, manifest, fs_ops=fs_ops)
 
         next_sequence = manifest.journal_head_seq + 1
         validated_effects = validate_transaction_effects(effects, cache_by_id, mode=mode)

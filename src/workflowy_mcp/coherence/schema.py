@@ -216,7 +216,9 @@ class DirtyBarrierState:
     reason_code: str | None
     detail: str | None
     transaction_id: str | None
-    affected_region: dict | None
+    # Deeply immutable by ownership (S1): the region never escapes except as
+    # a deep copy through the ``affected_region`` property below.
+    _affected_region: dict | None
     raised_at: str | None
 
     _KEYS = (
@@ -230,6 +232,14 @@ class DirtyBarrierState:
         "affected_region",
         "raised_at",
     )
+
+    @property
+    def affected_region(self) -> dict | None:
+        """Deeply immutable by ownership: every read returns a deep copy."""
+
+        import copy as _copy
+
+        return _copy.deepcopy(self._affected_region)
 
     def __post_init__(self) -> None:
         if isinstance(self.schema_version, bool) or self.schema_version != SCHEMA_VERSION:
@@ -247,15 +257,15 @@ class DirtyBarrierState:
                 raise CoherenceSchemaError("dirty barrier: active state requires reason_code")
             if not self.raised_at:
                 raise CoherenceSchemaError("dirty barrier: active state requires raised_at")
-        if self.affected_region is not None:
-            if not isinstance(self.affected_region, dict):
+        if self._affected_region is not None:
+            if not isinstance(self._affected_region, dict):
                 raise CoherenceSchemaError("dirty barrier: affected_region must be an object or null")
-            _require_json_safe(self.affected_region, "affected_region", "dirty barrier")
+            _require_json_safe(self._affected_region, "affected_region", "dirty barrier")
             # Deep-own the region so the frozen model cannot be mutated
-            # through the caller's dict (A9 deep immutability).
+            # through the caller's dict (A9/S1 deep immutability).
             import copy as _copy
 
-            object.__setattr__(self, "affected_region", _copy.deepcopy(self.affected_region))
+            object.__setattr__(self, "_affected_region", _copy.deepcopy(self._affected_region))
         if self.raised_at is not None:
             _require_timestamp(self.raised_at, "raised_at", "dirty barrier")
 
@@ -271,13 +281,11 @@ class DirtyBarrierState:
             reason_code=None,
             detail=None,
             transaction_id=None,
-            affected_region=None,
+            _affected_region=None,
             raised_at=None,
         )
 
     def to_dict(self) -> dict[str, Any]:
-        import copy as _copy
-
         return {
             "schema_version": self.schema_version,
             "account_scope_id": self.account_scope_id,
@@ -286,7 +294,7 @@ class DirtyBarrierState:
             "reason_code": self.reason_code,
             "detail": self.detail,
             "transaction_id": self.transaction_id,
-            "affected_region": _copy.deepcopy(self.affected_region),
+            "affected_region": self.affected_region,
             "raised_at": self.raised_at,
         }
 
@@ -306,7 +314,7 @@ class DirtyBarrierState:
                 reason_code=_optional_str(payload, "reason_code", "dirty barrier", path=path),
                 detail=_optional_str(payload, "detail", "dirty barrier", path=path),
                 transaction_id=_optional_str(payload, "transaction_id", "dirty barrier", path=path),
-                affected_region=payload.get("affected_region"),
+                _affected_region=payload.get("affected_region"),
                 raised_at=_optional_timestamp(
                     payload.get("raised_at"), "raised_at", "dirty barrier", path=path
                 ),
@@ -401,19 +409,22 @@ class ExternalDirtState:
         account = payload.get("account_scope_id")
         if not isinstance(account, str):
             raise CoherenceSchemaError("external dirt: account_scope_id required", path=path)
-        return cls(
-            schema_version=SCHEMA_VERSION,
-            account_scope_id=validate_account_scope_id(account),
-            active=_require_bool(payload, "active", "external dirt", path=path),
-            generation=_require_int(payload, "generation", "external dirt", minimum=0, path=path),
-            observed_at=_optional_timestamp(
-                payload.get("observed_at"), "observed_at", "external dirt", path=path
-            ),
-            mutation_kind=payload.get("mutation_kind"),
-            node_uuid=_optional_str(payload, "node_uuid", "external dirt", path=path),
-            parent_uuid=_optional_str(payload, "parent_uuid", "external dirt", path=path),
-            detail=_optional_str(payload, "detail", "external dirt", path=path),
-        )
+        try:
+            return cls(
+                schema_version=SCHEMA_VERSION,
+                account_scope_id=validate_account_scope_id(account),
+                active=_require_bool(payload, "active", "external dirt", path=path),
+                generation=_require_int(payload, "generation", "external dirt", minimum=0, path=path),
+                observed_at=_optional_timestamp(
+                    payload.get("observed_at"), "observed_at", "external dirt", path=path
+                ),
+                mutation_kind=payload.get("mutation_kind"),
+                node_uuid=_optional_str(payload, "node_uuid", "external dirt", path=path),
+                parent_uuid=_optional_str(payload, "parent_uuid", "external dirt", path=path),
+                detail=_optional_str(payload, "detail", "external dirt", path=path),
+            )
+        except CoherenceError as exc:
+            raise _attach_context(exc, path=path, account=account) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -479,12 +490,23 @@ class CoherenceManifest:
                 raise CoherenceSchemaError(f"manifest: {key} must be a non-negative integer")
         if not isinstance(self.epoch_id, str) or not self.epoch_id:
             raise CoherenceSchemaError("manifest: epoch_id must be a nonempty string")
-        if self.previous_epoch_id is not None and (
-            not isinstance(self.previous_epoch_id, str) or not self.previous_epoch_id
-        ):
-            raise CoherenceSchemaError(
-                "manifest: previous_epoch_id must be a nonempty string or null"
-            )
+        # Lineage invariants for the durable predecessor (R2/S2): epoch 0
+        # (bootstrap) NEVER has a predecessor; every post-cut epoch (>= 1)
+        # MUST carry a nonempty predecessor distinct from the current epoch.
+        if self.epoch_number == 0:
+            if self.previous_epoch_id is not None:
+                raise CoherenceSchemaError(
+                    "manifest: epoch 0 cannot carry a previous_epoch_id"
+                )
+        else:
+            if not isinstance(self.previous_epoch_id, str) or not self.previous_epoch_id:
+                raise CoherenceSchemaError(
+                    "manifest: post-cut epochs require a nonempty previous_epoch_id"
+                )
+            if self.previous_epoch_id == self.epoch_id:
+                raise CoherenceSchemaError(
+                    "manifest: previous_epoch_id must differ from epoch_id"
+                )
         if self.coherence_mode not in _COHERENCE_MODES:
             raise CoherenceSchemaError(
                 f"manifest: coherence_mode must be one of {sorted(_COHERENCE_MODES)}"
@@ -911,14 +933,17 @@ class JournalProducer:
         _reject_unknown_keys(payload, cls._KEYS, "journal producer", path=path)
         pid = payload.get("pid")
         pid_create_time = payload.get("pid_create_time")
-        return cls(
-            pid=pid if isinstance(pid, int) else -1,
-            pid_create_time=pid_create_time if isinstance(pid_create_time, (int, float)) else float("nan"),
-            owner_kind=payload.get("owner_kind"),
-            ownership_kind=payload.get("ownership_kind"),
-            ownership_token=_optional_str(payload, "ownership_token", "journal producer", path=path),
-            job_id=_optional_str(payload, "job_id", "journal producer", path=path),
-        )
+        try:
+            return cls(
+                pid=pid if isinstance(pid, int) else -1,
+                pid_create_time=pid_create_time if isinstance(pid_create_time, (int, float)) else float("nan"),
+                owner_kind=payload.get("owner_kind"),
+                ownership_kind=payload.get("ownership_kind"),
+                ownership_token=_optional_str(payload, "ownership_token", "journal producer", path=path),
+                job_id=_optional_str(payload, "job_id", "journal producer", path=path),
+            )
+        except CoherenceError as exc:
+            raise _attach_context(exc, path=path) from exc
 
 
 @dataclass(frozen=True)
@@ -958,13 +983,16 @@ class VerificationEvidence:
         cls, payload: Mapping[str, Any], *, path: Any = None
     ) -> VerificationEvidence:
         _reject_unknown_keys(payload, cls._KEYS, "verification evidence", path=path)
-        return cls(
-            kind=payload.get("kind"),
-            outcome=payload.get("outcome"),
-            node_uuid=_optional_str(payload, "node_uuid", "verification evidence", path=path),
-            parent_uuid=_optional_str(payload, "parent_uuid", "verification evidence", path=path),
-            detail=_optional_str(payload, "detail", "verification evidence", path=path),
-        )
+        try:
+            return cls(
+                kind=payload.get("kind"),
+                outcome=payload.get("outcome"),
+                node_uuid=_optional_str(payload, "node_uuid", "verification evidence", path=path),
+                parent_uuid=_optional_str(payload, "parent_uuid", "verification evidence", path=path),
+                detail=_optional_str(payload, "detail", "verification evidence", path=path),
+            )
+        except CoherenceError as exc:
+            raise _attach_context(exc, path=path) from exc
 
 
 @dataclass(frozen=True)
@@ -1089,26 +1117,39 @@ class JournalTransaction:
             raise CoherenceSchemaError(
                 "journal transaction: verification must be an array", path=path
             )
+        for entry in verification:
+            if not isinstance(entry, Mapping):
+                raise CoherenceSchemaError(
+                    "journal transaction: verification entries must be objects", path=path
+                )
         effects = payload.get("effects")
         if not isinstance(effects, list):
             raise CoherenceSchemaError(
                 "journal transaction: effects must be an array", path=path
             )
-        return cls(
-            schema_version=SCHEMA_VERSION,
-            account_scope_id=validate_account_scope_id(account),
-            sequence=payload.get("sequence"),
-            previous_sequence=payload.get("previous_sequence"),
-            transaction_id=payload.get("transaction_id"),
-            published_epoch_id=payload.get("published_epoch_id"),
-            operation_kind=payload.get("operation_kind"),
-            committed_at=payload.get("committed_at"),
-            producer=JournalProducer.from_dict(producer, path=path),
-            verification=tuple(
-                VerificationEvidence.from_dict(item, path=path) for item in verification
-            ),
-            effects=tuple(effect_decoder(item) for item in effects),
-        )
+        for entry in effects:
+            if not isinstance(entry, Mapping):
+                raise CoherenceSchemaError(
+                    "journal transaction: effects entries must be objects", path=path
+                )
+        try:
+            return cls(
+                schema_version=SCHEMA_VERSION,
+                account_scope_id=validate_account_scope_id(account),
+                sequence=payload.get("sequence"),
+                previous_sequence=payload.get("previous_sequence"),
+                transaction_id=payload.get("transaction_id"),
+                published_epoch_id=payload.get("published_epoch_id"),
+                operation_kind=payload.get("operation_kind"),
+                committed_at=payload.get("committed_at"),
+                producer=JournalProducer.from_dict(producer, path=path),
+                verification=tuple(
+                    VerificationEvidence.from_dict(item, path=path) for item in verification
+                ),
+                effects=tuple(effect_decoder(item) for item in effects),
+            )
+        except CoherenceError as exc:
+            raise _attach_context(exc, path=path, account=account) from exc
 
 
 def new_transaction_id() -> str:

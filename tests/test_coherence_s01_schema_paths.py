@@ -82,7 +82,7 @@ def test_dirty_barrier_roundtrip_and_active_requires_reason():
         reason_code="ambiguous_commit",
         detail="d",
         transaction_id="t",
-        affected_region={"parent_uuid": "p"},
+        _affected_region={"parent_uuid": "p"},
         raised_at=NOW,
     )
     assert DirtyBarrierState.from_dict(active.to_dict()) == active
@@ -95,7 +95,7 @@ def test_dirty_barrier_roundtrip_and_active_requires_reason():
             reason_code=None,
             detail=None,
             transaction_id=None,
-            affected_region=None,
+            _affected_region=None,
             raised_at=None,
         )
 
@@ -520,7 +520,7 @@ def test_constructor_strictness_direct():
     with pytest.raises(CoherenceSchemaError):
         DirtyBarrierState(
             schema_version=1, account_scope_id=ACCOUNT_A, active=True, generation=1,
-            reason_code=42, detail=None, transaction_id=None, affected_region=None,
+            reason_code=42, detail=None, transaction_id=None, _affected_region=None,
             raised_at=NOW,
         )
     with pytest.raises(CoherenceSchemaError):
@@ -556,3 +556,41 @@ def test_malformed_artifact_errors_carry_path_context(tmp_path):
     with pytest.raises(CoherenceSchemaError) as excinfo:
         read_manifest(paths)
     assert excinfo.value.path == str(paths.manifest_path)
+
+
+# ---------------------------------------------------------------------------
+# Audit residuals S1/S2 — deep immutability + lineage invariants
+# ---------------------------------------------------------------------------
+
+
+def test_dirty_barrier_affected_region_deeply_immutable():
+    region = {"x": [1, 2]}
+    barrier = DirtyBarrierState(
+        schema_version=1, account_scope_id=ACCOUNT_A, active=True, generation=1,
+        reason_code="ambiguous_commit", detail=None, transaction_id=None,
+        _affected_region=region, raised_at=NOW,
+    )
+    # Caller mutation after construction cannot affect the model.
+    region["x"].append(3)
+    assert barrier.affected_region == {"x": [1, 2]}
+    # Mutation through the property hits a copy, never the model.
+    barrier.affected_region["x"].append(99)
+    assert barrier.affected_region == {"x": [1, 2]}
+    assert barrier.to_dict()["affected_region"] == {"x": [1, 2]}
+
+
+def test_previous_epoch_invariants():
+    # epoch 0 with a predecessor -> impossible
+    with pytest.raises(CoherenceSchemaError):
+        CoherenceManifest(**_manifest_kwargs(previous_epoch_id="f" * 32))
+    # post-cut epoch without a predecessor -> impossible
+    with pytest.raises(CoherenceSchemaError):
+        CoherenceManifest(**_manifest_kwargs(epoch_number=1, epoch_id="f" * 32))
+    # predecessor equal to current epoch -> impossible
+    with pytest.raises(CoherenceSchemaError):
+        CoherenceManifest(**_manifest_kwargs(epoch_number=1, epoch_id="f" * 32, previous_epoch_id="f" * 32))
+    # valid post-cut lineage
+    manifest = CoherenceManifest(
+        **_manifest_kwargs(epoch_number=1, epoch_id="f" * 32, previous_epoch_id="e" * 32)
+    )
+    assert manifest.previous_epoch_id == "e" * 32

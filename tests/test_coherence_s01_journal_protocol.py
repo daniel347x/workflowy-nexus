@@ -414,3 +414,47 @@ print(manifest.journal_head_seq)
     with pytest.raises(JournalIntegrityError):
         _append(paths)
     assert len(inspect_journal(paths, read_manifest(paths))["quarantined"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# Audit residuals R2/R3 — lineage authority + malformed orphan shapes
+# ---------------------------------------------------------------------------
+
+
+def test_bootstrap_foreign_epoch_orphan_never_adopted(tmp_path):
+    """R2: the manifest is the ONLY lineage authority — a foreign-epoch
+    orphan in bootstrap is quarantined, and no caller input can bless it."""
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    record1, _ = _append(paths)
+    _plant_orphan(paths, 2, "0" * 32)  # foreign epoch
+    with pytest.raises(JournalIntegrityError):
+        _append(paths)
+    report = inspect_journal(paths, read_manifest(paths))
+    assert len(report["quarantined"]) == 1
+    assert read_manifest(paths).journal_head_seq == 1
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda d: {**d, "verification": [7]},
+        lambda d: {**d, "verification": [None]},
+        lambda d: {**d, "producer": 7},
+        lambda d: {**d, "effects": 7},
+        lambda d: {**d, "effects": [7]},
+        lambda d: {**d, "effects": [{"effect_type": "tombstone", "effect_version": 1, "payload": 7}]},
+    ],
+    ids=["verification-scalar", "verification-null", "producer-scalar",
+         "effects-scalar", "effects-entry-scalar", "effect-payload-scalar"],
+)
+def test_malformed_nested_orphan_shapes_quarantined(tmp_path, mutate):
+    """R3: every malformed above-head record shape is quarantined with
+    JournalIntegrityError — never a raw escape."""
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    record1, _ = _append(paths)
+    _plant_orphan(paths, 2, record1.published_epoch_id, mutate=mutate)
+    with pytest.raises(JournalIntegrityError):
+        _append(paths)
+    report = inspect_journal(paths, read_manifest(paths))
+    assert len(report["quarantined"]) == 1
+    assert read_manifest(paths).journal_head_seq == 1
