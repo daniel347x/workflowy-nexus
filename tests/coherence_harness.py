@@ -1,0 +1,426 @@
+"""Reusable multi-process / fault-injection harness for the coherence program.
+
+S01 §11 scaffolding: importable WITHOUT server startup or credentials; no
+real Workflowy, browser, network, or user runtime directories.  Used by
+S01's own tests lightly and by S02–S05 (and S08's deterministic Profile C
+failover matrix) as the shared fault surface.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from workflowy_mcp.coherence import (
+    CoherencePaths,
+    DurableFileOps,
+    coherence_paths,
+    ensure_coherence_directories,
+    initialize_manifest_if_absent,
+    new_bootstrap_manifest,
+)
+from workflowy_mcp.coherence.canonical_node import _dewhiten_text
+from workflowy_mcp.coherence.errors import JournalPublicationError
+
+# ---------------------------------------------------------------------------
+# Deterministic identities
+# ---------------------------------------------------------------------------
+
+ACCOUNT_A = "a" * 32
+ACCOUNT_B = "b" * 32
+
+NOW = "2026-11-01T00:00:00+00:00"
+
+
+def make_account(seed: str = "a") -> str:
+    return seed * 32
+
+
+# ---------------------------------------------------------------------------
+# Isolated coherence root
+# ---------------------------------------------------------------------------
+
+
+def make_coherence_root(
+    tmp_path: Path, account: str = ACCOUNT_A, *, bootstrap: bool = True
+) -> CoherencePaths:
+    """Isolated temporary jobs/coherence root (+ optional bootstrap manifest)."""
+
+    jobs_root = tmp_path / "cartographer_jobs"
+    jobs_root.mkdir(parents=True, exist_ok=True)
+    paths = coherence_paths(account, jobs_root=jobs_root)
+    if bootstrap:
+        initialize_manifest_if_absent(paths, new_bootstrap_manifest(account, now=NOW))
+    else:
+        ensure_coherence_directories(paths)
+    return paths
+
+
+def make_base_snapshot(directory: Path, nodes: list[dict[str, Any]], *, name: str = "base.json") -> Path:
+    """Deterministic base snapshot file for adoption/replay tests."""
+
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / name
+    with target.open("w", encoding="utf-8") as handle:
+        json.dump({"nodes": nodes}, handle, ensure_ascii=False)
+    return target
+
+
+# ---------------------------------------------------------------------------
+# Subprocess launcher and cross-process synchronization
+# ---------------------------------------------------------------------------
+
+
+def run_subprocess(
+    code: str,
+    *args: str,
+    env: Mapping[str, str] | None = None,
+    timeout: float = 30.0,
+) -> subprocess.CompletedProcess[str]:
+    """Launch a Python subprocess with the ACTIVE interpreter."""
+
+    full_env = dict(os.environ)
+    if env:
+        full_env.update(env)
+    return subprocess.run(
+        [sys.executable, "-c", code, *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env=full_env,
+    )
+
+
+def launch_subprocess(
+    code: str,
+    *args: str,
+    env: Mapping[str, str] | None = None,
+) -> subprocess.Popen[str]:
+    """Launch a long-running Python subprocess with the ACTIVE interpreter."""
+
+    full_env = dict(os.environ)
+    if env:
+        full_env.update(env)
+    return subprocess.Popen(
+        [sys.executable, "-c", code, *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=full_env,
+    )
+
+
+def wait_for_file(path: Path, timeout: float = 10.0, poll: float = 0.02) -> bool:
+    """Bounded wait for a sentinel file to appear (cross-process barrier)."""
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists():
+            return True
+        time.sleep(poll)
+    return False
+
+
+def touch(path: Path, text: str = "1") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Durable-writer fault points (S01 §11 named minimum set)
+# ---------------------------------------------------------------------------
+
+FAULT_POINTS = (
+    "before_record_temp_write",
+    "after_record_file_fsync",
+    "before_record_replace",
+    "after_record_replace_before_manifest",
+    "before_manifest_temp_write",
+    "after_manifest_file_fsync",
+    "before_manifest_replace",
+    "after_manifest_replace",
+)
+
+
+class InjectedFault(JournalPublicationError):
+    """Raised by the harness's injected durable-writer fault seams.
+
+    A JournalPublicationError subclass so the durable writer re-raises it
+    UNWRAPPED (its own publication-failure type), letting fault tests
+    assert the exact injected seam.
+    """
+
+    def __init__(self, point: str) -> None:
+        self.point = point
+        super().__init__(f"injected fault at {point}")
+
+
+class _BoundaryOps:
+    """Wrap the durable writer's seams so a named boundary raises or exits.
+
+    The two artifact classes are distinguished by filename: the record temp
+    file targets the journal directory (20-digit sequence name); the
+    manifest temp targets ``manifest.json``.
+    """
+
+    def __init__(self, fail_at: str | None, *, exit_instead: bool = False, exit_code: int = 42) -> None:
+        if fail_at is not None and fail_at not in FAULT_POINTS:
+            raise ValueError(f"unknown fault point {fail_at!r}")
+        self.fail_at = fail_at
+        self.exit_instead = exit_instead
+        self.exit_code = exit_code
+
+    def _trip(self, point: str) -> None:
+        if point != self.fail_at:
+            return
+        if self.exit_instead:
+            os._exit(self.exit_code)
+        raise InjectedFault(point)
+
+    @staticmethod
+    def _is_record_tmp(path: Path) -> bool:
+        name = path.name
+        # Record temp names derive from the 20-digit sequence filename.
+        return name.startswith(".") and any(
+            ch.isdigit() for ch in name[:24]
+        ) and "manifest" not in name
+
+    def ops(self) -> DurableFileOps:
+        from workflowy_mcp.coherence.durable_io import (
+            _default_mkdir,
+            _default_replace,
+            _default_tmp_name,
+            _default_unlink,
+            _default_write_fsync,
+        )
+
+        def write_fsync(path: Path, text: str) -> None:
+            is_record = self._is_record_tmp(path)
+            if is_record:
+                self._trip("before_record_temp_write")
+            else:
+                self._trip("before_manifest_temp_write")
+            _default_write_fsync(path, text)
+            if is_record:
+                self._trip("after_record_file_fsync")
+            else:
+                self._trip("after_manifest_file_fsync")
+
+        def replace(tmp: Path, target: Path) -> None:
+            is_record = self._is_record_tmp(tmp)
+            if is_record:
+                self._trip("before_record_replace")
+                _default_replace(tmp, target)
+                self._trip("after_record_replace_before_manifest")
+            else:
+                self._trip("before_manifest_replace")
+                _default_replace(tmp, target)
+                self._trip("after_manifest_replace")
+
+        return DurableFileOps(
+            write_fsync=write_fsync,
+            replace=replace,
+            mkdir=_default_mkdir,
+            unlink=_default_unlink,
+            tmp_name=_default_tmp_name,
+        )
+
+
+def fault_ops(fail_at: str | None) -> DurableFileOps:
+    """Durable-writer seams that raise :class:`InjectedFault` at ``fail_at``."""
+
+    return _BoundaryOps(fail_at).ops()
+
+
+def exit_ops(fail_at: str, exit_code: int = 42) -> DurableFileOps:
+    """Durable-writer seams that ``os._exit`` at ``fail_at`` (kill simulation)."""
+
+    return _BoundaryOps(fail_at, exit_instead=True, exit_code=exit_code).ops()
+
+
+# ---------------------------------------------------------------------------
+# Corrupt-artifact injectors
+# ---------------------------------------------------------------------------
+
+
+def write_malformed(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{not json", encoding="utf-8")
+
+
+def write_unknown_version(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    doc = dict(payload)
+    doc["schema_version"] = 99
+    path.write_text(json.dumps(doc), encoding="utf-8")
+
+
+def write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Atomic-visibility reader loop
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ReaderResult:
+    reads: int = 0
+    torn: int = 0
+    unexpected: list[Any] = field(default_factory=list)
+
+
+def run_reader_loop(
+    path: Path,
+    stop: threading.Event,
+    *,
+    acceptable: Iterable[Mapping[str, Any]] | None = None,
+    poll: float = 0.001,
+) -> ReaderResult:
+    """Read a JSON artifact in a loop; prove old-or-new atomic visibility.
+
+    Any JSON decode failure (torn read) increments ``torn``; any parsed
+    payload outside the acceptable set is recorded.
+    """
+
+    result = ReaderResult()
+    acceptable_set = None
+    if acceptable is not None:
+        acceptable_set = {
+            json.dumps(dict(item), sort_keys=True, separators=(",", ":")) for item in acceptable
+        }
+    while not stop.is_set():
+        try:
+            with path.open("r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+            result.reads += 1
+            if acceptable_set is not None:
+                key = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+                if key not in acceptable_set:
+                    result.unexpected.append(payload)
+        except FileNotFoundError:
+            pass
+        except PermissionError:
+            # Windows transient sharing denial while the writer's atomic
+            # os.replace is in flight — skip, never a torn read.
+            pass
+        except json.JSONDecodeError:
+            result.torn += 1
+        time.sleep(poll)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Semantic cache comparison (normalizes the documented W1 entity edge)
+# ---------------------------------------------------------------------------
+
+
+def semantic_text_equal(a: Any, b: Any) -> bool:
+    """String equality with the DOCUMENTED TOLERATED EDGE normalized: on
+    literal-entity content the cache (full-export cascading decode) and a
+    live-GET after-state (non-cascading decode) may legitimately differ
+    (``<`` vs ``&lt;``) — a cosmetic, refresh-healed cache edge."""
+
+    if not isinstance(a, str) or not isinstance(b, str):
+        return a == b
+    if a == b:
+        return True
+    return _dewhiten_text(a) == _dewhiten_text(b)
+
+
+def assert_semantic_cache_equal(
+    actual: Mapping[str, Any],
+    expected: Mapping[str, Any],
+    *,
+    ignore_keys: Iterable[str] = (),
+) -> None:
+    """Compare two nodes-export payloads semantically.
+
+    Ignores only explicitly named diagnostic metadata keys; uses
+    :func:`semantic_text_equal` for string values so the documented W1
+    nested-entity edge cannot spuriously diverge (forwarded to Waypoint B).
+    """
+
+    ignored = set(ignore_keys)
+
+    def index(payload: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+        return {str(n["id"]): n for n in payload.get("nodes", []) if isinstance(n, Mapping)}
+
+    a_nodes = index(actual)
+    b_nodes = index(expected)
+    assert set(a_nodes) == set(b_nodes), (
+        f"node id sets differ: only-actual={sorted(set(a_nodes) - set(b_nodes))} "
+        f"only-expected={sorted(set(b_nodes) - set(a_nodes))}"
+    )
+    for node_id, a_node in a_nodes.items():
+        b_node = b_nodes[node_id]
+        keys = (set(a_node) | set(b_node)) - ignored
+        for key in sorted(keys):
+            a_val = a_node.get(key)
+            b_val = b_node.get(key)
+            if isinstance(a_val, str) or isinstance(b_val, str):
+                assert semantic_text_equal(a_val, b_val), (
+                    f"node {node_id} field {key}: {a_val!r} != {b_val!r}"
+                )
+            else:
+                assert a_val == b_val, f"node {node_id} field {key}: {a_val!r} != {b_val!r}"
+
+
+# ---------------------------------------------------------------------------
+# Injectable transport-outcome seam (S01 §11 — the S08 Profile C seam)
+# ---------------------------------------------------------------------------
+
+TRANSPORT_SUCCESS = "success"
+TRANSPORT_TIMEOUT_COMMITTED = "timeout_committed"
+TRANSPORT_TIMEOUT_NOT_COMMITTED = "timeout_not_committed"
+TRANSPORT_AMBIGUOUS = "ambiguous"
+TRANSPORT_SCHEMA_DRIFT = "schema_drift"
+
+TRANSPORT_OUTCOME_KINDS = (
+    TRANSPORT_SUCCESS,
+    TRANSPORT_TIMEOUT_COMMITTED,
+    TRANSPORT_TIMEOUT_NOT_COMMITTED,
+    TRANSPORT_AMBIGUOUS,
+    TRANSPORT_SCHEMA_DRIFT,
+)
+
+
+@dataclass(frozen=True)
+class TransportOutcome:
+    """One structured mocked transport outcome.
+
+    S01 uses this seam only lightly; it exists so S08's deterministic
+    Profile C failover matrix never has to retrofit the harness.
+    """
+
+    kind: str
+    payload: Mapping[str, Any] | None = None
+    detail: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.kind not in TRANSPORT_OUTCOME_KINDS:
+            raise ValueError(f"unknown transport outcome kind {self.kind!r}")
+
+
+class TransportScript:
+    """A scripted queue of transport outcomes for injectable transports."""
+
+    def __init__(self, outcomes: Iterable[TransportOutcome]) -> None:
+        self._outcomes = list(outcomes)
+        self.calls: list[Mapping[str, Any] | None] = []
+
+    def __call__(self, request: Mapping[str, Any] | None = None) -> TransportOutcome:
+        self.calls.append(request)
+        if not self._outcomes:
+            raise AssertionError("TransportScript exhausted")
+        return self._outcomes.pop(0)

@@ -202,6 +202,11 @@ DELETION_CALLSITE_REGISTRY = {
         "corrective_tmp",
     ): ("temporary_file", 1),
     (
+        "workflowy_mcp.coherence.durable_io:_default_unlink",
+        "attribute.unlink",
+        "path",
+    ): ("temporary_file", 1),
+    (
         "workflowy_mcp.server:_cache_refresh_should_skip",
         "attribute.unlink",
         "_cache_refresh_skip_file()",
