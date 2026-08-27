@@ -452,16 +452,24 @@ def select_legacy_bootstrap_candidate(
 ) -> SnapshotEnvelope | None:
     """Select the lexicographically newest USABLE legacy wrapper (bootstrap only).
 
-    Newest-first scan; the first wrapper that parses and carries a usable
-    ``nodes_export`` object wins.  Never raises on an unusable candidate —
-    it simply moves to the next older one.
+    Newest-first scan; the first GENUINELY LEGACY wrapper that parses and
+    carries a usable ``nodes_export`` object wins.  An S02 lineage wrapper
+    (any account, including this one) is NEVER a legacy bootstrap candidate —
+    adopting one would violate account-scoped isolation and the frozen
+    "newest usable legacy wrapper only" rule.  Never raises on an unusable
+    candidate — it simply moves to the next older one.
     """
 
     for candidate in list_legacy_snapshot_candidates(snapshot_dir):
         try:
-            return read_snapshot_envelope(candidate, allow_legacy=True)
+            envelope = read_snapshot_envelope(candidate, allow_legacy=True)
         except CoherenceError:
             continue
+        if not envelope.legacy:
+            # An already-lineaged S02 snapshot (this or another account) is
+            # not bootstrap material; keep scanning older candidates.
+            continue
+        return envelope
     return None
 
 
@@ -511,7 +519,13 @@ def collect_protected_snapshot_paths(
     root = gov.get_jobs_root(jobs_root)
     coherence_root = root / ".coherence"
 
-    # 1. Every account manifest's active base.
+    # 1. Every account manifest's active base — STRICT schema validation
+    # (A4): parseable-but-invalid artifacts (unknown future versions, unknown
+    # keys, account-vs-directory mismatch) abort conservatively exactly like
+    # unparseable ones, so a relocated/renamed field can never cause a live
+    # base to be garbage-collected.
+    from .schema import CoherenceManifest, RefreshPublicationClaim
+
     if coherence_root.exists():
         for account_dir in sorted(coherence_root.iterdir()):
             if not account_dir.is_dir():
@@ -522,25 +536,46 @@ def collect_protected_snapshot_paths(
             try:
                 with manifest_path.open("r", encoding="utf-8") as handle:
                     payload = json.load(handle)
-                base = payload.get("base_snapshot_path")
-                if isinstance(base, str) and base:
-                    protected.add(normalize_snapshot_path(base))
+                if not isinstance(payload, Mapping):
+                    raise CoherenceSchemaError(
+                        "manifest: top-level JSON must be an object", path=manifest_path
+                    )
+                manifest = CoherenceManifest.from_dict(payload, path=manifest_path)
+                if manifest.account_scope_id != account_dir.name:
+                    raise CoherenceAccountMismatchError(
+                        "manifest account does not match its account directory",
+                        path=manifest_path,
+                        account_scope_id=manifest.account_scope_id,
+                    )
+                if manifest.base_snapshot_path:
+                    protected.add(normalize_snapshot_path(manifest.base_snapshot_path))
                 diagnostics["manifests_read"] += 1
             except Exception as exc:  # noqa: BLE001 — conservative no-delete
                 diagnostics["abort"] = True
                 diagnostics["errors"].append(f"manifest unreadable: {manifest_path}: {exc}")
 
-            # 2. Active refresh-publication claim candidates.
+            # 2. Active refresh-publication claim candidates (strict).
             claim_path = account_dir / "refresh_publication.json"
             if claim_path.exists():
                 try:
                     with claim_path.open("r", encoding="utf-8") as handle:
-                        claim = json.load(handle)
-                    status = str(claim.get("status") or "")
-                    candidate = claim.get("candidate_snapshot_path")
-                    if status in {"claimed", "settling", "downloading", "materializing", "publishing"}:
-                        if isinstance(candidate, str) and candidate:
-                            protected.add(normalize_snapshot_path(candidate))
+                        payload = json.load(handle)
+                    if not isinstance(payload, Mapping):
+                        raise CoherenceSchemaError(
+                            "refresh claim: top-level JSON must be an object",
+                            path=claim_path,
+                        )
+                    claim = RefreshPublicationClaim.from_dict(payload, path=claim_path)
+                    if claim.account_scope_id != account_dir.name:
+                        raise CoherenceAccountMismatchError(
+                            "refresh claim account does not match its account directory",
+                            path=claim_path,
+                            account_scope_id=claim.account_scope_id,
+                        )
+                    if not claim.is_terminal and claim.candidate_snapshot_path:
+                        protected.add(
+                            normalize_snapshot_path(claim.candidate_snapshot_path)
+                        )
                     diagnostics["claims_read"] += 1
                 except Exception as exc:  # noqa: BLE001 — conservative no-delete
                     diagnostics["abort"] = True

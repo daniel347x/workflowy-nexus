@@ -196,6 +196,68 @@ def test_bootstrap_skips_unusable_legacy_and_takes_next_older(tmp_path):
     assert ids == {"good"}
 
 
+def test_bootstrap_never_adopts_another_accounts_s02_snapshot(tmp_path):
+    """A1: the snapshot dir is per-USER, not per-account — a fresh account
+    must never adopt an already-lineaged S02 wrapper (any account)."""
+    jobs_root = tmp_path / "cartographer_jobs"
+    jobs_root.mkdir(parents=True)
+    snapshot_dir = tmp_path / "snapshots"
+    snapshot_dir.mkdir(parents=True)
+    # Account A's S02 lineage wrapper sits in the shared snapshot dir (and is
+    # lexically NEWER than the legacy file).
+    write_snapshot_candidate(
+        snapshot_dir / "20260103-000000-000000_pid1_nodes_export_snapshot.json",
+        {"nodes": [s02_node("account-a-secret")]},
+        account_scope_id="a" * 32,
+        epoch_number=1,
+        epoch_id="a" * 32,
+        incorporated_through_seq=0,
+        publication_kind="full_refresh",
+    )
+    _legacy_snapshot(
+        snapshot_dir, "20260102-000000-000000_pid1_nodes_export_snapshot.json",
+        [s02_node("shared-legacy")],
+    )
+    from workflowy_mcp.coherence import coherence_paths
+
+    paths_b = coherence_paths("b" * 32, jobs_root=jobs_root)
+    manifest_b = bootstrap_coherence_from_legacy(paths_b, snapshot_dir=snapshot_dir)
+    assert manifest_b.account_scope_id == "b" * 32
+    # B adopted the genuinely-LEGACY file — never A's lineaged wrapper.
+    assert manifest_b.base_snapshot_path is not None
+    from workflowy_mcp.coherence.snapshot_store import read_snapshot_envelope
+
+    envelope = read_snapshot_envelope(manifest_b.base_snapshot_path)
+    ids = {n["id"] for n in envelope.nodes_export["nodes"]}
+    assert ids == {"shared-legacy"}
+    assert "account-a-secret" not in ids
+
+
+def test_bootstrap_with_only_s02_wrappers_yields_no_base_manifest(tmp_path):
+    """A1 (same-account edge): manifest loss with ONLY S02 wrappers on disk
+    must produce a no-base bootstrap manifest requiring explicit refresh —
+    never an adoption of a lineaged wrapper."""
+    jobs_root = tmp_path / "cartographer_jobs"
+    jobs_root.mkdir(parents=True)
+    snapshot_dir = tmp_path / "snapshots"
+    snapshot_dir.mkdir(parents=True)
+    write_snapshot_candidate(
+        snapshot_dir / "20260103-000000-000000_pid1_nodes_export_snapshot.json",
+        {"nodes": [s02_node("lineaged-only")]},
+        account_scope_id=ACCOUNT_A,
+        epoch_number=1,
+        epoch_id="c" * 32,
+        incorporated_through_seq=0,
+        publication_kind="full_refresh",
+    )
+    from workflowy_mcp.coherence import coherence_paths
+
+    paths = coherence_paths(ACCOUNT_A, jobs_root=jobs_root)
+    manifest = bootstrap_coherence_from_legacy(paths, snapshot_dir=snapshot_dir)
+    assert manifest.coherence_mode == "bootstrap"
+    assert manifest.base_snapshot_path is None
+
+
 # ---------------------------------------------------------------------------
 # Warm start (manifest exists)
 # ---------------------------------------------------------------------------
@@ -454,6 +516,69 @@ def test_gc_aborts_conservatively_on_malformed_manifest(tmp_path, monkeypatch):
     # NOTHING was deleted.
     assert old_file.exists()
     assert result["deleted"] == []
+
+
+def test_gc_aborts_on_parseable_but_schema_invalid_manifest(tmp_path, monkeypatch):
+    """A4: a parseable future-version manifest must abort GC exactly like an
+    unparseable one (unknown versions fail closed)."""
+    client, paths, jobs_root, snapshot_dir = _gc_fixture(tmp_path, monkeypatch)
+    base = _publish_base(paths, snapshot_dir, "20260101-000000-000000_pid1_nodes_export_snapshot.json")
+    manifest = read_manifest(paths, required=True)
+    payload = manifest.to_dict()
+    payload["schema_version"] = 999  # parseable, but unknown future version
+    paths.manifest_path.write_text(json.dumps(payload), encoding="utf-8")
+    victim = _make_snapshot_file(
+        snapshot_dir, "20260102-000000-000000_pid1_nodes_export_snapshot.json", age_seconds=90000
+    )
+    for index in range(3, 5):
+        _make_snapshot_file(
+            snapshot_dir, f"2026010{index}-000000-000000_pid1_nodes_export_snapshot.json",
+            age_seconds=90000,
+        )
+    result = client._gc_nodes_export_snapshots_diagnostic(max_keep=1, min_age_seconds=1)
+    assert result["aborted"] is True
+    assert result["deleted"] == []
+    assert victim.exists()
+    assert base and Path(base).exists()
+
+
+def test_gc_aborts_on_parseable_but_invalid_claim(tmp_path, monkeypatch):
+    """A4: a parseable but schema-invalid active claim aborts GC too."""
+    client, paths, jobs_root, snapshot_dir = _gc_fixture(tmp_path, monkeypatch)
+    _publish_base(paths, snapshot_dir, "20260101-000000-000000_pid1_nodes_export_snapshot.json")
+    manifest = read_manifest(paths, required=True)
+    claim = RefreshPublicationClaim(
+        schema_version=1,
+        account_scope_id=paths.account_root.name,
+        claim_id=new_claim_id(),
+        owner_pid=os.getpid(),
+        owner_pid_create_time=1.0,
+        refresh_kind="system",
+        status="publishing",
+        cut_token=None,
+        requested_hard_generation=0,
+        requested_external_generation=0,
+        target_epoch_number=manifest.epoch_number + 1,
+        target_epoch_id="e" * 32,
+        started_at=NOW,
+        updated_at=NOW,
+        result=None,
+    )
+    payload = claim.to_dict()
+    payload["status"] = "bogus-status"  # parseable, schema-invalid
+    paths.refresh_publication_path.write_text(json.dumps(payload), encoding="utf-8")
+    victim = _make_snapshot_file(
+        snapshot_dir, "20260102-000000-000000_pid1_nodes_export_snapshot.json", age_seconds=90000
+    )
+    for index in range(3, 5):
+        _make_snapshot_file(
+            snapshot_dir, f"2026010{index}-000000-000000_pid1_nodes_export_snapshot.json",
+            age_seconds=90000,
+        )
+    result = client._gc_nodes_export_snapshots_diagnostic(max_keep=1, min_age_seconds=1)
+    assert result["aborted"] is True
+    assert result["deleted"] == []
+    assert victim.exists()
 
 
 def test_gc_collects_unreferenced_candidates_by_age_and_count(tmp_path, monkeypatch):

@@ -1627,7 +1627,7 @@ class WorkFlowyClientCore:
     #   id=carto-rev-mat@_nodes_export_snapshot_lock,
     #   slice_labels=ra-workflowy-cache,nexus--broker,carto-rev-markdown-materialize,core-v1-keep,
     #   kind=ast,
-    #   comment=Cross-process advisory lock (context manager) guarding the read-latest -> patch -> write-new critical section for on-disk /nodes-export snapshots. Exclusive O_CREAT|O_EXCL claim file in the snapshot dir with age-based stale takeover (default 30s) so a crashed holder cannot wedge the lock forever. Fail-open: if locking errors, the patch proceeds unlocked (worst case reverts to the pre-lock race, never a hard failure). Mirrors the claim-file style used by the CARTO terminal-refresh idempotency.,
+    #   comment=RETIRED cross-process advisory lock (S02). Formerly guarded the read-latest -> patch -> write-new critical section for on-disk /nodes-export snapshots with a FAIL-OPEN posture; S02 excised both proceed-unlocked branches — acquisition trouble now raises (fail-closed). The transitional patch bridge it once served now serializes through the coherence epoch-publication claim. No production callers remain; kept only so misuse fails loudly.,
     # ]
     @contextmanager
     def _nodes_export_snapshot_lock(self, *, stale_seconds: float = 30.0):
@@ -1727,7 +1727,7 @@ class WorkFlowyClientCore:
     #   role=⚡ patch_nodes_export_snapshot_on_disk(self, patches),
     #   slice_labels=ra-workflowy-cache,nexus--broker,f9-f12-handlers,carto-rev-markdown-materialize,core-v1-keep,
     #   kind=ast,
-    #   comment=Merge-safe on-disk /nodes-export snapshot patch: under a cross-process lock, RELOAD the newest snapshot fresh (so a concurrent full refresh from another tab/process is never clobbered by this process's older in-memory copy), apply narrow per-node name/note patches to THAT latest snapshot, write a new timestamped snapshot atomically, and adopt it as this process's in-memory cache. The refresh-free fast path for known, self-authored single-node mutations (e.g. F12+4 writing a Path: header) that detached workers + sibling processes must see without paying the rate-limited /nodes-export API cost. NOTE: still rewrites the whole snapshot file (we must parse the JSON to patch one node); we deliberately do NOT byte-splice the file in place (too corruption-prone on a 30k-node JSON). The win here is the lock + read-latest merge, not avoiding the rewrite.,
+    #   comment=TRANSITIONAL mini epoch publication for narrow name/note patches (S02 §12). Acquires the same epoch-publication claim as a full refresh (compat_patch kind, never deduped), materializes the active manifest base PLUS journal through the captured head, applies validated patches all-or-none through the S01 effect reducer, and publishes the result as epoch E+1 — clearing NO barrier or external-dirt generations. Fail-closed: any failure returns a structured refresh_required result so the transition terminal-refresh healer repairs lineage. S16 retires it once these updates become ordinary journaled effects.,
     # ]
     async def patch_nodes_export_snapshot_on_disk(
         self,

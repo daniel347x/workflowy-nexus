@@ -446,6 +446,33 @@ async def test_no_cooldown_between_refreshes(tmp_path):
 
 
 @async_test
+async def test_identity_read_failure_writes_no_claim(tmp_path, monkeypatch):
+    """A3: an owner-identity read failure refuses acquisition BEFORE any
+    claim is persisted — never a fabricated create-time that could later be
+    classified as a dead owner."""
+    from workflowy_mcp import carto_job_governance as gov
+
+    def _failing_identity():
+        raise RuntimeError("psutil unavailable")
+
+    monkeypatch.setattr(gov, "current_process_identity", _failing_identity)
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    calls: list[int] = []
+    with pytest.raises(RefreshClaimError):
+        await run_full_refresh(
+            paths=paths,
+            fetch=s02_fetch(s02_make_export([s02_node("a")]), calls),
+            settle_seconds=0,
+            snapshot_dir=_snapshot_dir(tmp_path),
+            sleep=RecordedSleep(),
+            poll_seconds=0.02,
+        )
+    assert calls == []
+    # No claim was persisted at all.
+    assert read_refresh_claim(paths) is None
+
+
+@async_test
 async def test_exact_token_guard_rejects_foreign_phase_write(tmp_path):
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
     claim = _fake_claim(paths, status="downloading")

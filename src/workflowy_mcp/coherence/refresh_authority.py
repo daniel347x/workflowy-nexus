@@ -33,8 +33,6 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-import psutil
-
 from .. import carto_job_governance as gov
 from .canonical_node import IngestionProfile, _dewhiten_text, canonicalize_nodes_export
 from .durable_io import DurableFileOps
@@ -145,14 +143,25 @@ class RefreshOutcome:
 
 
 def _owner_identity() -> tuple[int, float]:
-    """PID + creation-time identity via the one psutil authority's fields."""
+    """PID + creation-time identity via the ONE audited authority (H2/A3).
 
-    pid = os.getpid()
+    ``gov.current_process_identity`` raises on psutil failure — there is NO
+    fallback identity.  A fabricated creation time (e.g. 0.0) would later be
+    classified as a dead owner, letting another process recover/replace a
+    LIVE owner's claim, so acquisition must fail instead of persisting one.
+    """
+
     try:
-        create_time = float(psutil.Process(pid).create_time())
-    except Exception:  # noqa: BLE001 — unknown identity is still recorded
-        create_time = 0.0
-    return pid, create_time
+        pid, create_time = gov.current_process_identity()
+    except Exception as exc:  # noqa: BLE001 - refuse; never fabricate identity
+        raise RefreshClaimError(
+            "refresh owner identity unavailable; refusing to persist a claim"
+        ) from exc
+    if not (isinstance(pid, int) and pid > 0 and create_time > 0):
+        raise RefreshClaimError(
+            "refresh owner identity malformed; refusing to persist a claim"
+        )
+    return pid, float(create_time)
 
 
 def _check_cancel(cancel_check: Callable[[], Any] | None) -> None:

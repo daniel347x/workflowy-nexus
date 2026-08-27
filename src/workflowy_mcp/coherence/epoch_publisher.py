@@ -39,6 +39,7 @@ from .journal_store import _recover_orphans_locked, _validate_committed_range
 from .paths import CoherencePaths, coherence_lock_async
 from .schema import (
     COMPAT_PATCH_KIND,
+    FULL_REFRESH_KINDS,
     DirtyBarrierState,
     ExternalDirtState,
     RefreshCutToken,
@@ -184,6 +185,50 @@ async def publish_epoch(
             )
         _validate_claim_for_publication(claim, claim_id=claim_id, paths=paths)
 
+        # 1b. SELF-DEFENSE (A2): the sole publication authority binds the
+        # supplied kind/cut to the PERSISTED claim — never to its caller.
+        # Clearing ceilings derive from the persisted claim cut, and the
+        # publication kind must match the claim kind.
+        if publication_kind == "full_refresh":
+            if claim.refresh_kind not in FULL_REFRESH_KINDS:
+                raise CoherenceSchemaError(
+                    "publish_epoch: full_refresh publication requires a full-refresh "
+                    f"claim kind, not {claim.refresh_kind!r}",
+                    path=paths.refresh_publication_path,
+                )
+            if claim.cut_token is None:
+                raise CoherenceSchemaError(
+                    "publish_epoch: a full_refresh claim must carry a persisted cut token",
+                    path=paths.refresh_publication_path,
+                )
+            if refresh_cut != claim.cut_token:
+                raise ManifestConflictError(
+                    "publish_epoch: supplied refresh cut does not equal the persisted "
+                    "claim cut",
+                    path=paths.refresh_publication_path,
+                    account_scope_id=claim.account_scope_id,
+                )
+            effective_hard_ceiling = claim.cut_token.hard_barrier_generation
+            effective_external_ceiling = claim.cut_token.external_dirt_generation
+        elif publication_kind == COMPAT_PATCH_KIND:
+            if claim.refresh_kind != COMPAT_PATCH_KIND:
+                raise CoherenceSchemaError(
+                    "publish_epoch: compat_patch publication requires a compat_patch "
+                    f"claim, not {claim.refresh_kind!r}",
+                    path=paths.refresh_publication_path,
+                )
+            if refresh_cut is not None:
+                raise CoherenceSchemaError(
+                    "publish_epoch: compat_patch accepts no refresh cut",
+                    path=paths.refresh_publication_path,
+                )
+            effective_hard_ceiling = None
+            effective_external_ceiling = None
+        else:
+            # checkpoint (S04 widens binding as planned): never clears here.
+            effective_hard_ceiling = None
+            effective_external_ceiling = None
+
         # 2. Validate current manifest + active journal contiguity.
         manifest = read_manifest(paths, required=True)
         assert manifest is not None
@@ -242,9 +287,9 @@ async def publish_epoch(
         new_barrier = barrier
         if (
             publication_kind == "full_refresh"
-            and clear_hard_through_generation is not None
+            and effective_hard_ceiling is not None
             and barrier.active
-            and barrier.generation <= clear_hard_through_generation
+            and barrier.generation <= effective_hard_ceiling
         ):
             new_barrier = _cleared_barrier(barrier)
             hard_cleared = True
@@ -280,11 +325,11 @@ async def publish_epoch(
         # publication with the advisory flag — never a rollback.
         external_cleared = False
         external_clear_failed = False
-        if publication_kind == "full_refresh" and clear_external_through_generation is not None:
+        if publication_kind == "full_refresh" and effective_external_ceiling is not None:
             try:
                 dirt = read_external_dirt(paths)
                 assert dirt is not None
-                if dirt.active and dirt.generation <= clear_external_through_generation:
+                if dirt.active and dirt.generation <= effective_external_ceiling:
                     write_external_dirt(paths, _cleared_external_dirt(dirt), fs_ops=fs_ops)
                     external_cleared = True
             except Exception:  # noqa: BLE001 — advisory; never roll back the epoch
