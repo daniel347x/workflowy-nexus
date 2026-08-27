@@ -350,6 +350,7 @@ async def test_publish_rejects_incorporation_beyond_head(tmp_path):
         status="publishing",
         result=None,
         target_epoch_number=manifest.epoch_number + 1,
+        cut_token=_current_cut_dict(claim, manifest),
     )
     write_refresh_claim(paths, reopened, expected_claim_id=claim.claim_id)
     candidate = write_snapshot_candidate(
@@ -600,6 +601,270 @@ async def test_publish_kind_must_match_claim_kind(tmp_path):
             clear_hard_through_generation=None,
             clear_external_through_generation=None,
         )
+
+
+# ---------------------------------------------------------------------------
+# A5 — final authority bindings: checkpoint claim kind + cut↔basis lineage
+# ---------------------------------------------------------------------------
+
+
+def _reopened(paths, manifest, claim, *, status="publishing"):
+    from workflowy_mcp.coherence.schema import claim_with_updates, write_refresh_claim
+
+    reopened = claim_with_updates(
+        claim,
+        status=status,
+        result=None,
+        target_epoch_number=manifest.epoch_number + 1,
+    )
+    write_refresh_claim(paths, reopened, expected_claim_id=claim.claim_id)
+    return reopened
+
+
+def _current_cut_dict(claim, manifest) -> dict:
+    """A cut minted from the CURRENT manifest (as a real successor
+    acquisition would persist), carrying the claim cut's generations."""
+
+    return {
+        **claim.cut_token.to_dict(),
+        "epoch_number": manifest.epoch_number,
+        "epoch_id": manifest.epoch_id,
+        "journal_head_seq": manifest.journal_head_seq,
+    }
+
+
+@async_test
+async def test_system_claim_cannot_publish_checkpoint(tmp_path):
+    """A5.1: a full-refresh claim can never be borrowed for a checkpoint
+    publication (checkpoint claim kind is activated by S04)."""
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    await _refresh(paths, tmp_path)
+    manifest = read_manifest(paths, required=True)
+    claim = read_refresh_claim(paths)
+    reopened = _reopened(paths, manifest, claim)
+    candidate = write_snapshot_candidate(
+        new_snapshot_candidate_path(_snapshot_dir(tmp_path)),
+        {"nodes": []},
+        account_scope_id=ACCOUNT_A,
+        epoch_number=manifest.epoch_number + 1,
+        epoch_id=str(reopened.target_epoch_id),
+        incorporated_through_seq=0,
+        publication_kind="checkpoint",
+    )
+    with pytest.raises(CoherenceSchemaError):
+        await publish_epoch(
+            paths=paths,
+            claim_id=reopened.claim_id,
+            basis_epoch_id=manifest.epoch_id,
+            candidate_snapshot_path=candidate,
+            incorporated_through_seq=0,
+            publication_kind="checkpoint",
+            refresh_cut=None,
+            clear_hard_through_generation=None,
+            clear_external_through_generation=None,
+        )
+
+
+@async_test
+async def test_compat_claim_cannot_publish_checkpoint(tmp_path):
+    """A5.1: a compat_patch claim cannot publish a checkpoint either."""
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    await _refresh(paths, tmp_path)
+    manifest = read_manifest(paths, required=True)
+    claim = read_refresh_claim(paths)
+    from workflowy_mcp.coherence import COMPAT_PATCH_KIND
+    from workflowy_mcp.coherence.schema import claim_with_updates, write_refresh_claim
+
+    compat_claim = claim_with_updates(
+        claim,
+        refresh_kind=COMPAT_PATCH_KIND,
+        status="publishing",
+        result=None,
+        target_epoch_number=manifest.epoch_number + 1,
+        cut_token=None,
+    )
+    write_refresh_claim(paths, compat_claim, expected_claim_id=claim.claim_id)
+    candidate = write_snapshot_candidate(
+        new_snapshot_candidate_path(_snapshot_dir(tmp_path)),
+        {"nodes": []},
+        account_scope_id=ACCOUNT_A,
+        epoch_number=manifest.epoch_number + 1,
+        epoch_id=str(compat_claim.target_epoch_id),
+        incorporated_through_seq=0,
+        publication_kind="checkpoint",
+    )
+    with pytest.raises(CoherenceSchemaError):
+        await publish_epoch(
+            paths=paths,
+            claim_id=compat_claim.claim_id,
+            basis_epoch_id=manifest.epoch_id,
+            candidate_snapshot_path=candidate,
+            incorporated_through_seq=0,
+            publication_kind="checkpoint",
+            refresh_cut=None,
+            clear_hard_through_generation=None,
+            clear_external_through_generation=None,
+        )
+
+
+@async_test
+async def test_persisted_cut_wrong_epoch_id_cannot_publish_or_clear(tmp_path):
+    """A5.2: a persisted cut naming a different epoch_id than the current
+    basis fails closed — it cannot publish and cannot clear the barrier."""
+    from coherence_harness import s02_set_barrier
+
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    await _refresh(paths, tmp_path)
+    manifest = read_manifest(paths, required=True)
+    claim = read_refresh_claim(paths)
+    # Persist a claim whose cut names a FOREIGN epoch id (argument == persisted
+    # cut, so the A2 binding passes; the basis binding must catch it).
+    foreign_cut = {
+        **_current_cut_dict(claim, manifest),
+        "epoch_id": "f" * 32,
+        "hard_barrier_generation": 1,
+    }
+    from workflowy_mcp.coherence.schema import claim_with_updates, write_refresh_claim
+
+    tampered = claim_with_updates(
+        claim,
+        status="publishing",
+        result=None,
+        target_epoch_number=manifest.epoch_number + 1,
+        cut_token=foreign_cut,
+    )
+    write_refresh_claim(paths, tampered, expected_claim_id=claim.claim_id)
+    s02_set_barrier(paths, 1, active=True)
+    candidate = write_snapshot_candidate(
+        new_snapshot_candidate_path(_snapshot_dir(tmp_path)),
+        {"nodes": [s02_node("a")]},
+        account_scope_id=ACCOUNT_A,
+        epoch_number=manifest.epoch_number + 1,
+        epoch_id=str(tampered.target_epoch_id),
+        incorporated_through_seq=0,
+        publication_kind="full_refresh",
+    )
+    with pytest.raises(ManifestConflictError):
+        await publish_epoch(
+            paths=paths,
+            claim_id=tampered.claim_id,
+            basis_epoch_id=manifest.epoch_id,
+            candidate_snapshot_path=candidate,
+            incorporated_through_seq=0,
+            publication_kind="full_refresh",
+            refresh_cut=tampered.cut_token,
+            clear_hard_through_generation=1,
+            clear_external_through_generation=0,
+        )
+    after = read_manifest(paths, required=True)
+    assert after.dirty_status.active is True
+    assert after.epoch_number == manifest.epoch_number
+
+
+@async_test
+async def test_persisted_cut_wrong_epoch_number_cannot_publish(tmp_path):
+    """A5.2: a persisted cut with a different epoch_number fails closed."""
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    await _refresh(paths, tmp_path)
+    manifest = read_manifest(paths, required=True)
+    claim = read_refresh_claim(paths)
+    wrong_number_cut = {
+        **_current_cut_dict(claim, manifest),
+        "epoch_number": manifest.epoch_number + 7,
+    }
+    from workflowy_mcp.coherence.schema import claim_with_updates, write_refresh_claim
+
+    tampered = claim_with_updates(
+        claim,
+        status="publishing",
+        result=None,
+        target_epoch_number=manifest.epoch_number + 1,
+        cut_token=wrong_number_cut,
+    )
+    write_refresh_claim(paths, tampered, expected_claim_id=claim.claim_id)
+    candidate = write_snapshot_candidate(
+        new_snapshot_candidate_path(_snapshot_dir(tmp_path)),
+        {"nodes": []},
+        account_scope_id=ACCOUNT_A,
+        epoch_number=manifest.epoch_number + 1,
+        epoch_id=str(tampered.target_epoch_id),
+        incorporated_through_seq=0,
+        publication_kind="full_refresh",
+    )
+    with pytest.raises(ManifestConflictError):
+        await publish_epoch(
+            paths=paths,
+            claim_id=tampered.claim_id,
+            basis_epoch_id=manifest.epoch_id,
+            candidate_snapshot_path=candidate,
+            incorporated_through_seq=0,
+            publication_kind="full_refresh",
+            refresh_cut=tampered.cut_token,
+            clear_hard_through_generation=None,
+            clear_external_through_generation=None,
+        )
+
+
+@async_test
+async def test_persisted_cut_ahead_of_manifest_head_cannot_publish(tmp_path):
+    """A5.2: a persisted cut whose journal head is AHEAD of the current
+    manifest head fails closed."""
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    await _refresh(paths, tmp_path)
+    manifest = read_manifest(paths, required=True)
+    claim = read_refresh_claim(paths)
+    ahead_cut = {
+        **_current_cut_dict(claim, manifest),
+        "journal_head_seq": manifest.journal_head_seq + 5,
+    }
+    from workflowy_mcp.coherence.schema import claim_with_updates, write_refresh_claim
+
+    tampered = claim_with_updates(
+        claim,
+        status="publishing",
+        result=None,
+        target_epoch_number=manifest.epoch_number + 1,
+        cut_token=ahead_cut,
+    )
+    write_refresh_claim(paths, tampered, expected_claim_id=claim.claim_id)
+    candidate = write_snapshot_candidate(
+        new_snapshot_candidate_path(_snapshot_dir(tmp_path)),
+        {"nodes": []},
+        account_scope_id=ACCOUNT_A,
+        epoch_number=manifest.epoch_number + 1,
+        epoch_id=str(tampered.target_epoch_id),
+        incorporated_through_seq=0,
+        publication_kind="full_refresh",
+    )
+    with pytest.raises(ManifestConflictError):
+        await publish_epoch(
+            paths=paths,
+            claim_id=tampered.claim_id,
+            basis_epoch_id=manifest.epoch_id,
+            candidate_snapshot_path=candidate,
+            incorporated_through_seq=0,
+            publication_kind="full_refresh",
+            refresh_cut=tampered.cut_token,
+            clear_hard_through_generation=None,
+            clear_external_through_generation=None,
+        )
+
+
+@async_test
+async def test_well_formed_full_refresh_publishes_and_clears_after_a5_guards(tmp_path):
+    """A5 positive: a well-formed full refresh still publishes and clears
+    covered generations after the new guards."""
+    from coherence_harness import s02_set_barrier, s02_set_external_dirt
+
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    s02_set_barrier(paths, 1, active=True)
+    s02_set_external_dirt(paths, 1, active=True)
+    outcome = await _refresh(paths, tmp_path)
+    assert outcome.status == "published"
+    assert outcome.hard_barrier_cleared is True
+    assert outcome.external_dirt_cleared is True
+    manifest = read_manifest(paths, required=True)
+    assert manifest.dirty_status.active is False
 
 
 # ---------------------------------------------------------------------------

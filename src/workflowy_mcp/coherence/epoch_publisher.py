@@ -225,7 +225,23 @@ async def publish_epoch(
             effective_hard_ceiling = None
             effective_external_ceiling = None
         else:
-            # checkpoint (S04 widens binding as planned): never clears here.
+            # checkpoint (A5.1): the claim kind must be "checkpoint" — which
+            # the v1 claim schema deliberately cannot construct (W1), so this
+            # branch is structurally unreachable until S04 widens the enum.
+            # A full-refresh or compat-patch claim can never be borrowed for
+            # a checkpoint publication.
+            if claim.refresh_kind != "checkpoint":
+                raise CoherenceSchemaError(
+                    "publish_epoch: checkpoint publication requires a checkpoint "
+                    f"claim, not {claim.refresh_kind!r} (the checkpoint claim kind "
+                    "is activated by S04)",
+                    path=paths.refresh_publication_path,
+                )
+            if refresh_cut is not None:
+                raise CoherenceSchemaError(
+                    "publish_epoch: checkpoint accepts no refresh cut in S02",
+                    path=paths.refresh_publication_path,
+                )
             effective_hard_ceiling = None
             effective_external_ceiling = None
 
@@ -247,6 +263,41 @@ async def publish_epoch(
                 account_scope_id=manifest.account_scope_id,
                 epoch_id=manifest.epoch_id,
             )
+
+        # 4b. A5.2 — the persisted cut must belong to the CURRENT publication
+        # basis (post-orphan-recovery manifest identity).  Argument↔persisted
+        # equality (step 1b) is not enough: the persisted cut itself must be
+        # consistent with the epoch being cut.  Any inconsistency is exactly
+        # the detectable malformed-ownership state the sole authority must
+        # fail closed on.
+        if publication_kind == "full_refresh":
+            cut = claim.cut_token
+            assert cut is not None  # proven at step 1b
+            if cut.account_scope_id != manifest.account_scope_id:
+                raise CoherenceAccountMismatchError(
+                    "publish_epoch: persisted cut account does not match the current "
+                    "manifest account",
+                    path=paths.refresh_publication_path,
+                    account_scope_id=cut.account_scope_id,
+                    epoch_id=cut.epoch_id,
+                )
+            if cut.epoch_number != manifest.epoch_number or cut.epoch_id != manifest.epoch_id:
+                raise ManifestConflictError(
+                    "publish_epoch: persisted cut names a different epoch than the "
+                    "current publication basis",
+                    path=paths.refresh_publication_path,
+                    account_scope_id=manifest.account_scope_id,
+                    epoch_id=manifest.epoch_id,
+                )
+            if cut.journal_head_seq > manifest.journal_head_seq:
+                raise ManifestConflictError(
+                    "publish_epoch: persisted cut journal head is ahead of the current "
+                    "manifest head",
+                    path=paths.refresh_publication_path,
+                    account_scope_id=manifest.account_scope_id,
+                    epoch_id=manifest.epoch_id,
+                    sequence=manifest.journal_head_seq,
+                )
 
         # 5. Candidate metadata must match account, target epoch, kind, head.
         envelope = read_snapshot_envelope(candidate)
