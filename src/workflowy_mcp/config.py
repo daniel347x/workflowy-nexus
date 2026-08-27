@@ -38,6 +38,13 @@ if os.getenv("WORKFLOWY_DEV_MODE") or os.getenv("WORKFLOWY_LOAD_ENV"):
 _CONFIG_ENV_VAR = "WORKFLOWY_NEXUS_CONFIG"
 _MCP_PROFILE_ENV_VAR = "WORKFLOWY_MCP_PROFILE"
 _VALID_MCP_REGISTRATION_PROFILES = ("legacy", "consolidated")
+# Test-runtime isolation seam (S02 round 4, recorded deviation): when set,
+# get_runtime_base_dir() and get_cartographer_jobs_dir() resolve beneath
+# this directory instead of the operator's per-user runtime location.  The
+# test suite sets it session-wide so no test — including spawned
+# subprocesses, which inherit the environment — can leak artifacts into the
+# real runtime/governance directories.  Production never sets it.
+_TEST_RUNTIME_ENV_VAR = "WORKFLOWY_MCP_TEST_RUNTIME_DIR"
 _CONFIG_CACHE: ServerConfig | None = None
 _CONFIG_META: dict[str, Any] = {
     "config_env_var": _CONFIG_ENV_VAR,
@@ -71,8 +78,19 @@ def _portable_state_home() -> Path:
 
 
 def get_runtime_base_dir() -> Path:
-    """Return the portable per-user runtime base dir for Workflowy MCP artifacts."""
-    base = _portable_state_home() / "workflowy-mcp"
+    """Return the portable per-user runtime base dir for Workflowy MCP artifacts.
+
+    Test-runtime seam (S02 round 4, recorded deviation):
+    ``WORKFLOWY_MCP_TEST_RUNTIME_DIR`` overrides the per-user location.  It
+    exists so the test suite (including real spawned subprocesses, which
+    inherit the environment) can never leak artifacts into the operator's
+    real runtime directories.  Production never sets it.
+    """
+    override = os.environ.get(_TEST_RUNTIME_ENV_VAR)
+    if override:
+        base = Path(os.path.expandvars(override)).expanduser()
+    else:
+        base = _portable_state_home() / "workflowy-mcp"
     base.mkdir(parents=True, exist_ok=True)
     return base
 
@@ -105,7 +123,18 @@ def get_nexus_runs_base_dir() -> Path:
 
 
 def get_cartographer_jobs_dir() -> Path:
-    """Return the configured or portable default Cartographer jobs directory."""
+    """Return the configured or portable default Cartographer jobs directory.
+
+    The same test-runtime seam applies: when
+    ``WORKFLOWY_MCP_TEST_RUNTIME_DIR`` is set it wins over configuration, so
+    test client constructions can never reach the operator's real governance
+    directory (S02 round 4 isolation).
+    """
+    override = os.environ.get(_TEST_RUNTIME_ENV_VAR)
+    if override:
+        return resolve_runtime_dir(
+            str(Path(os.path.expandvars(override)).expanduser() / "cartographer_jobs")
+        )
     try:
         config = get_server_config()
         configured = str(config.paths.cartographer_jobs_dir or "").strip()

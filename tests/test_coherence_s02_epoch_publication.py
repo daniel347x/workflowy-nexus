@@ -609,13 +609,22 @@ async def test_publish_kind_must_match_claim_kind(tmp_path):
 
 
 def _reopened(paths, manifest, claim, *, status="publishing"):
-    from workflowy_mcp.coherence.schema import claim_with_updates, write_refresh_claim
+    from workflowy_mcp.coherence.schema import (
+        claim_with_updates,
+        new_epoch_id,
+        write_refresh_claim,
+    )
 
     reopened = claim_with_updates(
         claim,
         status=status,
         result=None,
         target_epoch_number=manifest.epoch_number + 1,
+        # T1: mint a FRESH target epoch id — reusing the stale one (equal to
+        # the current manifest epoch) makes later failure modes collide with
+        # the broad CoherenceSchemaError these guards are tested against,
+        # masking the intended guard (false-positive risk).
+        target_epoch_id=new_epoch_id(),
     )
     write_refresh_claim(paths, reopened, expected_claim_id=claim.claim_id)
     return reopened
@@ -651,7 +660,7 @@ async def test_system_claim_cannot_publish_checkpoint(tmp_path):
         incorporated_through_seq=0,
         publication_kind="checkpoint",
     )
-    with pytest.raises(CoherenceSchemaError):
+    with pytest.raises(CoherenceSchemaError, match="checkpoint publication requires a checkpoint"):
         await publish_epoch(
             paths=paths,
             claim_id=reopened.claim_id,
@@ -663,6 +672,9 @@ async def test_system_claim_cannot_publish_checkpoint(tmp_path):
             clear_hard_through_generation=None,
             clear_external_through_generation=None,
         )
+    after = read_manifest(paths, required=True)
+    assert after.epoch_number == manifest.epoch_number
+    assert after.epoch_id == manifest.epoch_id
 
 
 @async_test
@@ -673,7 +685,11 @@ async def test_compat_claim_cannot_publish_checkpoint(tmp_path):
     manifest = read_manifest(paths, required=True)
     claim = read_refresh_claim(paths)
     from workflowy_mcp.coherence import COMPAT_PATCH_KIND
-    from workflowy_mcp.coherence.schema import claim_with_updates, write_refresh_claim
+    from workflowy_mcp.coherence.schema import (
+        claim_with_updates,
+        new_epoch_id,
+        write_refresh_claim,
+    )
 
     compat_claim = claim_with_updates(
         claim,
@@ -681,6 +697,7 @@ async def test_compat_claim_cannot_publish_checkpoint(tmp_path):
         status="publishing",
         result=None,
         target_epoch_number=manifest.epoch_number + 1,
+        target_epoch_id=new_epoch_id(),
         cut_token=None,
     )
     write_refresh_claim(paths, compat_claim, expected_claim_id=claim.claim_id)
@@ -693,7 +710,7 @@ async def test_compat_claim_cannot_publish_checkpoint(tmp_path):
         incorporated_through_seq=0,
         publication_kind="checkpoint",
     )
-    with pytest.raises(CoherenceSchemaError):
+    with pytest.raises(CoherenceSchemaError, match="checkpoint publication requires a checkpoint"):
         await publish_epoch(
             paths=paths,
             claim_id=compat_claim.claim_id,
@@ -705,6 +722,9 @@ async def test_compat_claim_cannot_publish_checkpoint(tmp_path):
             clear_hard_through_generation=None,
             clear_external_through_generation=None,
         )
+    after = read_manifest(paths, required=True)
+    assert after.epoch_number == manifest.epoch_number
+    assert after.epoch_id == manifest.epoch_id
 
 
 @async_test
@@ -724,13 +744,18 @@ async def test_persisted_cut_wrong_epoch_id_cannot_publish_or_clear(tmp_path):
         "epoch_id": "f" * 32,
         "hard_barrier_generation": 1,
     }
-    from workflowy_mcp.coherence.schema import claim_with_updates, write_refresh_claim
+    from workflowy_mcp.coherence.schema import (
+        claim_with_updates,
+        new_epoch_id,
+        write_refresh_claim,
+    )
 
     tampered = claim_with_updates(
         claim,
         status="publishing",
         result=None,
         target_epoch_number=manifest.epoch_number + 1,
+        target_epoch_id=new_epoch_id(),
         cut_token=foreign_cut,
     )
     write_refresh_claim(paths, tampered, expected_claim_id=claim.claim_id)
@@ -744,7 +769,7 @@ async def test_persisted_cut_wrong_epoch_id_cannot_publish_or_clear(tmp_path):
         incorporated_through_seq=0,
         publication_kind="full_refresh",
     )
-    with pytest.raises(ManifestConflictError):
+    with pytest.raises(ManifestConflictError, match="persisted cut names a different epoch"):
         await publish_epoch(
             paths=paths,
             claim_id=tampered.claim_id,
@@ -759,6 +784,7 @@ async def test_persisted_cut_wrong_epoch_id_cannot_publish_or_clear(tmp_path):
     after = read_manifest(paths, required=True)
     assert after.dirty_status.active is True
     assert after.epoch_number == manifest.epoch_number
+    assert after.epoch_id == manifest.epoch_id
 
 
 @async_test
@@ -772,13 +798,18 @@ async def test_persisted_cut_wrong_epoch_number_cannot_publish(tmp_path):
         **_current_cut_dict(claim, manifest),
         "epoch_number": manifest.epoch_number + 7,
     }
-    from workflowy_mcp.coherence.schema import claim_with_updates, write_refresh_claim
+    from workflowy_mcp.coherence.schema import (
+        claim_with_updates,
+        new_epoch_id,
+        write_refresh_claim,
+    )
 
     tampered = claim_with_updates(
         claim,
         status="publishing",
         result=None,
         target_epoch_number=manifest.epoch_number + 1,
+        target_epoch_id=new_epoch_id(),
         cut_token=wrong_number_cut,
     )
     write_refresh_claim(paths, tampered, expected_claim_id=claim.claim_id)
@@ -791,7 +822,7 @@ async def test_persisted_cut_wrong_epoch_number_cannot_publish(tmp_path):
         incorporated_through_seq=0,
         publication_kind="full_refresh",
     )
-    with pytest.raises(ManifestConflictError):
+    with pytest.raises(ManifestConflictError, match="persisted cut names a different epoch"):
         await publish_epoch(
             paths=paths,
             claim_id=tampered.claim_id,
@@ -803,6 +834,9 @@ async def test_persisted_cut_wrong_epoch_number_cannot_publish(tmp_path):
             clear_hard_through_generation=None,
             clear_external_through_generation=None,
         )
+    after = read_manifest(paths, required=True)
+    assert after.epoch_number == manifest.epoch_number
+    assert after.epoch_id == manifest.epoch_id
 
 
 @async_test
@@ -817,13 +851,18 @@ async def test_persisted_cut_ahead_of_manifest_head_cannot_publish(tmp_path):
         **_current_cut_dict(claim, manifest),
         "journal_head_seq": manifest.journal_head_seq + 5,
     }
-    from workflowy_mcp.coherence.schema import claim_with_updates, write_refresh_claim
+    from workflowy_mcp.coherence.schema import (
+        claim_with_updates,
+        new_epoch_id,
+        write_refresh_claim,
+    )
 
     tampered = claim_with_updates(
         claim,
         status="publishing",
         result=None,
         target_epoch_number=manifest.epoch_number + 1,
+        target_epoch_id=new_epoch_id(),
         cut_token=ahead_cut,
     )
     write_refresh_claim(paths, tampered, expected_claim_id=claim.claim_id)
@@ -836,7 +875,7 @@ async def test_persisted_cut_ahead_of_manifest_head_cannot_publish(tmp_path):
         incorporated_through_seq=0,
         publication_kind="full_refresh",
     )
-    with pytest.raises(ManifestConflictError):
+    with pytest.raises(ManifestConflictError, match="persisted cut journal head is ahead"):
         await publish_epoch(
             paths=paths,
             claim_id=tampered.claim_id,
@@ -848,6 +887,9 @@ async def test_persisted_cut_ahead_of_manifest_head_cannot_publish(tmp_path):
             clear_hard_through_generation=None,
             clear_external_through_generation=None,
         )
+    after = read_manifest(paths, required=True)
+    assert after.epoch_number == manifest.epoch_number
+    assert after.epoch_id == manifest.epoch_id
 
 
 @async_test
