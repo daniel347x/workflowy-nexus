@@ -87,6 +87,29 @@ def parse_journal_record_filename(name: str) -> int | None:
     return int(stem)
 
 
+def _resolve_physical_normalized(path: Path) -> Path:
+    """Physically resolve a path (symlinks/junctions) and normalize the
+    Windows extended-length prefix AFTER resolution.
+
+    Physical resolution comes FIRST (containment must be proven against the
+    physical target, never the lexical spelling — a directory junction at
+    ``.coherence/<account>`` must not masquerade as an in-tree account
+    root).  Windows ``Path.resolve`` may return extended-length forms, both
+    normalized here:
+
+    - ``\\\\?\\C:\\...``                  -> ``C:\\...``
+    - ``\\\\?\\UNC\\server\\share\\...``  -> ``\\\\server\\share\\...``
+    """
+
+    resolved = path.resolve(strict=False)
+    text = str(resolved)
+    if text.startswith("\\\\?\\UNC\\"):
+        text = "\\\\" + text[len("\\\\?\\UNC\\"):]
+    elif text.startswith("\\\\?\\"):
+        text = text[len("\\\\?\\"):]
+    return Path(text)
+
+
 def coherence_paths(
     account_scope_id: str, jobs_root: str | os.PathLike[str] | None = None
 ) -> CoherencePaths:
@@ -94,19 +117,14 @@ def coherence_paths(
 
     Reuses :func:`carto_job_governance.get_jobs_root` so the coherence
     subtree always lives beside the audited governance artifacts.  Every
-    returned path remains beneath the account root after normalization.
+    returned path remains beneath the PHYSICALLY resolved account root
+    after normalization (junction/symlink escapes fail closed).
     """
 
     scope = validate_account_scope_id(account_scope_id)
     root = gov.get_jobs_root(jobs_root)
-    raw_coherence = os.path.abspath(os.path.normpath(str(root / _COHERENCE_DIRNAME)))
-    raw_account = os.path.abspath(os.path.normpath(str(Path(raw_coherence) / scope)))
-    if raw_coherence.startswith("\\\\?\\"):
-        raw_coherence = raw_coherence[4:]
-    if raw_account.startswith("\\\\?\\"):
-        raw_account = raw_account[4:]
-    coherence_root = Path(raw_coherence)
-    account_root = Path(raw_account)
+    coherence_root = _resolve_physical_normalized(root / _COHERENCE_DIRNAME)
+    account_root = _resolve_physical_normalized(coherence_root / scope)
     try:
         account_root.relative_to(coherence_root)
     except ValueError as exc:

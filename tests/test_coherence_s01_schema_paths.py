@@ -17,6 +17,7 @@ from workflowy_mcp.coherence import (
     JournalTransaction,
     SemanticEffect,
     VerificationEvidence,
+    coherence_lock,
     coherence_paths,
     effect_from_dict,
     initialize_manifest_if_absent,
@@ -628,3 +629,79 @@ def test_symlinked_account_root_escape_fails_closed(tmp_path):
         pytest.skip("symlink privilege unavailable on this platform")
     with pytest.raises(CoherenceSchemaError):
         coherence_paths(ACCOUNT_A, jobs_root=jobs_root)
+
+
+# ---------------------------------------------------------------------------
+# Round 4.1 — physical containment (junction escape) + extended-prefix
+# normalization + F-6.2 locked-body pins
+# ---------------------------------------------------------------------------
+
+
+def test_junctioned_account_root_escape_fails_closed(tmp_path):
+    """An ordinary Windows directory junction at .coherence/<account>
+    pointing OUTSIDE the coherence root fails closed (no privilege needed)."""
+    jobs_root = tmp_path / "jobs"
+    coherence_root = jobs_root / ".coherence"
+    coherence_root.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = coherence_root / ACCOUNT_A
+    result = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(outside)],
+        capture_output=True, text=True, timeout=15,
+    )
+    if result.returncode != 0 or not link.exists():
+        pytest.skip(f"junction creation unavailable: {result.stdout}{result.stderr}")
+    with pytest.raises(CoherenceSchemaError):
+        coherence_paths(ACCOUNT_A, jobs_root=jobs_root)
+
+
+def test_extended_prefix_normalization():
+    from workflowy_mcp.coherence.paths import _resolve_physical_normalized
+
+    class _FakePath:
+        def __init__(self, resolved: str) -> None:
+            self._resolved = resolved
+
+        def resolve(self, strict: bool = False) -> str:
+            return self._resolved
+
+    assert str(_resolve_physical_normalized(_FakePath(r"\\?\C:\foo\bar"))) == str(
+        __import__("pathlib").Path(r"C:\foo\bar")
+    )
+    assert str(_resolve_physical_normalized(_FakePath(r"\\?\UNC\server\share\dir"))) == str(
+        __import__("pathlib").Path(r"\\server\share\dir")
+    )
+    assert str(_resolve_physical_normalized(_FakePath(r"C:\plain\path"))) == str(
+        __import__("pathlib").Path(r"C:\plain\path")
+    )
+    assert str(_resolve_physical_normalized(_FakePath(r"\\server\share"))) == str(
+        __import__("pathlib").Path(r"\\server\share")
+    )
+
+
+def test_locked_body_errors_propagate_unwrapped_sync(tmp_path):
+    """F-6.2 pin: an AdmissionBusyTimeoutError raised by the caller's LOCKED
+    BODY is never mis-wrapped as a coherence-mutex failure."""
+    from workflowy_mcp.carto_job_governance import AdmissionBusyTimeoutError
+
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    with pytest.raises(AdmissionBusyTimeoutError):
+        with coherence_lock(paths):
+            raise AdmissionBusyTimeoutError("nested busy", path=paths.coherence_mutex)
+
+
+def test_locked_body_errors_propagate_unwrapped_async(tmp_path):
+    from workflowy_mcp.carto_job_governance import AdmissionBusyTimeoutError
+    from workflowy_mcp.coherence import coherence_lock_async
+
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+
+    async def _run():
+        with pytest.raises(AdmissionBusyTimeoutError):
+            async with coherence_lock_async(paths):
+                raise AdmissionBusyTimeoutError("nested busy", path=paths.coherence_mutex)
+
+    import asyncio
+
+    asyncio.run(_run())
