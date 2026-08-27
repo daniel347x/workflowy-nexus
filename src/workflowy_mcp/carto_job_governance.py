@@ -1041,21 +1041,126 @@ def validate_q3_lease(value: Mapping[str, Any]) -> dict[str, Any]:
     return lease
 
 
-def atomic_write_json(path: str | os.PathLike[str], payload: Mapping[str, Any]) -> Path:
-    """Atomically replace one JSON artifact for lock-free readers."""
+# @beacon[
+#   id=carto-governance@durable-writer,
+#   slice_labels=ra-carto-jobs,nexus-core-v1,carto-governance,core-v1-keep,
+#   kind=ast,
+#   comment=THE one durable JSON writer: same-dir temp + flush + fsync + atomic replace with bounded Windows PermissionError retry, own-temp cleanup, never in-place. W2-extended in place with injectable DurableFileOps seams (the coherence fault harness's named fault points) and an opt-in best-effort parent-directory durability sync; all defaults preserve the historical two-argument contract byte-for-byte.,
+# ]
+@dataclass(frozen=True)
+class DurableFileOps:
+    """Injectable filesystem operations for :func:`atomic_write_json` (W2).
+
+    Every operation defaults to the real OS primitive.  Fault tests wrap or
+    replace individual operations to inject failures at named boundaries.
+    """
+
+    write_fsync: Callable[[Path, str], None] | None = None
+    replace: Callable[[Path, Path], None] | None = None
+    dir_sync: Callable[[Path], None] | None = None
+    mkdir: Callable[[Path], None] | None = None
+    unlink: Callable[[Path], None] | None = None
+    sleep: Callable[[float], None] | None = None
+    monotonic: Callable[[], float] | None = None
+    tmp_name: Callable[[Path], Path] | None = None
+
+
+def _default_write_fsync(path: Path, text: str) -> None:
+    with path.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _default_replace(tmp: Path, target: Path) -> None:
+    os.replace(tmp, target)
+
+
+def _default_dir_sync(directory: Path) -> None:
+    """Best-effort parent-directory durability sync.
+
+    POSIX: fsync the directory fd so the rename itself is durable.  Windows:
+    directory fsync is not supported by the OS/Python; the file-level fsync
+    plus atomic replace remains the durability contract there.  Failures are
+    deliberately swallowed: this step is best-effort hardening on top of the
+    fsynced file, never a new failure mode for an otherwise successful
+    publication.
+    """
+
+    if os.name == "nt":
+        return
+    fd: int | None = None
+    try:
+        fd = os.open(str(directory), os.O_RDONLY)
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _default_mkdir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+
+
+def _default_unlink(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _default_tmp_name(target: Path) -> Path:
+    return target.with_name(f".{target.name}.{os.getpid()}.{uuid4().hex}.tmp")
+
+
+def _resolve_durable_ops(fs_ops: DurableFileOps | None) -> dict[str, Any]:
+    ops = fs_ops or DurableFileOps()
+    return {
+        "write_fsync": ops.write_fsync or _default_write_fsync,
+        "replace": ops.replace or _default_replace,
+        "dir_sync": ops.dir_sync or _default_dir_sync,
+        "mkdir": ops.mkdir or _default_mkdir,
+        "unlink": ops.unlink or _default_unlink,
+        "sleep": ops.sleep or time.sleep,
+        "monotonic": ops.monotonic or time.monotonic,
+        "tmp_name": ops.tmp_name or _default_tmp_name,
+    }
+
+
+def atomic_write_json(
+    path: str | os.PathLike[str],
+    payload: Mapping[str, Any],
+    *,
+    fs_ops: DurableFileOps | None = None,
+    sync_parent_dir: bool = False,
+) -> Path:
+    """Atomically replace one JSON artifact for lock-free readers.
+
+    W2 extension (in place, never a rewrite): optional injectable seams
+    (``fs_ops``) for fault-injection tests and an opt-in best-effort
+    parent-directory durability sync (``sync_parent_dir``; POSIX fsync-dir,
+    documented no-op on Windows).  With both defaulted, the historical
+    two-argument behavior is byte-identical: same-directory unique temp
+    naming, flush+fsync, bounded Windows sharing retry, own-temp cleanup,
+    never an in-place fallback.
+    """
 
     target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(f".{target.name}.{os.getpid()}.{uuid4().hex}.tmp")
+    ops = _resolve_durable_ops(fs_ops)
+    ops["mkdir"](target.parent)
+    tmp = ops["tmp_name"](target)
     try:
-        with tmp.open("w", encoding="utf-8", newline="\n") as handle:
-            json.dump(dict(payload), handle, ensure_ascii=False, separators=(",", ":"))
-            handle.flush()
-            os.fsync(handle.fileno())
-        replace_deadline = time.monotonic() + 2.0
+        text = json.dumps(dict(payload), ensure_ascii=False, separators=(",", ":"))
+        ops["write_fsync"](tmp, text)
+        replace_deadline = ops["monotonic"]() + 2.0
         while True:
             try:
-                os.replace(tmp, target)
+                ops["replace"](tmp, target)
                 break
             except PermissionError:
                 # Windows readers do not necessarily open with FILE_SHARE_DELETE,
@@ -1063,13 +1168,15 @@ def atomic_write_json(path: str | os.PathLike[str], payload: Mapping[str, Any]) 
                 # has the old complete file open.  Retry the atomic replace only;
                 # never fall back to an in-place write (which would expose torn
                 # JSON). POSIX does not normally enter this branch.
-                if time.monotonic() >= replace_deadline:
+                if ops["monotonic"]() >= replace_deadline:
                     raise
-                time.sleep(0.005)
+                ops["sleep"](0.005)
+        if sync_parent_dir:
+            ops["dir_sync"](target.parent)
         return target
     finally:
         try:
-            tmp.unlink(missing_ok=True)
+            ops["unlink"](tmp)
         except Exception:
             pass
 

@@ -11403,27 +11403,14 @@ def _note_wire_to_semantic(note: str) -> str:
     workflowy_edit_node note_search/note_replace path, so the agent reads
     and searches in exactly one domain: the GUI-visible semantic text.
     """
-    import html
-    import re
-
-    # Step 1: unwrap auto-links in WIRE form (literal <a href> tags only).
-    # Entity-encoded source (&lt;a href=...&gt;) does NOT match this regex
-    # because its angle brackets are entities, not literal characters.
-    def _unwrap_autolink(m):
-        href = m.group(1)
-        anchor_text = m.group(2)
-        if html.unescape(anchor_text) == html.unescape(href):
-            return html.unescape(href)  # bare URL
-        return m.group(0)  # named link — preserve
-
-    text = re.sub(
-        r'<a\s+href="([^"]*)"[^>]*>(.*?)</a>',
-        _unwrap_autolink,
-        note,  # wire form, NOT yet entity-decoded
+    # SINGLE-SOURCE (W1/F-1): the implementation lives in
+    # workflowy_mcp.coherence.canonical_node._note_wire_to_semantic; this
+    # seam delegates verbatim.  Do NOT re-implement here.
+    from .coherence.canonical_node import (
+        _note_wire_to_semantic as _coherence_note_wire_to_semantic,
     )
 
-    # Step 2: one-layer entity decode on the rest.
-    return html.unescape(text)
+    return _coherence_note_wire_to_semantic(note)
 
 
 # Unicode horizontal SPACE SEPARATOR codepoints that browsers render as

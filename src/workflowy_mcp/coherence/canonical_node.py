@@ -139,13 +139,14 @@ _ALIAS_CHAINS: dict[str, tuple[str, ...]] = {
     "completedAt": ("completedAt",),
     # EXPLICIT SCHEMA DECISION (S01 amendment): `completed` (bool|null) is a
     # first-class canonical key — the v1 wire carries it alongside
-    # `completedAt` (P6) — and the legacy `cp` flag is its alias.  The flag
-    # is consumed into the canonical key: cp truthy -> completed=True;
-    # cp falsy -> completed=False.  `completedAt` is NEVER fabricated from
-    # the flag (no invented timestamps); the two coexist exactly as the
-    # wire carries them.  `completed` is canonical but NOT a maskable
-    # content field in S01 effects (completion flows through the production
-    # mechanism; masking is a deliberate S12 decision).
+    # `completedAt` (P6) — and the legacy `cp` flag is its alias.  The alias
+    # mapping is a RAW COPY WITH NO COERCION: whatever value `cp` carries
+    # (bool or otherwise) lands verbatim in the canonical `completed` key
+    # (F-3: boolean coercion policy is deliberately an S12 concern;
+    # `completedAt` is NEVER fabricated from the flag either way).
+    # `completed` is canonical but NOT a maskable content field in S01
+    # effects (completion flows through the production mechanism; masking
+    # is a deliberate S12 decision).
     "completed": ("completed", "cp"),
 }
 _KNOWN_ALIAS_KEYS = frozenset(

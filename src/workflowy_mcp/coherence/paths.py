@@ -200,9 +200,10 @@ def coherence_lock(
         kwargs["poll_seconds"] = poll_seconds
     if cancel_check is not None:
         kwargs["cancel_check"] = cancel_check
+    # Exception mapping covers ACQUISITION ONLY (F-6.2): errors raised by
+    # the caller's locked body must never be mis-wrapped as mutex failures.
     try:
-        with gov.os_lock(paths.coherence_mutex, **kwargs) as held:
-            yield held
+        held = gov.acquire_os_lock(paths.coherence_mutex, **kwargs)
     except gov.AdmissionBusyTimeoutError as exc:
         raise CoherenceLockError(
             "coherence mutex busy",
@@ -217,6 +218,10 @@ def coherence_lock(
             detail=str(exc),
             path=paths.coherence_mutex,
         ) from exc
+    try:
+        yield held
+    finally:
+        held.release()
 
 
 @asynccontextmanager
@@ -236,9 +241,10 @@ async def coherence_lock_async(
         kwargs["poll_seconds"] = poll_seconds
     if cancel_check is not None:
         kwargs["cancel_check"] = cancel_check
+    # Exception mapping covers ACQUISITION ONLY (F-6.2): errors raised by
+    # the caller's locked body must never be mis-wrapped as mutex failures.
     try:
-        async with gov.async_os_lock(paths.coherence_mutex, **kwargs) as held:
-            yield held
+        held = await gov.acquire_os_lock_async(paths.coherence_mutex, **kwargs)
     except gov.AdmissionBusyTimeoutError as exc:
         raise CoherenceLockError(
             "coherence mutex busy",
@@ -253,3 +259,7 @@ async def coherence_lock_async(
             detail=str(exc),
             path=paths.coherence_mutex,
         ) from exc
+    try:
+        yield held
+    finally:
+        held.release()

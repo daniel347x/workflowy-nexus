@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 from coherence_harness import (
@@ -458,3 +459,17 @@ def test_malformed_nested_orphan_shapes_quarantined(tmp_path, mutate):
     report = inspect_journal(paths, read_manifest(paths))
     assert len(report["quarantined"]) == 1
     assert read_manifest(paths).journal_head_seq == 1
+
+
+def test_durable_writer_single_source_conformance():
+    """F-2 negative postcondition (permanent fence): exactly ONE
+    temp+fsync+atomic-replace retry loop exists in the repository — the
+    audited carto_job_governance.atomic_write_json; coherence.durable_io is
+    a facade, not a parallel implementation."""
+    src_root = Path(__file__).resolve().parents[1] / "src"
+    sites = []
+    for py in src_root.rglob("*.py"):
+        text = py.read_text(encoding="utf-8")
+        if "replace_deadline" in text:
+            sites.append(py.name)
+    assert sites == ["carto_job_governance.py"]

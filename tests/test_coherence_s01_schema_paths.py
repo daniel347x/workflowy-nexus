@@ -611,3 +611,20 @@ def test_dirty_barrier_public_constructor_surface():
     barrier.affected_region["tags"].append("x")
     assert barrier.affected_region == {"parent_uuid": "P", "tags": ["a"]}
     assert DirtyBarrierState.from_dict(barrier.to_dict()) == barrier
+
+
+def test_symlinked_account_root_escape_fails_closed(tmp_path):
+    """A symlinked account directory pointing OUTSIDE the coherence root
+    fails closed at path computation (where symlink privilege permits)."""
+    jobs_root = tmp_path / "jobs"
+    coherence_root = jobs_root / ".coherence"
+    coherence_root.mkdir(parents=True)
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    link = coherence_root / ACCOUNT_A
+    try:
+        link.symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink privilege unavailable on this platform")
+    with pytest.raises(CoherenceSchemaError):
+        coherence_paths(ACCOUNT_A, jobs_root=jobs_root)

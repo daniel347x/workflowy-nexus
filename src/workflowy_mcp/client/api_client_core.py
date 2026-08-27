@@ -12,6 +12,12 @@ from typing import Any
 import httpx
 
 from ..carto_write_governor import CartoWriteGovernor, WriteGovernorSettings
+from ..coherence.canonical_node import (
+    _dewhiten_text as _coherence_dewhiten_text,
+)
+from ..coherence.canonical_node import (
+    _semantic_name_non_cascading,
+)
 from ..config import get_runtime_subdir
 from ..models import (
     APIConfiguration,
@@ -155,29 +161,12 @@ def _semantic_name_for_tag_merge(raw_name: str) -> str:
     the /nodes-export cache has its own dewhitening, and notes use
     ``_note_wire_to_semantic``.
     """
-    if not raw_name:
-        return ""
-    out: list[str] = []
-    i = 0
-    n = len(raw_name)
-    while i < n:
-        ch = raw_name[i]
-        if ch == "&":
-            if raw_name.startswith("&amp;", i):
-                out.append("&")
-                i += 5
-                continue
-            if raw_name.startswith("&lt;", i):
-                out.append("<")
-                i += 4
-                continue
-            if raw_name.startswith("&gt;", i):
-                out.append(">")
-                i += 4
-                continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
+    # SINGLE-SOURCE (W1/F-1): the implementation lives in
+    # workflowy_mcp.coherence.canonical_node._semantic_name_non_cascading;
+    # this seam delegates verbatim (falsy-input contract identical).  Do NOT
+    # re-implement here — and per the beacon above, NEVER substitute
+    # _dewhiten_text into this merge path.
+    return _semantic_name_non_cascading(raw_name)
 
 
 # @beacon[
@@ -478,7 +467,7 @@ class WorkFlowyClientCore:
         # Newest snapshot is lexicographically maximal thanks to timestamp prefix.
         latest_path = sorted(candidates)[-1]
         try:
-            with open(latest_path, "r", encoding="utf-8") as f:
+            with open(latest_path, encoding="utf-8") as f:
                 payload = json.load(f)
         except Exception as exc:  # noqa: BLE001
             self._log_debug(f"Failed to load nodes_export_cache snapshot {latest_path}: {exc}")
@@ -1040,10 +1029,12 @@ class WorkFlowyClientCore:
 
         Decodes &amp;, &lt;, &gt; once to recover semantic text. We *only* touch
         these three entities so that other entities (e.g. &nbsp;) remain literal.
+
+        SINGLE-SOURCE (W1/F-1): the implementation lives in
+        ``workflowy_mcp.coherence.canonical_node._dewhiten_text``; this seam
+        delegates verbatim.  Do NOT re-implement here.
         """
-        if value is None or not isinstance(value, str):
-            return value
-        return value.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+        return _coherence_dewhiten_text(value)
 
     @property
     def client(self) -> httpx.AsyncClient:
@@ -1615,7 +1606,7 @@ class WorkFlowyClientCore:
             try:
                 fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
                 try:
-                    os.write(fd, f"{os.getpid()}:{datetime.now().isoformat()}".encode("utf-8"))
+                    os.write(fd, f"{os.getpid()}:{datetime.now().isoformat()}".encode())
                 finally:
                     os.close(fd)
                 acquired = True
@@ -1720,7 +1711,7 @@ class WorkFlowyClientCore:
                 snapshot_obj: dict[str, Any] | None = None
                 if latest_path is not None:
                     try:
-                        with open(latest_path, "r", encoding="utf-8") as f:
+                        with open(latest_path, encoding="utf-8") as f:
                             payload = json.load(f)
                         ne = payload.get("nodes_export")
                         if isinstance(ne, dict):
@@ -1997,7 +1988,7 @@ class WorkFlowyClientCore:
         fetch_created_node: bool = True,
     ) -> WorkFlowyNode:
         """Create a new node in WorkFlowy with exponential backoff retry.
-        
+
         Args:
             request: Node creation request
             _internal_call: Internal flag - bypasses single-node forcing function (not exposed to MCP)
@@ -2869,7 +2860,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
     async def get_node(self, node_id: str, max_retries: int = 10) -> WorkFlowyNode:
         """Retrieve a specific node by ID with exponential backoff retry.
-        
+
         Args:
             node_id: The ID of the node to retrieve
             max_retries: Maximum retry attempts (default 10)
@@ -2948,7 +2939,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
     # ]
     async def list_nodes(self, request: NodeListRequest, max_retries: int = 10) -> tuple[list[WorkFlowyNode], int]:
         """List nodes with optional filtering and exponential backoff retry.
-        
+
         Args:
             request: Node list request
             max_retries: Maximum retry attempts (default 10)
@@ -3087,7 +3078,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
                 return True
 
-            except NodeNotFoundError as e:
+            except NodeNotFoundError:
                 # Node no longer exists in Workflowy – treat as already deleted and
                 # clean up the /nodes-export cache so future operations don't keep
                 # seeing a stale FILE node.

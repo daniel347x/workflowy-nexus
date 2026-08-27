@@ -264,3 +264,22 @@ def test_cache_view_account_binding_at_replay():
         apply_journal_transaction(
             _payload(), foreign, expected_sequence=1, expected_account="a" * 32
         )
+
+
+def test_fresh_view_duplicate_noop_post_epoch_shape():
+    """F-4 (Axiom-2 keystone): a view freshly REBUILT at adopted_sequence == N
+    from a post-epoch-cut-shaped payload (no prior in-memory lineage) treats
+    the committed transaction with sequence == N as a harmless no-op under
+    the immutable-journal identity rule."""
+    fresh_payload = {
+        "nodes": [
+            {"id": "A", "name": "one", "priority": 100},
+            {"id": "B", "name": "beta", "priority": 200},
+        ]
+    }
+    view = CacheView.build(
+        epoch_number=2, epoch_id="f" * 32, adopted_sequence=1,
+        nodes_export=fresh_payload, account_scope_id="a" * 32,
+    )
+    committed = _tx(1, [SemanticEffect.node_fields("A", ["name"], {"name": "one"})])
+    assert apply_journal_transaction(view, committed, expected_sequence=1) is view

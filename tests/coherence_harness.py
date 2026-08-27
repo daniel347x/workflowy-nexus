@@ -187,14 +187,13 @@ class _BoundaryOps:
 
     @staticmethod
     def _is_record_tmp(path: Path) -> bool:
-        name = path.name
-        # Record temp names derive from the 20-digit sequence filename.
-        return name.startswith(".") and any(
-            ch.isdigit() for ch in name[:24]
-        ) and "manifest" not in name
+        # Structural discrimination (F-5): record artifacts (and their temp
+        # files) live under the journal directory — robust to temp-naming
+        # changes; the manifest and its temp live in the account root.
+        return path.parent.name == "journal"
 
     def ops(self) -> DurableFileOps:
-        from workflowy_mcp.coherence.durable_io import (
+        from workflowy_mcp.carto_job_governance import (
             _default_mkdir,
             _default_replace,
             _default_tmp_name,

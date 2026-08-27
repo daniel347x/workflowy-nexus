@@ -236,3 +236,55 @@ def test_nodes_export_preserves_payload_metadata_and_input():
     assert canonical["_total_fetched_from_api"] == 1
     assert canonical["nodes"][0]["name"] == "x & y"
     assert payload == snapshot
+
+
+def test_cp_raw_copy_no_coercion_nonboolean():
+    """F-3: the cp -> completed alias mapping is a RAW COPY with no boolean
+    coercion; coercion policy is an S12 concern."""
+    node = canonicalize_cache_node({"id": "n", "cp": 12345}, FULL)
+    assert node["completed"] == 12345 and "cp" not in node
+
+
+# ---------------------------------------------------------------------------
+# F-1 fence — decoder single-source conformance (permanent)
+# ---------------------------------------------------------------------------
+
+
+def test_decoder_single_source_conformance():
+    """Each pinned decoder's BODY exists at exactly ONE definition site
+    (coherence.canonical_node); the production seams are one-line delegates.
+    Two definition sites is a failure, not a safety achievement."""
+    import inspect
+    import pathlib
+
+    from workflowy_mcp import server as _server
+    from workflowy_mcp.client.api_client_core import (
+        WorkFlowyClientCore,
+        _semantic_name_for_tag_merge,
+    )
+
+    assert "coherence.canonical_node" in inspect.getsource(WorkFlowyClientCore._dewhiten_text)
+    assert "_semantic_name_non_cascading" in inspect.getsource(_semantic_name_for_tag_merge)
+    assert "coherence.canonical_node" in inspect.getsource(_server._note_wire_to_semantic)
+
+    src_root = pathlib.Path(__file__).resolve().parents[1] / "src"
+    # The pinned cache decoder's signature shape is the 3-entity chained
+    # replace sequence on ONE line.  (f8_slice_policy.py carries a
+    # deliberately DIFFERENT 4-entity multi-line tag-text dewhiten chain —
+    # unrelated to the cache decoder and out of this fence's scope.)
+    chain = '.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")'
+    chain_sites: list[str] = []
+    scan_sites: list[str] = []
+    autolink_sites: list[str] = []
+    for py in src_root.rglob("*.py"):
+        text = py.read_text(encoding="utf-8")
+        if chain in text:
+            chain_sites.append(py.name)
+        if 'raw_name.startswith("&amp;", i)' in text:
+            scan_sites.append(py.name)
+        if "_unwrap_autolink" in text:
+            autolink_sites.append(py.name)
+    # exactly one implementation site each (coherence/canonical_node.py)
+    assert chain_sites == ["canonical_node.py"]
+    assert scan_sites == ["canonical_node.py"]
+    assert autolink_sites == ["canonical_node.py"]

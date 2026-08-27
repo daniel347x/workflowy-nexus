@@ -137,9 +137,9 @@ DELETION_CALLSITE_REGISTRY = {
         1,
     ),
     (
-        "workflowy_mcp.carto_job_governance:atomic_write_json",
+        "workflowy_mcp.carto_job_governance:_default_unlink",
         "attribute.unlink",
-        "tmp",
+        "path",
     ): ("temporary_file", 1),
     (
         "workflowy_mcp.carto_job_governance:delete_cancellation_sentinel",
@@ -200,11 +200,6 @@ DELETION_CALLSITE_REGISTRY = {
         "workflowy_mcp.config:merge_write_carto_job_status",
         "attribute.unlink",
         "corrective_tmp",
-    ): ("temporary_file", 1),
-    (
-        "workflowy_mcp.coherence.durable_io:_default_unlink",
-        "attribute.unlink",
-        "path",
     ): ("temporary_file", 1),
     (
         "workflowy_mcp.server:_cache_refresh_should_skip",
