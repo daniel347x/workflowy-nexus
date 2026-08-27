@@ -99,8 +99,14 @@ def coherence_paths(
 
     scope = validate_account_scope_id(account_scope_id)
     root = gov.get_jobs_root(jobs_root)
-    coherence_root = (root / _COHERENCE_DIRNAME).resolve(strict=False)
-    account_root = (coherence_root / scope).resolve(strict=False)
+    raw_coherence = os.path.abspath(os.path.normpath(str(root / _COHERENCE_DIRNAME)))
+    raw_account = os.path.abspath(os.path.normpath(str(Path(raw_coherence) / scope)))
+    if raw_coherence.startswith("\\\\?\\"):
+        raw_coherence = raw_coherence[4:]
+    if raw_account.startswith("\\\\?\\"):
+        raw_account = raw_account[4:]
+    coherence_root = Path(raw_coherence)
+    account_root = Path(raw_account)
     try:
         account_root.relative_to(coherence_root)
     except ValueError as exc:
