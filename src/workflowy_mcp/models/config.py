@@ -122,6 +122,12 @@ class TimingConfiguration(BaseModel):
 
     websocket_reconnect_delay_ms: int = Field(3000, alias="websocketReconnectDelayMs", ge=0)
     carto_jobs_poll_interval_ms: int = Field(1000, alias="cartoJobsPollIntervalMs", ge=0)
+    # S02: best-effort settle delay between refresh-cut capture and the
+    # /nodes-export request, giving Workflowy's server time to persist
+    # just-committed GUI edits so the export contains the edits whose dirt
+    # generations the cut will clear.  Cut-first ordering is load-bearing:
+    # signals arriving during the delay post-date the cut and survive.
+    refresh_settle_seconds: float = Field(2.0, alias="refreshSettleSeconds", ge=0, le=30)
 
     model_config = {
         "populate_by_name": True,

@@ -23,7 +23,8 @@
   },
   "timing": {
     "websocketReconnectDelayMs": 3000,
-    "cartoJobsPollIntervalMs": 1000
+    "cartoJobsPollIntervalMs": 1000,
+    "refreshSettleSeconds": 2.0
   },
   "retention": {
     "cartoJobMaxAgeSeconds": 3600

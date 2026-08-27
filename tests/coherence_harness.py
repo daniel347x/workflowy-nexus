@@ -8,6 +8,7 @@ failover matrix) as the shared fault surface.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
@@ -373,6 +374,227 @@ def assert_semantic_cache_equal(
                 )
             else:
                 assert a_val == b_val, f"node {node_id} field {key}: {a_val!r} != {b_val!r}"
+
+
+# ---------------------------------------------------------------------------
+# Injectable transport-outcome seam (S01 §11 — the S08 Profile C seam)
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# S02 helpers — refresh-authority fixtures
+# ---------------------------------------------------------------------------
+
+
+def s02_make_export(nodes: list[dict[str, Any]]) -> dict[str, Any]:
+    """A raw wire-shaped /nodes-export payload for injected fetches."""
+
+    return {"nodes": nodes, "_total_fetched_from_api": len(nodes)}
+
+
+def s02_fetch(payload: Mapping[str, Any], calls: list[int] | None = None):
+    """A counted async fetch returning a fixed payload (S02 authority seam)."""
+
+    async def _fetch() -> Mapping[str, Any]:
+        if calls is not None:
+            calls.append(1)
+        return payload
+
+    return _fetch
+
+
+class RecordedSleep:
+    """An injected sleep that records durations instead of waiting.
+
+    Still yields one real loop tick (``asyncio.sleep(0)``) so concurrent
+    tasks and timers are serviced — an awaited coroutine without a real
+    suspension point would starve the event loop in wait/poll loops.
+    """
+
+    def __init__(self) -> None:
+        self.durations: list[float] = []
+
+    async def __call__(self, seconds: float) -> None:
+        self.durations.append(float(seconds))
+        await asyncio.sleep(0)
+
+
+def s02_set_barrier(paths, generation: int, *, active: bool = True):
+    """Inject a synthetic hard barrier into the manifest (S04 owns writes)."""
+
+    from workflowy_mcp.coherence import (
+        DirtyBarrierState,
+        manifest_with_updates,
+        read_manifest,
+        write_manifest,
+    )
+
+    manifest = read_manifest(paths, required=True)
+    barrier = manifest.dirty_status
+    new_barrier = DirtyBarrierState(
+        schema_version=1,
+        account_scope_id=barrier.account_scope_id,
+        active=active,
+        generation=generation,
+        reason_code="synthetic_test" if active else None,
+        detail=None,
+        transaction_id=None,
+        affected_region=None,
+        raised_at=NOW if active else None,
+    )
+    return write_manifest(
+        paths,
+        manifest_with_updates(manifest, dirty_status=new_barrier),
+        expected_epoch_id=manifest.epoch_id,
+        expected_head_seq=manifest.journal_head_seq,
+    )
+
+
+def s02_set_external_dirt(paths, generation: int, *, active: bool = True):
+    """Inject synthetic external dirt (S16 owns production writes)."""
+
+    from workflowy_mcp.coherence import ExternalDirtState, write_external_dirt
+
+    return write_external_dirt(
+        paths,
+        ExternalDirtState(
+            schema_version=1,
+            account_scope_id=paths.account_root.name,
+            active=active,
+            generation=generation,
+            observed_at=NOW if active else None,
+            mutation_kind="synthetic" if active else None,
+            node_uuid=None,
+            parent_uuid=None,
+            detail=None,
+        ),
+    )
+
+
+def s02_append(paths, *, cache_by_id=None, operation_kind: str = "test"):
+    """Append one trivial verified transaction (S02 journal fixtures)."""
+
+    from workflowy_mcp.coherence import (
+        JournalProducer,
+        SemanticEffect,
+        append_journal_transaction,
+    )
+
+    return append_journal_transaction(
+        paths,
+        operation_kind=operation_kind,
+        effects=[SemanticEffect.tombstone(["s02-ghost"])],
+        producer=JournalProducer(
+            pid=os.getpid(), pid_create_time=1.0, owner_kind="process", ownership_kind="none"
+        ),
+        cache_by_id=cache_by_id,
+    )
+
+
+def s02_node(node_id: str, *, name: str | None = None, **extra: Any) -> dict[str, Any]:
+    """One minimal canonical node fixture."""
+
+    node: dict[str, Any] = {
+        "id": node_id,
+        "name": name if name is not None else f"node-{node_id}",
+        "note": "",
+        "parent_id": None,
+        "priority": 100,
+    }
+    node.update(extra)
+    return node
+
+
+# ---------------------------------------------------------------------------
+# S02 artifact-classified fault seams (the §14.3 crash matrix)
+# ---------------------------------------------------------------------------
+
+S02_ARTIFACTS = ("record", "manifest", "claim", "dirt", "candidate")
+S02_PHASES = ("temp_write", "fsynced", "replace")
+S02_FAULT_POINTS = tuple(
+    f"{artifact}_{phase}" for artifact in S02_ARTIFACTS for phase in S02_PHASES
+)
+
+
+def _s02_artifact_of(path: Path) -> str:
+    """Classify one durable-writer path (temp or target) by artifact."""
+
+    name = path.name
+    if path.parent.name == "journal" or name.startswith(".0"):
+        return "record"
+    if "refresh_publication.json" in name:
+        return "claim"
+    if "external_dirt.json" in name:
+        return "dirt"
+    if "manifest.json" in name:
+        return "manifest"
+    if "_nodes_export_snapshot.json" in name:
+        return "candidate"
+    return "other"
+
+
+class _S02BoundaryOps:
+    """Raise or os._exit at one artifact-classified durable boundary."""
+
+    def __init__(
+        self, fail_at: str | None, *, times: int = 1, exit_instead: bool = False, exit_code: int = 42
+    ) -> None:
+        if fail_at is not None and fail_at not in S02_FAULT_POINTS:
+            raise ValueError(f"unknown S02 fault point {fail_at!r}")
+        self.fail_at = fail_at
+        self.times = max(1, int(times))
+        self.exit_instead = exit_instead
+        self.exit_code = exit_code
+        self._seen = 0
+
+    def _trip(self, point: str) -> None:
+        if point != self.fail_at:
+            return
+        self._seen += 1
+        if self._seen != self.times:
+            return  # fire exactly ONCE at the Nth matching seam
+        if self.exit_instead:
+            os._exit(self.exit_code)
+        raise InjectedFault(point)
+
+    def ops(self) -> DurableFileOps:
+        from workflowy_mcp.carto_job_governance import (
+            _default_mkdir,
+            _default_replace,
+            _default_tmp_name,
+            _default_unlink,
+            _default_write_fsync,
+        )
+
+        def write_fsync(path: Path, text: str) -> None:
+            artifact = _s02_artifact_of(path)
+            self._trip(f"{artifact}_temp_write")
+            _default_write_fsync(path, text)
+            self._trip(f"{artifact}_fsynced")
+
+        def replace(tmp: Path, target: Path) -> None:
+            artifact = _s02_artifact_of(target)
+            self._trip(f"{artifact}_replace")
+            _default_replace(tmp, target)
+
+        return DurableFileOps(
+            write_fsync=write_fsync,
+            replace=replace,
+            mkdir=_default_mkdir,
+            unlink=_default_unlink,
+            tmp_name=_default_tmp_name,
+        )
+
+
+def s02_fault_ops(fail_at: str | None, *, times: int = 1) -> DurableFileOps:
+    """Artifact-classified raising fault seams for S02 refresh tests."""
+
+    return _S02BoundaryOps(fail_at, times=times).ops()
+
+
+def s02_exit_ops(fail_at: str, *, times: int = 1, exit_code: int = 42) -> DurableFileOps:
+    """Artifact-classified os._exit seams (subprocess kill simulation)."""
+
+    return _S02BoundaryOps(fail_at, times=times, exit_instead=True, exit_code=exit_code).ops()
 
 
 # ---------------------------------------------------------------------------

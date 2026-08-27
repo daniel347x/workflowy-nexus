@@ -370,6 +370,9 @@ _nodes_export_refresh_idle_event: asyncio.Event = asyncio.Event()
 _nodes_export_refresh_state: str = "idle"
 _nodes_export_refresh_rerun_requested: bool = False
 _nodes_export_refresh_pending_reasons: list[str] = []
+# S02: refresh-kind tags ride alongside pending reasons so the worker can
+# classify the coalesced refresh (widget/manual/system/carto_preflight).
+_nodes_export_refresh_pending_kinds: list[str] = []
 _nodes_export_refresh_idle_event.set()
 
 # Detached CARTO job watcher / quiescence tracking.
@@ -762,9 +765,15 @@ async def _nodes_export_cache_refresh_worker() -> None:
         while True:
             async with _nodes_export_refresh_lock:
                 reasons = list(_nodes_export_refresh_pending_reasons) or ["unspecified"]
+                kinds = list(_nodes_export_refresh_pending_kinds)
                 _nodes_export_refresh_pending_reasons.clear()
+                _nodes_export_refresh_pending_kinds.clear()
                 _nodes_export_refresh_rerun_requested = False
                 _nodes_export_refresh_state = "running"
+
+            # S02: classify the coalesced refresh for the authority claim.
+            # Widget/manual refreshes win over background/system kinds.
+            refresh_kind = "widget" if "widget" in kinds else (kinds[-1] if kinds else "system")
 
             joined_reason = "; ".join(reasons)
             log_event(
@@ -780,7 +789,7 @@ async def _nodes_export_cache_refresh_worker() -> None:
 
             try:
                 client = get_client()
-                result = await client.refresh_nodes_export_cache()
+                result = await client.refresh_nodes_export_cache(refresh_kind=refresh_kind)
             except Exception as e:  # noqa: BLE001
                 log_event(
                     f"/nodes-export cache refresh failed: {e}",
@@ -852,25 +861,31 @@ async def _request_nodes_export_cache_refresh_async(
     reason: str,
     *,
     source: str,
+    refresh_kind: str = "system",
+    toggle_eligible: bool = False,
 ) -> dict[str, Any]:
     """Queue a coalesced async /nodes-export cache refresh.
 
-    SKIP TOGGLE: when the user-controlled cache-refresh skip toggle is active,
-    this function returns immediately with a sentinel result and does NOT
-    queue a refresh. This is the single choke point that bypasses BOTH the
-    sync post-op refreshes (called directly by handlers) AND the async
-    completion-driven refresh (called by `_refresh_carto_job_tracker_once`
-    when detached CARTO workers drain), so the detached workers themselves
-    do not need to know about the toggle at all (Option A architecture).
+    SKIP TOGGLE (S02-narrowed, spec §8): the toggle may suppress ONLY the
+    legacy reflexive post-CARTO terminal-drain refresh (toggle_eligible=True,
+    behavior preserved through transition mode) and, at the CARTO launch
+    call-site, optional carto_preflight refreshes when a usable manifest base
+    exists.  Bootstrap, recovery, explicit system, and widget/manual refresh
+    requests IGNORE the toggle unconditionally.
+
+    The actual download/publish work is delegated to the account-scoped
+    coherence refresh authority via the worker + client; this coordinator
+    remains the event-loop scheduling/coalescing frontend only.
     """
     global _nodes_export_refresh_task
     global _nodes_export_refresh_state
     global _nodes_export_refresh_rerun_requested
     global _nodes_export_refresh_pending_reasons
+    global _nodes_export_refresh_pending_kinds
 
     clean_reason = (reason or source or "unspecified").strip()
 
-    if _cache_refresh_should_skip():
+    if toggle_eligible and _cache_refresh_should_skip():
         remaining = _cache_refresh_remaining_seconds()
         log_event(
             f"\U0001F6AB Skipping /nodes-export cache refresh (toggle ON, ~{remaining:.0f}s remaining; "
@@ -903,6 +918,8 @@ async def _request_nodes_export_cache_refresh_async(
     async with _nodes_export_refresh_lock:
         if clean_reason and clean_reason not in _nodes_export_refresh_pending_reasons:
             _nodes_export_refresh_pending_reasons.append(clean_reason)
+        if refresh_kind not in _nodes_export_refresh_pending_kinds:
+            _nodes_export_refresh_pending_kinds.append(refresh_kind)
 
         active = (
             _nodes_export_refresh_task is not None
@@ -1688,9 +1705,13 @@ async def _refresh_carto_job_tracker_once() -> None:
     )
 
     try:
+        # S02 §8: the legacy terminal-drain healer remains toggle-eligible
+        # through transition mode (its behavior is preserved unchanged).
         request_result = await _request_nodes_export_cache_refresh_async(
             reason="Detached CARTO jobs completed: " + ", ".join(claimed),
             source="carto:detached-drain",
+            refresh_kind="system",
+            toggle_eligible=True,
         )
         if not isinstance(request_result, dict) or not request_result.get("success"):
             raise RuntimeError(str(request_result))
@@ -7875,9 +7896,11 @@ async def websocket_handler(websocket):
                 # Explicit cache refresh request from GLIMPSE client.
                 if action == 'refresh_nodes_export_cache':
                     try:
+                        # S02 §8: widget/manual refreshes IGNORE the skip toggle.
                         await _request_nodes_export_cache_refresh_async(
                             reason="manual websocket cache refresh",
                             source="websocket:refresh_button",
+                            refresh_kind="widget",
                         )
                     except Exception as e:
                         log_event(
@@ -9247,7 +9270,9 @@ async def _carto_select_snapshot(
     client = get_client()
     skipped = _cache_refresh_should_skip()
     if not skipped:
-        result = await _request_nodes_export_cache_refresh_async(reason=reason, source=source)
+        result = await _request_nodes_export_cache_refresh_async(
+            reason=reason, source=source, refresh_kind="carto_preflight"
+        )
         if not isinstance(result, dict) or not result.get("success"):
             raise RuntimeError(f"/nodes-export freshness request failed: {result!r}")
         await _await_nodes_export_cache_quiescent(reason)

@@ -323,6 +323,10 @@ class WorkFlowyClientCore:
         self._nodes_export_cache: dict[str, Any] | None = None
         self._nodes_export_cache_timestamp = None
         self._nodes_export_dirty_ids: set[str] = set()
+        # S02 §10.3: malformed/mismatched coherence lineage at warm start is
+        # recorded DISTINCTLY here (never silently reduced to best-effort
+        # cache-missing).  None means no lineage fault observed.
+        self._nodes_export_lineage_error: str | None = None
         # Cache maintenance mode: "lazy" (mark-dirty only) vs "eager" (patch cache when possible).
         # Currently mainly used for logging/diagnostics; helpers below always
         # respect the presence/absence of an actual cache snapshot.
@@ -347,6 +351,31 @@ class WorkFlowyClientCore:
         # @beacon-close[
         #   id=api-client-core@load_nodes_export_cache_from_disk,
         # ]
+
+    def _coherence_paths(self):
+        """Account-scoped coherence paths derived from the write governor.
+
+        The governor already derives the exact account scope and jobs root
+        from the client credentials through the authoritative chain, so the
+        coherence subtree is guaranteed co-located with the audited
+        governance artifacts.  Raw credentials are never persisted.
+        """
+        from ..coherence import coherence_paths
+
+        gov_paths = self._write_governor.paths
+        return coherence_paths(gov_paths.account_scope_id, jobs_root=gov_paths.jobs_root)
+
+    def _refresh_settle_seconds(self, override: float | None) -> float:
+        """Resolve the refresh settle delay: explicit override, else config,
+        else the S02 default (2.0s)."""
+        if override is not None:
+            return max(0.0, float(override))
+        try:
+            from ..config import get_server_config
+
+            return float(get_server_config().timing.refresh_settle_seconds)
+        except Exception:  # noqa: BLE001 - config-less test doubles
+            return 2.0
 
     def _log_debug(self, message: str) -> None:
         """Log debug messages to stderr (unified logging)."""
@@ -377,64 +406,20 @@ class WorkFlowyClientCore:
     #   kind=ast,
     # ]
     def _save_nodes_export_cache_to_disk(self) -> str:
-        """Persist current /nodes-export cache snapshot to disk.
+        """RETIRED (S02 §11.1) — fail closed, always.
 
-        Returns the path to the written JSON file. If no cache is present,
-        raises RuntimeError so callers can surface a clear error to the user.
+        The legacy whole-cache dump created LINEAGE-ORPHAN snapshots: files
+        that could become authoritative without manifest lineage.  Snapshot
+        candidate serialization now lives in
+        ``coherence.snapshot_store.write_snapshot_candidate`` and ONLY
+        ``coherence.epoch_publisher.publish_epoch`` may make a candidate the
+        authoritative base.  No production caller may remain.
         """
-        if self._nodes_export_cache is None:
-            raise RuntimeError("nodes-export cache is not initialized; nothing to save")
-
-        snapshot_dir = self._get_nodes_export_snapshot_dir()
-        # Use a timestamped filename so multiple snapshots can coexist and the
-        # newest can be discovered lexicographically.
-        #
-        # MULTI-SERVER SAFETY (June 2026): include MICROSECONDS and the writing
-        # PID so two MCP server processes (or a server + a detached worker)
-        # saving in the same wall-clock SECOND can no longer collide on the
-        # same final filename OR the same .tmp path. Previously the format was
-        # second-resolution ("%Y%m%d-%H%M%S"), so concurrent writers could
-        # clobber each other's file/.tmp. No file lock is needed: each writer
-        # now owns a unique filename and readers only ever see fully-written
-        # files (atomic os.replace below).
-        #
-        # ORDERING INVARIANT (must preserve): the prefix keeps time components
-        # in strict most-significant-first order (date, then HHMMSS, then
-        # microseconds) BEFORE the pid tiebreaker, so lexicographic sort still
-        # equals chronological sort. _load_nodes_export_cache_from_disk picks
-        # sorted(candidates)[-1] as newest, and _gc_nodes_export_snapshots
-        # protects names[-max_keep:] (newest) by the same lexicographic order;
-        # both keep working unchanged. The pid only breaks ties WITHIN the same
-        # microsecond (effectively never), so it cannot reorder across times.
-        # The "_nodes_export_snapshot.json" suffix is unchanged, so both the
-        # load and GC endswith() filters still match.
-        ts = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-        snapshot_path = os.path.join(
-            snapshot_dir, f"{ts}_pid{os.getpid()}_nodes_export_snapshot.json"
+        raise RuntimeError(
+            "_save_nodes_export_cache_to_disk is retired (S02): an uncontextualized "
+            "in-memory cache dump can never become authoritative lineage. Use the "
+            "coherence refresh authority (refresh_nodes_export_cache)."
         )
-        tmp_path = snapshot_path + ".tmp"
-
-        # Serialize a minimal wrapper containing the raw export plus lightweight
-        # metadata about when it was captured.
-        payload = {
-            "snapshot_timestamp": datetime.now().isoformat(),
-            "nodes_export": self._nodes_export_cache,
-        }
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
-
-        # Atomic replace so readers never see a half-written file.
-        os.replace(tmp_path, snapshot_path)
-
-        self._log_debug(f"Saved /nodes-export cache snapshot to {snapshot_path}")
-
-        # Opportunistically garbage-collect older snapshots.
-        try:
-            self._gc_nodes_export_snapshots()
-        except Exception as exc:  # pragma: no cover - defensive logging only
-            self._log_debug(f"_gc_nodes_export_snapshots failed: {exc}")
-
-        return snapshot_path
 
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientCore._load_nodes_export_cache_from_disk-qd8q,
@@ -1898,48 +1883,47 @@ class WorkFlowyClientCore:
     #   slice_labels=ra-workflowy-cache,
     #   kind=ast,
     # ]
-    async def refresh_nodes_export_cache(self, max_retries: int = 10) -> dict[str, Any]:
+    async def refresh_nodes_export_cache(
+        self,
+        max_retries: int = 10,
+        *,
+        refresh_kind: str = "system",
+        settle_seconds: float | None = None,
+    ) -> dict[str, Any]:
         """Force a fresh /nodes-export call and update the in-memory cache.
 
-        This is exposed via an MCP tool so Dan (or an agent) can explicitly
-        refresh the snapshot used by UUID Navigator and NEXUS without waiting
-        for an auto-refresh trigger.
+        S02: this is the coherence refresh-authority path.  The download is
+        canonicalized and replayed through one captured contiguous journal
+        head, published as a new manifest epoch by the single epoch
+        publisher, and only THEN adopted locally from the fully materialized
+        result — never an eager pre-publication assignment.
         """
-        # Import here to avoid circular dependency
-        from .api_client_etch import export_nodes_impl
+        from ..coherence.refresh_authority import run_full_refresh
+        from .api_client_etch import fetch_nodes_export_uncached
 
-        # Clear any previous cache and dirty markers first.
-        self._nodes_export_cache = None
-        self._nodes_export_cache_timestamp = None
-        self._nodes_export_dirty_ids.clear()
-
-        # Delegate to export_nodes with caching disabled for this call.
-        data = await export_nodes_impl(
-            self,
-            node_id=None,
-            max_retries=max_retries,
-            use_cache=False,
-            force_refresh=True,
-            _allow_api_refresh=True,
+        paths = self._coherence_paths()
+        outcome = await run_full_refresh(
+            paths=paths,
+            fetch=lambda: fetch_nodes_export_uncached(self, max_retries=max_retries),
+            refresh_kind=refresh_kind,
+            settle_seconds=self._refresh_settle_seconds(settle_seconds),
+            snapshot_dir=self._get_nodes_export_snapshot_dir(),
         )
-        nodes = data.get("nodes", []) or []
+        # H3(f): REAL local adoption from the fully materialized result.
+        self._nodes_export_cache = outcome.nodes_export
+        self._nodes_export_cache_timestamp = (
+            outcome.snapshot_timestamp or datetime.now().isoformat()
+        )
+        self._nodes_export_dirty_ids.clear()
+        self._nodes_export_lineage_error = None
 
-        # On success, persist the fresh snapshot to disk so that future MCP
-        # restarts can warm-start from this state without paying the full
-        # /nodes-export cost again.
+        # Opportunistically garbage-collect older snapshots (manifest-aware).
         try:
-            self._nodes_export_cache = data
-            self._nodes_export_cache_timestamp = datetime.now().isoformat()
-            self._nodes_export_dirty_ids.clear()
-            self._save_nodes_export_cache_to_disk()
+            self._gc_nodes_export_snapshots()
         except Exception as exc:  # pragma: no cover - defensive logging only
-            self._log_debug(f"Failed to save /nodes-export cache snapshot after refresh: {exc}")
+            self._log_debug(f"_gc_nodes_export_snapshots failed: {exc}")
 
-        return {
-            "success": True,
-            "node_count": len(nodes),
-            "timestamp": self._nodes_export_cache_timestamp or datetime.now().isoformat(),
-        }
+        return outcome.to_result_dict()
 
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientCore.save_nodes_export_cache-vwv9,
@@ -1948,30 +1932,26 @@ class WorkFlowyClientCore:
     #   kind=ast,
     # ]
     async def save_nodes_export_cache(self) -> dict[str, Any]:
-        """Persist the current /nodes-export cache snapshot to disk.
+        """Structured transition refusal (S02 §11.1).
 
-        This does NOT call the Workflowy API. It simply serializes whatever
-        snapshot is currently held in memory so that subsequent MCP restarts
-        can warm-start without a fresh /nodes-export call.
+        The legacy eager cache-dump surface is disabled: an uncontextualized
+        in-memory cache dump must never become authoritative lineage.  The
+        coherence refresh authority owns snapshot publication.  This returns
+        a structured failure (never pretends success while writing an
+        unregistered snapshot).
         """
-        if self._nodes_export_cache is None:
-            return {
-                "success": False,
-                "error": "nodes-export cache is not initialized; refresh it first",
-            }
-
-        try:
-            path = self._save_nodes_export_cache_to_disk()
-            return {
-                "success": True,
-                "snapshot_path": path,
-            }
-        except Exception as exc:  # noqa: BLE001
-            self._log_debug(f"save_nodes_export_cache failed: {exc}")
-            return {
-                "success": False,
-                "error": str(exc),
-            }
+        self._log_debug(
+            "save_nodes_export_cache called: disabled in coherence transition mode (S02)"
+        )
+        return {
+            "success": False,
+            "error_kind": "disabled_in_transition",
+            "error": (
+                "save_nodes_export_cache is disabled by the mutation-coherence "
+                "transition (S02): snapshot publication is owned by the coherence "
+                "refresh authority. Use system.cache.refresh instead."
+            ),
+        }
 
     # @beacon[
     #   id=core-crud@create_node,

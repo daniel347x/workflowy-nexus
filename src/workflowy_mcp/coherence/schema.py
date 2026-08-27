@@ -856,7 +856,9 @@ def read_external_dirt(
     return state
 
 
-def write_external_dirt(paths: CoherencePaths, state: ExternalDirtState) -> ExternalDirtState:
+def write_external_dirt(
+    paths: CoherencePaths, state: ExternalDirtState, *, fs_ops: Any = None
+) -> ExternalDirtState:
     from .durable_io import atomic_write_json_durable
 
     if state.account_scope_id != _account_from_paths(paths):
@@ -865,7 +867,7 @@ def write_external_dirt(paths: CoherencePaths, state: ExternalDirtState) -> Exte
             path=paths.external_dirt_path,
             account_scope_id=state.account_scope_id,
         )
-    atomic_write_json_durable(paths.external_dirt_path, state.to_dict())
+    atomic_write_json_durable(paths.external_dirt_path, state.to_dict(), fs_ops=fs_ops)
     return state
 
 
@@ -1192,3 +1194,404 @@ def new_epoch_id() -> str:
     """Collision-resistant opaque epoch identity (32 lowercase hex)."""
 
     return _new_epoch_id()
+
+
+# ---------------------------------------------------------------------------
+# Refresh cut token & publication claim v1 (S02 §5.2/§5.3)
+# ---------------------------------------------------------------------------
+
+# S02 refresh kinds.  ``checkpoint`` is DELIBERATELY ABSENT (Wave-A audit
+# amendment W1): S04 widens this enum when checkpoint rotation arrives.
+REFRESH_KINDS = frozenset(
+    {
+        "manual",
+        "widget",
+        "system",
+        "bootstrap",
+        "recovery",
+        "confidence",
+        "carto_preflight",
+        "compat_patch",
+    }
+)
+FULL_REFRESH_KINDS = frozenset(
+    {
+        "manual",
+        "widget",
+        "system",
+        "bootstrap",
+        "recovery",
+        "confidence",
+        "carto_preflight",
+    }
+)
+COMPAT_PATCH_KIND = "compat_patch"
+
+REFRESH_CLAIM_ACTIVE_STATUSES = frozenset(
+    {"claimed", "settling", "downloading", "materializing", "publishing"}
+)
+REFRESH_CLAIM_TERMINAL_STATUSES = frozenset({"completed", "failed"})
+REFRESH_CLAIM_STATUSES = REFRESH_CLAIM_ACTIVE_STATUSES | REFRESH_CLAIM_TERMINAL_STATUSES
+
+
+@dataclass(frozen=True)
+class RefreshCutToken:
+    """The refresh cut (S02 §5.2): the shared-state generations captured
+    atomically under the coherence mutex at refresh INITIATION, before the
+    settle delay and before the export request is issued.
+
+    Publication clears ONLY hard-barrier/external-dirt generations at or
+    before this cut; any signal arriving after the cut SURVIVES.
+    """
+
+    schema_version: int
+    account_scope_id: str
+    epoch_number: int
+    epoch_id: str
+    journal_head_seq: int
+    hard_barrier_generation: int
+    external_dirt_generation: int
+    captured_at: str
+
+    _KEYS = (
+        "schema_version",
+        "account_scope_id",
+        "epoch_number",
+        "epoch_id",
+        "journal_head_seq",
+        "hard_barrier_generation",
+        "external_dirt_generation",
+        "captured_at",
+    )
+
+    def __post_init__(self) -> None:
+        if isinstance(self.schema_version, bool) or self.schema_version != SCHEMA_VERSION:
+            raise CoherenceSchemaError("refresh cut: schema_version must be 1")
+        validate_account_scope_id(self.account_scope_id)
+        for key in (
+            "epoch_number",
+            "journal_head_seq",
+            "hard_barrier_generation",
+            "external_dirt_generation",
+        ):
+            value = getattr(self, key)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise CoherenceSchemaError(
+                    f"refresh cut: {key} must be a non-negative integer"
+                )
+        if not isinstance(self.epoch_id, str) or not self.epoch_id:
+            raise CoherenceSchemaError("refresh cut: epoch_id must be a nonempty string")
+        _require_timestamp(self.captured_at, "captured_at", "refresh cut")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "account_scope_id": self.account_scope_id,
+            "epoch_number": self.epoch_number,
+            "epoch_id": self.epoch_id,
+            "journal_head_seq": self.journal_head_seq,
+            "hard_barrier_generation": self.hard_barrier_generation,
+            "external_dirt_generation": self.external_dirt_generation,
+            "captured_at": self.captured_at,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any], *, path: Any = None) -> RefreshCutToken:
+        _artifact_version(payload, "refresh cut", path=path)
+        _reject_unknown_keys(payload, cls._KEYS, "refresh cut", path=path)
+        account = payload.get("account_scope_id")
+        if not isinstance(account, str):
+            raise CoherenceSchemaError("refresh cut: account_scope_id required", path=path)
+        try:
+            return cls(
+                schema_version=SCHEMA_VERSION,
+                account_scope_id=validate_account_scope_id(account),
+                epoch_number=_require_int(payload, "epoch_number", "refresh cut", minimum=0, path=path),
+                epoch_id=_require_str(payload, "epoch_id", "refresh cut", path=path),
+                journal_head_seq=_require_int(
+                    payload, "journal_head_seq", "refresh cut", minimum=0, path=path
+                ),
+                hard_barrier_generation=_require_int(
+                    payload, "hard_barrier_generation", "refresh cut", minimum=0, path=path
+                ),
+                external_dirt_generation=_require_int(
+                    payload, "external_dirt_generation", "refresh cut", minimum=0, path=path
+                ),
+                captured_at=_require_timestamp(
+                    payload.get("captured_at"), "captured_at", "refresh cut", path=path
+                ),
+            )
+        except CoherenceError as exc:
+            raise _attach_context(exc, path=path, account=account) from exc
+
+
+# @beacon[
+#   id=coherence@refresh-claim-models,
+#   slice_labels=nexus--architecture,carto-governance,ra-workflowy-cache,core-v1-keep,
+#   kind=ast,
+#   comment=S02 refresh cut token + refresh-publication claim models: exact-token ownership, PID/create-time lifecycle authority, no cooldown, dead-owner recoverable via target-epoch identity; compat_patch never dedupes with a full refresh.,
+# ]
+@dataclass(frozen=True)
+class RefreshPublicationClaim:
+    """The account-scoped refresh-publication ownership artifact (S02 §5.3).
+
+    Exactly one epoch publication may be active per account.  PID +
+    creation-time identity is lifecycle authority; unknown liveness is
+    treated as alive.  There is no cooldown and no dedupe by request
+    reason: all full-refresh intents are equivalent when the active cut
+    covers the requester's required generations.  Every phase/result write
+    requires exact token ownership.
+    """
+
+    schema_version: int
+    account_scope_id: str
+    claim_id: str
+    owner_pid: int
+    owner_pid_create_time: float
+    refresh_kind: str
+    status: str
+    cut_token: RefreshCutToken | None
+    requested_hard_generation: int
+    requested_external_generation: int
+    target_epoch_number: int | None
+    target_epoch_id: str | None
+    started_at: str
+    updated_at: str
+    result: dict | None
+    # Additive S02 field: while active, names the in-flight candidate
+    # snapshot so manifest-aware GC can protect it (§11.2).
+    candidate_snapshot_path: str | None = None
+
+    _KEYS = (
+        "schema_version",
+        "account_scope_id",
+        "claim_id",
+        "owner_pid",
+        "owner_pid_create_time",
+        "refresh_kind",
+        "status",
+        "cut_token",
+        "requested_hard_generation",
+        "requested_external_generation",
+        "target_epoch_number",
+        "target_epoch_id",
+        "started_at",
+        "updated_at",
+        "result",
+        "candidate_snapshot_path",
+    )
+
+    def __post_init__(self) -> None:
+        if isinstance(self.schema_version, bool) or self.schema_version != SCHEMA_VERSION:
+            raise CoherenceSchemaError("refresh claim: schema_version must be 1")
+        validate_account_scope_id(self.account_scope_id)
+        if not isinstance(self.claim_id, str) or not self.claim_id:
+            raise CoherenceSchemaError("refresh claim: claim_id must be a nonempty string")
+        if isinstance(self.owner_pid, bool) or not isinstance(self.owner_pid, int) or self.owner_pid <= 0:
+            raise CoherenceSchemaError("refresh claim: owner_pid must be a positive integer")
+        if (
+            isinstance(self.owner_pid_create_time, bool)
+            or not isinstance(self.owner_pid_create_time, (int, float))
+            or not math.isfinite(float(self.owner_pid_create_time))
+        ):
+            raise CoherenceSchemaError("refresh claim: owner_pid_create_time must be finite")
+        if self.refresh_kind not in REFRESH_KINDS:
+            raise CoherenceSchemaError(
+                f"refresh claim: refresh_kind must be one of {sorted(REFRESH_KINDS)}"
+            )
+        if self.status not in REFRESH_CLAIM_STATUSES:
+            raise CoherenceSchemaError(
+                f"refresh claim: status must be one of {sorted(REFRESH_CLAIM_STATUSES)}"
+            )
+        if self.cut_token is not None and not isinstance(self.cut_token, RefreshCutToken):
+            raise CoherenceSchemaError("refresh claim: cut_token must be a RefreshCutToken or null")
+        if self.cut_token is not None and self.cut_token.account_scope_id != self.account_scope_id:
+            raise CoherenceAccountMismatchError(
+                "refresh claim: cut_token account does not match claim account",
+                account_scope_id=self.account_scope_id,
+            )
+        for key in ("requested_hard_generation", "requested_external_generation"):
+            value = getattr(self, key)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise CoherenceSchemaError(
+                    f"refresh claim: {key} must be a non-negative integer"
+                )
+        if self.target_epoch_number is not None and (
+            isinstance(self.target_epoch_number, bool)
+            or not isinstance(self.target_epoch_number, int)
+            or self.target_epoch_number < 0
+        ):
+            raise CoherenceSchemaError(
+                "refresh claim: target_epoch_number must be a non-negative integer or null"
+            )
+        if self.target_epoch_id is not None and (
+            not isinstance(self.target_epoch_id, str) or not self.target_epoch_id
+        ):
+            raise CoherenceSchemaError(
+                "refresh claim: target_epoch_id must be a nonempty string or null"
+            )
+        _require_timestamp(self.started_at, "started_at", "refresh claim")
+        _require_timestamp(self.updated_at, "updated_at", "refresh claim")
+        if self.result is not None:
+            if not isinstance(self.result, dict):
+                raise CoherenceSchemaError("refresh claim: result must be an object or null")
+            _require_json_safe(self.result, "result", "refresh claim")
+        if self.candidate_snapshot_path is not None and not isinstance(
+            self.candidate_snapshot_path, str
+        ):
+            raise CoherenceSchemaError(
+                "refresh claim: candidate_snapshot_path must be a string or null"
+            )
+
+    @property
+    def is_terminal(self) -> bool:
+        return self.status in REFRESH_CLAIM_TERMINAL_STATUSES
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "account_scope_id": self.account_scope_id,
+            "claim_id": self.claim_id,
+            "owner_pid": self.owner_pid,
+            "owner_pid_create_time": float(self.owner_pid_create_time),
+            "refresh_kind": self.refresh_kind,
+            "status": self.status,
+            "cut_token": None if self.cut_token is None else self.cut_token.to_dict(),
+            "requested_hard_generation": self.requested_hard_generation,
+            "requested_external_generation": self.requested_external_generation,
+            "target_epoch_number": self.target_epoch_number,
+            "target_epoch_id": self.target_epoch_id,
+            "started_at": self.started_at,
+            "updated_at": self.updated_at,
+            "result": self.result,
+            "candidate_snapshot_path": self.candidate_snapshot_path,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any], *, path: Any = None) -> RefreshPublicationClaim:
+        _artifact_version(payload, "refresh claim", path=path)
+        _reject_unknown_keys(payload, cls._KEYS, "refresh claim", path=path)
+        account = payload.get("account_scope_id")
+        if not isinstance(account, str):
+            raise CoherenceSchemaError("refresh claim: account_scope_id required", path=path)
+        cut = payload.get("cut_token")
+        if cut is not None and not isinstance(cut, Mapping):
+            raise CoherenceSchemaError("refresh claim: cut_token must be an object or null", path=path)
+        result = payload.get("result")
+        if result is not None and not isinstance(result, dict):
+            raise CoherenceSchemaError("refresh claim: result must be an object or null", path=path)
+        try:
+            return cls(
+                schema_version=SCHEMA_VERSION,
+                account_scope_id=validate_account_scope_id(account),
+                claim_id=_require_str(payload, "claim_id", "refresh claim", path=path),
+                owner_pid=_require_int(payload, "owner_pid", "refresh claim", minimum=1, path=path),
+                owner_pid_create_time=payload.get("owner_pid_create_time"),
+                refresh_kind=payload.get("refresh_kind"),
+                status=payload.get("status"),
+                cut_token=None if cut is None else RefreshCutToken.from_dict(cut, path=path),
+                requested_hard_generation=_require_int(
+                    payload, "requested_hard_generation", "refresh claim", minimum=0, path=path
+                ),
+                requested_external_generation=_require_int(
+                    payload, "requested_external_generation", "refresh claim", minimum=0, path=path
+                ),
+                target_epoch_number=payload.get("target_epoch_number"),
+                target_epoch_id=_optional_str(payload, "target_epoch_id", "refresh claim", path=path),
+                started_at=_require_timestamp(
+                    payload.get("started_at"), "started_at", "refresh claim", path=path
+                ),
+                updated_at=_require_timestamp(
+                    payload.get("updated_at"), "updated_at", "refresh claim", path=path
+                ),
+                result=result,
+                candidate_snapshot_path=_optional_str(
+                    payload, "candidate_snapshot_path", "refresh claim", path=path
+                ),
+            )
+        except CoherenceError as exc:
+            raise _attach_context(exc, path=path, account=account) from exc
+
+
+def claim_with_updates(claim: RefreshPublicationClaim, now: str | None = None, **changes: Any) -> RefreshPublicationClaim:
+    """Return a NEW validated claim with the supplied field changes."""
+
+    unknown = sorted(set(changes) - set(RefreshPublicationClaim._KEYS) - {"updated_at"})
+    if unknown:
+        raise CoherenceSchemaError(f"refresh claim: cannot update unknown fields {unknown}")
+    if "schema_version" in changes:
+        raise CoherenceSchemaError("refresh claim: schema_version cannot change")
+    payload = claim.to_dict()
+    payload.update(changes)
+    if "updated_at" not in changes:
+        payload["updated_at"] = now or utc_now()
+    return RefreshPublicationClaim.from_dict(payload)
+
+
+def new_claim_id() -> str:
+    """Collision-resistant opaque refresh-claim identity."""
+
+    return secrets.token_hex(16)
+
+
+def read_refresh_claim(paths: CoherencePaths) -> RefreshPublicationClaim | None:
+    """Read the fixed-path refresh claim.  Absent yields None; malformed
+    state fails closed (never best-effort)."""
+
+    if not paths.refresh_publication_path.exists():
+        return None
+    try:
+        with paths.refresh_publication_path.open("r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except json.JSONDecodeError as exc:
+        raise CoherenceSchemaError(
+            f"refresh claim: malformed JSON: {exc}", path=paths.refresh_publication_path
+        ) from exc
+    if not isinstance(payload, Mapping):
+        raise CoherenceSchemaError(
+            "refresh claim: top-level JSON must be an object",
+            path=paths.refresh_publication_path,
+        )
+    claim = RefreshPublicationClaim.from_dict(payload, path=paths.refresh_publication_path)
+    if claim.account_scope_id != _account_from_paths(paths):
+        raise CoherenceAccountMismatchError(
+            "refresh claim account does not match the coherence paths account root",
+            path=paths.refresh_publication_path,
+            account_scope_id=claim.account_scope_id,
+        )
+    return claim
+
+
+def write_refresh_claim(
+    paths: CoherencePaths,
+    claim: RefreshPublicationClaim,
+    *,
+    expected_claim_id: str | None = None,
+    fs_ops: Any = None,
+) -> RefreshPublicationClaim:
+    """Durably replace the fixed-path refresh claim.
+
+    Exact-token guard: when ``expected_claim_id`` is supplied the on-disk
+    claim must be the same token (or absent/terminal replacement semantics
+    handled by the caller under the coherence mutex); a mismatch raises
+    ``ManifestConflictError`` and never overwrites.
+    """
+
+    from .durable_io import atomic_write_json_durable
+
+    if claim.account_scope_id != _account_from_paths(paths):
+        raise CoherenceAccountMismatchError(
+            "refresh claim account does not match the coherence paths account root",
+            path=paths.refresh_publication_path,
+            account_scope_id=claim.account_scope_id,
+        )
+    if expected_claim_id is not None:
+        current = read_refresh_claim(paths)
+        if current is None or current.claim_id != expected_claim_id:
+            raise ManifestConflictError(
+                "refresh claim token changed underneath writer",
+                path=paths.refresh_publication_path,
+                account_scope_id=claim.account_scope_id,
+            )
+    atomic_write_json_durable(paths.refresh_publication_path, claim.to_dict(), fs_ops=fs_ops)
+    return claim

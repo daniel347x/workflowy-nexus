@@ -39,6 +39,7 @@ _EXTERNAL_DIRT_NAME = "external_dirt.json"
 _MUTEX_NAME = "coherence.mutex"
 _JOURNAL_DIRNAME = "journal"
 _QUARANTINE_DIRNAME = "quarantine"
+_REFRESH_PUBLICATION_NAME = "refresh_publication.json"
 
 
 # @beacon[
@@ -57,6 +58,10 @@ class CoherencePaths:
     journal_dir: Path
     quarantine_dir: Path
     coherence_mutex: Path
+    # S02: the fixed account-scoped refresh-publication ownership artifact.
+    # One active claim at one canonical path; a terminal claim is replaced
+    # only under the coherence mutex by the next acquisition.
+    refresh_publication_path: Path
 
 
 def validate_account_scope_id(account_scope_id: object) -> str:
@@ -140,6 +145,7 @@ def coherence_paths(
         journal_dir=account_root / _JOURNAL_DIRNAME,
         quarantine_dir=account_root / _QUARANTINE_DIRNAME,
         coherence_mutex=account_root / _MUTEX_NAME,
+        refresh_publication_path=account_root / _REFRESH_PUBLICATION_NAME,
     )
     for path in (
         paths.manifest_path,
@@ -147,6 +153,7 @@ def coherence_paths(
         paths.journal_dir,
         paths.quarantine_dir,
         paths.coherence_mutex,
+        paths.refresh_publication_path,
     ):
         normalized = Path(os.path.normpath(str(path)))
         if normalized != path and normalized.parent != path.parent:

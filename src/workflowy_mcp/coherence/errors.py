@@ -133,3 +133,9 @@ class CacheViewError(CoherenceError):
     """Malformed/duplicate cache identity or invalid publication."""
 
     recovery_class = "bug"
+
+
+class RefreshClaimError(CoherenceError):
+    """Refresh-publication claim acquisition/join/wait failure (S02)."""
+
+    recovery_class = "retry"

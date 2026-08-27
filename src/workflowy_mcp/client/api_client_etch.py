@@ -965,6 +965,90 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
 
 
 # @beacon[
+#   id=coherence@fetch-nodes-export-uncached,
+#   slice_labels=ra-workflowy-cache,carto-governance,f9-f12-handlers,core-v1-keep,
+#   kind=ast,
+#   comment=S02 H3(a) single fetch path: the ONLY production code that issues/retries/validates an explicit /nodes-export network fetch; returns the RAW wire payload — no cache assignment, no dirty-ID clearing, no legacy snapshot write, no dewhitening (the coherence authority canonicalizes exactly once through FULL_EXPORT_REPLACE).,
+# ]
+async def fetch_nodes_export_uncached(
+    client: WorkFlowyClientCore,
+    *,
+    max_retries: int = 10,
+) -> dict[str, Any]:
+    """Explicit full /nodes-export fetch with pacing and bounded retries.
+
+    S02 seam (spec §7.3): returns the RAW private payload for the coherence
+    refresh authority.  It does NOT set cache fields, does NOT clear dirty
+    IDs, does NOT write a legacy snapshot, and does NOT dewhiten — the
+    authority canonicalizes exactly once through the S01 FULL_EXPORT_REPLACE
+    codec.  Returns only after complete response/shape validation; on
+    failure, previous process-local and shared state remain untouched.
+    """
+
+    logger = _ClientLogger()
+    retry_count = 0
+    base_delay = 1.0
+
+    while retry_count < max_retries:
+        await client._sleep_with_operation_cancel(
+            API_RATE_LIMIT_DELAY,
+            "Workflowy /nodes-export pacing",
+        )
+
+        try:
+            response = await client.client.get("/nodes-export")
+            data = await client._handle_response(response)
+
+            all_nodes = data.get("nodes", []) or []
+            if not isinstance(all_nodes, list):
+                raise NetworkError("/nodes-export payload is missing its 'nodes' list")
+            data["_total_fetched_from_api"] = len(all_nodes)
+
+            if retry_count > 0:
+                success_msg = (
+                    f"export_nodes succeeded after {retry_count + 1}/{max_retries} attempts"
+                )
+                logger.info(success_msg)
+                _log_to_file_helper(success_msg, "reconcile")
+
+            return data
+
+        except Exception as e:
+            retry_count += 1
+
+            # Make rate-limit waits explicit in logs so F12/WEAVE behavior is
+            # easier to interpret when /nodes-export is throttled.
+            if isinstance(e, RateLimitError):
+                retry_after_hint = None
+                try:
+                    # RateLimitError.details may carry a "retry_after" hint.
+                    retry_after_hint = getattr(e, "details", {}).get("retry_after")
+                except Exception:
+                    retry_after_hint = None
+
+                retry_delay = base_delay * (2**retry_count)
+                msg = (
+                    "export_nodes_impl: Rate limited on /nodes-export. "
+                    f"Retry {retry_count}/{max_retries} after {retry_delay:.1f}s "
+                    f"(retry_after={retry_after_hint!r})"
+                )
+                logger.warning(msg)
+                _log_to_file_helper(msg, "reconcile")
+            else:
+                logger.warning(f"Export error: {e}. Retry {retry_count}/{max_retries}")
+
+            if retry_count < max_retries:
+                await client._sleep_with_operation_cancel(
+                    base_delay * (2**retry_count),
+                    "Workflowy /nodes-export retry",
+                )
+            else:
+                raise
+
+    raise NetworkError("export_nodes failed after maximum retries")
+
+
+# @beacon[
 #   id=auto-beacon@export_nodes_impl-bweo,
 #   role=export_nodes_impl,
 #   slice_labels=ra-workflowy-cache,
@@ -986,88 +1070,13 @@ async def export_nodes_impl(
     operations (triggered by Dan via the UUID widget) are permitted to
     call /nodes-export. All other callers must rely on the existing
     in-memory snapshot and will fail fast if no cache is present.
+
+    S02: the refresh branch delegates to the coherence refresh authority via
+    ``client.refresh_nodes_export_cache`` (H1/H3-a) — no independent
+    download/retry body and no eager pre-publication cache assignment
+    remains here.
     """
     logger = _ClientLogger()
-
-    async def fetch_and_cache() -> dict[str, Any]:
-        """Call /nodes-export with retries and update cache."""
-        retry_count = 0
-        base_delay = 1.0
-
-        if not _allow_api_refresh:
-            raise NetworkError(
-                "export_nodes_impl: automatic /nodes-export refresh is disabled; "
-                "run workflowy_refresh_nodes_export_cache from the UUID widget."
-            )
-
-        while retry_count < max_retries:
-            await client._sleep_with_operation_cancel(
-                API_RATE_LIMIT_DELAY,
-                "Workflowy /nodes-export pacing",
-            )
-
-            try:
-                response = await client.client.get("/nodes-export")
-                data = await client._handle_response(response)
-
-                all_nodes = data.get("nodes", []) or []
-
-                # Dewhiten names/notes
-                for node in all_nodes:
-                    for key in ("name", "nm", "note", "no"):
-                        if key in node:
-                            node[key] = client._dewhiten_text(node.get(key))
-
-                total_before_filter = len(all_nodes)
-                data["_total_fetched_from_api"] = total_before_filter
-
-                # Update cache
-                client._nodes_export_cache = data
-                client._nodes_export_cache_timestamp = datetime.now()
-                client._nodes_export_dirty_ids.clear()
-
-                if retry_count > 0:
-                    success_msg = (
-                        f"export_nodes succeeded after {retry_count + 1}/{max_retries} attempts"
-                    )
-                    logger.info(success_msg)
-                    _log_to_file_helper(success_msg, "reconcile")
-
-                return data
-
-            except Exception as e:
-                retry_count += 1
-
-                # Make rate-limit waits explicit in logs so F12/WEAVE behavior is
-                # easier to interpret when /nodes-export is throttled.
-                if isinstance(e, RateLimitError):
-                    retry_after_hint = None
-                    try:
-                        # RateLimitError.details may carry a "retry_after" hint.
-                        retry_after_hint = getattr(e, "details", {}).get("retry_after")
-                    except Exception:
-                        retry_after_hint = None
-
-                    retry_delay = base_delay * (2**retry_count)
-                    msg = (
-                        "export_nodes_impl: Rate limited on /nodes-export. "
-                        f"Retry {retry_count}/{max_retries} after {retry_delay:.1f}s "
-                        f"(retry_after={retry_after_hint!r})"
-                    )
-                    logger.warning(msg)
-                    _log_to_file_helper(msg, "reconcile")
-                else:
-                    logger.warning(f"Export error: {e}. Retry {retry_count}/{max_retries}")
-
-                if retry_count < max_retries:
-                    await client._sleep_with_operation_cancel(
-                        base_delay * (2**retry_count),
-                        "Workflowy /nodes-export retry",
-                    )
-                else:
-                    raise
-
-        raise NetworkError("export_nodes failed after maximum retries")
 
     # Decide cache vs fetch
     if (not use_cache) or force_refresh or client._nodes_export_cache is None:
@@ -1077,7 +1086,10 @@ async def export_nodes_impl(
                 "nodes-export cache is not initialized; run "
                 "workflowy_refresh_nodes_export_cache from the UUID widget."
             )
-        data = await fetch_and_cache()
+        await client.refresh_nodes_export_cache(max_retries=max_retries)
+        data = client._nodes_export_cache
+        if not isinstance(data, dict):
+            raise NetworkError("refresh authority completed without an adopted cache")
     else:
         data = client._nodes_export_cache
 

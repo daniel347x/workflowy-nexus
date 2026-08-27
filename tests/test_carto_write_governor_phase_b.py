@@ -26,7 +26,7 @@ from workflowy_mcp.client.api_client_core import (
     WorkFlowyClientCore,
     operation_cancel_scope,
 )
-from workflowy_mcp.client.api_client_etch import export_nodes_impl
+from workflowy_mcp.client.api_client_etch import export_nodes_impl, fetch_nodes_export_uncached
 from workflowy_mcp.models import (
     APIConfiguration,
     APIResponseError,
@@ -619,31 +619,30 @@ async def test_nodes_export_uses_cancel_aware_local_sleep_and_keeps_retry_after_
     client.set_operation_cancel_callback(lambda: True)
     try:
         with pytest.raises(OperationCancelledError):
-            await export_nodes_impl(
-                client,
-                use_cache=False,
-                force_refresh=True,
-                _allow_api_refresh=True,
-            )
+            # S02: the cancel-aware pacing/retry body lives in the single
+            # fetch seam; export_nodes_impl's refresh branch delegates to the
+            # coherence refresh authority (which owns pacing via this seam).
+            await fetch_nodes_export_uncached(client)
         assert calls == 0
     finally:
         await client.close()
 
     source = (REPO_ROOT / "src/workflowy_mcp/client/api_client_etch.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
-    export_fn = next(
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.AsyncFunctionDef) and node.name == "export_nodes_impl"
-    )
-    assert not any(
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and isinstance(node.func.value, ast.Name)
-        and node.func.value.id == "asyncio"
-        and node.func.attr == "sleep"
-        for node in ast.walk(export_fn)
-    )
+    for fn_name in ("export_nodes_impl", "fetch_nodes_export_uncached"):
+        export_fn = next(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == fn_name
+        )
+        assert not any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "asyncio"
+            and node.func.attr == "sleep"
+            for node in ast.walk(export_fn)
+        )
     assert source.count("retry_after_hint") >= 3
 
 
