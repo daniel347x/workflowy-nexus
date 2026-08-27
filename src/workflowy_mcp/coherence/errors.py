@@ -135,6 +135,17 @@ class CacheViewError(CoherenceError):
     recovery_class = "bug"
 
 
+class CacheAdoptionError(CoherenceError):
+    """Journal adoption into the process-local cache view failed (S03).
+
+    Raised when neither incremental replay nor the one permitted clean-base
+    recovery can produce a complete, verified view — the last good view (if
+    any) remains published and adopted markers never advance.
+    """
+
+    recovery_class = "refresh"
+
+
 class RefreshClaimError(CoherenceError):
     """Refresh-publication claim acquisition/join/wait failure (S02)."""
 

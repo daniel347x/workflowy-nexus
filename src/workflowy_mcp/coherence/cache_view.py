@@ -190,3 +190,44 @@ class CacheViewPublisher:
                 )
             self._view = new_view
             return new_view
+
+    def publish_with_commit(
+        self,
+        new_view: CacheView,
+        *,
+        expected_current: CacheView,
+        commit: Callable[[], None] | None = None,
+    ) -> CacheView:
+        """Atomically swap AND run one commit callback under the same mutex (S03).
+
+        The S03 transition COW bridge couples each view publication to legacy
+        dirty-ID bookkeeping: a reader must never observe the new view with
+        half-applied bookkeeping (or vice versa), so the swap and the commit
+        are one critical section.  ``commit`` must be short, local, and free
+        of I/O — it runs while the publisher mutex is held.
+        """
+
+        if not isinstance(new_view, CacheView):
+            raise CacheViewError("publish requires a CacheView")
+        with self._mutex:
+            if self._view is not expected_current:
+                raise CacheViewError(
+                    "stale publication: expected current view no longer current"
+                )
+            self._view = new_view
+            if commit is not None:
+                commit()
+            return new_view
+
+    def synchronized(self, fn: Callable[[], Any]) -> Any:
+        """Run one short process-local critical section under the publisher mutex.
+
+        Exists for bookkeeping that must stay atomic with view publication
+        (e.g. the legacy dirty-ID set, S03 §6.2).  Never perform I/O or
+        long-running work inside ``fn``; the fixed lock order (coherence
+        mutex → publisher mutex) still applies, so a coherence-mutex holder
+        may call this, never the reverse.
+        """
+
+        with self._mutex:
+            return fn()

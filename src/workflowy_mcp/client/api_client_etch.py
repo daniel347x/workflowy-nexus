@@ -1181,7 +1181,11 @@ async def export_nodes_impl(
 
     if node_id is None:
         if "_total_fetched_from_api" not in data:
-            data["_total_fetched_from_api"] = total_before_filter
+            # S03 (S02 ledger item 8): NEVER patch the key into the shared
+            # cache payload in place — the data IS an immutable published
+            # view now (Axiom 5).  Return a shallow wrapper carrying the
+            # count instead; the view itself is untouched.
+            data = {**data, "_total_fetched_from_api": total_before_filter}
         return data
 
     # Filter to subtree

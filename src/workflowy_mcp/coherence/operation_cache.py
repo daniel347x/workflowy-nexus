@@ -1,0 +1,253 @@
+"""Operation-boundary cache authority and the transition COW bridge (S03 §4/§6/§7).
+
+Every cache-backed operation adopts exactly ONCE at its async boundary,
+captures one immutable :class:`OperationCacheSnapshot`, and sees that one
+generation end-to-end (invariants 2/3).  Nested calls reuse the task-local
+snapshot; they never re-check the manifest.  Synchronous pure helpers
+receive the captured map explicitly (or read the task-local snapshot in
+transitional adapters) and never perform manifest/replay I/O.
+
+The transition COW bridge (:func:`publish_local_cache_view`, §6.2) wraps
+the surviving legacy eager cache patchers: each transform runs against a
+PRIVATE working copy (containers copied by the bridge; node dicts cloned
+by the transform before mutation — the H4-sanctioned extraction), the
+successor publishes atomically with UNCHANGED adopted markers, and legacy
+dirty-ID bookkeeping commits under the same publisher mutex (§6.2 dirty
+coupling).
+
+Read-your-writes (§6.3, task-scoped per W1): a successful COW publication
+from the current operation replaces that TASK's snapshot with a same
+operation-id / same-epoch / same-sequence snapshot carrying the new
+content, so sequential post-mutation verifiers observe their own writes.
+Other already-running operations remain pinned to their prior immutable
+views; subtasks spawned AFTER the publication inherit the advanced
+snapshot; concurrently-running sibling subtasks legitimately keep the
+prior same-generation snapshot.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import secrets
+from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Any
+
+from .cache_view import CacheView, CacheViewPublisher
+from .errors import CacheViewError
+
+# ---------------------------------------------------------------------------
+# Operation snapshot + task-local transport
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class OperationCacheSnapshot:
+    """One operation's pinned cache generation (S03 §4).
+
+    ``nodes_export`` and ``nodes_by_id`` are the EXACT structures owned by
+    ``view`` — never reacquired independently.
+    """
+
+    operation_id: str
+    label: str
+    view: CacheView
+    nodes_export: Mapping[str, Any]
+    nodes_by_id: Mapping[str, Mapping[str, Any]]
+
+
+_OPERATION_CACHE_SNAPSHOT: contextvars.ContextVar[OperationCacheSnapshot | None] = (
+    contextvars.ContextVar("workflowy_operation_cache_snapshot", default=None)
+)
+
+
+def current_operation_cache(*, required: bool = True) -> OperationCacheSnapshot | None:
+    """The current task's captured snapshot (transitional adapters only).
+
+    Never triggers I/O, replay, or adoption.  With ``required=True``
+    (default) a missing snapshot is a loud error — a cache consumer outside
+    an operation boundary is a migration bug.
+    """
+
+    snapshot = _OPERATION_CACHE_SNAPSHOT.get()
+    if snapshot is None and required:
+        raise CacheViewError(
+            "no operation cache snapshot is active in this task "
+            "(cache-backed code must run inside a cache_operation_boundary)"
+        )
+    return snapshot
+
+
+def _snapshot_for_view(
+    snapshot: OperationCacheSnapshot, view: CacheView
+) -> OperationCacheSnapshot:
+    return OperationCacheSnapshot(
+        operation_id=snapshot.operation_id,
+        label=snapshot.label,
+        view=view,
+        nodes_export=view.nodes_export,
+        nodes_by_id=view.nodes_by_id,
+    )
+
+
+async def capture_operation_cache(
+    client: Any, label: str, *, cancel_check: Any = None
+) -> OperationCacheSnapshot:
+    """Adopt the manifest head once and pin one immutable snapshot (§7.1)."""
+
+    result = await client._adopt_coherence_head(cancel_check=cancel_check)
+    return OperationCacheSnapshot(
+        operation_id=secrets.token_hex(8),
+        label=label,
+        view=result.view,
+        nodes_export=result.view.nodes_export,
+        nodes_by_id=result.view.nodes_by_id,
+    )
+
+
+# @beacon[
+#   id=coherence@operation-boundary,
+#   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,
+#   kind=ast,
+#   comment=S03 operation-boundary authority (§7): one adoption per cache-backed operation via a ContextVar snapshot; nested reuse; cancellation-safe set/reset; create_isolated_context_task clears the snapshot for NEW-operation spawns (asyncio.create_task copies context by default); publish_local_cache_view COW bridge with task-scoped read-your-writes overlay (§6.3/W1).,
+# ]
+@asynccontextmanager
+async def cache_operation_boundary(
+    client: Any, label: str, *, cancel_check: Any = None
+) -> AsyncIterator[OperationCacheSnapshot]:
+    """The ONE adoption boundary per cache-backed operation (§7.3).
+
+    A nested boundary reuses the current task-local snapshot unchanged (no
+    second manifest check).  Cancellation before capture leaves no
+    context; cancellation/exception during the operation resets the
+    context but never alters the captured view.
+    """
+
+    existing = _OPERATION_CACHE_SNAPSHOT.get()
+    if existing is not None:
+        yield existing
+        return
+    snapshot = await capture_operation_cache(client, label, cancel_check=cancel_check)
+    token = _OPERATION_CACHE_SNAPSHOT.set(snapshot)
+    try:
+        yield snapshot
+    finally:
+        _OPERATION_CACHE_SNAPSHOT.reset(token)
+
+
+def create_isolated_context_task(coro: Any, *, name: str | None = None) -> asyncio.Task[Any]:
+    """Spawn a NEW-operation task with the cache-operation ContextVar cleared.
+
+    ``asyncio.create_task`` COPIES the current context by default (audit
+    amendment F2): a long-lived watcher, an independently dispatched
+    WS/background job, a detached-job runner, or any task representing a
+    NEW operation must be spawned through this helper so it establishes
+    its own boundary instead of silently pinning the spawner's generation.
+    Short-lived subtasks that ARE the same logical operation should use
+    plain ``asyncio.create_task`` and legitimately inherit the snapshot.
+    Python 3.10+.
+    """
+
+    ctx = contextvars.copy_context()
+    ctx.run(_OPERATION_CACHE_SNAPSHOT.set, None)
+    kwargs: dict[str, Any] = {"name": name} if name is not None else {}
+    return ctx.run(asyncio.create_task, coro, **kwargs)
+
+
+# ---------------------------------------------------------------------------
+# Transition COW bridge (§6.2) + read-your-writes overlay (§6.3)
+# ---------------------------------------------------------------------------
+
+
+# @beacon[
+#   id=coherence@publish-local-cache-view,
+#   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,
+#   kind=ast,
+#   comment=S03 transition COW bridge (§6.2): legacy eager patchers run against a private clone (bridge copies containers, transforms clone nodes before mutation), publish atomically with unchanged adopted markers + atomic dirty-ID commit, bounded CAS rebase on race (§12.4), and the §6.3 task-scoped read-your-writes snapshot overlay on success.,
+# ]
+def publish_local_cache_view(
+    publisher: CacheViewPublisher,
+    transform: Callable[[dict[str, Any]], None | dict[str, Any]],
+    *,
+    expected_view: CacheView | None = None,
+    reason: str,
+    commit: Callable[[], None] | None = None,
+    max_attempts: int = 4,
+) -> CacheView:
+    """Run one legacy eager-cache transform copy-on-write and publish it.
+
+    Contract (§6.2):
+
+    - capture the current view;
+    - clone the private working containers (the bridge copies the payload
+      dict and nodes LIST; ``transform`` must clone any NODE dict before
+      mutating it and may replace ``working["nodes"]`` wholesale);
+    - run the legacy transform privately (semantics unchanged — H4);
+    - build the successor with epoch and adopted sequence UNCHANGED;
+    - CAS-publish, running ``commit`` (legacy dirty-ID bookkeeping) under
+      the same publisher mutex so content and bookkeeping never appear
+      half-transitioned;
+    - on a lost race, rebase by re-running the transform against the
+      newer current view (bounded); a perpetual race is a loud
+      ``CacheViewError`` and the legacy dirty/refresh healer operates.
+
+    On success the current TASK's operation snapshot advances to the
+    successor when it shares the same (epoch, adopted_sequence) — the
+    §6.3 read-your-writes overlay.
+    """
+
+    last_error: Exception | None = None
+    for attempt in range(max_attempts):
+        current = publisher.capture()
+        if expected_view is not None and attempt == 0 and current is not expected_view:
+            # Stale expected basis: rebase onto the newer current view by
+            # simply re-running the transform against it (§12.4).
+            pass
+        working = dict(current.nodes_export)
+        working["nodes"] = list(current.nodes_export["nodes"])
+        result = transform(working)
+        if isinstance(result, Mapping):
+            working = dict(result)
+        successor = CacheView.build(
+            epoch_number=current.epoch_number,
+            epoch_id=current.epoch_id,
+            adopted_sequence=current.adopted_sequence,
+            nodes_export=working,
+            account_scope_id=current.account_scope_id,
+        )
+        try:
+            published = publisher.publish_with_commit(
+                successor, expected_current=current, commit=commit
+            )
+        except CacheViewError as exc:
+            last_error = exc
+            continue
+        _advance_task_snapshot(published)
+        return published
+    raise CacheViewError(
+        f"publish_local_cache_view: publication raced {max_attempts} times "
+        f"(reason={reason!r})"
+    ) from last_error
+
+
+def _advance_task_snapshot(published: CacheView) -> None:
+    """§6.3 / W1: advance the PUBLISHING task's snapshot to its own write.
+
+    Fires only when the active snapshot shares the successor's (epoch,
+    adopted_sequence) — a COW publication preserves markers, so this is
+    exactly "the snapshot was a valid basis/ancestor of the transform".
+    A patch from an unrelated task can never rewrite this task's
+    ContextVar, and a successor whose markers moved (a journal adoption
+    raced in) never advances the operation's pinned generation.
+    """
+
+    snapshot = _OPERATION_CACHE_SNAPSHOT.get()
+    if snapshot is None:
+        return
+    if (
+        snapshot.view.epoch_id == published.epoch_id
+        and snapshot.view.adopted_sequence == published.adopted_sequence
+    ):
+        _OPERATION_CACHE_SNAPSHOT.set(_snapshot_for_view(snapshot, published))

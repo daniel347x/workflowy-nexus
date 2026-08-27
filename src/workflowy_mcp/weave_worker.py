@@ -503,9 +503,18 @@ async def main():
             load_usable_nodes_export_snapshot(
                 snapshot_path, expected_lineage=expected_lineage
             )
-            client._nodes_export_cache = usable["payload"]["nodes_export"]
-            client._nodes_export_cache_timestamp = usable["payload"].get("snapshot_timestamp")
-            client._nodes_export_dirty_ids.clear()
+            # S03: the worker's process-local cache adopts the
+            # launcher-selected lineage through the ONE lineage-view
+            # adapter (never a direct attribute assignment).
+            client._publish_lineage_view(
+                usable["payload"]["nodes_export"],
+                epoch_number=int(expected_lineage["epoch_number"]),
+                epoch_id=str(expected_lineage["epoch_id"]),
+                adopted_sequence=int(expected_lineage["incorporated_through_seq"]),
+                snapshot_timestamp=usable["payload"].get("snapshot_timestamp"),
+                account_scope_id=str(expected_lineage["account_scope_id"]),
+                clear_dirty=True,
+            )
             log_worker(
                 f"Loaded launcher-selected /nodes-export snapshot: {snapshot_path}",
                 "CARTO",

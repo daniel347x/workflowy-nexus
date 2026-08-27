@@ -1,0 +1,479 @@
+"""S03-A §14.1 — journal adoption engine tests (adopt_manifest_head)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from functools import wraps
+from pathlib import Path
+
+import pytest
+from coherence_harness import (
+    ACCOUNT_A,
+    NOW,
+    make_coherence_root,
+    s02_node,
+    write_malformed,
+)
+
+from workflowy_mcp.coherence import (
+    CacheView,
+    CacheViewPublisher,
+    JournalProducer,
+    SemanticEffect,
+    adopt_manifest_head,
+    append_journal_transaction,
+    is_unpopulated_view,
+    journal_record_filename,
+    manifest_with_updates,
+    read_manifest,
+    unpopulated_cache_view,
+    write_manifest,
+)
+from workflowy_mcp.coherence import adoption as adoption_module
+from workflowy_mcp.coherence.durable_io import atomic_write_json_durable
+from workflowy_mcp.coherence.errors import (
+    CacheAdoptionError,
+    CoherenceAccountMismatchError,
+    CoherenceSchemaError,
+    CoherenceStateMissingError,
+    EffectApplicationError,
+    JournalIntegrityError,
+)
+from workflowy_mcp.coherence.schema import JournalTransaction, new_epoch_id
+from workflowy_mcp.coherence.snapshot_store import (
+    new_snapshot_candidate_path,
+    write_snapshot_candidate,
+)
+
+
+def async_test(function):
+    @wraps(function)
+    def wrapper(*args, **kwargs):
+        return asyncio.run(function(*args, **kwargs))
+
+    return wrapper
+
+
+# ---------------------------------------------------------------------------
+# Fixtures / helpers
+# ---------------------------------------------------------------------------
+
+
+def _producer() -> JournalProducer:
+    return JournalProducer(
+        pid=os.getpid(), pid_create_time=1.0, owner_kind="process", ownership_kind="none"
+    )
+
+
+def _append(paths, effects, *, kind: str = "test"):
+    return append_journal_transaction(
+        paths,
+        operation_kind=kind,
+        effects=effects,
+        producer=_producer(),
+    )
+
+
+def _setup_base(paths, tmp_path: Path, nodes, *, watermark: int = 0):
+    """Write a base snapshot for the CURRENT manifest epoch and point the
+    manifest at it (transition mode).  Returns the updated manifest."""
+
+    snapshot_dir = tmp_path / "snapshots"
+    snapshot_dir.mkdir(parents=True, exist_ok=True)
+    manifest = read_manifest(paths, required=True)
+    candidate = write_snapshot_candidate(
+        new_snapshot_candidate_path(snapshot_dir),
+        {"nodes": nodes},
+        account_scope_id=paths.account_root.name,
+        epoch_number=manifest.epoch_number,
+        epoch_id=manifest.epoch_id,
+        incorporated_through_seq=watermark,
+        publication_kind="full_refresh",
+    )
+    updated = manifest_with_updates(
+        manifest,
+        base_snapshot_path=candidate,
+        coherence_mode="transition",
+        base_incorporated_through_seq=watermark,
+        journal_floor_seq=watermark + 1,
+    )
+    write_manifest(
+        paths,
+        updated,
+        expected_epoch_id=manifest.epoch_id,
+        expected_head_seq=manifest.journal_head_seq,
+    )
+    return read_manifest(paths, required=True)
+
+
+def _view_for(paths, payload, *, seq: int | None = None) -> CacheView:
+    manifest = read_manifest(paths, required=True)
+    return CacheView.build(
+        epoch_number=manifest.epoch_number,
+        epoch_id=manifest.epoch_id,
+        adopted_sequence=manifest.journal_head_seq if seq is None else seq,
+        nodes_export=payload,
+        account_scope_id=manifest.account_scope_id,
+    )
+
+
+def _publisher(paths, payload=None, *, seq: int | None = None) -> CacheViewPublisher:
+    if payload is None:
+        return CacheViewPublisher(unpopulated_cache_view(account_scope_id=ACCOUNT_A))
+    return CacheViewPublisher(_view_for(paths, payload, seq=seq))
+
+
+def _adopt(paths, publisher, tmp_path):
+    return adopt_manifest_head(
+        paths=paths, publisher=publisher, snapshot_dir=tmp_path / "snapshots"
+    )
+
+
+def _write_raw_record(paths, sequence: int, effects, *, account: str = ACCOUNT_A, epoch_id: str | None = None):
+    manifest = read_manifest(paths, required=True)
+    record = JournalTransaction(
+        schema_version=1,
+        account_scope_id=account,
+        sequence=sequence,
+        previous_sequence=sequence - 1,
+        transaction_id=f"raw{sequence:027d}",
+        published_epoch_id=epoch_id or manifest.epoch_id,
+        operation_kind="test",
+        committed_at=NOW,
+        producer=_producer(),
+        verification=(),
+        effects=tuple(effects),
+    )
+    atomic_write_json_durable(
+        paths.journal_dir / journal_record_filename(sequence), record.to_dict()
+    )
+    return record
+
+
+BASE_NODES = [s02_node("A", name="alpha"), s02_node("B", name="beta")]
+
+
+# ---------------------------------------------------------------------------
+# §14.1 — adoption semantics
+# ---------------------------------------------------------------------------
+
+
+@async_test
+async def test_already_current_returns_identical_view_and_zero_replay(tmp_path):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    manifest = _setup_base(paths, tmp_path, BASE_NODES)
+    publisher = _publisher(paths, {"nodes": list(BASE_NODES)}, seq=0)
+
+    result = await _adopt(paths, publisher, tmp_path)
+
+    assert result.disposition == "already_current"
+    assert result.records_applied == 0
+    assert result.view is publisher.capture()  # the SAME view object
+    assert result.to_epoch_id == manifest.epoch_id
+    assert result.to_sequence == 0
+
+
+@async_test
+async def test_fast_path_acquires_no_coherence_mutex(tmp_path, monkeypatch):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    _setup_base(paths, tmp_path, BASE_NODES)
+    publisher = _publisher(paths, {"nodes": list(BASE_NODES)}, seq=0)
+
+    def _forbidden(*_args, **_kwargs):
+        raise AssertionError("fast path must not acquire the coherence mutex")
+
+    monkeypatch.setattr(adoption_module, "coherence_lock_async", _forbidden)
+    result = await _adopt(paths, publisher, tmp_path)
+    assert result.disposition == "already_current"
+
+
+@async_test
+async def test_same_epoch_tail_applies_exactly_once_in_order(tmp_path):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    manifest = _setup_base(paths, tmp_path, BASE_NODES)
+    publisher = _publisher(paths, {"nodes": list(BASE_NODES)}, seq=0)
+
+    _append(paths, [SemanticEffect.node_create(s02_node("C", name="gamma", parent_id="A"))])
+    _append(paths, [SemanticEffect.node_fields("A", ["name"], {"name": "alpha-2"})])
+
+    result = await _adopt(paths, publisher, tmp_path)
+
+    assert result.disposition == "tail_replayed"
+    assert result.records_applied == 2
+    view = result.view
+    assert view.adopted_sequence == 2
+    assert view.epoch_id == manifest.epoch_id
+    assert view.nodes_by_id["C"]["name"] == "gamma"
+    assert view.nodes_by_id["C"]["parent_id"] == "A"
+    assert view.nodes_by_id["A"]["name"] == "alpha-2"
+    # Order matters: rename must not precede the create that it follows.
+    assert publisher.capture() is view
+
+
+@async_test
+async def test_adoption_is_idempotent_second_call_already_current(tmp_path):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    _setup_base(paths, tmp_path, BASE_NODES)
+    publisher = _publisher(paths, {"nodes": list(BASE_NODES)}, seq=0)
+    _append(paths, [SemanticEffect.node_create(s02_node("C"))])
+
+    first = await _adopt(paths, publisher, tmp_path)
+    second = await _adopt(paths, publisher, tmp_path)
+
+    assert first.disposition == "tail_replayed"
+    assert second.disposition == "already_current"
+    assert second.view is first.view  # duplicate adoption is a no-op
+
+
+@async_test
+async def test_local_sequence_ahead_of_manifest_fails_closed(tmp_path):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    _setup_base(paths, tmp_path, BASE_NODES)
+    _append(paths, [SemanticEffect.node_create(s02_node("C"))])
+    _append(paths, [SemanticEffect.node_create(s02_node("D"))])
+    payload = {
+        "nodes": BASE_NODES + [s02_node("C"), s02_node("D")]
+    }
+    publisher = _publisher(paths, payload, seq=2)
+
+    # Tamper: rewind the manifest head beneath the local adopted sequence,
+    # and remove the would-be orphan so recovery cannot re-adopt it.
+    manifest = read_manifest(paths, required=True)
+    write_manifest(
+        paths,
+        manifest_with_updates(manifest, journal_head_seq=1),
+        expected_epoch_id=manifest.epoch_id,
+        expected_head_seq=2,
+    )
+    os.remove(paths.journal_dir / journal_record_filename(2))
+
+    with pytest.raises(JournalIntegrityError):
+        await _adopt(paths, publisher, tmp_path)
+
+
+@async_test
+async def test_gap_above_head_quarantines_and_fails_closed(tmp_path):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    _setup_base(paths, tmp_path, BASE_NODES)
+    publisher = _publisher(paths, {"nodes": list(BASE_NODES)}, seq=0)
+    _append(paths, [SemanticEffect.node_create(s02_node("C"))])
+    # Raw orphan at seq 3 with a GAP at seq 2.
+    _write_raw_record(paths, 3, [SemanticEffect.node_create(s02_node("E"))])
+
+    with pytest.raises(JournalIntegrityError):
+        await _adopt(paths, publisher, tmp_path)
+    # The gapped orphan was quarantined, never adopted.
+    assert not (paths.journal_dir / journal_record_filename(3)).exists()
+    quarantined = [p.name for p in paths.quarantine_dir.iterdir()]
+    assert any(journal_record_filename(3) in name for name in quarantined)
+
+
+@async_test
+async def test_malformed_committed_record_fails_closed(tmp_path):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    _setup_base(paths, tmp_path, BASE_NODES)
+    publisher = _publisher(paths, {"nodes": list(BASE_NODES)}, seq=0)
+    _append(paths, [SemanticEffect.node_create(s02_node("C"))])
+    write_malformed(paths.journal_dir / journal_record_filename(1))
+
+    with pytest.raises(JournalIntegrityError):
+        await _adopt(paths, publisher, tmp_path)
+
+
+@async_test
+async def test_wrong_account_orphan_quarantines_and_fails_closed(tmp_path):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    _setup_base(paths, tmp_path, BASE_NODES)
+    publisher = _publisher(paths, {"nodes": list(BASE_NODES)}, seq=0)
+    _append(paths, [SemanticEffect.node_create(s02_node("C"))])
+    _write_raw_record(
+        paths, 2, [SemanticEffect.node_create(s02_node("X"))], account="b" * 32
+    )
+
+    with pytest.raises(CoherenceAccountMismatchError):
+        await _adopt(paths, publisher, tmp_path)
+    quarantined = [p.name for p in paths.quarantine_dir.iterdir()]
+    assert any(journal_record_filename(2) in name for name in quarantined)
+
+
+@async_test
+async def test_replay_divergence_yields_diagnostics_not_failure(tmp_path):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    _setup_base(paths, tmp_path, BASE_NODES)
+    publisher = _publisher(paths, {"nodes": list(BASE_NODES)}, seq=0)
+    # A record targeting a node absent from the local cache: replay
+    # authority treats it as a diagnostic, never a hard failure.
+    _append(paths, [SemanticEffect.node_fields("ZZ-absent", ["name"], {"name": "ghost"})])
+
+    result = await _adopt(paths, publisher, tmp_path)
+
+    assert result.disposition == "tail_replayed"
+    assert result.view.adopted_sequence == 1
+    kinds = {d["kind"] for d in result.diagnostics}
+    assert "absent_target" in kinds
+
+
+@async_test
+async def test_incremental_failure_triggers_one_clean_base_recovery(tmp_path, monkeypatch):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    _setup_base(paths, tmp_path, BASE_NODES)
+    publisher = _publisher(paths, {"nodes": list(BASE_NODES)}, seq=0)
+    _append(paths, [SemanticEffect.node_create(s02_node("C", name="gamma"))])
+
+    real_apply = adoption_module.apply_journal_transaction
+    calls = {"count": 0}
+
+    def _fail_once(*args, **kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise EffectApplicationError("injected local divergence")
+        return real_apply(*args, **kwargs)
+
+    monkeypatch.setattr(adoption_module, "apply_journal_transaction", _fail_once)
+
+    result = await _adopt(paths, publisher, tmp_path)
+
+    assert result.disposition == "recovered_from_base"
+    assert result.view.adopted_sequence == 1
+    assert result.view.nodes_by_id["C"]["name"] == "gamma"
+    assert publisher.capture() is result.view
+
+
+@async_test
+async def test_failed_recovery_leaves_last_good_view_and_markers(tmp_path, monkeypatch):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    _setup_base(paths, tmp_path, BASE_NODES)
+    publisher = _publisher(paths, {"nodes": list(BASE_NODES)}, seq=0)
+    last_good = publisher.capture()
+    _append(paths, [SemanticEffect.node_create(s02_node("C"))])
+
+    def _always_fail(*_args, **_kwargs):
+        raise EffectApplicationError("injected permanent divergence")
+
+    # Both the incremental path (adoption) AND the clean-base recovery path
+    # (snapshot_store materialization) must fail for recovery to exhaust.
+    monkeypatch.setattr(adoption_module, "apply_journal_transaction", _always_fail)
+    from workflowy_mcp.coherence import snapshot_store as snapshot_store_module
+
+    monkeypatch.setattr(snapshot_store_module, "apply_journal_transaction", _always_fail)
+
+    with pytest.raises(CacheAdoptionError):
+        await _adopt(paths, publisher, tmp_path)
+
+    # No partial view, no marker advance, last good view intact (§5.7/§12.5).
+    assert publisher.capture() is last_good
+    assert publisher.capture().adopted_sequence == 0
+
+
+@async_test
+async def test_unpopulated_with_baseless_manifest_is_already_current(tmp_path):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)  # bootstrap: no base
+    publisher = _publisher(paths)
+
+    result = await _adopt(paths, publisher, tmp_path)
+
+    assert result.disposition == "already_current"
+    assert is_unpopulated_view(result.view)
+    assert result.records_applied == 0
+
+
+@async_test
+async def test_populated_local_with_baseless_manifest_fails_closed(tmp_path):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)  # bootstrap: no base
+    # A populated view from a FOREIGN lineage (its markers can never match a
+    # baseless manifest) — adoption must fail closed, never guess.
+    foreign = CacheView.build(
+        epoch_number=3,
+        epoch_id="e" * 32,
+        adopted_sequence=7,
+        nodes_export={"nodes": list(BASE_NODES)},
+        account_scope_id=ACCOUNT_A,
+    )
+    publisher = CacheViewPublisher(foreign)
+
+    with pytest.raises(CoherenceStateMissingError):
+        await _adopt(paths, publisher, tmp_path)
+
+
+@async_test
+async def test_missing_manifest_bootstrap_adopts_legacy_snapshot(tmp_path):
+    jobs_root = tmp_path / "cartographer_jobs"
+    jobs_root.mkdir(parents=True)
+    snapshot_dir = tmp_path / "snapshots"
+    snapshot_dir.mkdir(parents=True)
+    legacy = snapshot_dir / "20260101-000000-000000_pid1_nodes_export_snapshot.json"
+    legacy.write_text(
+        json.dumps(
+            {
+                "snapshot_timestamp": NOW,
+                "nodes_export": {"nodes": [{"id": "L", "name": "legacy"}]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    from workflowy_mcp.coherence import coherence_paths
+
+    paths = coherence_paths(ACCOUNT_A, jobs_root=jobs_root)
+    publisher = _publisher(paths)
+
+    result = await _adopt(paths, publisher, tmp_path)
+
+    assert result.disposition == "epoch_reloaded"
+    assert result.view.nodes_by_id["L"]["name"] == "legacy"
+    assert result.view.adopted_sequence == 0
+    # The manifest now exists with the wrapped base.
+    manifest = read_manifest(paths, required=True)
+    assert manifest.base_snapshot_path is not None
+
+
+@async_test
+async def test_schema_corruption_in_manifest_fails_closed(tmp_path):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    _setup_base(paths, tmp_path, BASE_NODES)
+    publisher = _publisher(paths, {"nodes": list(BASE_NODES)}, seq=0)
+    _append(paths, [SemanticEffect.node_create(s02_node("C"))])
+    write_malformed(paths.manifest_path)
+
+    with pytest.raises(CoherenceSchemaError):
+        await _adopt(paths, publisher, tmp_path)
+
+
+@async_test
+async def test_cow_patch_racing_adoption_is_rebased_never_discarded(tmp_path):
+    """§5.3/§12.4: a transition COW patch at the SAME markers must survive a
+    racing journal adoption — the tail rebases onto the patched view."""
+
+    from workflowy_mcp.coherence.operation_cache import publish_local_cache_view
+
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    _setup_base(paths, tmp_path, BASE_NODES)
+    publisher = _publisher(paths, {"nodes": list(BASE_NODES)}, seq=0)
+    _append(paths, [SemanticEffect.node_create(s02_node("C", name="gamma"))])
+
+    # Local legacy patch lands FIRST (same markers, new object).
+    def _rename(working):
+        for index, node in enumerate(working["nodes"]):
+            if node["id"] == "A":
+                patched = dict(node)
+                patched["name"] = "alpha-local"
+                working["nodes"][index] = patched
+                return
+
+    publish_local_cache_view(publisher, _rename, reason="test-patch")
+    assert publisher.capture().adopted_sequence == 0  # markers unchanged
+
+    result = await _adopt(paths, publisher, tmp_path)
+
+    # The tail replay rebased onto the patched view: BOTH effects present.
+    assert result.disposition == "tail_replayed"
+    assert result.view.adopted_sequence == 1
+    assert result.view.nodes_by_id["A"]["name"] == "alpha-local"
+    assert result.view.nodes_by_id["C"]["name"] == "gamma"
+
+
+@async_test
+async def test_new_epoch_id_distinct_for_reload(tmp_path):
+    # Sanity guard for the fixtures: epoch ids are collision-free hex.
+    assert new_epoch_id() != new_epoch_id()

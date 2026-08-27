@@ -9326,10 +9326,18 @@ def _select_manifest_linked_snapshot(client, *, freshness_disposition: str) -> d
             publication_kind="job_basis",
         )
     # The selected lineage is the exact basis consumed by preparation and
-    # handed to the worker, including the skipped-freshness path.
-    client._nodes_export_cache = view.payload
-    client._nodes_export_cache_timestamp = view.snapshot_timestamp
-    client._nodes_export_dirty_ids.clear()
+    # handed to the worker, including the skipped-freshness path.  S03: the
+    # launcher's process-local cache adopts it through the ONE lineage-view
+    # adapter (never a direct attribute assignment).
+    client._publish_lineage_view(
+        view.payload,
+        epoch_number=view.epoch_number,
+        epoch_id=view.epoch_id,
+        adopted_sequence=view.adopted_sequence,
+        snapshot_timestamp=view.snapshot_timestamp,
+        account_scope_id=manifest.account_scope_id,
+        clear_dirty=True,
+    )
     cache_by_id = {
         str(node["id"]): node
         for node in view.payload.get("nodes", [])

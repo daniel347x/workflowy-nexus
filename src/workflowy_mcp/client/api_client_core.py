@@ -12,12 +12,15 @@ from typing import Any
 import httpx
 
 from ..carto_write_governor import CartoWriteGovernor, WriteGovernorSettings
+from ..coherence.adoption import is_unpopulated_view, unpopulated_cache_view
+from ..coherence.cache_view import CacheView, CacheViewPublisher
 from ..coherence.canonical_node import (
     _dewhiten_text as _coherence_dewhiten_text,
 )
 from ..coherence.canonical_node import (
     _semantic_name_non_cascading,
 )
+from ..coherence.errors import CacheViewError
 from ..config import get_runtime_subdir
 from ..models import (
     APIConfiguration,
@@ -317,11 +320,23 @@ class WorkFlowyClientCore:
         )
 
         # /nodes-export cache and dirty tracking.
-        # _nodes_export_cache stores the last /nodes-export payload (flat nodes list).
+        #
+        # S03 (Axiom 5 / H3): the CacheViewPublisher is the SOLE authoritative
+        # root for this process's CURRENT cache state.  The legacy
+        # ``_nodes_export_cache`` / ``_nodes_export_cache_timestamp`` names are
+        # now READ-ONLY compatibility DERIVATIONS of the publisher's current
+        # view (see the properties below) — they are never independently
+        # assigned or separately synchronized.  The publisher starts on the
+        # UNPOPULATED sentinel view ("no cache"); warm start, refresh
+        # adoption, job-basis selection, and worker bootstrap publish real
+        # lineage views through ``_publish_lineage_view``, and the surviving
+        # legacy eager patchers publish copy-on-write successors through
+        # ``publish_local_cache_view`` (S03 §6.2).
+        #
         # _nodes_export_dirty_ids holds UUIDs whose subtrees/ancestors have been
-        # mutated since the last refresh. A "*" entry means "treat everything as dirty".
-        self._nodes_export_cache: dict[str, Any] | None = None
-        self._nodes_export_cache_timestamp = None
+        # mutated since the last refresh. A "*" entry means "treat everything
+        # as dirty".  Every mutation of this set that is coupled to a cache
+        # transform is serialized under the publisher mutex (S03 §6.2).
         self._nodes_export_dirty_ids: set[str] = set()
         # S02 §10.3: malformed/mismatched coherence lineage at warm start is
         # recorded DISTINCTLY here (never silently reduced to best-effort
@@ -331,6 +346,12 @@ class WorkFlowyClientCore:
         # Currently mainly used for logging/diagnostics; helpers below always
         # respect the presence/absence of an actual cache snapshot.
         self._nodes_export_cache_mode: str = "eager"
+        # Snapshot timestamp accompanying the publisher's current lineage view
+        # (written only inside _publish_lineage_view's atomic commit).
+        self._cache_view_snapshot_timestamp: str | None = None
+        self._cache_view_publisher: CacheViewPublisher = CacheViewPublisher(
+            unpopulated_cache_view(account_scope_id=self._safe_account_scope_id())
+        )
 
         # @beacon[
         #   id=api-client-core@load_nodes_export_cache_from_disk,
@@ -351,6 +372,160 @@ class WorkFlowyClientCore:
         # @beacon-close[
         #   id=api-client-core@load_nodes_export_cache_from_disk,
         # ]
+
+    def _safe_account_scope_id(self) -> str | None:
+        """Best-effort account scope for the unpopulated sentinel view."""
+
+        try:
+            return self._write_governor.paths.account_scope_id
+        except Exception:  # noqa: BLE001 - credential-less test doubles
+            return None
+
+    # ------------------------------------------------------------------
+    # S03 cache-view integration (H2 classes b/c/d/e)
+    # ------------------------------------------------------------------
+
+    @property
+    def _nodes_export_cache(self) -> dict[str, Any] | None:
+        """READ-ONLY compatibility derivation of the publisher's current view.
+
+        S03 (H3): the CacheViewPublisher is the sole authoritative root for
+        the process's current cache state; this legacy attribute now simply
+        DERIVES from it (``None`` while no cache is populated) and is never
+        independently assigned.  The returned payload is the immutable
+        view's own structure — readers may iterate it, but no caller may
+        mutate it in place (Axiom 5; the S03-B alias fence enforces).
+        """
+
+        publisher = getattr(self, "_cache_view_publisher", None)
+        if publisher is None:
+            return None
+        view = publisher.capture()
+        if is_unpopulated_view(view):
+            return None
+        return view.nodes_export
+
+    @property
+    def _nodes_export_cache_timestamp(self) -> Any:
+        """READ-ONLY derivation: the snapshot timestamp of the current view's
+        base lineage (``None`` while no cache is populated)."""
+
+        publisher = getattr(self, "_cache_view_publisher", None)
+        if publisher is None or is_unpopulated_view(publisher.capture()):
+            return None
+        return self._cache_view_snapshot_timestamp
+
+    # @beacon[
+    #   id=coherence@client-lineage-adoption,
+    #   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,
+    #   kind=ast,
+    #   comment=S03 client cache-view integration: _publish_lineage_view = the ONE real-adoption adapter (warm start / S02 refresh + compat-patch / job-basis / worker bootstrap) — builds a CacheView with NEW markers and publishes it regression-guarded with atomic timestamp/dirty bookkeeping; publish_local_cache_view = the §6.2 transition COW bridge for legacy eager patchers; _adopt_coherence_head = the §7.1 operation-boundary adoption adapter.,
+    # ]
+    def _publish_lineage_view(
+        self,
+        nodes_export: dict[str, Any],
+        *,
+        epoch_number: int,
+        epoch_id: str,
+        adopted_sequence: int,
+        snapshot_timestamp: str | None,
+        account_scope_id: str | None = None,
+        clear_dirty: bool = False,
+        discard_dirty: tuple[str, ...] = (),
+    ) -> CacheView:
+        """REAL adoption integration: publish a lineage view with NEW markers.
+
+        The one adapter for warm start, the S02 refresh / compat-patch
+        local adoption, CARTO job-basis selection, and worker bootstrap
+        (H2 classes c/e).  Publication is regression-guarded: a locally
+        newer view (higher ``(epoch_number, adopted_sequence)``) is never
+        overwritten by an older lineage payload.  The snapshot timestamp
+        and any dirty-set bookkeeping commit atomically with the swap.
+        """
+
+        new_view = CacheView.build(
+            epoch_number=epoch_number,
+            epoch_id=epoch_id,
+            adopted_sequence=adopted_sequence,
+            nodes_export=nodes_export,
+            account_scope_id=account_scope_id,
+        )
+        publisher = self._cache_view_publisher
+
+        def commit() -> None:
+            self._cache_view_snapshot_timestamp = snapshot_timestamp
+            if clear_dirty:
+                self._nodes_export_dirty_ids.clear()
+            else:
+                for dirty_id in discard_dirty:
+                    self._nodes_export_dirty_ids.discard(dirty_id)
+
+        last_error: Exception | None = None
+        for _attempt in range(4):
+            current = publisher.capture()
+            if not is_unpopulated_view(current) and (
+                (current.epoch_number, current.adopted_sequence)
+                > (new_view.epoch_number, new_view.adopted_sequence)
+            ):
+                # Never regress a locally newer view with an older lineage.
+                return current
+            try:
+                return publisher.publish_with_commit(
+                    new_view, expected_current=current, commit=commit
+                )
+            except CacheViewError as exc:  # stale CAS -> re-capture and retry
+                last_error = exc
+        raise CacheViewError(
+            "_publish_lineage_view: publication raced beyond 4 attempts"
+        ) from last_error
+
+    def publish_local_cache_view(
+        self,
+        transform: Any,
+        *,
+        expected_view: CacheView | None = None,
+        reason: str,
+        commit: Any = None,
+    ) -> CacheView:
+        """S03 §6.2 transition COW bridge (client-bound).
+
+        Runs one legacy eager-cache transform against a private clone and
+        atomically publishes the successor view with UNCHANGED adopted
+        markers (see ``coherence.operation_cache.publish_local_cache_view``).
+        Raises ``RuntimeError`` when no cache is populated — the exact
+        legacy ``_get_nodes_export_cache_nodes`` failure the callers already
+        catch and convert into dirty marking.
+        """
+
+        from ..coherence.operation_cache import publish_local_cache_view as _publish
+
+        publisher = self._cache_view_publisher
+        if is_unpopulated_view(publisher.capture()):
+            raise RuntimeError("nodes-export cache is not initialized")
+        return _publish(
+            publisher,
+            transform,
+            expected_view=expected_view,
+            reason=reason,
+            commit=commit,
+        )
+
+    async def _adopt_coherence_head(self, *, cancel_check: Any = None) -> Any:
+        """S03 §7.1 operation-boundary adoption adapter.
+
+        Adopts the manifest epoch/head into this process's publisher (fast
+        path is a no-op when the current view already matches).  Called
+        exactly once per cache-backed operation boundary.
+        """
+
+        from ..coherence.adoption import adopt_manifest_head
+
+        return await adopt_manifest_head(
+            paths=self._coherence_paths(),
+            publisher=self._cache_view_publisher,
+            snapshot_dir=self._get_nodes_export_snapshot_dir(),
+            cancel_check=cancel_check,
+        )
 
     def _coherence_paths(self):
         """Account-scoped coherence paths derived from the write governor.
@@ -464,9 +639,15 @@ class WorkFlowyClientCore:
             )
             return False
 
-        self._nodes_export_cache = view.payload
-        self._nodes_export_cache_timestamp = view.snapshot_timestamp
-        self._nodes_export_dirty_ids.clear()
+        self._publish_lineage_view(
+            view.payload,
+            epoch_number=view.epoch_number,
+            epoch_id=view.epoch_id,
+            adopted_sequence=view.adopted_sequence,
+            snapshot_timestamp=view.snapshot_timestamp,
+            account_scope_id=manifest.account_scope_id,
+            clear_dirty=True,
+        )
         self._nodes_export_lineage_error = None
         self._log_debug(
             f"Loaded /nodes-export cache from manifest base {view.base_snapshot_path} "
@@ -1494,13 +1675,18 @@ class WorkFlowyClientCore:
             return
 
         # node_ids=None is the conservative "everything is dirty" sentinel.
-        if node_ids is None:
-            self._nodes_export_dirty_ids.add("*")
-            return
+        def _mark() -> None:
+            if node_ids is None:
+                self._nodes_export_dirty_ids.add("*")
+                return
+            for nid in node_ids:
+                if nid:
+                    self._nodes_export_dirty_ids.add(nid)
 
-        for nid in node_ids:
-            if nid:
-                self._nodes_export_dirty_ids.add(nid)
+        # S03 §6.2: dirty bookkeeping is serialized under the publisher
+        # mutex so a reader never observes content/bookkeeping
+        # half-transitioned.  Dirty IDs never change adopted markers.
+        self._cache_view_publisher.synchronized(_mark)
 
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientCore._get_nodes_export_cache_nodes-5uaq,
@@ -1508,16 +1694,32 @@ class WorkFlowyClientCore:
     #   slice_labels=ra-workflowy-cache,
     #   kind=ast,
     # ]
-    def _get_nodes_export_cache_nodes(self) -> list[dict[str, Any]]:
-        """Return the flat `nodes` list from the /nodes-export cache or raise.
+    def _get_nodes_export_cache_nodes(self, *, view: CacheView | None = None) -> list[dict[str, Any]]:
+        """Return the flat `nodes` list from an already-captured cache view.
+
+        S03 §6.4: a synchronous accessor over an already-captured
+        operation/current view — it NEVER reads the manifest, adopts, or
+        refreshes.  With no explicit ``view``, the task-local operation
+        snapshot (when one is active) wins; otherwise the publisher's
+        current view is used (the compatibility adapter until the S03-B
+        loud-boundary tightening).  The returned list is the immutable
+        view's own: read-only by contract (Axiom 5).
 
         These helpers are intentionally strict: if the cache is missing or
         malformed, callers should fall back to marking regions dirty and let
         export_nodes_impl(...) refresh from the API.
         """
-        if self._nodes_export_cache is None:
+        if view is None:
+            from ..coherence.operation_cache import current_operation_cache
+
+            snapshot = current_operation_cache(required=False)
+            if snapshot is not None:
+                view = snapshot.view
+            else:
+                view = self._cache_view_publisher.capture()
+        if is_unpopulated_view(view):
             raise RuntimeError("nodes-export cache is not initialized")
-        nodes = self._nodes_export_cache.get("nodes")
+        nodes = view.nodes_export.get("nodes")
         if not isinstance(nodes, list):
             raise RuntimeError("nodes-export cache is missing 'nodes' list")
         return nodes
@@ -1545,32 +1747,35 @@ class WorkFlowyClientCore:
             )
             return False
 
+        outcome: dict[str, Any] = {"found": False}
+
+        def _transform(working: dict[str, Any]) -> None:
+            for index, node in enumerate(working["nodes"]):
+                if str(node.get("id")) == str(node_id):
+                    # Clone-before-mutate (S03 H4): never touch a published
+                    # node dict; the view swap installs the clone.
+                    patched = dict(node)
+                    # Cache stores dewhitened semantic text; node_name from DOM is already semantic.
+                    patched["name"] = new_name
+                    if "nm" in patched:
+                        patched["nm"] = new_name
+                    working["nodes"][index] = patched
+                    outcome["found"] = True
+                    return
+            self._log_debug(
+                f"update_cached_node_name: node_id {node_id} not found in cache"
+            )
+
         try:
-            nodes = self._get_nodes_export_cache_nodes()
+            self.publish_local_cache_view(
+                _transform, reason="update_cached_node_name"
+            )
         except Exception as exc:  # pragma: no cover - defensive logging
             self._log_debug(
                 f"update_cached_node_name: cache malformed when updating {node_id}: {exc}"
             )
             return False
-
-        target: dict[str, Any] | None = None
-        for n in nodes:
-            if str(n.get("id")) == str(node_id):
-                target = n
-                break
-
-        if target is None:
-            self._log_debug(
-                f"update_cached_node_name: node_id {node_id} not found in cache"
-            )
-            return False
-
-        # Cache stores dewhitened semantic text; node_name from DOM is already semantic.
-        target["name"] = new_name
-        if "nm" in target:
-            target["nm"] = new_name
-
-        return True
+        return outcome["found"]
 
     # @beacon[
     #   id=carto-rev-mat@update_cached_node_note,
@@ -1596,32 +1801,35 @@ class WorkFlowyClientCore:
             )
             return False
 
+        outcome: dict[str, Any] = {"found": False}
+
+        def _transform(working: dict[str, Any]) -> None:
+            for index, node in enumerate(working["nodes"]):
+                if str(node.get("id")) == str(node_id):
+                    # Clone-before-mutate (S03 H4): never touch a published
+                    # node dict; the view swap installs the clone.
+                    patched = dict(node)
+                    # Cache stores dewhitened semantic text; new_note is already semantic.
+                    patched["note"] = new_note
+                    if "no" in patched:
+                        patched["no"] = new_note
+                    working["nodes"][index] = patched
+                    outcome["found"] = True
+                    return
+            self._log_debug(
+                f"update_cached_node_note: node_id {node_id} not found in cache"
+            )
+
         try:
-            nodes = self._get_nodes_export_cache_nodes()
+            self.publish_local_cache_view(
+                _transform, reason="update_cached_node_note"
+            )
         except Exception as exc:  # pragma: no cover - defensive logging
             self._log_debug(
                 f"update_cached_node_note: cache malformed when updating {node_id}: {exc}"
             )
             return False
-
-        target: dict[str, Any] | None = None
-        for n in nodes:
-            if str(n.get("id")) == str(node_id):
-                target = n
-                break
-
-        if target is None:
-            self._log_debug(
-                f"update_cached_node_note: node_id {node_id} not found in cache"
-            )
-            return False
-
-        # Cache stores dewhitened semantic text; new_note is already semantic.
-        target["note"] = new_note
-        if "no" in target:
-            target["no"] = new_note
-
-        return True
+        return outcome["found"]
 
     # @beacon[
     #   id=carto-rev-mat@_nodes_export_snapshot_lock,
@@ -1768,14 +1976,17 @@ class WorkFlowyClientCore:
                 "refresh_required": True,
             }
 
-        # Adopt the fully materialized new lineage locally (H3-f).
-        self._nodes_export_cache = outcome.nodes_export
-        self._nodes_export_cache_timestamp = (
-            outcome.snapshot_timestamp or datetime.now().isoformat()
-        )
+        # Adopt the fully materialized new lineage locally (H3-f, S03).
         details = dict(outcome.details or {})
-        for patched_id in details.get("patched_ids", []):
-            self._nodes_export_dirty_ids.discard(patched_id)
+        self._publish_lineage_view(
+            outcome.nodes_export,
+            epoch_number=outcome.epoch_number,
+            epoch_id=outcome.epoch_id,
+            adopted_sequence=outcome.adopted_sequence,
+            snapshot_timestamp=outcome.snapshot_timestamp or datetime.now().isoformat(),
+            account_scope_id=self._safe_account_scope_id(),
+            discard_dirty=tuple(str(pid) for pid in details.get("patched_ids", [])),
+        )
         return {
             "success": True,
             "patched": details.get("patched", 0),
@@ -1806,22 +2017,39 @@ class WorkFlowyClientCore:
                 normalized[key] = self._dewhiten_text(normalized.get(key))  # type: ignore[arg-type]
         return normalized
 
-    def _apply_create_to_nodes_export_cache(self, node: WorkFlowyNode) -> None:
-        """Eagerly insert a newly created node into the /nodes-export cache."""
-        nodes = self._get_nodes_export_cache_nodes()
+    def _apply_create_to_nodes_export_cache(
+        self, node: WorkFlowyNode, parent_id: str | None = None
+    ) -> None:
+        """Eagerly insert a newly created node into the /nodes-export cache.
+
+        S03 §6.2: the insertion publishes ONE copy-on-write successor view
+        through the transition bridge (unchanged adopted markers; the dirty
+        discard commits atomically with the swap).
+        """
         node_dict = self._normalize_node_for_nodes_export_cache(node.model_dump())
-        nodes.append(node_dict)
-        # New node is now represented; clear any stale dirty flag for it.
-        if node.id in self._nodes_export_dirty_ids:
-            self._nodes_export_dirty_ids.discard(node.id)
+        if parent_id:
+            node_dict["parent_id"] = parent_id
+            node_dict["parentId"] = parent_id
+
+        def _transform(working: dict[str, Any]) -> None:
+            # Append a fresh dict (never a published object); the view build
+            # deep-owns it from here.
+            working["nodes"].append(dict(node_dict))
+
+        self.publish_local_cache_view(
+            _transform,
+            reason="_apply_create_to_nodes_export_cache",
+            commit=lambda: self._nodes_export_dirty_ids.discard(node.id),
+        )
 
     def _apply_update_to_nodes_export_cache(self, node: WorkFlowyNode) -> None:
         """Eagerly update an existing node inside the /nodes-export cache.
 
         Raises RuntimeError if the node cannot be found so callers can mark
         the path dirty and fall back to a full /nodes-export refresh.
+
+        S03 §6.2: ONE copy-on-write successor via the transition bridge.
         """
-        nodes = self._get_nodes_export_cache_nodes()
         node_id = node.id
         # Use exclude_none=True so partial updates (e.g. name/note-only beacon
         # refreshes) do not clobber existing metadata like parent_id/priority
@@ -1829,77 +2057,100 @@ class WorkFlowyClientCore:
         updated = self._normalize_node_for_nodes_export_cache(
             node.model_dump(exclude_none=True)
         )
-        for idx, existing in enumerate(nodes):
-            if str(existing.get("id")) == node_id:
-                # Preserve any extraneous keys from the existing snapshot but
-                # overwrite core fields from the fresh node state.
-                merged = dict(existing)
-                merged.update(updated)
-                nodes[idx] = merged
-                if node_id in self._nodes_export_dirty_ids:
-                    self._nodes_export_dirty_ids.discard(node_id)
-                return
-        # Node not present in cache – signal caller to fall back to dirty flag.
-        self._log_debug(f"_apply_update_to_nodes_export_cache: node {node_id} not in cache; marking dirty")
-        raise RuntimeError(f"nodes-export cache missing node {node_id}")
+
+        def _transform(working: dict[str, Any]) -> None:
+            for index, existing in enumerate(working["nodes"]):
+                if str(existing.get("id")) == node_id:
+                    # Preserve any extraneous keys from the existing snapshot
+                    # but overwrite core fields from the fresh node state.
+                    # Clone-before-mutate (S03 H4).
+                    merged = dict(existing)
+                    merged.update(updated)
+                    working["nodes"][index] = merged
+                    return
+            # Node not present in cache – signal caller to fall back to dirty flag.
+            self._log_debug(f"_apply_update_to_nodes_export_cache: node {node_id} not in cache; marking dirty")
+            raise RuntimeError(f"nodes-export cache missing node {node_id}")
+
+        self.publish_local_cache_view(
+            _transform,
+            reason="_apply_update_to_nodes_export_cache",
+            commit=lambda: self._nodes_export_dirty_ids.discard(node_id),
+        )
 
     def _apply_delete_to_nodes_export_cache(self, node_id: str) -> None:
-        """Eagerly remove a deleted node (and its descendants) from the cache."""
-        nodes = self._get_nodes_export_cache_nodes()
-        # Build parent->children index once for this snapshot.
-        children_by_parent: dict[str, list[str]] = {}
-        for n in nodes:
-            nid = n.get("id")
-            if not nid:
-                continue
-            pid = n.get("parent_id") or n.get("parentId")
-            if pid:
-                children_by_parent.setdefault(str(pid), []).append(str(nid))
+        """Eagerly remove a deleted node (and its descendants) from the cache.
 
-        # Collect all descendants of node_id.
-        target_id = str(node_id)
-        to_remove: set[str] = {target_id}
-        stack = [target_id]
-        visited: set[str] = set()
-        while stack:
-            cur = stack.pop()
-            if cur in visited:
-                continue
-            visited.add(cur)
-            for child_id in children_by_parent.get(cur, []):
-                if child_id not in to_remove:
-                    to_remove.add(child_id)
-                    stack.append(child_id)
+        S03 §6.2: ONE copy-on-write successor via the transition bridge.
+        """
 
-        if len(to_remove) == 1 and all(str(n.get("id")) != target_id for n in nodes):
-            # Nothing to remove; treat as soft failure so caller can mark dirty.
-            self._log_debug(f"_apply_delete_to_nodes_export_cache: node {node_id} not in cache; marking dirty")
-            raise RuntimeError(f"nodes-export cache missing node {node_id}")
+        def _transform(working: dict[str, Any]) -> None:
+            nodes = working["nodes"]
+            # Build parent->children index once for this snapshot.
+            children_by_parent: dict[str, list[str]] = {}
+            for n in nodes:
+                nid = n.get("id")
+                if not nid:
+                    continue
+                pid = n.get("parent_id") or n.get("parentId")
+                if pid:
+                    children_by_parent.setdefault(str(pid), []).append(str(nid))
 
-        new_nodes = [n for n in nodes if str(n.get("id")) not in to_remove]
-        self._nodes_export_cache["nodes"] = new_nodes
-        # Clear dirty flag for the deleted node itself; ancestors may still be dirty.
-        if target_id in self._nodes_export_dirty_ids:
-            self._nodes_export_dirty_ids.discard(target_id)
+            # Collect all descendants of node_id.
+            target_id = str(node_id)
+            to_remove: set[str] = {target_id}
+            stack = [target_id]
+            visited: set[str] = set()
+            while stack:
+                cur = stack.pop()
+                if cur in visited:
+                    continue
+                visited.add(cur)
+                for child_id in children_by_parent.get(cur, []):
+                    if child_id not in to_remove:
+                        to_remove.add(child_id)
+                        stack.append(child_id)
+
+            if len(to_remove) == 1 and all(str(n.get("id")) != target_id for n in nodes):
+                # Nothing to remove; treat as soft failure so caller can mark dirty.
+                self._log_debug(f"_apply_delete_to_nodes_export_cache: node {node_id} not in cache; marking dirty")
+                raise RuntimeError(f"nodes-export cache missing node {node_id}")
+
+            # Container replacement on the PRIVATE working payload (the
+            # published list is never touched).
+            working["nodes"] = [n for n in nodes if str(n.get("id")) not in to_remove]
+
+        self.publish_local_cache_view(
+            _transform,
+            reason="_apply_delete_to_nodes_export_cache",
+            commit=lambda: self._nodes_export_dirty_ids.discard(node_id),
+        )
 
     def _apply_move_to_nodes_export_cache(self, node_id: str, new_parent_id: str | None) -> None:
-        """Eagerly update parent_id for a moved node in the cache."""
-        nodes = self._get_nodes_export_cache_nodes()
-        target_id = str(node_id)
-        found = False
-        for n in nodes:
-            if str(n.get("id")) == target_id:
-                n["parent_id"] = new_parent_id
-                if "parentId" in n:
-                    n["parentId"] = new_parent_id
-                found = True
-                break
-        if not found:
+        """Eagerly update parent_id for a moved node in the cache.
+
+        S03 §6.2: ONE copy-on-write successor via the transition bridge.
+        """
+
+        def _transform(working: dict[str, Any]) -> None:
+            target_id = str(node_id)
+            for index, n in enumerate(working["nodes"]):
+                if str(n.get("id")) == target_id:
+                    # Clone-before-mutate (S03 H4).
+                    moved = dict(n)
+                    moved["parent_id"] = new_parent_id
+                    if "parentId" in moved:
+                        moved["parentId"] = new_parent_id
+                    working["nodes"][index] = moved
+                    return
             self._log_debug(f"_apply_move_to_nodes_export_cache: node {node_id} not in cache; marking dirty")
             raise RuntimeError(f"nodes-export cache missing node {node_id}")
-        # Clear dirty flags for the moved node; parents may still be marked dirty separately.
-        if target_id in self._nodes_export_dirty_ids:
-            self._nodes_export_dirty_ids.discard(target_id)
+
+        self.publish_local_cache_view(
+            _transform,
+            reason="_apply_move_to_nodes_export_cache",
+            commit=lambda: self._nodes_export_dirty_ids.discard(node_id),
+        )
 
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientCore.refresh_nodes_export_cache-kejn,
@@ -1933,12 +2184,17 @@ class WorkFlowyClientCore:
             settle_seconds=self._refresh_settle_seconds(settle_seconds),
             snapshot_dir=self._get_nodes_export_snapshot_dir(),
         )
-        # H3(f): REAL local adoption from the fully materialized result.
-        self._nodes_export_cache = outcome.nodes_export
-        self._nodes_export_cache_timestamp = (
-            outcome.snapshot_timestamp or datetime.now().isoformat()
+        # H3(f): REAL local adoption from the fully materialized result
+        # (S03: published through the one lineage-view adapter).
+        self._publish_lineage_view(
+            outcome.nodes_export,
+            epoch_number=outcome.epoch_number,
+            epoch_id=outcome.epoch_id,
+            adopted_sequence=outcome.adopted_sequence,
+            snapshot_timestamp=outcome.snapshot_timestamp or datetime.now().isoformat(),
+            account_scope_id=self._safe_account_scope_id(),
+            clear_dirty=True,
         )
-        self._nodes_export_dirty_ids.clear()
         self._nodes_export_lineage_error = None
 
         # Opportunistically garbage-collect older snapshots (manifest-aware).
@@ -2141,24 +2397,15 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                             # Insert the newly created node into the cached /nodes-export snapshot,
                             # explicitly wiring its parent_id/parentId from the creation request so
                             # that subtree exports (export_nodes_impl) see it under the correct
-                            # folder/file parent.
-                            nodes = self._get_nodes_export_cache_nodes()
-                            node_dict = self._normalize_node_for_nodes_export_cache(node.model_dump())
-
-                            parent_for_cache = request.parent_id
-                            if parent_for_cache:
-                                node_dict["parent_id"] = parent_for_cache
-                                node_dict["parentId"] = parent_for_cache
-
-                            nodes.append(node_dict)
-
-                            if node.id in self._nodes_export_dirty_ids:
-                                self._nodes_export_dirty_ids.discard(node.id)
+                            # folder/file parent.  S03 §6.2: ONE COW successor via the bridge.
+                            self._apply_create_to_nodes_export_cache(
+                                node, parent_id=request.parent_id
+                            )
 
                             msg = (
                                 f"create_node: cache insert success id={node.id} "
                                 f"name={getattr(node, 'nm', None) or getattr(node, 'name', None)!r} "
-                                f"parent={parent_for_cache!r}"
+                                f"parent={request.parent_id!r}"
                             )
                             logger.info(msg)
                         except Exception as cache_exc:  # noqa: BLE001

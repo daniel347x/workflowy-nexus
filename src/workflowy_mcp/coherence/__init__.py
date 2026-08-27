@@ -19,6 +19,13 @@ parsing helpers remain private to their modules.
 
 from __future__ import annotations
 
+from .adoption import (
+    UNPOPULATED_EPOCH_ID,
+    CacheAdoptionResult,
+    adopt_manifest_head,
+    is_unpopulated_view,
+    unpopulated_cache_view,
+)
 from .cache_view import CacheView, CacheViewPublisher
 from .canonical_node import (
     CANONICAL_KEYS,
@@ -44,6 +51,7 @@ from .effects import (
 )
 from .epoch_publisher import EpochPublicationResult, publish_epoch
 from .errors import (
+    CacheAdoptionError,
     CacheViewError,
     CoherenceAccountMismatchError,
     CoherenceError,
@@ -59,6 +67,14 @@ from .errors import (
     UnsupportedCoherenceSchemaError,
 )
 from .journal_store import append_journal_transaction, inspect_journal
+from .operation_cache import (
+    OperationCacheSnapshot,
+    cache_operation_boundary,
+    capture_operation_cache,
+    create_isolated_context_task,
+    current_operation_cache,
+    publish_local_cache_view,
+)
 from .paths import (
     CoherencePaths,
     coherence_lock,
@@ -135,7 +151,10 @@ __all__ = [
     "REFRESH_KINDS",
     "SCHEMA_VERSION",
     "TOMBSTONE",
+    "UNPOPULATED_EPOCH_ID",
     "ApplicationMode",
+    "CacheAdoptionError",
+    "CacheAdoptionResult",
     "CacheView",
     "CacheViewError",
     "CacheViewPublisher",
@@ -159,6 +178,7 @@ __all__ = [
     "JournalTransaction",
     "ManifestConflictError",
     "MaterializedView",
+    "OperationCacheSnapshot",
     "RefreshClaimError",
     "RefreshCutToken",
     "RefreshOutcome",
@@ -167,22 +187,28 @@ __all__ = [
     "SnapshotEnvelope",
     "UnsupportedCoherenceSchemaError",
     "VerificationEvidence",
+    "adopt_manifest_head",
     "append_journal_transaction",
     "apply_journal_transaction",
     "apply_semantic_effects",
     "atomic_write_json_durable",
     "bootstrap_coherence_from_legacy",
+    "cache_operation_boundary",
     "canonicalize_cache_node",
     "canonicalize_nodes_export",
+    "capture_operation_cache",
     "claim_with_updates",
     "coherence_lock",
     "coherence_lock_async",
     "coherence_paths",
     "collect_protected_snapshot_paths",
+    "create_isolated_context_task",
+    "current_operation_cache",
     "effect_from_dict",
     "ensure_coherence_directories",
     "initialize_manifest_if_absent",
     "inspect_journal",
+    "is_unpopulated_view",
     "journal_record_filename",
     "load_manifest_base_envelope",
     "manifest_with_updates",
@@ -196,6 +222,7 @@ __all__ = [
     "new_transaction_id",
     "parse_journal_record_filename",
     "publish_epoch",
+    "publish_local_cache_view",
     "read_external_dirt",
     "read_journal_records",
     "read_manifest",
@@ -205,6 +232,7 @@ __all__ = [
     "run_full_refresh",
     "select_legacy_bootstrap_candidate",
     "synthetic_priority_ranks",
+    "unpopulated_cache_view",
     "utc_now",
     "validate_account_scope_id",
     "validate_snapshot_lineage",
