@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import sys
 from functools import wraps
 from pathlib import Path
 
@@ -19,7 +18,6 @@ from coherence_harness import (
     s02_make_export,
     s02_node,
     s02_set_barrier,
-    s02_set_external_dirt,
 )
 
 from workflowy_mcp.coherence import (
@@ -31,12 +29,11 @@ from workflowy_mcp.coherence import (
     read_manifest,
     read_refresh_claim,
     run_full_refresh,
-    utc_now,
     write_refresh_claim,
 )
 from workflowy_mcp.coherence.errors import CoherenceSchemaError, RefreshClaimError
-from workflowy_mcp.coherence.refresh_authority import _recover_dead_owner_locked
 from workflowy_mcp.coherence.paths import coherence_lock_async
+from workflowy_mcp.coherence.refresh_authority import _recover_dead_owner_locked
 
 
 def async_test(function):
@@ -368,7 +365,7 @@ async def test_dead_owner_before_publish_recovers_and_new_owner_succeeds(tmp_pat
 async def test_dead_owner_after_publication_classifies_completed(tmp_path):
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
     # Publish one real epoch first.
-    outcome = await run_full_refresh(
+    await run_full_refresh(
         paths=paths,
         fetch=s02_fetch(s02_make_export([s02_node("a")])),
         settle_seconds=0,

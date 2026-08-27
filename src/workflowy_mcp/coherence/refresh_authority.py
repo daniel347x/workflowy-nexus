@@ -37,7 +37,7 @@ import psutil
 
 from .. import carto_job_governance as gov
 from .canonical_node import IngestionProfile, _dewhiten_text, canonicalize_nodes_export
-from .durable_io import DurableFileOps, atomic_write_json_durable
+from .durable_io import DurableFileOps
 from .effects import ApplicationMode, SemanticEffect, apply_semantic_effects
 from .epoch_publisher import publish_epoch
 from .errors import (

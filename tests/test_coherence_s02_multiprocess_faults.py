@@ -16,7 +16,6 @@ from coherence_harness import (
     RecordedSleep,
     make_coherence_root,
     run_subprocess,
-    s02_append,
     s02_fetch,
     s02_make_export,
     s02_node,
@@ -30,7 +29,6 @@ from workflowy_mcp.coherence import (
     inspect_journal,
     read_external_dirt,
     read_manifest,
-    read_refresh_claim,
     run_full_refresh,
 )
 
@@ -253,8 +251,8 @@ async def test_inflight_append_and_barrier_spanning_epoch_cut(tmp_path):
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
     from workflowy_mcp.coherence import (
         JournalProducer,
-        append_journal_transaction,
         SemanticEffect,
+        append_journal_transaction,
     )
 
     async def fetch():

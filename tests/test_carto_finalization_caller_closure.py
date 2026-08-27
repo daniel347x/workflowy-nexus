@@ -267,7 +267,7 @@ DELETION_CALLSITE_REGISTRY = {
         "pid_file",
     ): ("auxiliary_pid_file", 1),
     (
-        "workflowy_mcp.client.api_client_core:WorkFlowyClientCore._gc_nodes_export_snapshots",
+        "workflowy_mcp.client.api_client_core:WorkFlowyClientCore._gc_nodes_export_snapshots_diagnostic",
         "os.remove",
         "path",
     ): ("expired_snapshot", 1),

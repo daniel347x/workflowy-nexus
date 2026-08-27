@@ -33,7 +33,6 @@ from pathlib import Path
 from typing import Any
 
 from .. import carto_job_governance as gov
-from .canonical_node import canonicalize_nodes_export
 from .durable_io import DurableFileOps, atomic_write_json_durable
 from .effects import ApplicationMode, apply_journal_transaction
 from .errors import (

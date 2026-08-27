@@ -508,7 +508,18 @@ def test_q3_cleanup_error_preserves_primary_operation_failure(tmp_path, monkeypa
 
 
 def _snapshot(path: Path) -> dict:
-    payload = {"nodes_export": {"nodes": []}}
+    # S02: governed snapshots carry the v1 lineage wrapper (legacy wrappers
+    # are bootstrap-only and no longer accepted at this seam).
+    payload = {
+        "snapshot_schema_version": 1,
+        "snapshot_timestamp": gov.utc_now_iso(),
+        "account_scope_id": ACCOUNT,
+        "epoch_number": 0,
+        "epoch_id": "e" * 32,
+        "incorporated_through_seq": 0,
+        "publication_kind": "full_refresh",
+        "nodes_export": {"nodes": []},
+    }
     path.write_text(json.dumps(payload), encoding="utf-8")
     return {"snapshot_path": str(path), "freshness_disposition": "performed"}
 

@@ -7979,6 +7979,9 @@ async def websocket_handler(websocket):
                     continue
 
                 # Explicit cache snapshot save request from GLIMPSE client (no API calls).
+                # S02 §11.1 (H5 adopted default): the surface is STRUCTURALLY
+                # REFUSED in transition mode — the client method returns the
+                # structured refusal and this handler propagates it verbatim.
                 if action == 'save_nodes_export_cache':
                     try:
                         client = get_client()
@@ -7994,6 +7997,12 @@ async def websocket_handler(websocket):
                         if result.get("success"):
                             log_event(
                                 f"Saved /nodes-export cache snapshot via WebSocket request: {result.get('snapshot_path')}",
+                                "WS_HANDLER",
+                            )
+                        elif result.get("error_kind") == "disabled_in_transition":
+                            log_event(
+                                "save_nodes_export_cache refused (S02 transition): publication is "
+                                "owned by the coherence refresh authority",
                                 "WS_HANDLER",
                             )
                         else:
@@ -9260,15 +9269,100 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600) -> None:
 #   slice_labels=f9-f12-handlers,ra-reconcile,nexus-core-v1,ra-logging,ra-carto-jobs,core-v1-keep,
 #   kind=ast,
 # ]
+def _manifest_base_usable(client) -> bool:
+    """S02 §8: whether a usable manifest base snapshot exists.
+
+    The skip toggle may suppress optional CARTO preflight freshness ONLY
+    when this is True.  Any lineage fault answers False (refresh required).
+    """
+    try:
+        from .coherence.schema import read_manifest
+        from .coherence.snapshot_store import load_manifest_base_envelope
+
+        paths = client._coherence_paths()
+        manifest = read_manifest(paths, required=False)
+        if manifest is None or manifest.base_snapshot_path is None:
+            return False
+        load_manifest_base_envelope(paths, manifest)
+        return True
+    except Exception:  # noqa: BLE001 - any lineage fault means refresh required
+        return False
+
+
+def _select_manifest_linked_snapshot(client, *, freshness_disposition: str) -> dict[str, Any]:
+    """Select the manifest-linked snapshot lineage for a governed launch.
+
+    S02 §13.1: reads the current manifest, materializes its base + active
+    journal to head, and returns the explicit snapshot path + epoch +
+    watermark + cache map.  When the active journal tail must be folded into
+    a file basis for the worker, a manifest-linked ``job_basis`` snapshot is
+    materialized (never a manifest base; never advances epoch/floor/head).
+    Newest-timestamp selection is never consulted.
+    """
+    from .coherence.schema import read_manifest
+    from .coherence.snapshot_store import (
+        materialize_current_payload,
+        new_snapshot_candidate_path,
+        write_snapshot_candidate,
+    )
+
+    paths = client._coherence_paths()
+    manifest = read_manifest(paths, required=True)
+    assert manifest is not None
+    if manifest.base_snapshot_path is None:
+        raise RuntimeError(
+            "No manifest base snapshot exists; run a cache refresh first."
+        )
+    view = materialize_current_payload(paths, manifest)
+    snapshot_path = view.base_snapshot_path
+    if view.adopted_sequence > view.incorporated_through_seq:
+        snapshot_path = write_snapshot_candidate(
+            new_snapshot_candidate_path(client._get_nodes_export_snapshot_dir()),
+            view.payload,
+            account_scope_id=manifest.account_scope_id,
+            epoch_number=manifest.epoch_number,
+            epoch_id=manifest.epoch_id,
+            incorporated_through_seq=view.adopted_sequence,
+            publication_kind="job_basis",
+        )
+    # The selected lineage is the exact basis consumed by preparation and
+    # handed to the worker, including the skipped-freshness path.
+    client._nodes_export_cache = view.payload
+    client._nodes_export_cache_timestamp = view.snapshot_timestamp
+    client._nodes_export_dirty_ids.clear()
+    cache_by_id = {
+        str(node["id"]): node
+        for node in view.payload.get("nodes", [])
+        if isinstance(node, dict) and node.get("id")
+    }
+    if not cache_by_id:
+        raise RuntimeError("The manifest base snapshot contains no usable nodes.")
+    usable = load_usable_nodes_export_snapshot(snapshot_path)
+    return {
+        **usable,
+        "cache_by_id": cache_by_id,
+        "freshness_disposition": freshness_disposition,
+        "snapshot_lineage": usable.get("snapshot_lineage"),
+    }
+
+
 async def _carto_select_snapshot(
     *,
     reason: str,
     source: str,
     disposition_when_performed: str = "performed",
 ) -> dict[str, Any]:
-    """Force/skip only freshness, then select one explicit usable snapshot."""
+    """Force/skip only freshness, then select the manifest-linked snapshot.
+
+    S02 (§13.1): selection is manifest-based.  The skip toggle may suppress
+    the optional CARTO preflight freshness ONLY when a usable manifest base
+    already exists; a skipped preflight still selects manifest lineage,
+    never newest-by-timestamp.
+    """
     client = get_client()
-    skipped = _cache_refresh_should_skip()
+    skipped = False
+    if _cache_refresh_should_skip():
+        skipped = _manifest_base_usable(client)
     if not skipped:
         result = await _request_nodes_export_cache_refresh_async(
             reason=reason, source=source, refresh_kind="carto_preflight"
@@ -9276,27 +9370,10 @@ async def _carto_select_snapshot(
         if not isinstance(result, dict) or not result.get("success"):
             raise RuntimeError(f"/nodes-export freshness request failed: {result!r}")
         await _await_nodes_export_cache_quiescent(reason)
-    snapshot_path = client._find_latest_nodes_export_snapshot_path()
-    if not snapshot_path:
-        raise RuntimeError("No usable /nodes-export snapshot exists; refresh the cache and retry.")
-    usable = load_usable_nodes_export_snapshot(snapshot_path)
-    # The selected snapshot is the exact basis consumed by preparation and
-    # handed to the worker, including the skipped-freshness path.
-    client._nodes_export_cache = usable["payload"]["nodes_export"]
-    client._nodes_export_cache_timestamp = usable["payload"].get("snapshot_timestamp")
-    client._nodes_export_dirty_ids.clear()
-    cache_by_id = {
-        str(node["id"]): node
-        for node in usable["nodes"]
-        if isinstance(node, dict) and node.get("id")
-    }
-    if not cache_by_id:
-        raise RuntimeError("The selected /nodes-export snapshot contains no usable nodes.")
-    return {
-        **usable,
-        "cache_by_id": cache_by_id,
-        "freshness_disposition": "skipped" if skipped else disposition_when_performed,
-    }
+    return _select_manifest_linked_snapshot(
+        client,
+        freshness_disposition="skipped" if skipped else disposition_when_performed,
+    )
 
 
 def _carto_account_scope_and_env() -> tuple[str, dict[str, str]]:
@@ -13352,9 +13429,11 @@ async def _node_export_impl(
 async def _system_cache_refresh_impl() -> dict:
     """Explicitly refresh the cached /nodes-export snapshot.
 
-    This is primarily useful after large out-of-band edits in Workflowy
-    desktop, or when you want to be certain the cache reflects the latest
-    ETHER state before running NEXUS or UUID Navigator operations.
+    S02: this is a REQUIRED full-refresh request — it routes through the
+    account-scoped coherence refresh authority (kind ``system``), waits for
+    the authoritative epoch result, and ignores the cache-refresh skip
+    toggle unconditionally.  The result carries the legacy success/count
+    fields plus additive coherence metadata (epoch, watermark, dedupe).
     """
     client = get_client()
 
@@ -13362,7 +13441,7 @@ async def _system_cache_refresh_impl() -> dict:
         await _rate_limiter.acquire()
 
     try:
-        result = await client.refresh_nodes_export_cache()
+        result = await client.refresh_nodes_export_cache(refresh_kind="system")
         if _rate_limiter:
             _rate_limiter.on_success()
         return result

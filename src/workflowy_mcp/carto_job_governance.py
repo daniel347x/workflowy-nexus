@@ -3501,18 +3501,47 @@ async def admit_carto_job(**kwargs: Any) -> dict[str, Any]:
         raise primary.with_traceback(primary.__traceback__) from None
 
 
-def load_usable_nodes_export_snapshot(path: str | os.PathLike[str]) -> dict[str, Any]:
-    """Load one launcher-selected snapshot or fail before mutation/spawn."""
+def load_usable_nodes_export_snapshot(
+    path: str | os.PathLike[str],
+    *,
+    expected_lineage: Mapping[str, Any] | None = None,
+    allow_legacy: bool = False,
+) -> dict[str, Any]:
+    """Load one launcher-selected snapshot or fail before mutation/spawn.
 
-    snapshot_path = Path(path)
-    payload = _read_json(snapshot_path)
-    nodes_export = payload.get("nodes_export")
-    if not isinstance(nodes_export, Mapping):
-        raise ValueError(f"Snapshot '{snapshot_path}' is missing a usable nodes_export object.")
-    nodes = nodes_export.get("nodes") if isinstance(nodes_export, Mapping) else None
+    S02 §13.2: S02 lineage wrappers are strictly validated and their lineage
+    metadata is returned under ``snapshot_lineage``.  Legacy lineage-less
+    wrappers are accepted ONLY with ``allow_legacy=True`` (the one-time
+    coherence bootstrap path); every governed worker/job load must carry
+    lineage.  When ``expected_lineage`` is supplied, the wrapper's
+    account/epoch/watermark must match it exactly.
+    """
+
+    from .coherence.snapshot_store import read_snapshot_envelope, validate_snapshot_lineage
+
+    envelope = read_snapshot_envelope(path, allow_legacy=allow_legacy)
+    if expected_lineage is not None:
+        validate_snapshot_lineage(
+            envelope,
+            account_scope_id=str(expected_lineage.get("account_scope_id") or ""),
+            epoch_number=expected_lineage.get("epoch_number"),
+            epoch_id=expected_lineage.get("epoch_id"),
+            incorporated_through_seq=expected_lineage.get("incorporated_through_seq"),
+        )
+    nodes = envelope.nodes_export.get("nodes", [])
     if not isinstance(nodes, list):
-        raise ValueError(f"Snapshot '{snapshot_path}' has no usable nodes list.")
-    return {"snapshot_path": str(snapshot_path), "payload": payload, "nodes": nodes}
+        raise ValueError(f"Snapshot '{path}' has no usable nodes list.")
+    result: dict[str, Any] = {
+        "snapshot_path": envelope.path,
+        "payload": {
+            "snapshot_timestamp": envelope.snapshot_timestamp,
+            "nodes_export": envelope.nodes_export,
+        },
+        "nodes": nodes,
+    }
+    if not envelope.legacy:
+        result["snapshot_lineage"] = envelope.lineage_dict()
+    return result
 
 
 def _merge_job_identity(job_file: Path, updates: Mapping[str, Any]) -> None:
@@ -3996,6 +4025,9 @@ async def launch_carto_refresh_job(
         "cache_refresh_required": True,
         "freshness_disposition": freshness_disposition,
         "snapshot_path": str(inherited_snapshot_path) if inherited_snapshot_path else None,
+        # S02 §13: the manifest lineage of the selected snapshot, recorded so
+        # the detached worker validates the exact lineage it loads.
+        "snapshot_lineage": None,
         "preparation_input_digest": str(preparation_input_digest or ""),
         "source_regime": source_regime,
         "progress": {
@@ -4045,6 +4077,7 @@ async def launch_carto_refresh_job(
             footprint = validate_footprint(footprint_factory(selection))
             job_payload["freshness_disposition"] = selection["freshness_disposition"]
             job_payload["snapshot_path"] = selection["snapshot_path"]
+            job_payload["snapshot_lineage"] = selection.get("snapshot_lineage")
             admission = await admit_carto_job(
                 job_file=job_file,
                 job_payload=job_payload,
@@ -4143,6 +4176,7 @@ async def launch_carto_refresh_job(
                     {
                         "freshness_disposition": selection["freshness_disposition"],
                         "snapshot_path": selection["snapshot_path"],
+                        "snapshot_lineage": selection.get("snapshot_lineage"),
                     },
                 )
                 prepared_payload = dict(frozen_payload or {})

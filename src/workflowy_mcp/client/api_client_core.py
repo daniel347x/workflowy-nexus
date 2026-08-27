@@ -428,48 +428,50 @@ class WorkFlowyClientCore:
     #   kind=ast,
     # ]
     def _load_nodes_export_cache_from_disk(self) -> bool:
-        """Attempt to warm-start /nodes-export cache from the newest snapshot on disk.
+        """Manifest-aware warm start (S02 §10.2/§10.3).
 
-        Returns True on success, False if no suitable snapshot was found or if
-        loading failed. Errors are logged but never raised.
+        Once a coherence manifest exists, ONLY its referenced base (plus the
+        active journal tail) may warm-start this process — never a
+        newest-timestamp file.  When no manifest exists, the one-time §10.1
+        bootstrap adopts the newest USABLE legacy wrapper (or initializes a
+        bootstrap manifest).  Malformed/mismatched lineage is recorded
+        distinctly in ``_nodes_export_lineage_error`` and returns False —
+        never a silent timestamp fallback.
         """
-        snapshot_dir = self._get_nodes_export_snapshot_dir()
         try:
-            candidates = [
-                os.path.join(snapshot_dir, name)
-                for name in os.listdir(snapshot_dir)
-                if name.endswith("_nodes_export_snapshot.json")
-            ]
-        except FileNotFoundError:
+            paths = self._coherence_paths()
+        except Exception as exc:  # noqa: BLE001 - no credentials/config in test doubles
+            self._log_debug(f"Warm start: coherence paths unavailable: {exc}")
             return False
-        except Exception as exc:  # pragma: no cover - defensive logging only
-            self._log_debug(f"Failed to list nodes_export_cache snapshots: {exc}")
-            return False
-
-        if not candidates:
-            return False
-
-        # Newest snapshot is lexicographically maximal thanks to timestamp prefix.
-        latest_path = sorted(candidates)[-1]
         try:
-            with open(latest_path, encoding="utf-8") as f:
-                payload = json.load(f)
-        except Exception as exc:  # noqa: BLE001
-            self._log_debug(f"Failed to load nodes_export_cache snapshot {latest_path}: {exc}")
-            return False
+            from ..coherence.refresh_authority import bootstrap_coherence_from_legacy
+            from ..coherence.schema import read_manifest
+            from ..coherence.snapshot_store import materialize_current_payload
 
-        nodes_export = payload.get("nodes_export")
-        if not isinstance(nodes_export, dict):
+            manifest = read_manifest(paths, required=False)
+            if manifest is None:
+                manifest = bootstrap_coherence_from_legacy(
+                    paths, snapshot_dir=self._get_nodes_export_snapshot_dir()
+                )
+            if manifest.base_snapshot_path is None:
+                # Bootstrap state: no base — ordinary cache-missing.
+                return False
+            view = materialize_current_payload(paths, manifest)
+        except Exception as exc:  # noqa: BLE001 - recorded distinctly, never raised
+            self._nodes_export_lineage_error = f"{type(exc).__name__}: {exc}"
             self._log_debug(
-                f"nodes_export_cache snapshot {latest_path} missing 'nodes_export' dict; ignoring"
+                f"Warm start: coherence lineage fault (no timestamp fallback): {exc}"
             )
             return False
 
-        self._nodes_export_cache = nodes_export
-        self._nodes_export_cache_timestamp = payload.get("snapshot_timestamp")
-        # Start with a clean dirty set; callers may mark regions dirty as needed.
+        self._nodes_export_cache = view.payload
+        self._nodes_export_cache_timestamp = view.snapshot_timestamp
         self._nodes_export_dirty_ids.clear()
-        self._log_debug(f"Loaded /nodes-export cache snapshot from {latest_path}")
+        self._nodes_export_lineage_error = None
+        self._log_debug(
+            f"Loaded /nodes-export cache from manifest base {view.base_snapshot_path} "
+            f"(epoch {view.epoch_number}, adopted seq {view.adopted_sequence})"
+        )
         return True
 
     # @beacon[
@@ -488,6 +490,36 @@ class WorkFlowyClientCore:
         Keeps at least the newest `max_keep` snapshots and only deletes files
         older than `min_age_seconds`. Failures are logged but never raised.
         """
+        try:
+            self._gc_nodes_export_snapshots_diagnostic(
+                max_keep=max_keep, min_age_seconds=min_age_seconds
+            )
+        except Exception as exc:  # noqa: BLE001 - best-effort, never raised
+            self._log_debug(f"_gc_nodes_export_snapshots failed: {exc}")
+
+    def _gc_nodes_export_snapshots_diagnostic(
+        self,
+        max_keep: int = 3,
+        min_age_seconds: int = 3600,
+    ) -> dict[str, Any]:
+        """Manifest-aware snapshot GC with a diagnostic return (S02 §11.2).
+
+        Protected (never deleted, regardless of age): every account
+        manifest's referenced active base, any candidate named by an active
+        refresh-publication claim, and any snapshot named by an active CARTO
+        job.  A malformed/unreadable manifest or claim aborts the sweep
+        conservatively (nothing is deleted).  Unreferenced candidates remain
+        subject to the ordinary max-count/min-age rules.  GC never edits
+        manifests, journals, claims, or external dirt.
+        """
+        result: dict[str, Any] = {
+            "deleted": [],
+            "protected": [],
+            "kept_recent": [],
+            "skipped_young": [],
+            "aborted": False,
+            "errors": [],
+        }
         snapshot_dir = self._get_nodes_export_snapshot_dir()
         try:
             names = [
@@ -496,33 +528,58 @@ class WorkFlowyClientCore:
                 if name.endswith("_nodes_export_snapshot.json")
             ]
         except FileNotFoundError:
-            return
+            return result
 
         if len(names) <= max_keep:
-            return
+            result["kept_recent"] = sorted(names)
+            return result
 
         names.sort()
-        protected: set[str] = set(names[-max_keep:])
-        now_ts = datetime.now().timestamp()
+        recent: set[str] = set(names[-max_keep:])
 
+        # Manifest-aware protected set (all accounts under this jobs root).
+        try:
+            from ..coherence.snapshot_store import (
+                collect_protected_snapshot_paths,
+                normalize_snapshot_path,
+            )
+
+            protected_paths, gc_diag = collect_protected_snapshot_paths(
+                self._write_governor.paths.jobs_root
+            )
+            if gc_diag.get("abort"):
+                result["aborted"] = True
+                result["errors"] = list(gc_diag.get("errors") or [])
+                return result
+        except Exception as exc:  # noqa: BLE001 - conservative no-delete
+            result["aborted"] = True
+            result["errors"].append(f"protected-set computation failed: {exc}")
+            return result
+
+        now_ts = datetime.now().timestamp()
         for name in names:
-            if name in protected:
-                continue
             path = os.path.join(snapshot_dir, name)
+            if name in recent:
+                result["kept_recent"].append(name)
+                continue
+            if normalize_snapshot_path(path) in protected_paths:
+                result["protected"].append(name)
+                continue
             try:
                 st = os.stat(path)
             except FileNotFoundError:
                 continue
-
             age = now_ts - st.st_mtime
             if age < min_age_seconds:
+                result["skipped_young"].append(name)
                 continue
-
             try:
                 os.remove(path)
+                result["deleted"].append(name)
             except OSError:
                 # Best-effort only; the OS may refuse to delete open files.
                 continue
+        return result
 
     @staticmethod
     def _segment_whitelisted_markup(text: str) -> list[dict[str, str]]:
@@ -1574,11 +1631,14 @@ class WorkFlowyClientCore:
     # ]
     @contextmanager
     def _nodes_export_snapshot_lock(self, *, stale_seconds: float = 30.0):
-        """Cross-process advisory lock for snapshot patch-writes.
+        """Cross-process advisory lock for snapshot patch-writes (S02-retired).
 
-        Yields True when the lock was acquired (or taken over from a stale
-        holder), False when locking could not be established but the caller
-        should proceed anyway (fail-open). Always releases a lock it created.
+        DEPRECATED / FAIL-CLOSED (S02 §12.2, H3-d): the transitional bridge
+        (``patch_nodes_export_snapshot_on_disk``) now serializes through the
+        coherence epoch-publication claim, and BOTH legacy proceed-unlocked
+        branches (timeout / lock error) are excised — acquisition trouble now
+        raises rather than ever running lock-free.  No production caller
+        remains; the symbol stays only so misuse fails loudly.
         """
         import time as _time
 
@@ -1606,19 +1666,22 @@ class WorkFlowyClientCore:
                         continue
                 except FileNotFoundError:
                     continue  # holder released between our open and stat; retry
-                except Exception:  # noqa: BLE001
-                    break  # stat failure: fail-open, proceed unlocked
+                except Exception as exc:  # noqa: BLE001
+                    raise RuntimeError(
+                        "_nodes_export_snapshot_lock: stat failed; refusing to "
+                        f"proceed unlocked (S02 fail-closed): {exc}"
+                    ) from exc
                 if _time.monotonic() >= deadline:
-                    # Live holder outlasted our patience: fail-open rather than
-                    # block the user. Worst case is the pre-lock race window.
-                    self._log_debug(
-                        "_nodes_export_snapshot_lock: timed out waiting for lock; proceeding unlocked"
-                    )
-                    break
+                    raise RuntimeError(
+                        "_nodes_export_snapshot_lock: timed out waiting for the lock; "
+                        "refusing to proceed unlocked (S02 fail-closed)"
+                    ) from None
                 _time.sleep(0.1)
             except Exception as exc:  # noqa: BLE001
-                self._log_debug(f"_nodes_export_snapshot_lock: lock error {exc}; proceeding unlocked")
-                break
+                raise RuntimeError(
+                    "_nodes_export_snapshot_lock: lock error; refusing to proceed "
+                    f"unlocked (S02 fail-closed): {exc}"
+                ) from exc
         try:
             yield acquired
         finally:
@@ -1635,7 +1698,14 @@ class WorkFlowyClientCore:
     #   comment=Return the path to the newest on-disk /nodes-export snapshot (lexicographically maximal, which equals chronological by the timestamp+pid filename scheme), or None when none exist. Shared discovery used by both warm-start loading and the patch-latest critical section.,
     # ]
     def _find_latest_nodes_export_snapshot_path(self) -> str | None:
-        """Return the newest snapshot path on disk, or None."""
+        """Return the newest snapshot path on disk, or None.
+
+        S02 (H4-b): pure read-only timestamp discovery with ZERO production
+        callers — newest-timestamp selection can never become authoritative
+        again.  The one-time no-manifest bootstrap uses the coherence-owned
+        equivalent (``snapshot_store.select_legacy_bootstrap_candidate``);
+        warm start, CARTO selection, and patching are all manifest-based.
+        """
         snapshot_dir = self._get_nodes_export_snapshot_dir()
         try:
             candidates = [
@@ -1663,108 +1733,62 @@ class WorkFlowyClientCore:
         self,
         patches: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        """Merge-safe patch of the newest on-disk /nodes-export snapshot.
+        """Transitional mini epoch publication for narrow patches (S02 §12).
+
+        The legacy lineage-blind patcher is gone.  This bridge acquires the
+        same epoch-publication claim as a full refresh (``compat_patch``
+        kind, never deduped), materializes the active manifest base PLUS the
+        journal through the captured head, applies the validated narrow
+        name/note patches all-or-none through the S01 effect reducer, and
+        publishes the result as epoch E+1 — clearing NO barrier or
+        external-dirt generations.  Fail-closed: any failure returns a
+        structured ``refresh_required`` result so the still-active transition
+        terminal-refresh healer repairs lineage.
 
         ``patches`` is a list of ``{"id": <uuid>, "note"?: str, "name"?: str}``
-        dicts. The critical section (under a cross-process lock) is:
-
-          1. Find + load the NEWEST snapshot currently on disk (NOT this
-             process's possibly-older in-memory cache). This is the key
-             correctness property: a concurrent full /nodes-export refresh
-             from another tab/process that just landed is preserved — we patch
-             on top of it rather than overwriting it with stale global state.
-          2. Apply the narrow per-node field patches to that latest snapshot.
-          3. Write a NEW timestamped snapshot atomically (existing
-             microsecond+pid+os.replace scheme — already collision-safe).
-          4. Adopt the patched-latest snapshot as this process's in-memory
-             cache so subsequent in-process reads are consistent.
-
-        Fail-open and best-effort: returns ``{"success": False, ...}`` on any
-        problem rather than raising; callers treat a failure as "the detached
-        worker / sibling may read a slightly stale note" (the underlying file
-        + Workflowy note are already correct regardless).
-
-        Does NOT call the Workflowy API.
+        dicts.  Does NOT call the Workflowy API.
         """
         if not patches:
             return {"success": True, "patched": 0, "note": "no patches"}
 
         try:
-            with self._nodes_export_snapshot_lock() as _locked:
-                # 1) Load the newest snapshot fresh from disk (inside the lock).
-                latest_path = self._find_latest_nodes_export_snapshot_path()
-                snapshot_obj: dict[str, Any] | None = None
-                if latest_path is not None:
-                    try:
-                        with open(latest_path, encoding="utf-8") as f:
-                            payload = json.load(f)
-                        ne = payload.get("nodes_export")
-                        if isinstance(ne, dict):
-                            snapshot_obj = ne
-                    except Exception as exc:  # noqa: BLE001
-                        self._log_debug(
-                            f"patch_nodes_export_snapshot_on_disk: failed to load latest {latest_path}: {exc}"
-                        )
+            from ..coherence.refresh_authority import run_compat_patch
 
-                # Fallback: if no disk snapshot is loadable, use the in-memory
-                # cache (degrades to the prior behavior, but still merge-attempts).
-                if snapshot_obj is None:
-                    snapshot_obj = self._nodes_export_cache
-                if not isinstance(snapshot_obj, dict):
-                    return {
-                        "success": False,
-                        "error": "no loadable /nodes-export snapshot to patch",
-                    }
+            outcome = await run_compat_patch(
+                paths=self._coherence_paths(),
+                patches=patches,
+                snapshot_dir=self._get_nodes_export_snapshot_dir(),
+            )
+        except Exception as exc:  # noqa: BLE001 - structured refresh_required
+            self._log_debug(f"patch_nodes_export_snapshot_on_disk bridge failed: {exc}")
+            return {
+                "success": False,
+                "error": str(exc),
+                "error_kind": "compat_patch_failed",
+                "refresh_required": True,
+            }
 
-                nodes = snapshot_obj.get("nodes") or []
-                by_id = {str(n.get("id")): n for n in nodes if n.get("id")}
-
-                # 2) Apply patches.
-                patched_ids: list[str] = []
-                missing_ids: list[str] = []
-                for p in patches:
-                    if not isinstance(p, dict):
-                        continue
-                    pid = p.get("id")
-                    if not pid:
-                        continue
-                    pid = str(pid)
-                    tgt = by_id.get(pid)
-                    if tgt is None:
-                        missing_ids.append(pid)
-                        continue
-                    if "note" in p:
-                        nv = self._dewhiten_text(str(p["note"]))
-                        tgt["note"] = nv
-                        if "no" in tgt:
-                            tgt["no"] = nv
-                    if "name" in p:
-                        nm = self._dewhiten_text(str(p["name"]))
-                        tgt["name"] = nm
-                        if "nm" in tgt:
-                            tgt["nm"] = nm
-                    patched_ids.append(pid)
-
-                # 3) Adopt as in-memory cache, then 4) write atomically.
-                self._nodes_export_cache = snapshot_obj
-                self._nodes_export_cache_timestamp = datetime.now().isoformat()
-                # Patched nodes are now clean in this process's view.
-                for pid in patched_ids:
-                    self._nodes_export_dirty_ids.discard(pid)
-                snapshot_path = self._save_nodes_export_cache_to_disk()
-
-                return {
-                    "success": True,
-                    "patched": len(patched_ids),
-                    "patched_ids": patched_ids,
-                    "missing_ids": missing_ids,
-                    "locked": bool(_locked),
-                    "loaded_latest": latest_path,
-                    "snapshot_path": snapshot_path,
-                }
-        except Exception as exc:  # noqa: BLE001
-            self._log_debug(f"patch_nodes_export_snapshot_on_disk failed: {exc}")
-            return {"success": False, "error": str(exc)}
+        # Adopt the fully materialized new lineage locally (H3-f).
+        self._nodes_export_cache = outcome.nodes_export
+        self._nodes_export_cache_timestamp = (
+            outcome.snapshot_timestamp or datetime.now().isoformat()
+        )
+        details = dict(outcome.details or {})
+        for patched_id in details.get("patched_ids", []):
+            self._nodes_export_dirty_ids.discard(patched_id)
+        return {
+            "success": True,
+            "patched": details.get("patched", 0),
+            "patched_ids": details.get("patched_ids", []),
+            "missing_ids": details.get("missing_ids", []),
+            "locked": True,
+            "loaded_latest": details.get("loaded_latest"),
+            "snapshot_path": details.get("snapshot_path"),
+            "epoch_number": outcome.epoch_number,
+            "epoch_id": outcome.epoch_id,
+            "incorporated_through_seq": outcome.incorporated_through_seq,
+            "journal_head_seq": outcome.journal_head_seq,
+        }
 
     def _normalize_node_for_nodes_export_cache(self, node_dict: dict[str, Any]) -> dict[str, Any]:
         """Normalize a node dict for insertion into the /nodes-export cache.

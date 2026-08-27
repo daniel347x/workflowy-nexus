@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 from functools import wraps
 from pathlib import Path
@@ -65,14 +64,14 @@ def _snapshot_dir(tmp_path: Path) -> Path:
 
 
 async def _refresh(paths, tmp_path, payload=None, **overrides):
-    kwargs = dict(
-        paths=paths,
-        fetch=s02_fetch(payload or s02_make_export([s02_node("a")])),
-        settle_seconds=0,
-        snapshot_dir=_snapshot_dir(tmp_path),
-        sleep=RecordedSleep(),
-        poll_seconds=0.02,
-    )
+    kwargs = {
+        "paths": paths,
+        "fetch": s02_fetch(payload or s02_make_export([s02_node("a")])),
+        "settle_seconds": 0,
+        "snapshot_dir": _snapshot_dir(tmp_path),
+        "sleep": RecordedSleep(),
+        "poll_seconds": 0.02,
+    }
     kwargs.update(overrides)
     return await run_full_refresh(**kwargs)
 
@@ -249,7 +248,7 @@ async def test_orphan_recovered_before_epoch_crossing(tmp_path):
 @async_test
 async def test_stale_basis_epoch_cannot_publish(tmp_path):
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
-    outcome = await _refresh(paths, tmp_path)
+    await _refresh(paths, tmp_path)
     manifest = read_manifest(paths, required=True)
     claim = read_refresh_claim(paths)
     assert claim is not None and claim.status == "completed"

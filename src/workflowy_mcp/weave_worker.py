@@ -484,6 +484,25 @@ async def main():
 
             snapshot_path = str((carto_boot_job or {}).get("snapshot_path") or "")
             usable = load_usable_nodes_export_snapshot(snapshot_path)
+            # S02 §13.3: verify the launcher-selected snapshot's manifest
+            # lineage against the job record BEFORE any cache population or
+            # mutation work.  A mismatch fails here, never mid-mutation.
+            expected_lineage = (carto_boot_job or {}).get("snapshot_lineage")
+            if not isinstance(expected_lineage, dict) or not expected_lineage:
+                raise RuntimeError(
+                    "governed job lacks manifest-linked snapshot lineage metadata"
+                )
+            expected_lineage = {
+                **expected_lineage,
+                "account_scope_id": str(
+                    (carto_boot_job or {}).get("account_scope_id")
+                    or expected_lineage.get("account_scope_id")
+                    or ""
+                ),
+            }
+            load_usable_nodes_export_snapshot(
+                snapshot_path, expected_lineage=expected_lineage
+            )
             client._nodes_export_cache = usable["payload"]["nodes_export"]
             client._nodes_export_cache_timestamp = usable["payload"].get("snapshot_timestamp")
             client._nodes_export_dirty_ids.clear()

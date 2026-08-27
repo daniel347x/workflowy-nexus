@@ -30,8 +30,16 @@ def _cache() -> dict[str, dict]:
 
 
 def _snapshot(path: Path) -> dict:
+    # S02: governed snapshots carry the v1 lineage wrapper (legacy wrappers
+    # are bootstrap-only and no longer accepted at this seam).
     payload = {
+        "snapshot_schema_version": 1,
         "snapshot_timestamp": gov.utc_now_iso(),
+        "account_scope_id": ACCOUNT,
+        "epoch_number": 0,
+        "epoch_id": "e" * 32,
+        "incorporated_through_seq": 0,
+        "publication_kind": "full_refresh",
         "nodes_export": {"nodes": list(_cache().values())},
     }
     gov.atomic_write_json(path, payload)
