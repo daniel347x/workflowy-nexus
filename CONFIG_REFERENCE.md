@@ -66,6 +66,7 @@ These fields are only consumed by `glimpse_deploy_trampoline.py`. **Most users s
 |---|---|---|---|
 | `websocketReconnectDelayMs` | int | `3000` | How long the Chrome extension waits before reconnecting after a dropped WebSocket connection. |
 | `cartoJobsPollIntervalMs` | int | `1000` | How often the Chrome extension polls the MCP server for CARTO job status updates. |
+| `refreshSettleSeconds` | float | `2.0` | Mutation-coherence (S02): the best-effort settle delay between a refresh's lineage-cut capture and its `/nodes-export` request, giving Workflowy's server a moment to persist just-committed GUI edits so the export actually contains the edits the refresh will clear. The cut is captured FIRST, so anything arriving during the delay is never lost — it simply survives to the next refresh. When manually clicking Refresh right after making GUI edits, wait a few seconds for the edits to reach Workflowy's servers first; this built-in delay is belt-and-suspenders, not a proof. |
 
 ### `retention`
 
