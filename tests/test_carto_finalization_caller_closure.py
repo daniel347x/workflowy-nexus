@@ -262,11 +262,6 @@ DELETION_CALLSITE_REGISTRY = {
         "_source_path_override",
     ): ("temporary_source_file", 1),
     (
-        "workflowy_mcp.weave_worker:main",
-        "attribute.unlink",
-        "pid_file",
-    ): ("auxiliary_pid_file", 1),
-    (
         "workflowy_mcp.client.api_client_core:WorkFlowyClientCore._gc_nodes_export_snapshots_diagnostic",
         "os.remove",
         "path",

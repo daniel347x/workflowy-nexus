@@ -45,20 +45,12 @@ def _run_file_refresh(
         assert node_id in (None, "FILE")
         return {"nodes": [dict(file_node)]}
 
-    async def fake_collect_notes_salvage_context_for_file(_self, **_kwargs):
-        return None
-
     async def fake_reconcile_tree(**kwargs):
         observed["source_json"] = kwargs["source_json"]
         observed["dry_run"] = kwargs["dry_run"]
         return {"success": True, "planned": True, "dry_run": kwargs["dry_run"]}
 
     monkeypatch.setattr(api_client_nexus, "export_nodes_impl", fake_export_nodes_impl)
-    monkeypatch.setattr(
-        WorkFlowyClientNexus,
-        "_collect_notes_salvage_context_for_file",
-        fake_collect_notes_salvage_context_for_file,
-    )
     monkeypatch.setattr(
         WorkFlowyClientNexus,
         "_mark_nodes_export_dirty",

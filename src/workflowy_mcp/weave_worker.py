@@ -1,24 +1,19 @@
 #!/usr/bin/env python3
 """
-NEXUS WEAVE Worker - Detached background process for WEAVE operations.
+CARTO Worker - Detached background process for governed Cartographer jobs.
 
 This runs independently of the MCP server and survives MCP restarts.
-Progress is tracked via .weave_journal.json and .weave.pid files.
+Progress is tracked via the CARTO job JSON (status/progress fields).
 
-Supports two modes:
-  1. ENCHANTED mode (PHANTOM GEMSTONE NEXUS): Uses nexus_tag to find enchanted_terrain.json
-  2. DIRECT mode (SCRY & WEAVE): Uses explicit json_file path
+Supports two governed modes:
+  1. CARTO_REFRESH mode: Cartographer F12 refresh (file/folder) from a CARTO job JSON
+  2. MARKDOWN_GENERATE mode: F12+3 detached Markdown pipeline from a CARTO job JSON
 
 Usage:
-    # ENCHANTED mode
-    python weave_worker.py --mode enchanted --nexus-tag <tag> --dry-run <true|false>
+    python weave_worker.py --mode carto_refresh --carto-job-file <path>
+    python weave_worker.py --mode markdown_generate --carto-job-file <path>
 
-    # DIRECT mode
-    python weave_worker.py --mode direct --json-file <path> [--parent-id <uuid>] [--import-policy strict] --dry-run <true|false>
-
-Files created/updated:
-    .weave.pid                 # Worker PID (location depends on mode)
-    <file>.weave_journal.json  # Progress log (created by bulk_import_from_file)
+(Historical module filename retained: this is the governed CARTO worker.)
 """
 
 import argparse
@@ -42,10 +37,10 @@ from typing import Any
 _merge_write_carto_job_status = None  # populated lazily in main()
 
 
-# WORKER BOUNDARY PLAN:
-# This file currently serves two worlds: advanced detached WEAVE execution for
-# the gemstone pipeline, and detached CARTO_REFRESH execution for the installable
-# Cartographer/F12 experience. Preserve both behaviors, but split them cleanly.
+# WORKER BOUNDARY:
+# This file is the detached governed CARTO worker for the installable
+# Cartographer/F12 experience (CARTO_REFRESH + MARKDOWN_GENERATE job runners).
+# The retired detached WEAVE lab execution paths were removed in S06.
 # @beacon[
 #   id=wkv1@file-boundary,
 #   role=boundary split: weave_worker mixed detached carto-refresh core vs advanced weave lab,
@@ -310,33 +305,27 @@ async def main():
     #   show_span=false,
     # ]
 
-    parser = argparse.ArgumentParser(description="NEXUS WEAVE detached worker")
+    parser = argparse.ArgumentParser(description="Governed CARTO detached worker")
     parser.add_argument(
         "--mode",
         required=True,
-        choices=["enchanted", "direct", "carto_refresh", "markdown_generate"],
+        choices=["carto_refresh", "markdown_generate"],
         help=(
-            "ENCHANTED (nexus_tag-based), DIRECT (json_file-based), "
-            "CARTO_REFRESH (Cartographer F12 job JSON-based), or "
+            "CARTO_REFRESH (Cartographer F12 job JSON-based) or "
             "MARKDOWN_GENERATE (F12+3 detached pipeline, also CARTO job JSON-based)"
         ),
     )
-    parser.add_argument("--nexus-tag", help="NEXUS tag (for enchanted mode)")
-    parser.add_argument("--json-file", help="JSON file path (for direct mode)")
-    parser.add_argument("--parent-id", help="Parent UUID (for direct mode, optional)")
-    parser.add_argument("--dry-run", default="false", help="Dry run flag (true/false)")
-    parser.add_argument("--import-policy", default="strict", help="Import policy (for direct mode)")
     parser.add_argument(
         "--carto-job-file",
-        help="CARTO job JSON file (for carto_refresh and markdown_generate modes)",
+        required=True,
+        help="CARTO job JSON file (required for both governed modes)",
     )
 
     args = parser.parse_args()
 
     mode = args.mode
-    dry_run = args.dry_run.lower() in ("true", "1", "yes")
 
-    log_worker(f"Starting WEAVE worker in {mode.upper()} mode, dry_run={dry_run}")
+    log_worker(f"Starting CARTO worker in {mode.upper()} mode")
 
     # Determine paths
     script_dir = Path(__file__).parent.resolve()
@@ -351,9 +340,6 @@ async def main():
     carto_boot_job = None
     carto_heartbeat = None
     if mode in ("carto_refresh", "markdown_generate"):
-        if not args.carto_job_file:
-            log_worker("ERROR: --carto-job-file is required for governed CARTO modes")
-            sys.exit(1)
         try:
             with open(args.carto_job_file, encoding="utf-8") as handle:
                 carto_boot_job = json.load(handle)
@@ -419,16 +405,6 @@ async def main():
         log_worker(traceback.format_exc())
         sys.exit(1)
 
-    # Get nexus_runs base directory from environment (passed by launcher)
-    # This avoids path calculation issues when worker is deployed vs source location
-    nexus_runs_base = os.environ.get("NEXUS_RUNS_BASE")
-    if mode in ("enchanted", "direct") and not nexus_runs_base:
-        # NOTE: carto_refresh and markdown_generate modes do NOT need NEXUS_RUNS_BASE
-        # — they receive their root path via the CARTO job JSON file.
-        log_worker("ERROR: NEXUS_RUNS_BASE not set in environment")
-        log_worker("Launcher must pass the nexus_runs directory path via environment")
-        sys.exit(1)
-
     # Initialize client (loader precedence: explicit config path -> discovered file -> env/defaults)
     try:
         from workflowy_mcp.config import (
@@ -470,7 +446,7 @@ async def main():
     #   role=weave worker – refresh_nodes_export_cache,
     #   slice_labels=ra-workflowy-cache,
     #   kind=span,
-    #   comment=Async refresh_nodes_export_cache block in weave_worker main,
+    #   comment=S02/S03-A launcher-selected lineage adoption block in weave_worker main,
     # ]
     # Load the exact launcher-selected snapshot for governed CARTO workers.
     # They never self-refresh /nodes-export; skip means an existing usable
@@ -538,101 +514,16 @@ async def main():
                 log_worker(f"ERROR: snapshot-failure finalization failed: {final_exc}", "CARTO")
             await client.close()
             sys.exit(1)
-    # Non-CARTO WEAVE modes retain their historical independent cache bootstrap.
-    elif getattr(client, "_nodes_export_cache", None) is not None:
-        ts = getattr(client, "_nodes_export_cache_timestamp", None)
-        if ts:
-            log_worker(
-                "Using warm-started /nodes-export cache snapshot for WEAVE worker "
-                f"(timestamp={ts})"
-            )
-        else:
-            log_worker("Using warm-started /nodes-export cache snapshot for WEAVE worker")
-    else:
-        try:
-            log_worker("Refreshing /nodes-export cache for non-CARTO WEAVE worker…")
-            await client.refresh_nodes_export_cache()
-            log_worker("/nodes-export cache refresh complete for WEAVE worker")
-        except Exception as e:  # noqa: BLE001
-            log_worker(f"ERROR: refresh_nodes_export_cache failed in WEAVE worker: {e}")
-            import traceback
-
-            log_worker(traceback.format_exc())
-            sys.exit(1)
     # @beacon-close[
     #   id=weave-worker@refresh_nodes_export_cache,
     # ]
-
-    # Determine PID file location and validate inputs based on mode
-    pid_file = None
-
-    if mode == "enchanted":
-        if not args.nexus_tag:
-            log_worker("ERROR: --nexus-tag required for enchanted mode")
-            sys.exit(1)
-
-        nexus_tag = args.nexus_tag
-
-        # Search for timestamped directory (same logic as api_client._get_nexus_dir)
-        base_dir = Path(nexus_runs_base)
-        candidates = []
-        suffix = f"__{nexus_tag}"
-        for child in base_dir.iterdir():
-            if not child.is_dir():
-                continue
-            name = child.name
-            if name == nexus_tag or name.endswith(suffix):
-                candidates.append(child)
-
-        if not candidates:
-            log_worker(f"ERROR: NEXUS run directory not found for tag '{nexus_tag}'")
-            log_worker(f"Searched in: {base_dir}")
-            sys.exit(1)
-
-        # Pick lexicographically last (latest timestamped directory)
-        run_dir = sorted(candidates, key=lambda p: p.name)[-1]
-        log_worker(f"Resolved nexus_tag '{nexus_tag}' to: {run_dir.name}")
-
-        pid_file = run_dir / ".weave.pid"
-        log_worker(f"ENCHANTED mode: nexus_tag={nexus_tag}")
-
-    elif mode == "direct":  # direct mode
-        if not args.json_file:
-            log_worker("ERROR: --json-file required for direct mode")
-            sys.exit(1)
-
-        json_file = args.json_file
-        json_path = Path(json_file)
-
-        if not json_path.exists():
-            log_worker(f"ERROR: JSON file not found: {json_file}")
-            sys.exit(1)
-
-        # PID file goes in same directory as JSON file
-        pid_file = json_path.parent / ".weave.pid"
-        log_worker(f"DIRECT mode: json_file={json_file}, parent_id={args.parent_id}")
-    else:
-        # CARTO_REFRESH and MARKDOWN_GENERATE modes do not use a .weave.pid file;
-        # PID is tracked via the CARTO job JSON.
-        log_worker(f"{mode.upper()} mode: PID file will not be created (tracked via job JSON)")
-
-    # Write PID file for WEAVE modes only
-    if pid_file is not None:
-        try:
-            with open(pid_file, "w") as f:
-                f.write(str(os.getpid()))
-            log_worker(f"PID file written: {pid_file}")
-        except Exception as e:
-            log_worker(f"Failed to write PID file: {e}")
-            # Continue anyway - not critical
 
     # @beacon-close[
     #   id=wkv1@shared-bootstrap,
     # ]
     # CORE V1 KEEPER:
     # This branch is the detached Cartographer/F12 worker path and belongs in the
-    # installable core surface. It should remain available even if advanced WEAVE
-    # capabilities are removed from a simplified public release.
+    # installable core surface.
     # @beacon[
     #   id=wkv1@carto-refresh-core,
     #   role=core keeper: detached cartographer refresh job runner,
@@ -652,11 +543,6 @@ async def main():
 
     # CARTO_REFRESH mode: run Cartographer refresh via CARTO job JSON and exit
     if mode == "carto_refresh":
-        if not args.carto_job_file:
-            log_worker("ERROR: --carto-job-file required for carto_refresh mode")
-            await client.close()
-            sys.exit(1)
-
         job_path = Path(args.carto_job_file)
 
         if not job_path.exists():
@@ -1178,11 +1064,6 @@ async def main():
     # ]
     # MARKDOWN_GENERATE mode: run F12+3 8-phase pipeline via CARTO job JSON and exit
     if mode == "markdown_generate":
-        if not args.carto_job_file:
-            log_worker("ERROR: --carto-job-file required for markdown_generate mode")
-            await client.close()
-            sys.exit(1)
-
         job_path = Path(args.carto_job_file)
         if not job_path.exists():
             log_worker(f"ERROR: MARKDOWN_GENERATE job file not found: {job_path}")
@@ -1298,66 +1179,6 @@ async def main():
             sys.exit(exit_code)
     # @beacon-close[
     #   id=weave-worker@markdown-generate-job,
-    # ]
-
-    # LAB ONLY:
-    # The remaining detached ENCHANTED/DIRECT WEAVE execution path is part of the
-    # advanced NEXUS studio stack and should stay out of minimal Core v1 packaging.
-    # @beacon[
-    #   id=wkv1@detached-weave-lab,
-    #   role=lab-only: detached enchanted-direct weave worker path,
-    #   slice_labels=nexus-portability,nexus-lab-only,
-    #   kind=span,
-    #   show_span=false,
-    # ]
-
-    # Call the appropriate weave method
-    try:
-        if mode == "enchanted":
-            log_worker(f"Calling nexus_weave_enchanted for tag={nexus_tag}...")
-            result = await client.nexus_weave_enchanted(nexus_tag=nexus_tag, dry_run=dry_run)
-        else:  # direct mode
-            log_worker(f"Calling bulk_import_from_file for {json_file}...")
-            result = await client.bulk_import_from_file(
-                json_file=json_file,
-                parent_id=args.parent_id,
-                dry_run=dry_run,
-                import_policy=args.import_policy,
-            )
-
-        log_worker(
-            f"WEAVE completed successfully in {mode.upper()} mode: "
-            f"{result.get('nodes_created', 0)} created, "
-            f"{result.get('nodes_updated', 0)} updated, "
-            f"{result.get('nodes_deleted', 0)} deleted, "
-            f"{result.get('nodes_moved', 0)} moved"
-        )
-
-        # Clean up PID file on success
-        try:
-            if pid_file and pid_file.exists():
-                pid_file.unlink()
-            log_worker("PID file cleaned up")
-        except Exception:
-            pass
-
-        sys.exit(0)
-
-    except Exception as e:
-        log_worker(f"WEAVE failed with error: {e}")
-        import traceback
-
-        log_worker(traceback.format_exc())
-
-        # Leave PID file in place so status check can see the failure
-        # Journal will have the error details
-
-        sys.exit(1)
-    finally:
-        await client.close()
-
-    # @beacon-close[
-    #   id=wkv1@detached-weave-lab,
     # ]
 
 

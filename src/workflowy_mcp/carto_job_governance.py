@@ -3816,8 +3816,6 @@ async def _spawn_governed_worker(
             worker_mode,
             "--carto-job-file",
             str(job_file),
-            "--dry-run",
-            "false",
         ]
         process = popen_factory(
             cmd,

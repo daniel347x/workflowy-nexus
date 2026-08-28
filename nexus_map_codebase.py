@@ -86,7 +86,7 @@ def _warn_name(base: str) -> str:
 # @beacon[
 #   id=auto-beacon@EMOJI_FOLDER-1o5m,
 #   role=EMOJI_FOLDER — 📂 folder,
-#   slice_labels=ra-notes,ra-notes-salvage,
+#   slice_labels=ra-notes,
 #   kind=span,
 # ]
 EMOJI_FOLDER = "📂"
@@ -97,7 +97,7 @@ EMOJI_FOLDER = "📂"
 # @beacon[
 #   id=auto-beacon@EMOJI_FILE-0c0j,
 #   role=EMOJI_FILE — 📄 file,
-#   slice_labels=ra-notes,ra-notes-salvage,
+#   slice_labels=ra-notes,
 #   kind=span,
 # ]
 EMOJI_FILE = "📄"
@@ -108,7 +108,7 @@ EMOJI_FILE = "📄"
 # @beacon[
 #   id=auto-beacon@EMOJI_PYTHON-pp3q,
 #   role=EMOJI_PYTHON — 🐍 .py,
-#   slice_labels=ra-notes,ra-notes-salvage,
+#   slice_labels=ra-notes,
 #   kind=span,
 # ]
 EMOJI_PYTHON = "🐍"
@@ -119,7 +119,7 @@ EMOJI_PYTHON = "🐍"
 # @beacon[
 #   id=auto-beacon@EMOJI_MARKDOWN-nq2i,
 #   role=EMOJI_MARKDOWN — 📘 .md,
-#   slice_labels=ra-notes,ra-notes-salvage,
+#   slice_labels=ra-notes,
 #   kind=span,
 # ]
 EMOJI_MARKDOWN = "📘"
@@ -130,7 +130,7 @@ EMOJI_MARKDOWN = "📘"
 # @beacon[
 #   id=auto-beacon@EMOJI_SQL-1x3e,
 #   role=EMOJI_SQL — 🗄️ .sql,
-#   slice_labels=ra-notes,ra-notes-salvage,
+#   slice_labels=ra-notes,
 #   kind=span,
 # ]
 EMOJI_SQL = "🗄️"
@@ -141,7 +141,7 @@ EMOJI_SQL = "🗄️"
 # @beacon[
 #   id=auto-beacon@EMOJI_SHELL-n7l1,
 #   role=EMOJI_SHELL — 🐚 shell,
-#   slice_labels=ra-notes,ra-notes-salvage,
+#   slice_labels=ra-notes,
 #   kind=span,
 # ]
 EMOJI_SHELL = "🐚"
@@ -152,7 +152,7 @@ EMOJI_SHELL = "🐚"
 # @beacon[
 #   id=auto-beacon@EMOJI_CLASS-td8j,
 #   role=EMOJI_CLASS — 📦 class,
-#   slice_labels=ra-notes,ra-notes-salvage,
+#   slice_labels=ra-notes,
 #   kind=span,
 # ]
 EMOJI_CLASS = "📦"
@@ -163,7 +163,7 @@ EMOJI_CLASS = "📦"
 # @beacon[
 #   id=auto-beacon@EMOJI_FUNC-l9m0,
 #   role=EMOJI_FUNC — ƒ function,
-#   slice_labels=ra-notes,ra-notes-salvage,
+#   slice_labels=ra-notes,
 #   kind=span,
 # ]
 EMOJI_FUNC = "ƒ"
@@ -174,7 +174,7 @@ EMOJI_FUNC = "ƒ"
 # @beacon[
 #   id=auto-beacon@EMOJI_ASYNC-zx2s,
 #   role=EMOJI_ASYNC — ⚡ async,
-#   slice_labels=ra-notes,ra-notes-salvage,
+#   slice_labels=ra-notes,
 #   kind=span,
 # ]
 EMOJI_ASYNC = "⚡"
@@ -185,7 +185,7 @@ EMOJI_ASYNC = "⚡"
 # @beacon[
 #   id=auto-beacon@EMOJI_CONST-4qzz,
 #   role=EMOJI_CONST — 💎 const,
-#   slice_labels=ra-notes,ra-notes-salvage,
+#   slice_labels=ra-notes,
 #   kind=span,
 # ]
 EMOJI_CONST = "💎"
@@ -196,7 +196,7 @@ EMOJI_CONST = "💎"
 # @beacon[
 #   id=auto-beacon@EMOJI_JS-y6yc,
 #   role=EMOJI_JS — 🟨 .js,
-#   slice_labels=ra-notes,ra-notes-salvage,
+#   slice_labels=ra-notes,
 #   kind=span,
 # ]
 EMOJI_JS = "🟨"
@@ -207,7 +207,7 @@ EMOJI_JS = "🟨"
 # @beacon[
 #   id=auto-beacon@EMOJI_TS-98pq,
 #   role=EMOJI_TS — 🟦 .ts,
-#   slice_labels=ra-notes,ra-notes-salvage,
+#   slice_labels=ra-notes,
 #   kind=span,
 # ]
 EMOJI_TS = "🟦"
@@ -218,7 +218,7 @@ EMOJI_TS = "🟦"
 # @beacon[
 #   id=auto-beacon@EMOJI_VUE-m8x1,
 #   role=EMOJI_VUE — 🟩 .vue,
-#   slice_labels=ra-notes,ra-notes-salvage,
+#   slice_labels=ra-notes,
 #   kind=span,
 # ]
 EMOJI_VUE = "🟩"
@@ -228,7 +228,7 @@ EMOJI_VUE = "🟩"
 
 # @beacon[
 #   id=auto-beacon@TRIDENT-tridnt,
-#   slice_labels=ra-notes,ra-notes-salvage,nexus--tags,carto-fwd-source,
+#   slice_labels=ra-notes,nexus--tags,carto-fwd-source,
 #   kind=span,
 #   comment=Canonical trident decoration symbol + the single blacklist of leading node-type/decoration symbols that must never be carried inside a beacon role/comment into a generated Workflowy node NAME. Cartographer adds the trident (and AST-type emoji) deterministically; agents sometimes paste them into role=/comment=, which then compounds on every F12 refresh. strip_leading_decoration_symbols() removes any leading run of these symbols so only the deterministic decoration survives.,
 # ]

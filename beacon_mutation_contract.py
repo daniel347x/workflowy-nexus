@@ -75,7 +75,7 @@ NODE_DECORATION_SYMBOLS = frozenset({
 
 # @beacon[
 #   id=auto-beacon@strip_leading_decoration_symbols-strip,
-#   slice_labels=ra-notes,ra-notes-salvage,nexus--tags,carto-fwd-source,
+#   slice_labels=ra-notes,nexus--tags,carto-fwd-source,
 #   kind=ast,
 #   comment=Strip any leading run of NODE_DECORATION_SYMBOLS (and surrounding whitespace) from a beacon role/comment value before it is used to build a Workflowy node NAME. Prevents trident/AST-emoji from being baked into role=/comment= and then compounding on each deterministic F12 refresh. Whitespace-and-symbol-only input collapses to "". SINGLE HOME: moved from nexus_map_codebase to beacon_mutation_contract (SPEC v5 §2); nexus_map_codebase imports + re-exports it.,
 # ]

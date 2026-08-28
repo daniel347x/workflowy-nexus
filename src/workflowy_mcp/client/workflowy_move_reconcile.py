@@ -50,8 +50,6 @@ from collections import deque, defaultdict
 from datetime import datetime
 from typing import Callable, Dict, List, Optional, Iterable, Union, Any
 import os
-import sys
-import importlib
 
 from ..config import get_runtime_subdir
 
@@ -224,21 +222,6 @@ async def reconcile_tree(
     planned_delete_roots: List[str] = []
 
     def build_plan(summary_only: bool = False) -> Dict[str, Any]:
-        # Compute JEWEL sync safety summary: all created nodes must have
-        # created/fetched/jewel_updated=True for the weave to be safely resummable.
-        jewel_sync_summary: Dict[str, Any] = {
-            'total_entries': len(jewel_sync_ledger) if 'jewel_sync_ledger' in locals() else 0,
-            'all_safe': True,
-            'unsafe_entries': [],
-        }
-        if 'jewel_sync_ledger' in locals():
-            unsafe = [
-                e for e in jewel_sync_ledger
-                if not (e.get('created') and e.get('fetched') and e.get('jewel_updated'))
-            ]
-            jewel_sync_summary['unsafe_entries'] = unsafe
-            jewel_sync_summary['all_safe'] = (len(unsafe) == 0)
-
         plan = {
             'settings': {
                 'import_policy': import_policy,
@@ -258,7 +241,6 @@ async def reconcile_tree(
                 'deletes': len(planned_delete_roots),
             },
             'protected_parent_refs': sorted(list(parent_refs)) if 'parent_refs' in locals() else [],
-            'jewel_sync_summary': jewel_sync_summary,
         }
         if not summary_only:
             plan.update({
@@ -281,23 +263,6 @@ async def reconcile_tree(
         for k, v in plan['counts'].items():
             log(f"   {k.capitalize()}: {v}")
 
-        # JEWEL sync safety summary: whether all create/fetch/jewel_update
-        # steps completed successfully for every created node.
-        js = plan.get('jewel_sync_summary') or {}
-        all_safe = js.get('all_safe', True)
-        unsafe_entries = js.get('unsafe_entries', [])
-        log("   JEWEL sync all_safe: %s" % all_safe)
-        log(f"   JEWEL sync entries: {js.get('total_entries', 0)}")
-        if unsafe_entries:
-            log("   JEWEL sync UNSAFE entries (out-of-sync ETHER/JEWEL for created nodes):")
-            for e in unsafe_entries:
-                log(
-                    f"      - name={e.get('name')} parent={e.get('parent')} "
-                    f"id={e.get('id')} source_path={e.get('source_path')} "
-                    f"created={e.get('created')} fetched={e.get('fetched')} "
-                    f"jewel_updated={e.get('jewel_updated')}"
-                )
-
         # Close debug_log only when we actually opened it in this function.
         if debug_log is not None:
             try:
@@ -307,66 +272,9 @@ async def reconcile_tree(
                 pass
         return plan if dry_run else None
 
-    async def update_jewel_with_uuid(
-        jewel_path: Optional[str],
-        source_path: List[int],
-        new_id: str,
-    ) -> bool:
-        """Best-effort per-node JEWEL update.
-
-        Writes the newly created UUID back into the JEWEL JSON at the given
-        source_path using nexus_json_tools.transform_jewel(...).
-
-        Returns True on success, False on any failure. Failures are logged but
-        do not abort the weave; the JEWEL/ETHER sync guidance at the end will
-        mark such entries as unsafe for crash-resume.
-        """
-        if not jewel_path:
-            log("      >>> JEWEL UPDATE SKIPPED: no jewel_file in source_json metadata")
-            return False
-        try:
-            log(
-                f"      >>> JEWEL UPDATE for UUID {new_id} at path {source_path} "
-                f"in {jewel_path}"
-            )
-            # Import nexus_json_tools from the project root (same strategy as
-            # bulk_import_from_file and nexus_transform_jewel).
-            client_dir = os.path.dirname(os.path.abspath(__file__))
-            wf_mcp_dir = os.path.dirname(client_dir)
-            mcp_servers_dir = os.path.dirname(wf_mcp_dir)
-            project_root = os.path.dirname(mcp_servers_dir)
-            if project_root not in sys.path:
-                sys.path.insert(0, project_root)
-            nexus_tools = importlib.import_module("nexus_json_tools")
-
-            ops = [{
-                "op": "SET_ATTRS_BY_PATH",
-                "path": source_path,
-                "attrs": {"id": new_id},
-            }]
-            result = nexus_tools.transform_jewel(  # type: ignore[attr-defined]
-                jewel_file=jewel_path,
-                operations=ops,
-                dry_run=False,
-                stop_on_error=True,
-            )
-            success = bool(result.get("success", True))
-            if success:
-                log("      >>> JEWEL UPDATE SUCCESS")
-            else:
-                log(f"      >>> JEWEL UPDATE FAILED: {result}")
-            return success
-        except Exception as e:
-            log(
-                f"      >>> JEWEL UPDATE ERROR for path {source_path}: "
-                f"{type(e).__name__}: {e}"
-            )
-            return False
-
     # Normalize input: accept either list of nodes or dict with metadata + nodes
     source_nodes: List[Node]
     file_root: Optional[str] = None
-    jewel_file: Optional[str] = None
 
     # Option B deletion metadata: track node IDs that were present in the
     # "original" source JSON before edits. This enables a visible-then-removed
@@ -375,14 +283,10 @@ async def reconcile_tree(
     original_ids_seen = set()
     option_b_enabled = False
     explicitly_preserved_ids = set()
-    # Optional F12/CARTO-only hard guard: never DELETE salvageable Notes-style
-    # roots/subtrees (emoji+note heuristic). Default off for generic WEAVE.
-    protect_notes_emoji_delete_guard = False
 
     if isinstance(source_json, dict):
         file_root = source_json.get('export_root_id') or source_json.get('root_id') or source_json.get('parent_id')
         source_nodes = source_json.get('nodes', [])
-        jewel_file = source_json.get('jewel_file')
 
         # Root-level children_status metadata (analogous to node.children_status).
         # When non-'complete', the reconciliation root is treated as truncated.
@@ -394,29 +298,27 @@ async def reconcile_tree(
         original_ids_seen = set(source_json.get('original_ids_seen', []))
         option_b_enabled = len(original_ids_seen) > 0
 
-        # Optional explicit sparing metadata from exploration pipelines: nodes
-        # that were explicitly preserved-in-ETHER (and, for preserved subtrees, all
-        # their descendants). These IDs – and their ancestors – must never be
-        # deleted even though they are missing from the GEM nodes list.
+        # Optional identity-seeding ambiguity protection: node IDs that
+        # Cartographer identity seeding could not match unambiguously (and, for
+        # preserved subtrees, all their descendants). These IDs – and their
+        # ancestors – must never be deleted even though they are missing from
+        # the source nodes list.
         explicitly_preserved_ids = set(source_json.get('explicitly_preserved_ids', []) or [])
-        protect_notes_emoji_delete_guard = bool(source_json.get('protect_notes_emoji_delete_guard', False))
 
-        log(f"Detected source document with export_root_id={file_root} jewel_file={jewel_file}")
+        log(f"Detected source document with export_root_id={file_root}")
         log(f"   Root children_status: {root_children_status!r}")
         if option_b_enabled:
             log(f"   Option B deletion ledger: {len(original_ids_seen)} originally-seen node IDs")
         else:
             log("   No original_ids_seen ledger; using conservative Option A deletion semantics")
         if explicitly_preserved_ids:
-            log(f"   explicitly_preserved_ids present: {len(explicitly_preserved_ids)} IDs marked as preserved-in-ETHER (exploration)")
+            log(f"   explicitly_preserved_ids present: {len(explicitly_preserved_ids)} IDs marked as identity-seeded ambiguity protection")
         else:
             log("   No explicitly_preserved_ids present; DELETE phase will treat all missing nodes via Option A/B only")
-        if protect_notes_emoji_delete_guard:
-            log("   protect_notes_emoji_delete_guard enabled: salvageable Notes-style roots are DELETE-protected")
     else:
         source_nodes = source_json
         root_children_status = 'complete'
-        log("Detected bare source node list (no jewel_file metadata)")
+        log("Detected bare source node list (no document metadata)")
 
     # Infer intended parent if not explicitly provided in file
     def infer_intended_parent(nodes: List[Node]) -> Optional[str]:
@@ -790,9 +692,6 @@ async def reconcile_tree(
 
     # ------------- phase 1: CREATE (top-down) -------------
     create_count = 0
-    # Per-node JEWEL sync ledger: track create/fetch/jewel_update so we know
-    # whether a weave is safely resumable.
-    jewel_sync_ledger: List[Dict[str, Any]] = []
 
     # @beacon[
     #   id=auto-beacon@reconcile_tree.ensure_created-u4k9,
@@ -801,7 +700,7 @@ async def reconcile_tree(
     #   kind=ast,
     # ]
     async def ensure_created(nodes: List[Node], desired_parent: Optional[str], source_path_prefix: List[int] | None = None):
-        nonlocal create_count, jewel_sync_ledger
+        nonlocal create_count
         if source_path_prefix is None:
             source_path_prefix = []
 
@@ -826,17 +725,6 @@ async def reconcile_tree(
                 if dry_run:
                     new_id = nid or f"DRYRUN-CREATE-{create_count}"
                     log(f"      [DRY-RUN] Would CREATE '{node_name}' under parent {desired_parent} -> {new_id}")
-                    # Record in ledger as a simulated, fully-synced triplet so that
-                    # dry-run plans treat it as resumable (no actual ETHER/JEWEL changes).
-                    jewel_sync_ledger.append({
-                        "name": node_name,
-                        "parent": desired_parent,
-                        "id": new_id,
-                        "source_path": current_path,
-                        "created": True,
-                        "fetched": True,
-                        "jewel_updated": True,
-                    })
                 else:
                     log(f"      >>> CREATING new node '{node_name}' under parent {desired_parent}")
                     payload = {
@@ -853,20 +741,7 @@ async def reconcile_tree(
                         log(f"      >>> Node structure: {n}")
                         raise ValueError(f"Cannot create node '{node_name}' - desired_parent is None. Check parent_id in JSON.")
 
-                    # Initialize ledger entry for this node; we will fill in
-                    # 'id', 'fetched', and 'jewel_updated' as each step succeeds.
-                    ledger_entry = {
-                        "name": node_name,
-                        "parent": desired_parent,
-                        "id": None,
-                        "source_path": current_path,
-                        "created": False,
-                        "fetched": False,
-                        "jewel_updated": False,
-                    }
-
-                    # Journal: node-level CREATE operation started (resumability
-                    # is UNSAFE until JEWEL update completes).
+                    # Journal: node-level CREATE operation started.
                     journal(
                         {
                             "op": "create",
@@ -883,37 +758,21 @@ async def reconcile_tree(
                     )
 
                     try:
-                        # Step 1: CREATE in ETHER
                         new_id = await create_node(desired_parent, payload)
                         log(f"      >>> CREATED with new UUID: {new_id}")
-                        ledger_entry["id"] = new_id
-                        ledger_entry["created"] = True
 
-                        # Step 2: FETCH canonical node (get_node already wrapped
-                        # inside create_node in api_client, but we mark it
-                        # explicitly here for clarity of the sync contract.)
-                        ledger_entry["fetched"] = True
-
-                        # Step 3: JEWEL UPDATE – best-effort per-node write of the
-                        # UUID back into the JEWEL JSON so reruns become
-                        # incremental at node granularity.
-                        updated = await update_jewel_with_uuid(jewel_file, current_path, new_id)
-                        ledger_entry["jewel_updated"] = bool(updated)
-
-                        # Journal: CREATE completed. Resumability is SAFE only
-                        # when JEWEL update succeeded.
-                        safe = bool(updated)
+                        # Journal: CREATE completed.
                         journal(
                             {
                                 "op": "create",
-                                "status": "completed_jewel_ok" if safe else "completed_jewel_failed",
+                                "status": "completed",
                                 "source_path": current_path,
                                 "node_name": node_name,
                                 "node_id": new_id,
-                                "resumability_safe": safe,
+                                "resumability_safe": True,
                                 "message": (
                                     f"node operation CREATE completed for node {new_id} at path {current_path} - "
-                                    f"RESUMABILITY {'SAFE' if safe else 'UNSAFE (JEWEL UPDATE FAILED)'}"
+                                    "RESUMABILITY SAFE"
                                 ),
                             }
                         )
@@ -923,9 +782,6 @@ async def reconcile_tree(
                         log(f"      >>> CREATE FAILED for '{node_name}': {type(e).__name__}: {str(e)}")
                         log(f"      >>> Node details: id={nid}, desired_parent={desired_parent}")
                         log(f"      >>> Full node structure: {n}")
-                        # Even on failure we record the partial state so the
-                        # summary can report which nodes are out-of-sync.
-                        jewel_sync_ledger.append(ledger_entry)
                         raise
 
                     nid = new_id
@@ -978,9 +834,6 @@ async def reconcile_tree(
                     Parent_T[nid] = desired_parent
                     if desired_parent is not None:
                         Children_T[desired_parent].append(nid)
-
-                    # Record ledger entry for later JEWELSTORM
-                    jewel_sync_ledger.append(ledger_entry)
 
                 # Simulate ID and maps so later phases can plan (both dry-run and real for summary)
                 n['id'] = new_id
@@ -1287,7 +1140,7 @@ async def reconcile_tree(
     # before issuing the DELETE-phase bulk export.
     #
     # F12 / Cartographer per-file refresh is the *opposite* scenario: human is
-    # at the wheel in Workflowy, ETHER edits are local and immediate, and the
+    # at the wheel in Workflowy, disk-side edits are local and immediate, and the
     # expectation is fast feedback. When skip_delete_bulk_export_wait=True,
     # we bypass this rate-limit guard entirely and rely on the caller to use
     # cached /nodes-export snapshots appropriately.
@@ -1322,10 +1175,10 @@ async def reconcile_tree(
     Map_T2, Parent_T2, _ = await snapshot_target(parent_uuid, use_efficient_traversal=False, export_func=export_nodes)
     ids_in_target = set(Map_T2.keys())
 
-    # Precompute protection set for explicitly preserved nodes and their ancestors
-    # (only meaningful for exploration-origin JSON where explicitly_preserved_ids
-    # is present). Any node in this set must never be deleted, even if it is
-    # missing from the GEM nodes list.
+    # Precompute protection set for identity-seeded ambiguous nodes and their
+    # ancestors (only meaningful when explicitly_preserved_ids is present).
+    # Any node in this set must never be deleted, even if it is missing from
+    # the source nodes list.
     protected_preserved_ids: set[str] = set()
     if explicitly_preserved_ids:
         protected_preserved_ids.update(explicitly_preserved_ids)
@@ -1399,9 +1252,8 @@ async def reconcile_tree(
 
     raw_delete_candidates = ids_in_target - ids_in_source
 
-    # Remove explicitly preserved nodes (and their ancestors) from deletion
-    # consideration entirely. These were explicitly preserved-in-ETHER during
-    # exploration and must remain in ETHER unchanged.
+    # Remove identity-seeded ambiguous nodes (and their ancestors) from deletion
+    # consideration entirely.
     if protected_preserved_ids:
         raw_delete_candidates -= protected_preserved_ids
         log(
@@ -1461,43 +1313,6 @@ async def reconcile_tree(
         log(f"   ABORTING: planned_delete_count {planned_delete_count} exceeds max_delete_threshold {max_delete_threshold} and force=False.")
         return log_summary_and_close(note="Aborted by delete threshold")
 
-    # DELETE fail-safe (F12/CARTO scoped): refuse to delete salvageable Notes-like
-    # roots even if they slip through planning. This is intentionally optional
-    # via source_json['protect_notes_emoji_delete_guard'] so generic WEAVE stays unchanged.
-    #
-    # IMPORTANT: use the single canonical emoji marker set from api_client_nexus
-    # (NOTES_MARKER_FIRST_CODEPOINTS) so behavior stays in sync across modules.
-    # Fail-fast by design: if this import breaks, raise immediately so the issue
-    # is visible and fixed instead of silently degrading safety behavior.
-    from .api_client_nexus import NOTES_MARKER_FIRST_CODEPOINTS as _notes_marker_first_codepoints
-
-    def _is_salvageable_notes_delete_guard(node_name: str, node_note: str) -> bool:
-        name = (node_name or "").strip()
-        if not name:
-            return False
-        if name[0] not in _notes_marker_first_codepoints:
-            return False
-
-        # Mirror _is_notes_name safeguard against structural Cartographer nodes.
-        first_line = None
-        for line in str(node_note or "").splitlines():
-            s = line.strip()
-            if s:
-                first_line = s.casefold()
-                break
-
-        if first_line and (
-            first_line.startswith("path:")
-            or first_line.startswith("root:")
-            or first_line.startswith("ast_qualname:")
-            or first_line.startswith("md_path:")
-            or first_line.startswith("beacon (")
-            or first_line.startswith("@beacon[")
-        ):
-            return False
-
-        return True
-
     for d in planned_delete_roots:
         # @beacon[
         #   id=carto-cancel@reconcile_tree.delete_loop_cancel_check,
@@ -1514,22 +1329,6 @@ async def reconcile_tree(
             node_obj = Map_T2.get(d, {}) or {}
             node_name = node_obj.get('name', 'unknown')
             node_note = node_obj.get('note') or node_obj.get('no') or ''
-
-            if protect_notes_emoji_delete_guard and _is_salvageable_notes_delete_guard(str(node_name), str(node_note)):
-                log(f"   >>> DELETE SKIPPED by protect_notes_emoji_delete_guard: {d} (name: {node_name})")
-                journal(
-                    {
-                        "op": "delete",
-                        "status": "skipped",
-                        "node_id": d,
-                        "resumability_safe": True,
-                        "message": (
-                            f"node DELETE skipped by protect_notes_emoji_delete_guard for node {d} "
-                            f"(name: {node_name})"
-                        ),
-                    }
-                )
-                continue
 
             log(f"   >>> DELETING root: {d} (name: {node_name})")
             journal(
@@ -1562,43 +1361,6 @@ async def reconcile_tree(
             log(f"   >>> DELETE FAILED for {d}: {type(e).__name__}: {str(e)}")
             raise
     log(f"   DELETE phase complete")
-    
-    # Final JEWEL/ETHER sync guidance:
-    #
-    # - If all created nodes have completed the create+fetch+jewel_update
-    #   triad, the weave is safely resumable: re-running
-    #   nexus_weave_enchanted_async against the same JSON will be incremental and
-    #   UUID-aware.
-    # - If ANY created node failed to update the JEWEL with its UUID, the
-    #   run is NOT safely resumable; re-running may recreate or misalign
-    #   nodes. In that case we emit an explicit OUT-OF-SYNC warning.
-    plan_for_guidance = build_plan(summary_only=True)
-    js = plan_for_guidance.get('jewel_sync_summary') or {}
-    all_safe = js.get('all_safe', True)
-    unsafe_entries = js.get('unsafe_entries', [])
-
-    log("\n[GUIDANCE]")
-    if all_safe:
-        log("   JEWEL/ETHER sync is COMPLETE for all created nodes (create+fetch+jewel_update).")
-        log("   It is safe to re-run the SAME nexus_weave_enchanted_async call against this JSON.")
-        log("   The reconciliation algorithm is UUID-aware and will:")
-        log("     • Reuse UUIDs from the JEWEL for existing nodes")
-        log("     • Skip nodes that were already created in previous runs")
-        log("     • Only create/move/update the remaining nodes that were not yet applied")
-        log("")
-        log("   This makes large NEXUS imports resumable after transient timeouts or rate limiting.")
-    else:
-        log("   JEWEL/ETHER sync is INCOMPLETE for one or more created nodes.")
-        log("   At least one node satisfied create+fetch but FAILED to record its UUID in the JEWEL.")
-        log("   This weave is NOT safely resumable with the current JSON; re-running may recreate or")
-        log("   misalign nodes. See 'JEWEL sync UNSAFE entries' in the SUMMARY above for details.")
-        if unsafe_entries:
-            log("   Affected created nodes (name/parent/id/source_path):")
-            for e in unsafe_entries:
-                log(
-                    f"      - name={e.get('name')} parent={e.get('parent')} "
-                    f"id={e.get('id')} source_path={e.get('source_path')}"
-                )
 
     return log_summary_and_close()
 

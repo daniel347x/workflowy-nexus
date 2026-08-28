@@ -8,7 +8,7 @@ import hashlib
 from typing import Any, Callable, Literal
 from datetime import datetime
 from pathlib import Path
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from ..config import get_cartographer_file_refresh_dir, get_nexus_runs_base_dir, get_runtime_subdir
 from ..models import (
@@ -912,7 +912,7 @@ def _log_glimpse_to_file(operation_type: str, node_id: str, result: dict[str, An
 # @beacon[
 #   id=auto-beacon@parse_path_or_root_from_note-cw31,
 #   role=parse_path_or_root_from_note(note_str),
-#   slice_labels=nexus-md-header-path,ra-notes,ra-notes-salvage,nexus-path-resolution-logic,core-v1-keep,nexus--note-sessions,
+#   slice_labels=nexus-md-header-path,ra-notes,nexus-path-resolution-logic,core-v1-keep,nexus--note-sessions,
 #   kind=ast,
 # ]
 def parse_path_or_root_from_note(note_str: str | None) -> str | None:
@@ -1252,7 +1252,7 @@ def find_filebase_from_ancestors(
 # @beacon[
 #   id=auto-beacon@_cleanse_cartographer_path_value-7m0d,
 #   role=ƒ _cleanse_cartographer_path_value(file_path),
-#   slice_labels=nexus-md-header-path,ra-notes,ra-notes-salvage,nexus-path-resolution-logic,core-v1-keep,
+#   slice_labels=nexus-md-header-path,ra-notes,nexus-path-resolution-logic,core-v1-keep,
 #   kind=ast,
 # ]
 def _cleanse_cartographer_path_value(file_path: str | None) -> str | None:
@@ -1276,7 +1276,7 @@ def _cleanse_cartographer_path_value(file_path: str | None) -> str | None:
 # @beacon[
 #   id=auto-beacon@_extract_path_header_from_note-vp2c,
 #   role=_extract_path_header_from_note(note_str),
-#   slice_labels=nexus-md-header-path,ra-notes,ra-notes-salvage,nexus-path-resolution-logic,core-v1-keep,nexus--note-sessions,
+#   slice_labels=nexus-md-header-path,ra-notes,nexus-path-resolution-logic,core-v1-keep,nexus--note-sessions,
 #   kind=ast,
 # ]
 def _extract_path_header_from_note(note_str: str | None) -> tuple[str, str] | None:
@@ -2745,7 +2745,7 @@ def _node_payload_from_content(
 # @beacon[
 #   id=auto-beacon@_looks_absolute_path-6aj1,
 #   role=_looks_absolute_path(path_str: str),
-#   slice_labels=nexus-md-header-path,ra-notes,ra-notes-salvage,nexus-path-resolution-logic,core-v1-keep,nexus--note-sessions,
+#   slice_labels=nexus-md-header-path,ra-notes,nexus-path-resolution-logic,core-v1-keep,nexus--note-sessions,
 #   kind=ast,
 # ]
 def _looks_absolute_path(path_str: str) -> bool:
@@ -2782,7 +2782,7 @@ def _to_portable_relpath(rel_path: str) -> str:
 # @beacon[
 #   id=auto-beacon@_rewrite_note_path_or_root_header-7b4e,
 #   role=ƒ _rewrite_note_path_or_root_header(note_text: str, new_value: str),
-#   slice_labels=nexus-md-header-path,ra-notes,ra-notes-salvage,nexus-path-resolution-logic,core-v1-keep,
+#   slice_labels=nexus-md-header-path,ra-notes,nexus-path-resolution-logic,core-v1-keep,
 #   kind=ast,
 # ]
 def _rewrite_note_path_or_root_header(note_text: str, new_value: str, *, prefer: str = "Path") -> str:
@@ -2821,7 +2821,7 @@ def _rewrite_note_path_or_root_header(note_text: str, new_value: str, *, prefer:
 # @beacon[
 #   id=auto-beacon@resolve_cartographer_path_from_node-0yq8,
 #   role=resolve_cartographer_path_from_node(),
-#   slice_labels=nexus-md-header-path,f9-f12-handlers,ra-reconcile,ra-notes,ra-notes-salvage,nexus--config,nexus-path-resolution-logic,core-v1-keep,nexus--note-sessions,nexus--md-preview,
+#   slice_labels=nexus-md-header-path,f9-f12-handlers,ra-reconcile,ra-notes,nexus--config,nexus-path-resolution-logic,core-v1-keep,nexus--note-sessions,nexus--md-preview,
 #   kind=ast,
 # ]
 def resolve_cartographer_path_from_node(
@@ -2851,7 +2851,7 @@ def resolve_cartographer_path_from_node(
     # @beacon[
     #   id=auto-beacon@resolve_cartographer_path_from_node._segment_from_node_name-r8w7,
     #   role=resolve_cartographer_path_from_node._segment_from_node_name,
-    #   slice_labels=nexus-md-header-path,ra-notes,ra-notes-salvage,nexus-path-resolution-logic,
+    #   slice_labels=nexus-md-header-path,ra-notes,nexus-path-resolution-logic,
     #   kind=ast,
     # ]
     def _segment_from_node_name(raw_name: str) -> str:
@@ -2863,9 +2863,9 @@ def resolve_cartographer_path_from_node(
 
         Supports cosmetic suffixes in names:
         - trailing #tags
-        - trailing Notes/diagnostic emoji tokens (same whitelist as _is_notes_name)
+        - trailing cosmetic marker emoji tokens (CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS)
 
-        We strip from the RIGHT: once we encounter a #tag or a whitelisted emoji token,
+        We strip from the RIGHT: once we encounter a #tag or a cosmetic emoji token,
         we drop that token and everything to its right.
         """
         s = (raw_name or "").strip()
@@ -2876,17 +2876,17 @@ def resolve_cartographer_path_from_node(
 
         # @beacon[
         #   id=auto-beacon@resolve_cartographer_path_from_node._segment_from_node_name-r8w7-inner,
-        #   role=LIST OF _notes_marker_cps EMOJIS,
-        #   slice_labels=ra-notes,ra-notes-salvage,nexus--config,
+        #   role=LIST OF _cosmetic_marker_cps EMOJIS,
+        #   slice_labels=ra-notes,nexus--config,
         #   kind=span,
         # ]
         # STRICT suffix cutoff for cosmetic markers in names.
         # When deriving filesystem segments from node names, treat any suffix that
-        # starts with a '#tag' or a Notes/diagnostic emoji (whitelist) as cosmetic.
+        # starts with a '#tag' or a cosmetic marker emoji (whitelist) as cosmetic.
         # We truncate at the FIRST occurrence (character-wise), not just at the end.
-        _notes_marker_cps = NOTES_MARKER_FIRST_CODEPOINTS
+        _cosmetic_marker_cps = CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS
         for _i, _ch in enumerate(s):
-            if _ch == "#" or _ch in _notes_marker_cps:
+            if _ch == "#" or _ch in _cosmetic_marker_cps:
                 s = s[:_i].rstrip()
                 break
         return s
@@ -2898,11 +2898,11 @@ def resolve_cartographer_path_from_node(
         if tokens:
             # @beacon[
             #   id=auto-beacon@resolve_cartographer_path_from_node._segment_from_node_name-r8w7-inner2,
-            #   role=LIST OF notes_prefixes,
-            #   slice_labels=ra-notes,ra-notes-salvage,nexus--config,
+            #   role=LIST OF cosmetic_prefixes,
+            #   slice_labels=ra-notes,nexus--config,
             #   kind=span,
             # ]
-            notes_prefixes = NOTES_MARKER_FIRST_CODEPOINTS
+            notes_prefixes = CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS
             cut = len(tokens)
             for i in range(len(tokens) - 1, -1, -1):
                 t = str(tokens[i])
@@ -3289,7 +3289,7 @@ def resolve_new_markdown_dir_from_ancestors(
 # @beacon[
 #   id=auto-beacon@normalize_cartographer_path-vw5a,
 #   role=ƒ normalize_cartographer_path(file_path),
-#   slice_labels=nexus-md-header-path,f9-f12-handlers,ra-reconcile,ra-notes,ra-notes-salvage,nexus--config,nexus-path-resolution-logic,core-v1-keep,
+#   slice_labels=nexus-md-header-path,f9-f12-handlers,ra-reconcile,ra-notes,nexus--config,nexus-path-resolution-logic,core-v1-keep,
 #   kind=ast,
 # ]
 def normalize_cartographer_path(file_path: str | None) -> str | None:
@@ -3333,150 +3333,50 @@ def normalize_cartographer_path(file_path: str | None) -> str | None:
 #   id=ncv1@path-root-portability,
 # ]
 # -----------------------------------------------------------------------------
-# NOTES marker emoji prefixes (canonical)
+# Cartographer cosmetic suffix markers (path/name normalization ONLY)
 # -----------------------------------------------------------------------------
-# These prefixes are used to identify persistent Notes[...] roots in Workflowy.
-# IMPORTANT: This set must NOT overlap with file-type emojis (e.g. EMOJI_MARKDOWN).
+# Leading-codepoint set used ONLY when deriving filesystem path segments from
+# Cartographer node names: a suffix token starting with one of these
+# codepoints (or '#') is treated as cosmetic decoration and stripped. This is
+# NOT a persistence/salvage concept — the retired Notes-salvage feature was
+# removed in S06; this constant exists purely for byte-equivalent path/name
+# cosmetic normalization.
 #
 # @beacon[
-#   id=auto-beacon@NOTES_MARKER_PREFIXES-3x1k,
-#   role=NOTES_MARKER_PREFIXES (canonical),
-#   slice_labels=ra-notes,ra-notes-salvage,
+#   id=auto-beacon@COSMETIC_SUFFIX_FIRST_CODEPOINTS-s06a,
+#   role=CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS (cosmetic path/name normalization only),
+#   slice_labels=nexus-path-resolution-logic,nexus--config,
 #   kind=span,
 # ]
-NOTES_MARKER_PREFIXES: frozenset[str] = frozenset({
-    "📝", "🅿️", "🧩", "💥", "🌟", "💡", "📌", "📓", "🧾", "🧠", "🕯️", "🧨",
-    "⚠", "❌", "✅", "🚨", "🔴", "🛑", "⛔", "❗",
-})
-# @beacon-close[
-#   id=auto-beacon@NOTES_MARKER_PREFIXES-3x1k,
-# ]
-
-# First-codepoint view (variation selectors like "⚠️" are handled by taking name[0]).
-NOTES_MARKER_FIRST_CODEPOINTS: frozenset[str] = frozenset(
-    p[0] for p in NOTES_MARKER_PREFIXES
+CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS: frozenset[str] = frozenset(
+    p[0]
+    for p in frozenset({
+        "📝", "🅿️", "🧩", "💥", "🌟", "💡", "📌", "📓", "🧾", "🧠", "🕯️", "🧨",
+        "⚠", "❌", "✅", "🚨", "🔴", "🛑", "⛔", "❗",
+    })
 )
+# @beacon-close[
+#   id=auto-beacon@COSMETIC_SUFFIX_FIRST_CODEPOINTS-s06a,
+# ]
 
 
 # @beacon[
-#   id=auto-beacon@_is_notes_name-bpic,
-#   role=ƒ _is_notes_name(raw_name: str, note),
-#   slice_labels=ra-notes,ra-notes-salvage,core-v1-keep,
+#   id=auto-beacon@_is_cartographer_parse_error_sentinel-s06b,
+#   role=ƒ _is_cartographer_parse_error_sentinel(name),
+#   slice_labels=ra-reconcile,f9-f12-handlers,
 #   kind=ast,
+#   comment=Narrow pure diagnostic predicate (S06): matches ONLY the Cartographer-generated parse-error sentinel name shape (⚠️ + 'Parse Error…'), replacing the retired broad Notes emoji whitelist in the folder-refresh parse-error promotion. Never classifies arbitrary emoji-prefixed user nodes.,
 # ]
-def _is_notes_name(raw_name: str, note: str | None = None) -> bool:
-    """Detect persistent Notes[...] roots (strip leading emoji/bullets).
+def _is_cartographer_parse_error_sentinel(name: str) -> bool:
+    """Return True only for Cartographer-generated parse-error sentinel names.
 
-    IMPORTANT (Jan 2026):
-    We require an explicit NOTES marker emoji/badge prefix so that ordinary
-    headings like "Notes on X" in source files are not treated as persistent
-    NOTES subtrees during Cartographer refresh/reconcile.
-
-    The text that follows the emoji may be *anything* (it does NOT need to
-    start with the word "Notes").
-
-    Recognized prefixes:
-    - 📝  user-authored persistent notes
-    - 🅿️  internal "Notes (parking)" nodes
-    - 🧩  internal "Notes (salvaged)" nodes
-    - 💥  impact/critical notes
-    - 🌟  highlighted/starred notes
-    - 💡  idea/insight notes
-    - 📌  pinned notes
-    - 📓  notebook notes
-    - 🧾  receipt/log notes
-    - 🧠  brain/knowledge notes
-    - 🕯️  guiding-light notes
-    - 🧨  explosive/experimental notes
-    - ⚠️  warning notes
-    - ❌  error notes
-    - ✅  success notes
-    - 🚨  critical alert/emergency notes
-    - 🔴  red circle alert notes
-    - 🛑  stop sign alert notes
-    - ⛔  no-entry alert notes
-    - ❗  exclamation alert notes
+    Cartographer emits parse-error sentinel nodes named e.g. "⚠️ Parse Error",
+    "⚠️ MD Parse Error", "⚠️ Parse Error (JS/TS)". The predicate requires the
+    diagnostic ⚠ prefix AND an explicit "parse error" denotation, so ordinary
+    user nodes (emoji-prefixed or not) are never classified as sentinels.
     """
-    name = (raw_name or "").strip()
-    if not name:
-        return False
-
-    # Require one of the known NOTES markers as the leading character.
-    # This gates out plain headings like "Notes on ..." that are part of the
-    # source syntax tree rather than persistent NOTES subtrees.
-    first = name[0]
-    # NOTE: some emoji may appear with variation selectors (e.g. "⚠️");
-    # checking the first codepoint (name[0]) still works for those.
-    # Canonical notes-marker emoji set (see NOTES_MARKER_PREFIXES above).
-    if first not in NOTES_MARKER_FIRST_CODEPOINTS:
-        return False
-
-    # --- Strict path: emoji + "Notes..." prefix (existing behavior) ---
-    candidate = name[1:].lstrip()
-    if candidate:
-        if not candidate[0].isalnum():
-            candidate = candidate[1:].lstrip()
-        if candidate and candidate.lower().startswith("notes"):
-            return True
-
-    # --- Fallback path: emoji-rooted node, but NOT a Cartographer structural node ---
-    # If we have a note, inspect the first non-empty line for structural headers.
-    if note is not None:
-        first_line: str | None = None
-        for line in str(note).splitlines():
-            stripped = line.strip()
-            if stripped:
-                first_line = stripped
-                break
-
-        if first_line:
-            fl = first_line.casefold()
-            if (
-                fl.startswith("path:")
-                or fl.startswith("root:")
-                or fl.startswith("ast_qualname:")
-                or fl.startswith("md_path:")
-                or fl.startswith("beacon (")
-                or fl.startswith("@beacon[")
-            ):
-                # Cartographer structural node; do NOT treat as persistent Notes root.
-                return False
-
-        # Emoji-rooted node without structural headers in the note: treat as
-        # a persistent Notes root even if the name does not start with
-        # "Notes".
-        return True
-
-    # No note provided: be permissive (emoji alone counts as Notes root).
-    # Callers that need to distinguish structural nodes should pass `note`.
-    return True
-
-
-@dataclass
-# @beacon[
-#   id=auto-beacon@NotesSalvageContext-rkks,
-#   role=📦 class NotesSalvageContext,
-#   slice_labels=ra-notes,ra-notes-salvage,core-v1-keep,
-#   kind=ast,
-# ]
-class NotesSalvageContext:
-    """Shared NOTES salvage/restore metadata for a single FILE node.
-
-    This context is produced before incremental reconciliation mutates a
-    Cartographer-mapped FILE subtree and provides belt-and-suspenders Notes
-    protection around the id-keyed reconcile plan.
-    """
-
-    # Beacon-based salvage: beacon_id -> [notes_root_id, ...]
-    saved_notes_by_beacon: dict[str, list[str]] = field(default_factory=dict)
-    # FILE-level path-based salvage: canonical_path/None -> [notes_root_id, ...]
-    stashed_notes_by_path: dict[str | None, list[str]] = field(default_factory=dict)
-    # Notes under non-FILE, non-beacon parents keyed by original parent_id
-    generic_notes_by_parent: dict[str, list[str]] = field(default_factory=dict)
-
-    # Counters for telemetry
-    total_notes_to_salvage: int = 0
-    notes_moved_to_parking: int = 0
+    stripped = (name or "").lstrip()
+    return stripped.startswith("⚠") and "parse error" in stripped.casefold()
 
 
 # @beacon[
@@ -11942,8 +11842,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         if not union_ids:
             # Robust fallback: if caller provided a dotted symbol like
-            # "WorkFlowyClientNexus._is_notes_name" but the Cartographer node
-            # is module-level ("_is_notes_name"), retry once using the final
+            # "WorkFlowyClientNexus._is_cartographer_parse_error_sentinel" but the Cartographer node
+            # is module-level ("_is_cartographer_parse_error_sentinel"), retry once using the final
             # segment. This is a common agent failure mode.
             #
             # Safety:
@@ -12526,12 +12426,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=ncv1@glimpse-snippet-surface,
     # ]
     # CORE V1 KEEPER:
-    # Preserve incremental per-file and per-folder Cartographer refresh, plus
-    # robust Notes and diagnostic salvage. This is part of the product story,
-    # not incidental implementation detail.
+    # Preserve incremental per-file and per-folder Cartographer refresh. This is
+    # part of the product story, not incidental implementation detail.
     # @beacon[
     #   id=ncv1@f12-refresh-and-notes,
-    #   role=core keeper: f12 cartographer refresh and persistent notes-salvage system,
+    #   role=core keeper: f12 cartographer refresh,
     #   slice_labels=nexus-portability,nexus-core-v1,
     #   kind=span,
     #   show_span=false,
@@ -12539,7 +12438,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.refresh_file_node_beacons-wgth,
     #   role=⚡ refresh_file_node_beacons(self, file_node_id: str),
-    #   slice_labels=ra-notes,ra-notes-cartographer,ra-notes-salvage,ra-reconcile,f9-f12-handlers,ra-logging,ra-carto-jobs,nexus--config,nexus-path-resolution-logic,core-v1-keep,
+    #   slice_labels=ra-notes,ra-notes-cartographer,ra-reconcile,f9-f12-handlers,ra-logging,ra-carto-jobs,nexus--config,nexus-path-resolution-logic,core-v1-keep,
     #   kind=ast,
     # ]
     async def refresh_file_node_beacons(
@@ -12587,7 +12486,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         incremental_probe: dict[str, Any] | None = None
         resolved_from_descendant = False
-        salvage_ctx: NotesSalvageContext | None = None
         # Structured, non-fatal WARNINGS accumulated during this per-file
         # refresh (surfaced up through the folder result + CARTO job JSON so
         # the UUID-widget status bar shows a persistent completed_with_warnings
@@ -12860,16 +12758,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     folder_result.setdefault("routed_from", "refresh_file_node_beacons")
                 return folder_result
 
-            # Optional: collect NOTES salvage metadata (and in non-dry-run
-            # mode, physically move beacon-scoped NOTES up under the FILE
-            # node) *before* any reconcile_tree mutations.
-            salvage_ctx = await self._collect_notes_salvage_context_for_file(
-                flat_nodes=flat_nodes,
-                file_node_id=str(file_node_id),
-                source_path=source_path,
-                dry_run=dry_run,
-            )
-
             # 2) Build an in-memory hierarchy for the existing Workflowy subtree
             hierarchical_tree = self._build_hierarchy(flat_nodes, True)
             ether_root: dict[str, Any] | None = None
@@ -12987,30 +12875,21 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # diagnostics to the folder root instead of leaving them buried under the
             # FILE node.
             #
-            # We detect this by recognizing Cartographer's parse-error sentinel nodes
-            # (e.g. "⚠️ Parse Error", "⚠️ Parse Error (JS/TS)").
-            # @beacon[
-            #   id=auto-beacon@refresh_file_node_beacons-s801-inner1,
-            #   role=_is_notes_name is called here,
-            #   slice_labels=ra-notes,ra-notes-salvage,
-            #   kind=span,
-            # ]
+            # We detect this via the narrow Cartographer parse-error sentinel
+            # predicate (_is_cartographer_parse_error_sentinel: ⚠️ + explicit
+            # 'Parse Error' denotation) — never a broad emoji whitelist.
             if diagnostic_parent_id and new_children:
                 parse_error_nodes: list[dict[str, Any]] = []
                 kept_children: list[dict[str, Any]] = []
 
                 for child in new_children:
                     cname = str(child.get("name") or "")
-                    # Recognize Cartographer parse-error sentinel nodes, regardless of
-                    # which salvageable emoji we use at the front.
-                    child_note_for_notes = child.get("note") or child.get("no") or ""
-                    if cname and "parse error" in cname.casefold() and _is_notes_name(cname, child_note_for_notes):
+                    # Recognize Cartographer parse-error sentinel nodes by their
+                    # exact diagnostic name shape.
+                    if _is_cartographer_parse_error_sentinel(cname):
                         parse_error_nodes.append(child)
                     else:
                         kept_children.append(child)
-                    # @beacon-close[
-                    #   id=auto-beacon@refresh_file_node_beacons-s801-inner1,
-                    # ]
 
                 # Remove parse-error nodes from the FILE subtree when we're promoting.
                 if parse_error_nodes:
@@ -13179,14 +13058,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 if nid:
                     original_ids_seen.add(str(nid))
 
-            # Build a parent→children index so we can preserve entire Notes[...] subtrees
-            # (roots and all descendants) via explicitly_preserved_ids.
-            children_by_parent: dict[str, list[dict[str, Any]]] = {}
-            for n in flat_nodes:
-                pid = n.get("parent_id") or n.get("parentId")
-                if pid:
-                    children_by_parent.setdefault(str(pid), []).append(n)
-
+            # Identity-seeding ambiguity protection: IDs the Cartographer
+            # identity seeder could not match unambiguously (plus their
+            # ancestors, handled by reconcile_tree) are never deleted.
             explicitly_preserved_ids: set[str] = set()
             try:
                 for _pid in carto_identity_seed_report.get("preserve_ids", []) or []:
@@ -13194,68 +13068,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         explicitly_preserved_ids.add(str(_pid))
             except Exception:
                 pass
-
-            def _collect_notes_descendants(root_id: str) -> None:
-                for child in children_by_parent.get(root_id, []) or []:
-                    cid = child.get("id")
-                    if not cid:
-                        continue
-                    cid_str = str(cid)
-                    if cid_str in explicitly_preserved_ids:
-                        continue
-                    explicitly_preserved_ids.add(cid_str)
-                    _collect_notes_descendants(cid_str)
-
-            # Markdown opt-out (May 2026, extended): the salvageable-NOTES carve-out
-            # is not applicable to Markdown files. Every Workflowy node under a
-            # Markdown FILE node corresponds 1:1 to a heading on disk (Markdown is
-            # bidirectional with disk by design); there is no concept of a Workflowy-
-            # only notes subtree for Markdown. Worse, ordinary Markdown headings
-            # legitimately begin with NOTES marker emoji (📝 / 💡 / 📌 / 🧠 / etc.) as
-            # part of their actual heading text, so the emoji-prefix heuristic in
-            # `_is_notes_name` cannot distinguish them from user-authored Notes roots.
-            # Engaging the explicitly_preserved_ids guard for Markdown causes stale
-            # parent zombies after on-disk heading renames (the salvage protection
-            # walks ancestors and shields the renamed Workflowy node from deletion;
-            # reconcile then creates the new heading as a sibling, producing two
-            # siblings under the same parent — exactly the symptom this opt-out
-            # eliminates).
-            #
-            # The matching opt-outs in `_collect_notes_salvage_context_for_file` and
-            # `_restore_notes_for_file` (May 2026) already disable the salvage/restore
-            # moves for Markdown. This block extends the opt-out to the
-            # explicitly_preserved_ids population and the protect_notes_emoji_delete_guard
-            # flag so the full carve-out is consistently off for Markdown.
-            is_markdown_file = isinstance(source_path, str) and source_path.lower().endswith(".md")
-
-            # @beacon[
-            #   id=auto-beacon@refresh_file_node_beacons-s801-inner2,
-            #   role=_is_notes_name is called here (skipped for Markdown),
-            #   slice_labels=ra-notes,ra-notes-salvage,
-            #   kind=span,
-            # ]
-            if not is_markdown_file:
-                for n in flat_nodes:
-                    nid = n.get("id")
-                    if not nid:
-                        continue
-                    name = str(n.get("name") or "")
-                    note_for_notes = n.get("note") or n.get("no") or ""
-                    # IMPORTANT: pass note so emoji-only Notes roots (e.g. '📌')
-                    # are preserved the same way as '📝 Notes ...'.
-                    if _is_notes_name(name, note_for_notes):
-                        root_id = str(nid)
-                        explicitly_preserved_ids.add(root_id)
-                        _collect_notes_descendants(root_id)
-            else:
-                try:
-                    log_event(
-                        "refresh_file_node_beacons (incremental): skipping NOTES preservation "
-                        f"and emoji DELETE guard for Markdown file path={source_path}",
-                        "BEACON",
-                    )
-                except Exception:
-                    pass
 
             source_json: dict[str, Any] = {
                 "export_root_id": str(file_node_id),
@@ -13265,20 +13077,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "original_ids_seen": sorted(original_ids_seen),
                 "explicitly_preserved_ids": sorted(explicitly_preserved_ids),
                 "carto_identity_seed_report": carto_identity_seed_report,
-                # F12/CARTO safety: even after planning filters, refuse DELETE
-                # for salvageable Notes-style roots/subtrees by emoji+note heuristic.
-                # This guard is intentionally scoped to F12-generated source_json
-                # so generic WEAVE behavior is unchanged.
-                #
-                # Markdown opt-out: see is_markdown_file rationale above. Markdown
-                # headings beginning with NOTES marker emoji are real structural
-                # headings, not Workflowy-only Notes roots; protecting them by
-                # name produces zombie nodes after on-disk heading renames.
-                "protect_notes_emoji_delete_guard": (not is_markdown_file),
             }
-            # @beacon-close[
-            #   id=auto-beacon@refresh_file_node_beacons-s801-inner2,
-            # ]
 
             # 6) Persist JSON for inspection.
             #
@@ -13650,33 +13449,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         "api_calls": stats.get("api_calls"),
                     }
                 )
-
-            # Optional belt-and-suspenders NOTES restore pass on top of the
-            # explicitly_preserved_ids guard used by reconcile_tree. This is
-            # metadata-only for collection, but in the non-dry-run path we
-            # allow it to actually move NOTES back under their intended parents
-            # when structural alignment changes in unexpected ways.
-            if not dry_run and salvage_ctx is not None:
-                try:
-                    effective_file_node_id = str(
-                        incremental_probe.get("file_node_id_effective") or file_node_id
-                    )
-                    effective_source_path = str(
-                        incremental_probe.get("source_path") or ""
-                    )
-                    restore_counts = await self._restore_notes_for_file(
-                        file_node_id=effective_file_node_id,
-                        source_path=effective_source_path,
-                        salvage_ctx=salvage_ctx,
-                        dry_run=dry_run,
-                    )
-                    result["notes_restore"] = restore_counts
-                except Exception as e:  # noqa: BLE001
-                    _log_to_file_helper(
-                        "refresh_file_node_beacons incremental: _restore_notes_for_file "
-                        f"failed: {e}",
-                        "reconcile",
-                    )
 
             # Surface any non-fatal warnings (e.g. intra-file duplicate beacon
             # ids) so the folder aggregator + weave_worker can escalate the
@@ -14065,7 +13837,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.refresh_folder_cartographer_sync-62ih,
     #   role=⚡ refresh_folder_cartographer_sync(self, folder_node_id: str),
-    #   slice_labels=ra-notes,ra-notes-salvage,ra-notes-cartographer,f9-f12-handlers,ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,core-v1-keep,
+    #   slice_labels=ra-notes,ra-notes-cartographer,f9-f12-handlers,ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,core-v1-keep,
     #   kind=ast,
     # ]
     async def refresh_folder_cartographer_sync(
@@ -14090,12 +13862,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
           using the Cartographer whitelist and creates FILE nodes in
           Workflowy for any on-disk files not represented in the subtree,
           creating intermediate FOLDER nodes as needed.
-        - NEW (Jan 2026): stashes immediate Notes[...] subtrees under the
-          folder root keyed by PATH before mutating, then reattaches them
-          under the FILE/FOLDER node whose note contains the same Path.
 
         This is effectively a "direct Cartographer sync" for the subtree
-        rooted at folder_node_id, without going through GEM/JEWEL/WEAVE.
+        rooted at folder_node_id.
         """
         logger = _ClientLogger()
         log_event(
@@ -14158,7 +13927,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # @beacon[
         #   id=auto-beacon@WorkFlowyClientNexus.refresh_folder_cartographer_sync._parse_path_from_note-cm7o,
         #   role=WorkFlowyClientNexus.refresh_folder_cartographer_sync._parse_path_from_note,
-        #   slice_labels=ra-notes,ra-notes-salvage,
+        #   slice_labels=ra-notes,
         #   kind=ast,
         # ]
         def _parse_path_from_note(note_str: str) -> str | None:
@@ -14179,7 +13948,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # @beacon[
         #   id=auto-beacon@WorkFlowyClientNexus.refresh_folder_cartographer_sync._is_folder_node-6j3u,
         #   role=WorkFlowyClientNexus.refresh_folder_cartographer_sync._is_folder_node,
-        #   slice_labels=ra-notes,ra-notes-salvage,
+        #   slice_labels=ra-notes,
         #   kind=ast,
         # ]
         def _is_folder_node(node: dict[str, Any]) -> bool:
@@ -14189,7 +13958,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # @beacon[
         #   id=auto-beacon@WorkFlowyClientNexus.refresh_folder_cartographer_sync._canonical_path-z2s0,
         #   role=WorkFlowyClientNexus.refresh_folder_cartographer_sync._canonical_path,
-        #   slice_labels=ra-notes,ra-notes-salvage,
+        #   slice_labels=ra-notes,
         #   kind=ast,
         # ]
         def _canonical_path(path: str) -> str:
@@ -14238,9 +14007,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
                 Supports cosmetic suffixes in names:
                 - trailing #tags
-                - trailing Notes/diagnostic emoji tokens (same whitelist as _is_notes_name)
+                - trailing cosmetic marker emoji tokens (CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS)
 
-                We strip from the RIGHT: once we encounter a #tag or a whitelisted emoji token,
+                We strip from the RIGHT: once we encounter a #tag or a cosmetic emoji token,
                 we drop that token and everything to its right.
                 """
                 s = (raw_name or "").strip()
@@ -14255,13 +14024,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # We truncate at the FIRST occurrence (character-wise), not just at the end.
                 # @beacon[
                 #   id=auto-beacon@refresh_folder_cartographer_sync-r800-inner1,
-                #   role=LIST OF _notes_marker_cps,
-                #   slice_labels=ra-notes,ra-notes-salvage,
+                #   role=LIST OF _cosmetic_marker_cps,
+                #   slice_labels=ra-notes,
                 #   kind=span,
                 # ]
-                _notes_marker_cps = NOTES_MARKER_FIRST_CODEPOINTS
+                _cosmetic_marker_cps = CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS
                 for _i, _ch in enumerate(s):
-                    if _ch == "#" or _ch in _notes_marker_cps:
+                    if _ch == "#" or _ch in _cosmetic_marker_cps:
                         s = s[:_i].rstrip()
                         break
                 return s
@@ -14272,12 +14041,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 tokens = s.split()
                 # @beacon[
                 #   id=auto-beacon@refresh_folder_cartographer_sync-r800-inner2,
-                #   role=LIST OF notes_prefixes,
-                #   slice_labels=ra-notes,ra-notes-salvage,
+                #   role=LIST OF cosmetic_prefixes,
+                #   slice_labels=ra-notes,
                 #   kind=span,
                 # ]
                 if tokens:
-                    notes_prefixes = NOTES_MARKER_FIRST_CODEPOINTS
+                    notes_prefixes = CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS
 
                     cut = len(tokens)
                     for i in range(len(tokens) - 1, -1, -1):
@@ -14410,49 +14179,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         "CARTO_PATH",
                     )
 
-        # 1a) Stash immediate Notes[...] subtrees keyed by ABSOLUTE PATH.
-        #
-        # IMPORTANT: during this same folder sync run, we may rewrite FILE nodes
-        # from absolute Path: → relative Path: (for portability). If we keyed
-        # stashed notes by the raw Path header, reattachment would fail.
-        #
-        # Therefore we key by resolved on-disk absolute path instead.
-        stashed_notes_by_abs_path: dict[str | None, list[str]] = {}
-        notes_moved_to_root = 0
-
-        # @beacon[
-        #   id=auto-beacon@WorkFlowyClientNexus.refresh_folder_cartographer_sync._stash_notes_node-kj4d,
-        #   role=WorkFlowyClientNexus.refresh_folder_cartographer_sync._stash_notes_node,
-        #   slice_labels=ra-notes,ra-notes-salvage,ra-notes-cartographer,
-        #   kind=ast,
-        # ]
-        def _stash_notes_node(notes_node_id: str, owner_abs_path: str | None) -> None:
-            key = _canonical_path(owner_abs_path) if owner_abs_path else None
-            stashed_notes_by_abs_path.setdefault(key, []).append(notes_node_id)
-
-        # Stash Notes directly under the folder root (they conceptually belong
-        # to the folder-level Path, if any).
-        # @beacon[
-        #   id=auto-beacon@WorkFlowyClientNexus.refresh_folder_cartographer_sync-kj4d-0001,
-        #   role=_is_notes_name is called here,
-        #   slice_labels=ra-notes,ra-notes-salvage,
-        #   kind=span,
-        # ]
-        if root_node is not None:
-            root_children = children_by_parent.get(str(folder_node_id), [])
-            for child in root_children:
-                cid = child.get("id")
-                if not cid:
-                    continue
-                cname = str(child.get("name") or "")
-                cnote = child.get("note") or child.get("no") or ""
-                if _is_notes_name(cname, cnote):
-                    _stash_notes_node(str(cid), root_path)
-                    # Already under the folder root; no move needed.
-        # @beacon-close[
-        #   id=auto-beacon@WorkFlowyClientNexus.refresh_folder_cartographer_sync-kj4d-0001,
-        # ]
-
         # 2) Find descendant FILE nodes and refresh them via refresh_file_node_beacons
         present_files: set[str] = set()
         present_paths_raw: dict[str, str] = {}
@@ -14583,44 +14309,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # .nexusignore path-pattern logic can be applied reliably.
             file_nodes_info.append((s_nid, source_path_abs, True))
 
-            # Stash immediate Notes[...] children for this FILE node by its Path.
-            # @beacon[
-            #   id=auto-beacon@WorkFlowyClientNexus.refresh_folder_cartographer_sync-kj4d-0002,
-            #   role=_is_notes_name is called here,
-            #   slice_labels=ra-notes,ra-notes-salvage,
-            #   kind=span,
-            # ]
-            file_children = children_by_parent.get(s_nid, [])
-            for child in file_children:
-                cid = child.get("id")
-                if not cid:
-                    continue
-                cname = str(child.get("name") or "")
-                cnote = child.get("note") or child.get("no") or ""
-                if not _is_notes_name(cname, cnote):
-                    continue
-                _stash_notes_node(str(cid), source_path_abs)
-                # Physically move under the folder root so that these Notes are
-                # decoupled from any structural changes to this FILE node.
-                parent_for_child = parent_of.get(str(cid))
-                if (
-                    not dry_run
-                    and parent_for_child
-                    and str(parent_for_child) != str(folder_node_id)
-                ):
-                    try:
-                        await self.move_node(str(cid), str(folder_node_id), "bottom")
-                        notes_moved_to_root += 1
-                    except Exception as e:  # noqa: BLE001
-                        log_event(
-                            "refresh_folder_cartographer_sync: failed to move Notes node "
-                            f"{cid} under folder root {folder_node_id}: {e}",
-                            "BEACON",
-                        )
-            # @beacon-close[
-            #   id=auto-beacon@WorkFlowyClientNexus.refresh_folder_cartographer_sync-kj4d-0002,
-            # ]
-
         # Compute total number of existing FILE nodes for optional job progress reporting.
         total_existing_files = sum(1 for _nid, _path, _exists in file_nodes_info if _exists)
         completed_files = 0
@@ -14671,7 +14359,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # @beacon[
         #   id=auto-beacon@refresh_folder_cartographer_sync._discover_nexusignore_sources-g9d4,
         #   role=refresh_folder_cartographer_sync._discover_nexusignore_sources,
-        #   slice_labels=ra-notes,ra-notes-salvage,ra-notes-cartographer,f9-f12-handlers,ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
+        #   slice_labels=ra-notes,ra-notes-cartographer,f9-f12-handlers,ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
         #   kind=ast,
         #   comment=.nexusignore v2 helper: discover ignore sources via ancestor walk,
         # ]
@@ -14705,7 +14393,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # @beacon[
         #   id=auto-beacon@refresh_folder_cartographer_sync._load_nexusignore_patterns-7m1p,
         #   role=refresh_folder_cartographer_sync._load_nexusignore_patterns,
-        #   slice_labels=ra-notes,ra-notes-salvage,ra-notes-cartographer,f9-f12-handlers,ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
+        #   slice_labels=ra-notes,ra-notes-cartographer,f9-f12-handlers,ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
         #   kind=ast,
         #   comment=.nexusignore v2 helper: parse patterns into segment vs path pattern lists,
         # ]
@@ -14721,7 +14409,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # @beacon[
             #   id=auto-beacon@refresh_folder_cartographer_sync._read_ignore_lines_best_effort-w6p1,
             #   role=refresh_folder_cartographer_sync._read_ignore_lines_best_effort,
-            #   slice_labels=ra-notes,ra-notes-salvage,ra-notes-cartographer,f9-f12-handlers,ra-carto-jobs,ra-reconcile,nexus--config,
+            #   slice_labels=ra-notes,ra-notes-cartographer,f9-f12-handlers,ra-carto-jobs,ra-reconcile,nexus--config,
             #   kind=ast,
             #   comment=.nexusignore helper: read ignore file lines with BOM/UTF-16 tolerance,
             # ]
@@ -14925,7 +14613,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # @beacon[
         #   id=auto-beacon@refresh_folder_cartographer_sync._safe_relpath-v3c2,
         #   role=refresh_folder_cartographer_sync._safe_relpath,
-        #   slice_labels=ra-notes,ra-notes-salvage,ra-notes-cartographer,f9-f12-handlers,ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
+        #   slice_labels=ra-notes,ra-notes-cartographer,f9-f12-handlers,ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
         #   kind=ast,
         #   comment=.nexusignore v2 helper: safe relpath + in-tree guard (commonpath),
         # ]
@@ -14944,7 +14632,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # @beacon[
         #   id=auto-beacon@refresh_folder_cartographer_sync._match_segment-2f4q,
         #   role=refresh_folder_cartographer_sync._match_segment,
-        #   slice_labels=ra-notes,ra-notes-salvage,ra-notes-cartographer,f9-f12-handlers,ra-logging,ra-carto-jobs,ra-reconcile,
+        #   slice_labels=ra-notes,ra-notes-cartographer,f9-f12-handlers,ra-logging,ra-carto-jobs,ra-reconcile,
         #   kind=ast,
         #   comment=.nexusignore v2 helper: segment (no-slash) pattern match,
         # ]
@@ -14959,7 +14647,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # @beacon[
         #   id=auto-beacon@refresh_folder_cartographer_sync._match_path-5h8n,
         #   role=refresh_folder_cartographer_sync._match_path,
-        #   slice_labels=ra-notes,ra-notes-salvage,ra-notes-cartographer,f9-f12-handlers,ra-logging,ra-carto-jobs,ra-reconcile,
+        #   slice_labels=ra-notes,ra-notes-cartographer,f9-f12-handlers,ra-logging,ra-carto-jobs,ra-reconcile,
         #   kind=ast,
         #   comment=.nexusignore v2 helper: slash-pattern (relpath) match (anchored + unanchored),
         # ]
@@ -14976,7 +14664,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # @beacon[
         #   id=auto-beacon@refresh_folder_cartographer_sync.is_ignored_path-0r7k,
         #   role=refresh_folder_cartographer_sync.is_ignored_path,
-        #   slice_labels=ra-notes,ra-notes-salvage,ra-notes-cartographer,f9-f12-handlers,ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
+        #   slice_labels=ra-notes,ra-notes-cartographer,f9-f12-handlers,ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
         #   kind=ast,
         #   comment=.nexusignore v2 helper: unified ignore decision + reason string,
         # ]
@@ -15255,31 +14943,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 if exists:
                     continue
 
-                # IMPORTANT: do NOT delete salvageable/persistent Notes-style nodes
-                # (⚠️ Parse error..., ❌ Error..., etc.) that may have a Path: line
-                # purely for reporting. These are user-facing diagnostics and should
-                # persist after the folder refresh completes.
-                # @beacon[
-                #   id=auto-beacon@WorkFlowyClientNexus.refresh_folder_cartographer_sync-kj4d-0003,
-                #   role=_is_notes_name is called here,
-                #   slice_labels=ra-notes,ra-notes-salvage,
-                #   kind=span,
-                # ]
-                node_local = node_by_id.get(str(s_nid))
-                if node_local is not None:
-                    n_name = str(node_local.get("name") or "")
-                    n_note = node_local.get("note") or node_local.get("no") or ""
-                    if _is_notes_name(n_name, str(n_note)):
-                        log_event(
-                            "refresh_folder_cartographer_sync: skipping deletion of salvageable Notes node "
-                            f"node_id={s_nid} name={n_name!r} Path=\"{source_path}\"",
-                            "BEACON",
-                        )
-                        continue
-                # @beacon-close[
-                #   id=auto-beacon@WorkFlowyClientNexus.refresh_folder_cartographer_sync-kj4d-0003,
-                # ]
-
                 try:
                     deleted_ok = await self.delete_node(s_nid)
                     if deleted_ok:
@@ -15476,14 +15139,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     current = nid
                     visited_ids: set[str] = set()
 
-                    # Notes/diagnostic emoji whitelist (matches _is_notes_name prefixes).
+                    # Cosmetic marker emoji whitelist (path/name normalization only).
                     # @beacon[
                     #   id=auto-beacon@refresh_folder_cartographer_sync-r800-inner3,
-                    #   role=LIST OF notes_prefixes,
-                    #   slice_labels=ra-notes,ra-notes-salvage,
+                    #   role=LIST OF cosmetic_prefixes,
+                    #   slice_labels=ra-notes,
                     #   kind=span,
                     # ]
-                    notes_prefixes = NOTES_MARKER_FIRST_CODEPOINTS
+                    notes_prefixes = CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS
                     # @beacon-close[
                     #   id=auto-beacon@refresh_folder_cartographer_sync-r800-inner3,
                     # ]
@@ -15527,14 +15190,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                 # We truncate at the FIRST occurrence (character-wise), not just at the end.
                                 # @beacon[
                                 #   id=auto-beacon@refresh_folder_cartographer_sync-r800-inner4,
-                                #   role=LIST OF _notes_marker_cps,
-                                #   slice_labels=ra-notes,ra-notes-salvage,
+                                #   role=LIST OF _cosmetic_marker_cps,
+                                #   slice_labels=ra-notes,
                                 #   kind=span,
                                 # ]
-                                _notes_marker_cps = NOTES_MARKER_FIRST_CODEPOINTS
+                                _cosmetic_marker_cps = CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS
                                 _cut_base = base
                                 for _i, _ch in enumerate(_cut_base):
-                                    if _ch == "#" or _ch in _notes_marker_cps:
+                                    if _ch == "#" or _ch in _cosmetic_marker_cps:
                                         _cut_base = _cut_base[:_i].rstrip()
                                         break
                                 folder_seg = _cut_base
@@ -15841,85 +15504,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 except Exception:
                     pass
 
-        # 4) Reattach stashed Notes[...] subtrees by PATH (if any)
-        notes_reattached = 0
-        notes_unmatched = 0
-
-        if stashed_notes_by_abs_path:
-            # Re-export the refreshed subtree to discover current ABS PATH → node_id mapping.
-            refreshed_nodes: list[dict[str, Any]] = []
-            try:
-                refreshed_raw = await export_nodes_impl(self, folder_node_id)
-                refreshed_nodes = refreshed_raw.get("nodes") or []
-            except Exception as e:  # noqa: BLE001
-                log_event(
-                    "refresh_folder_cartographer_sync: re-export for Notes reattach "
-                    f"failed: {e}",
-                    "BEACON",
-                )
-                refreshed_nodes = []
-
-            abs_to_node_id: dict[str, str] = {}
-            for n in refreshed_nodes or []:
-                nid = n.get("id")
-                if not nid:
-                    continue
-
-                # Resolve possibly-relative Path:/Root: to absolute so we can match
-                # stashed notes even if the note header changed from abs → relative.
-                try:
-                    resolved_here = resolve_cartographer_path_from_node(
-                        node_id=str(nid),
-                        nodes_by_id=(nodes_by_id_global or {}),
-                    )
-                    abs_path_here = str(resolved_here.get("abs_path") or "")
-                except Exception:
-                    abs_path_here = ""
-
-                if not abs_path_here:
-                    continue
-
-                key = _canonical_path(abs_path_here)
-                abs_to_node_id[key] = str(nid)
-
-            total_stashed = sum(len(v) for v in stashed_notes_by_abs_path.values())
-
-            if dry_run:
-                # In dry-run mode, just compute how many would be reattached vs left
-                for key, ids_list in stashed_notes_by_abs_path.items():
-                    if key is not None and key in abs_to_node_id:
-                        notes_reattached += len(ids_list)
-                    else:
-                        notes_unmatched += len(ids_list)
-            else:
-                for key, ids_list in stashed_notes_by_abs_path.items():
-                    if key is not None and key in abs_to_node_id:
-                        target_parent_id = abs_to_node_id[key]
-                        for nid2 in ids_list:
-                            try:
-                                await self.move_node(nid2, target_parent_id, "bottom")
-                                notes_reattached += 1
-                            except Exception as e:  # noqa: BLE001
-                                log_event(
-                                    "refresh_folder_cartographer_sync: failed to reattach Notes "
-                                    f"node {nid2} under {target_parent_id}: {e}",
-                                    "BEACON",
-                                )
-                    else:
-                        # No matching PATH in the refreshed subtree; leave Notes under
-                        # the folder root (their stashed location) and count them as
-                        # unmatched.
-                        notes_unmatched += len(ids_list)
-        else:
-            total_stashed = 0
-
         log_event(
             "refresh_folder_cartographer_sync complete for "
             f"{folder_node_id} (refreshed_files={refreshed_count}, "
             f"ignored_existing_files={ignored_existing_files}, ignored_disk_files={ignored_disk_files}, "
-            f"new_files={new_files_created}, new_folders={new_folders_created}, files_deleted={files_deleted}, "
-            f"notes_stashed={total_stashed}, notes_reattached={notes_reattached}, "
-            f"notes_unmatched={notes_unmatched})",
+            f"new_files={new_files_created}, new_folders={new_folders_created}, files_deleted={files_deleted})",
             "BEACON",
         )
 
@@ -15951,595 +15540,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             "new_files_created": new_files_created,
             "new_folders_created": new_folders_created,
             "files_deleted": files_deleted,
-            "notes_stashed": total_stashed,
-            "notes_moved_to_root": notes_moved_to_root,
-            "notes_reattached": notes_reattached,
-            "notes_unmatched": notes_unmatched,
-        }
-
-    # @beacon[
-    #   id=auto-beacon@WorkFlowyClientNexus._collect_notes_salvage_context_for_file-u655,
-    #   role=⚡ _collect_notes_salvage_context_for_file(self),
-    #   slice_labels=ra-notes,ra-notes-salvage,ra-notes-cartographer,core-v1-keep,
-    #   kind=ast,
-    # ]
-    async def _collect_notes_salvage_context_for_file(
-        self,
-        *,
-        flat_nodes: list[dict[str, Any]],
-        file_node_id: str,
-        source_path: str,
-        dry_run: bool,
-    ) -> NotesSalvageContext:
-        """Collect NOTES salvage metadata for a single Cartographer FILE node.
-
-        When not dry_run, beacon-scoped and generic Notes[...] roots are
-        moved temporarily under the FILE node before reconcile_tree runs.
-        This decouples NOTES from structural mutations while retaining
-        explicitly_preserved_ids as the primary deletion guard.
-
-        Markdown opt-out (May 2026)
-        ---------------------------
-        For .md files this entire salvage machinery is disabled and an empty
-        context is returned. The salvage logic was designed for source-code
-        FILE refreshes that genuinely tear down and rebuild the AST subtree
-        under the FILE node, where structural changes can orphan user-
-        authored Notes children. Markdown's roundtrip never tears down the
-        structural subtree: every heading on disk corresponds 1:1 to a
-        Workflowy node, so there is nothing to salvage. Worse, Dan-style
-        Markdown headings frequently start with NOTES marker emoji
-        (📝 / 💡 / 🌟 / 📌 / 🧠 / etc.) as part of their actual heading text
-        — these are NOT user-authored persistent Notes nodes but the
-        emoji-prefix heuristic in `_is_notes_name` cannot distinguish them.
-        Engaging the park-then-restore dance for those nodes is wasted work
-        in the steady-state happy path and risks duplication if a user
-        edits an emoji-prefixed Markdown heading directly on disk before
-        the next F12+1 (the cached Workflowy node gets parked at the FILE
-        root, reconcile creates a new node under the structural parent
-        keyed off the renamed disk heading, then restore moves the parked
-        original back — result: two siblings under the same parent).
-        Returning an empty context here ensures all emoji-prefixed Markdown
-        headings flow through the normal reconcile path identified by
-        MD_PATH or beacon id, with no parking moves.
-        """
-        if isinstance(source_path, str) and source_path.lower().endswith(".md"):
-            try:
-                log_event(
-                    "_collect_notes_salvage_context_for_file: skipping NOTES salvage for Markdown file "
-                    f"file={file_node_id} path={source_path} mode={mode}",
-                    "BEACON",
-                )
-            except Exception:
-                pass
-            return NotesSalvageContext()
-
-        # @beacon[
-        #   id=auto-beacon@WorkFlowyClientNexus._collect_notes_salvage_context_for_file._canonical_path-uhh8,
-        #   role=WorkFlowyClientNexus._collect_notes_salvage_context_for_file._canonical_path,
-        #   slice_labels=ra-notes,
-        #   kind=ast,
-        # ]
-        def _canonical_path(path: str) -> str:
-            return os.path.normcase(os.path.normpath(path))
-
-        ctx = NotesSalvageContext()
-
-        # Build parent→children and id→node indexes once for this snapshot.
-        children_by_parent: dict[str, list[dict[str, Any]]] = {}
-        nodes_by_id: dict[str, dict[str, Any]] = {}
-        for n in flat_nodes:
-            nid = n.get("id")
-            if not nid:
-                continue
-            s_nid = str(nid)
-            nodes_by_id[s_nid] = n
-            pid = n.get("parent_id") or n.get("parentId")
-            if pid:
-                children_by_parent.setdefault(str(pid), []).append(n)
-
-        # 1) FILE-level Notes[...] roots keyed by canonical Path.
-        # @beacon[
-        #   id=auto-beacon@WorkFlowyClientNexus._collect_notes_salvage_context_for_file-lj4d-1000,
-        #   role=_is_notes_name is called here,
-        #   slice_labels=ra-notes,ra-notes-salvage,
-        #   kind=span,
-        # ]
-        file_children = children_by_parent.get(str(file_node_id), [])
-        file_path_key = _canonical_path(source_path) if source_path else None
-        for child in file_children:
-            cid = child.get("id")
-            if not cid:
-                continue
-            cname = str(child.get("name") or "")
-            cnote = child.get("note") or child.get("no") or ""
-            is_notes = _is_notes_name(cname, cnote)
-            if is_notes:
-                ctx.stashed_notes_by_path.setdefault(file_path_key, []).append(str(cid))
-                ctx.total_notes_to_salvage += 1
-            # Debug: classify FILE-level children
-            try:
-                if is_notes:
-                    log_event(
-                        "NOTES_CLASSIFY bucket=file_level "
-                        f"file={file_node_id} nid={cid} name={cname!r} parent={file_node_id}",
-                        "BEACON",
-                    )
-            except Exception:
-                pass
-        # @beacon-close[
-        #   id=auto-beacon@WorkFlowyClientNexus._collect_notes_salvage_context_for_file-lj4d-1000,
-        # ]
-
-        # 2) Beacon-scoped Notes[...] subtrees.
-        for n in flat_nodes:
-            nid = n.get("id")
-            if not nid:
-                continue
-            note = n.get("note") or ""
-            if "BEACON (" not in str(note):
-                continue
-
-            beacon_id_val: str | None = None
-            for line in str(note).splitlines():
-                stripped = line.strip()
-                if stripped.startswith("id:"):
-                    beacon_id_val = stripped.split(":", 1)[1].strip()
-                    break
-            if not beacon_id_val:
-                continue
-
-            # @beacon[
-            #   id=auto-beacon@WorkFlowyClientNexus._collect_notes_salvage_context_for_file-lj4d-1001,
-            #   role=_is_notes_name is called here,
-            #   slice_labels=ra-notes,ra-notes-salvage,
-            #   kind=span,
-            # ]
-            sid = str(nid)
-            children = children_by_parent.get(sid, [])
-            for child in children:
-                cid = child.get("id")
-                if not cid:
-                    continue
-                cname = str(child.get("name") or "")
-                cnote = child.get("note") or child.get("no") or ""
-                is_notes = _is_notes_name(cname, cnote)
-                if is_notes:
-                    ctx.saved_notes_by_beacon.setdefault(beacon_id_val, []).append(str(cid))
-                    ctx.total_notes_to_salvage += 1
-                    # Debug: classify beacon-scoped
-                    try:
-                        log_event(
-                            "NOTES_CLASSIFY bucket=beacon_scoped "
-                            f"file={file_node_id} nid={cid} name={cname!r} parent={sid} beacon_id={beacon_id_val}",
-                            "BEACON",
-                        )
-                    except Exception:
-                        pass
-            # @beacon-close[
-            #   id=auto-beacon@WorkFlowyClientNexus._collect_notes_salvage_context_for_file-lj4d-1001,
-            # ]
-
-        # 3) Generic Notes[...] under non-FILE, non-beacon parents. These would
-        # otherwise block deletion of their structural parents during
-        # incremental reconcile.
-        salvaged_ids: set[str] = set()
-        for ids_list in ctx.saved_notes_by_beacon.values():
-            salvaged_ids.update(ids_list)
-
-        # @beacon[
-        #   id=auto-beacon@WorkFlowyClientNexus._collect_notes_salvage_context_for_file-lj4d-1002,
-        #   role=_is_notes_name is called here,
-        #   slice_labels=ra-notes,ra-notes-salvage,
-        #   kind=span,
-        # ]
-        for parent_id, children in children_by_parent.items():
-            if parent_id == str(file_node_id):
-                continue
-
-            parent_node = nodes_by_id.get(parent_id) or {}
-            parent_note = parent_node.get("note") or ""
-            # Skip parents that are themselves beacon nodes – their Notes are
-            # already tracked in saved_notes_by_beacon.
-            if "BEACON (" in str(parent_note):
-                continue
-
-            for child in children:
-                cid = child.get("id")
-                if not cid:
-                    continue
-                cid_str = str(cid)
-                if cid_str in salvaged_ids:
-                    continue
-                cname = str(child.get("name") or "")
-                cnote = child.get("note") or child.get("no") or ""
-                is_notes = _is_notes_name(cname, cnote)
-                if is_notes:
-                    ctx.generic_notes_by_parent.setdefault(parent_id, []).append(cid_str)
-                    ctx.total_notes_to_salvage += 1
-                    # Debug: classify generic
-                    try:
-                        log_event(
-                            "NOTES_CLASSIFY bucket=generic "
-                            f"file={file_node_id} nid={cid_str} name={cname!r} parent={parent_id}",
-                            "BEACON",
-                        )
-                    except Exception:
-                        pass
-        # @beacon-close[
-        #   id=auto-beacon@WorkFlowyClientNexus._collect_notes_salvage_context_for_file-lj4d-1002,
-        # ]
-
-        # 4) Pre-salvage moves. No parking-node/full-rebuild mode remains.
-        # Move beacon-scoped and generic Notes roots directly under the FILE
-        # node so reconcile_tree cannot mutate them through a structural parent.
-        if not dry_run:
-            # Beacon-scoped first
-            for notes_list in ctx.saved_notes_by_beacon.values():
-                for nid in notes_list:
-                    try:
-                        await self.move_node(nid, str(file_node_id), "bottom")
-                        ctx.notes_moved_to_parking += 1
-                    except Exception as e:  # noqa: BLE001
-                        log_event(
-                            f"Failed to move notes node {nid} to file root {file_node_id}: {e}",
-                            "BEACON",
-                        )
-            # Then generic Notes under non-FILE, non-beacon parents
-            for notes_list in ctx.generic_notes_by_parent.values():
-                for nid in notes_list:
-                    try:
-                        await self.move_node(nid, str(file_node_id), "bottom")
-                        ctx.notes_moved_to_parking += 1
-                    except Exception as e:  # noqa: BLE001
-                        log_event(
-                            f"Failed to move generic notes node {nid} to file root {file_node_id}: {e}",
-                            "BEACON",
-                        )
-
-        # 5) Log summary for observability.
-        try:
-            log_event(
-                "collect_notes_salvage_context_for_file "
-                f"mode=incremental file={file_node_id} path={source_path} "
-                f"beacon_roots={sum(len(v) for v in ctx.saved_notes_by_beacon.values())} "
-                f"generic_parents={len(ctx.generic_notes_by_parent)} "
-                f"notes_moved_pre_reconcile={ctx.notes_moved_to_parking}",
-                "BEACON",
-            )
-        except Exception:
-            pass
-
-        return ctx
-
-    # @beacon[
-    #   id=auto-beacon@WorkFlowyClientNexus._restore_notes_for_file-aya1,
-    #   role=⚡ _restore_notes_for_file(self),
-    #   slice_labels=ra-notes,ra-notes-salvage,ra-notes-cartographer,core-v1-keep,
-    #   kind=ast,
-    # ]
-    async def _restore_notes_for_file(
-        self,
-        *,
-        file_node_id: str,
-        source_path: str,
-        salvage_ctx: NotesSalvageContext,
-        dry_run: bool,
-    ) -> dict[str, int]:
-        """Restore NOTES after structural changes for a single FILE node.
-
-        Responsibilities:
-        - Re-export the FILE subtree and find new beacon nodes by `id:`.
-        - Move beacon-scoped Notes[...] roots under their new parents (or under
-          a 🧩 Notes (salvaged) node when the beacon disappeared).
-        - Reattach FILE-level Notes[...] roots keyed by canonical Path so they
-          remain directly under the FILE node.
-        - Reattach generic Notes[...] that were temporarily moved off
-          non-FILE, non-beacon parents in the incremental path, or salvage
-          them under 🧩 Notes (salvaged) when their original parents vanish.
-
-        This helper is used by the incremental F12 path as a
-        belt-and-suspenders layer on top of explicitly_preserved_ids.
-
-        Markdown opt-out (May 2026)
-        ---------------------------
-        For .md files this entire salvage machinery is disabled. The matching
-        guard in `_collect_notes_salvage_context_for_file` returns an empty
-        context for Markdown files, so by the time we get here `salvage_ctx`
-        will already be empty — but we add a parallel early-return guard
-        here so future callers that build their own `salvage_ctx` cannot
-        accidentally re-engage the park-then-restore dance for Markdown.
-        See the docstring of `_collect_notes_salvage_context_for_file` for
-        the full rationale.
-        """
-        if isinstance(source_path, str) and source_path.lower().endswith(".md"):
-            try:
-                log_event(
-                    "_restore_notes_for_file: skipping NOTES restore for Markdown file "
-                    f"file={file_node_id} path={source_path}",
-                    "BEACON",
-                )
-            except Exception:
-                pass
-            return {
-                "notes_identified_for_salvage": 0,
-                "notes_salvaged": 0,
-                "notes_orphaned": 0,
-                "notes_stashed_by_path": 0,
-                "notes_path_reattached": 0,
-                "notes_path_unmatched": 0,
-                "notes_moved_to_parking": 0,
-                "generic_notes_reattached": 0,
-                "generic_notes_salvaged": 0,
-            }
-
-        # @beacon[
-        #   id=auto-beacon@WorkFlowyClientNexus._restore_notes_for_file._canonical_path-cnpc,
-        #   role=WorkFlowyClientNexus._restore_notes_for_file._canonical_path,
-        #   slice_labels=ra-notes,
-        #   kind=ast,
-        # ]
-        def _canonical_path(path: str) -> str:
-            return os.path.normcase(os.path.normpath(path))
-
-        # 1) Re-export refreshed subtree under the FILE node.
-        try:
-            refreshed_raw = await export_nodes_impl(self, file_node_id)
-            refreshed_nodes = refreshed_raw.get("nodes") or []
-        except Exception as e:  # noqa: BLE001
-            log_event(
-                f"_restore_notes_for_file: export_nodes_impl failed for {file_node_id}: {e}",
-                "BEACON",
-            )
-            refreshed_nodes = []
-
-        node_by_id: dict[str, dict[str, Any]] = {}
-        children_by_parent: dict[str, list[dict[str, Any]]] = {}
-        for n in refreshed_nodes:
-            nid = n.get("id")
-            if not nid:
-                continue
-            s_nid = str(nid)
-            node_by_id[s_nid] = n
-            pid = n.get("parent_id") or n.get("parentId")
-            if pid:
-                children_by_parent.setdefault(str(pid), []).append(n)
-
-        salvaged_root_id: str | None = None
-
-        # @beacon[
-        #   id=auto-beacon@WorkFlowyClientNexus._restore_notes_for_file._ensure_salvaged_root-s2b8,
-        #   role=WorkFlowyClientNexus._restore_notes_for_file._ensure_salvaged_root,
-        #   slice_labels=ra-notes,ra-notes-salvage,
-        #   kind=ast,
-        # ]
-        async def _ensure_salvaged_root() -> str | None:
-            """Locate or create the 🧩 Notes (salvaged) root under the FILE node."""
-            nonlocal salvaged_root_id
-
-            if dry_run:
-                return None
-            if salvaged_root_id is not None:
-                return salvaged_root_id
-
-            # Try to locate an existing salvaged root first.
-            # @beacon[
-            #   id=auto-beacon@WorkFlowyClientNexus._restore_notes_for_file._ensure_salvaged_root._is_notes_name-nj4d-1000,
-            #   role=_is_notes_name is called here,
-            #   slice_labels=ra-notes,ra-notes-salvage,
-            #   kind=span,
-            # ]
-            for child in children_by_parent.get(str(file_node_id), []) or []:
-                cid = child.get("id")
-                if not cid:
-                    continue
-                cname = str(child.get("name") or "")
-                if _is_notes_name(cname) and "salvaged" in cname.lower():
-                    salvaged_root_id = str(cid)
-                    return salvaged_root_id
-                # @beacon-close[
-                #   id=auto-beacon@WorkFlowyClientNexus._restore_notes_for_file._ensure_salvaged_root._is_notes_name-nj4d-1000,
-                # ]
-
-            # Create a new salvaged root.
-            req = NodeCreateRequest(
-                name="🧩 Notes (salvaged)",
-                parent_id=str(file_node_id),
-                note=None,
-                layoutMode=None,
-                position="bottom",
-            )
-            try:
-                created = await self.create_node(
-                    req,
-                    _internal_call=True,
-                )
-                salvaged_root_id = created.id
-            except Exception as e:  # noqa: BLE001
-                raise NetworkError(
-                    f"Failed to create 'Notes (salvaged)' node: {e}",
-                ) from e
-            return salvaged_root_id
-
-        # 2) Build beacon_id → new Workflowy node id mapping.
-        new_beacon_nodes: dict[str, str] = {}
-        for n in refreshed_nodes:
-            nid = n.get("id")
-            if not nid:
-                continue
-            note = n.get("note") or n.get("no") or ""
-            if "BEACON (" not in str(note):
-                continue
-            beacon_id_val: str | None = None
-            for line in str(note).splitlines():
-                stripped = line.strip()
-                if stripped.startswith("id:"):
-                    beacon_id_val = stripped.split(":", 1)[1].strip()
-                    break
-            if beacon_id_val:
-                new_beacon_nodes[beacon_id_val] = str(nid)
-
-        # 3) Reattach beacon-scoped NOTES.
-        notes_salvaged = 0
-        notes_orphaned = 0
-
-        if salvage_ctx.saved_notes_by_beacon:
-            if dry_run:
-                for beacon_id, ids_list in salvage_ctx.saved_notes_by_beacon.items():
-                    if beacon_id in new_beacon_nodes:
-                        notes_salvaged += len(ids_list)
-                    else:
-                        notes_orphaned += len(ids_list)
-            else:
-                for beacon_id, ids_list in salvage_ctx.saved_notes_by_beacon.items():
-                    target_parent = new_beacon_nodes.get(beacon_id)
-                    if target_parent:
-                        for nid in ids_list:
-                            try:
-                                await self.move_node(nid, target_parent, "bottom")
-                                notes_salvaged += 1
-                            except Exception as e:  # noqa: BLE001
-                                log_event(
-                                    f"Failed to reattach notes node {nid} to beacon {beacon_id}: {e}",
-                                    "BEACON",
-                                )
-                    else:
-                        # Orphaned – move under 'Notes (salvaged)' under the FILE
-                        # node if possible.
-                        if not ids_list:
-                            continue
-                        root_id = await _ensure_salvaged_root()
-                        for nid in ids_list:
-                            if dry_run or root_id is None:
-                                notes_orphaned += 1
-                                continue
-                            try:
-                                await self.move_node(nid, root_id, "bottom")
-                                notes_orphaned += 1
-                            except Exception as e:  # noqa: BLE001
-                                log_event(
-                                    f"Failed to move notes node {nid} to salvaged root: {e}",
-                                    "BEACON",
-                                )
-
-        # 4) Generic Notes[...] reattachment for incremental path.
-        generic_reattached = 0
-        generic_salvaged = 0
-
-        if salvage_ctx.generic_notes_by_parent:
-            if dry_run:
-                for parent_id, ids_list in salvage_ctx.generic_notes_by_parent.items():
-                    if parent_id in node_by_id:
-                        generic_reattached += len(ids_list)
-                    else:
-                        generic_salvaged += len(ids_list)
-            else:
-                for parent_id, ids_list in salvage_ctx.generic_notes_by_parent.items():
-                    parent_exists = parent_id in node_by_id
-                    if parent_exists:
-                        for nid in ids_list:
-                            if nid not in node_by_id:
-                                # Note vanished entirely; treat as orphan.
-                                generic_salvaged += 1
-                                try:
-                                    log_event(
-                                        "NOTES_RESTORE_GENERIC parent_exists_but_node_missing "
-                                        f"file={file_node_id} nid={nid} intended_parent={parent_id}",
-                                        "BEACON",
-                                    )
-                                except Exception:
-                                    pass
-                                continue
-                            try:
-                                await self.move_node(nid, parent_id, "bottom")
-                                generic_reattached += 1
-                                try:
-                                    log_event(
-                                        "NOTES_RESTORE_GENERIC reattached "
-                                        f"file={file_node_id} nid={nid} parent={parent_id}",
-                                        "BEACON",
-                                    )
-                                except Exception:
-                                    pass
-                            except Exception as e:  # noqa: BLE001
-                                log_event(
-                                    f"Failed to reattach generic notes node {nid} to parent {parent_id}: {e}",
-                                    "BEACON",
-                                )
-                    else:
-                        # Original structural parent is gone – salvage under
-                        # 🧩 Notes (salvaged) if possible.
-                        root_id = await _ensure_salvaged_root()
-                        for nid in ids_list:
-                            if dry_run or root_id is None:
-                                generic_salvaged += 1
-                                continue
-                            try:
-                                await self.move_node(nid, root_id, "bottom")
-                                generic_salvaged += 1
-                            except Exception as e:  # noqa: BLE001
-                                log_event(
-                                    f"Failed to move generic notes node {nid} to salvaged root: {e}",
-                                    "BEACON",
-                                )
-
-        # 5) FILE-level path-based Notes[...] reattachment (immediate Notes under
-        # the FILE node whose Path matches source_path).
-        total_notes_stashed_by_path = sum(
-            len(v) for v in salvage_ctx.stashed_notes_by_path.values()
-        ) if salvage_ctx.stashed_notes_by_path else 0
-        notes_path_reattached = 0
-        notes_path_unmatched = 0
-
-        if total_notes_stashed_by_path:
-            if dry_run:
-                for key, ids_list in salvage_ctx.stashed_notes_by_path.items():
-                    if key is not None and key == _canonical_path(source_path):
-                        notes_path_reattached += len(ids_list)
-                    else:
-                        notes_path_unmatched += len(ids_list)
-            else:
-                file_path_key_canonical = _canonical_path(source_path) if source_path else None
-                for key, ids_list in salvage_ctx.stashed_notes_by_path.items():
-                    if key is not None and key == file_path_key_canonical:
-                        for nid in ids_list:
-                            try:
-                                await self.move_node(nid, str(file_node_id), "bottom")
-                                notes_path_reattached += 1
-                            except Exception as e:  # noqa: BLE001
-                                log_event(
-                                    "_restore_notes_for_file: failed to reattach FILE-level Notes "
-                                    f"node {nid} under {file_node_id}: {e}",
-                                    "BEACON",
-                                )
-                    else:
-                        notes_path_unmatched += len(ids_list)
-
-        # 6) Log summary and return counts.
-        try:
-            log_event(
-                "_restore_notes_for_file "
-                f"file={file_node_id} path={source_path} "
-                f"identified={salvage_ctx.total_notes_to_salvage} "
-                f"notes_salvaged={notes_salvaged} notes_orphaned={notes_orphaned} "
-                f"generic_reattached={generic_reattached} generic_salvaged={generic_salvaged} "
-                f"stashed_by_path={total_notes_stashed_by_path} "
-                f"path_reattached={notes_path_reattached} path_unmatched={notes_path_unmatched} "
-                f"notes_moved_pre_reconcile={salvage_ctx.notes_moved_to_parking}",
-                "BEACON",
-            )
-        except Exception:
-            pass
-
-        return {
-            "notes_identified_for_salvage": salvage_ctx.total_notes_to_salvage,
-            "notes_salvaged": notes_salvaged,
-            "notes_orphaned": notes_orphaned,
-            "notes_stashed_by_path": total_notes_stashed_by_path,
-            "notes_path_reattached": notes_path_reattached,
-            "notes_path_unmatched": notes_path_unmatched,
-            "notes_moved_to_parking": salvage_ctx.notes_moved_to_parking,
-            "generic_notes_reattached": generic_reattached,
-            "generic_notes_salvaged": generic_salvaged,
         }
 
 # @beacon-close[

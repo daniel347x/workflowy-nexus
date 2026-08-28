@@ -565,79 +565,6 @@ def _is_markdown_span_beacon_node(node: Dict[str, Any]) -> bool:
 
 
 # @beacon[
-#   id=auto-beacon@_load_notes_name_predicate-r6s2,
-#   role=• ƒ _load_notes_name_predicate(),
-#   slice_labels=nexus-md-header-path,ra-notes,ra-notes-salvage,carto-rev-markdown-full,
-#   kind=ast,
-# ]
-def _load_notes_name_predicate():
-    """Load the canonical NOTES/subtree classifier from workflowy_mcp.
-
-    IMPORTANT: the salvageable/Notes emoji set must remain defined in exactly
-    one place. We therefore import the canonical `_is_notes_name` helper rather
-    than duplicating any emoji list in markdown_roundtrip.py.
-    """
-    import importlib
-
-    module_name = "workflowy_mcp.client.api_client_nexus"
-    try:
-        module = importlib.import_module(module_name)
-        predicate = getattr(module, "_is_notes_name", None)
-        if callable(predicate):
-            return predicate
-    except Exception:
-        pass
-
-    here = os.path.dirname(os.path.abspath(__file__))
-    candidate_parents = [
-        os.path.join(here, "src"),
-        os.path.join(here, "MCP_Servers"),
-    ]
-    for candidate in candidate_parents:
-        if not os.path.isdir(os.path.join(candidate, "workflowy_mcp")):
-            continue
-        if candidate not in sys.path:
-            sys.path.insert(0, candidate)
-        try:
-            module = importlib.import_module(module_name)
-            predicate = getattr(module, "_is_notes_name", None)
-            if callable(predicate):
-                return predicate
-        except Exception:
-            continue
-
-    return None
-
-
-# @beacon[
-#   id=auto-beacon@_NOTES_NAME_PREDICATE-lecc,
-#   role=_NOTES_NAME_PREDICATE,
-#   slice_labels=carto-rev-markdown-full,
-#   kind=ast,
-# ]
-_NOTES_NAME_PREDICATE = _load_notes_name_predicate()
-
-
-# @beacon[
-#   id=auto-beacon@_is_persistent_notes_subtree-v9k4,
-#   role=• ƒ _is_persistent_notes_subtree(node),
-#   slice_labels=nexus-md-header-path,ra-notes,ra-notes-salvage,carto-rev-markdown-full,
-#   kind=ast,
-# ]
-def _is_persistent_notes_subtree(node: Dict[str, Any]) -> bool:
-    """Return True for salvageable/persistent Notes-style Workflowy subtrees."""
-    predicate = _NOTES_NAME_PREDICATE
-    if not callable(predicate):
-        return False
-    raw_name = str(node.get("name") or "")
-    note = str(node.get("note") or "")
-    try:
-        return bool(predicate(raw_name, note))
-    except Exception:
-        return False
-
-
-# @beacon[
 #   id=auto-beacon@_collect_markdown_ast_beacon_nodes-w8d3,
 #   role=ƒ _collect_markdown_ast_beacon_nodes(root_node),
 #   slice_labels=nexus-md-header-path,carto-rev-markdown-full,nexus--tags,
@@ -685,13 +612,10 @@ def _collect_markdown_ast_beacon_nodes(root_node: Dict[str, Any]) -> list[tuple[
         """Recurse, accumulating disk-emitted heading text at each depth."""
         if not isinstance(node, dict):
             return
-        # F12+3 is Workflowy -> disk. We deliberately do NOT skip
-        # `_is_persistent_notes_subtree(node)` here. That filter is for the
-        # OPPOSITE direction (F12+1 disk -> Workflowy salvage). In F12+3, a
-        # Notes-style subtree in Workflowy is exactly what the user wants
-        # written to disk; filtering it out makes new Workflowy-only nodes
-        # disappear silently. SPAN beacons are still filtered because they
-        # are Workflowy-only navigation aids, not heading content.
+        # F12+3 is Workflowy -> disk. Emoji-prefixed nodes (📝, 💡, 🌟, 📌, etc.)
+        # added directly in Workflowy are heading content here and MUST be
+        # written to disk. SPAN beacons are filtered because they are
+        # Workflowy-only navigation aids, not heading content.
         if _is_markdown_span_beacon_node(node):
             return
 
@@ -1048,11 +972,9 @@ def nexus_to_tokens(node: Dict[str, Any], depth: int = 0) -> List[str]:
             if (child.get("name") or "").strip() != "⚙️ YAML Frontmatter"
             and (child.get("name") or "").strip() != MD_LEADING_TEXT_NODE_NAME
             and not _is_markdown_span_beacon_node(child)
-            # NOTE: do NOT filter _is_persistent_notes_subtree here. F12+3 is
-            # Workflowy -> disk; emoji-prefixed nodes (📝, 💡, 🌟, 📌, etc.) added
-            # directly in Workflowy must be written to disk on F12+3. The
-            # "persistent notes" salvage filter is only meaningful for the
-            # F12+1 disk -> Workflowy reconcile direction.
+            # NOTE: every non-SPAN child emits. F12+3 is Workflowy -> disk;
+            # emoji-prefixed nodes (📝, 💡, 🌟, 📌, etc.) added directly in
+            # Workflowy must be written to disk.
         ]
 
         # Emission order MUST match on-disk file order: frontmatter first, then
@@ -1093,10 +1015,8 @@ def nexus_to_tokens(node: Dict[str, Any], depth: int = 0) -> List[str]:
         lines.append("")
 
     for child in children_sorted:
-        # See comment in depth==0 branch above: do NOT filter
-        # `_is_persistent_notes_subtree(child)` here. F12+3 must emit
-        # emoji-prefixed user-added subtrees to disk; the persistent-notes
-        # salvage filter is for F12+1 disk -> Workflowy reconcile only.
+        # Every non-SPAN child emits (F12+3 must write emoji-prefixed
+        # user-added subtrees to disk).
         if _is_markdown_span_beacon_node(child):
             continue
         lines.extend(nexus_to_tokens(child, depth + 1))

@@ -95,7 +95,6 @@ from .config import (
     is_carto_job_terminal,
     CARTO_GC_ELIGIBLE_STATUSES,
     merge_write_carto_job_status,
-    get_nexus_runs_base_dir,
     get_runtime_subdir,
     get_server_config,
     get_server_config_meta,
@@ -9402,7 +9401,6 @@ def _carto_account_scope_and_env() -> tuple[str, dict[str, str]]:
         raise RuntimeError("WORKFLOWY_API_KEY is not configured for CARTO launch.")
     base_url = str(getattr(client.config, "base_url", "https://workflowy.com/api/v1"))
     env["WORKFLOWY_API_KEY"] = api_key
-    env.setdefault("NEXUS_RUNS_BASE", str(get_nexus_runs_base_dir()))
     return derive_account_scope_id(base_url, api_key), env
 
 
