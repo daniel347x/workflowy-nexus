@@ -2902,14 +2902,14 @@ def resolve_cartographer_path_from_node(
             #   slice_labels=ra-notes,nexus--config,
             #   kind=span,
             # ]
-            notes_prefixes = CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS
+            cosmetic_prefixes = CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS
             cut = len(tokens)
             for i in range(len(tokens) - 1, -1, -1):
                 t = str(tokens[i])
                 if t.startswith("#"):
                     cut = i
                     continue
-                if t and t[0] in notes_prefixes:
+                if t and t[0] in cosmetic_prefixes:
                     cut = i
                     continue
                 break
@@ -3344,9 +3344,9 @@ def normalize_cartographer_path(file_path: str | None) -> str | None:
 #
 # @beacon[
 #   id=auto-beacon@COSMETIC_SUFFIX_FIRST_CODEPOINTS-s06a,
-#   role=CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS (cosmetic path/name normalization only),
 #   slice_labels=nexus-path-resolution-logic,nexus--config,
 #   kind=span,
+#   comment=CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS (cosmetic path/name normalization only),
 # ]
 CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS: frozenset[str] = frozenset(
     p[0]
@@ -3359,24 +3359,48 @@ CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS: frozenset[str] = frozenset(
 #   id=auto-beacon@COSMETIC_SUFFIX_FIRST_CODEPOINTS-s06a,
 # ]
 
+# Producer grammar for Cartographer parse-error sentinel names (S06): the
+# exact base forms emitted via ``_warn_name(...)`` in nexus_map_codebase.
+_CARTOGRAPHER_PARSE_ERROR_SENTINEL_NAMES: frozenset[str] = frozenset({
+    "⚠️ MD Parse Error",
+    "⚠️ Parse Error",
+    "⚠️ Parse Error (JS/TS)",
+    "⚠️ Parse Error (VUE script JS/TS)",
+    "⚠️ Parse Error (VUE)",
+})
+
+# ``_warn_name`` appends " [YYYY-MM-DD HH:MM:SS]" to the base sentinel name.
+_WARN_NAME_TIMESTAMP_SUFFIX_RE = re.compile(
+    r"^(?P<base>.*?) \[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]$"
+)
+
 
 # @beacon[
 #   id=auto-beacon@_is_cartographer_parse_error_sentinel-s06b,
-#   role=ƒ _is_cartographer_parse_error_sentinel(name),
 #   slice_labels=ra-reconcile,f9-f12-handlers,
 #   kind=ast,
-#   comment=Narrow pure diagnostic predicate (S06): matches ONLY the Cartographer-generated parse-error sentinel name shape (⚠️ + 'Parse Error…'), replacing the retired broad Notes emoji whitelist in the folder-refresh parse-error promotion. Never classifies arbitrary emoji-prefixed user nodes.,
+#   comment=ƒ _is_cartographer_parse_error_sentinel(name): narrow pure diagnostic predicate (S06) — producer-exact match against the Cartographer-generated parse-error sentinel name grammar (the five _warn_name forms in nexus_map_codebase, with optional '[YYYY-MM-DD HH:MM:SS]' timestamp suffix), replacing the retired broad Notes emoji whitelist in the folder-refresh parse-error promotion. Never classifies arbitrary user nodes, including same-emoji (⚠️) user headings.,
 # ]
 def _is_cartographer_parse_error_sentinel(name: str) -> bool:
     """Return True only for Cartographer-generated parse-error sentinel names.
 
-    Cartographer emits parse-error sentinel nodes named e.g. "⚠️ Parse Error",
-    "⚠️ MD Parse Error", "⚠️ Parse Error (JS/TS)". The predicate requires the
-    diagnostic ⚠ prefix AND an explicit "parse error" denotation, so ordinary
-    user nodes (emoji-prefixed or not) are never classified as sentinels.
+    Producer-exact predicate: Cartographer emits parse-error sentinels via
+    ``_warn_name(...)`` in exactly these base forms (with an optional
+    ``[YYYY-MM-DD HH:MM:SS]`` timestamp suffix appended by ``_warn_name``):
+
+    - "⚠️ MD Parse Error"
+    - "⚠️ Parse Error"
+    - "⚠️ Parse Error (JS/TS)"
+    - "⚠️ Parse Error (VUE script JS/TS)"
+    - "⚠️ Parse Error (VUE)"
+
+    Anything else — including same-emoji user headings such as
+    "⚠️ My parse error analysis" — is NOT a sentinel.
     """
-    stripped = (name or "").lstrip()
-    return stripped.startswith("⚠") and "parse error" in stripped.casefold()
+    stripped = (name or "").strip()
+    match = _WARN_NAME_TIMESTAMP_SUFFIX_RE.match(stripped)
+    base = match.group("base") if match else stripped
+    return base in _CARTOGRAPHER_PARSE_ERROR_SENTINEL_NAMES
 
 
 # @beacon[
@@ -13911,7 +13935,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             if pid:
                 parent_of[s_nid] = str(pid)
 
-        # Children index for immediate child lookups (Notes stashing)
+        # Children index for immediate child lookups (used by folder creation).
         children_by_parent: dict[str, list[dict[str, Any]]] = {}
         for n in flat_nodes:
             nid = n.get("id")
@@ -14046,7 +14070,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 #   kind=span,
                 # ]
                 if tokens:
-                    notes_prefixes = CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS
+                    cosmetic_prefixes = CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS
 
                     cut = len(tokens)
                     for i in range(len(tokens) - 1, -1, -1):
@@ -14054,7 +14078,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         if t.startswith("#"):
                             cut = i
                             continue
-                        if t and t[0] in notes_prefixes:
+                        if t and t[0] in cosmetic_prefixes:
                             cut = i
                             continue
                         break
@@ -14192,7 +14216,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         refresh_warnings: list[dict[str, Any]] = []
         files_deleted = 0
 
-        # Collect file nodes first so we can stash Notes before any per-file refresh.
+        # Collect file nodes first so per-file refresh runs over a stable list.
         file_nodes_info: list[tuple[str, str, bool]] = []  # (node_id, source_path, exists_on_disk)
 
         for n in flat_nodes:
@@ -15138,18 +15162,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     segments: list[str] = []
                     current = nid
                     visited_ids: set[str] = set()
-
-                    # Cosmetic marker emoji whitelist (path/name normalization only).
-                    # @beacon[
-                    #   id=auto-beacon@refresh_folder_cartographer_sync-r800-inner3,
-                    #   role=LIST OF cosmetic_prefixes,
-                    #   slice_labels=ra-notes,
-                    #   kind=span,
-                    # ]
-                    notes_prefixes = CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS
-                    # @beacon-close[
-                    #   id=auto-beacon@refresh_folder_cartographer_sync-r800-inner3,
-                    # ]
 
                     while current and current not in visited_ids:
                         visited_ids.add(current)

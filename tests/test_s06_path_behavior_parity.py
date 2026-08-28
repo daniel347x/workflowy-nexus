@@ -121,8 +121,9 @@ def test_segment_stripping_golden_cases(tmp_path) -> None:
 
 
 def test_production_cosmetic_sites_use_only_the_neutral_constant() -> None:
-    """All four cosmetic-stripping sites (resolver ×2, folder-for-path ×2,
-    folder-relpath ×2) use the neutral constant and nothing marker-ish."""
+    """Every cosmetic-stripping site uses the neutral constant and NOTHING
+    marker-ish (A5-tightened): exact AST name census, no notes_* aliases,
+    and all three stripping regions covered."""
     import ast
 
     source = (
@@ -130,9 +131,30 @@ def test_production_cosmetic_sites_use_only_the_neutral_constant() -> None:
         / "src" / "workflowy_mcp" / "client" / "api_client_nexus.py"
     ).read_text(encoding="utf-8")
     tree = ast.parse(source)
-    uses = 0
+
+    constant_refs = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Name) and node.id == "CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS"
+    ]
+    # Exactly one definition-site store + five loads (resolver ×2,
+    # folder-for-path ×2, folder-relpath ×1).
+    stores = [n for n in constant_refs if isinstance(n.ctx, ast.Store)]
+    loads = [n for n in constant_refs if isinstance(n.ctx, ast.Load)]
+    assert len(stores) == 1
+    assert len(loads) == 5, f"unexpected neutral-constant load count: {len(loads)}"
+
+    # No marker-ish aliases survive anywhere.
+    banned_names = {"notes_prefixes", "_notes_marker_cps", "NOTES_MARKER_FIRST_CODEPOINTS", "NOTES_MARKER_PREFIXES"}
     for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and node.id == "CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS":
-            uses += 1
-    assert uses >= 4, f"expected the neutral constant at all cosmetic sites, found {uses}"
-    assert "NOTES_MARKER_FIRST_CODEPOINTS" not in source
+        if isinstance(node, ast.Name) and node.id in banned_names:
+            raise AssertionError(f"marker-ish alias {node.id} survives at line {node.lineno}")
+
+    # All three cosmetic-stripping regions use the constant.
+    for region in (
+        "def resolve_cartographer_path_from_node",
+        "def _segment_from_node_name_for_path",
+        "def _compute_folder_relpath",
+    ):
+        start = source.index(region)
+        window = source[start:start + 6000]
+        assert "CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS" in window, region

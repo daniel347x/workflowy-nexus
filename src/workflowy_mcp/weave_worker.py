@@ -43,7 +43,7 @@ _merge_write_carto_job_status = None  # populated lazily in main()
 # The retired detached WEAVE lab execution paths were removed in S06.
 # @beacon[
 #   id=wkv1@file-boundary,
-#   role=boundary split: weave_worker mixed detached carto-refresh core vs advanced weave lab,
+#   role=governed detached carto worker (CARTO_REFRESH + MARKDOWN_GENERATE job runners),
 #   slice_labels=nexus-portability,nexus-split-boundary,
 #   kind=span,
 #   show_span=false,
@@ -293,10 +293,9 @@ def _resolve_carto_file_relpath_for_progress(client, file_uuid: str) -> str | No
 async def main():
     """Main worker entry point."""
 
-    # SPLIT BOUNDARY:
     # Argument parsing, environment bootstrap, client initialization, and worker
-    # startup/cache preparation are shared detached-worker infrastructure that can
-    # later be extracted to a neutral helper rather than living in both core and lab.
+    # startup/cache preparation are shared detached-worker infrastructure for the
+    # governed CARTO job runners.
     # @beacon[
     #   id=wkv1@shared-bootstrap,
     #   role=boundary split: shared detached worker bootstrap and environment setup,

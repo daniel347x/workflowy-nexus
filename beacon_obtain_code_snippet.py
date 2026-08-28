@@ -14,36 +14,17 @@ aware workflow without needing to depend on the installed workflowy_mcp
 configuration in this script.
 
 ---------------------------------------------------------------------
-FUTURE DESIGN (documented for later QUILLSTORMS, not implemented here)
+PER-FILE REFRESH (historical note)
 ---------------------------------------------------------------------
 
-A future sibling implementation (inside the MCP server/client) will add a
-true per-file refresh mode that talks to Workflowy and applies the
-AST+beacon + Notes salvage algorithm we discussed:
-
-Per-file beacon-aware refresh of a Workflowy file node from its source file.
-
-Goal:
-- Given a Workflowy FILE node UUID that represents a Cartographer-mapped
-  source file (Python/Markdown/SQL), and
-- Given that the file on disk has been edited (including beacon comments),
-
-Refresh ONLY that one file node in Workflowy by:
-  1. Parsing the source file using the same Cartographer logic used by
-     `nexus_map_codebase.py` (AST + beacon parsing).
-  2. Rebuilding the AST + beacon subtree under that file node in Workflowy.
-  3. Salvaging and re-attaching any user-owned Notes[...] subtrees under
-     beacons whose `id=...` did not change.
-
-Invariants for that future mode:
-- Files remain the source of truth for structure (classes, functions,
-  headings, beacons). The Workflowy subtree for a file is a projection +
-  manual Notes.
-- Manual content must live under nodes whose *name*, after stripping any
-  leading emoji and whitespace, begins with "Notes" (case-insensitive).
-  All descendants of such a node are treated as user-owned.
-- That future logic will live inside the MCP client/server (e.g. a
-  WorkFlowyClient method + @mcp.tool wrapper), *not* in this CLI script.
+The per-file beacon-aware refresh mode envisioned during this script's
+early design shipped separately as the Cartographer F12+1 pipeline (see
+`refresh_file_node_beacons` in the workflowy_mcp client), driven by
+`nexus_map_codebase.py` parsing. The Notes-salvage algorithm once
+sketched here (salvaging and re-attaching user-owned Notes[...] subtrees
+by emoji/name classification) was RETIRED in S06: Cartographer-mapped
+source regions are disk-authoritative, and no emoji/name-based user-node
+preservation exists.
 
 For now, this file implements the safer subset:
   **beacon-based snippet extraction from files**.
@@ -52,10 +33,8 @@ For now, this file implements the safer subset:
 from __future__ import annotations
 
 import argparse
-import hashlib
 import os
 import sys
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
@@ -87,56 +66,11 @@ except Exception as e:  # noqa: BLE001
 #   kind=span,
 #   show_span=false,
 # ]
-# SPLIT BOUNDARY:
-# NotesMapping and the SHA1/hash-guard scaffold point toward per-file refresh
-# and Notes salvage. Keep them if convenient, but they can move alongside the
-# F12 refresh subsystem without changing the core snippet engine contract.
-# @beacon[
-#   id=bocsv1@refresh-scaffold-boundary,
-#   role=boundary split: future per-file refresh scaffold and hash guard beside snippet engine,
-#   slice_labels=nexus-portability,nexus-split-boundary,
-#   kind=span,
-#   show_span=false,
-# ]
-@dataclass
-# @beacon[
-#   id=auto-beacon@NotesMapping-kcvi,
-#   role=NotesMapping,
-#   slice_labels=ra-notes,
-#   kind=ast,
-# ]
-class NotesMapping:
-    """(Reserved for future per-file refresh mode inside MCP code).
-
-    Mapping from beacon_id -> list of Workflowy node ids for Notes subtrees.
-    Not used in this CLI; kept to reflect the planned API shape.
-    """
-
-    by_beacon_id: Dict[str, List[str]]
-
-
 # ---------------------------------------------------------------------------
 # Utility helpers
 # ---------------------------------------------------------------------------
 
 
-def compute_sha1(path: str) -> str:
-    """Compute SHA1 of a file's bytes (hex string).
-
-    Kept because the per-file refresh design uses a hash guard to skip work
-    when the source file has not changed.
-    """
-
-    h = hashlib.sha1()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(8192), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-# @beacon-close[
-#   id=bocsv1@refresh-scaffold-boundary,
-# ]
 def _read_lines(path: str) -> List[str]:
     with open(path, "r", encoding="utf-8") as f:
         return f.read().splitlines()

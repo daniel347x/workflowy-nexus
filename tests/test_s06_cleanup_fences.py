@@ -59,6 +59,11 @@ RETIRED_REPO_WIDE = [
     "notes_unmatched",
     ".weave.pid",
     "wkv1@detached-weave-lab",
+    "NotesMapping",
+    "compute_sha1",
+    "bocsv1@refresh-scaffold-boundary",
+    "notes_prefixes",
+    "_notes_marker_cps",
 ]
 
 # Retired worker-surface arguments (scoped to the worker + its launchers;

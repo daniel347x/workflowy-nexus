@@ -159,29 +159,28 @@ def test_emoji_alone_no_longer_protects_deletion() -> None:
 
 
 def test_explicitly_preserved_ids_still_protects_ids_and_ancestors() -> None:
+    """REAL ancestor propagation (A5): the CHILD is preserved; the parent is
+    protected purely by being its ancestor."""
     source = {
         "export_root_id": "ROOT",
         "export_root_children_status": "complete",
         "nodes": [],
         "original_ids_seen": ["P", "C"],
-        "explicitly_preserved_ids": ["P"],
+        "explicitly_preserved_ids": ["C"],
     }
     target = [
-        {"id": "P", "parent_id": "ROOT", "priority": 100, "name": "ambiguous", "note": ""},
-        {"id": "C", "parent_id": "P", "priority": 100, "name": "child", "note": ""},
+        {"id": "P", "parent_id": "ROOT", "priority": 100, "name": "parent", "note": ""},
+        {"id": "C", "parent_id": "P", "priority": 100, "name": "preserved child", "note": ""},
     ]
     _, calls, store, _ = _run(source, target, dry_run=False)
-    # Identity-seeding protection: the preserved ID itself (and its ancestors)
-    # is never deleted. Descendants of a preserved node were NEVER protected
-    # by this code path (ancestor-only walk) — pre-existing semantics,
-    # unchanged by S06.
-    assert "P" not in calls["delete"]
-    assert "P" in store
+    # C is preserved directly; P survives ONLY via the ancestor walk.
+    assert calls["delete"] == []
+    assert set(store) == {"P", "C"}
 
 
 def test_five_phases_and_synthetic_priority_unchanged() -> None:
-    """Create + update + reorder + delete all still plan/apply; a freshly
-    created node models physical BOTTOM placement (no phantom reorder)."""
+    """Create + update + delete all still apply; a freshly created node
+    models physical BOTTOM placement (no phantom reorder)."""
     source = {
         "export_root_id": "ROOT",
         "export_root_children_status": "complete",
@@ -202,6 +201,54 @@ def test_five_phases_and_synthetic_priority_unchanged() -> None:
     # The new node is modeled at the physical bottom, so source order
     # [U, appended] matches reality: NO reorder moves are emitted.
     assert calls["move"] == []
+
+
+def test_parent_changing_move_still_applies() -> None:
+    """Phase 2 MOVE parity: a node whose source parent differs from its
+    target parent is moved with position='bottom'."""
+    source = {
+        "export_root_id": "ROOT",
+        "export_root_children_status": "complete",
+        "nodes": [
+            {
+                "id": "P2",
+                "name": "newparent",
+                "children_status": "complete",
+                "children": [
+                    {"id": "A", "name": "mover", "children_status": "complete", "children": []},
+                ],
+            },
+        ],
+        "original_ids_seen": ["A", "P1", "P2"],
+    }
+    target = [
+        {"id": "P1", "parent_id": "ROOT", "priority": 100, "name": "oldparent", "note": ""},
+        {"id": "P2", "parent_id": "ROOT", "priority": 200, "name": "newparent", "note": ""},
+        {"id": "A", "parent_id": "P1", "priority": 100, "name": "mover", "note": ""},
+    ]
+    _, calls, store, _ = _run(source, target, dry_run=False)
+    assert ("A", "P2", "bottom") in calls["move"]
+    assert store["A"]["parent_id"] == "P2"
+
+
+def test_same_parent_sibling_reorder_still_applies() -> None:
+    """Phase 3 REORDER parity: source sibling order [B, A] against target
+    visual order [A, B] emits the reverse-desired-order TOP moves."""
+    source = {
+        "export_root_id": "ROOT",
+        "export_root_children_status": "complete",
+        "nodes": [
+            {"id": "B", "name": "second-first", "children_status": "complete", "children": []},
+            {"id": "A", "name": "first-second", "children_status": "complete", "children": []},
+        ],
+        "original_ids_seen": ["A", "B"],
+    }
+    target = [
+        {"id": "A", "parent_id": "ROOT", "priority": 100, "name": "first-second", "note": ""},
+        {"id": "B", "parent_id": "ROOT", "priority": 200, "name": "second-first", "note": ""},
+    ]
+    _, calls, _, _ = _run(source, target, dry_run=False)
+    assert calls["move"] == [("A", "ROOT", "top"), ("B", "ROOT", "top")]
 
 
 def test_module_source_has_no_jewel_vocabulary() -> None:

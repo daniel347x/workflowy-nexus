@@ -45,7 +45,7 @@
       "src/workflowy_mcp/client/api_client_nexus.py": [
         1558,
         1573,
-        6904
+        6928
       ]
     },
     "_publish_lineage_view(": {
@@ -53,7 +53,7 @@
         9331
       ],
       "src/workflowy_mcp/weave_worker.py": [
-        485
+        484
       ],
       "src/workflowy_mcp/client/api_client_core.py": [
         462,
@@ -74,18 +74,18 @@
       ],
       "src/workflowy_mcp/client/api_client_nexus.py": [
         1558,
-        10118,
-        10414,
-        11233,
-        12518,
-        12572,
-        13273,
-        13508,
-        13655,
-        13697,
-        13722,
-        13878,
-        13890
+        10142,
+        10438,
+        11257,
+        12542,
+        12596,
+        13297,
+        13532,
+        13679,
+        13721,
+        13746,
+        13902,
+        13914
       ]
     },
     "._nodes_export_cache": {
@@ -127,8 +127,8 @@
         1643,
         2328,
         2429,
-        12211,
-        12277
+        12235,
+        12301
       ]
     }
   },
@@ -150,7 +150,8 @@
       "src/workflowy_mcp/server.py",
       "src/workflowy_mcp/weave_worker.py",
       "src/workflowy_mcp/client/api_client_nexus.py",
-      "nexus_map_codebase.py"
+      "nexus_map_codebase.py",
+      "beacon_obtain_code_snippet.py"
     ],
     "refresh_folder_cartographer_sync": [
       "src/workflowy_mcp/carto_job_governance.py",

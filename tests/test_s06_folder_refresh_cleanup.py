@@ -34,7 +34,16 @@ def _run_folder_sync(monkeypatch, tmp_path: Path, *, dry_run: bool):
         "parent_id": "FOLDER",
     }
     emoji_notes = {"id": "N1", "name": "📝 my notes", "note": "", "parent_id": "F1"}
-    nodes = [folder, f_present, f_missing, diag, prose, emoji_notes]
+    # A5 boundary: an EMOJI-prefixed node that otherwise FULLY QUALIFIES as a
+    # missing FILE (first-line Path:, resolved abs candidate, basename in
+    # name) — the retired emoji exemption must NOT save it.
+    emoji_file = {
+        "id": "F3",
+        "name": "📝 missing3.py",
+        "note": f"Path: {tmp_path / 'missing3.py'}",
+        "parent_id": "FOLDER",
+    }
+    nodes = [folder, f_present, f_missing, diag, prose, emoji_notes, emoji_file]
 
     observed: dict = {"moves": [], "creates": [], "updates": [], "deletes": [], "refreshed": []}
 
@@ -46,6 +55,7 @@ def _run_folder_sync(monkeypatch, tmp_path: Path, *, dry_run: bool):
             "FOLDER": str(tmp_path),
             "F1": str(tmp_path / "present.py"),
             "F2": str(tmp_path / "missing.py"),
+            "F3": str(tmp_path / "missing3.py"),
         }
         return {"abs_path": table.get(str(node_id), ""), "root_abs": None}
 
@@ -58,10 +68,11 @@ def _run_folder_sync(monkeypatch, tmp_path: Path, *, dry_run: bool):
         return True
 
     async def fake_create(_self, req, _internal_call=False, **_kw):
-        observed["creates"].append(req.name)
+        created_id = f"NEW-{len(observed['creates']) + 1}"
+        observed["creates"].append({"name": req.name, "parent_id": req.parent_id, "id": created_id})
 
         class _Created:
-            id = f"NEW-{len(observed['creates'])}"
+            id = created_id
 
         return _Created()
 
@@ -103,12 +114,14 @@ def test_no_salvage_moves_and_retired_fields_gone(monkeypatch, tmp_path) -> None
 
 def test_missing_file_deletion_uses_strict_classifier_only(monkeypatch, tmp_path) -> None:
     result, observed = _run_folder_sync(monkeypatch, tmp_path, dry_run=False)
-    # F2 (real Path: header, resolved abs candidate, basename in name) is the
-    # ONLY deletion: the strict classifier excludes the 🚨 diagnostic node
-    # (File: note), the prose node (Path: not on the first line), and the
-    # emoji notes node (no Path: at all) — with NO emoji whitelist involved.
-    assert observed["deletes"] == ["F2"]
-    assert result["files_deleted"] == 1
+    # F2 (real Path: header, resolved abs candidate, basename in name) and F3
+    # (SAME qualifications but 📝-prefixed — the retired emoji exemption must
+    # NOT save it, A5) are the ONLY deletions: the strict classifier excludes
+    # the 🚨 diagnostic node (File: note), the prose node (Path: not on the
+    # first line), and the emoji notes node (no Path: at all) — with NO emoji
+    # whitelist involved.
+    assert sorted(observed["deletes"]) == ["F2", "F3"]
+    assert result["files_deleted"] == 2
     # Ordinary per-file refresh still runs for present files.
     assert observed["refreshed"] == ["F1"]
     assert result["refreshed_file_nodes"] == 1
@@ -121,3 +134,29 @@ def test_dry_run_performs_no_moves_or_deletes(monkeypatch, tmp_path) -> None:
     assert observed["deletes"] == []
     assert observed["creates"] == []
     assert result["files_deleted"] == 0
+
+
+def test_disk_create_parity_new_file_and_intermediate_folder(monkeypatch, tmp_path) -> None:
+    """§15.4 create parity (A5): on-disk files absent from Workflowy are
+    created — a top-level 🐍 file node WITH its function child, and an
+    intermediate 📂 folder for a nested path."""
+    (tmp_path / "new.py").write_bytes(b"def new():\n    return 1\n")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "inner.py").write_bytes(b"def inner():\n    return 2\n")
+
+    result, observed = _run_folder_sync(monkeypatch, tmp_path, dry_run=False)
+    assert result["success"] is True
+    created_names = [c["name"] for c in observed["creates"]]
+    # Top-level new file + its function child.
+    assert "🐍 new.py" in created_names
+    assert any(name.startswith("ƒ new(") for name in created_names)
+    # Intermediate folder + nested file + its function child.
+    assert "📂 sub" in created_names
+    assert "🐍 inner.py" in created_names
+    assert any(name.startswith("ƒ inner(") for name in created_names)
+    # Parentage: the nested file lands under the created intermediate folder.
+    folder_create = next(c for c in observed["creates"] if c["name"] == "📂 sub")
+    file_create = next(c for c in observed["creates"] if c["name"] == "🐍 inner.py")
+    assert file_create["parent_id"] == folder_create["id"]
+    assert result["new_files_created"] == 2
+    assert result["new_folders_created"] == 1

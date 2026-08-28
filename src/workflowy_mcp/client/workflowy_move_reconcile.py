@@ -1328,7 +1328,6 @@ async def reconcile_tree(
         try:
             node_obj = Map_T2.get(d, {}) or {}
             node_name = node_obj.get('name', 'unknown')
-            node_note = node_obj.get('note') or node_obj.get('no') or ''
 
             log(f"   >>> DELETING root: {d} (name: {node_name})")
             journal(

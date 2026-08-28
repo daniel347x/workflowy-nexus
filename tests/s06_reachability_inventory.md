@@ -113,3 +113,29 @@ substantive production deletion appears here.
 7. Workflowy-hosted reference ("Exception — salvageable subtrees" F12+1 doc
    node): NOT source-controlled → listed as a manual follow-up for Dan in the
    S06 result (§11).
+
+---
+
+## F. Amendment round 1 additions (audit A1–A7 dispositions)
+
+Recorded per the independent audit's AMEND verdict; each item names its class
+and shipped disposition.
+
+| # | Symbol / string | File : enclosing function | Class | Disposition |
+|---|---|---|---|---|
+| F1 | `_is_cartographer_parse_error_sentinel` overbreadth (accepted `⚠️` + any "parse error" prose) | `api_client_nexus.py` | replace-with-narrow-predicate (tightened) | Producer-exact grammar: the five `_warn_name` base forms (`_CARTOGRAPHER_PARSE_ERROR_SENTINEL_NAMES`) + timestamp-suffix regex (`_WARN_NAME_TIMESTAMP_SUFFIX_RE`); same-emoji user headings rejected (direct + integrated negative tests) |
+| F2 | FUTURE DESIGN docstring salvage-algorithm contract | `beacon_obtain_code_snippet.py` module docstring | retired-live-feature (missed in round 1) | Rewritten as a historical note: per-file refresh shipped as F12+1; Notes-salvage RETIRED in S06 |
+| F3 | `NotesMapping` @dataclass (+beacon) — zero callers | `beacon_obtain_code_snippet.py` :100-115 | retired-live-feature scaffold | DELETED (fence denylist extended) |
+| F4 | `compute_sha1` — zero callers, justified only by the retired refresh design | `beacon_obtain_code_snippet.py` :123-134 | retired-live-feature scaffold | DELETED (+ now-unused `hashlib`/`dataclass` imports; fence denylist extended) |
+| F5 | `bocsv1@refresh-scaffold-boundary` span + SPLIT BOUNDARY comment | `beacon_obtain_code_snippet.py` :89-96 | retired-live-feature scaffold | DELETED (fence denylist extended) |
+| F6 | "We emit a *salvageable* warning node…" | `nexus_map_codebase._prepend_duplicate_beacon_id_warning_nodes` docstring | documentation-test-beacon | REWORDED: "explicit disk-derived diagnostic warning node" |
+| F7 | `wkv1@file-boundary` beacon role "…vs advanced weave lab" + `main` "SPLIT BOUNDARY …both core and lab" comment | `weave_worker.py` | documentation-test-beacon | REWORDED to governed-CARTO-worker wording |
+| F8 | "Children index … (Notes stashing)" / "Collect file nodes first so we can stash Notes…" comments; `notes_prefixes` aliases (3 sites) | `api_client_nexus.py` folder refresh + cosmetic sites | documentation-test-beacon | REWORDED to real purposes; aliases renamed `cosmetic_prefixes` (vestigial relpath-token site deleted with its `r800-inner3` span) |
+| F9 | Stranded `node_note` local (deletion-created, F841) | `workflowy_move_reconcile.py` DELETE loop | H4 mechanically forced | DELETED |
+| F10 | `test_s03_fence_allowlists…` line-oriented + quote-bypassable | `tests/test_s06_s03b_inventory.py` | test-honesty defect | REWRITTEN: AST scanner `_scan_allowlist_source` + injected single-line/multiline/dict-key/quote/nested-path fixtures + legit function-scoped negative |
+| F11 | Ancestor/MOVE/REORDER/folder-emoji-file/folder-create test gaps | S06 test files | test-contract incompleteness | Real ancestor-propagation test (preserve child, parent survives via walk); `test_parent_changing_move_still_applies`; `test_same_parent_sibling_reorder_still_applies`; `📝 missing3.py` strict-classifier deletion boundary; `test_disk_create_parity_new_file_and_intermediate_folder` (🐍+ƒ child, 📂 sub, parentage) |
+| F12 | Cosmetic-site test loose (`uses >= 4`) | `tests/test_s06_path_behavior_parity.py` | test-contract incompleteness | Exact AST census (1 store + 5 loads), banned-alias sweep, 3-region coverage |
+| F13 | New S06 beacons used legacy `role=` | `api_client_nexus.py` (2 beacons) | beacon metadata convention | Migrated to `comment=` (role omitted) |
+| F14 | Result-report net-reduction figures were touched-line totals | `ap:ECHXN4` result note | report fidelity | Corrected to numstat nets (−1000 / −238 / −179) in the amended result addendum |
+
+*Amendment-round disposition of the A2 missed-scaffold class: `beacon_obtain_code_snippet.py` was absent from the round-1 inventory — an H2 completeness failure, now closed; the fence denies `NotesMapping`, `compute_sha1`, and `bocsv1@refresh-scaffold-boundary` permanently.*

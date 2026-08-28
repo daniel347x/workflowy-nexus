@@ -9379,8 +9379,8 @@ def _prepend_duplicate_beacon_id_warning_nodes(
     This is a UX guardrail. Duplicate beacon ids (often due to a mistaken
     `@beacon[` opener where `@beacon-close[` was intended) cause ambiguous
     id-based matching during F12 refresh.
-    We emit a *salvageable* warning node so the user sees the problem at the
-    top of the file subtree.
+    We emit an explicit disk-derived diagnostic warning node so the user sees
+    the problem at the top of the file subtree.
     """
     if not beacons:
         return

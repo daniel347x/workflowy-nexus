@@ -39,6 +39,8 @@ _PY_BROKEN = b"""def broken(:
 
 _MD_USER_HEADING = "# 📝 Parse error analysis\n\nSome user prose.\n"
 
+_MD_SAME_EMOJI_USER_HEADING = "# ⚠️ My parse error analysis\n\nSome user prose.\n"
+
 
 def _run_refresh(
     monkeypatch,
@@ -191,17 +193,45 @@ def test_emoji_prefixed_user_heading_does_not_promote(monkeypatch, tmp_path) -> 
     assert any("Parse error analysis" in str(c.get("name", "")) for c in new_children)
 
 
+def test_same_emoji_user_heading_does_not_promote(monkeypatch, tmp_path) -> None:
+    """THE dangerous boundary (A1): a user-authored ⚠️-prefixed heading that
+    merely TALKS about parse errors is not a Cartographer sentinel — it must
+    remain under the Markdown file and create no folder diagnostic."""
+    _, observed = _run_refresh(
+        monkeypatch, tmp_path, _MD_SAME_EMOJI_USER_HEADING.encode("utf-8"), "doc.md",
+        diagnostic_parent_id="FOLDER",
+    )
+    assert observed["creates"] == []
+    new_children = observed["source_json"]["nodes"]
+    assert any("My parse error analysis" in str(c.get("name", "")) for c in new_children)
+
+
 def test_sentinel_predicate_shape() -> None:
-    assert _is_cartographer_parse_error_sentinel("⚠️ Parse Error")
-    assert _is_cartographer_parse_error_sentinel("⚠️ MD Parse Error")
-    assert _is_cartographer_parse_error_sentinel("⚠️ Parse Error (JS/TS)")
-    assert _is_cartographer_parse_error_sentinel("⚠️ Parse Error (VUE)")
-    # Narrow by design:
+    # All five producer forms, bare and with the _warn_name timestamp suffix.
+    for base in (
+        "⚠️ MD Parse Error",
+        "⚠️ Parse Error",
+        "⚠️ Parse Error (JS/TS)",
+        "⚠️ Parse Error (VUE script JS/TS)",
+        "⚠️ Parse Error (VUE)",
+    ):
+        assert _is_cartographer_parse_error_sentinel(base), base
+        assert _is_cartographer_parse_error_sentinel(f"{base} [2026-08-28 03:20:19]"), base
+    # Producer-exact: same-emoji user headings that merely mention parse
+    # errors are NOT sentinels (A1 — the dangerous boundary).
+    assert not _is_cartographer_parse_error_sentinel("⚠️ My parse error analysis")
+    assert not _is_cartographer_parse_error_sentinel("⚠️ Please review this parse error later")
+    assert not _is_cartographer_parse_error_sentinel("⚠️ Parse error in my thought process")
+    # Narrow by design (other emoji / no emoji / different warning kinds).
     assert not _is_cartographer_parse_error_sentinel("📝 Parse error analysis")
-    assert not _is_cartographer_parse_error_sentinel("Parse error discussion")
+    assert not _is_cartographer_parse_error_sentinel("Parse Error")
     assert not _is_cartographer_parse_error_sentinel("⚠️ something else")
+    assert not _is_cartographer_parse_error_sentinel("⚠️ Cartographer virtual group marker error")
     assert not _is_cartographer_parse_error_sentinel("")
     assert not _is_cartographer_parse_error_sentinel("🚨 Parse error: x.py")  # 🚨 ≠ ⚠
+    # Suffix tolerance is timestamp-shaped only — bracketed prose does NOT
+    # turn a non-sentinel into one.
+    assert not _is_cartographer_parse_error_sentinel("⚠️ My parse error analysis [2026-08-28 03:20:19]")
 
 
 def test_dry_run_performs_zero_salvage_or_diagnostic_moves_creates(monkeypatch, tmp_path) -> None:
