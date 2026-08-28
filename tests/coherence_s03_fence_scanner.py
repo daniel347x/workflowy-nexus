@@ -8,23 +8,39 @@ loud-failure exception set and the §11 allowlist are one set in one place.
 Rules enforced (each maps to a named violation class):
 
 - ``attr_access``        — ``._nodes_export_cache`` / ``._nodes_export_cache_timestamp``
-                           / ``._cache_view_publisher`` attribute access outside the
-                           function-scoped H2 allowlist.
+                           / ``._cache_view_publisher`` attribute access not covered by
+                           the EXACT enclosing function's allowlist entry AND its
+                           declared ``access_kind`` permission (S03-B audit A4.4/A4.5:
+                           exact full dotted function identity, never final-name
+                           equivalence; access_kind is enforced, never discarded).
 - ``accessor_bypass``    — ``_get_nodes_export_cache_nodes(...)`` called outside the
                            allowlist in a function with no registry boundary
                            disposition.
 - ``loader_bypass``      — ``load_nodes_by_id_from_cache(client-ish)`` old
                            self-loading form outside registry-dispositioned functions.
 - ``mutable_alias``      — subscript assignment/deletion or mutating-method calls on a
-                           name directly bound from a cache view / snapshot /
-                           accessor / export map.
+                           name TAINTED from a cache view / snapshot / accessor /
+                           export map — with taint propagated through simple name
+                           aliases, subscripts, ``.get(...)`` container extraction,
+                           awaited cached exports, and ``nodes_export``/``nodes_by_id``
+                           attribute reads (A4.1).  Copy constructors
+                           (``list()``/``dict()``/``copy()``/...) and plain
+                           reassignment clear taint, so sanctioned private-copy
+                           mutations stay clean.
 - ``timestamp_selector`` — newest-timestamp snapshot selection
                            (``_find_latest_nodes_export_snapshot_path``) or direct
                            snapshot writes (``_save_nodes_export_cache_to_disk`` /
                            ``save_nodes_export_cache``) outside the S02 authority.
-- ``unclassified_spawn`` — ``asyncio.create_task`` / ``loop.create_task`` /
-                           ``asyncio.ensure_future`` in production scope not
-                           registered in the registry's task-spawn dispositions.
+- ``unclassified_spawn`` — task-spawn forms in production scope not registered in
+                           the registry's task-spawn dispositions: ``asyncio.create_task``
+                           / ``loop.create_task`` / ``asyncio.ensure_future`` (A4.2:
+                           including IMPORTED/ALIASED forms — ``from asyncio import
+                           create_task``, ``import asyncio as aio``), loop-producing
+                           expression spawns such as
+                           ``asyncio.get_running_loop().create_task(...)`` (A4.3),
+                           and project-level ``create_isolated_context_task(...)``
+                           calls (A4.6: safe with respect to ContextVar isolation,
+                           but still ledgered — a new site needs its H1 disposition).
 """
 
 from __future__ import annotations
@@ -53,6 +69,8 @@ LOADER = "load_nodes_by_id_from_cache"
 TIMESTAMP_SELECTORS = frozenset({"_find_latest_nodes_export_snapshot_path"})
 DIRECT_SNAPSHOT_WRITERS = frozenset({"_save_nodes_export_cache_to_disk"})
 SPAWN_ATTRS = frozenset({"create_task", "ensure_future"})
+ISOLATED_SPAWNER = "create_isolated_context_task"
+LOOP_PRODUCERS = frozenset({"get_running_loop", "get_event_loop", "new_event_loop"})
 MUTATING_METHODS = frozenset(
     {"append", "extend", "insert", "update", "setdefault", "pop", "remove", "clear", "sort", "reverse"}
 )
@@ -68,6 +86,40 @@ CACHE_ORIGIN_CALLS = frozenset(
     }
 )
 VIEW_ATTRS = frozenset({"nodes_by_id", "nodes_export"})
+# Copy constructors produce caller-owned containers: mutating the RESULT is
+# the sanctioned COW/private-copy pattern, never a view mutation.
+COPY_CONSTRUCTORS = frozenset(
+    {"list", "dict", "set", "frozenset", "tuple", "sorted", "copy", "deepcopy"}
+)
+
+# A4.4 — machine-checkable permission atoms derived from the registry's
+# ``access_kind`` vocabulary.  An allowlist entry clears ONLY the forbidden-
+# attribute accesses its access_kind permits, at its EXACT function scope.
+PERM_PUBLISHER_LOAD = "publisher_load"
+PERM_PUBLISHER_STORE = "publisher_store"
+PERM_ATTR_LOAD = "attribute_load"
+PERM_ATTR_STORE = "attribute_store"
+ACCESS_KIND_PERMISSIONS: dict[str, frozenset] = {
+    "publisher_write": frozenset({PERM_PUBLISHER_LOAD, PERM_PUBLISHER_STORE}),
+    "publisher_read": frozenset({PERM_PUBLISHER_LOAD}),
+    "attribute_read": frozenset({PERM_ATTR_LOAD}),
+    "attribute_write": frozenset({PERM_ATTR_LOAD, PERM_ATTR_STORE}),
+    "cow_transform": frozenset({PERM_PUBLISHER_LOAD}),
+    "accessor+snapshot_read": frozenset({PERM_PUBLISHER_LOAD, PERM_ATTR_LOAD}),
+    "adoption_adapter": frozenset({PERM_PUBLISHER_LOAD}),
+    "bootstrap_warmstart": frozenset({PERM_PUBLISHER_LOAD}),
+    "epoch_publication": frozenset({PERM_PUBLISHER_LOAD}),
+    "manifest_read": frozenset({PERM_PUBLISHER_LOAD}),
+    "snapshot_capture": frozenset({PERM_PUBLISHER_LOAD}),
+}
+
+
+def _required_permission(attr: str, ctx: ast.expr_context) -> str:
+    """The permission atom one forbidden-attribute access requires."""
+
+    if attr == "_cache_view_publisher":
+        return PERM_PUBLISHER_LOAD if isinstance(ctx, ast.Load) else PERM_PUBLISHER_STORE
+    return PERM_ATTR_LOAD if isinstance(ctx, ast.Load) else PERM_ATTR_STORE
 
 
 @dataclass(frozen=True)
@@ -83,17 +135,73 @@ def load_registry(path: Path | None = None) -> dict:
     return json.loads((path or REGISTRY_PATH).read_text(encoding="utf-8"))
 
 
-def _allowlist_functions(registry: dict) -> set[tuple[str, str]]:
-    """The H2 allowlist as (repo-relative file, function-name) pairs."""
+def _allowlist_entries(registry: dict) -> dict[tuple[str, str], frozenset]:
+    """The H2 allowlist as ``{(repo-relative file, EXACT dotted function): permissions}``.
 
-    out: set[tuple[str, str]] = set()
+    A4.4/A4.5: entries are keyed by the EXACT full dotted function identity
+    (class-nested, ``"WorkFlowyClientCore._cache_populated"``) — never by
+    final-name equivalence — and carry the machine-checkable permission set
+    derived from the registry's ``access_kind``.  An unknown ``access_kind``
+    yields an EMPTY permission set (fail-closed: every forbidden access in
+    that function then violates; the registry hygiene fence separately
+    requires all kinds to belong to the known vocabulary).
+    """
+
+    out: dict[tuple[str, str], frozenset] = {}
     for entry in registry.get("allowlist", []):
         fname = str(entry.get("function") or "")
-        # Function names may be dotted ("WorkFlowyClientCore._x (property)");
-        # the enclosing-function match uses the final attribute name.
-        base = fname.split("(")[0].strip().split(".")[-1]
-        out.add((str(entry.get("file") or ""), base))
+        # Strip display annotations like " (property)".
+        exact = fname.split("(")[0].strip()
+        permissions = ACCESS_KIND_PERMISSIONS.get(
+            str(entry.get("access_kind") or ""), frozenset()
+        )
+        out[(str(entry.get("file") or ""), exact)] = permissions
     return out
+
+
+def _allowlist_functions(registry: dict) -> set[tuple[str, str]]:
+    """Back-compat view of the H2 allowlist as exact (file, function) keys."""
+
+    return set(_allowlist_entries(registry))
+
+
+class _ImportTable:
+    """Per-file asyncio import analysis (A4.2).
+
+    Tracks local names bound to the ``asyncio`` module, to its spawn
+    functions, and to its loop producers — including aliased and
+    from-imported forms (``import asyncio as aio``, ``from asyncio import
+    create_task as ct``).  File-scoped by design: a fence that flags an
+    unknown spawn form is fail-closed, and local shadowing of these exact
+    names is vanishingly unlikely in production.
+    """
+
+    def __init__(self) -> None:
+        self.asyncio_module_names: set[str] = {"asyncio"}
+        self.asyncio_spawn_names: set[str] = set()
+        self.asyncio_loop_producer_names: set[str] = set()
+
+
+def _collect_imports(tree: ast.AST) -> _ImportTable:
+    table = _ImportTable()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "asyncio":
+                    table.asyncio_module_names.add(alias.asname or "asyncio")
+        elif isinstance(node, ast.ImportFrom) and node.module == "asyncio":
+            for alias in node.names:
+                local = alias.asname or alias.name
+                if alias.name in SPAWN_ATTRS:
+                    table.asyncio_spawn_names.add(local)
+                elif alias.name in LOOP_PRODUCERS:
+                    table.asyncio_loop_producer_names.add(local)
+                elif alias.name == "*":
+                    # Star-import: conservatively treat canonical spawn/loop
+                    # names as potentially asyncio-bound (fail-closed).
+                    table.asyncio_spawn_names.update(SPAWN_ATTRS)
+                    table.asyncio_loop_producer_names.update(LOOP_PRODUCERS)
+    return table
 
 
 def _resolve_registry_file(parts: list[str]) -> tuple[str, str]:
@@ -160,29 +268,53 @@ class _FunctionMapper(ast.NodeVisitor):
 
 
 class _FenceVisitor(ast.NodeVisitor):
-    def __init__(self, rel: str, fn_map: dict[int, str], allow: set[tuple[str, str]], dispo: set[tuple[str, str]], spawns: set[tuple[str, str]]) -> None:
+    def __init__(
+        self,
+        rel: str,
+        fn_map: dict[int, str],
+        allow: dict[tuple[str, str], frozenset],
+        dispo: set[tuple[str, str]],
+        spawns: set[tuple[str, str]],
+        imports: _ImportTable,
+    ) -> None:
         self.rel = rel
         self.fn_map = fn_map
         self.allow = allow
         self.dispo = dispo
         self.spawns = spawns
+        self.imports = imports
         self.violations: list[Violation] = []
         self.fn_stack: list[str] = []
-        # name -> True for direct cache-origin aliases in the current function
+        # name -> True for cache-tainted aliases in the current function
         self.alias_names: list[set[str]] = []
 
     # -- helpers ---------------------------------------------------------
     def _fn(self, lineno: int) -> str:
         return self.fn_map.get(lineno, "<module>")
 
-    def _cleared(self, lineno: int, bucket: set[tuple[str, str]]) -> bool:
+    def _dispo_cleared(self, lineno: int) -> bool:
         fn = self._fn(lineno)
-        if (self.rel, fn) in bucket:
+        if (self.rel, fn) in self.dispo:
             return True
-        # Method entries: allow match on the bare final name too (the
+        # Method entries: disposition match on the bare final name too (the
         # registry stores the full dotted path).
         short = fn.split(".")[-1]
-        return (self.rel, short) in bucket
+        return (self.rel, short) in self.dispo
+
+    def _allow_cleared(self, lineno: int, attr: str, ctx: ast.expr_context) -> bool:
+        """A4.4/A4.5: exact dotted function match + access_kind permission.
+
+        The allowlist NEVER matches by final-name equivalence: an entry for
+        ``ClassA.method`` clears neither ``ClassB.method`` nor a nested
+        closure ``other.method``, and an entry's permission set (derived
+        from its declared ``access_kind``) must cover this access.
+        """
+
+        fn = self._fn(lineno)
+        permissions = self.allow.get((self.rel, fn))
+        if permissions is None:
+            return False
+        return _required_permission(attr, ctx) in permissions
 
     def _spawn_cleared(self, lineno: int) -> bool:
         fn = self._fn(lineno)
@@ -229,72 +361,122 @@ class _FenceVisitor(ast.NodeVisitor):
             return True
         return False
 
-    def visit_Assign(self, node: ast.Assign) -> None:
-        # Track direct aliases: X = <cache-origin expr>
-        if self._is_cache_origin_expr(node.value):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
+    def _is_copy_expr(self, node: ast.AST) -> bool:
+        """True for copy-constructor calls (``list(x)``/``dict(x)``/``copy(x)``…)."""
+        while isinstance(node, ast.Await):
+            node = node.value
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = func.id if isinstance(func, ast.Name) else (
+                func.attr if isinstance(func, ast.Attribute) else ""
+            )
+            return name in COPY_CONSTRUCTORS
+        return False
+
+    def _is_tainted_expr(self, node: ast.AST) -> bool:
+        """A4.1: cache-origin taint through aliases, subscripts, .get(), awaits."""
+        while isinstance(node, ast.Await):
+            node = node.value
+        if self._is_cache_origin_expr(node):
+            return True
+        if isinstance(node, ast.Name):
+            return node.id in self._current_aliases()
+        if isinstance(node, ast.Subscript):
+            # data["nodes"] where data is tainted -> the extracted container
+            # is the view's own structure.
+            return self._is_tainted_expr(node.value)
+        if isinstance(node, ast.Call):
+            func = node.func
+            # Simple container extraction: tainted.get(...)
+            if isinstance(func, ast.Attribute) and func.attr == "get":
+                return self._is_tainted_expr(func.value)
+            return False  # other calls (incl. copy constructors) break taint
+        return False
+
+    def _track_alias_assignment(self, targets: list[ast.expr], value: ast.AST) -> None:
+        tainted = self._is_tainted_expr(value)
+        for target in targets:
+            if isinstance(target, ast.Name):
+                if tainted:
                     self._current_aliases().add(target.id)
-        # Flag subscript writes on aliases: X[...] = ...
-        for target in node.targets:
+                else:
+                    # Plain reassignment (or a copy constructor) clears taint.
+                    self._current_aliases().discard(target.id)
+
+    def _check_subscript_writes(self, targets: list[ast.expr], lineno: int, verb: str) -> None:
+        for target in targets:
             if (
                 isinstance(target, ast.Subscript)
                 and isinstance(target.value, ast.Name)
                 and target.value.id in self._current_aliases()
             ):
                 self.violations.append(
-                    Violation("mutable_alias", self.rel, node.lineno, self._fn(node.lineno),
-                              f"subscript assignment on cache alias {target.value.id!r}")
+                    Violation("mutable_alias", self.rel, lineno, self._fn(lineno),
+                              f"{verb} on cache alias {target.value.id!r}")
                 )
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        self._track_alias_assignment(node.targets, node.value)
+        self._check_subscript_writes(node.targets, node.lineno, "subscript assignment")
         self.generic_visit(node)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
-        if node.value is not None and self._is_cache_origin_expr(node.value):
-            if isinstance(node.target, ast.Name):
-                self._current_aliases().add(node.target.id)
-        if (
-            isinstance(node.target, ast.Subscript)
-            and isinstance(node.target.value, ast.Name)
-            and node.target.value.id in self._current_aliases()
-        ):
-            self.violations.append(
-                Violation("mutable_alias", self.rel, node.lineno, self._fn(node.lineno),
-                          f"subscript assignment on cache alias {node.target.value.id!r}")
-            )
+        if node.value is not None:
+            self._track_alias_assignment([node.target], node.value)
+        self._check_subscript_writes([node.target], node.lineno, "subscript assignment")
         self.generic_visit(node)
 
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
-        if (
-            isinstance(node.target, ast.Subscript)
-            and isinstance(node.target.value, ast.Name)
-            and node.target.value.id in self._current_aliases()
-        ):
-            self.violations.append(
-                Violation("mutable_alias", self.rel, node.lineno, self._fn(node.lineno),
-                          f"augmented subscript assignment on cache alias {node.target.value.id!r}")
-            )
+        self._check_subscript_writes([node.target], node.lineno, "augmented subscript assignment")
         self.generic_visit(node)
 
     def visit_Delete(self, node: ast.Delete) -> None:
-        for target in node.targets:
-            if (
-                isinstance(target, ast.Subscript)
-                and isinstance(target.value, ast.Name)
-                and target.value.id in self._current_aliases()
-            ):
-                self.violations.append(
-                    Violation("mutable_alias", self.rel, node.lineno, self._fn(node.lineno),
-                              f"del on cache alias {target.value.id!r}")
-                )
+        self._check_subscript_writes(node.targets, node.lineno, "del")
         self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
-        if node.attr in FORBIDDEN_ATTRS and not self._cleared(node.lineno, self.allow):
+        if node.attr in FORBIDDEN_ATTRS and not self._allow_cleared(
+            node.lineno, node.attr, node.ctx
+        ):
             self.violations.append(
                 Violation("attr_access", self.rel, node.lineno, self._fn(node.lineno),
-                          f"forbidden attribute access .{node.attr}")
+                          f"forbidden attribute access .{node.attr} "
+                          f"({type(node.ctx).__name__}; requires permission "
+                          f"{_required_permission(node.attr, node.ctx)!r})")
             )
         self.generic_visit(node)
+
+    def _is_spawn_form(self, func: ast.expr, name: str) -> bool:
+        """A4.2/A4.3: is this create_task/ensure_future call an asyncio spawn?"""
+        if isinstance(func, ast.Name):
+            # from asyncio import create_task [as x]
+            return name in self.imports.asyncio_spawn_names
+        if not isinstance(func, ast.Attribute):
+            return False
+        owner = func.value
+        if isinstance(owner, ast.Name):
+            return (
+                owner.id in self.imports.asyncio_module_names
+                or owner.id == "loop"
+            )
+        if isinstance(owner, ast.Call):
+            # Loop-producing expression: <loop-call>.create_task(...) (A4.3).
+            inner = owner.func
+            if isinstance(inner, ast.Attribute) and inner.attr in LOOP_PRODUCERS:
+                base = inner.value
+                if isinstance(base, ast.Name) and (
+                    base.id in self.imports.asyncio_module_names
+                    or base.id in self.imports.asyncio_loop_producer_names
+                ):
+                    return True
+            elif isinstance(inner, ast.Name) and (
+                inner.id in self.imports.asyncio_loop_producer_names
+            ):
+                return True
+            # Conservative: ANY <call>.create_task() is an unknown spawn form
+            # (fail-closed: it needs a registry disposition, never a free pass).
+            return True
+        return False
 
     def visit_Call(self, node: ast.Call) -> None:
         func = node.func
@@ -303,12 +485,14 @@ class _FenceVisitor(ast.NodeVisitor):
         )
         lineno = node.lineno
 
-        if name == ACCESSOR and not self._cleared(lineno, self.allow) and not self._cleared(lineno, self.dispo):
+        if name == ACCESSOR and (self.rel, self._fn(lineno)) not in self.allow and not self._dispo_cleared(lineno):
             self.violations.append(
                 Violation("accessor_bypass", self.rel, lineno, self._fn(lineno),
                           "accessor call outside allowlist with no boundary disposition")
             )
-        if name == LOADER and not self._cleared(lineno, self.allow) and not self._cleared(lineno, self.dispo):
+        if name == LOADER and (
+            self.rel, self._fn(lineno)
+        ) not in self.allow and not self._dispo_cleared(lineno):
             arg_form = ""
             if node.args:
                 first = node.args[0]
@@ -328,24 +512,33 @@ class _FenceVisitor(ast.NodeVisitor):
                 Violation("timestamp_selector", self.rel, lineno, self._fn(lineno),
                           f"newest-timestamp snapshot selector {name}")
             )
-        if name in DIRECT_SNAPSHOT_WRITERS and not self._cleared(lineno, self.allow):
+        if name in DIRECT_SNAPSHOT_WRITERS and (
+            self.rel, self._fn(lineno)
+        ) not in self.allow:
             self.violations.append(
                 Violation("timestamp_selector", self.rel, lineno, self._fn(lineno),
                           f"direct snapshot writer {name} outside the S02 authority")
             )
+        spawn_form = False
         if name in SPAWN_ATTRS:
-            # The isolated-context helper itself and same-operation subtask
-            # forms are classified in the registry; everything else fails.
-            owner = ""
-            if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-                owner = func.value.id
-            if name == "ensure_future" or owner in {"asyncio", "loop"}:
-                if not self._spawn_cleared(lineno):
-                    self.violations.append(
-                        Violation("unclassified_spawn", self.rel, lineno, self._fn(lineno),
-                                  f"unregistered task spawn {owner}.{name}")
-                    )
-        # Mutating-method call on an alias: X.append(...) etc.
+            spawn_form = self._is_spawn_form(func, name)
+        elif isinstance(func, ast.Name):
+            # from asyncio import create_task [as x] — the call name is the
+            # local ALIAS, never the canonical attr.
+            spawn_form = name in self.imports.asyncio_spawn_names
+        if spawn_form and not self._spawn_cleared(lineno):
+            self.violations.append(
+                Violation("unclassified_spawn", self.rel, lineno, self._fn(lineno),
+                          f"unregistered task spawn {name}")
+            )
+        # A4.6: the isolated-context helper is ContextVar-safe, but every
+        # site still needs its H1 disposition in the registry.
+        if name == ISOLATED_SPAWNER and not self._spawn_cleared(lineno):
+            self.violations.append(
+                Violation("unclassified_spawn", self.rel, lineno, self._fn(lineno),
+                          "unregistered create_isolated_context_task spawn")
+            )
+        # Mutating-method call on a tainted alias: X.append(...) etc.
         if (
             isinstance(func, ast.Attribute)
             and func.attr in MUTATING_METHODS
@@ -372,9 +565,10 @@ def scan_source(rel: str, text: str, registry: dict) -> list[Violation]:
     visitor = _FenceVisitor(
         rel,
         mapper.map,
-        _allowlist_functions(registry),
+        _allowlist_entries(registry),
         _disposition_functions(registry),
         _spawn_dispositions(registry),
+        _collect_imports(tree),
     )
     visitor.visit(tree)
     return visitor.violations

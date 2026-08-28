@@ -200,13 +200,291 @@ def f(coro):
     assert "unclassified_spawn" in _kinds(violations)
 
 
-def test_isolated_context_spawn_is_clean() -> None:
+# ---------------------------------------------------------------------------
+# A4.1 — cache-alias taint propagation (aliases, subscripts, .get, awaits)
+# ---------------------------------------------------------------------------
+
+
+def test_a4_alias_chain_subscript_extraction_detected() -> None:
+    """The audit's demonstrated miss: taint must flow through a subscript
+    extraction from an already-tainted container."""
+    src = """
+async def helper(client):
+    data = await client.export_nodes(use_cache=True)
+    nodes = data["nodes"]
+    nodes.append({})
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "mutable_alias" in _kinds(violations)
+
+
+def test_a4_simple_name_alias_detected() -> None:
+    src = """
+def helper(client):
+    nodes = client._get_nodes_export_cache_nodes()
+    rows = nodes
+    rows.sort()
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "mutable_alias" in _kinds(violations)
+
+
+def test_a4_get_extraction_detected() -> None:
+    src = """
+async def helper(client):
+    data = await client.export_nodes(use_cache=True)
+    nodes = data.get("nodes")
+    nodes.clear()
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "mutable_alias" in _kinds(violations)
+
+
+def test_a4_mapping_subscript_extraction_detected() -> None:
+    src = """
+def helper(snapshot):
+    mapping = snapshot.nodes_by_id
+    rows = mapping["some-key"]
+    rows.append({})
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "mutable_alias" in _kinds(violations)
+
+
+def test_a4_reassignment_untaints() -> None:
+    src = """
+def helper(client):
+    nodes = client._get_nodes_export_cache_nodes()
+    nodes = [dict(n) for n in nodes]
+    nodes.append({})
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "mutable_alias" not in _kinds(violations)
+
+
+def test_a4_copy_constructor_mutation_is_clean() -> None:
+    src = """
+def helper(snapshot):
+    rows = list(snapshot.nodes_export["nodes"])
+    rows.append({})
+    rows.sort()
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "mutable_alias" not in _kinds(violations)
+
+
+# ---------------------------------------------------------------------------
+# A4.2/A4.3/A4.6 — spawn-form detection completeness
+# ---------------------------------------------------------------------------
+
+
+def test_a4_imported_create_task_detected() -> None:
+    src = """
+from asyncio import create_task
+
+def f(coro):
+    return create_task(coro())
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "unclassified_spawn" in _kinds(violations)
+
+
+def test_a4_aliased_asyncio_module_spawn_detected() -> None:
+    src = """
+import asyncio as aio
+
+def f(coro):
+    return aio.create_task(coro())
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "unclassified_spawn" in _kinds(violations)
+
+
+def test_a4_aliased_from_import_spawn_detected() -> None:
+    src = """
+from asyncio import create_task as ct
+
+def f(coro):
+    return ct(coro())
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "unclassified_spawn" in _kinds(violations)
+
+
+def test_a4_loop_expression_spawn_detected() -> None:
+    src = """
+import asyncio
+
+def f(coro):
+    return asyncio.get_running_loop().create_task(coro())
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "unclassified_spawn" in _kinds(violations)
+
+
+def test_a4_unknown_call_expression_spawn_detected() -> None:
+    """Fail-closed: ANY <call>.create_task() is an unknown spawn form."""
+    src = """
+def f(coro, factory):
+    return factory().create_task(coro())
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "unclassified_spawn" in _kinds(violations)
+
+
+def test_a4_unregistered_isolated_spawn_detected() -> None:
+    """A4.6: create_isolated_context_task is ContextVar-safe, but a NEW
+    unregistered site must still fail the ledger fence."""
     src = """
 def f(coro):
     return create_isolated_context_task(coro())
 """
     violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "unclassified_spawn" in _kinds(violations)
+
+
+def test_a4_registered_isolated_spawn_is_clean() -> None:
+    registry = json.loads(json.dumps(REGISTRY))
+    registry["task_spawns"]["src/workflowy_mcp/fake_mod.py::f"] = (
+        "new_operation_fresh_context (test fixture)"
+    )
+    src = """
+def f(coro):
+    return create_isolated_context_task(coro())
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, registry)
     assert "unclassified_spawn" not in _kinds(violations)
+
+
+def test_a4_non_asyncio_create_task_name_is_clean() -> None:
+    """A bare create_task with NO asyncio import binding is not an asyncio
+    spawn form (a project-local same-named helper would not be misflagged)."""
+    src = """
+def f(coro, create_task):
+    return create_task(coro())
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "unclassified_spawn" not in _kinds(violations)
+
+
+# ---------------------------------------------------------------------------
+# A4.4/A4.5 — allowlist access_kind enforcement + exact function identity
+# ---------------------------------------------------------------------------
+
+
+def _a4_registry_with(entry: dict) -> dict:
+    registry = json.loads(json.dumps(REGISTRY))
+    registry["allowlist"].append(entry)
+    return registry
+
+
+def test_a4_access_kind_escape_detected() -> None:
+    """The audit's demonstrated escape: an entry allowlisted only for a
+    narrow publisher READ must not clear a cache-attribute ASSIGNMENT."""
+    registry = _a4_registry_with(
+        {
+            "file": "src/workflowy_mcp/fake_mod.py",
+            "function": "WorkFlowyClientCore._cache_populated",
+            "access_kind": "publisher_read",
+            "reason": "fixture",
+            "retirement_session": "S16",
+        }
+    )
+    src = """
+class WorkFlowyClientCore:
+    def _cache_populated(self):
+        return self._cache_view_publisher is not None
+"""
+    assert "attr_access" not in _kinds(
+        scan_source("src/workflowy_mcp/fake_mod.py", src, registry)
+    )
+    src_escape = """
+class WorkFlowyClientCore:
+    def _cache_populated(self):
+        self._nodes_export_cache = {}
+"""
+    assert "attr_access" in _kinds(
+        scan_source("src/workflowy_mcp/fake_mod.py", src_escape, registry)
+    )
+
+
+def test_a4_publisher_write_permission_covers_store() -> None:
+    registry = _a4_registry_with(
+        {
+            "file": "src/workflowy_mcp/fake_mod.py",
+            "function": "WorkFlowyClientCore.__init__",
+            "access_kind": "publisher_write",
+            "reason": "fixture",
+            "retirement_session": "never",
+        }
+    )
+    src = """
+class WorkFlowyClientCore:
+    def __init__(self):
+        self._cache_view_publisher = object()
+"""
+    assert "attr_access" not in _kinds(
+        scan_source("src/workflowy_mcp/fake_mod.py", src, registry)
+    )
+
+
+def test_a4_unknown_access_kind_fails_closed() -> None:
+    registry = _a4_registry_with(
+        {
+            "file": "src/workflowy_mcp/fake_mod.py",
+            "function": "f",
+            "access_kind": "totally_made_up_kind",
+            "reason": "fixture",
+            "retirement_session": "never",
+        }
+    )
+    src = """
+def f(self):
+    return self._cache_view_publisher
+"""
+    assert "attr_access" in _kinds(
+        scan_source("src/workflowy_mcp/fake_mod.py", src, registry)
+    )
+
+
+def test_a4_same_named_method_in_other_class_not_cleared() -> None:
+    """A4.5: exact dotted identity — an entry for ClassA.method clears
+    neither ClassB.method nor a nested closure of the same final name."""
+    registry = _a4_registry_with(
+        {
+            "file": "src/workflowy_mcp/fake_mod.py",
+            "function": "ClassA.method",
+            "access_kind": "publisher_read",
+            "reason": "fixture",
+            "retirement_session": "never",
+        }
+    )
+    src = """
+class ClassB:
+    def method(self):
+        return self._cache_view_publisher
+"""
+    assert "attr_access" in _kinds(
+        scan_source("src/workflowy_mcp/fake_mod.py", src, registry)
+    )
+    src_closure = """
+def outer(self):
+    def method():
+        return self._cache_view_publisher
+    return method
+"""
+    assert "attr_access" in _kinds(
+        scan_source("src/workflowy_mcp/fake_mod.py", src_closure, registry)
+    )
+    # ...and the genuinely allowlisted function stays clean.
+    src_allowed = """
+class ClassA:
+    def method(self):
+        return self._cache_view_publisher
+"""
+    assert "attr_access" not in _kinds(
+        scan_source("src/workflowy_mcp/fake_mod.py", src_allowed, registry)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -261,6 +539,19 @@ def test_allowlist_entries_reference_real_files_and_functions() -> None:
             if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef))
         }
         assert base in names, f"allowlist function not found: {entry}"
+
+
+def test_allowlist_access_kinds_are_in_the_machine_vocabulary() -> None:
+    """A4.4: every declared access_kind must map to a machine-checkable
+    permission set — an unknown kind yields an EMPTY set (fail-closed), and
+    this fence makes the vocabulary drift a loud CI failure."""
+    from coherence_s03_fence_scanner import ACCESS_KIND_PERMISSIONS
+
+    unknown = {
+        str(entry.get("access_kind") or "")
+        for entry in REGISTRY["allowlist"]
+    } - set(ACCESS_KIND_PERMISSIONS)
+    assert not unknown, f"allowlist access_kind(s) outside the machine vocabulary: {unknown}"
 
 
 # ---------------------------------------------------------------------------
@@ -325,7 +616,9 @@ def test_every_accessor_callsite_is_registered() -> None:
             if name != "_get_nodes_export_cache_nodes":
                 continue
             fn = fn_map.get(node.lineno, "<module>")
-            if (rel, fn) in allow or (rel, fn) in dispo or (rel, fn.split(".")[-1]) in allow or (
+            # A4.5: the allowlist matches by EXACT dotted function identity
+            # only; consumer dispositions keep their documented matching.
+            if (rel, fn) in allow or (rel, fn) in dispo or (
                 rel, fn.split(".")[-1]
             ) in dispo:
                 continue

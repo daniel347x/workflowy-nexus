@@ -68,6 +68,7 @@
     "src/workflowy_mcp/server.py::_start_carto_bulk_visible_apply_job(runner spawn)": "new_operation_fresh_context + boundary inside the runner (carto-bulk-apply:<job_id>)",
     "src/workflowy_mcp/server.py::websocket_handler(8 task-dispatched WS handlers)": "new_operation_fresh_context + boundary inside each handler (@_ws_cache_boundary)",
     "src/workflowy_mcp/carto_job_governance.py::_schedule_cleanup_obligation": "new_operation_fresh_context (long-lived cleanup supervisor; cache_free)",
+    "src/workflowy_mcp/carto_job_governance.py::_isolated_task_factory": "new_operation_fresh_context (the injectable isolated task factory itself — the default spawn authority for launch_carto_refresh_job prepared runners; audited A4.6 ledger closure)",
     "src/workflowy_mcp/carto_job_governance.py::launch_carto_refresh_job(task_factory -> prepared runner)": "new_operation_fresh_context via the _isolated_task_factory default (injectable test seam preserved)",
     "src/workflowy_mcp/client/api_client_core.py::WorkFlowyClientCore._send_workflowy_write": "same_operation_inherit (send_task: short-lived HTTP subtask of the calling operation)",
     "src/workflowy_mcp/client/api_client_core.py::WorkFlowyClientCore.create_node": "same_operation_inherit (get_task: the post-POST fetch follow-up subtask of the create operation)"
@@ -125,7 +126,7 @@
     "client.api_client_etch.bulk_export_to_file_impl": "already-clean (boundary: node.scry output_file front path)",
     "markdown_generate_pipeline.run_markdown_generate_pipeline": "already-clean (boundary: detached-worker pin, Gate c)",
     "weave_worker._resolve_carto_file_relpath_for_progress": "already-clean (boundary: detached-worker pin, Gate c)",
-    "weave_worker.main": "migrated (Gate c: claim adoption -> job-basis lineage validation -> current manifest-head adoption -> pin_worker_operation_cache before mutation work)"
+    "weave_worker.main": "migrated (Gate c + audit A3: claim adoption -> job-basis lineage validation -> pin_worker_operation_cache, the SINGLE manifest-head adoption authority, before mutation work)"
   },
   "allowlist": [
     {"file": "src/workflowy_mcp/client/api_client_core.py", "function": "WorkFlowyClientCore.__init__", "access_kind": "publisher_write", "reason": "H2-b: the CacheViewPublisher ownership construction (the sole authoritative current-cache root, H3)", "retirement_session": "never (permanent ownership seam)"},

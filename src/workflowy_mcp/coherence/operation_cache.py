@@ -252,7 +252,7 @@ async def pin_worker_operation_cache(
 #   id=coherence@publish-local-cache-view,
 #   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,
 #   kind=ast,
-#   comment=S03 transition COW bridge (§6.2): legacy eager patchers run against a private clone (bridge copies containers, transforms clone nodes before mutation), publish atomically with unchanged adopted markers + atomic dirty-ID commit, bounded CAS rebase on race (§12.4), and the §6.3 task-scoped read-your-writes snapshot overlay on success.,
+#   comment=S03 transition COW bridge (§6.2): legacy eager patchers run against a private clone (bridge copies containers, transforms clone nodes before mutation), publish atomically with unchanged adopted markers + atomic dirty-ID commit, bounded CAS rebase on race (§12.4), and the §6.3 task-scoped read-your-writes snapshot overlay on success. S03-B audit amendments: A1 — the post-commit dirty sample is captured INSIDE the publisher critical section (commit wrapper -> attempt-local buffer, reset per CAS retry); A2 — the task-snapshot advance requires the publishing authority to match the snapshot owner (B1.2), never borrowing a foreign publisher's equal-marker COW chain.,
 # ]
 def publish_local_cache_view(
     publisher: CacheViewPublisher,
@@ -262,6 +262,7 @@ def publish_local_cache_view(
     reason: str,
     commit: Callable[[], None] | None = None,
     snapshot_dirty_ids: Callable[[], frozenset] | None = None,
+    publishing_authority: Any = None,
     max_attempts: int = 4,
 ) -> CacheView:
     """Run one legacy eager-cache transform copy-on-write and publish it.
@@ -286,10 +287,28 @@ def publish_local_cache_view(
     it selects the sanctioned rebase onto the newer current view (§12.4).
 
     On success the current TASK's operation snapshot advances to the
-    successor when it shares the same (epoch, adopted_sequence) — the
-    §6.3 read-your-writes overlay.
+    successor when it belongs to the SAME cache authority and shares the
+    same (epoch, adopted_sequence) — the §6.3 read-your-writes overlay.
+
+    S03-B audit amendments (A1/A2):
+
+    - A1: the post-commit dirty state (``snapshot_dirty_ids``) is sampled
+      INSIDE the same publisher critical section as the view swap and the
+      dirty ``commit`` — the bridge wraps ``commit`` so the sample lands in
+      attempt-local storage while the mutex is still held.  A dirty state
+      sampled after the lock could belong to a LATER interleaved
+      publication, welding the wrong bookkeeping to this successor.  The
+      per-attempt capture buffer is re-created on every CAS retry, so a
+      losing attempt can never leak a stale sample into the winning one.
+    - A2: ``publishing_authority`` (default: ``publisher`` itself, which is
+      exactly the B1.2 authority token for publisher-owning clients) is
+      threaded into the task-snapshot advance — a publication from a
+      DIFFERENT client/publisher never rewrites this task's snapshot,
+      even when both authorities legitimately carry identical
+      (epoch, adopted_sequence) markers from the same shared manifest.
     """
 
+    authority = publisher if publishing_authority is None else publishing_authority
     last_error: Exception | None = None
     for attempt in range(max_attempts):
         current = publisher.capture()
@@ -309,16 +328,35 @@ def publish_local_cache_view(
             nodes_export=working,
             account_scope_id=current.account_scope_id,
         )
+        # A1: attempt-local dirty-capture buffer — re-created per attempt,
+        # so a CAS-losing attempt's buffer is discarded with the iteration
+        # and can never leak into the winning attempt.
+        captured_dirty: list[frozenset] = []
+        effective_commit = commit
+        if snapshot_dirty_ids is not None:
+
+            def _commit_and_capture(_captured=captured_dirty) -> None:
+                # Runs INSIDE publish_with_commit's critical section: the
+                # view swap, the dirty mutation, and the post-transition
+                # dirty sample are ONE atomic publication (B1.1).  The
+                # buffer binds explicitly (default arg) so a later retry's
+                # rebinding can never redirect this attempt's capture.
+                if commit is not None:
+                    commit()
+                _captured.append(snapshot_dirty_ids())
+
+            effective_commit = _commit_and_capture
         try:
             published = publisher.publish_with_commit(
-                successor, expected_current=current, commit=commit
+                successor, expected_current=current, commit=effective_commit
             )
         except CacheViewError as exc:
             last_error = exc
             continue
         _advance_task_snapshot(
             published,
-            dirty_ids=snapshot_dirty_ids() if snapshot_dirty_ids is not None else None,
+            publishing_authority=authority,
+            dirty_ids=captured_dirty[0] if captured_dirty else None,
         )
         return published
     raise CacheViewError(
@@ -328,28 +366,48 @@ def publish_local_cache_view(
 
 
 def _advance_task_snapshot(
-    published: CacheView, *, dirty_ids: frozenset | None = None
+    published: CacheView,
+    *,
+    publishing_authority: Any = None,
+    dirty_ids: frozenset | None = None,
 ) -> None:
     """§6.3 / W1: advance the PUBLISHING task's snapshot to its own write.
 
-    Fires only when the active snapshot shares the successor's (epoch,
-    adopted_sequence) — a COW publication preserves markers, so this is
-    exactly "the snapshot was a valid basis/ancestor of the transform".
-    A patch from an unrelated task can never rewrite this task's
-    ContextVar, and a successor whose markers moved (a journal adoption
-    raced in) never advances the operation's pinned generation.
+    Fires only when the active snapshot belongs to the SAME cache authority
+    as the publication AND shares the successor's (epoch,
+    adopted_sequence) — a COW publication preserves markers, so marker
+    equality alone means "the snapshot was a valid basis/ancestor of the
+    transform".  A patch from an unrelated task can never rewrite this
+    task's ContextVar, and a successor whose markers moved (a journal
+    adoption raced in) never advances the operation's pinned generation.
 
-    DEPENDENCY (seal item 4): this is sound because the equal-marker
-    lineage rule (seal item 3, ``_publish_lineage_view``) guarantees that
-    same-(epoch, sequence) publications arise ONLY through the cumulative
-    process-local COW chain — never from an arbitrary equal-marker lineage
-    payload replacing the chain.  T1's snapshot therefore advances to a
-    successor that legitimately contains every earlier same-generation
-    local write, never an unrelated payload wearing the same markers.
+    S03-B audit amendment A2 (B1.2 completion): the authority check is
+    load-bearing, not redundant.  Two distinct publishers for one account
+    can legitimately carry identical (epoch, adopted_sequence) markers
+    from the same shared manifest while owning SEPARATE process-local COW
+    chains; the equal-marker cumulative-COW rule holds only WITHIN one
+    publisher.  ``publishing_authority`` is the same identity token
+    :func:`_authority_identity` derives at capture (the client's
+    ``CacheViewPublisher`` when one exists, else the client); a
+    publication from any other authority never advances this snapshot.
+
+    DEPENDENCY (seal item 4): within one authority this is sound because
+    the equal-marker lineage rule (seal item 3,
+    ``_publish_lineage_view``) guarantees that same-(epoch, sequence)
+    publications arise ONLY through the cumulative process-local COW chain
+    — never from an arbitrary equal-marker lineage payload replacing the
+    chain.  T1's snapshot therefore advances to a successor that
+    legitimately contains every earlier same-generation local write, never
+    an unrelated payload wearing the same markers.
     """
 
     snapshot = _OPERATION_CACHE_SNAPSHOT.get()
     if snapshot is None:
+        return
+    if publishing_authority is not None and snapshot.owner is not publishing_authority:
+        # A2: a foreign authority's publication never rewrites this task's
+        # snapshot — equal markers do not make another publisher's COW
+        # chain a valid successor of this operation's pinned view.
         return
     if (
         snapshot.view.epoch_id == published.epoch_id

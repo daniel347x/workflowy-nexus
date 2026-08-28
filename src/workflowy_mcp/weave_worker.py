@@ -445,7 +445,7 @@ async def main():
     #   role=weave worker – refresh_nodes_export_cache,
     #   slice_labels=ra-workflowy-cache,
     #   kind=span,
-    #   comment=S02/S03-B launcher-selected lineage VALIDATION + current manifest-head adoption block in weave_worker main (Gate c),
+    #   comment=S02/S03-B launcher-selected lineage VALIDATION + the SINGLE current manifest-head adoption (pin_worker_operation_cache, audit amendment A3) in weave_worker main (Gate c),
     # ]
     # Load the exact launcher-selected snapshot for governed CARTO workers.
     # They never self-refresh /nodes-export; skip means an existing usable
@@ -483,10 +483,14 @@ async def main():
             # work.  The launcher-selected job-basis snapshot above remains
             # job-premise VALIDATION (preparation lineage) only; it is never
             # the worker's cache authority and never skips current-head
-            # adoption (§10.2).  The adoption replaces the S03-A
-            # job-basis-only _publish_lineage_view publish.
+            # adoption (§10.2).  S03-B audit amendment A3: the worker pin is
+            # the SINGLE adoption authority — pin_worker_operation_cache
+            # performs the ONE current-head adoption (via
+            # capture_operation_cache) and installs the worker's operation
+            # snapshot; there is deliberately NO separate direct head-adoption
+            # call (the adoption replaces the S03-A job-basis-only
+            # _publish_lineage_view publish).
             try:
-                await client._adopt_coherence_head()
                 from workflowy_mcp.coherence.operation_cache import (
                     pin_worker_operation_cache,
                 )

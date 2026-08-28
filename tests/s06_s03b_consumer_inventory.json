@@ -37,7 +37,7 @@
         253
       ],
       "src/workflowy_mcp/client/api_client_core.py": [
-        1820
+        1825
       ],
       "src/workflowy_mcp/client/api_client_nexus.py": [
         1559,
@@ -67,15 +67,15 @@
       ],
       "src/workflowy_mcp/client/api_client_core.py": [
         462,
-        761,
-        2123,
-        2331
+        766,
+        2128,
+        2336
       ]
     },
     "export_nodes_impl(": {
       "src/workflowy_mcp/client/api_client_core.py": [
-        1835,
-        2151
+        1840,
+        2156
       ],
       "src/workflowy_mcp/client/api_client_etch.py": [
         183,
@@ -113,12 +113,12 @@
     "publish_local_cache_view(": {
       "src/workflowy_mcp/client/api_client_core.py": [
         600,
-        1908,
-        1966,
-        2181,
-        2217,
-        2265,
-        2291
+        1913,
+        1971,
+        2186,
+        2222,
+        2270,
+        2296
       ],
       "src/workflowy_mcp/coherence/operation_cache.py": [
         257

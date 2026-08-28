@@ -627,6 +627,11 @@ class WorkFlowyClientCore:
             reason=reason,
             commit=commit,
             snapshot_dirty_ids=lambda: frozenset(self._nodes_export_dirty_ids),
+            # A2: this client's publisher IS the B1.2 authority token (the
+            # exact identity _authority_identity derives at capture), so a
+            # publication from a DIFFERENT client/publisher can never
+            # rewrite this client's task-local snapshot on equal markers.
+            publishing_authority=publisher,
         )
 
     async def _adopt_coherence_head(self, *, cancel_check: Any = None) -> Any:

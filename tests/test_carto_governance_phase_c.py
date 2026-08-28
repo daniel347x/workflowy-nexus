@@ -592,10 +592,10 @@ def test_worker_adoption_textually_precedes_client_import_and_cache_bootstrap():
     assert source.index("adopt_carto_worker_claim(args.carto_job_file)") < source.index(
         "from workflowy_mcp.client.api_client import WorkFlowyClient"
     )
-    # S03-B Gate (c): job-basis lineage validation, then current manifest-head
-    # adoption + worker pin before mutation work.
+    # S03-B Gate (c): job-basis lineage validation, then the SINGLE current
+    # manifest-head adoption via the worker pin (audit A3) before mutation work.
     assert source.index("adopt_carto_worker_claim(args.carto_job_file)") < source.index(
-        "client._adopt_coherence_head()"
+        "pin_worker_operation_cache("
     )
     assert "Refreshing /nodes-export cache for WEAVE worker" not in source
 

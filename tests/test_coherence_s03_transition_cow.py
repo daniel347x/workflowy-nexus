@@ -14,7 +14,9 @@ from workflowy_mcp.coherence import (
     CacheView,
     SemanticEffect,
     append_journal_transaction,
+    initialize_manifest_if_absent,
     manifest_with_updates,
+    new_bootstrap_manifest,
     read_manifest,
     write_manifest,
 )
@@ -92,6 +94,40 @@ def _node_model(node_id: str, **fields):
     from workflowy_mcp.models import WorkFlowyNode
 
     return WorkFlowyNode(id=node_id, **fields)
+
+
+def _seed_lineage(probe, snapshot_dir: Path, nodes=BASE_NODES):
+    """Seed a manifest + base candidate so operation boundaries adopt cleanly."""
+
+    paths = probe._coherence_paths()
+    manifest = initialize_manifest_if_absent(
+        paths, new_bootstrap_manifest(paths.account_root.name, now=NOW)
+    )
+    candidate = write_snapshot_candidate(
+        new_snapshot_candidate_path(snapshot_dir),
+        {"nodes": [dict(n) for n in nodes]},
+        account_scope_id=paths.account_root.name,
+        epoch_number=manifest.epoch_number,
+        epoch_id=manifest.epoch_id,
+        incorporated_through_seq=0,
+        publication_kind="full_refresh",
+    )
+    write_manifest(
+        paths,
+        manifest_with_updates(
+            manifest, base_snapshot_path=candidate, coherence_mode="transition"
+        ),
+        expected_epoch_id=manifest.epoch_id,
+        expected_head_seq=0,
+    )
+    return paths
+
+
+def _make_lineage_client(tmp_path: Path, monkeypatch, nodes=BASE_NODES):
+    probe, _jr, snapshot_dir = _make_client(tmp_path, monkeypatch)
+    paths = _seed_lineage(probe, snapshot_dir, nodes)
+    client, _jr2, _sd2 = _make_client(tmp_path, monkeypatch)
+    return client, paths
 
 
 # ---------------------------------------------------------------------------
@@ -875,3 +911,201 @@ def test_dirty_mark_decision_uses_current_state_inside_lock(tmp_path, monkeypatc
     monkeypatch.setattr(client._cache_view_publisher, "synchronized", _publish_first)
     client._mark_nodes_export_dirty(["A"])
     assert client._nodes_export_dirty_ids == {"A"}  # the mark was NOT lost
+
+
+# ---------------------------------------------------------------------------
+# S03-B audit amendment A1 — post-commit dirty sampling INSIDE the critical section
+# ---------------------------------------------------------------------------
+
+
+def _rename(node_id: str, new_name: str):
+    def _transform(working):
+        for index, node in enumerate(working["nodes"]):
+            if node.get("id") == node_id:
+                patched = dict(node)
+                patched["name"] = new_name
+                working["nodes"][index] = patched
+                return
+        raise AssertionError(f"target {node_id} missing")
+
+    return _transform
+
+
+@async_test
+async def test_a1_dirty_sample_taken_under_publisher_mutex(tmp_path, monkeypatch):
+    """A1: the post-commit dirty sample must run INSIDE the publisher
+    critical section (view swap + dirty commit + dirty sample = ONE atomic
+    publication).  The probe sampler records whether the publisher mutex is
+    HELD at sample time — under the pre-amendment bridge (sample after
+    ``publish_with_commit`` returned) the mutex is FREE and this test fails.
+    """
+
+    from workflowy_mcp.coherence.operation_cache import (
+        cache_operation_boundary,
+        current_operation_cache,
+        publish_local_cache_view,
+    )
+
+    client, _paths = _make_lineage_client(tmp_path, monkeypatch)
+    client._mark_nodes_export_dirty(["A"])
+    publisher = client._cache_view_publisher
+    probe = {"sampled_outside_mutex": None}
+
+    def _sampler():
+        # White-box scheduling probe: a non-blocking acquire SUCCEEDS only
+        # when the mutex is free — i.e. when the sample happens outside the
+        # publication critical section (the A1 defect).
+        acquired = publisher._mutex.acquire(blocking=False)
+        if acquired:
+            probe["sampled_outside_mutex"] = True
+            publisher._mutex.release()
+        else:
+            probe["sampled_outside_mutex"] = False
+        return frozenset(client._nodes_export_dirty_ids)
+
+    async with cache_operation_boundary(client, "op-a1"):
+        published = publish_local_cache_view(
+            publisher,
+            _rename("A", "alpha-a1"),
+            reason="a1-probe",
+            commit=lambda: client._nodes_export_dirty_ids.discard("A"),
+            snapshot_dirty_ids=_sampler,
+        )
+        assert probe["sampled_outside_mutex"] is False
+        verifier = current_operation_cache()
+        assert verifier.nodes_by_id["A"]["name"] == "alpha-a1"
+        # The welded dirty state is the POST-COMMIT one (A discarded).
+        assert verifier.dirty_ids == frozenset()
+        first_successor_snapshot = verifier
+
+        # An interleaved LATER publication with its own dirty mutation must
+        # not rewrite the first successor's captured dirty state.
+        publish_local_cache_view(
+            publisher,
+            _rename("A", "alpha-interleaved"),
+            reason="interleaved",
+            commit=lambda: client._nodes_export_dirty_ids.add("Z"),
+            snapshot_dirty_ids=lambda: frozenset(client._nodes_export_dirty_ids),
+        )
+        assert first_successor_snapshot.dirty_ids == frozenset()
+        assert first_successor_snapshot.nodes_by_id["A"]["name"] == "alpha-a1"
+        # The task then advances to the interleaved successor carrying ITS
+        # own atomically captured dirty state (sequential §6.3 advance).
+        later = current_operation_cache()
+        assert later.nodes_by_id["A"]["name"] == "alpha-interleaved"
+        assert later.dirty_ids == frozenset({"Z"})
+        assert published.nodes_by_id["A"]["name"] == "alpha-a1"
+
+
+@async_test
+async def test_a1_cas_losing_attempt_leaks_no_dirty_capture(tmp_path, monkeypatch):
+    """A1 retry hygiene: the dirty-capture buffer is attempt-local — a
+    CAS-losing attempt discards its buffer, and the winning attempt's
+    welded dirty state is exactly its own post-commit sample."""
+
+    from workflowy_mcp.coherence.operation_cache import (
+        cache_operation_boundary,
+        current_operation_cache,
+    )
+
+    client, _paths = _make_lineage_client(tmp_path, monkeypatch)
+    client._mark_nodes_export_dirty(["A"])
+
+    # A rival publication wins the first CAS attempt (its commit never runs —
+    # the stale check precedes the swap inside publish_with_commit).
+    _race_once_at_cas(client, monkeypatch, _rename("B", "beta-rival"))
+
+    async with cache_operation_boundary(client, "op-a1-retry"):
+        await client.update_cached_node_name("A", "alpha-won")
+        verifier = current_operation_cache()
+        assert verifier.nodes_by_id["A"]["name"] == "alpha-won"
+        assert verifier.nodes_by_id["B"]["name"] == "beta-rival"
+        # The dirty state attached to the winner is exactly its own
+        # post-commit sample (the update patcher's dirty discard committed).
+        assert verifier.dirty_ids == client._nodes_export_dirty_ids
+
+
+# ---------------------------------------------------------------------------
+# S03-B audit amendment A2 — cross-publisher owner rejection on task advance
+# ---------------------------------------------------------------------------
+
+
+@async_test
+async def test_a2_foreign_publisher_publication_never_advances_snapshot(
+    tmp_path, monkeypatch
+):
+    """A2/B1.2: two same-account clients carry identical (epoch, sequence)
+    markers from the shared manifest but own SEPARATE COW chains.  A COW
+    publication through client B must never advance the task-local snapshot
+    pinned to client A — equal markers do not make a foreign chain a valid
+    successor.  Fails if the owner check in _advance_task_snapshot is
+    removed.
+    """
+
+    from workflowy_mcp.coherence.operation_cache import (
+        cache_operation_boundary,
+        current_operation_cache,
+    )
+
+    # Two clients, same credentials -> same account scope, DISTINCT
+    # publishers, both warm-started from the SAME seeded manifest/base
+    # (identical markers, separate in-memory COW chains).
+    probe, _jr, snapshot_dir = _make_client(tmp_path, monkeypatch)
+    _seed_lineage(probe, snapshot_dir)
+    client_a, _jr2, _sd2 = _make_client(tmp_path, monkeypatch)
+    client_b, _jr3, _sd3 = _make_client(tmp_path, monkeypatch)
+    assert client_a._cache_view_publisher is not client_b._cache_view_publisher
+    markers_a = (
+        client_a._cache_view_publisher.capture().epoch_id,
+        client_a._cache_view_publisher.capture().adopted_sequence,
+    )
+    markers_b = (
+        client_b._cache_view_publisher.capture().epoch_id,
+        client_b._cache_view_publisher.capture().adopted_sequence,
+    )
+    assert markers_a == markers_b  # identical markers, separate chains
+
+    from workflowy_mcp.coherence.operation_cache import OperationCacheSnapshot
+
+    async with cache_operation_boundary(client_a, "op-a"):
+        snapshot_a = current_operation_cache()
+        assert isinstance(snapshot_a, OperationCacheSnapshot)
+        view_a_before = snapshot_a.view
+        # Publish a COW successor through client B (same markers).
+        client_b.publish_local_cache_view(
+            _rename("A", "b-write"), reason="b-publication"
+        )
+        # Client A's task-local snapshot is UNCHANGED: no advance, and its
+        # pinned view/content/owner are internally consistent.
+        verifier = current_operation_cache()
+        assert verifier is snapshot_a
+        assert verifier.view is view_a_before
+        assert verifier.nodes_by_id["A"]["name"] == "alpha"
+        assert verifier.owner is snapshot_a.owner
+        # Client B published normally on its own authority.
+        assert (
+            client_b._cache_view_publisher.capture().nodes_by_id["A"]["name"]
+            == "b-write"
+        )
+        # Client A's publisher never received B's write.
+        assert (
+            client_a._cache_view_publisher.capture().nodes_by_id["A"]["name"]
+            == "alpha"
+        )
+
+
+@async_test
+async def test_a2_own_authority_publication_still_advances(tmp_path, monkeypatch):
+    """A2 companion: a publication through the SAME authority advances the
+    task-local snapshot exactly as before (no over-tightening)."""
+
+    from workflowy_mcp.coherence.operation_cache import (
+        cache_operation_boundary,
+        current_operation_cache,
+    )
+
+    client, _paths = _make_lineage_client(tmp_path, monkeypatch)
+    async with cache_operation_boundary(client, "op-own"):
+        client.publish_local_cache_view(_rename("A", "own-write"), reason="own")
+        verifier = current_operation_cache()
+        assert verifier.nodes_by_id["A"]["name"] == "own-write"

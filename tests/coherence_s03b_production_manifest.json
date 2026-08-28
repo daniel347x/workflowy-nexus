@@ -83,7 +83,7 @@
       "symbols": [
         "_mcp_operation_boundary (NEW: server-side boundary factory — cache_operation_boundary(get_client(), canonical_name))",
         "the 8 family fronts (system/node/tag/anchor/beacon/slice_group fronts + glimpse_family_tool + lightning_rod_family_tool): pass operation_boundary=_mcp_operation_boundary",
-        "all 55 OperationSpec registrations across build_system_registry / build_node_registry / build_tag_registry / build_anchor_registry / build_slice_group_registry / build_beacon_registry / build_glimpse_registry / build_lightning_rod_registry: explicit cache_backed= classification (system.ping, system.broker.status, system.cache.refresh, system.config.get, system.job.status, system.job.cancel = False; every other public operation classified explicitly with named evidence in the S03-B registry artifact)",
+        "all 57 OperationSpec registrations across build_system_registry / build_node_registry / build_tag_registry / build_anchor_registry / build_slice_group_registry / build_beacon_registry / build_glimpse_registry / build_lightning_rod_registry: explicit cache_backed= classification — 46 cache-backed / 11 cache-free (system.ping, system.broker.status, system.cache.refresh, system.config.get, system.job.status, system.job.cancel + slice_group.list/get/create/update/delete = False; audit A7.4 count correction) with named evidence in the S03-B registry artifact",
         "websocket_handler: inline cache-backed actions wrapped in cache_operation_boundary (ws:<action> labels); inline-bodied cache-backed logic (bulk_apply_visible_nodes) wrapped at the dispatch site; cache-free actions (hello/ping/refresh_nodes_export_cache/set_cache_refresh_skip/save_nodes_export_cache/notify_node_mutated/carto_list_jobs/carto_clear_job_history/carto_cancel_job) recorded cache_free",
         "task-dispatched WS handlers (_handle_list_anchors_for_widget, _handle_compile_slice_search, _handle_f8_expansion_plan, _handle_render_slice_modal, _handle_render_lightning_dom_capture, _handle_mutate_node_tags, _handle_merge_slice_groups): spawned via create_isolated_context_task (H5 new_operation_fresh_context) and own their boundary at the top of the handler body",
         "spawn sites: _nodes_export_cache_refresh_worker startup spawn (944), connect_to_broker (8900), _carto_jobs_watcher_loop (8904) — create_isolated_context_task (new long-lived operations)",
@@ -100,10 +100,10 @@
     {
       "file": "src/workflowy_mcp/markdown_generate_pipeline.py",
       "symbols": [
-        "run_markdown_generate_pipeline cache access (line ~509 _get_nodes_export_cache_nodes site): disposition recorded — runs inside the detached worker's Gate-(c) operation boundary (already-clean via task-local) or threads the captured view explicitly"
+        "run_markdown_generate_pipeline cache access (line ~509 _get_nodes_export_cache_nodes site)"
       ],
-      "disposition": "modified",
-      "why": "S03 §8.6 bulk/pipeline consumer disposition"
+      "disposition": "already-clean",
+      "why": "S03 §8.6 bulk/pipeline consumer disposition — CORRECTED (audit A7.1): the file carries NO S03-B diff. Boundary evidence: the pipeline runs ONLY inside the detached worker's Gate-(c) operation pin (weave_worker.main -> pin_worker_operation_cache -> run_markdown_generate_pipeline), so its cache reads flow through the task-local snapshot accessor with zero file-level changes — detached worker pin -> task-local accessor -> pipeline cache read."
     },
     {
       "file": "src/workflowy_mcp/weave_worker.py",
@@ -166,10 +166,11 @@
     {
       "file": "tests/test_coherence_s03_multiprocess.py",
       "symbols": [
-        "S03-B additions as required by the gate-(c)/(b) multi-process checks"
+        "S03-B additions as required by the gate-(c)/(b) multi-process checks",
+        "test_s03b_cross_process_generation_pinning (audit A7.1: the genuinely-required S03-B multiprocess proof — process A pins a view at sequence 0; a second writer appends a record; process B adopts the tail; A never re-adopts mid-operation and its pinned view is byte-stable)"
       ],
       "disposition": "modified",
-      "why": "§14 regression commands"
+      "why": "§14 regression commands; the A7.1 amendment added the genuine S03-B multiprocess generation-pinning coverage this entry was frozen for"
     },
     {
       "file": "tests/conftest.py",

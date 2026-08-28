@@ -149,21 +149,22 @@ def test_server_launch_env_has_no_nexus_runs_base_producer() -> None:
 
 def test_active_governed_lifecycle_preserved() -> None:
     """The S02/S03-B Gate-(c) lifecycle survives the cleanup (adoption first,
-    current manifest-head adoption + worker pin before dispatch, claim
-    finalization at exit)."""
+    the SINGLE current manifest-head adoption via the worker pin before
+    dispatch, claim finalization at exit)."""
     source = WORKER.read_text(encoding="utf-8")
     adoption = source.index("adopt_carto_worker_claim(args.carto_job_file)")
     startup_cancel = source.index("Startup cancellation finalized before client/bootstrap")
     heartbeat = source.index("carto_heartbeat = _start_carto_heartbeat_after_adoption(")
     client_import = source.index("from workflowy_mcp.client.api_client import WorkFlowyClient")
     # S03-B Gate (c): job-basis lineage VALIDATION is retained, then the worker
-    # adopts the CURRENT manifest head (base + journal) and pins the worker
-    # operation snapshot before any mutation work — the S03-A job-basis-only
-    # _publish_lineage_view publish is RETIRED from the worker bootstrap.
+    # pins its operation snapshot — the pin performs the SINGLE current
+    # manifest-head adoption (audit amendment A3: no separate direct
+    # _adopt_coherence_head call) — before any mutation work.  The S03-A
+    # job-basis-only _publish_lineage_view publish is RETIRED.
     validation = source.index("load_usable_nodes_export_snapshot(")
-    head_adoption = source.index("client._adopt_coherence_head()")
     worker_pin = source.index("pin_worker_operation_cache(")
-    assert adoption < startup_cancel < heartbeat < client_import < validation < head_adoption < worker_pin
+    assert adoption < startup_cancel < heartbeat < client_import < validation < worker_pin
+    assert "client._adopt_coherence_head(" not in source
     assert "client._publish_lineage_view(" not in source
     assert source.count("carto_heartbeat.stop()") >= 2
     assert "finalize_claim(" in source

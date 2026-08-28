@@ -1,9 +1,18 @@
 """S03-B1 consumer-migration parity tests (§14.4).
 
-One adoption per operation; one-view identity across nested helpers; the
-export alias contract (§9); same-operation read-your-writes for repeated
-plan/commit loops; concurrent operations legitimately holding different
-generations.
+Three coverage tiers, deliberately distinguished:
+
+1. GENERIC STRUCTURAL PROOFS (this module's first sections): one adoption
+   per operation across nested helpers, the export alias contract (§9),
+   same-operation read-your-writes for repeated plan/commit loops, and
+   concurrent operations legitimately holding different generations.
+2. REPRESENTATIVE REAL-PATH PROOFS (the final section, audit amendment A6):
+   head-advance-mid-operation pinning across the four distinct operation
+   shapes — resolution→planning, render Stage-0→Stage-1, mutation
+   plan→eager-patch verification, and bulk/path classification — exercising
+   the REAL resolvers, render seams, patchers, and path classifiers.
+3. ORDINARY BEHAVIOR REGRESSION: the retrofitted feature suites elsewhere
+   in the repo (boundary-capable doubles + fixed-fixture output parity).
 """
 
 from __future__ import annotations
@@ -385,3 +394,182 @@ async def test_isolated_task_establishes_own_boundary(tmp_path, monkeypatch):
         assert child_snapshot.operation_id != parent_snapshot.operation_id
         # The parent's context is intact after the child completes.
         assert current_operation_cache() is parent_snapshot
+
+
+# ---------------------------------------------------------------------------
+# A6 — representative real-path generation pinning (head advance MID-operation)
+# ---------------------------------------------------------------------------
+
+
+def _append_record(paths, node) -> None:
+    import os as _os
+
+    from workflowy_mcp.coherence.effects import SemanticEffect
+    from workflowy_mcp.coherence.journal_store import append_journal_transaction
+    from workflowy_mcp.coherence.schema import JournalProducer
+
+    append_journal_transaction(
+        paths,
+        operation_kind="test",
+        effects=[SemanticEffect.node_create(node)],
+        producer=JournalProducer(
+            pid=_os.getpid(),
+            pid_create_time=1.0,
+            owner_kind="process",
+            ownership_kind="none",
+        ),
+    )
+
+
+@async_test
+async def test_a6_resolution_then_planning_stays_pinned(tmp_path, monkeypatch):
+    """A6 shape 1 (resolution → planning): a handle resolved against pinned
+    T1 and the plan built AFTER an external head advance both use T1 — the
+    operation never resolves a handle against one generation and plans
+    against another."""
+    from workflowy_mcp.client.api_client_nexus import (
+        load_nodes_by_id_from_cache,
+        resolve_uuid_like_node_handle,
+    )
+
+    client, paths = _make_lineage_client(tmp_path, monkeypatch)
+    adoption_calls = {"count": 0}
+    original = client._adopt_coherence_head
+
+    async def counting(**kwargs):
+        adoption_calls["count"] += 1
+        return await original(**kwargs)
+
+    client._adopt_coherence_head = counting
+
+    async with cache_operation_boundary(client, "op-resolve-plan"):
+        # Resolve a handle against the pinned generation (REAL resolver).
+        resolved = resolve_uuid_like_node_handle("B", client=client)
+        assert resolved["success"] and resolved["input_kind"] == "exact_uuid"
+        # External writer advances the shared head mid-operation.
+        _append_record(paths, s02_node("D", name="delta", parent_id="C"))
+        # Plan construction (REAL loader self-load path) still uses T1.
+        plan_map = load_nodes_by_id_from_cache(client)
+        assert "D" not in plan_map
+        assert plan_map["B"] is not None
+        # And a fresh resolution of the NEW node cannot see it either.
+        resolved_new = resolve_uuid_like_node_handle("D", client=client)
+        assert resolved_new["success"] is False
+    assert adoption_calls["count"] == 1
+
+
+@async_test
+async def test_a6_render_stage0_to_stage1_stays_pinned(tmp_path, monkeypatch):
+    """A6 shape 2 (rendering Stage 0 → Stage 1): the real Stage-0 cache seam
+    (``server._current_cache_by_id``) and the real Phase-1 projection
+    primitive both consume the SAME pinned snapshot across an external head
+    advance."""
+    client, paths = _make_lineage_client(tmp_path, monkeypatch)
+
+    from workflowy_mcp import server
+    from workflowy_mcp.f8_slice_policy import build_slice_subtree_from_cache
+
+    def _tree_ids(tree) -> set:
+        ids = set()
+
+        def visit(node):
+            ids.add(str(node.get("id")))
+            for child in node.get("children") or ():
+                visit(child)
+
+        visit(tree)
+        return ids
+
+    async with cache_operation_boundary(client, "op-render"):
+        stage0_t1 = server._current_cache_by_id()
+        tree_t1 = build_slice_subtree_from_cache(
+            stage0_t1, "A", [], member_all=True
+        )
+        assert _tree_ids(tree_t1) == {"A", "B", "C"}
+        # External writer advances the shared head mid-render.
+        _append_record(paths, s02_node("D", name="delta", parent_id="C"))
+        # Stage 0 re-read: the SAME pinned map object (one generation).
+        stage0_t2 = server._current_cache_by_id()
+        assert stage0_t2 == stage0_t1
+        assert stage0_t2["A"] is stage0_t1["A"]
+        # Stage 1 against the re-read seam: the new node is invisible.
+        tree_t2 = build_slice_subtree_from_cache(
+            stage0_t2, "A", [], member_all=True
+        )
+        assert _tree_ids(tree_t2) == {"A", "B", "C"}
+
+
+@async_test
+async def test_a6_mutation_plan_then_eager_patch_verification(tmp_path, monkeypatch):
+    """A6 shape 3 (mutation planning → eager-patch verification): plan
+    against the pinned generation, advance the shared head EXTERNALLY, then
+    perform the same-operation local COW mutation and verify through
+    task-local read-your-writes — no re-adoption, pinned markers, and the
+    external record never enters the operation's view."""
+    client, paths = _make_lineage_client(tmp_path, monkeypatch)
+    adoption_calls = {"count": 0}
+    original = client._adopt_coherence_head
+
+    async def counting(**kwargs):
+        adoption_calls["count"] += 1
+        return await original(**kwargs)
+
+    client._adopt_coherence_head = counting
+
+    from workflowy_mcp.models import WorkFlowyNode
+
+    async with cache_operation_boundary(client, "op-mutate") as snapshot:
+        pinned_seq = snapshot.view.adopted_sequence
+        pinned_epoch = snapshot.view.epoch_id
+        # Plan: the verifier would read the pinned view here.
+        assert snapshot.nodes_by_id["A"]["name"] == "alpha"
+        # External writer advances the shared head mid-operation.
+        _append_record(paths, s02_node("D", name="delta", parent_id="C"))
+        # Same-operation local COW mutation (the REAL legacy patcher).
+        client._apply_update_to_nodes_export_cache(
+            WorkFlowyNode(id="A", name="alpha-merged")
+        )
+        # Verify through task-local read-your-writes (§6.3).
+        verifier = current_operation_cache()
+        assert verifier.nodes_by_id["A"]["name"] == "alpha-merged"
+        assert verifier.view.adopted_sequence == pinned_seq
+        assert verifier.view.epoch_id == pinned_epoch
+        # The external head advance was never adopted mid-operation.
+        assert "D" not in verifier.nodes_by_id
+        assert verifier.operation_id == snapshot.operation_id
+    assert adoption_calls["count"] == 1
+
+
+@async_test
+async def test_a6_bulk_path_classification_stays_pinned(tmp_path, monkeypatch):
+    """A6 shape 4 (bulk walker / path classification): the REAL Cartographer
+    path classifier (the F12 bulk/progress resolver) keeps deriving from the
+    pinned generation across an external head advance."""
+    root_abs = str(tmp_path).replace("\\", "/")
+    path_nodes = [
+        s02_node("R", name="📂 repo", note=f"Root: {root_abs}"),
+        s02_node("C", name="📂 client", note="Path: src", parent_id="R"),
+        s02_node("F", name="🐍 api.py", note="Path: client/api.py", parent_id="C"),
+    ]
+    client, paths = _make_lineage_client(tmp_path, monkeypatch, nodes=path_nodes)
+
+    from workflowy_mcp.weave_worker import _resolve_carto_file_relpath_for_progress
+
+    async with cache_operation_boundary(client, "op-bulk"):
+        first = _resolve_carto_file_relpath_for_progress(client, "F")
+        assert first and first.endswith("api.py")
+        # External writer adds a new mapped file mid-operation.
+        _append_record(
+            paths,
+            s02_node("G", name="🐍 new.py", note="Path: client/new.py", parent_id="C"),
+        )
+        # The walker/classifier still derives from the pinned generation:
+        # identical result for F, and the new file is invisible.
+        second = _resolve_carto_file_relpath_for_progress(client, "F")
+        assert second == first
+        assert "G" not in {
+            str(node.get("id")) for node in client._get_nodes_export_cache_nodes()
+        }
+
+
+# (End of A6 representative real-path proofs.)

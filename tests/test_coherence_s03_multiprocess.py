@@ -240,6 +240,106 @@ def test_epoch_cut_in_one_process_then_reload_in_another(tmp_path):
     assert after["nodes"]["E"]["name"] == "echo"  # from the post-cut tail
 
 
+_HOLD_AND_REDUMP = """
+import asyncio, json, sys, time
+from pathlib import Path
+sys.path.insert(0, {tests_dir!r})
+from workflowy_mcp.coherence import (
+    CacheViewPublisher, adopt_manifest_head, coherence_paths, unpopulated_cache_view,
+)
+
+account, jobs_root, snapshot_dir, out_file, ready_file, go_file = sys.argv[1:7]
+paths = coherence_paths(account, jobs_root=jobs_root)
+
+
+def dump(view, path):
+    payload = {
+        "adopted_sequence": view.adopted_sequence,
+        "ids": sorted(
+            str(n.get("id"))
+            for n in view.nodes_export.get("nodes", [])
+            if isinstance(n, dict) and n.get("id")
+        ),
+    }
+    Path(path).write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+
+
+async def main():
+    publisher = CacheViewPublisher(unpopulated_cache_view(account_scope_id=account))
+    result = await adopt_manifest_head(
+        paths=paths, publisher=publisher, snapshot_dir=snapshot_dir,
+    )
+    first = publisher.capture()
+    dump(first, out_file)
+    Path(ready_file).write_text("ready", encoding="utf-8")
+    deadline = time.monotonic() + 60
+    while not Path(go_file).exists():
+        if time.monotonic() > deadline:
+            raise SystemExit("timeout waiting for go sentinel")
+        await asyncio.sleep(0.05)
+    # NO re-adoption: the pinned view is the whole operation's view.
+    second = publisher.capture()
+    assert second is first
+    dump(second, out_file + ".second")
+
+
+asyncio.run(main())
+""".replace("{tests_dir!r}", repr(str(TESTS_DIR)))
+
+
+# ---------------------------------------------------------------------------
+# S03-B (audit A7.1) — cross-process generation pinning
+# ---------------------------------------------------------------------------
+
+
+def test_s03b_cross_process_generation_pinning(tmp_path):
+    """S03-B multiprocess dimension of the one-generation invariant: process
+    A pins a view at sequence 0; the PARENT appends a journal record;
+    process B adopts and sees sequence 1; process A — still inside its
+    operation — never re-adopts and its pinned view is byte-stable.
+    """
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    _setup_base(paths, tmp_path, BASE_NODES)
+
+    holder_out = tmp_path / "holder.json"
+    ready = tmp_path / "ready.sentinel"
+    go = tmp_path / "go.sentinel"
+    proc = launch_subprocess(
+        _HOLD_AND_REDUMP,
+        ACCOUNT_A,
+        str(tmp_path / "cartographer_jobs"),
+        str(tmp_path / "snapshots"),
+        str(holder_out),
+        str(ready),
+        str(go),
+    )
+    try:
+        assert wait_for_file(ready, timeout=30.0), "holder process never signaled ready"
+        assert wait_for_file(holder_out, timeout=10.0)
+
+        # The parent (a second writer) appends a record; process B adopts it.
+        _append(paths, [SemanticEffect.node_create(s02_node("D", name="delta"))])
+        adopted_b = _adopt_in_subprocess(paths, tmp_path, "b.json")
+        assert adopted_b["adopted_sequence"] == 1
+        assert "D" in adopted_b["nodes"]
+
+        # Release the holder; it re-dumps WITHOUT re-adopting.
+        touch(go)
+        assert wait_for_file(Path(str(holder_out) + ".second"), timeout=30.0)
+    finally:
+        proc.wait(timeout=30)
+    assert proc.returncode == 0
+
+    first = json.loads(holder_out.read_text(encoding="utf-8"))
+    second = json.loads(
+        Path(str(holder_out) + ".second").read_text(encoding="utf-8")
+    )
+    assert first["adopted_sequence"] == 0
+    # The pinned operation view is byte-stable across the external advance.
+    assert second == first
+    assert "D" not in second["ids"]
+
+
 def test_orphan_record_adopted_across_processes(tmp_path):
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
     manifest = _setup_base(paths, tmp_path, BASE_NODES)
