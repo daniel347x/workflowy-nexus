@@ -606,6 +606,7 @@ async def test_sentinel_fast_path_diverts_on_valid_orphan_then_fails_closed(tmp_
 
     paths = make_coherence_root(tmp_path, ACCOUNT_A)  # bootstrap: no base, head 0
     publisher = _publisher(paths)
+    sentinel_view = publisher.capture()
     manifest = read_manifest(paths, required=True)
     _write_raw_record(
         paths, 1, [SemanticEffect.node_create(s02_node("C"))], epoch_id=manifest.epoch_id
@@ -615,14 +616,15 @@ async def test_sentinel_fast_path_diverts_on_valid_orphan_then_fails_closed(tmp_
         await _adopt(paths, publisher, tmp_path)
     # Locked recovery DID run: the head advanced exactly once.
     assert read_manifest(paths, required=True).journal_head_seq == 1
-    # The publisher remains the sentinel; no snapshot was fabricated.
-    assert is_unpopulated_view(publisher.capture())
+    # The EXACT publisher object is preserved (not merely "a sentinel").
+    assert publisher.capture() is sentinel_view
 
 
 @async_test
 async def test_sentinel_fast_path_diverts_on_gapped_orphan(tmp_path):
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
     publisher = _publisher(paths)
+    sentinel_view = publisher.capture()
     manifest = read_manifest(paths, required=True)
     _write_raw_record(
         paths, 2, [SemanticEffect.node_create(s02_node("E"))], epoch_id=manifest.epoch_id
@@ -630,7 +632,7 @@ async def test_sentinel_fast_path_diverts_on_gapped_orphan(tmp_path):
 
     with pytest.raises(JournalIntegrityError, match="gap above head"):
         await _adopt(paths, publisher, tmp_path)
-    assert is_unpopulated_view(publisher.capture())
+    assert publisher.capture() is sentinel_view
     assert read_manifest(paths, required=True).journal_head_seq == 0
 
 
@@ -638,6 +640,7 @@ async def test_sentinel_fast_path_diverts_on_gapped_orphan(tmp_path):
 async def test_sentinel_fast_path_diverts_on_wrong_account_orphan(tmp_path):
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
     publisher = _publisher(paths)
+    sentinel_view = publisher.capture()
     manifest = read_manifest(paths, required=True)
     _write_raw_record(
         paths,
@@ -647,9 +650,19 @@ async def test_sentinel_fast_path_diverts_on_wrong_account_orphan(tmp_path):
         epoch_id=manifest.epoch_id,
     )
 
-    with pytest.raises(CoherenceAccountMismatchError):
+    with pytest.raises(CoherenceAccountMismatchError, match="another account scope"):
         await _adopt(paths, publisher, tmp_path)
-    assert is_unpopulated_view(publisher.capture())
+    # Exact original publisher object retained.
+    assert publisher.capture() is sentinel_view
+    # Manifest head remains 0 (no adoption of the foreign record).
+    assert read_manifest(paths, required=True).journal_head_seq == 0
+    # The invalid orphan was moved to quarantine.
+    quarantined = [p.name for p in paths.quarantine_dir.iterdir()]
+    assert any(journal_record_filename(1) in name for name in quarantined)
+    # No operation snapshot/ContextVar was created by the failure.
+    from workflowy_mcp.coherence.operation_cache import current_operation_cache
+
+    assert current_operation_cache(required=False) is None
 
 
 @async_test

@@ -208,6 +208,10 @@ def publish_local_cache_view(
       newer current view (bounded); a perpetual race is a loud
       ``CacheViewError`` and the legacy dirty/refresh healer operates.
 
+    ``expected_view`` documents the caller's basis INTENT (diagnostic
+    optimism for a pre-computed transform); a stale basis never refuses —
+    it selects the sanctioned rebase onto the newer current view (§12.4).
+
     On success the current TASK's operation snapshot advances to the
     successor when it shares the same (epoch, adopted_sequence) — the
     §6.3 read-your-writes overlay.

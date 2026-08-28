@@ -15,8 +15,11 @@ Two guarantees for the whole suite:
    sibling) asserts the suite leaves it **file-set/mtime/size-identical**:
    no new files, no deleted files, no mtime or size changes.  Pre-existing
    content is fine; drift is not.  (The check is an inventory triple
-   comparison, not a content hash; ``logs/`` is excluded because live MCP
-   hosts write server logs continuously — see ``_inventory``.)
+   comparison — file-set/mtime/size, not a byte hash.  Exactly one
+   exception: the TOP-LEVEL ``logs/`` diagnostic directory is excluded
+   because live MCP hosts write server logs continuously; nested ``logs``
+   directories under state-bearing trees REMAIN fenced — see
+   ``_inventory``.)
 """
 
 from __future__ import annotations
@@ -50,32 +53,32 @@ def _real_state_home() -> Path | None:
     return Path(base) / "workflowy-mcp"
 
 
-def _inventory() -> dict[str, tuple[float, int]]:
-    """Map of absolute file path -> (mtime, size) across the WHOLE real
-    ``workflowy-mcp`` state-home tree (seal-2 item 6: never a hard-coded
-    two-directory list — NEXUS runs, governance subtrees, and any future
-    runtime folders are covered by construction).
+def _inventory(root: Path | None = None) -> dict[str, tuple[float, int]]:
+    """Map of absolute file path -> (mtime, size) across a state-home tree.
 
-    ONE deliberate carve-out (recorded for the final seal audit): the
-    ``logs/`` subtree is EXCLUDED from the inventory.  Live MCP hosts
-    append to their server logs on every tool call AND create new log
-    files whenever a host process cycles — including the very host running
-    this suite — so ANY logs/ comparison trips on ordinary live activity
-    in the normal operating posture.  Logs are diagnostic output, not
-    state: the coherence-relevant leakage surface (governance, cache,
-    NEXUS run state, and every present/future STATE sibling) remains fully
-    fenced by file-set + mtime + size.
+    Covers the WHOLE tree by construction (never a hard-coded directory
+    list).  Exactly ONE approved exception (seal-3 item 3): the TOP-LEVEL
+    ``logs/`` diagnostic directory is excluded — live MCP hosts append to
+    their server logs on ordinary tool calls and create new log files when
+    hosts cycle, so log content is guaranteed noise, not coherence state.
+    The exception is deliberately TOP-LEVEL ONLY: a ``logs`` directory
+    nested under a state-bearing tree (e.g. ``cartographer_jobs/x/logs/``)
+    is state and REMAINS fenced.  ``root`` is injectable so the rule can
+    be tested against a temporary tree without touching the operator's
+    real state home.
     """
 
     entries: dict[str, tuple[float, int]] = {}
-    root = _real_state_home()
-    if root is None or not root.exists():
-        return entries
+    if root is None:
+        root = _real_state_home()
+        if root is None:
+            return entries
     for path in root.rglob("*"):
         if not path.is_file():
             continue
-        if "logs" in path.relative_to(root).parts:
-            continue  # live-host diagnostic output (see docstring)
+        relative = path.relative_to(root)
+        if relative.parts and relative.parts[0] == "logs":
+            continue  # top-level diagnostic directory (see docstring)
         try:
             stat = path.stat()
         except OSError:

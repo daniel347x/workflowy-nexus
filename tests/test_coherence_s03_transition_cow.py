@@ -705,6 +705,7 @@ def test_sentinel_client_rejects_foreign_account_offer(tmp_path, monkeypatch):
     client, _jr, _sd = _make_client(tmp_path, monkeypatch)  # sentinel current
     client_account = client._safe_account_scope_id()
     assert client_account is not None and client_account != "b" * 32
+    before = client._cache_view_publisher.capture()
 
     with pytest.raises(CoherenceAccountMismatchError, match="does not match this client's account"):
         client._publish_lineage_view(
@@ -715,12 +716,53 @@ def test_sentinel_client_rejects_foreign_account_offer(tmp_path, monkeypatch):
             snapshot_timestamp=NOW,
             account_scope_id="b" * 32,
         )
-    # Refusal preserves everything (sentinel view, timestamp, dirty set).
-    from workflowy_mcp.coherence import is_unpopulated_view
-
-    assert is_unpopulated_view(client._cache_view_publisher.capture())
+    # Refusal preserves the EXACT publisher object (not merely "a sentinel"),
+    # the timestamp bookkeeping, and the dirty set.
+    assert client._cache_view_publisher.capture() is before
     assert client._cache_view_snapshot_timestamp is None
     assert client._nodes_export_dirty_ids == set()
+
+
+def test_populated_current_unbound_client_guard_fails(tmp_path, monkeypatch):
+    """Seal-3 item 2B: the client lineage adapter's OWN current-view binding
+    guard (distinct from the adoption-engine checks): a populated current
+    view carrying account_scope_id=None must make any lineage offer fail
+    closed, preserving view/timestamp/dirty exactly."""
+
+    from workflowy_mcp.coherence import CacheView
+
+    client, _jr, _sd = _make_client(tmp_path, monkeypatch)
+    _populate(client, epoch_id="e" * 32, seq=0)
+    current = client._cache_view_publisher.capture()
+    # Replace the current view with a POPULATED but UNBOUND view (test seam:
+    # direct publisher publish, no production path can produce this).
+    unbound = CacheView.build(
+        epoch_number=current.epoch_number,
+        epoch_id=current.epoch_id,
+        adopted_sequence=current.adopted_sequence,
+        nodes_export={"nodes": [s02_node("A", name="alpha")]},
+        account_scope_id=None,
+    )
+    client._cache_view_publisher.publish(unbound, expected_current=current)
+    before = client._cache_view_publisher.capture()
+    client._mark_nodes_export_dirty(["A"])
+    timestamp_before = client._cache_view_snapshot_timestamp
+
+    with pytest.raises(
+        CoherenceAccountMismatchError,
+        match="current populated view is not bound to this client's account scope",
+    ):
+        client._publish_lineage_view(
+            {"nodes": [s02_node("N", name="newer")]},
+            epoch_number=2,
+            epoch_id="f" * 32,
+            adopted_sequence=0,
+            snapshot_timestamp="2027-01-01T00:00:00+00:00",
+            account_scope_id=client._safe_account_scope_id(),
+        )
+    assert client._cache_view_publisher.capture() is before
+    assert client._cache_view_snapshot_timestamp == timestamp_before
+    assert client._nodes_export_dirty_ids == {"A"}
 
 
 def test_sentinel_client_omitted_account_normalizes_to_client(tmp_path, monkeypatch):
