@@ -20,7 +20,11 @@ from ..coherence.canonical_node import (
 from ..coherence.canonical_node import (
     _semantic_name_non_cascading,
 )
-from ..coherence.errors import CacheViewError
+from ..coherence.errors import (
+    CacheViewError,
+    CoherenceAccountMismatchError,
+    JournalIntegrityError,
+)
 from ..config import get_runtime_subdir
 from ..models import (
     APIConfiguration,
@@ -235,6 +239,40 @@ class _ClientLogger:
 
     def exception(self, msg: object, *args: object, **kwargs: object) -> None:
         _log(f"EXCEPTION: {self._msg(msg)}", self._component)
+
+
+def _assert_lineage_identity_compatible(current: CacheView, offered: CacheView) -> None:
+    """Seal item 1 binding for lineage adoption (client adapter side).
+
+    A populated current view and an offered lineage view must agree on
+    account scope and complete epoch identity before the equal-marker /
+    regression rules run.  Violations fail closed; they can never arise
+    from a stale lock-free manifest read (an older artifact has an older
+    epoch number AND its own id).
+    """
+
+    if (
+        current.account_scope_id is not None
+        and offered.account_scope_id is not None
+        and current.account_scope_id != offered.account_scope_id
+    ):
+        raise CoherenceAccountMismatchError(
+            "offered lineage view belongs to a different account scope",
+            account_scope_id=current.account_scope_id,
+            epoch_id=current.epoch_id,
+        )
+    if current.epoch_id == offered.epoch_id and current.epoch_number != offered.epoch_number:
+        raise JournalIntegrityError(
+            "offered lineage shares the current epoch id but not its epoch number",
+            epoch_id=current.epoch_id,
+            sequence=current.adopted_sequence,
+        )
+    if current.epoch_number == offered.epoch_number and current.epoch_id != offered.epoch_id:
+        raise JournalIntegrityError(
+            "offered lineage epoch number collides with a different epoch identity",
+            epoch_id=current.epoch_id,
+            sequence=current.adopted_sequence,
+        )
 
 
 # ARCHITECTURE NOTE - CLIENT INHERITANCE "NAMESPACE" CHAIN
@@ -463,12 +501,27 @@ class WorkFlowyClientCore:
         last_error: Exception | None = None
         for _attempt in range(4):
             current = publisher.capture()
-            if not is_unpopulated_view(current) and (
-                (current.epoch_number, current.adopted_sequence)
-                > (new_view.epoch_number, new_view.adopted_sequence)
-            ):
-                # Never regress a locally newer view with an older lineage.
-                return current
+            if not is_unpopulated_view(current):
+                # Seal item 1: account/epoch identity binding precedes the
+                # equal-marker rule; "equal" means the COMPLETE identity.
+                _assert_lineage_identity_compatible(current, new_view)
+                if (
+                    current.epoch_number == new_view.epoch_number
+                    and current.epoch_id == new_view.epoch_id
+                    and current.adopted_sequence == new_view.adopted_sequence
+                ):
+                    # Seal item 3 (equal-marker rule): the current view is
+                    # the cumulative local COW chain for this generation —
+                    # an equal-marker lineage offer NEVER replaces it,
+                    # never erases its COW overlays, never clears dirty
+                    # state, never touches task-local snapshots.
+                    return current
+                if (current.epoch_number, current.adopted_sequence) > (
+                    new_view.epoch_number,
+                    new_view.adopted_sequence,
+                ):
+                    # Never regress a locally newer view with an older lineage.
+                    return current
             try:
                 return publisher.publish_with_commit(
                     new_view, expected_current=current, commit=commit
@@ -1670,12 +1723,17 @@ class WorkFlowyClientCore:
         they can safely reuse the cached snapshot for a given subtree or must
         re-fetch from the API.
         """
-        # If there is no cache, there's nothing to mark.
-        if self._nodes_export_cache is None:
-            return
-
         # node_ids=None is the conservative "everything is dirty" sentinel.
-        def _mark() -> None:
+        def _mark(current: CacheView) -> None:
+            # Seal item 10: the populated/unpopulated DECISION and the
+            # dirty-set MUTATION both execute inside the publisher-synchronized
+            # section, so they always refer to the same current publisher
+            # state (no outside-lock stale check).  S03-A guarantee: atomic
+            # publication-plus-dirty WRITES; the welded view+dirty READ
+            # capture for consumers is the named S03-B1 deliverable (B1.1).
+            if is_unpopulated_view(current):
+                # If there is no cache, there's nothing to mark.
+                return
             if node_ids is None:
                 self._nodes_export_dirty_ids.add("*")
                 return
@@ -1684,8 +1742,7 @@ class WorkFlowyClientCore:
                     self._nodes_export_dirty_ids.add(nid)
 
         # S03 §6.2: dirty bookkeeping is serialized under the publisher
-        # mutex so a reader never observes content/bookkeeping
-        # half-transitioned.  Dirty IDs never change adopted markers.
+        # mutex.  Dirty IDs never change adopted markers.
         self._cache_view_publisher.synchronized(_mark)
 
     # @beacon[
@@ -1750,6 +1807,10 @@ class WorkFlowyClientCore:
         outcome: dict[str, Any] = {"found": False}
 
         def _transform(working: dict[str, Any]) -> None:
+            # Seal item 2: the outcome belongs to the attempt whose CAS
+            # actually wins — reset at EVERY attempt so a stale losing
+            # attempt can never leak its result into a later one.
+            outcome["found"] = False
             for index, node in enumerate(working["nodes"]):
                 if str(node.get("id")) == str(node_id):
                     # Clone-before-mutate (S03 H4): never touch a published
@@ -1804,6 +1865,10 @@ class WorkFlowyClientCore:
         outcome: dict[str, Any] = {"found": False}
 
         def _transform(working: dict[str, Any]) -> None:
+            # Seal item 2: the outcome belongs to the attempt whose CAS
+            # actually wins — reset at EVERY attempt so a stale losing
+            # attempt can never leak its result into a later one.
+            outcome["found"] = False
             for index, node in enumerate(working["nodes"]):
                 if str(node.get("id")) == str(node_id):
                     # Clone-before-mutate (S03 H4): never touch a published

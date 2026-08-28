@@ -316,3 +316,99 @@ async def test_missing_base_file_fails_closed(tmp_path):
         await _adopt(paths, publisher, tmp_path)
     # Nothing published on failure.
     assert publisher.capture().epoch_id == "0" * 32
+
+
+# ---------------------------------------------------------------------------
+# Seal item 5 — invalidated-basis restart under concurrent rotation
+# ---------------------------------------------------------------------------
+
+
+@async_test
+async def test_reload_restarts_when_basis_rotates_mid_flight(tmp_path, monkeypatch):
+    """Adopter captures epoch E; a concurrent refresh publishes E+1 and GC
+    removes E's base BEFORE E materializes: the adopter notices the advanced
+    manifest, restarts, and publishes E+1 — never a partial E view."""
+
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    manifest = _setup_base(paths, tmp_path, BASE_NODES)
+    publisher = CacheViewPublisher(unpopulated_cache_view(account_scope_id=ACCOUNT_A))
+
+    from workflowy_mcp.coherence import adoption as adoption_module
+
+    real_materialize = adoption_module._materialize_reload
+    fired = {"done": False}
+
+    def _rotate_basis_then_materialize(paths_arg, manifest_arg, **kwargs):
+        if not fired["done"]:
+            fired["done"] = True
+            # Concurrent epoch cut: publish E+1 with a different base...
+            _cut_epoch(
+                paths,
+                tmp_path,
+                BASE_NODES + [s02_node("X", name="xray")],
+                watermark=0,
+            )
+            # ...and GC removes the captured E base before E materializes.
+            os.remove(manifest.base_snapshot_path)
+        return real_materialize(paths_arg, manifest_arg, **kwargs)
+
+    monkeypatch.setattr(
+        adoption_module, "_materialize_reload", _rotate_basis_then_materialize
+    )
+
+    result = await _adopt(paths, publisher, tmp_path)
+
+    assert result.disposition == "epoch_reloaded"
+    assert result.view.epoch_id == "f" * 32  # the NEW lineage won
+    assert result.view.nodes_by_id["X"]["name"] == "xray"
+    assert publisher.capture() is result.view
+
+
+@async_test
+async def test_reload_fails_loud_when_basis_vanishes_with_unchanged_manifest(tmp_path):
+    """Basis vanishes but the manifest stays at E: genuine corruption —
+    loud typed failure, and the last good populated view remains published."""
+
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    manifest = _setup_base(paths, tmp_path, BASE_NODES)
+    # A populated local view pinned to the CURRENT epoch...
+    last_good = CacheView.build(
+        epoch_number=manifest.epoch_number,
+        epoch_id=manifest.epoch_id,
+        adopted_sequence=0,
+        nodes_export={"nodes": [s02_node("OLD", name="older")]},
+        account_scope_id=ACCOUNT_A,
+    )
+    publisher = CacheViewPublisher(last_good)
+    # ...then the shared lineage advances to E+1 (making the local view a
+    # legitimate OLDER epoch) and E+1's base vanishes WITHOUT the manifest
+    # moving further: genuine corruption, never a rotation restart.
+    new_manifest = _cut_epoch(paths, tmp_path, BASE_NODES, watermark=0)
+    os.remove(new_manifest.base_snapshot_path)
+
+    with pytest.raises(CoherenceStateMissingError):
+        await _adopt(paths, publisher, tmp_path)
+    # The refusal publishes nothing; the prior view is fully intact.
+    assert publisher.capture() is last_good
+    assert publisher.capture().nodes_by_id["OLD"]["name"] == "older"
+
+
+# ---------------------------------------------------------------------------
+# Seal item 6 — reload/recovery diagnostics
+# ---------------------------------------------------------------------------
+
+
+@async_test
+async def test_epoch_reload_collects_replay_diagnostics(tmp_path):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    _setup_base(paths, tmp_path, BASE_NODES)
+    # Active tail targeting a node absent from the base: a replay diagnostic.
+    _append(paths, [SemanticEffect.node_fields("ZZ-absent", ["name"], {"name": "ghost"})])
+    publisher = CacheViewPublisher(unpopulated_cache_view(account_scope_id=ACCOUNT_A))
+
+    result = await _adopt(paths, publisher, tmp_path)
+
+    assert result.disposition == "epoch_reloaded"
+    assert result.view.adopted_sequence == 1
+    kinds = {d["kind"] for d in result.diagnostics}
+    assert "absent_target" in kinds

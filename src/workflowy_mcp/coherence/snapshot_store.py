@@ -365,12 +365,15 @@ def materialize_payload_with_records(
     *,
     start_sequence: int,
     account_scope_id: str | None = None,
+    diagnostics: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Replay committed records onto a base payload (replay_authoritative).
 
     Idempotent canonical after-state replay makes it safe to apply a record
     even when the base already contains that mutation.  Replay remains
-    strictly contiguous and sequence-ordered.
+    strictly contiguous and sequence-ordered.  ``diagnostics`` (S03) is an
+    optional sink for replay-authoritative divergence records; existing
+    callers are unaffected.
     """
 
     payload: dict[str, Any] = dict(base_nodes_export)
@@ -382,6 +385,7 @@ def materialize_payload_with_records(
             expected_sequence=sequence,
             mode=ApplicationMode.REPLAY_AUTHORITATIVE,
             expected_account=account_scope_id,
+            diagnostics=diagnostics,
         )
         sequence += 1
     return payload
@@ -401,9 +405,16 @@ class MaterializedView:
 
 
 def materialize_current_payload(
-    paths: CoherencePaths, manifest: CoherenceManifest
+    paths: CoherencePaths,
+    manifest: CoherenceManifest,
+    *,
+    diagnostics: list[dict[str, Any]] | None = None,
 ) -> MaterializedView:
-    """Materialize the manifest base + active journal through the head."""
+    """Materialize the manifest base + active journal through the head.
+
+    ``diagnostics`` (S03) is an optional sink for replay-authoritative
+    divergence records emitted while folding the active range.
+    """
 
     envelope = load_manifest_base_envelope(paths, manifest)
     records = read_journal_records(
@@ -414,6 +425,7 @@ def materialize_current_payload(
         records,
         start_sequence=manifest.journal_floor_seq,
         account_scope_id=manifest.account_scope_id,
+        diagnostics=diagnostics,
     )
     return MaterializedView(
         payload=payload,

@@ -37,7 +37,6 @@ from workflowy_mcp.coherence.errors import (
     CacheAdoptionError,
     CoherenceAccountMismatchError,
     CoherenceSchemaError,
-    CoherenceStateMissingError,
     EffectApplicationError,
     JournalIntegrityError,
 )
@@ -339,6 +338,12 @@ async def test_incremental_failure_triggers_one_clean_base_recovery(tmp_path, mo
     assert result.view.adopted_sequence == 1
     assert result.view.nodes_by_id["C"]["name"] == "gamma"
     assert publisher.capture() is result.view
+    # Seal item 6: the recovery diagnostics name the incremental failure,
+    # its exception class, and the successful clean-base recovery.
+    recovery_diags = [d for d in result.diagnostics if d["kind"] == "incremental_replay_failed"]
+    assert len(recovery_diags) == 1
+    assert recovery_diags[0]["exception"] == "EffectApplicationError"
+    assert recovery_diags[0]["recovery"] == "clean_base_succeeded"
 
 
 @async_test
@@ -393,8 +398,12 @@ async def test_populated_local_with_baseless_manifest_fails_closed(tmp_path):
     )
     publisher = CacheViewPublisher(foreign)
 
-    with pytest.raises(CoherenceStateMissingError):
+    # Seal item 1 rule 5: the locked manifest confirms the local view is
+    # newer than the shared lineage — a typed journal-integrity failure.
+    with pytest.raises(JournalIntegrityError, match="newer than the locked manifest epoch"):
         await _adopt(paths, publisher, tmp_path)
+    # The publisher view and markers are unchanged by the refusal.
+    assert publisher.capture() is foreign
 
 
 @async_test
@@ -477,3 +486,274 @@ async def test_cow_patch_racing_adoption_is_rebased_never_discarded(tmp_path):
 async def test_new_epoch_id_distinct_for_reload(tmp_path):
     # Sanity guard for the fixtures: epoch ids are collision-free hex.
     assert new_epoch_id() != new_epoch_id()
+
+
+# ---------------------------------------------------------------------------
+# Seal item 1 — account/epoch identity binding (fail closed, view unchanged)
+# ---------------------------------------------------------------------------
+
+
+@async_test
+async def test_same_head_foreign_account_view_fails(tmp_path):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    manifest = _setup_base(paths, tmp_path, BASE_NODES)
+    foreign = CacheView.build(
+        epoch_number=manifest.epoch_number,
+        epoch_id=manifest.epoch_id,
+        adopted_sequence=0,
+        nodes_export={"nodes": list(BASE_NODES)},
+        account_scope_id="b" * 32,
+    )
+    publisher = CacheViewPublisher(foreign)
+
+    with pytest.raises(CoherenceAccountMismatchError, match="different account scope"):
+        await _adopt(paths, publisher, tmp_path)
+    assert publisher.capture() is foreign  # refusal never mutates published state
+
+
+@async_test
+async def test_behind_head_foreign_account_view_fails(tmp_path):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    manifest = _setup_base(paths, tmp_path, BASE_NODES)
+    _append(paths, [SemanticEffect.node_create(s02_node("C"))])
+    foreign = CacheView.build(
+        epoch_number=manifest.epoch_number,
+        epoch_id=manifest.epoch_id,
+        adopted_sequence=0,
+        nodes_export={"nodes": list(BASE_NODES)},
+        account_scope_id="b" * 32,
+    )
+    publisher = CacheViewPublisher(foreign)
+
+    with pytest.raises(CoherenceAccountMismatchError, match="different account scope"):
+        await _adopt(paths, publisher, tmp_path)
+    assert publisher.capture() is foreign
+    assert read_manifest(paths, required=True).journal_head_seq == 1
+
+
+@async_test
+async def test_same_epoch_id_wrong_epoch_number_fails(tmp_path):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    manifest = _setup_base(paths, tmp_path, BASE_NODES)
+    wrong_number = CacheView.build(
+        epoch_number=manifest.epoch_number + 1,  # same id, wrong number
+        epoch_id=manifest.epoch_id,
+        adopted_sequence=0,
+        nodes_export={"nodes": list(BASE_NODES)},
+        account_scope_id=ACCOUNT_A,
+    )
+    publisher = CacheViewPublisher(wrong_number)
+
+    with pytest.raises(JournalIntegrityError, match="epoch numbers differ"):
+        await _adopt(paths, publisher, tmp_path)
+    assert publisher.capture() is wrong_number
+
+
+@async_test
+async def test_same_epoch_number_different_id_fails(tmp_path):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    manifest = _setup_base(paths, tmp_path, BASE_NODES)
+    colliding = CacheView.build(
+        epoch_number=manifest.epoch_number,  # same number, different id
+        epoch_id="d" * 32,
+        adopted_sequence=0,
+        nodes_export={"nodes": list(BASE_NODES)},
+        account_scope_id=ACCOUNT_A,
+    )
+    publisher = CacheViewPublisher(colliding)
+
+    with pytest.raises(JournalIntegrityError, match="collides with a different manifest epoch"):
+        await _adopt(paths, publisher, tmp_path)
+    assert publisher.capture() is colliding
+
+
+@async_test
+async def test_apparent_local_ahead_resolves_after_locked_reread(tmp_path, monkeypatch):
+    """Seal item 1 rule 5: a stale lock-free manifest read that makes the
+    local view look newer must NOT fail — the locked re-read resolves it."""
+
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    _setup_base(paths, tmp_path, BASE_NODES)
+    _append(paths, [SemanticEffect.node_create(s02_node("C"))])
+    manifest = read_manifest(paths, required=True)
+    stale = manifest_with_updates(manifest, journal_head_seq=0)  # the "old complete artifact"
+    publisher = _publisher(paths, {"nodes": list(BASE_NODES) + [s02_node("C")]}, seq=1)
+
+    real_read = adoption_module.read_manifest
+    calls = {"count": 0}
+
+    def _stale_first_read(paths_arg, *, required=True):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return stale  # lock-free read observes the PRIOR artifact
+        return real_read(paths_arg, required=required)
+
+    monkeypatch.setattr(adoption_module, "read_manifest", _stale_first_read)
+    lock_entries = {"count": 0}
+    real_lock = adoption_module.coherence_lock_async
+
+    def _counting_lock(*args, **kwargs):
+        lock_entries["count"] += 1
+        return real_lock(*args, **kwargs)
+
+    monkeypatch.setattr(adoption_module, "coherence_lock_async", _counting_lock)
+
+    result = await _adopt(paths, publisher, tmp_path)
+
+    # The locked re-read saw the real head (1): current, no error, no fail.
+    assert result.disposition == "already_current"
+    assert result.view.adopted_sequence == 1
+    assert lock_entries["count"] == 1  # the slow path DID re-read under the mutex
+
+
+# ---------------------------------------------------------------------------
+# Seal item 7 — above-head artifact detection before the fast path
+# ---------------------------------------------------------------------------
+
+
+@async_test
+async def test_fast_path_diverts_on_valid_orphan_and_adopts(tmp_path):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    manifest = _setup_base(paths, tmp_path, BASE_NODES)
+    _append(paths, [SemanticEffect.node_create(s02_node("C", name="gamma"))])
+    publisher = _publisher(paths, {"nodes": list(BASE_NODES) + [s02_node("C")]}, seq=1)
+    # Crash-orphaned record at head+1 (durable record, head never advanced).
+    _write_raw_record(paths, 2, [SemanticEffect.node_create(s02_node("D", name="delta"))], epoch_id=manifest.epoch_id)
+
+    result = await _adopt(paths, publisher, tmp_path)
+
+    assert result.disposition == "tail_replayed"
+    assert result.view.adopted_sequence == 2
+    assert result.view.nodes_by_id["D"]["name"] == "delta"
+    assert read_manifest(paths, required=True).journal_head_seq == 2  # head advanced once
+
+
+@async_test
+async def test_fast_path_diverts_on_contiguous_orphan_tail(tmp_path):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    manifest = _setup_base(paths, tmp_path, BASE_NODES)
+    _append(paths, [SemanticEffect.node_create(s02_node("C"))])
+    publisher = _publisher(paths, {"nodes": list(BASE_NODES) + [s02_node("C")]}, seq=1)
+    _write_raw_record(paths, 2, [SemanticEffect.node_create(s02_node("D"))], epoch_id=manifest.epoch_id)
+    _write_raw_record(paths, 3, [SemanticEffect.node_create(s02_node("E"))], epoch_id=manifest.epoch_id)
+
+    result = await _adopt(paths, publisher, tmp_path)
+
+    assert result.view.adopted_sequence == 3
+    assert result.view.nodes_by_id["D"]["name"] == "node-D"
+    assert result.view.nodes_by_id["E"]["name"] == "node-E"
+
+
+@async_test
+async def test_fast_path_diverts_on_gapped_orphan_and_fails(tmp_path):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    manifest = _setup_base(paths, tmp_path, BASE_NODES)
+    _append(paths, [SemanticEffect.node_create(s02_node("C"))])
+    publisher = _publisher(paths, {"nodes": list(BASE_NODES) + [s02_node("C")]}, seq=1)
+    current_view = publisher.capture()
+    # Only head+2 present (head+1 missing): detected despite the gap.
+    _write_raw_record(paths, 3, [SemanticEffect.node_create(s02_node("E"))], epoch_id=manifest.epoch_id)
+
+    with pytest.raises(JournalIntegrityError, match="gap above head"):
+        await _adopt(paths, publisher, tmp_path)
+    assert publisher.capture() is current_view
+    assert read_manifest(paths, required=True).journal_head_seq == 1  # unchanged
+
+
+@async_test
+async def test_fast_path_diverts_on_wrong_account_orphan(tmp_path):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    manifest = _setup_base(paths, tmp_path, BASE_NODES)
+    _append(paths, [SemanticEffect.node_create(s02_node("C"))])
+    publisher = _publisher(paths, {"nodes": list(BASE_NODES) + [s02_node("C")]}, seq=1)
+    current_view = publisher.capture()
+    _write_raw_record(
+        paths, 2, [SemanticEffect.node_create(s02_node("X"))],
+        account="b" * 32, epoch_id=manifest.epoch_id,
+    )
+
+    with pytest.raises(CoherenceAccountMismatchError):
+        await _adopt(paths, publisher, tmp_path)
+    assert publisher.capture() is current_view
+
+
+# ---------------------------------------------------------------------------
+# Seal items 9 + 11 — result/view consistency under lost races
+# ---------------------------------------------------------------------------
+
+
+@async_test
+async def test_result_targets_describe_returned_view_after_lost_cas(tmp_path, monkeypatch):
+    """Another local adopter publishes the head-N view while this adopter
+    builds an older candidate: the returned result must describe the NEWER
+    view actually returned (to_* == view markers)."""
+
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    _setup_base(paths, tmp_path, BASE_NODES)
+    publisher = _publisher(paths, {"nodes": list(BASE_NODES)}, seq=0)
+    _append(paths, [SemanticEffect.node_create(s02_node("C", name="gamma"))])
+    _append(paths, [SemanticEffect.node_create(s02_node("D", name="delta"))])
+
+    real_replay = adoption_module._replay_tail_onto
+    fired = {"done": False}
+
+    def _competing_adoption(payload, records, **kwargs):
+        if not fired["done"]:
+            fired["done"] = True
+            # A competing local adopter completes the FULL tail first.
+            full = real_replay(payload, records, **kwargs)
+            manifest = read_manifest(paths, required=True)
+            competitor = CacheView.build(
+                epoch_number=manifest.epoch_number,
+                epoch_id=manifest.epoch_id,
+                adopted_sequence=2,
+                nodes_export=full,
+                account_scope_id=ACCOUNT_A,
+            )
+            publisher.publish(competitor, expected_current=publisher.capture())
+        return real_replay(payload, records, **kwargs)
+
+    monkeypatch.setattr(adoption_module, "_replay_tail_onto", _competing_adoption)
+
+    result = await _adopt(paths, publisher, tmp_path)
+
+    assert result.view.adopted_sequence == 2
+    assert result.to_sequence == 2  # describes the RETURNED view, never the stale target
+    assert result.to_epoch_id == result.view.epoch_id
+    assert result.disposition in ("already_current", "tail_replayed")
+    assert result.view.nodes_by_id["D"]["name"] == "delta"
+
+
+@async_test
+async def test_epoch_reload_never_overwrites_newer_published_epoch(tmp_path, monkeypatch):
+    """An epoch-E reload completing after E+1 was already published locally
+    must return the E+1 view untouched (no regression, consistent result)."""
+
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    manifest = _setup_base(paths, tmp_path, BASE_NODES)
+    publisher = CacheViewPublisher(unpopulated_cache_view(account_scope_id=ACCOUNT_A))
+
+    real_materialize = adoption_module._materialize_reload
+    fired = {"done": False}
+
+    def _competing_epoch_publish(paths_arg, manifest_arg, **kwargs):
+        if not fired["done"]:
+            fired["done"] = True
+            newer = CacheView.build(
+                epoch_number=manifest.epoch_number + 1,
+                epoch_id="f" * 32,
+                adopted_sequence=0,
+                nodes_export={"nodes": [s02_node("NEW", name="newer")]},
+                account_scope_id=ACCOUNT_A,
+            )
+            publisher.publish(newer, expected_current=publisher.capture())
+        return real_materialize(paths_arg, manifest_arg, **kwargs)
+
+    monkeypatch.setattr(adoption_module, "_materialize_reload", _competing_epoch_publish)
+
+    result = await _adopt(paths, publisher, tmp_path)
+
+    assert result.view.epoch_id == "f" * 32
+    assert result.to_epoch_id == "f" * 32
+    assert result.view.nodes_by_id["NEW"]["name"] == "newer"
+    assert publisher.capture().epoch_id == "f" * 32

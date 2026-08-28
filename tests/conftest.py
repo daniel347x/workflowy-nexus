@@ -27,6 +27,19 @@ import pytest
 _TEST_RUNTIME_DIR = Path(tempfile.mkdtemp(prefix="workflowy-mcp-test-runtime-"))
 
 
+def pytest_configure(config):  # noqa: ARG001 - pytest hook signature
+    """Activate test-runtime isolation at COLLECTION time (S03 seal O1).
+
+    The session-scoped fixture below activates at fixture setup, which is
+    too late for any future module-scope client construction during test
+    collection.  Setting the environment variable here (pytest's earliest
+    hook) guarantees no collection-time code can touch the operator's real
+    runtime/governance directories.
+    """
+
+    os.environ["WORKFLOWY_MCP_TEST_RUNTIME_DIR"] = str(_TEST_RUNTIME_DIR)
+
+
 def _real_runtime_dirs() -> list[Path]:
     base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
     if not base:

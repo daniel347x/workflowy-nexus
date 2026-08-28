@@ -9,6 +9,7 @@ from pathlib import Path
 from coherence_harness import (
     ACCOUNT_A,
     NOW,
+    launch_subprocess,
     make_coherence_root,
     run_subprocess,
     s02_node,
@@ -268,3 +269,86 @@ def test_orphan_record_adopted_across_processes(tmp_path):
     assert final_manifest.journal_head_seq == 2
     assert adopted["adopted_sequence"] == 2
     assert adopted["nodes"]["D"]["name"] == "delta"
+
+
+# ---------------------------------------------------------------------------
+# Seal item 11 — TRUE concurrent multi-process races
+# ---------------------------------------------------------------------------
+
+
+def _launch_adopter(tmp_path: Path, out_name: str):
+    out_file = tmp_path / out_name
+    proc = launch_subprocess(
+        _ADOPT_AND_DUMP,
+        ACCOUNT_A,
+        str(tmp_path / "cartographer_jobs"),
+        str(tmp_path / "snapshots"),
+        str(out_file),
+    )
+    return proc, out_file
+
+
+def _collect(proc, out_file: Path) -> dict:
+    stdout, stderr = proc.communicate(timeout=90)
+    assert proc.returncode == 0, (
+        f"concurrent adopter failed:\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    )
+    return json.loads(out_file.read_text(encoding="utf-8"))
+
+
+def test_concurrent_processes_orphan_recovery_exactly_once(tmp_path):
+    """Two real subprocesses race adoption while a valid orphan sits above
+    the head: the coherence mutex serializes recovery, the head advances
+    EXACTLY once, and both converge on identical state."""
+
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    manifest = _setup_base(paths, tmp_path, BASE_NODES)
+    _append(paths, [SemanticEffect.node_create(s02_node("C", name="gamma"))])
+    orphan = JournalTransaction(
+        schema_version=1,
+        account_scope_id=ACCOUNT_A,
+        sequence=2,
+        previous_sequence=1,
+        transaction_id="orphanrace" + "0" * 23,
+        published_epoch_id=manifest.epoch_id,
+        operation_kind="test",
+        committed_at=NOW,
+        producer=_producer(),
+        verification=(),
+        effects=(SemanticEffect.node_create(s02_node("D", name="delta")),),
+    )
+    atomic_write_json_durable(
+        paths.journal_dir / journal_record_filename(2), orphan.to_dict()
+    )
+
+    proc_a, out_a = _launch_adopter(tmp_path, "race_a.json")
+    proc_b, out_b = _launch_adopter(tmp_path, "race_b.json")
+    result_a = _collect(proc_a, out_a)
+    result_b = _collect(proc_b, out_b)
+
+    final_manifest = read_manifest(paths, required=True)
+    assert final_manifest.journal_head_seq == 2  # advanced exactly once
+    assert result_a["adopted_sequence"] == 2 == result_b["adopted_sequence"]
+    assert result_a["epoch_id"] == result_b["epoch_id"] == manifest.epoch_id
+    assert result_a["nodes"] == result_b["nodes"]
+    assert result_a["nodes"]["D"]["name"] == "delta"
+
+
+def test_concurrent_processes_same_tail_converge(tmp_path):
+    """Two real subprocesses replay the same two-record tail concurrently
+    and converge on byte-identical adopted state."""
+
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    manifest = _setup_base(paths, tmp_path, BASE_NODES)
+    _append(paths, [SemanticEffect.node_create(s02_node("C", name="gamma"))])
+    _append(paths, [SemanticEffect.node_fields("A", ["name"], {"name": "alpha-2"})])
+
+    proc_a, out_a = _launch_adopter(tmp_path, "tail_a.json")
+    proc_b, out_b = _launch_adopter(tmp_path, "tail_b.json")
+    result_a = _collect(proc_a, out_a)
+    result_b = _collect(proc_b, out_b)
+
+    assert result_a["adopted_sequence"] == 2 == result_b["adopted_sequence"]
+    assert result_a["epoch_id"] == result_b["epoch_id"] == manifest.epoch_id
+    assert result_a["nodes"] == result_b["nodes"]
+    assert result_a["nodes"]["A"]["name"] == "alpha-2"

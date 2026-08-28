@@ -45,13 +45,19 @@ from .effects import ApplicationMode, apply_journal_transaction
 from .errors import (
     CacheAdoptionError,
     CacheViewError,
+    CoherenceAccountMismatchError,
     CoherenceError,
     CoherenceStateMissingError,
     EffectApplicationError,
     JournalIntegrityError,
 )
 from .journal_store import _recover_orphans_locked, _validate_record_against_manifest
-from .paths import CoherencePaths, coherence_lock_async, journal_record_filename
+from .paths import (
+    CoherencePaths,
+    coherence_lock_async,
+    journal_record_filename,
+    parse_journal_record_filename,
+)
 from .schema import CoherenceManifest, JournalTransaction, read_manifest
 from .snapshot_store import (
     MaterializedView,
@@ -94,7 +100,16 @@ def is_unpopulated_view(view: CacheView) -> bool:
 
 @dataclass(frozen=True)
 class CacheAdoptionResult:
-    """The outcome of one ``adopt_manifest_head`` call (S03 §4)."""
+    """The outcome of one ``adopt_manifest_head`` call (S03 §4).
+
+    ``to_epoch_id`` / ``to_sequence`` are ALWAYS the markers of ``view``
+    (the view actually returned), derived in one place — never the
+    captured manifest target, which a lost CAS may leave behind (seal
+    item 9).  ``from_*`` describe the basis this adoption attempt began
+    from (``None`` for the unpopulated sentinel).  ``records_applied`` on
+    an epoch reload / clean-base recovery is the active journal-range
+    width replayed over the base (seal O3).
+    """
 
     view: CacheView
     disposition: Literal[
@@ -127,21 +142,86 @@ def _result(
     view: CacheView,
     disposition: str,
     basis: CacheView | None,
-    to_epoch_id: str,
-    to_sequence: int,
     records_applied: int,
     diagnostics: list[dict[str, Any]],
 ) -> CacheAdoptionResult:
+    # to_* describe the view ACTUALLY returned (seal item 9); from_*
+    # describe the basis (None/None for the unpopulated sentinel).
+    populated_basis = basis is not None and not is_unpopulated_view(basis)
     return CacheAdoptionResult(
         view=view,
         disposition=disposition,  # type: ignore[arg-type]
-        from_epoch_id=None if basis is None else basis.epoch_id,
-        from_sequence=None if basis is None else basis.adopted_sequence,
-        to_epoch_id=to_epoch_id,
-        to_sequence=to_sequence,
+        from_epoch_id=basis.epoch_id if populated_basis else None,
+        from_sequence=basis.adopted_sequence if populated_basis else None,
+        to_epoch_id=view.epoch_id,
+        to_sequence=view.adopted_sequence,
         records_applied=records_applied,
         diagnostics=tuple(diagnostics),
     )
+
+
+def _check_local_manifest_compatibility(
+    local: CacheView, manifest: CoherenceManifest, *, paths: CoherencePaths
+) -> None:
+    """Fail-closed account/epoch identity binding for a POPULATED local view
+    (seal item 1).
+
+    Staleness-immune by construction: a lock-free manifest read may observe
+    an OLDER complete artifact, but it can never fabricate a different
+    account, a same-id/different-number epoch, or a same-number/different-id
+    epoch — so all three violations fail closed immediately, on the fast
+    path and again against the locked manifest on the slow path.
+    """
+
+    if is_unpopulated_view(local):
+        return
+    if (
+        local.account_scope_id is not None
+        and local.account_scope_id != manifest.account_scope_id
+    ):
+        raise CoherenceAccountMismatchError(
+            "local cache view belongs to a different account scope than the manifest",
+            path=paths.manifest_path,
+            account_scope_id=manifest.account_scope_id,
+            epoch_id=local.epoch_id,
+            sequence=local.adopted_sequence,
+        )
+    if local.epoch_id == manifest.epoch_id and local.epoch_number != manifest.epoch_number:
+        raise JournalIntegrityError(
+            "local view epoch id matches the manifest but epoch numbers differ",
+            path=paths.manifest_path,
+            epoch_id=local.epoch_id,
+            sequence=local.adopted_sequence,
+        )
+    if local.epoch_id != manifest.epoch_id and local.epoch_number == manifest.epoch_number:
+        raise JournalIntegrityError(
+            "local view epoch number collides with a different manifest epoch identity",
+            path=paths.manifest_path,
+            epoch_id=local.epoch_id,
+            sequence=local.adopted_sequence,
+        )
+
+
+def _has_above_head_records(paths: CoherencePaths, head: int) -> bool:
+    """Cheap lock-free scan for ANY parseable journal artifact above the
+    observed manifest head (seal item 7).
+
+    A record written immediately AFTER this scan is legitimately invisible
+    to this operation (it linearizes at the earlier head); the next
+    operation detects it.  Unparseable filenames are ignored per the
+    journal filename grammar; the locked orphan recovery owns all
+    classification.
+    """
+
+    try:
+        entries = list(paths.journal_dir.iterdir())
+    except FileNotFoundError:
+        return False
+    for entry in entries:
+        sequence = parse_journal_record_filename(entry.name)
+        if sequence is not None and sequence > head:
+            return True
+    return False
 
 
 def _cas_publish(
@@ -263,8 +343,6 @@ def _publish_tail_replay(
         view=published,
         disposition="tail_replayed" if did_publish else "already_current",
         basis=basis,
-        to_epoch_id=target_epoch_id,
-        to_sequence=target_head,
         records_applied=applied_holder["applied"] if did_publish else 0,
         diagnostics=diag_holder["diagnostics"],
     )
@@ -276,11 +354,14 @@ def _publish_tail_replay(
 
 
 def _materialize_reload(
-    paths: CoherencePaths, manifest: CoherenceManifest
+    paths: CoherencePaths,
+    manifest: CoherenceManifest,
+    *,
+    diagnostics: list[dict[str, Any]] | None = None,
 ) -> MaterializedView:
     """Load ONLY the manifest-referenced base + active range (never newest)."""
 
-    return materialize_current_payload(paths, manifest)
+    return materialize_current_payload(paths, manifest, diagnostics=diagnostics)
 
 
 def _publish_epoch_view(
@@ -306,8 +387,6 @@ def _publish_epoch_view(
         view=published,
         disposition=final_disposition,
         basis=basis,
-        to_epoch_id=new_view.epoch_id,
-        to_sequence=new_view.adopted_sequence,
         records_applied=records_applied if did_publish else 0,
         diagnostics=diagnostics,
     )
@@ -320,10 +399,16 @@ def _reload_from_manifest(
     manifest: CoherenceManifest,
     basis: CacheView | None,
     disposition: str,
+    prior_diagnostics: list[dict[str, Any]] | None = None,
 ) -> CacheAdoptionResult:
-    """§5.4: full epoch-base reload + complete active replay to the head."""
+    """§5.4: full epoch-base reload + complete active replay to the head.
 
-    materialized = _materialize_reload(paths, manifest)
+    Replay-authoritative diagnostics from the active-record replay are
+    collected and returned (seal item 6).
+    """
+
+    diagnostics: list[dict[str, Any]] = list(prior_diagnostics or [])
+    materialized = _materialize_reload(paths, manifest, diagnostics=diagnostics)
     new_view = CacheView.build(
         epoch_number=manifest.epoch_number,
         epoch_id=manifest.epoch_id,
@@ -340,7 +425,7 @@ def _reload_from_manifest(
         disposition=disposition,
         basis=basis,
         records_applied=records_applied,
-        diagnostics=[],
+        diagnostics=diagnostics,
     )
 
 
@@ -405,16 +490,39 @@ async def _adopt_once(
     if manifest is None:
         manifest = bootstrap_coherence_from_legacy(paths, snapshot_dir=snapshot_dir)
 
-    if _is_current(local, manifest):
-        return _result(
-            view=local,
-            disposition="already_current",
-            basis=local,
-            to_epoch_id=manifest.epoch_id,
-            to_sequence=manifest.journal_head_seq,
-            records_applied=0,
-            diagnostics=[],
-        )
+    if is_unpopulated_view(local):
+        if manifest.base_snapshot_path is None and manifest.journal_head_seq == 0:
+            # Genuinely empty lineage (bootstrap state): nothing to adopt;
+            # the empty sentinel IS the current state.
+            return _result(
+                view=local,
+                disposition="already_current",
+                basis=local,
+                records_applied=0,
+                diagnostics=[],
+            )
+    else:
+        # Seal item 1: fail-closed account/epoch identity binding.  These
+        # violations are staleness-immune, so they fail immediately.
+        _check_local_manifest_compatibility(local, manifest, paths=paths)
+        if (
+            local.epoch_id == manifest.epoch_id
+            and local.adopted_sequence == manifest.journal_head_seq
+        ):
+            # Seal item 7: never accept the fast path while ANY above-head
+            # journal artifact exists (incl. gapped artifacts beyond a
+            # missing head+1); divert to the locked slow path instead.  A
+            # LOCAL-NEWER appearance is NOT an error here — the lock-free
+            # read may simply be stale; the slow path re-reads under the
+            # mutex before judging (seal item 1 rule 5).
+            if not _has_above_head_records(paths, manifest.journal_head_seq):
+                return _result(
+                    view=local,
+                    disposition="already_current",
+                    basis=local,
+                    records_applied=0,
+                    diagnostics=[],
+                )
 
     # ------------------------------------------------------------------
     # §5.2 slow adoption snapshot capture (bounded reads under the mutex).
@@ -424,17 +532,18 @@ async def _adopt_once(
         assert manifest is not None
         manifest = _recover_orphans_locked(paths, manifest, fs_ops=None)
         captured_head = manifest.journal_head_seq
-        same_epoch = (
-            not is_unpopulated_view(local) and local.epoch_id == manifest.epoch_id
-        )
+        populated_local = not is_unpopulated_view(local)
+        same_epoch = populated_local and local.epoch_id == manifest.epoch_id
+
+        if populated_local:
+            # Seal item 1: re-check identity binding against the LOCKED manifest.
+            _check_local_manifest_compatibility(local, manifest, paths=paths)
 
         if same_epoch and local.adopted_sequence == captured_head:
             return _result(
                 view=local,
                 disposition="already_current",
                 basis=local,
-                to_epoch_id=manifest.epoch_id,
-                to_sequence=captured_head,
                 records_applied=0,
                 diagnostics=[],
             )
@@ -442,10 +551,11 @@ async def _adopt_once(
         tail_records: list[JournalTransaction] = []
         if same_epoch:
             if local.adopted_sequence > captured_head:
-                # Local sequence AHEAD of the shared head: the manifest
-                # regressed beneath us (operator tamper / restored state).
+                # The LOCKED manifest still lies behind the local view —
+                # genuinely invalid (no stale-read explanation remains).
                 raise JournalIntegrityError(
-                    "local adopted sequence is ahead of the manifest journal head",
+                    "local adopted sequence is ahead of the manifest journal head "
+                    "(confirmed under the coherence mutex)",
                     path=paths.manifest_path,
                     epoch_id=manifest.epoch_id,
                     sequence=local.adopted_sequence,
@@ -459,6 +569,15 @@ async def _adopt_once(
                     manifest,
                     path=paths.journal_dir / journal_record_filename(record.sequence),
                 )
+        elif populated_local and local.epoch_number > manifest.epoch_number:
+            # Locked re-read confirms the local epoch is NEWER than the
+            # shared lineage: genuinely invalid (tampered/reset manifest).
+            raise JournalIntegrityError(
+                "local view epoch is newer than the locked manifest epoch",
+                path=paths.manifest_path,
+                epoch_id=manifest.epoch_id,
+                sequence=local.adopted_sequence,
+            )
     # -- coherence mutex released BEFORE full cache copying/replay -------
 
     # ------------------------------------------------------------------
@@ -487,14 +606,11 @@ async def _adopt_once(
     # ------------------------------------------------------------------
     if manifest.base_snapshot_path is None:
         if is_unpopulated_view(local) and captured_head == 0:
-            # Genuinely empty lineage (bootstrap state): nothing to adopt;
-            # the empty sentinel IS the current state.
+            # The locked manifest confirms the genuinely empty lineage.
             return _result(
                 view=local,
                 disposition="already_current",
                 basis=local,
-                to_epoch_id=manifest.epoch_id,
-                to_sequence=0,
                 records_applied=0,
                 diagnostics=[],
             )
@@ -505,7 +621,7 @@ async def _adopt_once(
             epoch_id=manifest.epoch_id,
         )
 
-    return _reload_from_manifest(
+    return _reload_with_rotation_restart(
         publisher,
         paths=paths,
         manifest=manifest,
@@ -514,16 +630,49 @@ async def _adopt_once(
     )
 
 
-def _is_current(local: CacheView, manifest: CoherenceManifest) -> bool:
-    """Fast-path currency (§5.1 step 4): local markers == manifest markers."""
+def _manifest_advanced_past(
+    fresh: CoherenceManifest | None, captured: CoherenceManifest
+) -> bool:
+    """Complete epoch-identity comparison for the rotation restart (item 5)."""
 
-    if is_unpopulated_view(local):
-        # The sentinel is current only with a genuinely empty lineage.
-        return manifest.base_snapshot_path is None and manifest.journal_head_seq == 0
-    return (
-        local.epoch_id == manifest.epoch_id
-        and local.adopted_sequence == manifest.journal_head_seq
+    return fresh is not None and (
+        fresh.epoch_id != captured.epoch_id or fresh.epoch_number != captured.epoch_number
     )
+
+
+def _reload_with_rotation_restart(
+    publisher: CacheViewPublisher,
+    *,
+    paths: CoherencePaths,
+    manifest: CoherenceManifest,
+    basis: CacheView | None,
+    disposition: str,
+    prior_diagnostics: list[dict[str, Any]] | None = None,
+) -> CacheAdoptionResult:
+    """Seal item 5: bounded invalidated-basis restart.
+
+    The captured epoch's base/records are materialized OUTSIDE the mutex.
+    If the basis disappears mid-flight in a rotation-consistent way
+    (missing base / missing active record), re-read the manifest: an
+    ADVANCED manifest restarts adoption from the new lineage (bounded by
+    the existing restart budget); an UNCHANGED manifest propagates the
+    typed failure loudly.  No partial materialization is ever published.
+    """
+
+    try:
+        return _reload_from_manifest(
+            publisher,
+            paths=paths,
+            manifest=manifest,
+            basis=basis,
+            disposition=disposition,
+            prior_diagnostics=prior_diagnostics,
+        )
+    except (CoherenceStateMissingError, JournalIntegrityError) as exc:
+        fresh = read_manifest(paths, required=False)
+        if _manifest_advanced_past(fresh, manifest):
+            raise _LocalEpochAdvanced() from exc
+        raise
 
 
 def _recover_from_base(
@@ -548,14 +697,25 @@ def _recover_from_base(
             path=paths.manifest_path,
             epoch_id=manifest.epoch_id,
         ) from cause
+    prior: list[dict[str, Any]] = [
+        {
+            "kind": "incremental_replay_failed",
+            "detail": str(cause)[:500],
+            "exception": type(cause).__name__,
+            "recovery": "clean_base_recovery_attempted",
+        }
+    ]
     try:
-        return _reload_from_manifest(
+        result = _reload_with_rotation_restart(
             publisher,
             paths=paths,
             manifest=manifest,
             basis=basis,
             disposition="recovered_from_base",
+            prior_diagnostics=prior,
         )
+    except _LocalEpochAdvanced:
+        raise
     except CoherenceError as exc:
         raise CacheAdoptionError(
             f"journal adoption failed and clean-base recovery also failed: {exc}",
@@ -563,3 +723,6 @@ def _recover_from_base(
             epoch_id=manifest.epoch_id,
             sequence=manifest.journal_head_seq,
         ) from exc
+    if result.disposition == "recovered_from_base":
+        prior[0]["recovery"] = "clean_base_succeeded"
+    return result

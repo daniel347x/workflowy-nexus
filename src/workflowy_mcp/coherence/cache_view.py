@@ -219,15 +219,17 @@ class CacheViewPublisher:
                 commit()
             return new_view
 
-    def synchronized(self, fn: Callable[[], Any]) -> Any:
+    def synchronized(self, fn: Callable[[CacheView], Any]) -> Any:
         """Run one short process-local critical section under the publisher mutex.
 
-        Exists for bookkeeping that must stay atomic with view publication
-        (e.g. the legacy dirty-ID set, S03 §6.2).  Never perform I/O or
-        long-running work inside ``fn``; the fixed lock order (coherence
-        mutex → publisher mutex) still applies, so a coherence-mutex holder
-        may call this, never the reverse.
+        ``fn`` receives the CURRENT view (already under the mutex — never
+        call ``capture()`` from inside ``fn``; the mutex is not
+        re-entrant).  Exists for bookkeeping that must stay atomic with
+        view publication (e.g. the legacy dirty-ID set, S03 §6.2).  Never
+        perform I/O or long-running work inside ``fn``; the fixed lock
+        order (coherence mutex → publisher mutex) still applies, so a
+        coherence-mutex holder may call this, never the reverse.
         """
 
         with self._mutex:
-            return fn()
+            return fn(self._view)

@@ -35,8 +35,9 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
+from .adoption import is_unpopulated_view
 from .cache_view import CacheView, CacheViewPublisher
-from .errors import CacheViewError
+from .errors import CacheViewError, CoherenceStateMissingError
 
 # ---------------------------------------------------------------------------
 # Operation snapshot + task-local transport
@@ -95,15 +96,29 @@ def _snapshot_for_view(
 async def capture_operation_cache(
     client: Any, label: str, *, cancel_check: Any = None
 ) -> OperationCacheSnapshot:
-    """Adopt the manifest head once and pin one immutable snapshot (§7.1)."""
+    """Adopt the manifest head once and pin one immutable snapshot (§7.1).
+
+    Seal item 8: an operation boundary is a CACHE-BACKED contract — the
+    unpopulated sentinel (no adopted cache) is never converted into an
+    empty-vault snapshot, which downstream consumers would misread as an
+    authoritative zero-node vault.  The refusal uses the actionable
+    refresh-required dialect, creates no snapshot, and sets no ContextVar.
+    """
 
     result = await client._adopt_coherence_head(cancel_check=cancel_check)
+    view = result.view
+    if is_unpopulated_view(view):
+        raise CoherenceStateMissingError(
+            "nodes-export cache lineage is not populated (bootstrap state); "
+            "run an explicit cache refresh (system.cache.refresh) before "
+            "cache-backed operations",
+        )
     return OperationCacheSnapshot(
         operation_id=secrets.token_hex(8),
         label=label,
-        view=result.view,
-        nodes_export=result.view.nodes_export,
-        nodes_by_id=result.view.nodes_by_id,
+        view=view,
+        nodes_export=view.nodes_export,
+        nodes_by_id=view.nodes_by_id,
     )
 
 
@@ -241,6 +256,14 @@ def _advance_task_snapshot(published: CacheView) -> None:
     A patch from an unrelated task can never rewrite this task's
     ContextVar, and a successor whose markers moved (a journal adoption
     raced in) never advances the operation's pinned generation.
+
+    DEPENDENCY (seal item 4): this is sound because the equal-marker
+    lineage rule (seal item 3, ``_publish_lineage_view``) guarantees that
+    same-(epoch, sequence) publications arise ONLY through the cumulative
+    process-local COW chain — never from an arbitrary equal-marker lineage
+    payload replacing the chain.  T1's snapshot therefore advances to a
+    successor that legitimately contains every earlier same-generation
+    local write, never an unrelated payload wearing the same markers.
     """
 
     snapshot = _OPERATION_CACHE_SNAPSHOT.get()

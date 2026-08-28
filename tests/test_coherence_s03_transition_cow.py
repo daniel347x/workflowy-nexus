@@ -8,7 +8,7 @@ from functools import wraps
 from pathlib import Path
 
 import pytest
-from coherence_harness import ACCOUNT_A, NOW, s02_node
+from coherence_harness import NOW, s02_node
 
 from workflowy_mcp.coherence import (
     CacheView,
@@ -17,6 +17,10 @@ from workflowy_mcp.coherence import (
     manifest_with_updates,
     read_manifest,
     write_manifest,
+)
+from workflowy_mcp.coherence.errors import (
+    CoherenceAccountMismatchError,
+    JournalIntegrityError,
 )
 from workflowy_mcp.coherence.operation_cache import publish_local_cache_view
 from workflowy_mcp.coherence.snapshot_store import (
@@ -79,7 +83,7 @@ def _populate(client, nodes=BASE_NODES, *, epoch_id: str = "e" * 32, seq: int = 
         epoch_id=epoch_id,
         adopted_sequence=seq,
         snapshot_timestamp=NOW,
-        account_scope_id=ACCOUNT_A,
+        account_scope_id=client._safe_account_scope_id(),
         clear_dirty=True,
     )
 
@@ -304,7 +308,7 @@ def test_lineage_adoption_never_regresses_newer_view(tmp_path, monkeypatch):
         epoch_id="e" * 32,
         adopted_sequence=2,  # OLDER markers
         snapshot_timestamp=NOW,
-        account_scope_id=ACCOUNT_A,
+        account_scope_id=client._safe_account_scope_id(),
     )
 
     assert returned is current
@@ -513,3 +517,216 @@ def test_dirty_ids_mark_and_clear_are_serialized(tmp_path, monkeypatch):
     assert "*" in client._nodes_export_dirty_ids
     client._mark_nodes_export_dirty(["A", "", "B"])
     assert client._nodes_export_dirty_ids == {"*", "A", "B"}
+
+
+# ---------------------------------------------------------------------------
+# Seal item 2 — attempt-local patcher outcomes under CAS retries
+# ---------------------------------------------------------------------------
+
+
+def _race_once_at_cas(client, monkeypatch, competing_transform):
+    """Fire ``competing_transform`` as a rival COW publication exactly once,
+    precisely at the first CAS attempt of the NEXT bridge publication."""
+
+    from workflowy_mcp.coherence import CacheView as _CacheView
+    from workflowy_mcp.coherence.cache_view import CacheViewPublisher
+
+    publisher = client._cache_view_publisher
+    real_publish = CacheViewPublisher.publish_with_commit
+    fired = {"done": False}
+
+    def _racing_publish(new_view, *, expected_current, commit=None):
+        if not fired["done"]:
+            fired["done"] = True
+            current = expected_current
+            working = dict(current.nodes_export)
+            working["nodes"] = list(current.nodes_export["nodes"])
+            competing_transform(working)
+            competitor = _CacheView.build(
+                epoch_number=current.epoch_number,
+                epoch_id=current.epoch_id,
+                adopted_sequence=current.adopted_sequence,
+                nodes_export=working,
+                account_scope_id=current.account_scope_id,
+            )
+            # The rival wins the race.
+            real_publish(publisher, competitor, expected_current=current)
+        return real_publish(
+            publisher, new_view, expected_current=expected_current, commit=commit
+        )
+
+    monkeypatch.setattr(publisher, "publish_with_commit", _racing_publish)
+
+
+@async_test
+@pytest.mark.parametrize("field", ["name", "note"])
+async def test_patcher_outcome_false_when_rival_removes_target(tmp_path, monkeypatch, field):
+    """Attempt 1 finds the node and loses CAS; the rival removed it; the
+    retry sees it absent; the final return must be False and the claimed
+    patch must NOT appear in the current view."""
+
+    client, _jr, _sd = _make_client(tmp_path, monkeypatch)
+    _populate(client)
+
+    def _remove_a(working):
+        working["nodes"] = [n for n in working["nodes"] if n.get("id") != "A"]
+
+    _race_once_at_cas(client, monkeypatch, _remove_a)
+
+    if field == "name":
+        result = await client.update_cached_node_name("A", "claimed-patch")
+    else:
+        result = await client.update_cached_node_note("A", "claimed-patch")
+
+    assert result is False
+    view = client._cache_view_publisher.capture()
+    assert "A" not in view.nodes_by_id  # no phantom patch
+
+
+@async_test
+@pytest.mark.parametrize("field", ["name", "note"])
+async def test_patcher_outcome_true_when_rival_keeps_target(tmp_path, monkeypatch, field):
+    """Attempt 1 loses CAS but the rival left the target present; the retry
+    patches it and the final return must be True with both writes visible."""
+
+    client, _jr, _sd = _make_client(tmp_path, monkeypatch)
+    _populate(client)
+
+    def _rename_b(working):
+        for index, node in enumerate(working["nodes"]):
+            if node.get("id") == "B":
+                patched = dict(node)
+                patched["name"] = "beta-rival"
+                working["nodes"][index] = patched
+                return
+
+    _race_once_at_cas(client, monkeypatch, _rename_b)
+
+    if field == "name":
+        result = await client.update_cached_node_name("A", "alpha-won")
+    else:
+        result = await client.update_cached_node_note("A", "note-won")
+
+    assert result is True
+    view = client._cache_view_publisher.capture()
+    assert view.nodes_by_id["A"][field] == ("alpha-won" if field == "name" else "note-won")
+    assert view.nodes_by_id["B"]["name"] == "beta-rival"  # rival write survived
+
+
+# ---------------------------------------------------------------------------
+# Seal item 3 — equal-marker lineage rule
+# ---------------------------------------------------------------------------
+
+
+def test_equal_marker_offer_preserves_current_cow_chain(tmp_path, monkeypatch):
+    client, _jr, _sd = _make_client(tmp_path, monkeypatch)
+    _populate(client, epoch_id="e" * 32, seq=0)
+    client._apply_update_to_nodes_export_cache(_node_model("A", name="alpha-cow"))
+    current = client._cache_view_publisher.capture()
+    client._mark_nodes_export_dirty(["B"])
+
+    returned = client._publish_lineage_view(
+        {"nodes": [s02_node("A", name="stale-original"), s02_node("B", name="beta")]},
+        epoch_number=1,
+        epoch_id="e" * 32,
+        adopted_sequence=0,  # COMPLETE identity equality
+        snapshot_timestamp="1999-01-01T00:00:00+00:00",
+        account_scope_id=client._safe_account_scope_id(),
+        clear_dirty=True,  # must NOT take effect
+    )
+
+    assert returned is current  # the cumulative COW chain wins
+    view = client._cache_view_publisher.capture()
+    assert view is current
+    assert view.nodes_by_id["A"]["name"] == "alpha-cow"  # COW overlay preserved
+    assert client._nodes_export_dirty_ids == {"B"}  # dirty state untouched
+    assert client._cache_view_snapshot_timestamp == NOW  # timestamp untouched
+
+
+def test_equal_markers_different_epoch_id_fails(tmp_path, monkeypatch):
+    client, _jr, _sd = _make_client(tmp_path, monkeypatch)
+    _populate(client, epoch_id="e" * 32, seq=0)
+    current = client._cache_view_publisher.capture()
+
+    with pytest.raises(JournalIntegrityError, match="collides with a different epoch identity"):
+        client._publish_lineage_view(
+            {"nodes": []},
+            epoch_number=1,
+            epoch_id="f" * 32,  # same number, different identity
+            adopted_sequence=0,
+            snapshot_timestamp=NOW,
+            account_scope_id=client._safe_account_scope_id(),
+        )
+    assert client._cache_view_publisher.capture() is current
+
+
+def test_foreign_account_lineage_offer_fails(tmp_path, monkeypatch):
+    client, _jr, _sd = _make_client(tmp_path, monkeypatch)
+    _populate(client, epoch_id="e" * 32, seq=0)
+    current = client._cache_view_publisher.capture()
+
+    with pytest.raises(CoherenceAccountMismatchError, match="different account scope"):
+        client._publish_lineage_view(
+            {"nodes": []},
+            epoch_number=2,
+            epoch_id="f" * 32,
+            adopted_sequence=0,
+            snapshot_timestamp=NOW,
+            account_scope_id="b" * 32,
+        )
+    assert client._cache_view_publisher.capture() is current
+
+
+def test_newer_lineage_still_publishes(tmp_path, monkeypatch):
+    client, _jr, _sd = _make_client(tmp_path, monkeypatch)
+    _populate(client, epoch_id="e" * 32, seq=0)
+
+    published = client._publish_lineage_view(
+        {"nodes": [s02_node("N", name="newer")]},
+        epoch_number=2,
+        epoch_id="f" * 32,
+        adopted_sequence=0,
+        snapshot_timestamp="2027-01-01T00:00:00+00:00",
+        account_scope_id=client._safe_account_scope_id(),
+        clear_dirty=True,
+    )
+
+    assert published.epoch_id == "f" * 32
+    assert client._cache_view_publisher.capture() is published
+    assert client._cache_view_snapshot_timestamp == "2027-01-01T00:00:00+00:00"
+
+
+# ---------------------------------------------------------------------------
+# Seal item 10 — dirty-ID decision inside the synchronized section
+# ---------------------------------------------------------------------------
+
+
+def test_dirty_mark_unpopulated_noop_and_populated_marks(tmp_path, monkeypatch):
+    client, _jr, _sd = _make_client(tmp_path, monkeypatch)
+    # Unpopulated: no mark is recorded (legacy no-cache behavior).
+    client._mark_nodes_export_dirty(["A"])
+    client._mark_nodes_export_dirty(None)
+    assert client._nodes_export_dirty_ids == set()
+    # Populated: marks land (blank ids ignored; None = "*").
+    _populate(client)
+    client._mark_nodes_export_dirty(["A", ""])
+    assert client._nodes_export_dirty_ids == {"A"}
+    client._mark_nodes_export_dirty(None)
+    assert "*" in client._nodes_export_dirty_ids
+
+
+def test_dirty_mark_decision_uses_current_state_inside_lock(tmp_path, monkeypatch):
+    """The populated check must observe the state AT the synchronized
+    section, never a stale outside-lock read: publish DURING the entry to
+    the mark and the mark must still land."""
+
+    client, _jr, _sd = _make_client(tmp_path, monkeypatch)  # unpopulated
+    real_sync = client._cache_view_publisher.synchronized
+
+    def _publish_first(fn):
+        _populate(client)  # publish BEFORE the synchronized section runs
+        return real_sync(fn)
+
+    monkeypatch.setattr(client._cache_view_publisher, "synchronized", _publish_first)
+    client._mark_nodes_export_dirty(["A"])
+    assert client._nodes_export_dirty_ids == {"A"}  # the mark was NOT lost
