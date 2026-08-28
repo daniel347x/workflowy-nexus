@@ -141,8 +141,18 @@ def test_fresh_client_has_unpopulated_sentinel(tmp_path, monkeypatch):
     client, _jr, _sd = _make_client(tmp_path, monkeypatch)
     assert client._nodes_export_cache is None
     assert client._nodes_export_cache_timestamp is None
-    with pytest.raises(RuntimeError, match="not initialized"):
+    # S03-B loud-boundary tightening: with no operation boundary active and
+    # no explicit view=, the accessor fails loudly (migration-bug dialect) —
+    # the S03-A publisher-current compatibility fallback is retired.
+    from workflowy_mcp.coherence.errors import CacheViewError
+
+    with pytest.raises(CacheViewError, match="no operation cache snapshot"):
         client._get_nodes_export_cache_nodes()
+    # An explicit unpopulated view keeps the legacy not-initialized dialect.
+    with pytest.raises(RuntimeError, match="not initialized"):
+        client._get_nodes_export_cache_nodes(
+            view=client._cache_view_publisher.capture()
+        )
 
 
 def test_legacy_cache_attributes_are_read_only(tmp_path, monkeypatch):

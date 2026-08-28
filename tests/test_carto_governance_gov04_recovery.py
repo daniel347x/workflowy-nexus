@@ -642,6 +642,18 @@ def test_bulk_apply_cleanup_failure_overrides_clean_terminal_state(tmp_path, mon
     )
     monkeypatch.setattr(server, "_run_carto_bulk_visible_apply_job", fake_bulk_run)
     monkeypatch.setattr(server, "_refresh_carto_job_tracker_once", no_refresh)
+
+    # S03-B: the in-process bulk runner establishes its own operation boundary
+    # before the bulk call; install a boundary-capable client double.
+    from types import SimpleNamespace
+
+    from coherence_harness import make_boundary_capable
+
+    monkeypatch.setattr(
+        server,
+        "get_client",
+        lambda: make_boundary_capable(SimpleNamespace(), nodes=[]),
+    )
     monkeypatch.setattr(
         gov,
         "write_tombstone_max_merge",

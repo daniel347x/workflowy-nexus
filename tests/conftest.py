@@ -92,6 +92,11 @@ def _isolate_test_runtime_dirs():
     os.environ["WORKFLOWY_MCP_TEST_RUNTIME_DIR"] = str(_TEST_RUNTIME_DIR)
     yield
     os.environ.pop("WORKFLOWY_MCP_TEST_RUNTIME_DIR", None)
+    # S02 forward-ledger item 10c: remove the per-run isolated runtime tree at
+    # session teardown (KB-scale residue otherwise accumulates per run).
+    import shutil
+
+    shutil.rmtree(_TEST_RUNTIME_DIR, ignore_errors=True)
 
 
 @pytest.fixture(autouse=True, scope="session")

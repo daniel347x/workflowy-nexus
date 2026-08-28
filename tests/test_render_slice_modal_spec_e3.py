@@ -69,10 +69,14 @@ def _make_client():
 
     Built via ``__new__`` so no live API/config is required; the raw-dump modal
     path only calls the pure render helpers + ``_get_nodes_export_cache_nodes``.
+    S03-B: also carries the operation-boundary surface (the WS front wraps the
+    handler in a cache_operation_boundary).
     """
+    from coherence_harness import make_boundary_capable
+
     c = WorkFlowyClientNexus.__new__(WorkFlowyClientNexus)
     c._get_nodes_export_cache_nodes = lambda: [dict(n) for n in _CACHE_NODES]
-    return c
+    return make_boundary_capable(c, nodes=_CACHE_NODES)
 
 
 # Transport-envelope keys a real Apply/push frame carries flat (NOT part of the
@@ -389,9 +393,11 @@ def test_raw_dump_sort_flows_through_spec(monkeypatch):
         return nodes
 
     def _client_with_ts():
+        from coherence_harness import make_boundary_capable
+
         c = WorkFlowyClientNexus.__new__(WorkFlowyClientNexus)
         c._get_nodes_export_cache_nodes = _cache_with_ts
-        return c
+        return make_boundary_capable(c, nodes=_cache_with_ts())
 
     fake_ws = _FakeCaptureWebsocket()
     monkeypatch.setattr(srv, "get_client", _client_with_ts)

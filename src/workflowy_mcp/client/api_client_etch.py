@@ -1073,11 +1073,35 @@ async def export_nodes_impl(
     ``client.refresh_nodes_export_cache`` (H1/H3-a) — no independent
     download/retry body and no eager pre-publication cache assignment
     remains here.
+
+    S03 §9 (alias + one-generation contract): on a ``use_cache`` hit this
+    consumes the current task-local :class:`OperationCacheSnapshot` — the
+    operation's PINNED immutable view payload plus its welded dirty
+    bookkeeping (B1.1) — never a mutable publisher-owned global read at two
+    separate instants.  A caller outside an operation boundary (legacy/test
+    fronts only; production fronts all own boundaries) takes the pre-S03
+    property path verbatim.
     """
     logger = _ClientLogger()
 
+    from ..coherence.adoption import is_unpopulated_view
+    from ..coherence.operation_cache import current_operation_cache
+
+    _snapshot = current_operation_cache(required=False)
+    _snapshot_view = None
+    _snapshot_dirty: frozenset = frozenset()
+    if (
+        _snapshot is not None
+        and _snapshot.owner is (getattr(client, "_cache_view_publisher", None) or client)
+        and not is_unpopulated_view(_snapshot.view)
+    ):
+        _snapshot_view = _snapshot.view
+        _snapshot_dirty = _snapshot.dirty_ids
+
     # Decide cache vs fetch
-    if (not use_cache) or force_refresh or client._nodes_export_cache is None:
+    if (not use_cache) or force_refresh or (
+        _snapshot_view is None and client._nodes_export_cache is None
+    ):
         if not _allow_api_refresh:
             # No automatic cache refresh; require explicit refresh via widget.
             raise NetworkError(
@@ -1088,7 +1112,53 @@ async def export_nodes_impl(
         data = client._nodes_export_cache
         if not isinstance(data, dict):
             raise NetworkError("refresh authority completed without an adopted cache")
+    elif _snapshot_view is not None:
+        data = _snapshot_view.nodes_export
+
+        # Check dirty IDs for subtree requests (welded to the pinned view, B1.1)
+        if node_id is not None and _snapshot_dirty:
+            nodes_by_id = _snapshot_view.nodes_by_id
+
+            if node_id not in nodes_by_id:
+                # In manual mode, this indicates a stale snapshot; surface a
+                # clear error instead of silently triggering a fresh export.
+                logger.warning(
+                    "export_nodes_impl: node %s not present in cached /nodes-export; "
+                    "automatic refresh is disabled", node_id,
+                )
+                raise NetworkError(
+                    "nodes-export cache does not include requested node; run "
+                    "workflowy_refresh_nodes_export_cache from the UUID widget."
+                )
+            else:
+                dirty = _snapshot_dirty
+                path_hits_dirty = False
+                cur = node_id
+                visited: set[str] = set()
+
+                while cur and cur not in visited:
+                    visited.add(cur)
+                    if cur in dirty or "*" in dirty:
+                        path_hits_dirty = True
+                        break
+                    parent_id = (
+                        nodes_by_id[cur].get("parent_id")
+                        or nodes_by_id[cur].get("parentId")
+                    )
+                    cur = parent_id
+
+                if path_hits_dirty:
+                    # Honor Dan's preference: do NOT trigger API refresh here; just log.
+                    logger.info(
+                        "export_nodes_impl: path from %s hits dirty; using existing "
+                        "nodes-export cache (automatic refresh disabled)",
+                        node_id,
+                    )
+                else:
+                    logger.info(f"Using cached export for {node_id}")
     else:
+        # Boundary-less legacy/test path (no operation snapshot): the pre-S03
+        # property read + separately-read dirty set, verbatim.
         data = client._nodes_export_cache
 
         # Check dirty IDs for subtree requests
@@ -1111,10 +1181,10 @@ async def export_nodes_impl(
                 dirty = client._nodes_export_dirty_ids
                 path_hits_dirty = False
                 cur = node_id
-                visited: set[str] = set()
+                visited2: set[str] = set()
 
-                while cur and cur not in visited:
-                    visited.add(cur)
+                while cur and cur not in visited2:
+                    visited2.add(cur)
                     if cur in dirty or "*" in dirty:
                         path_hits_dirty = True
                         break

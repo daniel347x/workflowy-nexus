@@ -133,6 +133,7 @@ class OperationSpec:
     examples: tuple[Mapping[str, Any], ...]
     related: tuple[str, ...]
     handler: Callable[[dict[str, Any]], Awaitable[Any]]
+    cache_backed: bool
     param_aliases: Mapping[str, str] = field(default_factory=dict)
     aliases: tuple[str, ...] = ()
     domain_error_codes: tuple[str, ...] = ()
@@ -153,6 +154,13 @@ class OperationSpec:
             raise OperationSpecError("'describe' is reserved by the registry")
         if not callable(self.handler):
             raise OperationSpecError("handler must be callable")
+        # S03 §7.2: the cache-backed classification is REQUIRED and explicit
+        # for every public operation (no silent default either way) — the
+        # dispatch funnel wraps only cache-backed handlers in the operation
+        # cache boundary; cache-free operations keep their zero-coherence-I/O
+        # contracts (system.ping et al.).
+        if not isinstance(self.cache_backed, bool):
+            raise OperationSpecError("cache_backed must be an explicit bool")
 
         try:
             effects = tuple(self.side_effects)
@@ -715,18 +723,26 @@ def _apply_param_aliases(
 
 # @beacon[
 #   id=mcp-api@dispatch-operation,
-#   role=⚡ dispatch_operation(registry, verb, params, error_logger),
-#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   role=⚡ dispatch_operation(registry, verb, params, error_logger, operation_boundary),
+#   slice_labels=nexus--mcp-api,nexus--architecture,ra-coherence,
 #   kind=ast,
-#   comment=The one public family-dispatch funnel: verb checks, generic params normalization with JSON-string grace, intrinsic describe state machine, alias resolution, subset validation, verbatim handler passthrough, and standardized unexpected-exception wrapping. Logger is injected so this kernel stays pure and client/server independent.
+#   comment=The one public family-dispatch funnel: verb checks, generic params normalization with JSON-string grace, intrinsic describe state machine, alias resolution, subset validation, verbatim handler passthrough, and standardized unexpected-exception wrapping. Logger is injected so this kernel stays pure and client/server independent. S03 §7.1/§7.2: the injected operation_boundary hook wraps ONLY the handler invocation of cache_backed specs in the one journal-adoption operation boundary (describe/unknown/validation-failure paths never adopt).
 # ]
 async def dispatch_operation(
     registry: OperationRegistry,
     verb: Any,
     params: Any,
     error_logger: Callable[[str], Any] | None = None,
+    operation_boundary: Callable[[str], Any] | None = None,
 ) -> Any:
-    """Normalize, validate, resolve, and invoke one registered operation."""
+    """Normalize, validate, resolve, and invoke one registered operation.
+
+    S03 §7.1/§7.2: ``operation_boundary`` is an injected async-context-
+    manager factory (called with the canonical operation name) supplied by
+    the server fronts.  When the resolved spec is ``cache_backed`` and the
+    hook is present, the HANDLER INVOCATION ONLY runs inside the boundary —
+    describe, unknown-verb, and validation-failure paths never adopt.  The
+    kernel stays client/server independent (the hook is injected)."""
 
     index_text = "\n".join(registry.index_lines())
     if not isinstance(verb, str) or not verb.strip():
@@ -799,6 +815,12 @@ async def dispatch_operation(
         )
 
     try:
+        if spec.cache_backed and operation_boundary is not None:
+            async with operation_boundary(spec.canonical_name):
+                result = spec.handler(normalized_params)
+                if inspect.isawaitable(result):
+                    return await result
+                raise TypeError("operation handler did not return an awaitable")
         result = spec.handler(normalized_params)
         if inspect.isawaitable(result):
             return await result

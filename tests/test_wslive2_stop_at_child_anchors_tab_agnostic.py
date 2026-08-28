@@ -72,9 +72,11 @@ class _FakeCaptureWebsocket:
 
 
 def _make_client():
+    from coherence_harness import make_boundary_capable
+
     c = WorkFlowyClientNexus.__new__(WorkFlowyClientNexus)
     c._get_nodes_export_cache_nodes = lambda: [dict(n) for n in _CACHE_NODES]
-    return c
+    return make_boundary_capable(c, nodes=_CACHE_NODES)
 
 
 def test_stop_at_child_anchors_reads_anchor_config_tab_agnostically(monkeypatch):

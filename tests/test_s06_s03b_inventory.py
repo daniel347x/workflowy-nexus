@@ -80,7 +80,7 @@ def _build_inventory() -> dict:
                 symbol_presence.setdefault(sym, []).append(rel)
     return {
         "manifest": "S06 post-cleanup S03-B cache-consumer inventory (generated post-S06)",
-        "baseline_commit": "adf58e0",
+        "baseline_commit": "06cd024",
         "consumer_idiom_sites": idiom_hits,
         "deleted_consumers_absent": {
             sym: symbol_presence.get(sym, []) for sym in DELETED_CONSUMERS

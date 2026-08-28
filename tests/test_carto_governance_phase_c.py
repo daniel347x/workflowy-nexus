@@ -543,7 +543,7 @@ def test_phase_c_matrix_static_caller_closure():
         "_handle_generate_markdown_file",
         "_handle_bulk_generate_markdown",
     }
-    assert _callers_of("_start_carto_bulk_visible_apply_job") == {"websocket_handler"}
+    assert _callers_of("_start_carto_bulk_visible_apply_job") == {"_handle_bulk_apply_visible_nodes"}
 
 
 def test_reconcile_and_q3_matrix_static_caller_closure():
@@ -592,8 +592,10 @@ def test_worker_adoption_textually_precedes_client_import_and_cache_bootstrap():
     assert source.index("adopt_carto_worker_claim(args.carto_job_file)") < source.index(
         "from workflowy_mcp.client.api_client import WorkFlowyClient"
     )
+    # S03-B Gate (c): job-basis lineage validation, then current manifest-head
+    # adoption + worker pin before mutation work.
     assert source.index("adopt_carto_worker_claim(args.carto_job_file)") < source.index(
-        "load_usable_nodes_export_snapshot(snapshot_path)"
+        "client._adopt_coherence_head()"
     )
     assert "Refreshing /nodes-export cache for WEAVE worker" not in source
 

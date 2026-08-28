@@ -459,9 +459,21 @@ def test_context_builder_uses_one_config_read_and_builds_dock_boundary(monkeypat
         def _get_nodes_export_cache_nodes(self):
             return list(cache.values())
 
+    from coherence_harness import make_boundary_capable
+
+    client = make_boundary_capable(Client(), nodes=list(cache.values()))
     monkeypatch.setattr(server, "_resolve_slice_group_config", resolve_config)
-    monkeypatch.setattr(server, "get_client", lambda: Client())
-    ctx = asyncio.run(server._build_lens_eval_context("tab"))
+    monkeypatch.setattr(server, "get_client", lambda: client)
+
+    # S03 §7.1: drive the builder inside an operation boundary (the direct
+    # call is the explicit internal top-level operation for this test).
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
+
+    async def _drive():
+        async with cache_operation_boundary(client, "test-lens-context"):
+            return await server._build_lens_eval_context("tab")
+
+    ctx = asyncio.run(_drive())
     assert calls == ["tab"]
     assert ctx.resolve_group("Architecture")["id"] == "grp-arch"
     assert ctx.resolve_root("R") == "R"

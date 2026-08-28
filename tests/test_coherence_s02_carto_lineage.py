@@ -461,6 +461,18 @@ async def test_bulk_f12p3_gesture_performs_one_selection(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_carto_select_snapshot", fake_select)
     monkeypatch.setattr(server, "_start_carto_markdown_generate_job", fake_launch)
 
+    # S03-B: the bulk F12+3 WS front wraps the handler in a
+    # cache_operation_boundary; install a boundary-capable client double.
+    from types import SimpleNamespace
+
+    from coherence_harness import make_boundary_capable
+
+    monkeypatch.setattr(
+        server,
+        "get_client",
+        lambda: make_boundary_capable(SimpleNamespace(), nodes=[]),
+    )
+
     class _WS:
         def __init__(self):
             self.messages: list[dict] = []

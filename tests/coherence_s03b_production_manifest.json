@@ -1,0 +1,210 @@
+{
+  "manifest": "S03-B production-touch manifest (H6 gate 2)",
+  "baseline_commit": "06cd024",
+  "frozen_from": "post-S06 tree at 06cd024 (S06 sealed, amendment round 1), before S03-B edits",
+  "scope_rule": "Entries marked for modification MUST show diffs in S03-B commits. Anything beyond this manifest + the S03 spec's prescribed seams requires STOP-and-approval. New coherence modules, tests, fences, beacon blocks, and mechanically necessary imports are not scope expansion.",
+  "inputs": [
+    "tests/s06_s03b_consumer_inventory.json (S06 post-cleanup discovery inventory — textual idiom presence, NOT a semantic call graph; S06 carry-forward ledger item 1)",
+    "S03 spec §8 printed consumer baseline (floors, never ceilings)",
+    "S03-A result §8 carry-forward ledger (B1.1 atomic view+dirty read capture; client/publisher-bound snapshots; complete operation-front migration; H5 task-spawn classification; §11 permanent fences; Gate-c worker bootstrap; gate-2 manifest regeneration; conftest temp-dir rmtree)"
+  ],
+  "entries": [
+    {
+      "file": "src/workflowy_mcp/coherence/operation_cache.py",
+      "symbols": [
+        "OperationCacheSnapshot (+ dirty_ids: frozenset[str] — B1.1 welded view+dirty capture; + owner — B1.2 originating client/publisher authority identity)",
+        "_snapshot_for_view (carries dirty_ids/owner on advance)",
+        "_advance_task_snapshot (+ dirty_ids parameter; welded same-generation advance)",
+        "capture_operation_cache (welded (view, dirty_ids) capture via the client _capture_view_and_dirty hook when present; owner binding)",
+        "cache_operation_boundary (nested reuse ONLY when the existing snapshot's owner is this boundary's cache authority — B1.2; a cross-client nested boundary captures a fresh snapshot for its own client, shadowing + resetting)",
+        "publish_local_cache_view (+ snapshot_dirty_ids kwarg threading the welded dirty capture into the task-snapshot advance, §6.3)"
+      ],
+      "disposition": "modified",
+      "why": "S03-B1 deliverables B1.1 (atomic view+dirty READ capture) and B1.2 (client/publisher-bound operation snapshots) per the S03-A carry-forward ledger items 1-2"
+    },
+    {
+      "file": "src/workflowy_mcp/coherence/errors.py",
+      "symbols": [
+        "(no new error classes expected; CacheViewError dialect reused for the loud-boundary failure)"
+      ],
+      "disposition": "unchanged",
+      "why": "recorded for completeness — the §6.4 loud-boundary failure uses the existing CacheViewError dialect"
+    },
+    {
+      "file": "src/workflowy_mcp/coherence/__init__.py",
+      "symbols": ["package exports for any new S03-B public primitives"],
+      "disposition": "modified",
+      "why": "export S03-B primitives"
+    },
+    {
+      "file": "src/workflowy_mcp/client/api_client_core.py",
+      "symbols": [
+        "WorkFlowyClientCore._capture_view_and_dirty (NEW: ONE publisher-synchronized welded (current view, frozenset(dirty_ids)) read — B1.1)",
+        "WorkFlowyClientCore._get_nodes_export_cache_nodes (§6.4 loud-boundary tightening: explicit view= or task-local operation snapshot ONLY; the publisher-current compatibility fallback is REMOVED — ledger item 3)",
+        "WorkFlowyClientCore.publish_local_cache_view (passes snapshot_dirty_ids= welded dirty capture into the COW bridge)",
+        "CRUD cache-presence guards (create_node/update_node/delete_node/complete_node/uncomplete_node/move_node + update_cached_node_name/update_cached_node_note): 'self._nodes_export_cache is (not) None' property reads replaced by is_unpopulated_view(publisher.capture()) checks — zero '._nodes_export_cache' reads remain outside the H2-b property definition",
+        "WorkFlowyClientCore._adopt_coherence_head (unchanged adapter — disposition recorded)"
+      ],
+      "disposition": "modified",
+      "why": "S03-B1: welded dirty capture (B1.1), loud-boundary accessor (ledger item 3), COW welded advance, H3 property-read excision inside client core"
+    },
+    {
+      "file": "src/workflowy_mcp/client/api_client_etch.py",
+      "symbols": [
+        "export_nodes_impl (§9 alias+mutation contract: use_cache=True hit consumes the explicit/task-local OperationCacheSnapshot — welded view + dirty_ids (B1.1) — never the publisher-live property + separate dirty set; subtree filtering never mutates view nodes; the _allow_api_refresh refresh branch is retained for the cache-free refresh-authority path)",
+        "WorkFlowyClientEtch.export_nodes (disposition recorded: delegates to export_nodes_impl inside caller boundaries)"
+      ],
+      "disposition": "modified",
+      "why": "S03 §9 export alias contract + B1.1 welded dirty migration of the subtree staleness check"
+    },
+    {
+      "file": "src/workflowy_mcp/client/api_client_nexus.py",
+      "symbols": [
+        "load_nodes_by_id_from_cache (§8.1: accepts OperationCacheSnapshot | CacheView | nodes_by_id mapping | client; never independently reacquires when the caller already owns a map; client form funnels through the §6.4 accessor — task-local snapshot or loud)",
+        "_modal_cache_nodes_by_id (fail-soft wrapper over the task-local/current view; disposition recorded)",
+        "handle resolvers resolve_uuid_like_node_handle / resolve_uuid_from_anchor_point / resolve_uuid_or_anchor_point_handle / WorkFlowyClientNexus.resolve_node_handle (hybrid map-or-client forms retained; self-load path funnels through the migrated loader — disposition: already-clean once the loader is snapshot-funneled, pending fence proof)",
+        "remaining direct _get_nodes_export_cache_nodes() / export_nodes_impl() consumer sites (per the S06 inventory lines 1558, 1573, 6928 and the nexus export_nodes_impl call sites): thread explicit snapshot/map where the caller already owns one; otherwise already-clean via the task-local accessor preference + the family-front boundary",
+        "workflowy_scry / beacon_get_code_snippet / read_text_snippet_by_symbol / refresh_file_node_beacons / refresh_folder_cartographer_sync / update_beacon_from_node / preflight_beacon_write_from_node / plan_beacon_write_from_node / commit_beacon_write_plan (disposition: migrated-or-already-clean with named boundary evidence per H1)"
+      ],
+      "disposition": "modified",
+      "why": "S03 §8.1/§8.2 shared loader migration + nexus consumer dispositions"
+    },
+    {
+      "file": "src/workflowy_mcp/mcp_api_registry.py",
+      "symbols": [
+        "OperationSpec (+ cache_backed: bool — REQUIRED keyword, validated, frozen; the §7.2 classification lives on the one registry contract)",
+        "dispatch_operation (+ operation_boundary hook: an injected async-context-manager factory invoked with spec.canonical_name; wraps ONLY the handler invocation of cache-backed specs — describe/unknown/validation-failure paths never adopt; kernel stays client-agnostic)"
+      ],
+      "disposition": "modified",
+      "why": "S03 §7.2 one internal registry classification + §7.1 exact boundary rule at the one public dispatch funnel"
+    },
+    {
+      "file": "src/workflowy_mcp/server.py",
+      "symbols": [
+        "_mcp_operation_boundary (NEW: server-side boundary factory — cache_operation_boundary(get_client(), canonical_name))",
+        "the 8 family fronts (system/node/tag/anchor/beacon/slice_group fronts + glimpse_family_tool + lightning_rod_family_tool): pass operation_boundary=_mcp_operation_boundary",
+        "all 55 OperationSpec registrations across build_system_registry / build_node_registry / build_tag_registry / build_anchor_registry / build_slice_group_registry / build_beacon_registry / build_glimpse_registry / build_lightning_rod_registry: explicit cache_backed= classification (system.ping, system.broker.status, system.cache.refresh, system.config.get, system.job.status, system.job.cancel = False; every other public operation classified explicitly with named evidence in the S03-B registry artifact)",
+        "websocket_handler: inline cache-backed actions wrapped in cache_operation_boundary (ws:<action> labels); inline-bodied cache-backed logic (bulk_apply_visible_nodes) wrapped at the dispatch site; cache-free actions (hello/ping/refresh_nodes_export_cache/set_cache_refresh_skip/save_nodes_export_cache/notify_node_mutated/carto_list_jobs/carto_clear_job_history/carto_cancel_job) recorded cache_free",
+        "task-dispatched WS handlers (_handle_list_anchors_for_widget, _handle_compile_slice_search, _handle_f8_expansion_plan, _handle_render_slice_modal, _handle_render_lightning_dom_capture, _handle_mutate_node_tags, _handle_merge_slice_groups): spawned via create_isolated_context_task (H5 new_operation_fresh_context) and own their boundary at the top of the handler body",
+        "spawn sites: _nodes_export_cache_refresh_worker startup spawn (944), connect_to_broker (8900), _carto_jobs_watcher_loop (8904) — create_isolated_context_task (new long-lived operations)",
+        "_start_job runner (9044): create_isolated_context_task + the runner establishes its own operation boundary (async job = NEW operation)",
+        "in-process CARTO bulk runner (11130): create_isolated_context_task + boundary inside the runner",
+        "_resolve_uuid_path_and_respond (B1.1/F3: cache view from the captured operation snapshot; the legacy _nodes_export_dirty_ids advisory read is RETAINED until S16)",
+        "_current_cache_by_id / _anchor_cache_by_id / _build_lens_stage0_snapshot_from_config / _modal_cache_nodes_by_id callers (explicit captured-map threading per §8.1)",
+        "the ~30 server.py _get_nodes_export_cache_nodes() consumer sites (S06 inventory): dispositions recorded per H1 — most are already-clean via the task-local accessor preference + the front boundary; explicit-view threading applied where §8.3-§8.6 demand a captured snapshot from the caller",
+        "_handle_refresh_file_node / _handle_materialize_markdown_file / _classify_bulk_materialize_eligibility / _resolve_enclosing_markdown_file_via_cache / _classify_bulk_f12p3_eligibility / _handle_bulk_materialize_markdown / _run_carto_bulk_visible_apply_job / _maybe_create_ast_beacon_from_tags / bulk walkers / job admission helpers (dispositions recorded per H1)"
+      ],
+      "disposition": "modified",
+      "why": "S03-B1 gate (b): operation-front migration (the true outer operations), WS action boundaries, H5 task-spawn rewiring, §8.3-§8.6 server consumer dispositions"
+    },
+    {
+      "file": "src/workflowy_mcp/markdown_generate_pipeline.py",
+      "symbols": [
+        "run_markdown_generate_pipeline cache access (line ~509 _get_nodes_export_cache_nodes site): disposition recorded — runs inside the detached worker's Gate-(c) operation boundary (already-clean via task-local) or threads the captured view explicitly"
+      ],
+      "disposition": "modified",
+      "why": "S03 §8.6 bulk/pipeline consumer disposition"
+    },
+    {
+      "file": "src/workflowy_mcp/weave_worker.py",
+      "symbols": [
+        "main (Gate c — §10 detached-worker manifest adoption: exact claim adoption FIRST → startup cancellation → client init → job-basis lineage VALIDATION retained (job-premise integrity) → client._adopt_coherence_head() adopts the CURRENT manifest base + contiguous journal through head (replaces the S03-A job-basis-only _publish_lineage_view publish as the adoption authority; the job-basis snapshot remains preparation/diagnostic lineage per §10.2) → cache_operation_boundary worker snapshot captured before ANY mutation/path/progress work → mutation work; mismatch/gap/corruption fails before mutation with existing job-failure + claim finalization; no /nodes-export call; no newest-timestamp search)",
+        "_resolve_carto_file_relpath_for_progress (worker progress path resolver: uses the worker operation snapshot — disposition recorded)"
+      ],
+      "disposition": "modified",
+      "why": "S03-B2 gate (c): detached-worker current-head manifest bootstrap after exact claim adoption"
+    },
+    {
+      "file": "src/workflowy_mcp/carto_job_governance.py",
+      "symbols": [
+        "_schedule_cleanup_obligation (loop.create_task → create_isolated_context_task for the long-lived cleanup supervisor — H5 new_operation_fresh_context)",
+        "launch_carto_refresh_job task_factory default (prepared-runner spawn at line ~4241 → isolated-context spawner; injectable test seam preserved)"
+      ],
+      "disposition": "modified",
+      "why": "H5 task-spawn classification: long-lived/background spawns must not pin a spawner's operation generation"
+    },
+    {
+      "file": "tests/coherence_s03b_registry.json",
+      "symbols": [
+        "the ONE H1/H2 machine inventory + allowlist data source: MCP fronts (cache_backed), WS actions (owns_boundary/delegates_to_boundary/cache_free), task-spawn sites (same_operation_inherit/new_operation_fresh_context/cache_free), consumer dispositions (migrated/already-clean/deleted-by-S06/allowlisted with named evidence), and the FROZEN function-scoped H2 allowlist ((file, function, access_kind, reason, retirement_session) tuples)"
+      ],
+      "disposition": "created",
+      "why": "H1 recorded dispositions + H2 one-exception-set-one-data-source + §11 machine inventory"
+    },
+    {
+      "file": "tests/test_coherence_s03_alias_fences.py",
+      "symbols": [
+        "the permanent §11 AST bypass/alias fence: '._nodes_export_cache' / '._nodes_export_cache_timestamp' access outside the H2 allowlist; direct _cache_view_publisher access outside the allowlist; _get_nodes_export_cache_nodes() without explicit/current snapshot outside boundary-owners/adapters; load_nodes_by_id_from_cache(client) old self-loading form outside boundary-owners/adapters; export_nodes_impl(use_cache=True) without a threaded snapshot outside boundary-owners/adapters; mutable-alias member/subscript writes on cache-originated names; newest-timestamp snapshot selection / direct snapshot writes outside the S02 authority (retained S02 fences); unclassified task-spawn forms (H5); injected-violation fixtures per category"
+      ],
+      "disposition": "created",
+      "why": "S03 §11 permanent fences + H5 spawn closure fence"
+    },
+    {
+      "file": "tests/test_coherence_s03_operation_boundary.py",
+      "symbols": [
+        "S03-B additions: welded view+dirty capture; cross-client nested boundary isolation; owner-bound nested reuse; cache-free operations perform zero coherence reads; dispatch-hook boundary wiring"
+      ],
+      "disposition": "modified",
+      "why": "§14.3 operation-boundary tests (S03-B gate b additions)"
+    },
+    {
+      "file": "tests/test_coherence_s03_consumer_migration.py",
+      "symbols": [
+        "one-adoption-per-operation proofs across nested helper calls; one-view identity parity (UUID/AP-ID/symbol resolution, Anchor/Dock planning, tag batch/merge/purge same-generation COW visibility, GLIMPSE raw/slice/Lightning/Lens/modal paths, bulk walkers); export alias escape (capture A → export → publish B → mutate caller copy → A and B unchanged); fixed-fixture no-drift parity"
+      ],
+      "disposition": "created",
+      "why": "§14.4 consumer parity tests"
+    },
+    {
+      "file": "tests/test_coherence_s03_worker_bootstrap.py",
+      "symbols": [
+        "claim adoption precedes coherence adoption; manifest-head replay before first mutation/path operation; job-basis selection does not bypass current-head adoption; mismatch/gap fails with zero mutation + correct claim finalization; no API refresh/newest timestamp; one view for the entire worker operation"
+      ],
+      "disposition": "created",
+      "why": "§14.5 worker tests (Gate c)"
+    },
+    {
+      "file": "tests/test_coherence_s03_multiprocess.py",
+      "symbols": [
+        "S03-B additions as required by the gate-(c)/(b) multi-process checks"
+      ],
+      "disposition": "modified",
+      "why": "§14 regression commands"
+    },
+    {
+      "file": "tests/conftest.py",
+      "symbols": [
+        "S02-ledger item 10c fold-in: optional rmtree of the per-run workflowy-mcp-test-runtime-* temp dir at session teardown (first test-infrastructure touch)"
+      ],
+      "disposition": "modified",
+      "why": "S02 forward-ledger item 10c (deferred to S03-B by the S03-A carry-forward ledger item 8)"
+    },
+    {
+      "file": "tests/coherence_harness.py",
+      "symbols": [
+        "S03-B harness helpers as required (worker bootstrap fixtures, boundary fixtures)"
+      ],
+      "disposition": "modified",
+      "why": "test infrastructure for Gate (c)"
+    }
+  ],
+  "explicitly_out_of_scope": [
+    "no checkpoint rotation or hard-barrier read policy (S04)",
+    "no mutation leases (S05)",
+    "no CRUD no-blind-retry restructure or journal publication (S07+)",
+    "no browser external-dirt provenance wire (S16)",
+    "no removal of legacy dirty IDs or eager patchers (wrap only)",
+    "no terminal-refresh removal or refresh-elision claim",
+    "no public MCP parameter/schema changes",
+    "no broad server/client inheritance refactor",
+    "no migration of S06-deleted consumers (deleted, never grandfathered)"
+  ],
+  "named_failure_modes_to_avoid": [
+    "allowlist inflation (H2 frozen set)",
+    "helper-level defensive boundary wrapping (boundaries at true outer fronts only)",
+    "the fresh-context helper built but left unused at new-operation spawn sites",
+    "a shadow current-cache mirror (H3: the publisher is the sole root)",
+    "a copied patcher transform body (H4: exactly one transform body per legacy patcher — already satisfied by S03-A; do not regress)",
+    "two divergent exception lists (the §6.4 loud-failure exception set and the §11 allowlist are ONE set in ONE place: tests/coherence_s03b_registry.json)"
+  ]
+}

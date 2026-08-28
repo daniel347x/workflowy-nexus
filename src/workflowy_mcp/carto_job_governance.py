@@ -2724,7 +2724,7 @@ def _cleanup_supervisor_done(key: str, task: asyncio.Task[Any]) -> None:
 def _schedule_cleanup_obligation(key: str, obligation: Mapping[str, Any]) -> None:
     _CLEANUP_OBLIGATIONS[key] = dict(obligation)
     try:
-        loop = asyncio.get_running_loop()
+        asyncio.get_running_loop()
     except RuntimeError:
         return
 
@@ -2739,7 +2739,12 @@ def _schedule_cleanup_obligation(key: str, obligation: Mapping[str, Any]) -> Non
 
     wake = asyncio.Event()
     _CLEANUP_WAKE_EVENTS[key] = wake
-    task = loop.create_task(
+    # S03 (H5): the cleanup supervisor is a long-lived NEW operation — spawn
+    # it through the isolated-context helper so it never pins a spawner's
+    # operation generation (asyncio.create_task copies context by default).
+    from .coherence.operation_cache import create_isolated_context_task
+
+    task = create_isolated_context_task(
         _cleanup_obligation_supervisor(key, wake),
         name=f"carto-cleanup:{key}",
     )
@@ -3942,6 +3947,19 @@ def _governance_cleanup_launch_result(
     return result
 
 
+def _isolated_task_factory(coro: Any) -> Any:
+    """S03 (H5): default production task spawner for governed background work.
+
+    Background preparation/preparation-runner tasks are NEW operations and
+    must not pin the spawner's operation generation; tests may inject their
+    own factory (``task_factory=``) and are unaffected.
+    """
+
+    from .coherence.operation_cache import create_isolated_context_task
+
+    return create_isolated_context_task(coro)
+
+
 # @beacon[
 #   id=carto-governance@refresh-launch-authority,
 #   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-workflowy-cache,f9-f12-handlers,core-v1-keep,
@@ -3972,7 +3990,7 @@ async def launch_carto_refresh_job(
     freshness_disposition: str | None = None,
     initial_footprint: Mapping[str, Any] | None = None,
     popen_factory: Callable[..., Any] = subprocess.Popen,
-    task_factory: Callable[[Any], Any] = asyncio.create_task,
+    task_factory: Callable[[Any], Any] = _isolated_task_factory,
     cancel_scope_factory: Callable[[Callable[[], Any]], Any] | None = None,
     task_observer: Callable[[str, Any], Any] | None = None,
     now_epoch: float | None = None,

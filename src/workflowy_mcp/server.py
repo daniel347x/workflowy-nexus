@@ -407,6 +407,38 @@ def get_client() -> WorkFlowyClient:
     return _client
 
 
+# @beacon[
+#   id=coherence@ws-cache-boundary,
+#   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,
+#   kind=ast,
+#   comment=S03 §7.2 WS-front classification decorator: a browser-initiated WS handler carrying @_ws_cache_boundary(label) is a cache-backed operation front — its whole body runs inside ONE journal-adoption operation boundary (one manifest head end-to-end). Cache-free WS actions carry no decorator and are recorded in tests/coherence_s03b_registry.json.,
+# ]
+def _ws_cache_boundary(label: str):
+    """Classify a browser-initiated WS handler as a cache-backed operation front.
+
+    S03 §7.1/§7.2: the handler's whole body runs inside ONE operation
+    boundary (adopt the manifest head once; one immutable generation
+    end-to-end).  Task-dispatched handlers establish it inside their
+    isolated-context task; inline handlers establish it when the pump
+    awaits them (the pump itself holds no boundary).  Cache-free WS
+    actions are classified in the S03-B registry and carry no decorator.
+    """
+
+    def _wrap(fn):
+        import functools
+
+        @functools.wraps(fn)
+        async def _inner(*args, **kwargs):
+            from .coherence.operation_cache import cache_operation_boundary
+
+            async with cache_operation_boundary(get_client(), label):
+                return await fn(*args, **kwargs)
+
+        return _inner
+
+    return _wrap
+
+
 # SERVER BOUNDARY PLAN:
 # This file is the public MCP surface and server orchestration layer. It mixes
 # installable core tooling with advanced NEXUS/lab wrappers and some Dan-specific
@@ -941,7 +973,11 @@ async def _request_nodes_export_cache_refresh_async(
 
         _nodes_export_refresh_state = "queued"
         _nodes_export_refresh_idle_event.clear()
-        _nodes_export_refresh_task = asyncio.create_task(_nodes_export_cache_refresh_worker())
+        from .coherence.operation_cache import create_isolated_context_task
+
+        _nodes_export_refresh_task = create_isolated_context_task(
+            _nodes_export_cache_refresh_worker()
+        )
 
     log_event(
         f"Scheduled /nodes-export cache refresh (reason={clean_reason}, source={source})",
@@ -1897,6 +1933,7 @@ def _log(message: str, component: str = "SERVER") -> None:
 #   slice_labels=f9-f12-handlers,ra-carto-jobs,ra-websocket,ra-reconcile,core-v1-keep,
 #   kind=ast,
 # ]
+@_ws_cache_boundary("ws:resolve_uuid_path")
 async def _resolve_uuid_path_and_respond(target_uuid: str | None, websocket, format_mode: str = "f3") -> None:
     """Resolve full ancestor path for target_uuid and send result back to extension.
 
@@ -2650,6 +2687,7 @@ async def _maybe_create_ast_beacon_from_tags(
 #   slice_labels=ra-notes,ra-notes-cartographer,f9-f12-handlers,ra-carto-jobs,ra-websocket,ra-reconcile,nexus-path-resolution-logic,core-v1-keep,
 #   kind=ast,
 # ]
+@_ws_cache_boundary("ws:refresh_file_node")
 async def _handle_refresh_file_node(data: dict[str, Any], websocket) -> None:
     """Classify FILE versus AST first, then run the §18 L1/L3 governed flow."""
     node_id = data.get("node_id") or data.get("target_uuid") or data.get("uuid")
@@ -2834,6 +2872,7 @@ async def _handle_refresh_file_node(data: dict[str, Any], websocket) -> None:
 #   slice_labels=ra-notes,ra-notes-cartographer,f9-f12-handlers,ra-carto-jobs,ra-websocket,ra-reconcile,nexus-path-resolution-logic,core-v1-keep,
 #   kind=ast,
 # ]
+@_ws_cache_boundary("ws:refresh_folder_node")
 async def _handle_refresh_folder_node(data: dict[str, Any], websocket) -> None:
     """Handle F12-driven request to refresh a Cartographer FOLDER subtree.
 
@@ -2882,6 +2921,7 @@ async def _handle_refresh_folder_node(data: dict[str, Any], websocket) -> None:
 #   slice_labels=nexus-md-header-path,f9-f12-handlers,ra-websocket,nexus-path-resolution-logic,core-v1-keep,
 #   kind=ast,
 # ]
+@_ws_cache_boundary("ws:open_node_in_windsurf")
 async def _handle_open_node_in_windsurf(data: dict[str, Any], websocket) -> None:
     """Handle F10-driven request to open code in WindSurf for a Workflowy node.
 
@@ -3089,6 +3129,7 @@ async def _handle_open_node_in_windsurf(data: dict[str, Any], websocket) -> None
 #   slice_labels=f9-f12-handlers,nexus-md-header-path,ra-websocket,nexus-path-resolution-logic,carto-rev-markdown-full,core-v1-keep,
 #   kind=ast,
 # ]
+@_ws_cache_boundary("ws:generate_markdown_file")
 async def _handle_generate_markdown_file(data: dict[str, Any], websocket) -> None:
     """Handle F12-driven request to generate/regenerate Markdown on disk from a subtree.
 
@@ -3368,6 +3409,7 @@ def _strip_leading_cartographer_metadata_block(note_text: str) -> str:
 # @carto-group id=server-group-1 label="Server group one"
 
 
+@_ws_cache_boundary("ws:materialize_markdown_file")
 async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> None:
     """L6 prepared F12+4/F12+5: claim before file, Workflowy, or snapshot mutation."""
     node_id = data.get("node_id") or data.get("target_uuid") or data.get("uuid")
@@ -3853,6 +3895,7 @@ def _classify_bulk_materialize_eligibility(
 #   kind=ast,
 #   comment=WebSocket handler for the bulk-F12+4 eligibility query (action=classify_bulk_materialize). Reads node_id + has_visible_children/has_hidden_children from the payload, runs _classify_bulk_materialize_eligibility, and echoes the verdict back (with node_id for client-side correlation).,
 # ]
+@_ws_cache_boundary("ws:classify_bulk_materialize")
 async def _handle_classify_bulk_materialize(data: dict[str, Any], websocket) -> None:
     """Answer the client's F12+4 eligibility query for a hovered node."""
     node_id = data.get("node_id") or data.get("uuid") or data.get("target_uuid")
@@ -4071,6 +4114,7 @@ def _classify_bulk_f12p3_eligibility(*, node_id: str) -> dict[str, Any]:
 #   kind=ast,
 #   comment=WebSocket handler for the bulk-F12+3 eligibility query (action=classify_bulk_f12p3). Reads node_id, runs _classify_bulk_f12p3_eligibility, echoes the verdict {show,mode,reason,classification} back (with node_id for client-side correlation). No child-visibility input is needed (F12+3 bulk has no availability submenu).,
 # ]
+@_ws_cache_boundary("ws:classify_bulk_f12p3")
 async def _handle_classify_bulk_f12p3(data: dict[str, Any], websocket) -> None:
     """Answer the client's BULK F12+3 eligibility query for a hovered node."""
     node_id = data.get("node_id") or data.get("uuid") or data.get("target_uuid")
@@ -4170,6 +4214,7 @@ def _collect_bulk_f12p3_markdown_file_nodes(
 #   kind=ast,
 #   comment=Bulk F12+3 execution handler (action=bulk_generate_markdown). Performs ONE gesture-level /nodes-export freshness read (L9 GESTURE) before any cache walk or child launch, builds the tree (walk_mode='visible' -> client visible_tree payload; 'all' -> cache subtree via _build_cache_subtree_for_bulk_materialize), runs _collect_bulk_f12p3_markdown_file_nodes to gather every Markdown FILE node, then fires ONE INDEPENDENT detached _start_carto_markdown_generate_job per file (N widget status lines, no parent coordinator -- per Dan). Every child consumes the one shared gesture snapshot and admits/claims its own region independently; this handler does not block.,
 # ]
+@_ws_cache_boundary("ws:bulk_generate_markdown")
 async def _handle_bulk_generate_markdown(data: dict[str, Any], websocket) -> None:
     """Handle bulk F12+3: regenerate every Markdown FILE node under a node.
 
@@ -4317,6 +4362,7 @@ async def _handle_bulk_generate_markdown(data: dict[str, Any], websocket) -> Non
 #   kind=ast,
 #   comment=WebSocket handler for the docked-modal SERVER render (action=render_markdown_modal). Direction-A request_id rail: composes Markdown STRING(s) on the server from a DOM/captured-tree payload: snapshot -> all row option-Y views, rows_only -> server-authored row list only, single -> one focus_leaf row, rows -> frozen-DOM multi-select minimal covering subtree via _glimpse_dispatch_dom_capture. Echoes request_id. Never forces a /nodes-export refresh (detect+warn staleness).
 # ]
+@_ws_cache_boundary("ws:render_markdown_modal")
 async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None:
     """Compose the docked Markdown modal's view(s) server-side and reply.
 
@@ -4672,6 +4718,7 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
 #   kind=ast,
 #   comment=WebSocket handler for the slice-group copy button (action=compile_slice_search). Browser-initiated correlated request (client-minted request_id). TASK-DISPATCHED (NOT inline) so it can do a NESTED Direction-A get_slice_group_config round-trip back to the ORIGINATING tab without deadlocking the single websocket_handler pump. Reads the live slice-group config from that tab, resolves the requested group_id (or active group), and compiles the Workflowy membership search string via the single Python compiler compile_slice_search_expression (#P -#P--deprecated OR ...). Replies compile_slice_search_result with request_id + expression.
 # ]
+@_ws_cache_boundary("ws:compile_slice_search")
 async def _handle_compile_slice_search(data: dict[str, Any], websocket) -> None:
     """Compile a slice group's Workflowy membership search string, server-side.
 
@@ -4881,6 +4928,7 @@ async def _handle_compile_slice_search(data: dict[str, Any], websocket) -> None:
 #   kind=ast,
 #   comment=WebSocket handler for the live F8 keypress (action=f8_expansion_plan). Browser-initiated correlated request (client-minted request_id) carrying the visible DOM subtree. TASK-DISPATCHED (NOT inline) -- twin of _handle_compile_slice_search -- because it does the SAME nested Direction-A get_slice_group_config round-trip back to the originating tab to read the active slice group's prefixes + the live postfix config (one settings reader, no client-side policy). Then runs Phase 0 (validate_subtree_against_cache, fail-closed) and Phase 2 (build_expansion_plan) over the validated visible tree and replies f8_expansion_plan_result (echoing request_id) with {collapse_suppressed, collapse_deprecated, expand, warnings} for the client to execute mechanically. No fallback: on validation failure or no live tab it replies with an error the client surfaces loudly.
 # ]
+@_ws_cache_boundary("ws:f8_expansion_plan")
 async def _handle_f8_expansion_plan(data: dict[str, Any], websocket) -> None:
     """Compute the live F8 expansion plan server-side from the visible tree.
 
@@ -5627,6 +5675,7 @@ def _cache_root_resolution_error(
 #   kind=ast,
 #   comment=ONE handler for every cache-projected docked-modal render + per-row re-render (the 'Apply slice' feature). Resolves the four-cell scope truth table: slice (group_id), slice_override (group_id+root_uuid), raw_root (root_uuid only), lightning_rod (lightning{mode,...}; group-less, Phase-1-only via an injected member_predicate BY DEFAULT -- render_tags + postfix_policy='slice' (ap:IMPPTX) upgrades the cell to the shared build_stage1_base_tree funnel with one nested postfix config read). Lightning modes: gather (short-circuits to the raw-text tag outline), render_tags{tags} (DEFAULT: no config read; 'slice': one nested postfix config read), render_search{query,query_mode} (both scope via one frame root_uuid), and render_symbols{symbols,root_uuids,favor} (the tag-free beacon slice: roots via its own root_uuids -> their LCA, does one nested config read for the global-suppression filter, resolves via the shared _project_render_symbols_from_cache, and appends its unresolved/ambiguous report to the full-document reply), plus render_lens{lens,query?} (the recursive LensSpec cell: one nested config read, the shared immutable Stage-0 snapshot + transport-free _project_render_lens_from_cache, derived-LCA rooting, and explicit empty artifact). All five modes emit one opaque `selection` object into the render_scope. Then runs the shared projection -> prepare_stage2_render_forest -> rows -> snapshot-vs-single machinery and echoes the server-authoritative render_scope.
 # ]
+@_ws_cache_boundary("ws:render_slice_modal")
 async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
     """Compose a slice group's docked-modal view from the CACHE (Apply slice).
 
@@ -7507,6 +7556,7 @@ def _assign_collision_safe_md_filenames(
 #   kind=ast,
 #   comment=Bulk F12+4 execution handler (action=bulk_materialize_markdown). Builds the tree (mode='visible' -> client visible_tree payload; mode='all' -> cache subtree), runs _collect_bulk_materialize_leaves, assigns collision-safe filenames across the whole in-memory set FIRST (single accumulating process, race-free), then for EACH qualifying leaf writes the metadata-stripped note to its .md, sets the node note (Path: header for persist, dummy MD_PATH: block for in-md-file persist, or clears for temp), patches the snapshot, and fires an INDEPENDENT detached F12+1 job per leaf (N status lines, no parent coordinator -- per Dan).,
 # ]
+@_ws_cache_boundary("ws:bulk_materialize_markdown")
 async def _handle_bulk_materialize_markdown(data: dict[str, Any], websocket) -> None:
     """L7: precompute leaves/names, then independently admit each prepared child."""
     node_id = data.get("node_id") or data.get("uuid") or data.get("target_uuid")
@@ -7784,6 +7834,7 @@ async def _handle_bulk_materialize_markdown(data: dict[str, Any], websocket) -> 
 #   kind=ast,
 #   comment=Browser-initiated UUID Explorer anchor-list convenience endpoint. TASK-DISPATCHED because it delegates to the SAME list_anchors MCP tool wrapper, which performs a nested Direction-A get_extension_settings read; awaiting inline would deadlock the websocket pump. Replies list_anchors_for_widget_result with the exact list_anchors payload (global anchors only; local anchors suppressed by the shared server path) plus request_id for broker/tab correlation. Client formats it as UUID/name text and copies/displays it; no client-side anchor enumeration logic.
 # ]
+@_ws_cache_boundary("ws:list_anchors_for_widget")
 async def _handle_list_anchors_for_widget(data: dict[str, Any], websocket) -> None:
     """Return the global anchor list to the UUID Explorer widget.
 
@@ -7837,6 +7888,90 @@ async def _handle_list_anchors_for_widget(data: dict[str, Any], websocket) -> No
 #   slice_labels=f9-f12-handlers,ra-carto-jobs,ra-websocket,nexus--glimpse-extension,
 #   kind=ast,
 # ]
+@_ws_cache_boundary("ws:bulk_apply_visible_nodes")
+async def _handle_bulk_apply_visible_nodes(data: dict[str, Any], websocket) -> None:
+    """F12 popup batch-apply (action=bulk_apply_visible_nodes).
+
+    Extracted from the websocket_handler inline block (S03-B): the cache-first
+    bulk-apply launcher — exact negative gate, one forced freshness, synthetic
+    tree from the /nodes-export cache, then the claimed in-process bulk job.
+    """
+    try:
+        root_uuid = str(data.get("root_uuid") or data.get("node_id") or "").strip()
+        root_mode = str(data.get("root_mode") or "").strip().lower()
+        if not root_uuid:
+            raise ValueError(
+                "Missing root_uuid in bulk_apply_visible_nodes payload."
+            )
+        if root_mode not in {"file", "folder"}:
+            raise ValueError(f"Unsupported root_mode for bulk apply: {root_mode!r}")
+
+        # L10 PRE: exact negative gate before one forced freshness;
+        # no CARTO-global quiescence wait remains.
+        account_scope_id, _env = _carto_account_scope_and_env()
+        bulk_dedupe = derive_dedupe_key(
+            account_scope_id=account_scope_id,
+            job_type="CARTO_BULK_APPLY",
+            mode="all",
+            root_uuid=root_uuid,
+        )
+        early = await negative_exact_intent_gate(
+            dedupe_key=bulk_dedupe,
+            jobs_root=_governance_jobs_root(),
+        )
+        if early is not None:
+            await websocket.send(
+                json.dumps(
+                    {
+                        "action": "bulk_apply_visible_nodes_result",
+                        **early,
+                    }
+                )
+            )
+            return
+        selected_snapshot = await _carto_select_snapshot(
+            reason=f"bulk_apply_visible_nodes freshness for {root_uuid}",
+            source="bulk_apply_visible_nodes",
+        )
+
+        synthetic_visible_tree = await _build_synthetic_visible_tree_from_cache(
+            root_uuid,
+            reason=f"bulk_apply_visible_nodes for {root_uuid}",
+        )
+
+        result = await _start_carto_bulk_visible_apply_job(
+            root_uuid=root_uuid,
+            mode=root_mode,
+            visible_tree_payload=synthetic_visible_tree,
+            selected_snapshot=selected_snapshot,
+        )
+        await websocket.send(
+            json.dumps(
+                {
+                    "action": "bulk_apply_visible_nodes_result",
+                    **result,
+                }
+            )
+        )
+    except Exception as e:
+        log_event(
+            f"bulk_apply_visible_nodes handler error: {e}",
+            "WS_HANDLER",
+        )
+        try:
+            await websocket.send(
+                json.dumps(
+                    {
+                        "action": "bulk_apply_visible_nodes_result",
+                        "success": False,
+                        "error": str(e),
+                    }
+                )
+            )
+        except Exception:
+            pass
+
+
 async def websocket_handler(websocket):
     """Handle WebSocket connections from Chrome extension.
     
@@ -7848,6 +7983,11 @@ async def websocket_handler(websocket):
     Extension receives responses with DOM tree data.
     """
     global _ws_connection, _ws_message_queue
+
+    # S03 (H5): NEW-operation task spawns run through the isolated-context
+    # helper so a task-dispatched WS handler establishes its own operation
+    # boundary instead of pinning the pump's (absent) snapshot by accident.
+    from .coherence.operation_cache import create_isolated_context_task
 
     log_event(f"WebSocket client connected from {websocket.remote_address}", "WS_HANDLER")
     _ws_connection = websocket
@@ -7889,7 +8029,7 @@ async def websocket_handler(websocket):
                 # get_extension_settings Direction-A read; inline await would
                 # deadlock this pump exactly like compile_slice_search.
                 if action == 'list_anchors_for_widget':
-                    asyncio.create_task(_handle_list_anchors_for_widget(data, websocket))
+                    create_isolated_context_task(_handle_list_anchors_for_widget(data, websocket))
                     continue
 
                 # Explicit cache refresh request from GLIMPSE client.
@@ -8168,80 +8308,7 @@ async def websocket_handler(websocket):
                 # GUI. The Chrome extension may continue to send a payload for
                 # backwards compatibility but it is no longer used.
                 if action == "bulk_apply_visible_nodes":
-                    try:
-                        root_uuid = str(data.get("root_uuid") or data.get("node_id") or "").strip()
-                        root_mode = str(data.get("root_mode") or "").strip().lower()
-                        if not root_uuid:
-                            raise ValueError(
-                                "Missing root_uuid in bulk_apply_visible_nodes payload."
-                            )
-                        if root_mode not in {"file", "folder"}:
-                            raise ValueError(f"Unsupported root_mode for bulk apply: {root_mode!r}")
-
-                        # L10 PRE: exact negative gate before one forced freshness;
-                        # no CARTO-global quiescence wait remains.
-                        account_scope_id, _env = _carto_account_scope_and_env()
-                        bulk_dedupe = derive_dedupe_key(
-                            account_scope_id=account_scope_id,
-                            job_type="CARTO_BULK_APPLY",
-                            mode="all",
-                            root_uuid=root_uuid,
-                        )
-                        early = await negative_exact_intent_gate(
-                            dedupe_key=bulk_dedupe,
-                            jobs_root=_governance_jobs_root(),
-                        )
-                        if early is not None:
-                            await websocket.send(
-                                json.dumps(
-                                    {
-                                        "action": "bulk_apply_visible_nodes_result",
-                                        **early,
-                                    }
-                                )
-                            )
-                            continue
-                        selected_snapshot = await _carto_select_snapshot(
-                            reason=f"bulk_apply_visible_nodes freshness for {root_uuid}",
-                            source="bulk_apply_visible_nodes",
-                        )
-
-                        synthetic_visible_tree = await _build_synthetic_visible_tree_from_cache(
-                            root_uuid,
-                            reason=f"bulk_apply_visible_nodes for {root_uuid}",
-                        )
-
-                        result = await _start_carto_bulk_visible_apply_job(
-                            root_uuid=root_uuid,
-                            mode=root_mode,
-                            visible_tree_payload=synthetic_visible_tree,
-                            selected_snapshot=selected_snapshot,
-                        )
-                        await websocket.send(
-                            json.dumps(
-                                {
-                                    "action": "bulk_apply_visible_nodes_result",
-                                    **result,
-                                }
-                            )
-                        )
-                    except Exception as e:
-                        log_event(
-                            f"bulk_apply_visible_nodes handler error: {e}",
-                            "WS_HANDLER",
-                        )
-                        try:
-                            await websocket.send(
-                                json.dumps(
-                                    {
-                                        "action": "bulk_apply_visible_nodes_result",
-                                        "success": False,
-                                        "error": str(e),
-                                    }
-                                )
-                            )
-                        except Exception:
-                            pass
+                    await _handle_bulk_apply_visible_nodes(data, websocket)
                     continue
 
                 if action == "generate_markdown_file":
@@ -8388,7 +8455,7 @@ async def websocket_handler(websocket):
                 # owns its own correlated reply (request_id), so fire-and-
                 # forget the task here.
                 if action == 'compile_slice_search':
-                    asyncio.create_task(_handle_compile_slice_search(data, websocket))
+                    create_isolated_context_task(_handle_compile_slice_search(data, websocket))
                     continue
 
                 # F8-keypress expansion-plan handler. TASK-DISPATCHED (NOT
@@ -8398,7 +8465,7 @@ async def websocket_handler(websocket):
                 # websocket_handler pump must read+enqueue -- awaiting it inline
                 # would deadlock the single pump. See _handle_f8_expansion_plan.
                 if action == 'f8_expansion_plan':
-                    asyncio.create_task(_handle_f8_expansion_plan(data, websocket))
+                    create_isolated_context_task(_handle_f8_expansion_plan(data, websocket))
                     continue
 
                 # Apply-slice (Tier 1): render a slice group's docked-modal view
@@ -8412,7 +8479,7 @@ async def websocket_handler(websocket):
                 # _handle_render_slice_modal. The handler owns its own correlated
                 # reply (request_id), so fire-and-forget the task here.
                 if action == 'render_slice_modal':
-                    asyncio.create_task(_handle_render_slice_modal(data, websocket))
+                    create_isolated_context_task(_handle_render_slice_modal(data, websocket))
                     continue
 
                 # Apply-slice PER-ROW on-demand render (the SINGLE / above-
@@ -8423,7 +8490,7 @@ async def websocket_handler(websocket):
                 # render_slice_row_result. Task-dispatched for the same
                 # nested-read deadlock reason as render_slice_modal.
                 if action == 'render_slice_row':
-                    asyncio.create_task(_handle_render_slice_modal(data, websocket))
+                    create_isolated_context_task(_handle_render_slice_modal(data, websocket))
                     continue
 
                 # SCOPED LIGHTNING ROD over a frozen DOM view (ap:LRSCOPE). The
@@ -8442,7 +8509,7 @@ async def websocket_handler(websocket):
                 # nested read cannot deadlock the pump). See
                 # _handle_render_lightning_dom_capture.
                 if action == 'render_lightning_dom_capture':
-                    asyncio.create_task(_handle_render_lightning_dom_capture(data, websocket))
+                    create_isolated_context_task(_handle_render_lightning_dom_capture(data, websocket))
                     continue
 
                 # Q4 LIGHTNING ROD batch Workflowy tag mutation (the section-9
@@ -8458,7 +8525,7 @@ async def websocket_handler(websocket):
                 # get_node+update_node API work) and must not block the pump.
                 # Replies mutate_node_tags_result echoing request_id.
                 if action == 'mutate_node_tags':
-                    asyncio.create_task(_handle_mutate_node_tags(data, websocket))
+                    create_isolated_context_task(_handle_mutate_node_tags(data, websocket))
                     continue
 
                 # MergeSliceGroups (the section-9 wire contract). Browser-
@@ -8470,7 +8537,7 @@ async def websocket_handler(websocket):
                 # because a merge runs tens of seconds of ~1 op/sec mutations
                 # and must not block the pump.
                 if action == 'merge_slice_groups':
-                    asyncio.create_task(_handle_merge_slice_groups(data, websocket))
+                    create_isolated_context_task(_handle_merge_slice_groups(data, websocket))
                     continue
 
                 # List CARTO_REFRESH jobs (for async F12 status in the GLIMPSE widget)
@@ -8897,11 +8964,13 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
     await _sweep_carto_governance("startup sweep")
 
     # Start WebSocket server in background task
-    _ws_server_task = asyncio.create_task(connect_to_broker())
+    from .coherence.operation_cache import create_isolated_context_task
+
+    _ws_server_task = create_isolated_context_task(connect_to_broker())
     log_event("WebSocket server task created", "LIFESPAN")
 
     # Start detached CARTO job watcher (aggregates completion -> final cache refresh)
-    _carto_jobs_watch_task = asyncio.create_task(_carto_jobs_watcher_loop())
+    _carto_jobs_watch_task = create_isolated_context_task(_carto_jobs_watcher_loop())
     log_event("Detached CARTO job watcher task created", "LIFESPAN")
 
     yield
@@ -9028,7 +9097,14 @@ async def _start_background_job(
     async def runner() -> None:
         try:
             _jobs[job_id]["status"] = "running"
-            result = await coro_factory(job_id)
+            # S03 §7.1: an async job is a NEW operation — it establishes its
+            # own adoption boundary (never inherits the spawner's pinned
+            # generation; the spawn below runs through the isolated-context
+            # helper for the same reason).
+            from .coherence.operation_cache import cache_operation_boundary
+
+            async with cache_operation_boundary(get_client(), f"job:{kind}"):
+                result = await coro_factory(job_id)
             _jobs[job_id]["result"] = result
             _jobs[job_id]["status"] = "completed" if result.get("success", True) else "failed"
         except asyncio.CancelledError:
@@ -9041,7 +9117,9 @@ async def _start_background_job(
         finally:
             _jobs[job_id]["finished_at"] = datetime.utcnow().isoformat()
 
-    task = asyncio.create_task(runner())
+    from .coherence.operation_cache import create_isolated_context_task
+
+    task = create_isolated_context_task(runner())
     _jobs[job_id]["_task"] = task
 
     return {
@@ -11077,8 +11155,15 @@ async def _start_carto_bulk_visible_apply_job(
                 return _carto_job_cancel_requested(str(job_file))
 
             try:
+                # S03 §7.1: the in-process bulk job is a NEW operation with
+                # its own adoption boundary (isolated-context spawn below).
+                from .coherence.operation_cache import cache_operation_boundary
+
                 with operation_cancel_scope(job_cancel):
-                    await _run_carto_bulk_visible_apply_job(str(job_file), root_node, mode)
+                    async with cache_operation_boundary(
+                        get_client(), f"carto-bulk-apply:{job_id}"
+                    ):
+                        await _run_carto_bulk_visible_apply_job(str(job_file), root_node, mode)
                 if job_cancel():
                     await finalize_cancelled_job_claim_async(
                         job_file,
@@ -11127,7 +11212,9 @@ async def _start_carto_bulk_visible_apply_job(
                     _carto_inprocess_tasks.pop(job_id, None)
 
         try:
-            task = asyncio.create_task(runner())
+            from .coherence.operation_cache import create_isolated_context_task
+
+            task = create_isolated_context_task(runner())
             _carto_inprocess_tasks[job_id] = task
         except BaseException as exc:
             scheduling_error = f"Bulk apply scheduling failed: {exc}"
@@ -13654,6 +13741,7 @@ def build_system_registry() -> OperationRegistry:
         OperationSpec(
             family="system",
             verb="ping",
+            cache_backed=False,
             summary="Check MCP package and process health without external I/O.",
             side_effects=("pure_read",),
             async_mode="never",
@@ -13668,6 +13756,7 @@ def build_system_registry() -> OperationRegistry:
         OperationSpec(
             family="system",
             verb="broker.status",
+            cache_backed=False,
             summary="Read the broker's live routing and connection registries.",
             side_effects=("pure_read",),
             async_mode="never",
@@ -13682,6 +13771,7 @@ def build_system_registry() -> OperationRegistry:
         OperationSpec(
             family="system",
             verb="cache.refresh",
+            cache_backed=False,
             summary="Refresh the server-local nodes-export cache snapshot.",
             side_effects=("local_state_mutation",),
             async_mode="never",
@@ -13696,6 +13786,7 @@ def build_system_registry() -> OperationRegistry:
         OperationSpec(
             family="system",
             verb="config.get",
+            cache_backed=False,
             summary="Read canonical tags, Dock settings, postfixes, and defaults.",
             side_effects=("pure_read",),
             async_mode="never",
@@ -13714,6 +13805,7 @@ def build_system_registry() -> OperationRegistry:
         OperationSpec(
             family="system",
             verb="job.status",
+            cache_backed=False,
             summary="List all jobs or read one asynchronous job's status.",
             side_effects=("pure_read",),
             async_mode="never",
@@ -13745,6 +13837,7 @@ def build_system_registry() -> OperationRegistry:
         OperationSpec(
             family="system",
             verb="job.cancel",
+            cache_backed=False,
             summary="Request cancellation of one asynchronous job.",
             side_effects=("local_state_mutation",),
             async_mode="never",
@@ -13830,6 +13923,7 @@ async def system(verb: str, params: dict | str | None = None):  # type: ignore[n
         verb,
         params,
         error_logger=log_event,
+        operation_boundary=_mcp_operation_boundary,
     )
 
 
@@ -16340,6 +16434,7 @@ async def _lightning_rod_mutate_tags(*, spec) -> dict:
 #   kind=ast,
 #   comment=Q4 batch Workflowy tag mutation over the section-9 client wire (action=mutate_node_tags). Browser-initiated correlated request (client-minted request_id). Deserializes the versioned wire frame {action, request_id, endpoint_id, v:1, operations:[...]} via WorkflowyTagMutationSpec.from_wire -- the SAME _normalize_operations core the MCP tool boundary uses, so the two transports can never drift (STAGE-0 DOCTRINE) -- then runs the SAME _lightning_rod_mutate_tags orchestrator and replies mutate_node_tags_result (echoing request_id) with the full ledger. TASK-DISPATCHED (see websocket_handler) NOT for nested-read deadlock (there are NO nested Direction-A reads -- tag mutation needs NO postfix/config reads; a rename to add --expand is just text) but because a batch runs tens of seconds (~1 op/sec of get_node+update_node API work) and must not block the single websocket_handler pump.
 # ]
+@_ws_cache_boundary("ws:mutate_node_tags")
 async def _handle_mutate_node_tags(data: dict[str, Any], websocket) -> None:
     """Q4 batch Workflowy tag mutation over the §9 client wire.
 
@@ -17042,6 +17137,7 @@ async def merge_slice_groups(
 #   kind=ast,
 #   comment=MergeSliceGroups over the section-9 client wire (action=merge_slice_groups). Browser-initiated correlated request. Deserializes the versioned wire frame via MergeSliceGroupsSpec.from_wire (the SAME _normalize_group_refs core as the MCP boundary -- the two transports cannot drift, STAGE-0 DOCTRINE), injects config via _read_slice_group_config_nested (browser-initiated nested read, CFGOP1), runs the SAME _merge_slice_groups orchestrator, persists server-side via create_slice_group (A9: the wire handler persists via the SAME server-side path as the MCP origin -- no client-side fire-and-forget), and replies merge_slice_groups_result echoing request_id. TASK-DISPATCHED (see websocket_handler) because a merge runs tens of seconds of ~1 op/sec mutations and must not block the pump.
 # ]
+@_ws_cache_boundary("ws:merge_slice_groups")
 async def _handle_merge_slice_groups(data: dict[str, Any], websocket) -> None:
     """MergeSliceGroups over the §9 client wire.
 
@@ -19236,6 +19332,7 @@ async def _project_slice_base_tree_for_scoped_lightning(
 #   kind=ast,
 #   comment=SCOPED LIGHTNING ROD over a FROZEN DOM view (action=render_lightning_dom_capture). The DOM-frozen half of the Scoped toggle: the dock is showing an EPHEMERAL captured DOM forest and the user fired a Lightning Rod with [Scoped] ON, so the search is confined to that on-screen forest rather than walking the whole cache root. Reads the frame's captured_tree + opaque lightning selection {mode, tags?, query?, query_mode?, match_scope, postfix_policy?}; builds the SAME singular predicate the cache path uses (build_tag_predicate / build_search_predicate) and filters the forest via build_selected_subtree_from_forest; then composes through the EXISTING _glimpse_dispatch_dom_capture machinery via its pre_filter seam, so the artifact stays a first-class kind='dom_capture' (EPHEMERAL -- the client provenance adapter must never launder it into a durable RenderProjectionSpec). gather short-circuits to gather_tags_in_forest -> render_tags_outline (raw_text/root_only), the forest sibling of the cache gather seam. No cache walk, no slice config; render_symbols is NOT supported here (it is inherently a cache-resolution mode). postfix_policy='slice' is LOUD-REJECTED in v1 (ap:IMPPTX): the full Stage-1 funnel hydrates expansions from the raw /nodes-export cache, which would silently graft nodes from OUTSIDE the ephemeral frozen domain (a source-correct forest hydrator is a separate future feature). The rejection now runs BEFORE any source-fork projection (post-Sol-audit Finding 4), so an unsupported request fails with its own actionable error -- never masked by a config/projection failure and never after wasted projection work. Task-dispatched like the sibling modal handlers. A malformed query fails LOUD (lightning_rod_query_error); an empty match renders an empty dom_capture document (valid 'no matches'), never an error.
 # ]
+@_ws_cache_boundary("ws:render_lightning_dom_capture")
 async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) -> None:
     """Scoped Lightning Rod over the dock's frozen DOM captured forest.
 
@@ -23766,6 +23863,7 @@ def build_node_registry() -> OperationRegistry:
         OperationSpec(
             family="node",
             verb="read",
+            cache_backed=True,
             summary="Read one Workflowy node as an exact semantic document.",
             side_effects=("pure_read",),
             async_mode="never",
@@ -23790,6 +23888,7 @@ def build_node_registry() -> OperationRegistry:
         OperationSpec(
             family="node",
             verb="edit",
+            cache_backed=True,
             summary="Edit one Workflowy node or its note document. A name update replaces only ordinary title text: supplying trailing #tags or a new/changed leading [ap:] handle is a loud error; the node's existing tags and AP-ID are preserved automatically.",
             side_effects=("workflowy_mutation",),
             async_mode="never",
@@ -23855,6 +23954,7 @@ def build_node_registry() -> OperationRegistry:
         OperationSpec(
             family="node",
             verb="update_emoji",
+            cache_backed=True,
             summary="Replace or remove only the leading emoji run of the ordinary name section. The AP-ID (if any), title, middle/right emojis, trailing tags, and descendants are preserved; blank emoji removes the run.",
             side_effects=("workflowy_mutation",),
             async_mode="never",
@@ -23891,6 +23991,7 @@ def build_node_registry() -> OperationRegistry:
         OperationSpec(
             family="node",
             verb="prepend_emoji",
+            cache_backed=True,
             summary="Add an emoji-only run before the existing leading emoji run of the ordinary name section: the new emoji lands at the very left (after any AP-ID) and existing leading emojis are preserved. Blank input is a loud error. Contrast node.append_emoji (add after the run) and node.update_emoji (replace/remove the run).",
             side_effects=("workflowy_mutation",),
             async_mode="never",
@@ -23929,6 +24030,7 @@ def build_node_registry() -> OperationRegistry:
         OperationSpec(
             family="node",
             verb="append_emoji",
+            cache_backed=True,
             summary="Add an emoji-only run after the existing leading emoji run, before the ordinary title -- not at the end of the node name. Existing leading emojis are preserved. With no existing run the result matches node.prepend_emoji. Blank input is a loud error. Contrast node.update_emoji (replace/remove the run).",
             side_effects=("workflowy_mutation",),
             async_mode="never",
@@ -23967,6 +24069,7 @@ def build_node_registry() -> OperationRegistry:
         OperationSpec(
             family="node",
             verb="etch",
+            cache_backed=True,
             summary="Create a Workflowy node forest synchronously or asynchronously.",
             side_effects=("workflowy_mutation", "local_state_mutation"),
             async_mode="optional",
@@ -23998,6 +24101,7 @@ def build_node_registry() -> OperationRegistry:
         OperationSpec(
             family="node",
             verb="move",
+            cache_backed=True,
             summary="Move one node beneath a new parent or special destination.",
             side_effects=("workflowy_mutation",),
             async_mode="never",
@@ -24031,6 +24135,7 @@ def build_node_registry() -> OperationRegistry:
             OperationSpec(
                 family="node",
                 verb=verb,
+                cache_backed=True,
                 summary=summary,
                 side_effects=("workflowy_mutation",),
                 async_mode="never",
@@ -24051,6 +24156,7 @@ def build_node_registry() -> OperationRegistry:
         OperationSpec(
             family="node",
             verb="export",
+            cache_backed=True,
             summary="Export one node and descendants, or the full vault when omitted.",
             side_effects=("pure_read",),
             async_mode="never",
@@ -24070,6 +24176,7 @@ def build_node_registry() -> OperationRegistry:
         OperationSpec(
             family="node",
             verb="scry",
+            cache_backed=True,
             summary=(
                 "Read a cached subtree independently of live DOM expansion. "
                 "An in-band scry whose resolved root is an Anchor Dock is "
@@ -24198,12 +24305,17 @@ def _require_top_level_merge_lens(raw: Any):
 
 
 def _current_cache_by_id() -> dict[str, dict[str, Any]]:
-    nodes = get_client()._get_nodes_export_cache_nodes() or []
-    return {
-        str(node["id"]): node
-        for node in nodes
-        if isinstance(node, dict) and node.get("id")
-    }
+    """The operation's pinned ``{uuid: node}`` map (S03 §8.1).
+
+    Consumes the task-local operation snapshot EXPLICITLY (loud outside an
+    operation boundary — a cache consumer without one is a migration bug).
+    Returns a shallow top-level copy; the node dicts themselves are the
+    immutable view's own (read-only by contract, Axiom 5).
+    """
+    from .client.api_client_nexus import load_nodes_by_id_from_cache
+    from .coherence.operation_cache import current_operation_cache
+
+    return dict(load_nodes_by_id_from_cache(current_operation_cache()))
 
 
 def _walk_materialized_tree_ids(tree: Mapping[str, Any]) -> set[str]:
@@ -25041,6 +25153,7 @@ def build_tag_registry() -> OperationRegistry:
         OperationSpec(
             family="tag",
             verb="add",
+            cache_backed=True,
             summary="Add one or more trailing-name tags to one Workflowy node.",
             side_effects=("workflowy_mutation",),
             async_mode="never",
@@ -25064,6 +25177,7 @@ def build_tag_registry() -> OperationRegistry:
         OperationSpec(
             family="tag",
             verb="remove",
+            cache_backed=True,
             summary="Remove one or more trailing-name tags from one Workflowy node.",
             side_effects=("workflowy_mutation",),
             async_mode="never",
@@ -25087,6 +25201,7 @@ def build_tag_registry() -> OperationRegistry:
         OperationSpec(
             family="tag",
             verb="rename",
+            cache_backed=True,
             summary="Rename one trailing-name tag on one Workflowy node.",
             side_effects=("workflowy_mutation",),
             async_mode="never",
@@ -25111,6 +25226,7 @@ def build_tag_registry() -> OperationRegistry:
         OperationSpec(
             family="tag",
             verb="batch",
+            cache_backed=True,
             summary="Run a batch-gated mixed add/remove/rename tag mutation ledger.",
             side_effects=("workflowy_mutation",),
             async_mode="never",
@@ -25136,6 +25252,7 @@ def build_tag_registry() -> OperationRegistry:
     registry.register(
         OperationSpec(
             family="tag", verb="purge.preview",
+            cache_backed=True,
             summary="Preview exact trailing-name removals for one tag family under a root.",
             side_effects=("pure_read",), async_mode="never",
             params_schema={"type":"object","properties":{"family":{"type":"string"},"root_handle":node_handle_property,"target_tab":{"type":["string","null"]}},"required":["family","root_handle"],"additionalProperties":False},
@@ -25149,6 +25266,7 @@ def build_tag_registry() -> OperationRegistry:
     registry.register(
         OperationSpec(
             family="tag", verb="purge.apply",
+            cache_backed=True,
             summary="Apply a fingerprint-gated verified tag-family cleanup plan.",
             side_effects=("workflowy_mutation","local_state_mutation"), async_mode="optional",
             params_schema={"type":"object","properties":{"family":{"type":"string"},"root_handle":node_handle_property,"fingerprint":{"type":"string"},"force_shared":{"type":"boolean"},"execution":{"type":"string","enum":["sync","async"]},"target_tab":{"type":["string","null"]}},"required":["family","root_handle","fingerprint"],"additionalProperties":False},
@@ -25185,13 +25303,15 @@ _ANCHOR_AP_ID_ALLOCATED_CORES: set[str] = set()
 
 
 def _anchor_cache_by_id() -> dict[str, dict[str, Any]]:
-    client = get_client()
-    nodes = client._get_nodes_export_cache_nodes() or []
-    return {
-        str(node["id"]): node
-        for node in nodes
-        if isinstance(node, dict) and node.get("id")
-    }
+    """The operation's pinned ``{uuid: node}`` map for anchor tooling (S03 §8.1).
+
+    Same contract as :func:`_current_cache_by_id`: the explicit task-local
+    operation snapshot, a shallow top-level copy, immutable view nodes.
+    """
+    from .client.api_client_nexus import load_nodes_by_id_from_cache
+    from .coherence.operation_cache import current_operation_cache
+
+    return dict(load_nodes_by_id_from_cache(current_operation_cache()))
 
 
 class _AnchorDockRootDetected(RuntimeError):
@@ -26731,6 +26851,7 @@ def build_anchor_registry() -> OperationRegistry:
     specs = (
         OperationSpec(
             family="anchor", verb="dock.list",
+            cache_backed=True,
             summary=(
                 "List Anchor Docks in Workflowy visual order. detail='compact' "
                 "(default) returns one raw-text inventory string: a "
@@ -26746,6 +26867,7 @@ def build_anchor_registry() -> OperationRegistry:
         ),
         OperationSpec(
             family="anchor", verb="dock.create",
+            cache_backed=True,
             summary="Create a node and promote it immediately into an Anchor Dock.",
             side_effects=("workflowy_mutation",), async_mode="never",
             params_schema={"type":"object","properties":{"topic":{"type":"string"},"description":{"type":"string"},"parent_handle":string_null,"local":{"type":"boolean"},"extra_tags":tags,"target_tab":string_null},"required":["topic","description"],"additionalProperties":False},
@@ -26756,6 +26878,7 @@ def build_anchor_registry() -> OperationRegistry:
         ),
         OperationSpec(
             family="anchor", verb="dock.update",
+            cache_backed=True,
             summary="Update Dock topic, description, or canonical global/local status. Topic renames follow the protected-name rules: supplied trailing #tags or a new/changed leading [ap:] handle are loud errors; existing tags and AP-ID are preserved automatically.",
             side_effects=("workflowy_mutation",), async_mode="never",
             params_schema={"type":"object","properties":{"dock_handle":handle,"topic":{"type":["string","null"],"description":"New Dock topic (ordinary title text only). Trailing #tags are rejected (use tag.add/remove/rename); a new/changed [ap:] handle is rejected (anchor.point.assign_id assigns, anchor.point.remove_id removes). Existing tags and AP-ID are preserved automatically."},"description":string_null,"local":{"type":["boolean","null"]},"target_tab":string_null},"required":["dock_handle"],"additionalProperties":False},
@@ -26767,6 +26890,7 @@ def build_anchor_registry() -> OperationRegistry:
         ),
         OperationSpec(
             family="anchor", verb="dock.promote",
+            cache_backed=True,
             summary="Promote an existing safe node into an Anchor Dock.",
             side_effects=("workflowy_mutation",), async_mode="never",
             params_schema={"type":"object","properties":{"node_handle":handle,"local":{"type":"boolean"},"target_tab":string_null},"required":["node_handle"],"additionalProperties":False},
@@ -26777,6 +26901,7 @@ def build_anchor_registry() -> OperationRegistry:
         ),
         OperationSpec(
             family="anchor", verb="dock.demote",
+            cache_backed=True,
             summary="Remove Dock identity while preserving the node and every descendant.",
             side_effects=("workflowy_mutation",), async_mode="never",
             params_schema={"type":"object","properties":{"dock_handle":handle,"target_tab":string_null},"required":["dock_handle"],"additionalProperties":False},
@@ -26786,6 +26911,7 @@ def build_anchor_registry() -> OperationRegistry:
         ),
         OperationSpec(
             family="anchor", verb="dock.peek",
+            cache_backed=True,
             summary=(
                 "Inspect direct Dock children as a compact inventory; child "
                 "Docks are ⚓ leaf signposts. detail='compact' (default) "
@@ -26803,6 +26929,7 @@ def build_anchor_registry() -> OperationRegistry:
         ),
         OperationSpec(
             family="anchor", verb="dock.render",
+            cache_backed=True,
             summary="Render a Dock fully while stopping at every child Dock.",
             side_effects=("render","modal_push","artifact_write"), async_mode="never",
             params_schema={"type":"object","properties":{"dock_handle":handle,"sort_by":{"type":["string","null"],"enum":["none","created","modified",None]},"sort_direction":{"type":"string","enum":["asc","desc"]},"tail":string_null,"headings_only":{"type":"boolean"},"as_markdown":{"type":"boolean"},"output_file":string_null,"push_to_modal":{"type":"boolean"},"target_tab":string_null},"required":["dock_handle"],"additionalProperties":False},
@@ -26813,6 +26940,7 @@ def build_anchor_registry() -> OperationRegistry:
         ),
         OperationSpec(
             family="anchor", verb="point.capture",
+            cache_backed=True,
             summary="Capture one Anchor Point under any safe Workflowy parent.",
             side_effects=("workflowy_mutation",), async_mode="never",
             params_schema={"type":"object","properties":{"parent_handle":handle,"nodes":{"type":["array","string","null"]},"note_file":string_null,"content":string_null,"name":string_null,"tags":tags,"ap_id":string_null,"target_tab":string_null},"required":["parent_handle"],"additionalProperties":False},
@@ -26824,6 +26952,7 @@ def build_anchor_registry() -> OperationRegistry:
         ),
         OperationSpec(
             family="anchor", verb="point.assign_id",
+            cache_backed=True,
             summary="Assign a collision-checked AP-ID without replacing an existing one. The node's title and trailing tags are preserved automatically; ordinary renames via node.edit preserve an existing AP-ID automatically.",
             side_effects=("workflowy_mutation",), async_mode="never",
             params_schema={"type":"object","properties":{"node_handle":handle,"ap_id":{"type":"string"}},"required":["node_handle"],"additionalProperties":False},
@@ -26835,6 +26964,7 @@ def build_anchor_registry() -> OperationRegistry:
         ),
         OperationSpec(
             family="anchor", verb="point.remove_id",
+            cache_backed=True,
             summary="Remove a node's leading AP-ID while preserving leading decoration, title, trailing tags, and every descendant. Existing citations to the removed AP-ID stop resolving; replacement requires an explicit remove followed by assign.",
             side_effects=("workflowy_mutation",), async_mode="never",
             params_schema={"type":"object","properties":{"node_handle":handle},"required":["node_handle"],"additionalProperties":False},
@@ -26845,6 +26975,7 @@ def build_anchor_registry() -> OperationRegistry:
         ),
         OperationSpec(
             family="anchor", verb="point.resolve",
+            cache_backed=True,
             summary="Resolve an AP-ID to its Workflowy UUID candidate record.",
             side_effects=("pure_read",), async_mode="never",
             params_schema={"type":"object","properties":{"ap_id":{"type":"string"}},"required":["ap_id"],"additionalProperties":False},
@@ -26982,13 +27113,15 @@ def _build_lens_stage0_snapshot_from_config(
     global_never = tuple(operands["global_never_expand"] or ())
 
     if cache_by_id is None:
-        client = get_client()
-        all_nodes = client._get_nodes_export_cache_nodes() or []
-        cache_snapshot: Mapping[str, dict[str, Any]] = {
-            str(node["id"]): node
-            for node in all_nodes
-            if isinstance(node, dict) and node.get("id")
-        }
+        # S03 §8.1: capture the operation's PINNED map exactly once (loud
+        # outside an operation boundary); the map is the immutable view's
+        # own index (read-only by contract, Axiom 5).
+        from .client.api_client_nexus import load_nodes_by_id_from_cache
+        from .coherence.operation_cache import current_operation_cache
+
+        cache_snapshot: Mapping[str, dict[str, Any]] = dict(
+            load_nodes_by_id_from_cache(current_operation_cache())
+        )
     else:
         cache_snapshot = cache_by_id
 
@@ -27679,6 +27812,7 @@ def build_slice_group_registry() -> OperationRegistry:
     registry.register(
         OperationSpec(
             family="slice_group", verb="list",
+            cache_backed=False,
             summary=(
                 "List persisted slice groups with active and policy metadata. "
                 "detail='compact' (default) returns one raw-text nested "
@@ -27699,6 +27833,7 @@ def build_slice_group_registry() -> OperationRegistry:
     registry.register(
         OperationSpec(
             family="slice_group", verb="get",
+            cache_backed=False,
             summary="Get one persisted slice group by canonical group handle.",
             side_effects=("pure_read",), async_mode="never",
             params_schema={"type":"object","properties":{"group_handle":group_handle,"target_tab":string_null},"required":["group_handle"],"additionalProperties":False},
@@ -27711,6 +27846,7 @@ def build_slice_group_registry() -> OperationRegistry:
     registry.register(
         OperationSpec(
             family="slice_group", verb="create",
+            cache_backed=False,
             summary="Create one persisted slice group with normalized base tag prefixes.",
             side_effects=("config_mutation",), async_mode="never",
             params_schema={"type":"object","properties":{"name":{"type":"string"},"root_handle":root_handle,"tags":tags,"description":{"type":"string"},"default_sort_by":sort_by,"default_sort_direction":sort_direction,"make_active":{"type":"boolean"},"target_tab":string_null},"required":["name","root_handle","tags"],"additionalProperties":False},
@@ -27723,6 +27859,7 @@ def build_slice_group_registry() -> OperationRegistry:
     registry.register(
         OperationSpec(
             family="slice_group", verb="update",
+            cache_backed=False,
             summary="Update one persisted slice group resolved separately from its new name.",
             side_effects=("config_mutation",), async_mode="never",
             params_schema={"type":"object","properties":{"group_handle":group_handle,"name":string_null,"description":string_null,"tags":{"type":["string","array","null"],"items":{"type":"string"}},"root_handle":string_null,"default_sort_by":sort_by,"default_sort_direction":sort_direction,"make_active":{"type":"boolean"},"target_tab":string_null},"required":["group_handle"],"additionalProperties":False},
@@ -27735,6 +27872,7 @@ def build_slice_group_registry() -> OperationRegistry:
     registry.register(
         OperationSpec(
             family="slice_group", verb="delete",
+            cache_backed=False,
             summary="Delete slice-group configuration only while preserving every node tag.",
             side_effects=("config_mutation",), async_mode="never",
             params_schema={"type":"object","properties":{"group_handle":group_handle,"target_tab":string_null},"required":["group_handle"],"additionalProperties":False},
@@ -27775,6 +27913,7 @@ def build_slice_group_registry() -> OperationRegistry:
     registry.register(
         OperationSpec(
             family="slice_group", verb="render",
+            cache_backed=True,
             summary="Render any recursive LensSpec without mutating Workflowy or configuration.",
             side_effects=("render","modal_push","artifact_write"), async_mode="never",
             params_schema={"type":"object","properties":dict(common_view_properties),"required":["lens"],"additionalProperties":False},
@@ -27794,6 +27933,7 @@ def build_slice_group_registry() -> OperationRegistry:
     registry.register(
         OperationSpec(
             family="slice_group", verb="sift",
+            cache_backed=True,
             summary="Search only inside a fully projected LensSpec result.",
             side_effects=("render","modal_push","artifact_write"), async_mode="never",
             params_schema={"type":"object","properties":sift_properties,"required":["lens","query"],"additionalProperties":False},
@@ -27807,6 +27947,7 @@ def build_slice_group_registry() -> OperationRegistry:
     registry.register(
         OperationSpec(
             family="slice_group", verb="merge.render",
+            cache_backed=True,
             summary="Render a top-level recursive union, intersection, or ordered-difference recipe without writing tags or configuration.",
             side_effects=("render","modal_push","artifact_write"), async_mode="never",
             params_schema={"type":"object","properties":dict(common_view_properties),"required":["lens"],"additionalProperties":False},
@@ -27829,6 +27970,7 @@ def build_slice_group_registry() -> OperationRegistry:
     registry.register(
         OperationSpec(
             family="slice_group", verb="merge.persist",
+            cache_backed=True,
             summary="Materialize a recursive union, intersection, or ordered-difference recipe into verified Workflowy tags and one persisted slice group.",
             side_effects=("workflowy_mutation","config_mutation","local_state_mutation"), async_mode="optional",
             params_schema={"type":"object","properties":{"lens":{"type":["object","string"],"description":"Top-level recursive LensSpec merge. Operations are union, intersection, and ordered difference (first input minus every later input; result is always a subset of the first input). For a true symmetric difference, compose: difference(union(A,B), intersection(A,B))."},"tag":{"type":"string","description":"Exactly one base target family; optional leading #; no live operation-postfix tail."},"group_name":{"type":["string","null"],"description":"Generated group name; defaults to the normalized base tag."},"group_description":{"type":["string","null"],"description":"Explicit description; when omitted, new groups get a recipe summary and exact reuse preserves the existing description."},"make_active":{"type":"boolean"},"execution":{"type":"string","enum":["sync","async"]},"target_tab":string_null},"required":["lens","tag"],"additionalProperties":False},
@@ -27849,6 +27991,7 @@ def build_slice_group_registry() -> OperationRegistry:
     registry.register(
         OperationSpec(
             family="slice_group", verb="purge.preview",
+            cache_backed=True,
             summary="Preview removal of every stored family belonging to one slice group.",
             side_effects=("pure_read",), async_mode="never",
             params_schema={"type":"object","properties":{"group_handle":group_handle,"target_tab":string_null},"required":["group_handle"],"additionalProperties":False},
@@ -27862,6 +28005,7 @@ def build_slice_group_registry() -> OperationRegistry:
     registry.register(
         OperationSpec(
             family="slice_group", verb="purge.apply",
+            cache_backed=True,
             summary="Apply a fingerprint-gated verified cleanup without deleting group configuration.",
             side_effects=("workflowy_mutation","local_state_mutation"), async_mode="optional",
             params_schema={"type":"object","properties":{"group_handle":group_handle,"fingerprint":{"type":"string"},"force_shared":{"type":"boolean"},"execution":{"type":"string","enum":["sync","async"]},"target_tab":string_null},"required":["group_handle","fingerprint"],"additionalProperties":False},
@@ -28460,6 +28604,7 @@ def build_beacon_registry() -> OperationRegistry:
         OperationSpec(
             family="beacon",
             verb="snippet",
+            cache_backed=True,
             summary="Read live mapped source text by source symbol or mapped-node UUID.",
             side_effects=("pure_read",),
             async_mode="never",
@@ -28491,6 +28636,7 @@ def build_beacon_registry() -> OperationRegistry:
         OperationSpec(
             family="beacon",
             verb="resolve",
+            cache_backed=True,
             summary="Resolve a source-code symbol to mapped Workflowy node candidates.",
             side_effects=("pure_read",),
             async_mode="never",
@@ -28517,6 +28663,7 @@ def build_beacon_registry() -> OperationRegistry:
         OperationSpec(
             family="beacon",
             verb="tags.ensure",
+            cache_backed=True,
             summary="Ensure disk beacon labels through the batch-gated Q3 mutation pipeline.",
             side_effects=("disk_mutation",),
             async_mode="never",
@@ -28542,6 +28689,7 @@ def build_beacon_registry() -> OperationRegistry:
         OperationSpec(
             family="beacon",
             verb="tags.remove",
+            cache_backed=True,
             summary="Remove disk beacon labels, deleting an empty beacon when appropriate.",
             side_effects=("disk_mutation",),
             async_mode="never",
@@ -28566,6 +28714,7 @@ def build_beacon_registry() -> OperationRegistry:
         OperationSpec(
             family="beacon",
             verb="sync_node",
+            cache_backed=True,
             summary="Write one Workflowy node's current live semantic beacon state to disk only.",
             side_effects=("disk_mutation",),
             async_mode="never",
@@ -28597,6 +28746,7 @@ def build_beacon_registry() -> OperationRegistry:
         OperationSpec(
             family="beacon",
             verb="map.refresh",
+            cache_backed=True,
             summary="Launch a high-blast-radius authoritative disk-to-Workflowy Cartographer FILE/FOLDER refresh; never loop or overlap it.",
             side_effects=("workflowy_mutation", "disk_mutation", "local_state_mutation"),
             async_mode="always",
@@ -28776,6 +28926,7 @@ def build_glimpse_registry() -> OperationRegistry:
         OperationSpec(
             family="glimpse",
             verb="run",
+            cache_backed=True,
             summary=(
                 "Render the live DOM, current modal, a known root, or a named "
                 "slice-group scope. A bare root_handle raw dump rooted AT an "
@@ -28909,6 +29060,7 @@ def build_lightning_rod_registry() -> OperationRegistry:
         OperationSpec(
             family="lightning_rod",
             verb="gather",
+            cache_backed=True,
             summary="Gather the tag vocabulary beneath one temporary root scope.",
             side_effects=("pure_read", "modal_push"),
             async_mode="never",
@@ -28948,6 +29100,7 @@ def build_lightning_rod_registry() -> OperationRegistry:
         OperationSpec(
             family="lightning_rod",
             verb="render_tags",
+            cache_backed=True,
             summary="Render a temporary tag-family selection, optionally with full slice postfix policy.",
             side_effects=("render", "modal_push", "artifact_write"),
             async_mode="never",
@@ -28982,6 +29135,7 @@ def build_lightning_rod_registry() -> OperationRegistry:
         OperationSpec(
             family="lightning_rod",
             verb="render_search",
+            cache_backed=True,
             summary="Render a temporary smart-text or regular-expression selection.",
             side_effects=("render", "modal_push", "artifact_write"),
             async_mode="never",
@@ -29022,6 +29176,7 @@ def build_lightning_rod_registry() -> OperationRegistry:
         OperationSpec(
             family="lightning_rod",
             verb="render_symbols",
+            cache_backed=True,
             summary="Render a dynamic tag-free selection of mapped symbols and Workflowy handles.",
             side_effects=("render", "modal_push", "artifact_write"),
             async_mode="never",
@@ -29066,6 +29221,25 @@ _LIGHTNING_ROD_TOOL_DESCRIPTION = (
 
 
 # @beacon[
+#   id=coherence@mcp-operation-boundary,
+#   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,
+#   kind=ast,
+#   comment=S03 §7.1 MCP-side boundary factory (twin of _ws_cache_boundary): injected into dispatch_operation by every family front; wraps only the handler invocation of cache_backed specs. Cache-free operations never touch it.,
+# ]
+def _mcp_operation_boundary(canonical_name: str):
+    """S03 §7.1: the ONE journal-adoption boundary per cache-backed public op.
+
+    Injected into :func:`dispatch_operation` by every family front; the
+    dispatch kernel wraps only the handler invocation of a ``cache_backed``
+    spec in it.  Cache-free operations never touch this factory.
+    """
+
+    from .coherence.operation_cache import cache_operation_boundary
+
+    return cache_operation_boundary(get_client(), canonical_name)
+
+
+# @beacon[
 #   id=mcp-api@glimpse-family-tool,
 #   role=glimpse_family_tool(verb, params),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--glimpse-extension,
@@ -29079,7 +29253,11 @@ async def glimpse_family_tool(
 
     route = "run" if verb is None or (isinstance(verb, str) and not verb.strip()) else verb
     return await dispatch_operation(
-        GLIMPSE_REGISTRY, route, params, error_logger=log_event
+        GLIMPSE_REGISTRY,
+        route,
+        params,
+        error_logger=log_event,
+        operation_boundary=_mcp_operation_boundary,
     )
 
 
@@ -29096,7 +29274,11 @@ async def lightning_rod_family_tool(
     """Dispatch render-only Lightning Rod; unregistered until S10."""
 
     result = await dispatch_operation(
-        LIGHTNING_ROD_REGISTRY, verb, params, error_logger=log_event
+        LIGHTNING_ROD_REGISTRY,
+        verb,
+        params,
+        error_logger=log_event,
+        operation_boundary=_mcp_operation_boundary,
     )
     if not isinstance(result, dict) or result.get("success") is not False:
         return result
@@ -29189,7 +29371,11 @@ async def slice_group(verb: str, params: dict | str | None = None):  # type: ign
     """Dispatch one progressively-disclosed public slice-group operation."""
 
     return await dispatch_operation(
-        SLICE_GROUP_REGISTRY, verb, params, error_logger=log_event
+        SLICE_GROUP_REGISTRY,
+        verb,
+        params,
+        error_logger=log_event,
+        operation_boundary=_mcp_operation_boundary,
     )
 
 
@@ -29198,7 +29384,11 @@ async def node(verb: str, params: dict | str | None = None):  # type: ignore[no-
     """Dispatch one progressively-disclosed public node operation."""
 
     return await dispatch_operation(
-        NODE_REGISTRY, verb, params, error_logger=log_event
+        NODE_REGISTRY,
+        verb,
+        params,
+        error_logger=log_event,
+        operation_boundary=_mcp_operation_boundary,
     )
 
 
@@ -29207,7 +29397,11 @@ async def tag(verb: str, params: dict | str | None = None):  # type: ignore[no-u
     """Dispatch one progressively-disclosed public tag operation."""
 
     return await dispatch_operation(
-        TAG_REGISTRY, verb, params, error_logger=log_event
+        TAG_REGISTRY,
+        verb,
+        params,
+        error_logger=log_event,
+        operation_boundary=_mcp_operation_boundary,
     )
 
 
@@ -29216,7 +29410,11 @@ async def anchor(verb: str, params: dict | str | None = None):  # type: ignore[n
     """Dispatch one progressively-disclosed public Anchor Dock/Point operation."""
 
     return await dispatch_operation(
-        ANCHOR_REGISTRY, verb, params, error_logger=log_event
+        ANCHOR_REGISTRY,
+        verb,
+        params,
+        error_logger=log_event,
+        operation_boundary=_mcp_operation_boundary,
     )
 
 
@@ -29225,7 +29423,11 @@ async def beacon(verb: str, params: dict | str | None = None):  # type: ignore[n
     """Dispatch one progressively-disclosed public Cartographer Beacon operation."""
 
     return await dispatch_operation(
-        BEACON_REGISTRY, verb, params, error_logger=log_event
+        BEACON_REGISTRY,
+        verb,
+        params,
+        error_logger=log_event,
+        operation_boundary=_mcp_operation_boundary,
     )
 
 

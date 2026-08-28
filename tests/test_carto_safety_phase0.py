@@ -250,6 +250,11 @@ def _install_handler_fakes(monkeypatch, client):
         launches.append({"root_uuid": root_uuid, "mode": mode, **kwargs})
         return {"success": True, "job_id": "JOB", "mode": mode, "root_uuid": root_uuid}
 
+    # S03-B: the F12 WS fronts wrap handlers in a cache_operation_boundary;
+    # install the boundary surface on the double (seeded with its own nodes).
+    from coherence_harness import make_boundary_capable
+
+    make_boundary_capable(client, nodes=client._get_nodes_export_cache_nodes())
     monkeypatch.setattr(server, "_start_carto_refresh_job", launch)
     monkeypatch.setattr(server, "get_client", lambda: client)
     return launches

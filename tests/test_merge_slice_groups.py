@@ -752,6 +752,14 @@ def _mk(nid, name, parent_id=None, note=None, completed=False, priority=0):
 class _FakeClient:
     def __init__(self, nodes):
         self.nodes = nodes
+        # S03-B: the merge_slice_groups WS front wraps the handler in a
+        # cache_operation_boundary; install the boundary surface.  The pinned
+        # view is a frozen copy of the initial nodes; the live ``self.nodes``
+        # list (below) remains the accessor's product so the orchestrator's
+        # post-mutation verification observes the simulated eager patches.
+        from coherence_harness import make_boundary_capable
+
+        make_boundary_capable(self, nodes=nodes)
 
     def _get_nodes_export_cache_nodes(self):
         return self.nodes
@@ -1347,6 +1355,18 @@ class TestWireHandlerDispatch:
 
         monkeypatch.setattr(_server, "_read_slice_group_config_nested", _fake_nested)
         monkeypatch.setattr(_server, "_merge_slice_groups", _fake_merge)
+
+        # S03-B: the merge_slice_groups WS front wraps the handler in a
+        # cache_operation_boundary; install a boundary-capable client double.
+        from types import SimpleNamespace
+
+        from coherence_harness import make_boundary_capable
+
+        monkeypatch.setattr(
+            _server,
+            "get_client",
+            lambda: make_boundary_capable(SimpleNamespace(), nodes=[]),
+        )
 
         ws = _WS()
         asyncio.run(_server._handle_merge_slice_groups({

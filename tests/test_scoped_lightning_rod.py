@@ -263,7 +263,16 @@ def _ensure_client(srv):
     if getattr(srv, "_client", None) is None:
         from workflowy_mcp.client.api_client_nexus import WorkFlowyClientNexus
         from workflowy_mcp.models.config import APIConfiguration
+
         srv._client = WorkFlowyClientNexus(APIConfiguration(api_key="test-dummy-key"))
+    # S03-B: the WS front wraps the handler in a cache_operation_boundary;
+    # install the boundary surface (populated publisher + no-I/O adoption)
+    # on the shared client.  Idempotent across tests.
+    from coherence_harness import make_boundary_capable
+
+    if not getattr(srv._client, "_s03b_boundary_double", False):
+        make_boundary_capable(srv._client)
+        srv._client._s03b_boundary_double = True
     return srv._client
 
 

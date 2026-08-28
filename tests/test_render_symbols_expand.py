@@ -128,7 +128,9 @@ def _make_client():
         return {"candidates": []}
 
     c.read_uuid_from_symbol = _ruf
-    return c
+    from coherence_harness import make_boundary_capable
+
+    return make_boundary_capable(c, nodes=_CACHE_NODES)
 
 
 def _patch_client(monkeypatch):

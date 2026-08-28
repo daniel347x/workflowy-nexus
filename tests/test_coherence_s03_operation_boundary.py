@@ -113,8 +113,185 @@ def _rename_transform(node_id: str, new_name: str):
 
 
 # ---------------------------------------------------------------------------
-# Seal item 8 — never turn the sentinel into an empty-vault snapshot
+# S03-B1 — welded view+dirty capture (B1.1) and owner-bound snapshots (B1.2)
 # ---------------------------------------------------------------------------
+
+
+@async_test
+async def test_boundary_welds_view_and_dirty_atomically(tmp_path, monkeypatch):
+    """B1.1: the pinned snapshot carries the dirty bookkeeping welded to the
+    SAME local transition as its view — never a half-transitioned pair."""
+    client, _paths = _make_lineage_client(tmp_path, monkeypatch)
+    client._mark_nodes_export_dirty(["A", "Z"])
+    async with cache_operation_boundary(client, "op") as snapshot:
+        assert snapshot.dirty_ids == frozenset({"A", "Z"})
+        assert snapshot.view.nodes_by_id["A"]["name"] == "alpha"
+
+
+@async_test
+async def test_cow_advance_rewelds_dirty_on_success(tmp_path, monkeypatch):
+    """B1.1 + §6.3: a successful COW publication advances the task snapshot
+    with BOTH the new content and the post-commit dirty state."""
+    client, _paths = _make_lineage_client(tmp_path, monkeypatch)
+    client._mark_nodes_export_dirty(["A"])
+    async with cache_operation_boundary(client, "op") as snapshot:
+        assert snapshot.dirty_ids == frozenset({"A"})
+        client.publish_local_cache_view(
+            _rename_transform("A", "alpha-renamed"),
+            reason="test rename",
+            commit=lambda: client._nodes_export_dirty_ids.discard("A"),
+        )
+        advanced = current_operation_cache()
+        assert advanced.view.nodes_by_id["A"]["name"] == "alpha-renamed"
+        # The dirty discard committed atomically with the swap is welded in.
+        assert advanced.dirty_ids == frozenset()
+        assert advanced.operation_id == snapshot.operation_id
+        assert advanced.view.adopted_sequence == snapshot.view.adopted_sequence
+
+
+@async_test
+async def test_nested_boundary_reuses_only_same_authority(tmp_path, monkeypatch):
+    """B1.2: a nested boundary naming a DIFFERENT client never borrows the
+    outer snapshot's generation — it captures its own authority's view, and
+    the outer snapshot is restored on exit."""
+    client_a, _paths_a = _make_lineage_client(tmp_path / "a", monkeypatch)
+    client_b, _paths_b = _make_lineage_client(tmp_path / "b", monkeypatch)
+    async with cache_operation_boundary(client_a, "outer") as outer:
+        async with cache_operation_boundary(client_b, "inner") as inner:
+            assert inner is not outer
+            assert inner.owner is not outer.owner
+            assert inner.owner is client_b._cache_view_publisher
+            assert current_operation_cache() is inner
+        # Outer snapshot restored after the nested boundary exits.
+        assert current_operation_cache() is outer
+
+
+@async_test
+async def test_nested_boundary_same_authority_reuses_snapshot(tmp_path, monkeypatch):
+    client, _paths = _make_lineage_client(tmp_path, monkeypatch)
+    adoption_calls = {"count": 0}
+    original = client._adopt_coherence_head
+
+    async def counting(**kwargs):
+        adoption_calls["count"] += 1
+        return await original(**kwargs)
+
+    client._adopt_coherence_head = counting
+    async with cache_operation_boundary(client, "outer") as outer:
+        async with cache_operation_boundary(client, "inner") as inner:
+            assert inner is outer
+    assert adoption_calls["count"] == 1
+
+
+@async_test
+async def test_accessor_rejects_foreign_owner_snapshot(tmp_path, monkeypatch):
+    """B1.2 (accessor side): a snapshot pinned by authority A is never served
+    to client B's accessor — the owner check fails loudly."""
+    from workflowy_mcp.coherence.errors import CacheViewError
+
+    client_a, _paths_a = _make_lineage_client(tmp_path / "a", monkeypatch)
+    client_b, _paths_b = _make_lineage_client(tmp_path / "b", monkeypatch)
+    async with cache_operation_boundary(client_a, "outer"):
+        assert client_a._get_nodes_export_cache_nodes()  # same authority: fine
+        with pytest.raises(CacheViewError, match="no operation cache snapshot"):
+            client_b._get_nodes_export_cache_nodes()
+
+
+@async_test
+async def test_cache_free_operation_performs_zero_boundary_work(tmp_path, monkeypatch):
+    """§7.2: a cache-free public operation (cache_backed=False) never invokes
+    the boundary factory — zero coherence work."""
+    from workflowy_mcp import server
+    from workflowy_mcp.mcp_api_registry import dispatch_operation
+
+    calls: list[str] = []
+
+    def counting_boundary(canonical_name: str):
+        calls.append(canonical_name)
+        return cache_operation_boundary(getattr(server, "_client", None), canonical_name)
+
+    result = await dispatch_operation(
+        server.SYSTEM_REGISTRY,
+        "ping",
+        {},
+        error_logger=None,
+        operation_boundary=counting_boundary,
+    )
+    assert result.get("ok") is True
+    assert calls == []
+
+
+@async_test
+async def test_dispatch_hook_wraps_only_cache_backed_invocation(tmp_path, monkeypatch):
+    """§7.1: the dispatch funnel runs a cache_backed handler's INVOCATION
+    inside the boundary — and never wraps describe/unknown/invalid paths."""
+    from workflowy_mcp.mcp_api_registry import (
+        OperationRegistry,
+        OperationSpec,
+        dispatch_operation,
+    )
+
+    client, _paths = _make_lineage_client(tmp_path, monkeypatch)
+    seen: dict[str, object] = {}
+
+    async def handler(_params):
+        snapshot = current_operation_cache(required=False)
+        seen["snapshot_active"] = snapshot is not None
+        seen["label"] = snapshot.label if snapshot else None
+        return {"ok": True}
+
+    registry = OperationRegistry("demo", "demo family")
+    registry.register(
+        OperationSpec(
+            family="demo",
+            verb="run",
+            summary="Run the demo operation.",
+            side_effects=("pure_read",),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            },
+            returns={"type": "object"},
+            examples=(),
+            related=(),
+            handler=handler,
+            cache_backed=True,
+        )
+    )
+    boundary_calls: list[str] = []
+
+    def factory(canonical_name: str):
+        boundary_calls.append(canonical_name)
+        return cache_operation_boundary(client, canonical_name)
+
+    result = await dispatch_operation(
+        registry, "run", {}, operation_boundary=factory
+    )
+    assert result == {"ok": True}
+    assert seen == {"snapshot_active": True, "label": "demo.run"}
+    assert boundary_calls == ["demo.run"]
+
+    # describe: no adoption.
+    await dispatch_operation(registry, "describe", {}, operation_boundary=factory)
+    # unknown verb: no adoption.
+    await dispatch_operation(registry, "nope", {}, operation_boundary=factory)
+    assert boundary_calls == ["demo.run"]
+
+
+@async_test
+async def test_pin_worker_operation_cache_pins_without_reset(tmp_path, monkeypatch):
+    """Gate (c): the worker-scope pin establishes a persistent snapshot (the
+    process IS the operation — no nested reset)."""
+    from workflowy_mcp.coherence.operation_cache import pin_worker_operation_cache
+
+    client, _paths = _make_lineage_client(tmp_path, monkeypatch)
+    pinned = await pin_worker_operation_cache(client, "worker:test")
+    assert current_operation_cache() is pinned
+    assert pinned.label == "worker:test"
+    # The accessor serves the pinned generation synchronously.
+    assert client._get_nodes_export_cache_nodes()
 
 
 @async_test

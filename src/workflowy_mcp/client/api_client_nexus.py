@@ -5,6 +5,7 @@ import sys
 import os
 import re
 import hashlib
+from collections.abc import Mapping
 from typing import Any, Callable, Literal
 from datetime import datetime
 from pathlib import Path
@@ -1557,20 +1558,40 @@ def _resolve_uuid_with_prefix_fallback(
 #   kind=ast,
 #   comment=SHARED /nodes-export cache-map builder. The ONE place that turns the in-memory /nodes-export snapshot into a {uuid: node} dict, replacing the three hand-rolled idioms scattered across callers (export_nodes_impl(use_cache,no-refresh) / self.export_nodes(use_cache=True) / _get_nodes_export_cache_nodes() each followed by its own dict-comprehension). Built on the strict synchronous cache-only accessor client._get_nodes_export_cache_nodes() -- NO API call, NO refresh, cache-only (matches Dan's explicit-refresh-only discipline). For the whole-vault load these three idioms are equivalent (the cache is already dewhitened when populated and export_nodes_impl returns _nodes_export_cache verbatim on a use_cache hit; the only surface difference was RuntimeError vs NetworkError on a missing cache). Raises on a missing/malformed cache -- callers keep their own try/except framing (tag path swallows to {}, root_uuid returns a structured error, anchors let it raise). Pure/read-only.
 # ]
-def load_nodes_by_id_from_cache(client: Any) -> dict[str, dict[str, Any]]:
-    """Build the ``{uuid: node}`` map from the in-memory /nodes-export cache.
+def load_nodes_by_id_from_cache(source: Any) -> dict[str, dict[str, Any]]:
+    """Build/return the ``{uuid: node}`` map for one pinned cache generation.
 
-    The single canonical cache-map builder for handle resolution. Uses the
-    strict, synchronous, cache-only accessor ``client._get_nodes_export_cache
-    _nodes()`` -- no API call, no refresh (Dan's explicit-refresh-only rule).
+    The single canonical cache-map builder for handle resolution.  S03 §8.1:
+    accepts the operation's ALREADY-CAPTURED structures and never
+    independently reacquires when the caller owns a map:
+
+    * :class:`coherence.operation_cache.OperationCacheSnapshot` — its exact
+      ``nodes_by_id`` (zero reacquisition, one generation);
+    * :class:`coherence.cache_view.CacheView` — its exact ``nodes_by_id``;
+    * a plain ``{uuid: node}`` mapping — returned as-is (caller-owned);
+    * otherwise a client — builds the map via the strict synchronous
+      accessor ``client._get_nodes_export_cache_nodes()``, which reads the
+      task-local operation snapshot or fails LOUDLY outside an operation
+      boundary (S03-B loud-boundary tightening): no API call, no refresh,
+      no publisher-live fallback.
 
     Raises whatever the accessor raises on a missing/malformed cache
     (``RuntimeError``); callers wrap this in their own try/except and apply
-    their own miss-policy. Never mutates.
+    their own miss-policy.  Never mutates; returned maps are the immutable
+    view's own structures — read-only by contract (Axiom 5).
     """
+    from ..coherence.cache_view import CacheView
+    from ..coherence.operation_cache import OperationCacheSnapshot
+
+    if isinstance(source, OperationCacheSnapshot):
+        return source.nodes_by_id  # type: ignore[return-value]
+    if isinstance(source, CacheView):
+        return source.nodes_by_id
+    if isinstance(source, Mapping):
+        return source  # type: ignore[return-value]
     return {
         str(n.get("id")): n
-        for n in (client._get_nodes_export_cache_nodes() or [])
+        for n in (source._get_nodes_export_cache_nodes() or [])
         if isinstance(n, dict) and n.get("id")
     }
 

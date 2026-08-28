@@ -75,9 +75,11 @@ class _WS:
 
 
 def _client(cache):
+    from coherence_harness import make_boundary_capable
+
     c = object.__new__(server.WorkFlowyClient)
     c._get_nodes_export_cache_nodes = lambda: list(cache.values())
-    return c
+    return make_boundary_capable(c, nodes=list(cache.values()))
 
 
 def _spec(*, lens=None, query=None, root_uuid="stale-derived-root", focus=None, headings_only=False):

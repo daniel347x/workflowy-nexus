@@ -1,134 +1,127 @@
 {
   "manifest": "S06 post-cleanup S03-B cache-consumer inventory (generated post-S06)",
-  "baseline_commit": "adf58e0",
+  "baseline_commit": "06cd024",
   "consumer_idiom_sites": {
     "_get_nodes_export_cache_nodes(": {
       "src/workflowy_mcp/markdown_generate_pipeline.py": [
         509
       ],
       "src/workflowy_mcp/server.py": [
-        2370,
-        2669,
-        3402,
-        3767,
-        3914,
-        4006,
-        4779,
-        5048,
-        5049,
-        6014,
-        7405,
-        7585,
-        10755,
-        14613,
-        15285,
-        15742,
-        16420,
-        16828,
-        17386,
-        17866,
-        18355,
-        19093,
-        19191,
-        20417,
-        21010,
-        24201,
-        25189,
-        26986
+        2407,
+        2707,
+        3444,
+        3809,
+        3957,
+        4049,
+        4826,
+        5096,
+        5097,
+        6063,
+        7454,
+        7635,
+        10833,
+        14707,
+        15379,
+        15836,
+        16515,
+        16923,
+        17482,
+        17962,
+        18451,
+        19189,
+        19287,
+        20514,
+        21107
       ],
       "src/workflowy_mcp/weave_worker.py": [
         253
       ],
       "src/workflowy_mcp/client/api_client_core.py": [
-        1786
+        1820
       ],
       "src/workflowy_mcp/client/api_client_nexus.py": [
-        1558,
+        1559,
         1573,
-        6928
+        1594,
+        6949
+      ]
+    },
+    "load_nodes_by_id_from_cache(": {
+      "src/workflowy_mcp/server.py": [
+        24318,
+        25314,
+        27123
+      ],
+      "src/workflowy_mcp/client/api_client_nexus.py": [
+        1561,
+        1664,
+        2349,
+        2450,
+        12256,
+        12322
       ]
     },
     "_publish_lineage_view(": {
       "src/workflowy_mcp/server.py": [
-        9331
-      ],
-      "src/workflowy_mcp/weave_worker.py": [
-        484
+        9409
       ],
       "src/workflowy_mcp/client/api_client_core.py": [
         462,
-        727,
-        2078,
-        2286
+        761,
+        2123,
+        2331
       ]
     },
     "export_nodes_impl(": {
       "src/workflowy_mcp/client/api_client_core.py": [
-        1799,
-        2106
+        1835,
+        2151
       ],
       "src/workflowy_mcp/client/api_client_etch.py": [
         183,
         1055,
-        1272
+        1342
       ],
       "src/workflowy_mcp/client/api_client_nexus.py": [
-        1558,
-        10142,
-        10438,
-        11257,
-        12542,
-        12596,
-        13297,
-        13532,
-        13679,
-        13721,
-        13746,
-        13902,
-        13914
+        1559,
+        10163,
+        10459,
+        11278,
+        12563,
+        12617,
+        13318,
+        13553,
+        13700,
+        13742,
+        13767,
+        13923,
+        13935
       ]
     },
     "._nodes_export_cache": {
       "src/workflowy_mcp/client/api_client_core.py": [
         386,
-        1833,
-        1891,
-        2492,
-        2654,
-        3417,
-        3440,
-        3539,
-        3628,
-        3732
+        594,
+        595
       ],
       "src/workflowy_mcp/client/api_client_etch.py": [
-        1080,
-        1088,
-        1092
+        1103,
+        1112,
+        1162
       ]
     },
     "publish_local_cache_view(": {
       "src/workflowy_mcp/client/api_client_core.py": [
-        567,
-        1863,
-        1921,
-        2136,
-        2172,
-        2220,
-        2246
+        600,
+        1908,
+        1966,
+        2181,
+        2217,
+        2265,
+        2291
       ],
       "src/workflowy_mcp/coherence/operation_cache.py": [
-        185
-      ]
-    },
-    "load_nodes_by_id_from_cache(": {
-      "src/workflowy_mcp/client/api_client_nexus.py": [
-        1560,
-        1643,
-        2328,
-        2429,
-        12235,
-        12301
+        257
       ]
     }
   },

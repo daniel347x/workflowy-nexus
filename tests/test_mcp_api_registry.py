@@ -38,6 +38,9 @@ def _spec(**overrides):
         "examples": (),
         "related": (),
         "handler": _echo,
+        # S03 §7.2: the demo spec defaults to cache-free; tests that exercise
+        # the dispatch boundary hook pass cache_backed=True explicitly.
+        "cache_backed": False,
     }
     values.update(overrides)
     return OperationSpec(**values)

@@ -73,6 +73,7 @@ from .operation_cache import (
     capture_operation_cache,
     create_isolated_context_task,
     current_operation_cache,
+    pin_worker_operation_cache,
     publish_local_cache_view,
 )
 from .paths import (
@@ -221,6 +222,7 @@ __all__ = [
     "new_snapshot_candidate_path",
     "new_transaction_id",
     "parse_journal_record_filename",
+    "pin_worker_operation_cache",
     "publish_epoch",
     "publish_local_cache_view",
     "read_external_dirt",

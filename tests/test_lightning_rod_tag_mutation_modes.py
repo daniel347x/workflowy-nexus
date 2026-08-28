@@ -306,6 +306,11 @@ class _TagMutationClient:
         self.noop_ops = set(noop_ops)
         self.resolve_calls = []  # (candidate, kwargs)
         self.tag_calls = []      # (verb, uuid, payload)
+        # S03-B: the mutate_node_tags WS front wraps the handler in a
+        # cache_operation_boundary; install the boundary surface.
+        from coherence_harness import make_boundary_capable
+
+        make_boundary_capable(self, nodes=[])
 
     @staticmethod
     def _canon(tags):
@@ -613,7 +618,19 @@ def test_wire_handler_invalid_frame_replies_error(monkeypatch):
     assert client.tag_calls == []
 
 
-def test_wire_handler_drops_frames_without_request_id():
+def test_wire_handler_drops_frames_without_request_id(monkeypatch):
+    # S03-B: the WS front wraps the handler in a cache_operation_boundary;
+    # install a boundary-capable client double (the frame drop itself needs
+    # no cache).
+    from types import SimpleNamespace
+
+    from coherence_harness import make_boundary_capable
+
+    monkeypatch.setattr(
+        srv,
+        "get_client",
+        lambda: make_boundary_capable(SimpleNamespace(), nodes=[]),
+    )
     ws = _FakeWebSocket()
     asyncio.run(srv._handle_mutate_node_tags({
         "action": "mutate_node_tags",

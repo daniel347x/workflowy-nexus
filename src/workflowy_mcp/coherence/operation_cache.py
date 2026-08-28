@@ -50,6 +50,19 @@ class OperationCacheSnapshot:
 
     ``nodes_export`` and ``nodes_by_id`` are the EXACT structures owned by
     ``view`` — never reacquired independently.
+
+    S03-B1 additions:
+
+    - ``dirty_ids`` (B1.1): the legacy dirty-ID set captured ATOMICALLY with
+      ``view`` under one publisher-synchronized read, so consumers never
+      observe content/dirty bookkeeping half-transitioned.  Empty for
+      coherence-internal/test publishers with no dirty bookkeeping.
+    - ``owner`` (B1.2): the originating cache authority identity (the
+      client's ``CacheViewPublisher`` when one exists, else the client).
+      A nested boundary reuses this snapshot ONLY when its own authority
+      is the same object — a cross-client nested call captures a fresh
+      snapshot for its own authority instead of borrowing a foreign
+      generation.
     """
 
     operation_id: str
@@ -57,6 +70,8 @@ class OperationCacheSnapshot:
     view: CacheView
     nodes_export: Mapping[str, Any]
     nodes_by_id: Mapping[str, Mapping[str, Any]]
+    dirty_ids: frozenset = frozenset()
+    owner: Any = None
 
 
 _OPERATION_CACHE_SNAPSHOT: contextvars.ContextVar[OperationCacheSnapshot | None] = (
@@ -81,8 +96,22 @@ def current_operation_cache(*, required: bool = True) -> OperationCacheSnapshot 
     return snapshot
 
 
+def _authority_identity(client: Any) -> Any:
+    """The cache-authority identity for a client (B1.2).
+
+    The client's ``CacheViewPublisher`` when one exists (two handles to the
+    same publisher are the same authority), else the client object itself.
+    """
+
+    publisher = getattr(client, "_cache_view_publisher", None)
+    return publisher if publisher is not None else client
+
+
 def _snapshot_for_view(
-    snapshot: OperationCacheSnapshot, view: CacheView
+    snapshot: OperationCacheSnapshot,
+    view: CacheView,
+    *,
+    dirty_ids: frozenset | None = None,
 ) -> OperationCacheSnapshot:
     return OperationCacheSnapshot(
         operation_id=snapshot.operation_id,
@@ -90,6 +119,8 @@ def _snapshot_for_view(
         view=view,
         nodes_export=view.nodes_export,
         nodes_by_id=view.nodes_by_id,
+        dirty_ids=snapshot.dirty_ids if dirty_ids is None else dirty_ids,
+        owner=snapshot.owner,
     )
 
 
@@ -113,12 +144,27 @@ async def capture_operation_cache(
             "run an explicit cache refresh (system.cache.refresh) before "
             "cache-backed operations",
         )
+    # B1.1: weld the pinned view to the legacy dirty-ID bookkeeping under
+    # ONE publisher-synchronized read when the client provides the hook.
+    # The welded view is the publisher's CURRENT at capture time — never
+    # older than the adoption result (the publisher is monotonic), possibly
+    # a newer same-generation local COW successor, which is the correct
+    # cumulative local state for this operation to pin.
+    dirty_ids: frozenset = frozenset()
+    welded = getattr(client, "_capture_view_and_dirty", None)
+    if callable(welded):
+        welded_view, welded_dirty = welded()
+        if not is_unpopulated_view(welded_view):
+            view = welded_view
+            dirty_ids = frozenset(welded_dirty)
     return OperationCacheSnapshot(
         operation_id=secrets.token_hex(8),
         label=label,
         view=view,
         nodes_export=view.nodes_export,
         nodes_by_id=view.nodes_by_id,
+        dirty_ids=dirty_ids,
+        owner=_authority_identity(client),
     )
 
 
@@ -141,7 +187,11 @@ async def cache_operation_boundary(
     """
 
     existing = _OPERATION_CACHE_SNAPSHOT.get()
-    if existing is not None:
+    if existing is not None and existing.owner is _authority_identity(client):
+        # B1.2: nested reuse ONLY within the same cache authority.  A nested
+        # boundary naming a DIFFERENT client captures a fresh snapshot for
+        # its own authority (shadowing the outer one until reset) instead of
+        # borrowing a foreign generation.
         yield existing
         return
     snapshot = await capture_operation_cache(client, label, cancel_check=cancel_check)
@@ -171,6 +221,28 @@ def create_isolated_context_task(coro: Any, *, name: str | None = None) -> async
     return ctx.run(asyncio.create_task, coro, **kwargs)
 
 
+# @beacon[
+#   id=coherence@pin-worker-operation-cache,
+#   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,
+#   kind=ast,
+#   comment=S03-B Gate (c) worker-scope pin (§7.1 bullet 3): capture + pin the operation snapshot for a process-lifetime worker/job scope (detached CARTO/MARKDOWN workers) where the process IS the operation and no nested reset exists; interactive/async operations use cache_operation_boundary (automatic reset) instead.,
+# ]
+async def pin_worker_operation_cache(
+    client: Any, label: str, *, cancel_check: Any = None
+) -> OperationCacheSnapshot:
+    """Capture + pin the operation snapshot for a top-level worker/job scope.
+
+    S03 §7.1 (worker-job bullet): a detached worker's process IS the
+    operation — it pins ONE snapshot at bootstrap and never resets (there is
+    no nested scope to unwind; process teardown is the reset).  Interactive
+    and async operations must use :func:`cache_operation_boundary` instead.
+    """
+
+    snapshot = await capture_operation_cache(client, label, cancel_check=cancel_check)
+    _OPERATION_CACHE_SNAPSHOT.set(snapshot)
+    return snapshot
+
+
 # ---------------------------------------------------------------------------
 # Transition COW bridge (§6.2) + read-your-writes overlay (§6.3)
 # ---------------------------------------------------------------------------
@@ -189,6 +261,7 @@ def publish_local_cache_view(
     expected_view: CacheView | None = None,
     reason: str,
     commit: Callable[[], None] | None = None,
+    snapshot_dirty_ids: Callable[[], frozenset] | None = None,
     max_attempts: int = 4,
 ) -> CacheView:
     """Run one legacy eager-cache transform copy-on-write and publish it.
@@ -243,7 +316,10 @@ def publish_local_cache_view(
         except CacheViewError as exc:
             last_error = exc
             continue
-        _advance_task_snapshot(published)
+        _advance_task_snapshot(
+            published,
+            dirty_ids=snapshot_dirty_ids() if snapshot_dirty_ids is not None else None,
+        )
         return published
     raise CacheViewError(
         f"publish_local_cache_view: publication raced {max_attempts} times "
@@ -251,7 +327,9 @@ def publish_local_cache_view(
     ) from last_error
 
 
-def _advance_task_snapshot(published: CacheView) -> None:
+def _advance_task_snapshot(
+    published: CacheView, *, dirty_ids: frozenset | None = None
+) -> None:
     """§6.3 / W1: advance the PUBLISHING task's snapshot to its own write.
 
     Fires only when the active snapshot shares the successor's (epoch,
@@ -277,4 +355,6 @@ def _advance_task_snapshot(published: CacheView) -> None:
         snapshot.view.epoch_id == published.epoch_id
         and snapshot.view.adopted_sequence == published.adopted_sequence
     ):
-        _OPERATION_CACHE_SNAPSHOT.set(_snapshot_for_view(snapshot, published))
+        _OPERATION_CACHE_SNAPSHOT.set(
+            _snapshot_for_view(snapshot, published, dirty_ids=dirty_ids)
+        )

@@ -564,6 +564,39 @@ class WorkFlowyClientCore:
             "_publish_lineage_view: publication raced beyond 4 attempts"
         ) from last_error
 
+    # @beacon[
+    #   id=coherence@client-capture-view-and-dirty,
+    #   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,
+    #   kind=ast,
+    #   comment=S03-B B1.1 welded view+dirty READ capture: ONE publisher-synchronized section returns (current view, frozenset(dirty_ids)) so an operation boundary never pins half-transitioned content/bookkeeping; legacy dirt retires in S16.,
+    # ]
+    def _capture_view_and_dirty(self) -> tuple[CacheView, frozenset]:
+        """B1.1: ONE welded (current view, dirty-ID snapshot) read.
+
+        Both halves are captured inside a SINGLE publisher-synchronized
+        section, so an operation boundary never pins a view whose dirty-ID
+        bookkeeping belongs to a different local transition (a reader must
+        never observe content/dirty half-transitioned, §6.2).  The dirty
+        set is copied out as an immutable frozenset; legacy dirt itself
+        retires in S16.
+        """
+
+        def _read(current: CacheView) -> tuple[CacheView, frozenset]:
+            return current, frozenset(self._nodes_export_dirty_ids)
+
+        return self._cache_view_publisher.synchronized(_read)
+
+    def _cache_populated(self) -> bool:
+        """True iff the publisher's current view holds a populated cache.
+
+        The single sanctioned cache-presence check for client-internal
+        legacy eager-patch guards (H2-b/d adapter territory) — replaces the
+        pre-S03 ``self._nodes_export_cache is (not) None`` property reads so
+        no ``._nodes_export_cache`` reads survive outside the property.
+        """
+
+        return not is_unpopulated_view(self._cache_view_publisher.capture())
+
     def publish_local_cache_view(
         self,
         transform: Any,
@@ -593,6 +626,7 @@ class WorkFlowyClientCore:
             expected_view=expected_view,
             reason=reason,
             commit=commit,
+            snapshot_dirty_ids=lambda: frozenset(self._nodes_export_dirty_ids),
         )
 
     async def _adopt_coherence_head(self, *, cancel_check: Any = None) -> Any:
@@ -1789,10 +1823,12 @@ class WorkFlowyClientCore:
         S03 §6.4: a synchronous accessor over an already-captured
         operation/current view — it NEVER reads the manifest, adopts, or
         refreshes.  With no explicit ``view``, the task-local operation
-        snapshot (when one is active) wins; otherwise the publisher's
-        current view is used (the compatibility adapter until the S03-B
-        loud-boundary tightening).  The returned list is the immutable
-        view's own: read-only by contract (Axiom 5).
+        snapshot is used; with NO operation boundary active this is a LOUD
+        ``CacheViewError`` (S03-B loud-boundary tightening): a cache
+        consumer outside an operation boundary is a migration bug, and the
+        S03-A publisher-current compatibility fallback is retired.  The
+        returned list is the immutable view's own: read-only by contract
+        (Axiom 5).
 
         These helpers are intentionally strict: if the cache is missing or
         malformed, callers should fall back to marking regions dirty and let
@@ -1802,10 +1838,19 @@ class WorkFlowyClientCore:
             from ..coherence.operation_cache import current_operation_cache
 
             snapshot = current_operation_cache(required=False)
-            if snapshot is not None:
+            if snapshot is not None and snapshot.owner is (
+                getattr(self, "_cache_view_publisher", None) or self
+            ):
                 view = snapshot.view
             else:
-                view = self._cache_view_publisher.capture()
+                from ..coherence.errors import CacheViewError
+
+                raise CacheViewError(
+                    "_get_nodes_export_cache_nodes: no operation cache "
+                    "snapshot is active in this task (cache-backed code must "
+                    "run inside a cache_operation_boundary; pass an explicit "
+                    "view= for sanctioned bootstrap/coherence internals)"
+                )
         if is_unpopulated_view(view):
             raise RuntimeError("nodes-export cache is not initialized")
         nodes = view.nodes_export.get("nodes")
@@ -1830,7 +1875,7 @@ class WorkFlowyClientCore:
         Returns True if a node was updated, False if the cache is missing
         or node_id was not found.
         """
-        if self._nodes_export_cache is None:
+        if not self._cache_populated():
             self._log_debug(
                 f"update_cached_node_name: no cache present, cannot update {node_id}"
             )
@@ -1888,7 +1933,7 @@ class WorkFlowyClientCore:
         Returns True if a node was updated, False if the cache is missing or
         node_id was not found.
         """
-        if self._nodes_export_cache is None:
+        if not self._cache_populated():
             self._log_debug(
                 f"update_cached_node_note: no cache present, cannot update {node_id}"
             )
@@ -2489,7 +2534,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
                 # Best-effort: eagerly maintain the /nodes-export cache when present.
                 try:
-                    if self._nodes_export_cache is not None:
+                    if self._cache_populated():
                         try:
                             # Insert the newly created node into the cached /nodes-export snapshot,
                             # explicitly wiring its parent_id/parentId from the creation request so
@@ -2651,7 +2696,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
                 # Best-effort: eagerly maintain the /nodes-export cache when possible.
                 try:
-                    if self._nodes_export_cache is not None:
+                    if self._cache_populated():
                         self._apply_update_to_nodes_export_cache(node)
                     else:
                         self._mark_nodes_export_dirty([node_id])
@@ -3414,7 +3459,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
                 # Best-effort: eagerly maintain the /nodes-export cache when possible.
                 try:
-                    if self._nodes_export_cache is not None:
+                    if self._cache_populated():
                         self._apply_delete_to_nodes_export_cache(node_id)
                     else:
                         self._mark_nodes_export_dirty([node_id])
@@ -3437,7 +3482,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 _log_to_file_helper(not_found_msg, "reconcile")
 
                 try:
-                    if self._nodes_export_cache is not None:
+                    if self._cache_populated():
                         self._apply_delete_to_nodes_export_cache(node_id)
                     else:
                         self._mark_nodes_export_dirty([node_id])
@@ -3536,7 +3581,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
                 # Best-effort: eagerly patch completion state into /nodes-export cache.
                 try:
-                    if self._nodes_export_cache is not None:
+                    if self._cache_populated():
                         self._apply_update_to_nodes_export_cache(node)
                     else:
                         self._mark_nodes_export_dirty([node_id])
@@ -3625,7 +3670,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
                 # Best-effort: eagerly patch completion state into /nodes-export cache.
                 try:
-                    if self._nodes_export_cache is not None:
+                    if self._cache_populated():
                         self._apply_update_to_nodes_export_cache(node)
                     else:
                         self._mark_nodes_export_dirty([node_id])
@@ -3729,7 +3774,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 if success:
                     # Best-effort: eagerly maintain the /nodes-export cache when possible.
                     try:
-                        if self._nodes_export_cache is not None:
+                        if self._cache_populated():
                             self._apply_move_to_nodes_export_cache(node_id, parent_id)
                         else:
                             ids: list[str] = [node_id]

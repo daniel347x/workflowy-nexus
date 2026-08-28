@@ -445,7 +445,7 @@ async def main():
     #   role=weave worker – refresh_nodes_export_cache,
     #   slice_labels=ra-workflowy-cache,
     #   kind=span,
-    #   comment=S02/S03-A launcher-selected lineage adoption block in weave_worker main,
+    #   comment=S02/S03-B launcher-selected lineage VALIDATION + current manifest-head adoption block in weave_worker main (Gate c),
     # ]
     # Load the exact launcher-selected snapshot for governed CARTO workers.
     # They never self-refresh /nodes-export; skip means an existing usable
@@ -458,7 +458,6 @@ async def main():
             )
 
             snapshot_path = str((carto_boot_job or {}).get("snapshot_path") or "")
-            usable = load_usable_nodes_export_snapshot(snapshot_path)
             # S02 §13.3: verify the launcher-selected snapshot's manifest
             # lineage against the job record BEFORE any cache population or
             # mutation work.  A mismatch fails here, never mid-mutation.
@@ -478,20 +477,30 @@ async def main():
             load_usable_nodes_export_snapshot(
                 snapshot_path, expected_lineage=expected_lineage
             )
-            # S03: the worker's process-local cache adopts the
-            # launcher-selected lineage through the ONE lineage-view
-            # adapter (never a direct attribute assignment).
-            client._publish_lineage_view(
-                usable["payload"]["nodes_export"],
-                epoch_number=int(expected_lineage["epoch_number"]),
-                epoch_id=str(expected_lineage["epoch_id"]),
-                adopted_sequence=int(expected_lineage["incorporated_through_seq"]),
-                snapshot_timestamp=usable["payload"].get("snapshot_timestamp"),
-                account_scope_id=str(expected_lineage["account_scope_id"]),
-                clear_dirty=True,
-            )
+            # S03-B Gate (c) (§10): the worker adopts the CURRENT coherence
+            # manifest — base + contiguous journal through the head observable
+            # after exact claim adoption — BEFORE any mutation/path/progress
+            # work.  The launcher-selected job-basis snapshot above remains
+            # job-premise VALIDATION (preparation lineage) only; it is never
+            # the worker's cache authority and never skips current-head
+            # adoption (§10.2).  The adoption replaces the S03-A
+            # job-basis-only _publish_lineage_view publish.
+            try:
+                await client._adopt_coherence_head()
+                from workflowy_mcp.coherence.operation_cache import (
+                    pin_worker_operation_cache,
+                )
+
+                await pin_worker_operation_cache(
+                    client,
+                    f"worker:{mode}:{str((carto_boot_job or {}).get('id') or Path(args.carto_job_file).stem)}",
+                )
+            except BaseException as adopt_exc:
+                raise RuntimeError(
+                    f"governed worker manifest-head adoption failed; zero mutation work: {adopt_exc}"
+                ) from adopt_exc
             log_worker(
-                f"Loaded launcher-selected /nodes-export snapshot: {snapshot_path}",
+                f"Validated launcher-selected /nodes-export snapshot and adopted current manifest head: {snapshot_path}",
                 "CARTO",
             )
         except BaseException as exc:

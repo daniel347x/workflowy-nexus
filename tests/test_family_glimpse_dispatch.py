@@ -2,8 +2,25 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from workflowy_mcp import server
 from workflowy_mcp.mcp_api_registry import dispatch_operation, validate_params
+
+
+@pytest.fixture(autouse=True)
+def _boundary_client(monkeypatch):
+    """S03-B: glimpse.run is cache_backed, so the family front wraps dispatch in
+    a cache_operation_boundary; install a boundary-capable client double."""
+    from types import SimpleNamespace
+
+    from coherence_harness import make_boundary_capable
+
+    monkeypatch.setattr(
+        server,
+        "get_client",
+        lambda: make_boundary_capable(SimpleNamespace(), nodes=[]),
+    )
 
 
 def test_glimpse_registry_inventory_describe_and_schema_examples():
