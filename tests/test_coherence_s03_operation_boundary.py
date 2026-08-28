@@ -165,25 +165,38 @@ async def test_capture_succeeds_once_base_published(tmp_path, monkeypatch):
 
 @async_test
 async def test_cumulative_cow_task_semantics(tmp_path, monkeypatch):
-    """T1 pins snapshot S; T2 (independent task) publishes B; T1 stays on S
-    until IT publishes, then advances to the cumulative B′ containing both
-    writes.  A pre-publication sibling retains S; a post-publication child
-    inherits B′.  No cross-task ContextVar rewrite is asserted (W1)."""
+    """Deterministic W1 sequence (seal-2 item 3):
+
+    1. T1 enters its boundary and captures S.
+    2. T1 spawns a sibling while its ContextVar carries S.
+    3. The sibling WAITS for T2's publication before reading.
+    4. T2 (independent task) publishes B.name = "beta-t2".
+    5. The sibling then reads B from its inherited (copied) snapshot and
+       must still see "beta" — it retains S AFTER T2's publication.
+    6. T1 itself still sees S (B == "beta") before publishing.
+    7. T1 publishes its own A change and advances to the cumulative
+       successor containing BOTH writes (A from T1, B from T2).
+    8. A child spawned after T1's publication inherits the advanced
+       snapshot.
+
+    No assertion that one task's ContextVar write retroactively rewrites an
+    already-spawned sibling (W1-prohibited expectation).
+    """
 
     client, _paths = _make_lineage_client(tmp_path, monkeypatch)
     t1_ready = asyncio.Event()
     t2_done = asyncio.Event()
-    sibling_read: dict[str, str] = {}
-    child_read: dict[str, str] = {}
+    reads: dict[str, str] = {}
 
     async def t1() -> None:
         async with cache_operation_boundary(client, "t1") as snap_s:
             s_view = snap_s.view
 
             async def sibling() -> None:
-                sibling_read["name"] = current_operation_cache().nodes_by_id["A"]["name"]
+                # Deterministic: read ONLY after T2's publication landed.
+                await t2_done.wait()
+                reads["sibling_B"] = current_operation_cache().nodes_by_id["B"]["name"]
 
-            # Sibling spawned BEFORE T1's publication pins S.
             sibling_task = asyncio.create_task(sibling())
             t1_ready.set()
             await t2_done.wait()
@@ -208,11 +221,13 @@ async def test_cumulative_cow_task_semantics(tmp_path, monkeypatch):
             assert advanced.nodes_by_id["B"]["name"] == "beta-t2"
 
             async def child() -> None:
-                child_read["name"] = current_operation_cache().nodes_by_id["A"]["name"]
+                reads["child_A"] = current_operation_cache().nodes_by_id["A"]["name"]
+                reads["child_B"] = current_operation_cache().nodes_by_id["B"]["name"]
 
             # A child spawned AFTER the publication inherits the advanced snapshot.
             await asyncio.create_task(child())
-            assert child_read["name"] == "alpha-t1"
+            assert reads["child_A"] == "alpha-t1"
+            assert reads["child_B"] == "beta-t2"
 
     async def t2() -> None:
         await t1_ready.wait()
@@ -224,5 +239,6 @@ async def test_cumulative_cow_task_semantics(tmp_path, monkeypatch):
 
     await asyncio.gather(t1(), t2())
 
-    # The pre-publication sibling legitimately retained S (W1: no rewrite).
-    assert sibling_read["name"] == "alpha"
+    # The pre-publication sibling legitimately retained S (W1: no rewrite),
+    # read AFTER T2's publication, and still sees S's B.
+    assert reads["sibling_B"] == "beta"

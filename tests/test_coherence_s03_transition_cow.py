@@ -665,7 +665,7 @@ def test_foreign_account_lineage_offer_fails(tmp_path, monkeypatch):
     _populate(client, epoch_id="e" * 32, seq=0)
     current = client._cache_view_publisher.capture()
 
-    with pytest.raises(CoherenceAccountMismatchError, match="different account scope"):
+    with pytest.raises(CoherenceAccountMismatchError, match="does not match this client's account"):
         client._publish_lineage_view(
             {"nodes": []},
             epoch_number=2,
@@ -694,6 +694,99 @@ def test_newer_lineage_still_publishes(tmp_path, monkeypatch):
     assert published.epoch_id == "f" * 32
     assert client._cache_view_publisher.capture() is published
     assert client._cache_view_snapshot_timestamp == "2027-01-01T00:00:00+00:00"
+
+
+# ---------------------------------------------------------------------------
+# Seal-2 item 2 — lineage offers bind to the CLIENT's authoritative account
+# ---------------------------------------------------------------------------
+
+
+def test_sentinel_client_rejects_foreign_account_offer(tmp_path, monkeypatch):
+    client, _jr, _sd = _make_client(tmp_path, monkeypatch)  # sentinel current
+    client_account = client._safe_account_scope_id()
+    assert client_account is not None and client_account != "b" * 32
+
+    with pytest.raises(CoherenceAccountMismatchError, match="does not match this client's account"):
+        client._publish_lineage_view(
+            {"nodes": [s02_node("X")]},
+            epoch_number=1,
+            epoch_id="f" * 32,
+            adopted_sequence=0,
+            snapshot_timestamp=NOW,
+            account_scope_id="b" * 32,
+        )
+    # Refusal preserves everything (sentinel view, timestamp, dirty set).
+    from workflowy_mcp.coherence import is_unpopulated_view
+
+    assert is_unpopulated_view(client._cache_view_publisher.capture())
+    assert client._cache_view_snapshot_timestamp is None
+    assert client._nodes_export_dirty_ids == set()
+
+
+def test_sentinel_client_omitted_account_normalizes_to_client(tmp_path, monkeypatch):
+    """Documented contract: account_scope_id=None means 'derive from this
+    client', never 'unbound' — the published view is account-bound."""
+
+    client, _jr, _sd = _make_client(tmp_path, monkeypatch)
+    published = client._publish_lineage_view(
+        {"nodes": [s02_node("X", name="xray")]},
+        epoch_number=1,
+        epoch_id="f" * 32,
+        adopted_sequence=0,
+        snapshot_timestamp=NOW,
+        account_scope_id=None,  # omitted -> client's account
+    )
+    assert published.account_scope_id == client._safe_account_scope_id()
+    assert published.nodes_by_id["X"]["name"] == "xray"
+
+
+def test_populated_client_newer_unbound_offer_normalizes_and_publishes(tmp_path, monkeypatch):
+    client, _jr, _sd = _make_client(tmp_path, monkeypatch)
+    _populate(client, epoch_id="e" * 32, seq=0)
+
+    published = client._publish_lineage_view(
+        {"nodes": [s02_node("N", name="newer")]},
+        epoch_number=2,
+        epoch_id="f" * 32,
+        adopted_sequence=0,
+        snapshot_timestamp=NOW,
+        account_scope_id=None,  # omitted -> derives the client account
+    )
+    assert published.account_scope_id == client._safe_account_scope_id()
+    assert published.nodes_by_id["N"]["name"] == "newer"
+
+
+def test_populated_client_rejects_foreign_account_offer(tmp_path, monkeypatch):
+    client, _jr, _sd = _make_client(tmp_path, monkeypatch)
+    _populate(client, epoch_id="e" * 32, seq=0)
+    current = client._cache_view_publisher.capture()
+    client._mark_nodes_export_dirty(["A"])
+
+    with pytest.raises(CoherenceAccountMismatchError, match="does not match this client's account"):
+        client._publish_lineage_view(
+            {"nodes": []},
+            epoch_number=2,
+            epoch_id="f" * 32,
+            adopted_sequence=0,
+            snapshot_timestamp="2027-01-01T00:00:00+00:00",
+            account_scope_id="b" * 32,
+        )
+    assert client._cache_view_publisher.capture() is current
+    assert client._cache_view_snapshot_timestamp == NOW
+    assert client._nodes_export_dirty_ids == {"A"}
+
+
+def test_sentinel_client_correct_account_publishes(tmp_path, monkeypatch):
+    client, _jr, _sd = _make_client(tmp_path, monkeypatch)
+    published = client._publish_lineage_view(
+        {"nodes": [s02_node("X")]},
+        epoch_number=1,
+        epoch_id="f" * 32,
+        adopted_sequence=0,
+        snapshot_timestamp=NOW,
+        account_scope_id=client._safe_account_scope_id(),
+    )
+    assert client._cache_view_publisher.capture() is published
 
 
 # ---------------------------------------------------------------------------

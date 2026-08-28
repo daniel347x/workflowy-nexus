@@ -13,6 +13,8 @@ from coherence_harness import (
     make_coherence_root,
     run_subprocess,
     s02_node,
+    touch,
+    wait_for_file,
 )
 
 from workflowy_mcp.coherence import (
@@ -272,23 +274,70 @@ def test_orphan_record_adopted_across_processes(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Seal item 11 — TRUE concurrent multi-process races
+# Seal-2 item 4 — TRUE concurrent multi-process races with a ready/go rendezvous
 # ---------------------------------------------------------------------------
 
 
-def _launch_adopter(tmp_path: Path, out_name: str):
-    out_file = tmp_path / out_name
+_ADOPT_AND_DUMP_BARRIER = """
+import asyncio, json, sys, time
+from pathlib import Path
+sys.path.insert(0, {tests_dir!r})
+from workflowy_mcp.coherence import (
+    CacheViewPublisher, adopt_manifest_head, coherence_paths, unpopulated_cache_view,
+)
+
+account, jobs_root, snapshot_dir, out_file, ready_file, go_file = sys.argv[1:7]
+paths = coherence_paths(account, jobs_root=jobs_root)
+publisher = CacheViewPublisher(unpopulated_cache_view(account_scope_id=account))
+
+# Rendezvous: announce readiness IMMEDIATELY before the contested adoption,
+# then wait for the shared go marker.
+Path(ready_file).write_text("1", encoding="utf-8")
+deadline = time.monotonic() + 60
+while not Path(go_file).exists():
+    if time.monotonic() > deadline:
+        raise RuntimeError("go-marker timeout")
+    time.sleep(0.02)
+
+async def main():
+    result = await adopt_manifest_head(
+        paths=paths, publisher=publisher, snapshot_dir=snapshot_dir,
+    )
+    view = result.view
+    payload = {
+        "disposition": result.disposition,
+        "epoch_number": view.epoch_number,
+        "epoch_id": view.epoch_id,
+        "adopted_sequence": view.adopted_sequence,
+        "records_applied": result.records_applied,
+        "nodes": {
+            str(n.get("id")): n
+            for n in view.nodes_export.get("nodes", [])
+            if isinstance(n, dict) and n.get("id")
+        },
+    }
+    Path(out_file).write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+
+asyncio.run(main())
+""".replace("{tests_dir!r}", repr(str(TESTS_DIR)))
+
+
+def _launch_barriered_adopter(tmp_path: Path, name: str):
+    out_file = tmp_path / f"{name}.json"
+    ready_file = tmp_path / f"ready-{name}"
     proc = launch_subprocess(
-        _ADOPT_AND_DUMP,
+        _ADOPT_AND_DUMP_BARRIER,
         ACCOUNT_A,
         str(tmp_path / "cartographer_jobs"),
         str(tmp_path / "snapshots"),
         str(out_file),
+        str(ready_file),
+        str(tmp_path / "go"),
     )
-    return proc, out_file
+    return proc, out_file, ready_file
 
 
-def _collect(proc, out_file: Path) -> dict:
+def _collect_barriered(proc, out_file: Path) -> dict:
     stdout, stderr = proc.communicate(timeout=90)
     assert proc.returncode == 0, (
         f"concurrent adopter failed:\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
@@ -296,9 +345,29 @@ def _collect(proc, out_file: Path) -> dict:
     return json.loads(out_file.read_text(encoding="utf-8"))
 
 
+def _run_two_barriered_adopters(tmp_path: Path):
+    """Launch two adopters that can ONLY proceed once BOTH are staged
+    immediately before the contested adoption."""
+
+    proc_a, out_a, ready_a = _launch_barriered_adopter(tmp_path, "A")
+    try:
+        proc_b, out_b, ready_b = _launch_barriered_adopter(tmp_path, "B")
+        try:
+            assert wait_for_file(ready_a, timeout=30), "adopter A never became ready"
+            assert wait_for_file(ready_b, timeout=30), "adopter B never became ready"
+            touch(tmp_path / "go")
+            return _collect_barriered(proc_a, out_a), _collect_barriered(proc_b, out_b)
+        finally:
+            if proc_b.poll() is None:
+                proc_b.kill()
+    finally:
+        if proc_a.poll() is None:
+            proc_a.kill()
+
+
 def test_concurrent_processes_orphan_recovery_exactly_once(tmp_path):
-    """Two real subprocesses race adoption while a valid orphan sits above
-    the head: the coherence mutex serializes recovery, the head advances
+    """Two real subprocesses, released simultaneously against one orphaned
+    head: the coherence mutex serializes recovery, the head advances
     EXACTLY once, and both converge on identical state."""
 
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
@@ -321,10 +390,7 @@ def test_concurrent_processes_orphan_recovery_exactly_once(tmp_path):
         paths.journal_dir / journal_record_filename(2), orphan.to_dict()
     )
 
-    proc_a, out_a = _launch_adopter(tmp_path, "race_a.json")
-    proc_b, out_b = _launch_adopter(tmp_path, "race_b.json")
-    result_a = _collect(proc_a, out_a)
-    result_b = _collect(proc_b, out_b)
+    result_a, result_b = _run_two_barriered_adopters(tmp_path)
 
     final_manifest = read_manifest(paths, required=True)
     assert final_manifest.journal_head_seq == 2  # advanced exactly once
@@ -332,21 +398,21 @@ def test_concurrent_processes_orphan_recovery_exactly_once(tmp_path):
     assert result_a["epoch_id"] == result_b["epoch_id"] == manifest.epoch_id
     assert result_a["nodes"] == result_b["nodes"]
     assert result_a["nodes"]["D"]["name"] == "delta"
+    # Both processes adopted through the same recovery (dispositions visible).
+    assert result_a["disposition"] in ("epoch_reloaded", "tail_replayed", "already_current")
+    assert result_b["disposition"] in ("epoch_reloaded", "tail_replayed", "already_current")
 
 
 def test_concurrent_processes_same_tail_converge(tmp_path):
-    """Two real subprocesses replay the same two-record tail concurrently
-    and converge on byte-identical adopted state."""
+    """Two real subprocesses, released simultaneously, replay the same
+    two-record tail and converge on byte-identical adopted state."""
 
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
     manifest = _setup_base(paths, tmp_path, BASE_NODES)
     _append(paths, [SemanticEffect.node_create(s02_node("C", name="gamma"))])
     _append(paths, [SemanticEffect.node_fields("A", ["name"], {"name": "alpha-2"})])
 
-    proc_a, out_a = _launch_adopter(tmp_path, "tail_a.json")
-    proc_b, out_b = _launch_adopter(tmp_path, "tail_b.json")
-    result_a = _collect(proc_a, out_a)
-    result_b = _collect(proc_b, out_b)
+    result_a, result_b = _run_two_barriered_adopters(tmp_path)
 
     assert result_a["adopted_sequence"] == 2 == result_b["adopted_sequence"]
     assert result_a["epoch_id"] == result_b["epoch_id"] == manifest.epoch_id

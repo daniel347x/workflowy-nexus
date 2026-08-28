@@ -37,9 +37,11 @@ from workflowy_mcp.coherence.errors import (
     CacheAdoptionError,
     CoherenceAccountMismatchError,
     CoherenceSchemaError,
+    CoherenceStateMissingError,
     EffectApplicationError,
     JournalIntegrityError,
 )
+from workflowy_mcp.coherence.journal_store import _read_record_file
 from workflowy_mcp.coherence.schema import JournalTransaction, new_epoch_id
 from workflowy_mcp.coherence.snapshot_store import (
     new_snapshot_candidate_path,
@@ -489,8 +491,181 @@ async def test_new_epoch_id_distinct_for_reload(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Seal item 1 — account/epoch identity binding (fail closed, view unchanged)
+# Seal-2 item 1 — populated views must be account-BOUND (never null)
 # ---------------------------------------------------------------------------
+
+
+@async_test
+async def test_same_head_unbound_account_view_fails(tmp_path):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    manifest = _setup_base(paths, tmp_path, BASE_NODES)
+    unbound = CacheView.build(
+        epoch_number=manifest.epoch_number,
+        epoch_id=manifest.epoch_id,
+        adopted_sequence=0,
+        nodes_export={"nodes": list(BASE_NODES)},
+        account_scope_id=None,  # unbound populated view
+    )
+    publisher = CacheViewPublisher(unbound)
+
+    with pytest.raises(CoherenceAccountMismatchError, match="no account binding"):
+        await _adopt(paths, publisher, tmp_path)
+    assert publisher.capture() is unbound
+    assert read_manifest(paths, required=True).journal_head_seq == 0
+
+
+@async_test
+async def test_behind_head_unbound_account_view_fails(tmp_path):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    manifest = _setup_base(paths, tmp_path, BASE_NODES)
+    _append(paths, [SemanticEffect.node_create(s02_node("C"))])
+    unbound = CacheView.build(
+        epoch_number=manifest.epoch_number,
+        epoch_id=manifest.epoch_id,
+        adopted_sequence=0,
+        nodes_export={"nodes": list(BASE_NODES)},
+        account_scope_id=None,
+    )
+    publisher = CacheViewPublisher(unbound)
+
+    with pytest.raises(CoherenceAccountMismatchError, match="no account binding"):
+        await _adopt(paths, publisher, tmp_path)
+    assert publisher.capture() is unbound
+    assert read_manifest(paths, required=True).journal_head_seq == 1
+
+
+# ---------------------------------------------------------------------------
+# Seal-2 item 5 — the REAL N-vs-N+1 out-of-order adopter race
+# ---------------------------------------------------------------------------
+
+
+@async_test
+async def test_older_captured_target_never_regresses_newer_adoption(tmp_path, monkeypatch):
+    """A captures head N; the shared head advances to N+1; B publishes N+1
+    locally; A's older completion must return the N+1 view without
+    publishing, with to_* describing the N+1 view."""
+
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    _setup_base(paths, tmp_path, BASE_NODES)
+    publisher = _publisher(paths, {"nodes": list(BASE_NODES)}, seq=0)
+    _append(paths, [SemanticEffect.node_create(s02_node("C", name="gamma"))])
+
+    real_replay = adoption_module._replay_tail_onto
+    fired = {"done": False}
+
+    def _advance_head_and_publish_n_plus_1(payload, records, **kwargs):
+        if not fired["done"]:
+            fired["done"] = True
+            # Head moves to N+1 AFTER A captured N...
+            _append(paths, [SemanticEffect.node_create(s02_node("D", name="delta"))])
+            # ...and adopter B completes the full N+1 adoption locally.
+            manifest = read_manifest(paths, required=True)
+            all_records = [
+                _read_record_file(
+                    paths.journal_dir / journal_record_filename(seq), paths
+                )
+                for seq in (1, 2)
+            ]
+            full = real_replay(payload, all_records, **kwargs)
+            competitor = CacheView.build(
+                epoch_number=manifest.epoch_number,
+                epoch_id=manifest.epoch_id,
+                adopted_sequence=2,
+                nodes_export=full,
+                account_scope_id=ACCOUNT_A,
+            )
+            publisher.publish(competitor, expected_current=publisher.capture())
+        return real_replay(payload, records, **kwargs)
+
+    monkeypatch.setattr(
+        adoption_module, "_replay_tail_onto", _advance_head_and_publish_n_plus_1
+    )
+
+    result = await _adopt(paths, publisher, tmp_path)
+
+    # A's older N=1 attempt never published; the N+1 view stands.
+    assert publisher.capture().adopted_sequence == 2
+    assert result.view.adopted_sequence == 2
+    assert result.to_sequence == 2
+    assert result.to_epoch_id == result.view.epoch_id
+    assert result.disposition == "already_current"
+    assert result.view.nodes_by_id["D"]["name"] == "delta"  # N+1's effect present
+
+
+# ---------------------------------------------------------------------------
+# Seal-2 item 7 — above-head detection on the sentinel fast path
+# ---------------------------------------------------------------------------
+
+
+@async_test
+async def test_sentinel_fast_path_diverts_on_valid_orphan_then_fails_closed(tmp_path):
+    """Sentinel + baseless/head-0 manifest + a VALID seq-1 orphan: the fast
+    path must divert, locked recovery adopts the orphan (head -> 1), and
+    adoption then fails loud (no base can materialize) — never an
+    authoritative empty-vault snapshot."""
+
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)  # bootstrap: no base, head 0
+    publisher = _publisher(paths)
+    manifest = read_manifest(paths, required=True)
+    _write_raw_record(
+        paths, 1, [SemanticEffect.node_create(s02_node("C"))], epoch_id=manifest.epoch_id
+    )
+
+    with pytest.raises(CoherenceStateMissingError, match="no base snapshot"):
+        await _adopt(paths, publisher, tmp_path)
+    # Locked recovery DID run: the head advanced exactly once.
+    assert read_manifest(paths, required=True).journal_head_seq == 1
+    # The publisher remains the sentinel; no snapshot was fabricated.
+    assert is_unpopulated_view(publisher.capture())
+
+
+@async_test
+async def test_sentinel_fast_path_diverts_on_gapped_orphan(tmp_path):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    publisher = _publisher(paths)
+    manifest = read_manifest(paths, required=True)
+    _write_raw_record(
+        paths, 2, [SemanticEffect.node_create(s02_node("E"))], epoch_id=manifest.epoch_id
+    )
+
+    with pytest.raises(JournalIntegrityError, match="gap above head"):
+        await _adopt(paths, publisher, tmp_path)
+    assert is_unpopulated_view(publisher.capture())
+    assert read_manifest(paths, required=True).journal_head_seq == 0
+
+
+@async_test
+async def test_sentinel_fast_path_diverts_on_wrong_account_orphan(tmp_path):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    publisher = _publisher(paths)
+    manifest = read_manifest(paths, required=True)
+    _write_raw_record(
+        paths,
+        1,
+        [SemanticEffect.node_create(s02_node("X"))],
+        account="b" * 32,
+        epoch_id=manifest.epoch_id,
+    )
+
+    with pytest.raises(CoherenceAccountMismatchError):
+        await _adopt(paths, publisher, tmp_path)
+    assert is_unpopulated_view(publisher.capture())
+
+
+@async_test
+async def test_sentinel_fast_path_clean_when_no_artifacts(tmp_path, monkeypatch):
+    """The no-artifact sentinel fast path still acquires NO coherence mutex."""
+
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    publisher = _publisher(paths)
+
+    def _forbidden(*_args, **_kwargs):
+        raise AssertionError("sentinel fast path must not acquire the coherence mutex")
+
+    monkeypatch.setattr(adoption_module, "coherence_lock_async", _forbidden)
+    result = await _adopt(paths, publisher, tmp_path)
+    assert result.disposition == "already_current"
+    assert is_unpopulated_view(result.view)
 
 
 @async_test

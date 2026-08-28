@@ -175,10 +175,18 @@ def _check_local_manifest_compatibility(
 
     if is_unpopulated_view(local):
         return
-    if (
-        local.account_scope_id is not None
-        and local.account_scope_id != manifest.account_scope_id
-    ):
+    if local.account_scope_id is None:
+        # Seal-2 item 1: a POPULATED view without an account binding is
+        # never acceptable — an unbound payload must not be treated as
+        # current or replayed as though it belonged to this account.
+        raise CoherenceAccountMismatchError(
+            "populated local cache view carries no account binding",
+            path=paths.manifest_path,
+            account_scope_id=manifest.account_scope_id,
+            epoch_id=local.epoch_id,
+            sequence=local.adopted_sequence,
+        )
+    if local.account_scope_id != manifest.account_scope_id:
         raise CoherenceAccountMismatchError(
             "local cache view belongs to a different account scope than the manifest",
             path=paths.manifest_path,
@@ -492,15 +500,20 @@ async def _adopt_once(
 
     if is_unpopulated_view(local):
         if manifest.base_snapshot_path is None and manifest.journal_head_seq == 0:
-            # Genuinely empty lineage (bootstrap state): nothing to adopt;
-            # the empty sentinel IS the current state.
-            return _result(
-                view=local,
-                disposition="already_current",
-                basis=local,
-                records_applied=0,
-                diagnostics=[],
-            )
+            # Seal-2 item 7: even the sentinel fast path must check for
+            # above-head journal evidence before accepting — a durable
+            # orphan at sequence 1 must divert to the locked authority,
+            # never sit invisible behind an empty-lineage fast path.
+            if not _has_above_head_records(paths, manifest.journal_head_seq):
+                # Genuinely empty lineage (bootstrap state): nothing to
+                # adopt; the empty sentinel IS the current state.
+                return _result(
+                    view=local,
+                    disposition="already_current",
+                    basis=local,
+                    records_applied=0,
+                    diagnostics=[],
+                )
     else:
         # Seal item 1: fail-closed account/epoch identity binding.  These
         # violations are staleness-immune, so they fail immediately.
@@ -724,5 +737,9 @@ def _recover_from_base(
             sequence=manifest.journal_head_seq,
         ) from exc
     if result.disposition == "recovered_from_base":
+        # Intentional shallow-reference update (seal-2 optional cleanup):
+        # the result's diagnostics tuple shares the ``prior`` dict by
+        # reference, so this final status flip is visible in the returned
+        # result without reconstructing it.  The tuple itself stays fixed.
         prior[0]["recovery"] = "clean_base_succeeded"
     return result

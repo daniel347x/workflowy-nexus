@@ -481,6 +481,24 @@ class WorkFlowyClientCore:
         and any dirty-set bookkeeping commit atomically with the swap.
         """
 
+        # Seal-2 item 2: bind the offer to THIS CLIENT's authoritative
+        # account before any view construction or publication.  Contract for
+        # the optional argument: ``account_scope_id=None`` means
+        # "derive from this client's account" — NEVER "unbound".  An
+        # explicit foreign account fails closed.  Only a credential-less
+        # scaffold double (no derivable client account) may publish an
+        # unbound view; production clients always resolve an account.
+        client_account = self._safe_account_scope_id()
+        if account_scope_id is None:
+            account_scope_id = client_account
+        if client_account is not None and account_scope_id != client_account:
+            raise CoherenceAccountMismatchError(
+                "offered lineage account does not match this client's account scope",
+                account_scope_id=client_account,
+                epoch_id=epoch_id,
+                sequence=adopted_sequence,
+            )
+
         new_view = CacheView.build(
             epoch_number=epoch_number,
             epoch_id=epoch_id,
@@ -504,6 +522,20 @@ class WorkFlowyClientCore:
             if not is_unpopulated_view(current):
                 # Seal item 1: account/epoch identity binding precedes the
                 # equal-marker rule; "equal" means the COMPLETE identity.
+                # Seal-2 item 2: when this client has a known account, the
+                # CURRENT populated view must also be bound to it (never
+                # null, never foreign) before any comparison.
+                if (
+                    client_account is not None
+                    and current.account_scope_id != client_account
+                ):
+                    raise CoherenceAccountMismatchError(
+                        "current populated view is not bound to this client's "
+                        "account scope",
+                        account_scope_id=client_account,
+                        epoch_id=current.epoch_id,
+                        sequence=current.adopted_sequence,
+                    )
                 _assert_lineage_identity_compatible(current, new_view)
                 if (
                     current.epoch_number == new_view.epoch_number

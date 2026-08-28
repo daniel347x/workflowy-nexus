@@ -9,11 +9,14 @@ Two guarantees for the whole suite:
    (client construction warm start, bootstrap, GC, or harness code) can
    write into the operator's real runtime/governance directories.
 
-2. **Regression proof.** A before/after inventory of the REAL runtime
-   directories (the per-user ``workflowy-mcp`` state home's
-   ``cartographer_jobs`` and ``nodes_export_cache``) asserts the suite
-   leaves them byte-identical: no new files, no deleted files, no mtime
-   changes.  Pre-existing content is fine; drift is not.
+2. **Regression proof.** A before/after inventory of the REAL
+   per-user ``workflowy-mcp`` state-home tree (``cartographer_jobs``,
+   ``nodes_export_cache``, NEXUS run state, and every present/future
+   sibling) asserts the suite leaves it **file-set/mtime/size-identical**:
+   no new files, no deleted files, no mtime or size changes.  Pre-existing
+   content is fine; drift is not.  (The check is an inventory triple
+   comparison, not a content hash; ``logs/`` is excluded because live MCP
+   hosts write server logs continuously — see ``_inventory``.)
 """
 
 from __future__ import annotations
@@ -40,28 +43,44 @@ def pytest_configure(config):  # noqa: ARG001 - pytest hook signature
     os.environ["WORKFLOWY_MCP_TEST_RUNTIME_DIR"] = str(_TEST_RUNTIME_DIR)
 
 
-def _real_runtime_dirs() -> list[Path]:
+def _real_state_home() -> Path | None:
     base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
     if not base:
-        return []
-    root = Path(base) / "workflowy-mcp"
-    return [root / "cartographer_jobs", root / "nodes_export_cache"]
+        return None
+    return Path(base) / "workflowy-mcp"
 
 
 def _inventory() -> dict[str, tuple[float, int]]:
-    """Map of absolute file path -> (mtime, size) for the real runtime dirs."""
+    """Map of absolute file path -> (mtime, size) across the WHOLE real
+    ``workflowy-mcp`` state-home tree (seal-2 item 6: never a hard-coded
+    two-directory list — NEXUS runs, governance subtrees, and any future
+    runtime folders are covered by construction).
+
+    ONE deliberate carve-out (recorded for the final seal audit): the
+    ``logs/`` subtree is EXCLUDED from the inventory.  Live MCP hosts
+    append to their server logs on every tool call AND create new log
+    files whenever a host process cycles — including the very host running
+    this suite — so ANY logs/ comparison trips on ordinary live activity
+    in the normal operating posture.  Logs are diagnostic output, not
+    state: the coherence-relevant leakage surface (governance, cache,
+    NEXUS run state, and every present/future STATE sibling) remains fully
+    fenced by file-set + mtime + size.
+    """
 
     entries: dict[str, tuple[float, int]] = {}
-    for directory in _real_runtime_dirs():
-        if not directory.exists():
+    root = _real_state_home()
+    if root is None or not root.exists():
+        return entries
+    for path in root.rglob("*"):
+        if not path.is_file():
             continue
-        for path in directory.rglob("*"):
-            if path.is_file():
-                try:
-                    stat = path.stat()
-                except OSError:
-                    continue
-                entries[str(path)] = (stat.st_mtime, stat.st_size)
+        if "logs" in path.relative_to(root).parts:
+            continue  # live-host diagnostic output (see docstring)
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        entries[str(path)] = (stat.st_mtime, stat.st_size)
     return entries
 
 
@@ -74,8 +93,15 @@ def _isolate_test_runtime_dirs():
 
 @pytest.fixture(autouse=True, scope="session")
 def _prove_real_runtime_dirs_untouched():
-    """Session-level fence: the real runtime dirs must be byte-identical
-    before and after the suite (spec §16.7)."""
+    """Session-level fence: the real state-home tree must be
+    file-set/mtime/size-identical before and after the suite (spec §16.7,
+    seal-2 item 6).
+
+    Operational caveat (S02 ledger): UNRELATED live MCP/CARTO activity
+    mutating the real state home during a full-suite run trips this fence
+    conservatively — read the named offending paths before assuming test
+    leakage; prefer running the full suite with no active CARTO jobs.
+    """
 
     before = _inventory()
     yield
@@ -87,12 +113,12 @@ def _prove_real_runtime_dirs_untouched():
     )
     problems: list[str] = []
     if added:
-        problems.append(f"NEW files in real runtime dirs: {added}")
+        problems.append(f"NEW files in the real state home: {added}")
     if removed:
-        problems.append(f"REMOVED files from real runtime dirs: {removed}")
+        problems.append(f"REMOVED files from the real state home: {removed}")
     if changed:
-        problems.append(f"MODIFIED files in real runtime dirs: {changed}")
+        problems.append(f"MODIFIED files in the real state home: {changed}")
     assert not problems, (
-        "Test suite leaked into the real runtime directories (§16.7). "
-        + " | ".join(problems)
+        "Test suite leaked into the real workflowy-mcp state-home tree "
+        "(§16.7). " + " | ".join(problems)
     )
