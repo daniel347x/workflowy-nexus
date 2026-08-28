@@ -274,6 +274,127 @@ def helper(snapshot):
 
 
 # ---------------------------------------------------------------------------
+# R1 — recursive mutation sinks (published vs owned-shallow vs owned-deep)
+# ---------------------------------------------------------------------------
+
+
+def test_r1_direct_nested_method_detected() -> None:
+    """R1.1: mutating the published view's own nodes list through a direct
+    nested expression — the receiver is not a bare name."""
+    src = """
+def f(snapshot):
+    snapshot.nodes_export["nodes"].append({})
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "mutable_alias" in _kinds(violations)
+
+
+def test_r1_direct_nested_subscript_detected() -> None:
+    """R1.2: mutating a published node dict through a nested subscript."""
+    src = """
+def f(snapshot):
+    snapshot.nodes_by_id["x"]["name"] = "bad"
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "mutable_alias" in _kinds(violations)
+
+
+def test_r1_alias_nested_subscript_detected() -> None:
+    """R1.3: the alias is tainted; the mutated object's immediate base is a
+    subscript of it, not the name itself."""
+    src = """
+def f(snapshot):
+    mapping = snapshot.nodes_by_id
+    mapping["x"]["name"] = "bad"
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "mutable_alias" in _kinds(violations)
+
+
+def test_r1_shallow_list_copy_node_mutation_detected() -> None:
+    """R1.4: a shallow copy owns the outer list but NOT the retained node
+    dicts — descendant mutation is a published-state write."""
+    src = """
+def f(snapshot):
+    rows = list(snapshot.nodes_export["nodes"])
+    rows[0]["name"] = "bad"
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "mutable_alias" in _kinds(violations)
+
+
+def test_r1_shallow_mapping_copy_node_mutation_detected() -> None:
+    """R1 (dict twin of R1.4): the outer mapping is owned; its node values
+    are still published."""
+    src = """
+def f(snapshot):
+    mapping = dict(snapshot.nodes_by_id)
+    mapping["x"]["name"] = "bad"
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "mutable_alias" in _kinds(violations)
+
+
+def test_r1_safe_outer_list_append_sort_clean() -> None:
+    """Structural mutation of an OWNED shallow outer container is the
+    sanctioned pattern and must stay clean."""
+    src = """
+def f(snapshot, new_node):
+    rows = list(snapshot.nodes_export["nodes"])
+    rows.append(new_node)
+    rows.sort(key=lambda n: n.get("priority", 0))
+    return rows
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "mutable_alias" not in _kinds(violations)
+
+
+def test_r1_cloned_node_installation_clean() -> None:
+    """Clone a retained node, mutate the CLONE, install it into the owned
+    outer container — never a published-state write."""
+    src = """
+def f(snapshot):
+    rows = list(snapshot.nodes_export["nodes"])
+    patched = dict(rows[0])
+    patched["name"] = "safe"
+    rows[0] = patched
+    return rows
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "mutable_alias" not in _kinds(violations)
+
+
+def test_r1_h4_cow_shape_clean() -> None:
+    """The production H4/COW shape: copy the payload, override the nodes
+    key with a fresh owned list, clone-install patched nodes."""
+    src = """
+def f(current, index):
+    working = dict(current.nodes_export)
+    working["nodes"] = list(current.nodes_export["nodes"])
+    patched = dict(working["nodes"][index])
+    patched["name"] = "safe"
+    working["nodes"][index] = patched
+    return working
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "mutable_alias" not in _kinds(violations)
+
+
+def test_r1_deepcopy_descendant_mutation_clean() -> None:
+    """A deep copy owns the whole graph — descendant mutation is safe."""
+    src = """
+from copy import deepcopy
+
+def f(snapshot):
+    working = deepcopy(snapshot.nodes_export)
+    working["nodes"][0]["name"] = "safe"
+    return working
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "mutable_alias" not in _kinds(violations)
+
+
+# ---------------------------------------------------------------------------
 # A4.2/A4.3/A4.6 — spawn-form detection completeness
 # ---------------------------------------------------------------------------
 
@@ -364,6 +485,69 @@ def f(coro, create_task):
     return create_task(coro())
 """
     violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "unclassified_spawn" not in _kinds(violations)
+
+
+# ---------------------------------------------------------------------------
+# R4 — attribute-owned / TaskGroup spawn receivers fail closed
+# ---------------------------------------------------------------------------
+
+
+def test_r4_attribute_owned_spawn_detected() -> None:
+    """R4: self._loop.create_task(...) is a spawn form requiring a registry
+    disposition — an attribute receiver never bypasses H5."""
+    src = """
+class Runner:
+    def go(self, coro):
+        return self._loop.create_task(coro())
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "unclassified_spawn" in _kinds(violations)
+
+
+def test_r4_taskgroup_spawn_detected() -> None:
+    """R4: asyncio.TaskGroup.create_task() also spawns (and copies context)
+    — a local TaskGroup variable is never a free pass."""
+    src = """
+import asyncio
+
+async def f(coro):
+    async with asyncio.TaskGroup() as tg:
+        tg.create_task(coro())
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "unclassified_spawn" in _kinds(violations)
+
+
+def test_r4_registered_attribute_spawn_clean() -> None:
+    """A registered same_operation_inherit attribute spawn is clean."""
+    registry = json.loads(json.dumps(REGISTRY))
+    registry["task_spawns"]["src/workflowy_mcp/fake_mod.py::Runner.go"] = (
+        "same_operation_inherit (test fixture)"
+    )
+    src = """
+class Runner:
+    def go(self, coro):
+        return self._loop.create_task(coro())
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, registry)
+    assert "unclassified_spawn" not in _kinds(violations)
+
+
+def test_r4_registered_taskgroup_spawn_clean() -> None:
+    """A registered new_operation_fresh_context TaskGroup spawn is clean."""
+    registry = json.loads(json.dumps(REGISTRY))
+    registry["task_spawns"]["src/workflowy_mcp/fake_mod.py::f"] = (
+        "new_operation_fresh_context (test fixture)"
+    )
+    src = """
+import asyncio
+
+async def f(coro):
+    async with asyncio.TaskGroup() as tg:
+        tg.create_task(coro())
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, registry)
     assert "unclassified_spawn" not in _kinds(violations)
 
 
@@ -629,36 +813,22 @@ def test_every_accessor_callsite_is_registered() -> None:
 
 
 def test_every_production_task_spawn_is_registered() -> None:
-    import ast as _ast
+    """R3.3: uses the ONE shared spawn collector (the same predicate the
+    production fence enforces) — no second, weaker spawn grammar."""
 
-    from coherence_s03_fence_scanner import _spawn_dispositions
+    from coherence_s03_fence_scanner import (
+        _spawn_dispositions,
+        _spawn_site_cleared,
+        collect_spawn_sites,
+    )
 
     spawns = _spawn_dispositions(REGISTRY)
     unregistered: list[str] = []
     for path in production_files():
         rel = str(path.relative_to(REPO)).replace("\\", "/")
-        tree = _ast.parse(path.read_text(encoding="utf-8"))
-        fn_map = _enclosing_map(path)
-        for node in _ast.walk(tree):
-            if not isinstance(node, _ast.Call):
-                continue
-            func = node.func
-            if not (
-                isinstance(func, _ast.Attribute)
-                and func.attr in {"create_task", "ensure_future"}
-                and isinstance(func.value, _ast.Name)
-                and (func.attr == "ensure_future" or func.value.id in {"asyncio", "loop"})
-            ):
-                continue
-            fn = fn_map.get(node.lineno, "<module>")
-            cleared = (rel, fn) in spawns or (rel, fn.split(".")[-1]) in spawns
-            if not cleared:
-                for file_part, fn_part in spawns:
-                    if file_part == rel and fn_part and fn_part.split("(")[0] in fn:
-                        cleared = True
-                        break
-            if not cleared:
-                unregistered.append(f"{rel}:{node.lineno} in {fn}")
+        for line, fn, form in collect_spawn_sites(rel, path.read_text(encoding="utf-8")):
+            if not _spawn_site_cleared(rel, fn, spawns):
+                unregistered.append(f"{rel}:{line} in {fn} [{form}]")
     assert unregistered == [], (
         "task-spawn sites without a registry disposition (H5):\n" + "\n".join(unregistered)
     )
@@ -683,12 +853,18 @@ def test_machine_inventory_artifact_is_current() -> None:
 
 
 def _build_machine_inventory() -> dict:
-    """The §11 machine inventory: allowlist + dispositions + scan summary."""
+    """The §11 machine inventory: allowlist + dispositions + scan summary.
+
+    R3.3: the spawn census uses the ONE shared collector
+    (``collect_spawn_sites`` — the same predicate the production fence
+    enforces), never a second, weaker grammar copy.
+    """
 
     import ast as _ast
 
     from coherence_s03_fence_scanner import (
         _allowlist_functions,
+        collect_spawn_sites,
     )
 
     registry = REGISTRY
@@ -696,7 +872,8 @@ def _build_machine_inventory() -> dict:
     spawn_sites: list[str] = []
     for path in production_files():
         rel = str(path.relative_to(REPO)).replace("\\", "/")
-        tree = _ast.parse(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        tree = _ast.parse(text)
         fn_map = _enclosing_map(path)
         for node in _ast.walk(tree):
             if not isinstance(node, _ast.Call):
@@ -707,13 +884,8 @@ def _build_machine_inventory() -> dict:
             )
             if name == "_get_nodes_export_cache_nodes":
                 accessor_sites.append(f"{rel}:{node.lineno}::{fn_map.get(node.lineno, '<module>')}")
-            if (
-                isinstance(func, _ast.Attribute)
-                and func.attr in {"create_task", "ensure_future"}
-                and isinstance(func.value, _ast.Name)
-                and (func.attr == "ensure_future" or func.value.id in {"asyncio", "loop"})
-            ):
-                spawn_sites.append(f"{rel}:{node.lineno}::{fn_map.get(node.lineno, '<module>')}")
+        for line, fn, form in collect_spawn_sites(rel, text):
+            spawn_sites.append(f"{rel}:{line}::{fn} [{form}]")
     return {
         "manifest": "S03-B machine inventory (§11) — boundary owners, H2 allowlist, consumer dispositions, accessor/spawn sites",
         "baseline_commit": "06cd024",

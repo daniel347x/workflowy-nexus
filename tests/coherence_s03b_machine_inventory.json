@@ -179,7 +179,22 @@
     "src/workflowy_mcp/weave_worker.py:253::_resolve_carto_file_relpath_for_progress"
   ],
   "task_spawn_sites": [
-    "src/workflowy_mcp/client/api_client_core.py:1506::WorkFlowyClientCore._send_workflowy_write",
-    "src/workflowy_mcp/client/api_client_core.py:2506::WorkFlowyClientCore.create_node"
+    "src/workflowy_mcp/carto_job_governance.py:2747::_schedule_cleanup_obligation [create_isolated_context_task]",
+    "src/workflowy_mcp/carto_job_governance.py:3960::_isolated_task_factory [create_isolated_context_task]",
+    "src/workflowy_mcp/client/api_client_core.py:1506::WorkFlowyClientCore._send_workflowy_write [create_task]",
+    "src/workflowy_mcp/client/api_client_core.py:2506::WorkFlowyClientCore.create_node [create_task]",
+    "src/workflowy_mcp/server.py:11217::_start_carto_bulk_visible_apply_job [create_isolated_context_task]",
+    "src/workflowy_mcp/server.py:8032::websocket_handler [create_isolated_context_task]",
+    "src/workflowy_mcp/server.py:8458::websocket_handler [create_isolated_context_task]",
+    "src/workflowy_mcp/server.py:8468::websocket_handler [create_isolated_context_task]",
+    "src/workflowy_mcp/server.py:8482::websocket_handler [create_isolated_context_task]",
+    "src/workflowy_mcp/server.py:8493::websocket_handler [create_isolated_context_task]",
+    "src/workflowy_mcp/server.py:8512::websocket_handler [create_isolated_context_task]",
+    "src/workflowy_mcp/server.py:8528::websocket_handler [create_isolated_context_task]",
+    "src/workflowy_mcp/server.py:8540::websocket_handler [create_isolated_context_task]",
+    "src/workflowy_mcp/server.py:8969::lifespan [create_isolated_context_task]",
+    "src/workflowy_mcp/server.py:8973::lifespan [create_isolated_context_task]",
+    "src/workflowy_mcp/server.py:9122::_start_background_job [create_isolated_context_task]",
+    "src/workflowy_mcp/server.py:978::_request_nodes_export_cache_refresh_async [create_isolated_context_task]"
   ]
 }

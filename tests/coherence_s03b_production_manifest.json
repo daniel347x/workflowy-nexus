@@ -108,11 +108,11 @@
     {
       "file": "src/workflowy_mcp/weave_worker.py",
       "symbols": [
-        "main (Gate c — §10 detached-worker manifest adoption: exact claim adoption FIRST → startup cancellation → client init → job-basis lineage VALIDATION retained (job-premise integrity) → client._adopt_coherence_head() adopts the CURRENT manifest base + contiguous journal through head (replaces the S03-A job-basis-only _publish_lineage_view publish as the adoption authority; the job-basis snapshot remains preparation/diagnostic lineage per §10.2) → cache_operation_boundary worker snapshot captured before ANY mutation/path/progress work → mutation work; mismatch/gap/corruption fails before mutation with existing job-failure + claim finalization; no /nodes-export call; no newest-timestamp search)",
+        "main (Gate c — §10 detached-worker manifest bootstrap, post-A3 single-adoption ordering: exact claim adoption FIRST → startup cancellation → client init → job-basis lineage VALIDATION retained (job-premise integrity) → pin_worker_operation_cache (the pin's internal capture_operation_cache performs the SINGLE current manifest-head adoption: base + contiguous journal through head; the job-basis snapshot remains preparation/diagnostic lineage per §10.2) → persistent worker operation snapshot → mutation work; mismatch/gap/corruption fails before mutation with existing job-failure + claim finalization; no /nodes-export call; no newest-timestamp search)",
         "_resolve_carto_file_relpath_for_progress (worker progress path resolver: uses the worker operation snapshot — disposition recorded)"
       ],
       "disposition": "modified",
-      "why": "S03-B2 gate (c): detached-worker current-head manifest bootstrap after exact claim adoption"
+      "why": "S03-B2 gate (c): detached-worker current-head manifest bootstrap after exact claim adoption; audit R3.1 wording correction (the pre-A3 two-call sequence was stale)"
     },
     {
       "file": "src/workflowy_mcp/carto_job_governance.py",
@@ -150,10 +150,10 @@
     {
       "file": "tests/test_coherence_s03_consumer_migration.py",
       "symbols": [
-        "one-adoption-per-operation proofs across nested helper calls; one-view identity parity (UUID/AP-ID/symbol resolution, Anchor/Dock planning, tag batch/merge/purge same-generation COW visibility, GLIMPSE raw/slice/Lightning/Lens/modal paths, bulk walkers); export alias escape (capture A → export → publish B → mutate caller copy → A and B unchanged); fixed-fixture no-drift parity"
+        "three coverage tiers (audit A6/R3.2 corrected prose): (1) GENERIC STRUCTURAL PROOFS — one-adoption-per-operation across nested helpers, the §9 export alias contract, same-operation read-your-writes for repeated plan/commit loops, concurrent operations holding different generations; (2) REPRESENTATIVE REAL-PATH PROOFS — four head-advance-mid-operation pinning shapes over real seams: resolution → planning, render Stage 0 → Stage 1, mutation planning → eager-patch verification, bulk/path classification (the R2-corrected unseen-UUID + accessor-counter form); (3) ORDINARY BEHAVIOR REGRESSION — boundary-capable retrofitted feature suites with fixed-fixture parity"
       ],
       "disposition": "created",
-      "why": "§14.4 consumer parity tests"
+      "why": "§14.4 consumer parity tests; audit R3.2 wording correction (replaces the overbroad exhaustive-parity description)"
     },
     {
       "file": "tests/test_coherence_s03_worker_bootstrap.py",

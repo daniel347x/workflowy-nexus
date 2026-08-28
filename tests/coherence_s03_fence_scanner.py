@@ -86,11 +86,14 @@ CACHE_ORIGIN_CALLS = frozenset(
     }
 )
 VIEW_ATTRS = frozenset({"nodes_by_id", "nodes_export"})
-# Copy constructors produce caller-owned containers: mutating the RESULT is
-# the sanctioned COW/private-copy pattern, never a view mutation.
-COPY_CONSTRUCTORS = frozenset(
-    {"list", "dict", "set", "frozenset", "tuple", "sorted", "copy", "deepcopy"}
+# Copy constructors produce caller-owned containers.  SHALLOW copies
+# (list/dict/set/...) own ONLY the outer container: descendant objects are
+# retained by reference and remain published (mutating them is forbidden).
+# DEEP copies own the whole graph (mutating anything is safe).
+SHALLOW_COPY_CONSTRUCTORS = frozenset(
+    {"list", "dict", "set", "frozenset", "tuple", "sorted", "copy"}
 )
+DEEP_COPY_CONSTRUCTORS = frozenset({"deepcopy"})
 
 # A4.4 — machine-checkable permission atoms derived from the registry's
 # ``access_kind`` vocabulary.  An allowlist entry clears ONLY the forbidden-
@@ -163,6 +166,72 @@ def _allowlist_functions(registry: dict) -> set[tuple[str, str]]:
     """Back-compat view of the H2 allowlist as exact (file, function) keys."""
 
     return set(_allowlist_entries(registry))
+
+
+def _classify_spawn_call(node: ast.Call, imports: _ImportTable) -> str | None:
+    """ONE shared spawn-form predicate (R4 + R3.3 single source of truth).
+
+    Returns the spawn form label (``create_task`` / ``ensure_future`` /
+    ``create_isolated_context_task``) or None.  Posture:
+
+    - ANY attribute-call ``.<create_task|ensure_future>(...)`` is a spawn
+      form, whatever the owner (``asyncio.``, ``loop.``, ``self._loop.``,
+      ``tg.``, ``factory().``): H5 closure is fail-closed, and a non-asyncio
+      project object with a coincidentally named method registers its
+      disposition instead of bypassing the fence (R4 preferred option).
+    - A bare-name call is a spawn only when import analysis binds it to
+      asyncio (``from asyncio import create_task [as x]``); a project-local
+      same-named helper with no asyncio binding is never misflagged.
+    - ``create_isolated_context_task`` is ContextVar-safe but still
+      ledgered (A4.6).
+    """
+
+    func = node.func
+    if isinstance(func, ast.Attribute):
+        if func.attr in SPAWN_ATTRS:
+            return func.attr
+        if func.attr == ISOLATED_SPAWNER:
+            return ISOLATED_SPAWNER
+        return None
+    if isinstance(func, ast.Name):
+        if func.id in imports.asyncio_spawn_names:
+            return func.id
+        if func.id == ISOLATED_SPAWNER:
+            return ISOLATED_SPAWNER
+    return None
+
+
+def _spawn_site_cleared(rel: str, fn: str, spawns: set[tuple[str, str]]) -> bool:
+    """ONE shared registry-clearing predicate for spawn sites (exact dotted
+    function, short-name, and annotated-prefix matching)."""
+
+    if (rel, fn) in spawns:
+        return True
+    short = fn.split(".")[-1]
+    if (rel, short) in spawns:
+        return True
+    for file_part, fn_part in spawns:
+        if file_part == rel and fn_part and fn_part.split("(")[0] in fn:
+            return True
+    return False
+
+
+def collect_spawn_sites(rel: str, text: str) -> list[tuple[int, str, str]]:
+    """Enumerate every spawn-form call site in one source file as
+    ``(line, enclosing_function, form)`` — the shared census used by the
+    registry-completeness fence and the machine inventory (R3.3)."""
+
+    tree = ast.parse(text, filename=rel)
+    mapper = _FunctionMapper()
+    mapper.visit(tree)
+    imports = _collect_imports(tree)
+    sites: list[tuple[int, str, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            form = _classify_spawn_call(node, imports)
+            if form is not None:
+                sites.append((node.lineno, mapper.map.get(node.lineno, "<module>"), form))
+    return sites
 
 
 class _ImportTable:
@@ -285,8 +354,18 @@ class _FenceVisitor(ast.NodeVisitor):
         self.imports = imports
         self.violations: list[Violation] = []
         self.fn_stack: list[str] = []
-        # name -> True for cache-tainted aliases in the current function
+        # Per-function taint scopes (R1 three-state model):
+        # - ``alias_names``: PUBLISHED containers (view-owned — structural
+        #   AND descendant mutations are forbidden);
+        # - ``shallow_names``: OWNED shallow-copy outer containers whose
+        #   descendants are retained published references (outer structural
+        #   mutation safe; descendant mutation forbidden);
+        # - ``owned_subscripts``: ``name -> {constant keys}`` overridden with
+        #   owned values (the H4 ``working["nodes"] = list(...)`` shape), so
+        #   deeper writes through an overridden key read as owned.
         self.alias_names: list[set[str]] = []
+        self.shallow_names: list[set[str]] = []
+        self.owned_subscripts: list[dict[str, set]] = []
 
     # -- helpers ---------------------------------------------------------
     def _fn(self, lineno: int) -> str:
@@ -317,26 +396,19 @@ class _FenceVisitor(ast.NodeVisitor):
         return _required_permission(attr, ctx) in permissions
 
     def _spawn_cleared(self, lineno: int) -> bool:
-        fn = self._fn(lineno)
-        if (self.rel, fn) in self.spawns:
-            return True
-        short = fn.split(".")[-1]
-        if (self.rel, short) in self.spawns:
-            return True
-        # Spawn dispositions also carry helper annotations like
-        # "lifespan(connect_to_broker spawn)" — match on the prefix fn.
-        for file_part, fn_part in self.spawns:
-            if file_part == self.rel and fn_part and fn_part.split("(")[0] in fn:
-                return True
-        return False
+        return _spawn_site_cleared(self.rel, self._fn(lineno), self.spawns)
 
     # -- tracking --------------------------------------------------------
     def _visit_fn(self, node: ast.AST) -> None:
         name = getattr(node, "name", "<fn>")
         self.fn_stack.append(name)
         self.alias_names.append(set())
+        self.shallow_names.append(set())
+        self.owned_subscripts.append({})
         for child in ast.iter_child_nodes(node):
             self.visit(child)
+        self.owned_subscripts.pop()
+        self.shallow_names.pop()
         self.alias_names.pop()
         self.fn_stack.pop()
 
@@ -345,6 +417,12 @@ class _FenceVisitor(ast.NodeVisitor):
 
     def _current_aliases(self) -> set[str]:
         return self.alias_names[-1] if self.alias_names else set()
+
+    def _current_shallow(self) -> set[str]:
+        return self.shallow_names[-1] if self.shallow_names else set()
+
+    def _current_owned_subscripts(self) -> dict[str, set]:
+        return self.owned_subscripts[-1] if self.owned_subscripts else {}
 
     def _is_cache_origin_expr(self, node: ast.AST) -> bool:
         """True for direct cache-originating calls or view-structure attribute reads."""
@@ -361,8 +439,8 @@ class _FenceVisitor(ast.NodeVisitor):
             return True
         return False
 
-    def _is_copy_expr(self, node: ast.AST) -> bool:
-        """True for copy-constructor calls (``list(x)``/``dict(x)``/``copy(x)``…)."""
+    def _copy_kind(self, node: ast.AST) -> str | None:
+        """'shallow' | 'deep' for copy-constructor calls, else None."""
         while isinstance(node, ast.Await):
             node = node.value
         if isinstance(node, ast.Call):
@@ -370,49 +448,136 @@ class _FenceVisitor(ast.NodeVisitor):
             name = func.id if isinstance(func, ast.Name) else (
                 func.attr if isinstance(func, ast.Attribute) else ""
             )
-            return name in COPY_CONSTRUCTORS
-        return False
+            if name in DEEP_COPY_CONSTRUCTORS:
+                return "deep"
+            if name in SHALLOW_COPY_CONSTRUCTORS:
+                return "shallow"
+        return None
 
-    def _is_tainted_expr(self, node: ast.AST) -> bool:
-        """A4.1: cache-origin taint through aliases, subscripts, .get(), awaits."""
+    def _taint_of_expr(self, node: ast.AST) -> str | None:
+        """'tainted' (published) | 'shallow' (owned outer, published
+        descendants) | None (clean) — the ASSIGNMENT-time classification.
+
+        Taint flows through simple aliases, subscripts, ``.get(...)``
+        container extraction, awaited cached exports, and
+        ``nodes_export``/``nodes_by_id`` reads.  A subscript/extraction of a
+        SHALLOW name is TAINTED (the retained descendant is a published
+        reference).  Copy constructors reclassify: shallow copies are
+        'shallow'; deep copies are clean; unknown calls break taint.
+        """
         while isinstance(node, ast.Await):
             node = node.value
         if self._is_cache_origin_expr(node):
-            return True
+            return "tainted"
         if isinstance(node, ast.Name):
-            return node.id in self._current_aliases()
+            if node.id in self._current_aliases():
+                return "tainted"
+            if node.id in self._current_shallow():
+                return "shallow"
+            return None
         if isinstance(node, ast.Subscript):
-            # data["nodes"] where data is tainted -> the extracted container
-            # is the view's own structure.
-            return self._is_tainted_expr(node.value)
+            base = self._taint_of_expr(node.value)
+            # A subscript of a shallow copy yields a retained published
+            # descendant — tainted, never shallow.
+            return "tainted" if base in {"tainted", "shallow"} else None
         if isinstance(node, ast.Call):
             func = node.func
-            # Simple container extraction: tainted.get(...)
             if isinstance(func, ast.Attribute) and func.attr == "get":
-                return self._is_tainted_expr(func.value)
-            return False  # other calls (incl. copy constructors) break taint
-        return False
+                base = self._taint_of_expr(func.value)
+                return "tainted" if base in {"tainted", "shallow"} else None
+            copy_kind = self._copy_kind(node)
+            if copy_kind is not None and node.args:
+                arg_taint = self._taint_of_expr(node.args[0])
+                if arg_taint is None:
+                    return None
+                return "shallow" if copy_kind == "shallow" else None
+            return None  # other calls break taint
+        return None
+
+    def _taint_state_of(self, node: ast.AST) -> str:
+        """'tainted' | 'shallow' | 'clean' — the state of the OBJECT the
+        expression denotes (R1 mutation-sink evaluation, recursive).
+
+        A shallow name itself is OWNED (outer structural mutation is the
+        sanctioned COW pattern); a subscript/extraction BELOW a shallow
+        container is a retained published descendant ('tainted').  The
+        key-override ledger records the state of an overridden key —
+        ``working["nodes"] = list(view_list)`` installs an OWNED-SHALLOW
+        list, so ``working["nodes"][i] = patched`` is safe while
+        ``working["nodes"][i]["name"] = x`` remains forbidden.
+        """
+        while isinstance(node, ast.Await):
+            node = node.value
+        if isinstance(node, ast.Name):
+            if node.id in self._current_aliases():
+                return "tainted"
+            if node.id in self._current_shallow():
+                return "shallow"
+            return "clean"
+        if isinstance(node, ast.Attribute):
+            if node.attr in VIEW_ATTRS:
+                return "tainted"  # view-structure read: published regardless
+            return "tainted" if self._taint_state_of(node.value) == "tainted" else "clean"
+        if isinstance(node, ast.Subscript):
+            base = node.value
+            if isinstance(base, ast.Name) and isinstance(node.slice, ast.Constant):
+                override = self._current_owned_subscripts().get(base.id, {}).get(
+                    node.slice.value
+                )
+                if override is not None:
+                    return override
+            base_state = self._taint_state_of(base)
+            # A subscript of anything published-or-shallow yields a retained
+            # published descendant; a subscript of clean data is clean.
+            return "tainted" if base_state in {"tainted", "shallow"} else "clean"
+        return "clean"
+
+    def _is_published_derived(self, node: ast.AST) -> bool:
+        """True when the object ACTUALLY being mutated is published state."""
+        return self._taint_state_of(node) == "tainted"
 
     def _track_alias_assignment(self, targets: list[ast.expr], value: ast.AST) -> None:
-        tainted = self._is_tainted_expr(value)
+        taint = self._taint_of_expr(value)
         for target in targets:
             if isinstance(target, ast.Name):
-                if tainted:
+                if taint == "tainted":
                     self._current_aliases().add(target.id)
-                else:
-                    # Plain reassignment (or a copy constructor) clears taint.
+                    self._current_shallow().discard(target.id)
+                elif taint == "shallow":
+                    self._current_shallow().add(target.id)
                     self._current_aliases().discard(target.id)
+                else:
+                    # Plain reassignment (or a deep copy) clears taint.
+                    self._current_aliases().discard(target.id)
+                    self._current_shallow().discard(target.id)
+                # Reassignment invalidates the key-override ledger.
+                self._current_owned_subscripts().pop(target.id, None)
+            elif isinstance(target, ast.Subscript):
+                # Key-override ledger: name["k"] = <owned value> records the
+                # override WITH ITS STATE (clean | shallow); a published
+                # value discards any prior override.
+                if (
+                    isinstance(target.value, ast.Name)
+                    and isinstance(target.slice, ast.Constant)
+                ):
+                    ledger = self._current_owned_subscripts().setdefault(
+                        target.value.id, {}
+                    )
+                    if taint in {None, "shallow"}:
+                        ledger[target.slice.value] = (
+                            "clean" if taint is None else "shallow"
+                        )
+                    else:
+                        ledger.pop(target.slice.value, None)
 
     def _check_subscript_writes(self, targets: list[ast.expr], lineno: int, verb: str) -> None:
         for target in targets:
-            if (
-                isinstance(target, ast.Subscript)
-                and isinstance(target.value, ast.Name)
-                and target.value.id in self._current_aliases()
+            if isinstance(target, ast.Subscript) and self._is_published_derived(
+                target.value
             ):
                 self.violations.append(
                     Violation("mutable_alias", self.rel, lineno, self._fn(lineno),
-                              f"{verb} on cache alias {target.value.id!r}")
+                              f"{verb} on published cache structure")
                 )
 
     def visit_Assign(self, node: ast.Assign) -> None:
@@ -445,38 +610,6 @@ class _FenceVisitor(ast.NodeVisitor):
                           f"{_required_permission(node.attr, node.ctx)!r})")
             )
         self.generic_visit(node)
-
-    def _is_spawn_form(self, func: ast.expr, name: str) -> bool:
-        """A4.2/A4.3: is this create_task/ensure_future call an asyncio spawn?"""
-        if isinstance(func, ast.Name):
-            # from asyncio import create_task [as x]
-            return name in self.imports.asyncio_spawn_names
-        if not isinstance(func, ast.Attribute):
-            return False
-        owner = func.value
-        if isinstance(owner, ast.Name):
-            return (
-                owner.id in self.imports.asyncio_module_names
-                or owner.id == "loop"
-            )
-        if isinstance(owner, ast.Call):
-            # Loop-producing expression: <loop-call>.create_task(...) (A4.3).
-            inner = owner.func
-            if isinstance(inner, ast.Attribute) and inner.attr in LOOP_PRODUCERS:
-                base = inner.value
-                if isinstance(base, ast.Name) and (
-                    base.id in self.imports.asyncio_module_names
-                    or base.id in self.imports.asyncio_loop_producer_names
-                ):
-                    return True
-            elif isinstance(inner, ast.Name) and (
-                inner.id in self.imports.asyncio_loop_producer_names
-            ):
-                return True
-            # Conservative: ANY <call>.create_task() is an unknown spawn form
-            # (fail-closed: it needs a registry disposition, never a free pass).
-            return True
-        return False
 
     def visit_Call(self, node: ast.Call) -> None:
         func = node.func
@@ -519,36 +652,26 @@ class _FenceVisitor(ast.NodeVisitor):
                 Violation("timestamp_selector", self.rel, lineno, self._fn(lineno),
                           f"direct snapshot writer {name} outside the S02 authority")
             )
-        spawn_form = False
-        if name in SPAWN_ATTRS:
-            spawn_form = self._is_spawn_form(func, name)
-        elif isinstance(func, ast.Name):
-            # from asyncio import create_task [as x] — the call name is the
-            # local ALIAS, never the canonical attr.
-            spawn_form = name in self.imports.asyncio_spawn_names
-        if spawn_form and not self._spawn_cleared(lineno):
-            self.violations.append(
-                Violation("unclassified_spawn", self.rel, lineno, self._fn(lineno),
-                          f"unregistered task spawn {name}")
+        spawn_form = _classify_spawn_call(node, self.imports)
+        if spawn_form is not None and not self._spawn_cleared(lineno):
+            detail = (
+                "unregistered create_isolated_context_task spawn"
+                if spawn_form == ISOLATED_SPAWNER
+                else f"unregistered task spawn {spawn_form}"
             )
-        # A4.6: the isolated-context helper is ContextVar-safe, but every
-        # site still needs its H1 disposition in the registry.
-        if name == ISOLATED_SPAWNER and not self._spawn_cleared(lineno):
             self.violations.append(
-                Violation("unclassified_spawn", self.rel, lineno, self._fn(lineno),
-                          "unregistered create_isolated_context_task spawn")
+                Violation("unclassified_spawn", self.rel, lineno, self._fn(lineno), detail)
             )
-        # Mutating-method call on a tainted alias: X.append(...) etc.
-        if (
-            isinstance(func, ast.Attribute)
-            and func.attr in MUTATING_METHODS
-            and isinstance(func.value, ast.Name)
-            and func.value.id in self._current_aliases()
-        ):
-            self.violations.append(
-                Violation("mutable_alias", self.rel, lineno, self._fn(lineno),
-                          f"mutating method {func.attr} on cache alias {func.value.id!r}")
-            )
+        # Mutating-method call on a published structure: X.append(...) etc.
+        # R1: the receiver is evaluated RECURSIVELY (a published view list,
+        # a retained node dict, or a descendant of a shallow copy) — never
+        # only when the receiver is a bare name.
+        if isinstance(func, ast.Attribute) and func.attr in MUTATING_METHODS:
+            if self._is_published_derived(func.value):
+                self.violations.append(
+                    Violation("mutable_alias", self.rel, lineno, self._fn(lineno),
+                              f"mutating method {func.attr} on published cache structure")
+                )
         self.generic_visit(node)
 
 
