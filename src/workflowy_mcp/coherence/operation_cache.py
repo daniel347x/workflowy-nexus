@@ -38,6 +38,11 @@ from typing import Any
 from .adoption import is_unpopulated_view
 from .cache_view import CacheView, CacheViewPublisher
 from .errors import CacheViewError, CoherenceStateMissingError
+from .transition_effects import (
+    TransitionEffect,
+    apply_transition_effects_to_nodes,
+    derive_transition_effects,
+)
 
 # ---------------------------------------------------------------------------
 # Operation snapshot + task-local transport
@@ -252,7 +257,7 @@ async def pin_worker_operation_cache(
 #   id=coherence@publish-local-cache-view,
 #   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,
 #   kind=ast,
-#   comment=S03 transition COW bridge (§6.2): legacy eager patchers run against a private clone (bridge copies containers, transforms clone nodes before mutation), publish atomically with unchanged adopted markers + atomic dirty-ID commit, bounded CAS rebase on race (§12.4), and the §6.3 task-scoped read-your-writes snapshot overlay on success. S03-B audit amendments: A1 — the post-commit dirty sample is captured INSIDE the publisher critical section (commit wrapper -> attempt-local buffer, reset per CAS retry); A2 — the task-snapshot advance requires the publishing authority to match the snapshot owner (B1.2), never borrowing a foreign publisher's equal-marker COW chain. S03-CR-02: the winning attempt's touched node-ID set is computed per attempt (identity diff) and passed to the touched-aware commit INSIDE the critical section (the client's transition-COW overlay accumulator); the task-snapshot advance now follows FORWARD marker movement of the operation's own rebased publication (cross-epoch refresh race), never foreign/backward movement.
+#   comment=S03 transition COW bridge (§6.2): legacy eager patchers run against a private clone (bridge copies containers, transforms clone nodes before mutation), publish atomically with unchanged adopted markers + atomic dirty-ID commit, bounded CAS rebase on race (§12.4), and the §6.3 task-scoped read-your-writes snapshot overlay on success. S03-B audit amendments: A1 — the post-commit dirty sample is captured INSIDE the publisher critical section (commit wrapper -> attempt-local buffer, reset per CAS retry); A2 — the task-snapshot advance requires the publishing authority to match the snapshot owner (B1.2), never borrowing a foreign publisher's equal-marker COW chain. S03-CR-02 (sparse repair, supersedes the 4fb06a1 ID-only overlay + forward advance): the winning attempt's SPARSE transition effects (before/after field mask, canonical create record, tombstones) are derived per attempt and passed to the effect-aware commit INSIDE the critical section (the client's TransitionEffectPolicy accumulator); the task-snapshot advance now applies ONLY the operation's own sparse effect onto its PINNED view — markers NEVER move (Contracts A/B), never importing an unrelated newer generation.
 # ]
 def publish_local_cache_view(
     publisher: CacheViewPublisher,
@@ -260,7 +265,7 @@ def publish_local_cache_view(
     *,
     expected_view: CacheView | None = None,
     reason: str,
-    commit: Callable[[frozenset], None] | None = None,
+    commit: Callable[[Mapping[str, TransitionEffect]], None] | None = None,
     snapshot_dirty_ids: Callable[[], frozenset] | None = None,
     publishing_authority: Any = None,
     max_attempts: int = 4,
@@ -286,22 +291,26 @@ def publish_local_cache_view(
     optimism for a pre-computed transform); a stale basis never refuses —
     it selects the sanctioned rebase onto the newer current view (§12.4).
 
-    ``commit`` (S03-CR-02) is TOUCHED-AWARE: it receives the WINNING
-    attempt's touched node-ID set (an identity diff — a replaced/cloned
-    node object or an id absent from the final list marks that id), so the
-    caller can weld per-node overlay bookkeeping into the same critical
-    section as the swap.  The set is recomputed per attempt; a CAS-losing
-    attempt's set is discarded with the iteration.
+    ``commit`` (S03-CR-02 sparse repair) is EFFECT-AWARE: it receives the
+    WINNING attempt's derived sparse transition effects (a before/after
+    field mask over the owned vocabulary per touched node, a canonical
+    created record per creation, a tombstone per deletion — see
+    ``coherence.transition_effects.derive_transition_effects``), so the
+    caller can weld per-node effect bookkeeping into the same critical
+    section as the swap.  The effects are recomputed per attempt; a
+    CAS-losing attempt's effects are discarded with the iteration.
 
-    On success the current TASK's operation snapshot advances to the
-    successor when it belongs to the SAME cache authority (the §6.3
-    read-your-writes overlay).  S03-CR-02 amendment: the advance follows
-    FORWARD marker movement of the operation's OWN rebased publication
-    (a lineage publication racing the transform basis rebuilds the
-    successor onto the newer generation via §12.4; the advance carries
-    read-your-writes across that boundary so sequential same-operation
-    verification observes its own successful write).  Foreign-authority,
-    epoch-identity-collision, and backward movement still never advance.
+    On success the current TASK's operation snapshot gains the operation's
+    own write when the publication belongs to the SAME cache authority (the
+    §6.3 read-your-writes overlay).  Two paths (S03-CR-02 sparse repair):
+    an EQUAL-marker successor advances the task to the cumulative
+    same-generation successor (the sealed §6.3 rule); a NEWER-marker
+    successor — a lineage publication raced the transform's basis — never
+    moves the task's pinned markers and instead applies ONLY the
+    operation's own sparse effect onto its pinned view (Contracts A/B;
+    this SUPERSEDES the 4fb06a1 forward-movement amendment, which imported
+    the complete newer publisher generation into the running operation).
+    Foreign-authority publications still never advance the snapshot (A2).
 
     S03-B audit amendments (A1/A2):
 
@@ -334,13 +343,15 @@ def publish_local_cache_view(
         result = transform(working)
         if isinstance(result, Mapping):
             working = dict(result)
-        # S03-CR-02: this attempt's touched node-ID set (identity diff
-        # against the pre-transform containers; transforms clone node dicts
-        # before mutating, so a replaced object IS a touched node and an id
-        # absent from the final list IS a local deletion).  Computed BEFORE
-        # CacheView.build deep-owns the payload; consumed only by the
-        # WINNING attempt's commit inside the critical section.
-        touched = _touched_node_ids(current.nodes_export["nodes"], working["nodes"])
+        # S03-CR-02: this attempt's SPARSE transition effects (the
+        # canonical before/after field mask per touched node + created
+        # records + tombstones — the transition-mode field authority).
+        # Computed BEFORE CacheView.build deep-owns the payload; consumed
+        # only by the WINNING attempt's commit inside the critical section
+        # and by the task-local read-your-writes overlay.
+        effects = derive_transition_effects(
+            current.nodes_export["nodes"], working["nodes"]
+        )
         successor = CacheView.build(
             epoch_number=current.epoch_number,
             epoch_id=current.epoch_id,
@@ -355,15 +366,15 @@ def publish_local_cache_view(
         effective_commit = None
         if commit is not None or snapshot_dirty_ids is not None:
 
-            def _effective_commit(_touched=touched, _captured=captured_dirty) -> None:
+            def _effective_commit(_effects=effects, _captured=captured_dirty) -> None:
                 # Runs INSIDE publish_with_commit's critical section: the
-                # view swap, the touched-aware dirty/overlay bookkeeping,
+                # view swap, the effect-aware dirty/overlay bookkeeping,
                 # and the post-transition dirty sample are ONE atomic
                 # publication (B1.1).  Both bindings close over THIS
                 # attempt's values explicitly (default args) so a later
                 # retry's rebinding can never redirect this attempt's call.
                 if commit is not None:
-                    commit(_touched)
+                    commit(_effects)
                 if snapshot_dirty_ids is not None:
                     _captured.append(snapshot_dirty_ids())
 
@@ -377,6 +388,7 @@ def publish_local_cache_view(
             continue
         _advance_task_snapshot(
             published,
+            effects=effects,
             publishing_authority=authority,
             dirty_ids=captured_dirty[0] if captured_dirty else None,
         )
@@ -387,66 +399,42 @@ def publish_local_cache_view(
     ) from last_error
 
 
-def _touched_node_ids(before_nodes: Any, after_nodes: Any) -> frozenset:
-    """Identity-based touched-ID diff for one COW attempt (S03-CR-02).
-
-    ``before_nodes``/``after_nodes`` are the pre- and post-transform
-    container lists (NOT views): transforms clone node dicts before
-    mutating and append fresh dicts for creates, so a node object that is
-    not identity-equal to its predecessor marks that id as touched, and an
-    id present before but absent after is a local deletion.  Pure
-    container reordering with identical objects is NOT a touch.
-    """
-
-    before_by_id = {
-        str(node.get("id")): node
-        for node in before_nodes
-        if isinstance(node, dict) and node.get("id") is not None
-    }
-    seen: set[str] = set()
-    touched: set[str] = set()
-    for node in after_nodes:
-        if not isinstance(node, dict):
-            continue
-        node_id = node.get("id")
-        if node_id is None:
-            continue
-        node_id = str(node_id)
-        seen.add(node_id)
-        if before_by_id.get(node_id) is not node:
-            touched.add(node_id)
-    for node_id in before_by_id:
-        if node_id not in seen:
-            touched.add(node_id)
-    return frozenset(touched)
-
-
 def _advance_task_snapshot(
     published: CacheView,
     *,
+    effects: Mapping[str, TransitionEffect],
     publishing_authority: Any = None,
     dirty_ids: frozenset | None = None,
 ) -> None:
-    """§6.3 / W1: advance the PUBLISHING task's snapshot to its own write.
+    """§6.3 / W1: the PUBLISHING task's snapshot gains its OWN write.
 
     Fires only when the active snapshot belongs to the SAME cache authority
     as the publication.  The sole caller is the transition COW bridge, on
-    behalf of the publishing task's OWN transform — so the successor always
-    contains this operation's own write.  A publication from an unrelated
-    task can never rewrite this task's ContextVar.
+    behalf of the publishing task's OWN transform.  A publication from an
+    unrelated task can never rewrite this task's ContextVar.
 
-    S03-CR-02 amendment (cross-epoch refresh race): the advance follows
-    FORWARD marker movement, not only equal markers.  When a lineage
-    publication (refresh/epoch adoption) races the transform's basis, the
-    §12.4 rebase rebuilds the transform onto the newer generation, and the
-    successor's markers legitimately move.  Refusing to advance then hid
-    the operation's own successful write from sequential same-operation
-    verification — the defect this amendment closes.  The one-generation
-    invariant is preserved for everything NOT the operation's own
-    publication: foreign adoptions still never touch this snapshot (the
-    advance fires only from the bridge on the publishing task), sibling
-    tasks remain pinned (W1 task-scoping), backward movement and
-    epoch-identity collisions never advance.
+    Two paths, chosen by the successor's markers relative to the pinned
+    snapshot:
+
+    - EQUAL markers (the ordinary case — the transform's basis was the
+      pinned generation's own cumulative COW chain): the SEALED §6.3 rule
+      advances the task to the published successor — same operation id,
+      same epoch, same sequence, carrying the new content (the operation's
+      own write plus any racing SAME-generation patches; the equal-marker
+      cumulative-COW rule, seal item 3/4, makes that sound).  Contract A
+      forbids only NEWER-generation imports, never same-generation ones.
+    - NEWER markers (a lineage publication raced the transform's basis,
+      so the §12.4 rebase rebuilt the successor onto the newer
+      generation): S03-CR-02 SPARSE REPAIR (Contracts A/B — this
+      SUPERSEDES the 4fb06a1 forward-movement amendment, which adopted
+      the complete newer publisher generation into the running operation
+      mid-flight, a direct breach of the locked one-generation invariant
+      S03 §1.2/§6.3).  The task snapshot's markers NEVER move; it gains
+      ONLY the operation's own sparse effect applied onto its pinned view
+      (``apply_transition_effects_to_nodes``).  The process publisher
+      carries the newer generation + the operation's sparse effect; the
+      operation carries its pinned generation + the same sparse effect —
+      read-your-writes without re-adoption.
 
     S03-B audit amendment A2 (B1.2 completion): the authority check is
     load-bearing, not redundant.  Two distinct publishers for one account
@@ -458,14 +446,12 @@ def _advance_task_snapshot(
     ``CacheViewPublisher`` when one exists, else the client); a
     publication from any other authority never advances this snapshot.
 
-    DEPENDENCY (seal item 4): within one authority the equal-marker case
-    is sound because the equal-marker lineage rule (seal item 3,
-    ``_publish_lineage_view``) guarantees that same-(epoch, sequence)
-    publications arise ONLY through the cumulative process-local COW chain
-    — never from an arbitrary equal-marker lineage payload replacing the
-    chain.  Forward movement is sound because the bridge is the only
-    caller and only ever publishes the calling task's own rebased
-    transform output.
+    Sibling tasks remain pinned (W1 task-scoping): the advance rewrites
+    only THIS task's ContextVar.  On the cross-generation path, non-owned
+    fields (timestamps, ``data``, unknown metadata) are deliberately NOT
+    overlaid — the sparse effect vocabulary is the owned-field vocabulary;
+    the pinned view's other fields stay at their pinned-generation values
+    by design (Contract B).
     """
 
     snapshot = _OPERATION_CACHE_SNAPSHOT.get()
@@ -477,19 +463,33 @@ def _advance_task_snapshot(
         # chain a valid successor of this operation's pinned view.
         return
     if (
-        snapshot.view.epoch_number == published.epoch_number
-        and snapshot.view.epoch_id != published.epoch_id
+        published.epoch_number == snapshot.view.epoch_number
+        and published.epoch_id == snapshot.view.epoch_id
+        and published.adopted_sequence == snapshot.view.adopted_sequence
     ):
-        # Same epoch number wearing a different identity: never advance
-        # (defensive; identity collisions fail closed elsewhere).
+        # Sealed §6.3 equal-marker rule: advance to the cumulative
+        # same-generation successor (contains this operation's own write).
+        _OPERATION_CACHE_SNAPSHOT.set(
+            _snapshot_for_view(snapshot, published, dirty_ids=dirty_ids)
+        )
         return
-    if (published.epoch_number, published.adopted_sequence) < (
-        snapshot.view.epoch_number,
-        snapshot.view.adopted_sequence,
-    ):
-        # Publisher monotonicity makes a backward successor impossible;
-        # guard anyway — never move the pinned generation backwards.
-        return
+    # Cross-generation successor: NEVER move the pinned markers — overlay
+    # only the operation's own sparse effect onto the pinned view.
+    if effects:
+        overlaid_nodes = apply_transition_effects_to_nodes(
+            snapshot.view.nodes_export["nodes"], effects
+        )
+        payload = dict(snapshot.view.nodes_export)
+        payload["nodes"] = overlaid_nodes
+        overlaid = CacheView.build(
+            epoch_number=snapshot.view.epoch_number,
+            epoch_id=snapshot.view.epoch_id,
+            adopted_sequence=snapshot.view.adopted_sequence,
+            nodes_export=payload,
+            account_scope_id=snapshot.view.account_scope_id,
+        )
+    else:
+        overlaid = snapshot.view
     _OPERATION_CACHE_SNAPSHOT.set(
-        _snapshot_for_view(snapshot, published, dirty_ids=dirty_ids)
+        _snapshot_for_view(snapshot, overlaid, dirty_ids=dirty_ids)
     )

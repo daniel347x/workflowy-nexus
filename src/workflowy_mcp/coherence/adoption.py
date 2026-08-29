@@ -64,6 +64,7 @@ from .snapshot_store import (
     materialize_current_payload,
     read_journal_records,
 )
+from .transition_effects import merge_offer_with_transition_effects
 
 # ---------------------------------------------------------------------------
 # The unpopulated ("no cache") sentinel view
@@ -243,17 +244,27 @@ def _cas_publish(
 
     ``build(current)`` returns the candidate successor, or ``None`` when
     the current view already satisfies the goal (no publication needed).
-    ``build`` runs OUTSIDE the publisher mutex; the swap is identity-CAS.
+    S03-CR-02: ``build`` may instead return a ``(candidate, commit)``
+    tuple — the commit then runs under the SAME publisher critical section
+    as the swap (``publish_with_commit``), welding per-attempt sparse
+    transition-effect bookkeeping to the publication.  ``build`` runs
+    OUTSIDE the publisher mutex; the swap is identity-CAS.
     """
 
     last_error: Exception | None = None
     for _attempt in range(max_attempts):
         current = publisher.capture()
-        candidate = build(current)
-        if candidate is None:
+        built = build(current)
+        if built is None:
             return current, False
+        candidate, commit = built if isinstance(built, tuple) else (built, None)
         try:
-            publisher.publish(candidate, expected_current=current)
+            if commit is not None:
+                publisher.publish_with_commit(
+                    candidate, expected_current=current, commit=commit
+                )
+            else:
+                publisher.publish(candidate, expected_current=current)
             return candidate, True
         except CacheViewError as exc:
             last_error = exc
@@ -381,13 +392,41 @@ def _publish_epoch_view(
     records_applied: int,
     diagnostics: list[dict[str, Any]],
 ) -> CacheAdoptionResult:
-    """Regression-guarded publication of a reloaded/recovered view."""
+    """Regression-guarded publication of a reloaded/recovered view.
 
-    def build(current: CacheView) -> CacheView | None:
+    S03-CR-02 (Contract D): when the publisher carries a transition-effect
+    policy (every real client publisher — coherence-internal/test
+    publishers leave it ``None`` and keep the sealed no-overlay behavior),
+    the offered view is rebased through the ONE sparse merge authority
+    (``merge_offer_with_transition_effects``) and the surviving-effect /
+    legacy-dirty bookkeeping commits atomically with the swap.  This is
+    what makes ordinary cross-process epoch adoption (WO-1) and clean-base
+    recovery (CF-S03CR-10) converge with — never silently erase — a
+    process-local verified COW write: a COW patch racing recovery
+    materialization is already composed in the policy store, so the merge
+    picks it up on the winning CAS attempt whichever side lands first.
+    """
+
+    policy = getattr(publisher, "transition_policy", None)
+
+    def build(current: CacheView) -> CacheView | tuple[CacheView, Any] | None:
         if not is_unpopulated_view(current) and _markers(current) >= _markers(new_view):
             # A newer/equivalent local view already exists — never regress.
             return None
-        return new_view
+        if policy is None:
+            return new_view
+        effects = policy.snapshot_effects()
+        if not effects:
+            return new_view
+        merged = merge_offer_with_transition_effects(new_view, effects)
+
+        def _commit(_merged=merged) -> None:
+            # Inside the same critical section as the swap: replace the
+            # effect store with the merge's surviving effects and mark the
+            # merge's legacy-dirty evidence (carry/conflict — Contract E).
+            policy.commit_merge(_merged.surviving_effects, _merged.dirty_ids)
+
+        return merged.rebased, _commit
 
     published, did_publish = _cas_publish(publisher, build, context=disposition)
     final_disposition = disposition if did_publish else "already_current"
@@ -446,7 +485,7 @@ def _reload_from_manifest(
 #   id=coherence@adopt-manifest-head,
 #   slice_labels=ra-coherence,ra-coherence-journal,ra-workflowy-cache,nexus--architecture,core-v1-keep,
 #   kind=ast,
-#   comment=S03 journal adoption engine (§5): lock-free fast head check; slow-path snapshot capture under the coherence mutex (orphan recovery, contiguous record reads); same-epoch tail replay with rebase-on-race CAS (never discards a local patch, never regresses); epoch reload from the manifest base only; one clean-base recovery; markers publish only with a completed view; coherence mutex -> publisher mutex, replay always outside.,
+#   comment=S03 journal adoption engine (§5): lock-free fast head check; slow-path snapshot capture under the coherence mutex (orphan recovery, contiguous record reads); same-epoch tail replay with rebase-on-race CAS (never discards a local patch, never regresses); epoch reload from the manifest base only; one clean-base recovery; markers publish only with a completed view; coherence mutex -> publisher mutex, replay always outside. S03-CR-02: epoch-reload/recovery publication rebases through the ONE sparse transition-effect merge when the publisher carries a policy (WO-1 cross-process overlay bypass closed; CF-S03CR-10 recovery/COW race converges).,
 # ]
 async def adopt_manifest_head(
     *,

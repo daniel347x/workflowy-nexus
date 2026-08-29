@@ -6,10 +6,13 @@ Each section names its finding:
   the detached worker's manifest-lineage validation accepts the job
   (``weave_worker.main`` refuses a lineage-less job before current-head
   pinning, with zero mutation).
-- S03-CR-02: a strict-newer lineage publication rebases the transition-COW
-  overlay (verified local writes) instead of silently erasing them, and the
-  operation's own rebased publication advances its task snapshot across the
-  generation boundary (read-your-writes).
+- S03-CR-02 (sparse repair, SUPERSEDING the 4fb06a1 ID-only overlay and
+  its forward task-snapshot advance): every epoch/lineage publication
+  route rebases through the ONE sparse transition-effect merge (per-field
+  authority — reflect / stale-carry / conflict-offer-wins, with
+  legacy-dirty evidence on every non-clean resolution), and a running
+  operation's task snapshot keeps its PINNED generation plus only its own
+  sparse write (never the newer publisher generation).
 - S03-CR-03: the selectable legacy MCP profile is boundary-migrated at
   registration (never boundaryless-loud, never fail-soft), and
   ``_modal_cache_nodes_by_id`` fails closed on a missing boundary.
@@ -31,6 +34,7 @@ from workflowy_mcp.coherence import (
     initialize_manifest_if_absent,
     manifest_with_updates,
     new_bootstrap_manifest,
+    read_manifest,
     write_manifest,
 )
 from workflowy_mcp.coherence.operation_cache import (
@@ -166,19 +170,22 @@ def _make_lineage_nexus_client(tmp_path: Path, monkeypatch, nodes=BASE_NODES):
 
 
 def test_cr02_first_attempt_rebases_cow_overlay(tmp_path, monkeypatch):
-    """CR-02 reachability (first-attempt path): the lineage adapter is entered
-    with the COW chain ALREADY current — no CAS race is needed for the bug.
-    The newer epoch payload must not erase the verified local write."""
+    """CR-02/WO-1 (first-attempt path): the lineage adapter is entered with
+    the COW chain ALREADY current — no CAS race is needed for the bug.  A
+    STALE newer epoch payload (carrying the pre-write value) must not erase
+    the verified local write: the sparse effect carries its OWNED field,
+    leaves legacy-dirty evidence, and preserves the offer's unrelated
+    content (never whole-node)."""
     client, _jr, _sd = _make_client(tmp_path, monkeypatch)
     _populate(client)
     client._apply_update_to_nodes_export_cache(_node_model("A", name="local-write"))
-    assert client._transition_cow_overlay_ids == {"A"}
+    assert set(client._transition_cow_effects) == {"A"}
 
     published = client._publish_lineage_view(
         {
             "nodes": [
-                s02_node("A", name="stale-refresh"),
-                s02_node("B", name="beta", parent_id="A"),
+                s02_node("A", name="alpha"),  # stale: carries the pre-write value
+                s02_node("B", name="beta-b-new", parent_id="A"),
             ]
         },
         epoch_number=2,
@@ -190,17 +197,19 @@ def test_cr02_first_attempt_rebases_cow_overlay(tmp_path, monkeypatch):
     )
 
     assert published.epoch_number == 2
-    assert published.nodes_by_id["A"]["name"] == "local-write"  # write carried
-    assert published.nodes_by_id["B"]["name"] == "beta"  # payload otherwise adopted
-    # Carried, not reflected (the payload predated the write): stays overlaid
-    # until a later offer reflects it.
-    assert client._transition_cow_overlay_ids == {"A"}
+    assert published.nodes_by_id["A"]["name"] == "local-write"  # owned field carried
+    assert published.nodes_by_id["B"]["name"] == "beta-b-new"  # offer adopted otherwise
+    # The offer predated the write: the effect survives (with dirty
+    # evidence) until a reflecting offer retires it.
+    assert set(client._transition_cow_effects) == {"A"}
+    assert set(client._transition_cow_effects["A"].fields) == {"name", "completed"}
+    assert "A" in client._nodes_export_dirty_ids
 
 
 def test_cr02_cas_race_rebases_onto_cow_successor(tmp_path, monkeypatch):
-    """CR-02 reachability (the finding's deterministic repro): a COW successor
-    wins the CAS race between the lineage adapter's capture and its publish;
-    the retry must rebase the local write onto the epoch payload."""
+    """CR-02/WO-1 (the finding's deterministic repro): a COW successor wins
+    the CAS race between the lineage adapter's capture and its publish;
+    the retry must rebase the local write SPARSELY onto the epoch payload."""
     client, _jr, _sd = _make_client(tmp_path, monkeypatch)
     _populate(client)
     publisher = client._cache_view_publisher
@@ -213,7 +222,7 @@ def test_cr02_cas_race_rebases_onto_cow_successor(tmp_path, monkeypatch):
             fired["done"] = True
             # A transition-COW write lands between the lineage adapter's
             # capture and its CAS attempt (through the REAL client bridge,
-            # so the overlay accumulates exactly as in production).
+            # so the sparse effect accumulates exactly as in production).
             client._apply_update_to_nodes_export_cache(
                 _node_model("A", name="local-write")
             )
@@ -224,7 +233,7 @@ def test_cr02_cas_race_rebases_onto_cow_successor(tmp_path, monkeypatch):
     published = client._publish_lineage_view(
         {
             "nodes": [
-                s02_node("A", name="stale-refresh"),
+                s02_node("A", name="alpha"),  # stale: predates the write
                 s02_node("B", name="beta", parent_id="A"),
             ]
         },
@@ -239,18 +248,20 @@ def test_cr02_cas_race_rebases_onto_cow_successor(tmp_path, monkeypatch):
     assert fired["done"] is True  # the race really fired
     assert published.epoch_number == 2
     assert published.nodes_by_id["A"]["name"] == "local-write"
-    assert client._transition_cow_overlay_ids == {"A"}
+    assert set(client._transition_cow_effects) == {"A"}
+    assert "A" in client._nodes_export_dirty_ids
 
 
 @async_test
-async def test_cr02_reverse_order_epoch_then_cow_advances_task_snapshot(
+async def test_cr02_reverse_order_task_snapshot_pins_t1_plus_own_write(
     tmp_path, monkeypatch
 ):
-    """CR-02 reverse ordering: the epoch advance wins first; the operation's
-    own COW patch then rebases onto the newer generation, and the task
-    snapshot ADVANCES forward so sequential same-operation verification
-    observes its own successful write."""
-    client, _paths = _make_lineage_client(tmp_path, monkeypatch)
+    """CR-02/WO-3 (Contracts A/B): the epoch advance wins first; the
+    operation's own COW patch then rebases onto the newer generation for
+    the PROCESS publisher, while the operation's task snapshot keeps its
+    PINNED T1 markers and gains ONLY its own sparse write — never the
+    unrelated T2 changes (no mid-operation re-adoption)."""
+    client, paths = _make_lineage_client(tmp_path, monkeypatch)
 
     async with cache_operation_boundary(client, "op") as snapshot:
         pinned_epoch_id = snapshot.view.epoch_id
@@ -258,15 +269,41 @@ async def test_cr02_reverse_order_epoch_then_cow_advances_task_snapshot(
             snapshot.view.epoch_number,
             snapshot.view.adopted_sequence,
         )
-        # A racing refresh adoption publishes the newer epoch FIRST (stale).
+        # A racing refresh (same host) publishes the newer epoch FIRST, with
+        # an UNRELATED T2 change to B (A stays at its pre-write value).  The
+        # refresh cuts the epoch on disk AND adopts locally — mirror both.
+        t2_nodes = [
+            s02_node("A", name="alpha"),
+            s02_node("B", name="t2-beta", parent_id="A"),
+            s02_node("C", name="gamma", parent_id="B"),
+        ]
+        manifest = read_manifest(paths, required=True)
+        candidate = write_snapshot_candidate(
+            new_snapshot_candidate_path(tmp_path / "snapshots"),
+            {"nodes": [dict(n) for n in t2_nodes]},
+            account_scope_id=paths.account_root.name,
+            epoch_number=manifest.epoch_number + 1,
+            epoch_id="f" * 32,
+            incorporated_through_seq=0,
+            publication_kind="full_refresh",
+        )
+        write_manifest(
+            paths,
+            manifest_with_updates(
+                manifest,
+                epoch_number=manifest.epoch_number + 1,
+                epoch_id="f" * 32,
+                previous_epoch_id=manifest.epoch_id,
+                base_snapshot_path=candidate,
+                base_incorporated_through_seq=0,
+                journal_floor_seq=1,
+                journal_head_seq=0,
+            ),
+            expected_epoch_id=manifest.epoch_id,
+            expected_head_seq=manifest.journal_head_seq,
+        )
         stale = client._publish_lineage_view(
-            {
-                "nodes": [
-                    s02_node("A", name="stale-refresh"),
-                    s02_node("B", name="beta", parent_id="A"),
-                    s02_node("C", name="gamma", parent_id="B"),
-                ]
-            },
+            {"nodes": [dict(n) for n in t2_nodes]},
             epoch_number=snapshot.view.epoch_number + 1,
             epoch_id="f" * 32,
             adopted_sequence=0,
@@ -278,36 +315,46 @@ async def test_cr02_reverse_order_epoch_then_cow_advances_task_snapshot(
         # The operation's pinned generation is undisturbed (pinning intact).
         assert current_operation_cache().view.epoch_id == pinned_epoch_id
         assert current_operation_cache().nodes_by_id["A"]["name"] == "alpha"
+        assert current_operation_cache().nodes_by_id["B"]["name"] == "beta"
 
         # The operation's own eager write rebases onto the newer generation.
         client._apply_update_to_nodes_export_cache(_node_model("A", name="local-write"))
 
-        # Publisher holds the write (rebased §12.4)...
-        assert (
-            client._cache_view_publisher.capture().nodes_by_id["A"]["name"]
-            == "local-write"
-        )
-        # ...and the task snapshot ADVANCES forward with its own write.
+        # Publisher: T2 + the operation's write...
+        published_view = client._cache_view_publisher.capture()
+        assert published_view.epoch_id == "f" * 32
+        assert published_view.nodes_by_id["A"]["name"] == "local-write"
+        assert published_view.nodes_by_id["B"]["name"] == "t2-beta"
+        # ...task snapshot: T1 markers + ONLY the operation's own write —
+        # it must NOT import the unrelated T2 change to B.
         verifier = current_operation_cache()
-        assert verifier.nodes_by_id["A"]["name"] == "local-write"
-        assert verifier.view.epoch_id == "f" * 32
+        assert verifier.nodes_by_id["A"]["name"] == "local-write"  # read-your-writes
+        assert verifier.nodes_by_id["B"]["name"] == "beta"  # NOT t2-beta
+        assert verifier.view.epoch_id == pinned_epoch_id
         assert (
             verifier.view.epoch_number,
             verifier.view.adopted_sequence,
-        ) >= pinned_markers
+        ) == pinned_markers
         assert verifier.operation_id == snapshot.operation_id
+
+    # A NEW operation captures T2 normally (boundary adoption).
+    async with cache_operation_boundary(client, "op-next") as fresh:
+        assert fresh.view.epoch_id == "f" * 32
+        assert fresh.nodes_by_id["A"]["name"] == "local-write"
+        assert fresh.nodes_by_id["B"]["name"] == "t2-beta"
 
 
 def test_cr02_carries_local_create_and_delete(tmp_path, monkeypatch):
     """CR-02: a locally created node is carried INTO the epoch payload and a
-    locally deleted node is carried OUT of it (both remain overlaid)."""
+    locally deleted node is carried OUT of it (both stay in the store with
+    dirty evidence until a reflecting offer retires them)."""
     client, _jr, _sd = _make_client(tmp_path, monkeypatch)
     _populate(client, nodes=BASE_NODES[:2])  # A, B only
     client._apply_create_to_nodes_export_cache(
         _node_model("N", name="created"), parent_id="A"
     )
     client._apply_delete_to_nodes_export_cache("B")
-    assert client._transition_cow_overlay_ids == {"N", "B"}
+    assert set(client._transition_cow_effects) == {"N", "B"}
 
     published = client._publish_lineage_view(
         {
@@ -327,12 +374,14 @@ def test_cr02_carries_local_create_and_delete(tmp_path, monkeypatch):
     assert "N" in published.nodes_by_id  # creation carried forward
     assert published.nodes_by_id["N"]["name"] == "created"
     assert "B" not in published.nodes_by_id  # deletion carried forward
-    assert client._transition_cow_overlay_ids == {"N", "B"}  # still unreflected
+    assert set(client._transition_cow_effects) == {"N", "B"}  # still unreflected
+    assert client._nodes_export_dirty_ids >= {"N", "B"}  # dirty evidence marked
 
 
 def test_cr02_overlay_carries_until_an_offer_reflects_the_write(tmp_path, monkeypatch):
-    """CR-02: consecutive non-reflecting publications (e.g. compat patches)
-    never lose the write; the first offer that REFLECTS it trims the overlay."""
+    """CR-02/Contract E: consecutive non-reflecting publications never lose
+    the write (dirty evidence persists); the first offer that REFLECTS the
+    write retires the effect and the state goes clean."""
     client, _jr, _sd = _make_client(tmp_path, monkeypatch)
     _populate(client)
     client._apply_update_to_nodes_export_cache(_node_model("A", name="local-write"))
@@ -348,7 +397,8 @@ def test_cr02_overlay_carries_until_an_offer_reflects_the_write(tmp_path, monkey
         clear_dirty=True,
     )
     assert first.nodes_by_id["A"]["name"] == "local-write"
-    assert client._transition_cow_overlay_ids == {"A"}
+    assert set(client._transition_cow_effects) == {"A"}
+    assert "A" in client._nodes_export_dirty_ids
 
     # Publication 2: also non-reflecting — the write survives again.
     second = client._publish_lineage_view(
@@ -361,9 +411,11 @@ def test_cr02_overlay_carries_until_an_offer_reflects_the_write(tmp_path, monkey
         clear_dirty=True,
     )
     assert second.nodes_by_id["A"]["name"] == "local-write"
-    assert client._transition_cow_overlay_ids == {"A"}
+    assert set(client._transition_cow_effects) == {"A"}
+    assert "A" in client._nodes_export_dirty_ids
 
-    # Publication 3: a refresh whose export captured the write — reflected.
+    # Publication 3: a refresh whose export captured the write — every
+    # owned field reflects, the effect retires, and the state goes clean.
     # (Production export nodes always carry `completed` per the P6 probe, so
     # the fixture mirrors that shape for the semantic reflection check.)
     third = client._publish_lineage_view(
@@ -381,7 +433,8 @@ def test_cr02_overlay_carries_until_an_offer_reflects_the_write(tmp_path, monkey
         clear_dirty=True,
     )
     assert third.nodes_by_id["A"]["name"] == "local-write"
-    assert client._transition_cow_overlay_ids == set()
+    assert client._transition_cow_effects == {}
+    assert "A" not in client._nodes_export_dirty_ids
 
 
 def test_cr02_equal_marker_offer_still_preserves_cow_chain(tmp_path, monkeypatch):
@@ -404,7 +457,7 @@ def test_cr02_equal_marker_offer_still_preserves_cow_chain(tmp_path, monkeypatch
 
     assert returned is current
     assert client._cache_view_publisher.capture().nodes_by_id["A"]["name"] == "local-write"
-    assert client._transition_cow_overlay_ids == {"A"}
+    assert set(client._transition_cow_effects) == {"A"}
 
 
 # ===========================================================================

@@ -237,6 +237,66 @@
           "why": "CARTO launch admission footprints derive from the operation's pinned view when a boundary is active (one operation, one generation, end to end); the freshness selection's newer cache_by_id is the no-boundary fallback only"
         }
       ]
+    },
+    {
+      "amendment": "S03-CR-02 complete sparse repair + CF-S03CR-10 closure (one-shot work order; NOT a remediation chain)",
+      "baseline_commit": "4fb06a1",
+      "entries": [
+        {
+          "finding": "S03-CR-02 (WO-2/WO-3 sparse representation)",
+          "file": "src/workflowy_mcp/coherence/transition_effects.py (NEW)",
+          "symbols": [
+            "FieldWrite",
+            "TransitionEffect",
+            "TransitionMerge",
+            "TRANSITION_OWNED_FIELDS",
+            "derive_transition_effects",
+            "compose_transition_effect",
+            "merge_offer_with_transition_effects",
+            "apply_transition_effects_to_nodes",
+            "TransitionEffectPolicy"
+          ],
+          "disposition": "created",
+          "why": "the ONE sparse, field-authoritative transition-effect authority (Contract C/D): a before/after field mask over the owned vocabulary per touched node, canonical created records, and tombstones — replacing the 4fb06a1 ID-only overlay wholesale. The pure three-way merge (reflect / stale-carry / conflict-offer-wins + legacy-dirty evidence) is consumed by EVERY epoch/lineage publication route; the per-publisher policy carries the store so the adoption engine (which never sees the client) applies the identical policy."
+        },
+        {
+          "finding": "S03-CR-02 (WO-1 Contract D) + CF-S03CR-10 (WO-4)",
+          "file": "src/workflowy_mcp/coherence/adoption.py + src/workflowy_mcp/coherence/cache_view.py",
+          "symbols": [
+            "_publish_epoch_view (policy-consulting sparse merge + atomic commit)",
+            "_cas_publish ((candidate, commit) tuple support)",
+            "CacheViewPublisher.__init__ (optional transition_policy kwarg)"
+          ],
+          "disposition": "modified",
+          "why": "ordinary cross-process epoch reload (adopt_manifest_head -> _reload_from_manifest -> _publish_epoch_view) and clean-base recovery (_recover_from_base) now rebase through the SAME sparse merge authority as the client lineage adapter — the overlay can no longer be bypassed by cross-process adoption (WO-1), and recovery converges with a racing COW patch instead of erasing it (CF-S03CR-10, forced-interleave tested)."
+        },
+        {
+          "finding": "S03-CR-02 (WO-3 Contracts A/B)",
+          "file": "src/workflowy_mcp/coherence/operation_cache.py",
+          "symbols": [
+            "publish_local_cache_view (effect-aware commit; per-attempt sparse derivation)",
+            "_advance_task_snapshot (two-path rule)",
+            "_touched_node_ids REMOVED"
+          ],
+          "disposition": "modified",
+          "why": "the bridge derives sparse transition effects per attempt; the task-snapshot advance is a two-path rule — sealed §6.3 equal-marker successor advance for same-generation races, and pinned-markers + own-sparse-effect overlay for cross-generation races (SUPERSEDES the 4fb06a1 forward-movement amendment, which imported the complete newer publisher generation into a running operation)."
+        },
+        {
+          "finding": "S03-CR-02 (client integration)",
+          "file": "src/workflowy_mcp/client/api_client_core.py",
+          "symbols": [
+            "WorkFlowyClientCore._transition_effect_policy (replaces _transition_cow_overlay_ids)",
+            "WorkFlowyClientCore._transition_cow_effects (read-only introspection property)",
+            "WorkFlowyClientCore._publish_lineage_view (shared sparse merge path)",
+            "WorkFlowyClientCore.publish_local_cache_view (effect-aware overlay accumulation)",
+            "WorkFlowyClientCore._rebase_transition_cow_overlay REMOVED",
+            "_reflection_semantic_equal REMOVED",
+            "_REFLECTION_COMPARE_KEYS REMOVED"
+          ],
+          "disposition": "modified",
+          "why": "the client accumulates sparse effects under the publisher mutex and routes its lineage adapter through the one shared merge; the 4fb06a1 ID-only overlay symbols are removed, never grandfathered."
+        }
+      ]
     }
   ],
   "explicitly_out_of_scope": [

@@ -126,11 +126,19 @@ class CacheViewPublisher:
     privately and publish a new view.
     """
 
-    def __init__(self, initial: CacheView) -> None:
+    def __init__(self, initial: CacheView, *, transition_policy: Any = None) -> None:
         if not isinstance(initial, CacheView):
             raise CacheViewError("CacheViewPublisher requires an initial CacheView")
         self._mutex = threading.Lock()
         self._view = initial
+        # S03-CR-02: optional sparse transition-effect policy (a
+        # TransitionEffectPolicy from coherence.transition_effects, or None).
+        # When present, epoch-reload/recovery publication rebases the offer
+        # through the ONE sparse merge authority and commits the surviving
+        # effects atomically with the swap (coherence.adoption._publish_epoch_view).
+        # Plain attribute (never forbidden); coherence-internal/test publishers
+        # leave it None and keep the sealed no-overlay behavior.
+        self.transition_policy = transition_policy
 
     def capture(self) -> CacheView:
         """Return one stable view reference (safe to retain across swaps)."""

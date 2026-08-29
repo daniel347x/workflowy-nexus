@@ -3,7 +3,7 @@
 import json
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -24,6 +24,11 @@ from ..coherence.errors import (
     CacheViewError,
     CoherenceAccountMismatchError,
     JournalIntegrityError,
+)
+from ..coherence.transition_effects import (
+    TransitionEffect,
+    TransitionEffectPolicy,
+    merge_offer_with_transition_effects,
 )
 from ..config import get_runtime_subdir
 from ..models import (
@@ -275,43 +280,6 @@ def _assert_lineage_identity_compatible(current: CacheView, offered: CacheView) 
         )
 
 
-# S03-CR-02: the overlay REFLECTION check compares only the semantic content
-# fields the transition-era eager mutations verify and own.  Server-managed
-# metadata (createdAt/modifiedAt/completedAt, the opaque data blob) and
-# legacy wire-alias leftovers (nm/no/cp/ch/created/modified, which the eager
-# patchers merge into cache nodes from WorkFlowyNode model dumps) are
-# excluded — a byte-exact comparison would never fire in production and the
-# overlay would never trim.
-_REFLECTION_COMPARE_KEYS = ("name", "note", "parent_id", "priority", "completed")
-
-
-def _reflection_semantic_equal(offered: Any, local: Any) -> bool:
-    """True when the offered node already reflects the local node's content.
-
-    Both sides are canonicalized through the ONE S01 codec under
-    JOURNAL_SEMANTIC (zero additional decoding — both are already in
-    semantic space: the local node via the eager patcher's normalize, the
-    offered node via the export's FULL_EXPORT_REPLACE pass) and compared on
-    the mutation-owned content fields only.  The documented W1 tolerated
-    edge (literal-entity content whose live-merge vs full-export decode may
-    legitimately differ by one layer) simply never reflects — the node stays
-    overlaid and is re-carried (conservative, correct, retired with the
-    bridge in S16).
-    """
-
-    from ..coherence.canonical_node import (
-        IngestionProfile,
-        canonicalize_cache_node,
-    )
-
-    canonical_offered = canonicalize_cache_node(offered, IngestionProfile.JOURNAL_SEMANTIC)
-    canonical_local = canonicalize_cache_node(local, IngestionProfile.JOURNAL_SEMANTIC)
-    return all(
-        canonical_offered.get(key) == canonical_local.get(key)
-        for key in _REFLECTION_COMPARE_KEYS
-    )
-
-
 # ARCHITECTURE NOTE - CLIENT INHERITANCE "NAMESPACE" CHAIN
 # ---------------------------------------------------------------------------
 # The Workflowy client is ONE logical object split across three files, chained
@@ -413,15 +381,24 @@ class WorkFlowyClientCore:
         # as dirty".  Every mutation of this set that is coupled to a cache
         # transform is serialized under the publisher mutex (S03 §6.2).
         self._nodes_export_dirty_ids: set[str] = set()
-        # S03-CR-02: transition-COW overlay — node IDs touched by legacy
-        # eager-patch COW publications since the last lineage adoption.
-        # _publish_lineage_view rebases these IDs' local content onto a
-        # newer offered lineage view so a refresh/epoch publication can
-        # never silently erase a just-verified local write; an ID drops
-        # out only when an offered payload already reflects the local
-        # state.  Transition-only bookkeeping (retires with the bridge in
-        # S16); every mutation is welded under the publisher mutex.
-        self._transition_cow_overlay_ids: set[str] = set()
+        # S03-CR-02 (sparse repair — SUPERSEDES the 4fb06a1 ID-only
+        # `_transition_cow_overlay_ids`): the transition-effect policy —
+        # one per-publisher store of SPARSE, field-authoritative local
+        # effects (before/after field masks over the owned vocabulary,
+        # canonical created records, tombstones) accumulated from legacy
+        # eager-patch COW publications.  EVERY epoch/lineage publication
+        # route (this client's `_publish_lineage_view` AND the adoption
+        # engine's `_publish_epoch_view`, via the publisher-attached
+        # policy) rebases strict-newer offers through the ONE shared merge
+        # authority, so a refresh/epoch publication can never silently
+        # erase a just-verified local write, and a later legitimate server
+        # value can never be masked forever (every non-clean resolution
+        # leaves legacy-dirty evidence).  Transition-only bookkeeping
+        # (retires with the bridge in S16); every mutation is welded under
+        # the publisher mutex.
+        self._transition_effect_policy = TransitionEffectPolicy(
+            on_dirty=self._nodes_export_dirty_ids.update
+        )
         # S02 §10.3: malformed/mismatched coherence lineage at warm start is
         # recorded DISTINCTLY here (never silently reduced to best-effort
         # cache-missing).  None means no lineage fault observed.
@@ -434,7 +411,8 @@ class WorkFlowyClientCore:
         # (written only inside _publish_lineage_view's atomic commit).
         self._cache_view_snapshot_timestamp: str | None = None
         self._cache_view_publisher: CacheViewPublisher = CacheViewPublisher(
-            unpopulated_cache_view(account_scope_id=self._safe_account_scope_id())
+            unpopulated_cache_view(account_scope_id=self._safe_account_scope_id()),
+            transition_policy=self._transition_effect_policy,
         )
 
         # @beacon[
@@ -499,11 +477,23 @@ class WorkFlowyClientCore:
             return None
         return self._cache_view_snapshot_timestamp
 
+    @property
+    def _transition_cow_effects(self) -> Mapping[str, TransitionEffect]:
+        """READ-ONLY derivation: the current sparse transition-effect store.
+
+        Introspection for tests/diagnostics — one consistent store
+        reference (the store is copy-on-write replaced under the publisher
+        mutex, never mutated in place).  S03-CR-02 sparse repair; supersedes
+        the removed 4fb06a1 ``_transition_cow_overlay_ids`` ID set.
+        """
+
+        return self._transition_effect_policy.snapshot_effects()
+
     # @beacon[
     #   id=coherence@client-lineage-adoption,
     #   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,
     #   kind=ast,
-    #   comment=S03 client cache-view integration: _publish_lineage_view = the ONE real-adoption adapter (warm start / S02 refresh + compat-patch / job-basis / worker bootstrap) — builds a CacheView with NEW markers and publishes it regression-guarded with atomic timestamp/dirty bookkeeping; publish_local_cache_view = the §6.2 transition COW bridge for legacy eager patchers; _adopt_coherence_head = the §7.1 operation-boundary adoption adapter. S03-CR-02: a strict-newer lineage offer now rebases the transition-COW overlay (verified local writes) onto the offered payload instead of silently erasing it; reflected IDs trim from the overlay inside the same atomic commit.,
+    #   comment=S03 client cache-view integration: _publish_lineage_view = the ONE real-adoption adapter (warm start / S02 refresh + compat-patch / job-basis / worker bootstrap) — builds a CacheView with NEW markers and publishes it regression-guarded with atomic timestamp/dirty bookkeeping; publish_local_cache_view = the §6.2 transition COW bridge for legacy eager patchers; _adopt_coherence_head = the §7.1 operation-boundary adoption adapter. S03-CR-02 (sparse repair, supersedes the 4fb06a1 ID-only overlay): a strict-newer lineage offer rebases through the ONE shared sparse merge authority (merge_offer_with_transition_effects) — per-field reflect/stale-carry/conflict-offer-wins with legacy-dirty evidence on every non-clean resolution, the surviving effect store committing atomically with the swap.,
     # ]
     def _publish_lineage_view(
         self,
@@ -566,8 +556,7 @@ class WorkFlowyClientCore:
         for _attempt in range(4):
             current = publisher.capture()
             offer = new_view
-            reflected: frozenset = frozenset()
-            overlay_consulted = False
+            merged = None
             if not is_unpopulated_view(current):
                 # Seal item 1: account/epoch identity binding precedes the
                 # equal-marker rule; "equal" means the COMPLETE identity.
@@ -603,22 +592,29 @@ class WorkFlowyClientCore:
                 ):
                     # Never regress a locally newer view with an older lineage.
                     return current
-                # S03-CR-02: a strict-newer lineage offer replacing a local
-                # transition-COW chain must carry the chain's verified
-                # local writes forward (never silently erase them).
-                offer, reflected, overlay_consulted = (
-                    self._rebase_transition_cow_overlay(offer, current)
-                )
+                # S03-CR-02 (sparse repair): a strict-newer lineage offer
+                # replacing a local transition-COW chain must carry the
+                # chain's verified local writes forward SPARSELY (per-field
+                # authority — never whole-node, never silently erased) and
+                # must never mask a later legitimate server value forever
+                # (the merge's three-way discriminator + dirty evidence).
+                effects = self._transition_effect_policy.snapshot_effects()
+                if effects:
+                    merged = merge_offer_with_transition_effects(offer, effects)
+                    offer = merged.rebased
             effective_commit = commit
-            if overlay_consulted:
+            if merged is not None:
 
-                def effective_commit(_base=commit, _reflected=reflected) -> None:
+                def effective_commit(_base=commit, _merged=merged) -> None:
                     # Inside the same critical section as the swap: run the
-                    # lineage bookkeeping, then trim ONLY the overlay IDs
-                    # the offer already reflected (carried IDs stay until
-                    # an offer reflects them — S03-CR-02).
+                    # lineage bookkeeping, then commit the merge outcome —
+                    # the surviving effect store replaces the prior store
+                    # and the merge's legacy-dirty evidence is marked AFTER
+                    # the base clear/discard (post-cut dirt survives).
                     _base()
-                    self._transition_cow_overlay_ids.difference_update(_reflected)
+                    self._transition_effect_policy.commit_merge(
+                        _merged.surviving_effects, _merged.dirty_ids
+                    )
 
             try:
                 return publisher.publish_with_commit(
@@ -629,93 +625,6 @@ class WorkFlowyClientCore:
         raise CacheViewError(
             "_publish_lineage_view: publication raced beyond 4 attempts"
         ) from last_error
-
-    def _rebase_transition_cow_overlay(
-        self, offer: CacheView, current: CacheView
-    ) -> tuple[CacheView, frozenset, bool]:
-        """S03-CR-02: carry the transition-COW overlay onto a newer lineage offer.
-
-        The overlay holds node IDs touched by legacy eager-patch COW
-        publications since the last lineage adoption — each one a VERIFIED
-        local write (the eager patchers publish only after the API mutation
-        succeeded).  A newer lineage payload (refresh/epoch publication,
-        compat patch, job-basis selection) may predate those writes, so
-        publishing it unchanged would silently regress the cache with no
-        dirty indication.  For every overlay ID this computes:
-
-        - local node absent (locally deleted): reflected when the offer
-          also lacks it, else the deletion is CARRIED (removed from the
-          offer);
-        - local node present, offer absent: the creation is CARRIED
-          (appended, mirroring the eager create patcher);
-        - both present and byte-equal: the offer already REFLECTS the
-          write (the ID trims from the overlay on publish);
-        - both present but different: the write is CARRIED (the local
-          verified content wins).  A carried write that merely lost a
-          tolerated-tier GUI race to a newer server state is refresh-
-          healed later — documented behavior, never silent.
-
-        Carried IDs REMAIN in the overlay (a later offer may reflect them);
-        only reflected IDs trim.  The rebase is recomputed per CAS attempt
-        against the freshly captured current view and overlay, so a COW
-        landing between attempts fails the CAS and is picked up by the
-        retry.  Returns (possibly-rebuilt offer, reflected IDs, consulted).
-        """
-
-        overlay = set(self._transition_cow_overlay_ids)
-        if not overlay:
-            return offer, frozenset(), False
-        current_by_id = current.nodes_by_id
-        offered_nodes = list(offer.nodes_export["nodes"])
-        offered_by_id = {
-            str(node.get("id")): node
-            for node in offered_nodes
-            if isinstance(node, dict) and node.get("id") is not None
-        }
-        reflected: set[str] = set()
-        remove_ids: set[str] = set()
-        replacements: dict[str, dict[str, Any]] = {}
-        appends: list[dict[str, Any]] = []
-        for node_id in overlay:
-            local = current_by_id.get(node_id)
-            offered = offered_by_id.get(node_id)
-            if local is None:
-                if offered is None:
-                    reflected.add(node_id)
-                else:
-                    remove_ids.add(node_id)
-            else:
-                if offered is None:
-                    appends.append(local)
-                elif _reflection_semantic_equal(offered, local):
-                    reflected.add(node_id)
-                else:
-                    replacements[node_id] = local
-        if not (remove_ids or replacements or appends):
-            return offer, frozenset(reflected), True
-        new_nodes = [
-            node
-            for node in offered_nodes
-            if not (isinstance(node, dict) and str(node.get("id")) in remove_ids)
-        ]
-        if replacements:
-            new_nodes = [
-                replacements.get(
-                    str(node.get("id")) if isinstance(node, dict) else "", node
-                )
-                for node in new_nodes
-            ]
-        new_nodes.extend(appends)
-        working = dict(offer.nodes_export)
-        working["nodes"] = new_nodes
-        rebased = CacheView.build(
-            epoch_number=offer.epoch_number,
-            epoch_id=offer.epoch_id,
-            adopted_sequence=offer.adopted_sequence,
-            nodes_export=working,
-            account_scope_id=offer.account_scope_id,
-        )
-        return rebased, frozenset(reflected), True
 
     # @beacon[
     #   id=coherence@client-capture-view-and-dirty,
@@ -774,15 +683,17 @@ class WorkFlowyClientCore:
         if is_unpopulated_view(publisher.capture()):
             raise RuntimeError("nodes-export cache is not initialized")
 
-        def _commit_with_overlay(touched: frozenset) -> None:
-            # S03-CR-02: weld the caller's legacy dirty bookkeeping AND the
-            # transition-COW overlay accumulation into the same critical
-            # section as the view swap (the bridge computes the touched
-            # set per attempt and supplies the WINNING attempt's set).
+        def _commit_with_overlay(effects: Mapping[str, TransitionEffect]) -> None:
+            # S03-CR-02 (sparse repair): weld the caller's legacy dirty
+            # bookkeeping AND the sparse transition-effect accumulation
+            # into the same critical section as the view swap (the bridge
+            # derives the effects per attempt and supplies the WINNING
+            # attempt's set; composition keeps earliest-prior /
+            # latest-verified per field).
             if commit is not None:
                 commit()
-            if touched:
-                self._transition_cow_overlay_ids.update(touched)
+            if effects:
+                self._transition_effect_policy.compose_into(effects)
 
         return _publish(
             publisher,
