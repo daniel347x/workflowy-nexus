@@ -189,6 +189,56 @@
       "why": "test infrastructure for Gate (c)"
     }
   ],
+  "post_closure_amendments": [
+    {
+      "amendment": "S03-CR post-closure one-off repairs (work order S03-CR-01..04; NOT a remediation chain)",
+      "baseline_commit": "7a72a77",
+      "entries": [
+        {
+          "finding": "S03-CR-01",
+          "file": "src/workflowy_mcp/server.py",
+          "symbols": ["_start_carto_markdown_generate_job"],
+          "disposition": "modified",
+          "why": "F12+3 jobs (single and bulk) now persist snapshot_lineage so the detached worker's manifest-lineage validation accepts them. RECORD-HONESTY AMENDMENT: this separate MARKDOWN_GENERATE worker-launch path was not identified in the S03-B worker/job-entry closure record above (the manifest named _start_carto_refresh_job / launch_carto_refresh_job and the weave_worker Gate-c bootstrap but not this launcher); this entry closes that inventory gap."
+        },
+        {
+          "finding": "S03-CR-02",
+          "file": "src/workflowy_mcp/coherence/operation_cache.py + src/workflowy_mcp/client/api_client_core.py",
+          "symbols": [
+            "publish_local_cache_view (touched-aware commit + forward-movement task-snapshot advance)",
+            "_touched_node_ids",
+            "_advance_task_snapshot",
+            "WorkFlowyClientCore._transition_cow_overlay_ids",
+            "WorkFlowyClientCore.publish_local_cache_view (overlay accumulation)",
+            "WorkFlowyClientCore._publish_lineage_view (strict-newer overlay rebase)",
+            "WorkFlowyClientCore._rebase_transition_cow_overlay",
+            "_reflection_semantic_equal"
+          ],
+          "disposition": "modified",
+          "why": "a strict-newer lineage publication now rebases the transition-COW overlay (verified local writes) instead of silently erasing them, with semantic (codec-projected) reflection trimming; the operation's own rebased publication advances its task snapshot across the generation boundary (read-your-writes amendment to the sealed §6.3 equal-marker advance rule)"
+        },
+        {
+          "finding": "S03-CR-03",
+          "file": "src/workflowy_mcp/server.py + src/workflowy_mcp/client/api_client_nexus.py",
+          "symbols": [
+            "_legacy_tool (registration-time boundary migration)",
+            "_wrap_legacy_cache_operation_boundary",
+            "_LEGACY_CACHE_FREE_TOOLS",
+            "WorkFlowyClientNexus._modal_cache_nodes_by_id (fail-closed on missing boundary)"
+          ],
+          "disposition": "modified",
+          "why": "the selectable legacy MCP profile is a first-class migrated surface: every cache-backed legacy tool owns ONE operation boundary at FastMCP registration (never boundaryless-loud, never fail-soft); the registry legacy_profile_note is corrected (supersedes the CF-S03CR-01 fail-closed disposition)"
+        },
+        {
+          "finding": "S03-CR-04",
+          "file": "src/workflowy_mcp/server.py",
+          "symbols": ["_carto_footprint_from_selection"],
+          "disposition": "modified",
+          "why": "CARTO launch admission footprints derive from the operation's pinned view when a boundary is active (one operation, one generation, end to end); the freshness selection's newer cache_by_id is the no-boundary fallback only"
+        }
+      ]
+    }
+  ],
   "explicitly_out_of_scope": [
     "no checkpoint rotation or hard-barrier read policy (S04)",
     "no mutation leases (S05)",

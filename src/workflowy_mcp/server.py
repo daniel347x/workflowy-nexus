@@ -9037,7 +9037,86 @@ def _profile_tool(*profiles: str):  # type: ignore[no-untyped-def]
     return gated_tool
 
 
-_legacy_tool = _profile_tool("legacy")
+# S03-CR-03: legacy-profile cache classification.  Legacy tools mapping to
+# cache-free consolidated operations (derived from LEGACY_TOOL_MAPPING plus
+# the family OperationSpecs' cache_backed flags; fence-test locked) perform
+# zero coherence work by contract and must NOT enter an operation boundary.
+# Every other legacy tool is cache-backed and is wrapped in ONE
+# journal-adoption operation boundary at registration time.
+_LEGACY_CACHE_FREE_TOOLS = frozenset(
+    {
+        "nexus_ping",
+        "workflowy_broker_status",
+        "workflowy_refresh_nodes_export_cache",
+        "mcp_job_status",
+        "mcp_cancel_job",
+        "list_canonical_tags",
+        "list_slice_groups",
+        "get_slice_group",
+        "create_slice_group",
+        "update_slice_group",
+    }
+)
+
+
+# @beacon[
+#   id=coherence@legacy-tool-boundary,
+#   slice_labels=nexus--mcp-api,nexus--architecture,ra-coherence,ra-workflowy-cache,core-v1-keep,
+#   kind=ast,
+#   comment=S03-CR-03 legacy-profile boundary migration: the selectable 'legacy' MCP profile is a first-class migrated surface — every cache-backed legacy tool is wrapped in ONE journal-adoption cache_operation_boundary at FastMCP registration (never a boundaryless loud failure, never a fail-soft cache-less render); cache-free legacy tools (system.* and slice-group CRUD equivalents per LEGACY_TOOL_MAPPING) keep zero-coherence-work contracts. Profile-inactive behavior is the unchanged identity decorator.
+# ]
+def _wrap_legacy_cache_operation_boundary(func: Any, tool_name: str) -> Any:
+    """Wrap one cache-backed legacy tool in the S03 §7.1 operation boundary."""
+
+    import functools
+
+    @functools.wraps(func)
+    async def _inner(*args, **kwargs):  # type: ignore[no-untyped-def]
+        async with _mcp_operation_boundary(f"legacy:{tool_name}"):
+            import inspect
+
+            result = func(*args, **kwargs)
+            if inspect.isawaitable(result):
+                result = await result
+            return result
+
+    return _inner
+
+
+def _legacy_tool(*args, **kwargs):  # type: ignore[no-untyped-def]
+    """Legacy-profile ``mcp.tool`` gate + S03-CR-03 boundary migration.
+
+    Profile-inactive: the identity decorator (unchanged contract).
+    Profile-active: registers through ``mcp.tool`` exactly as before, and
+    wraps every cache-backed handler in ONE journal-adoption operation
+    boundary (S03 §7.1) so the selectable legacy surface is a first-class
+    migrated surface — never a boundaryless loud failure, never a
+    fail-soft render without cache context.  Cache-free legacy tools
+    (the system.* and slice-group CRUD equivalents) keep their
+    zero-coherence-work contracts and are never wrapped.
+    """
+
+    if REGISTRATION_PROFILE == "legacy":
+        deco = mcp.tool(*args, **kwargs)
+
+        def _register(func):  # type: ignore[no-untyped-def]
+            tool_name = str(
+                kwargs.get("name")
+                or (args[0] if args and isinstance(args[0], str) else "")
+                or func.__name__
+            )
+            if tool_name in _LEGACY_CACHE_FREE_TOOLS:
+                return deco(func)
+            return deco(_wrap_legacy_cache_operation_boundary(func, tool_name))
+
+        return _register
+
+    def identity(func):  # type: ignore[no-untyped-def]
+        return func
+
+    return identity
+
+
 _consolidated_tool = _profile_tool("consolidated")
 
 
@@ -9482,6 +9561,12 @@ def _carto_account_scope_and_env() -> tuple[str, dict[str, str]]:
     return derive_account_scope_id(base_url, api_key), env
 
 
+# @beacon[
+#   id=carto-governance@footprint-from-selection,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-coherence,core-v1-keep,
+#   kind=ast,
+#   comment=Admission footprint derivation for CARTO launches. S03-CR-04: one operation, one generation — when an operation boundary is active the footprint derives from the operation's PINNED view (the same generation that resolved and classified the target), never from the freshness selection's newer cache_by_id; the selection map remains the no-boundary fallback. Job-basis freshness (the selection lineage the worker adopts at current head) is deliberately a separate concern from admission-time topology.
+# ]
 def _carto_footprint_from_selection(
     *,
     root_uuid: str,
@@ -9489,7 +9574,21 @@ def _carto_footprint_from_selection(
     selection: Mapping[str, Any],
     source_regime: str,
 ) -> dict[str, Any]:
-    cache_by_id = dict(selection.get("cache_by_id") or {})
+    # S03-CR-04: derive the admission footprint from the operation's pinned
+    # view when a boundary is active.  The launch fronts (beacon.map.refresh
+    # via the dispatch boundary; the browser F12 handlers via
+    # @_ws_cache_boundary) resolve and classify the target against that
+    # pinned generation BEFORE freshness selection may publish a newer one,
+    # so admission must evaluate the same generation end-to-end.  The
+    # selection's cache_by_id is the correct source only when no operation
+    # boundary is active (launcher-internal/defensive paths).
+    from .coherence.operation_cache import current_operation_cache
+
+    pinned = current_operation_cache(required=False)
+    if pinned is not None and pinned.nodes_by_id:
+        cache_by_id = dict(pinned.nodes_by_id)
+    else:
+        cache_by_id = dict(selection.get("cache_by_id") or {})
     if source_regime == "temp_override":
         return compute_footprint(None, root_uuid, cache_by_id, kind=mode)
     from .client.api_client_nexus import resolve_cartographer_path_from_node
@@ -9686,6 +9785,11 @@ async def _start_carto_markdown_generate_job(
             "cache_refresh_required": True,
             "freshness_disposition": selection["freshness_disposition"],
             "snapshot_path": selection["snapshot_path"],
+            # S02 §13 / S03-CR-01: the manifest lineage of the selected
+            # snapshot, recorded so the detached worker validates the exact
+            # lineage it loads (weave_worker.main refuses a lineage-less job
+            # before current-head pinning, with zero mutation).
+            "snapshot_lineage": selection.get("snapshot_lineage"),
             "progress": {
                 "total_files": 1,
                 "completed_files": 0,

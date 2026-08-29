@@ -968,7 +968,7 @@ async def test_a1_dirty_sample_taken_under_publisher_mutex(tmp_path, monkeypatch
             publisher,
             _rename("A", "alpha-a1"),
             reason="a1-probe",
-            commit=lambda: client._nodes_export_dirty_ids.discard("A"),
+            commit=lambda touched: client._nodes_export_dirty_ids.discard("A"),
             snapshot_dirty_ids=_sampler,
         )
         assert probe["sampled_outside_mutex"] is False
@@ -984,7 +984,7 @@ async def test_a1_dirty_sample_taken_under_publisher_mutex(tmp_path, monkeypatch
             publisher,
             _rename("A", "alpha-interleaved"),
             reason="interleaved",
-            commit=lambda: client._nodes_export_dirty_ids.add("Z"),
+            commit=lambda touched: client._nodes_export_dirty_ids.add("Z"),
             snapshot_dirty_ids=lambda: frozenset(client._nodes_export_dirty_ids),
         )
         assert first_successor_snapshot.dirty_ids == frozenset()

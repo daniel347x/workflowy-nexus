@@ -23,7 +23,7 @@
       "slice_group.update": "config mutation; root_handle stored verbatim, never resolved against the cache",
       "slice_group.delete": "config mutation only"
     },
-    "legacy_profile_note": "the 37 @_legacy_tool surfaces are profile-gated off under the supported 'consolidated' profile (identity decorator). Under a hypothetical 'legacy' profile, cache-backed legacy surfaces FAIL CLOSED loudly (operation_failed) — via the loud §6.4 accessor OR the loudened export_nodes_impl boundary guard (S03 closure, CF-S03CR-01: the boundary-less property fallback is retired; no silent-stale route remains) — a documented, deliberate disposition: the consolidated 8-family surface is the only supported production MCP surface."
+    "legacy_profile_note": "the 37 @_legacy_tool surfaces are profile-gated off under the default 'consolidated' profile (identity decorator). Under the selectable 'legacy' profile, every cache-backed legacy tool is wrapped in ONE journal-adoption cache_operation_boundary at FastMCP registration (S03-CR-03): the legacy surface is a first-class migrated cache surface — never a boundaryless loud failure, never a fail-soft render without cache context (_modal_cache_nodes_by_id re-raises CacheViewError). Cache-free legacy tools (the system.* and slice-group CRUD equivalents per LEGACY_TOOL_MAPPING) keep their zero-coherence-work contracts and are never wrapped. Supersedes the CF-S03CR-01 fail-closed disposition (which treated the still-selectable legacy profile as unsupported)."
   },
   "ws_actions": {
     "owns_boundary": {

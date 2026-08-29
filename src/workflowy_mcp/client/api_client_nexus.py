@@ -6936,17 +6936,24 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=carto-rev-md-modal@cache-nodes-by-id,
     #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
     #   kind=ast,
-    #   comment=Build the zoom-proof uuid->node map from the /nodes-export cache for the docked-modal render context; fail-soft to {} when the cache is unavailable so the modal still renders from the DOM (without map-state correctness).,
+    #   comment=Build the zoom-proof uuid->node map from the /nodes-export cache for the docked-modal render context; fail-soft to {} only for genuinely unavailable cache reads. S03-CR-03: a missing operation boundary (CacheViewError) is a migration bug and now fails CLOSED — never silently render the modal without cache context.,
     # ]
     def _modal_cache_nodes_by_id(self) -> dict[str, dict[str, Any]]:
         """Build a uuid->node map from the /nodes-export cache (best-effort).
 
         Mirrors the pattern in _classify_bulk_f12p3_eligibility. Returns an
-        empty dict when the cache is unavailable so callers can fail soft
-        (no map-state correctness, but the modal still renders from the DOM).
+        empty dict when the cache read itself is unavailable so callers can
+        fail soft (no map-state correctness, but the modal still renders
+        from the DOM).  S03-CR-03: a missing operation boundary
+        (``CacheViewError``) is a migration bug, not an unavailable cache —
+        it propagates loudly instead of rendering without cache context.
         """
+        from ..coherence.errors import CacheViewError
+
         try:
             all_nodes = self._get_nodes_export_cache_nodes()
+        except CacheViewError:
+            raise
         except Exception:
             return {}
         return {str(n.get("id")): n for n in all_nodes if n.get("id")}
