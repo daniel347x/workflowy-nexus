@@ -209,24 +209,33 @@ def _classify_spawn_call(node: ast.Call, imports: _ImportTable) -> str | None:
     return None
 
 
-def _spawn_site_cleared(rel: str, fn: str, spawns: set[tuple[str, str]]) -> bool:
-    """ONE shared registry-clearing predicate for spawn sites.
+def _identity_cleared(rel: str, fn: str, entries) -> bool:
+    """THE ONE shared exact-or-genuine-nested identity-clearing rule
+    (W3/W4/R2-2 — single-sourced for every registry-clearing consumer).
 
-    W4 (exact-identity clearing): a site clears ONLY on an exact dotted
-    function match or genuine nested scope beneath a registered function
-    (``fn == registered`` or ``fn.startswith(registered + ".")``) — never
-    by bare-final-name or substring borrowing (``websocket_handler_evil``
-    and ``class Evil: def websocket_handler`` are NOT the registered
-    ``websocket_handler``).  Registry-side annotation stripping happens in
-    ``_spawn_dispositions``.
+    Clears ONLY on an exact dotted function match or genuine nested scope
+    beneath a registered function (``fn == registered`` or
+    ``fn.startswith(registered + ".")``) — never by bare-final-name or
+    substring borrowing (``websocket_handler_evil`` and ``class Evil: def
+    websocket_handler`` are NOT the registered ``websocket_handler``).
+    Entries are ``(repo_relative_file, registered_dotted_function)`` pairs.
     """
 
-    for file_part, registered in spawns:
-        if file_part != rel or not registered:
+    for entry_rel, registered in entries:
+        if entry_rel != rel or not registered:
             continue
         if fn == registered or fn.startswith(registered + "."):
             return True
     return False
+
+
+def _spawn_site_cleared(rel: str, fn: str, spawns: set[tuple[str, str]]) -> bool:
+    """ONE shared registry-clearing predicate for spawn sites — the
+    exact-or-genuine-nested identity rule (W4/R2-2), single-sourced through
+    ``_identity_cleared``.  Registry-side annotation stripping happens in
+    ``_spawn_dispositions``."""
+
+    return _identity_cleared(rel, fn, spawns)
 
 
 def collect_spawn_sites(rel: str, text: str) -> list[tuple[int, str, str]]:
@@ -387,18 +396,11 @@ class _FenceVisitor(ast.NodeVisitor):
     def _dispo_cleared(self, lineno: int) -> bool:
         """W3 (exact-identity clearing): a consumer call clears ONLY on an
         exact dotted function match or genuine nested scope beneath a
-        registered function (``fn == registered`` or ``fn.startswith(
-        registered + ".")``) — never by bare-final-name borrowing (a
+        registered function — never by bare-final-name borrowing (a
         same-named method on another class is NOT the dispositioned
-        function)."""
+        function).  Single-sourced through ``_identity_cleared`` (R2-2)."""
 
-        fn = self._fn(lineno)
-        for rel, registered in self.dispo:
-            if rel != self.rel or not registered:
-                continue
-            if fn == registered or fn.startswith(registered + "."):
-                return True
-        return False
+        return _identity_cleared(self.rel, self._fn(lineno), self.dispo)
 
     def _allow_cleared(self, lineno: int, attr: str, ctx: ast.expr_context) -> bool:
         """A4.4/A4.5: exact dotted function match + access_kind permission.

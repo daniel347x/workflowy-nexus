@@ -1053,6 +1053,150 @@ def test_allowlist_access_kinds_are_in_the_machine_vocabulary() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Round 2 (R2-2 – R2-4) — permanent exact-identity registry hygiene +
+# complete-W3 closure fixtures
+# ---------------------------------------------------------------------------
+
+
+def _dotted_function_identities(path: Path) -> set[str]:
+    """Every exact dotted function/method identity defined in one source
+    file (module-level, class-nested, and genuinely nested), using the same
+    stack grammar as the scanner's FunctionMapper."""
+
+    import ast as _ast
+
+    tree = _ast.parse(path.read_text(encoding="utf-8"))
+    identities: set[str] = set()
+    stack: list[str] = []
+
+    class _V(_ast.NodeVisitor):
+        def _fn(self, node):
+            stack.append(getattr(node, "name", "<fn>"))
+            if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+                identities.add(".".join(stack))
+            for child in _ast.iter_child_nodes(node):
+                self.visit(child)
+            stack.pop()
+
+        visit_FunctionDef = _fn
+        visit_AsyncFunctionDef = _fn
+        visit_ClassDef = _fn
+
+    _V().visit(tree)
+    return identities
+
+
+def _registry_identity_failures(registry: dict) -> list[str]:
+    """R2-3: every identity-bearing registry entry must resolve to an
+    ACTUAL exact dotted AST function/method identity in its named file —
+    an unqualified class method (a bare leaf name) fails, module-level
+    functions remain valid as module-level names, and a
+    leaf-name-somewhere check is NOT sufficient."""
+
+    from coherence_s03_fence_scanner import (
+        _allowlist_entries,
+        _disposition_functions,
+        _spawn_dispositions,
+    )
+
+    sections = {
+        "consumer_dispositions": sorted(_disposition_functions(registry)),
+        "task_spawns": sorted(_spawn_dispositions(registry)),
+        "allowlist": sorted(_allowlist_entries(registry)),
+    }
+    identities_by_file: dict[str, set[str]] = {}
+    failures: list[str] = []
+    for section, pairs in sections.items():
+        for rel, fn in pairs:
+            path = REPO / rel
+            if not path.is_file():
+                failures.append(
+                    f"{section}: file missing on disk: {rel} (identity {fn!r})"
+                )
+                continue
+            if rel not in identities_by_file:
+                identities_by_file[rel] = _dotted_function_identities(path)
+            if fn not in identities_by_file[rel]:
+                failures.append(
+                    f"{section}: {rel}::{fn} is not an exact dotted "
+                    "function/method identity (bare or mismatched key)"
+                )
+    return failures
+
+
+def test_registry_identities_exist_exactly() -> None:
+    """R2-3 permanent hygiene: all three identity-bearing registry sections
+    (consumer_dispositions, task_spawns, H2 allowlist) hold only exact
+    dotted identities — preventing recurrence of the Round-1 mistake where
+    only callsite-bearing registry keys were inspected."""
+
+    failures = _registry_identity_failures(REGISTRY)
+    assert failures == [], "registry identity hygiene failures:\n" + "\n".join(failures)
+
+
+def test_r2_exact_normalized_method_disposition_clears() -> None:
+    """R2-4.1: a synthetic accessor call inside the REAL
+    WorkFlowyClientNexus.workflowy_scry clears under its exact normalized
+    disposition."""
+    src = """
+class WorkFlowyClientNexus:
+    def workflowy_scry(self, client):
+        return self._get_nodes_export_cache_nodes()
+"""
+    violations = scan_source(
+        "src/workflowy_mcp/client/api_client_nexus.py", src, REGISTRY
+    )
+    assert "accessor_bypass" not in _kinds(violations)
+
+
+def test_r2_same_final_name_borrower_detected() -> None:
+    """R2-4.2: Evil.workflowy_scry does NOT borrow the real method's
+    disposition — the same-final-name fallback is gone everywhere."""
+    src = """
+class Evil:
+    def workflowy_scry(self, client):
+        return self._get_nodes_export_cache_nodes()
+"""
+    violations = scan_source(
+        "src/workflowy_mcp/client/api_client_nexus.py", src, REGISTRY
+    )
+    assert "accessor_bypass" in _kinds(violations)
+
+
+def test_r2_nested_scope_under_normalized_method_is_clean() -> None:
+    """R2-4.3: a genuine closure beneath the registered method stays clean
+    under the exact-or-genuine-nested rule."""
+    src = """
+class WorkFlowyClientNexus:
+    def workflowy_scry(self, client):
+        def inner(client):
+            return client._get_nodes_export_cache_nodes()
+        return inner(client)
+"""
+    violations = scan_source(
+        "src/workflowy_mcp/client/api_client_nexus.py", src, REGISTRY
+    )
+    assert "accessor_bypass" not in _kinds(violations)
+
+
+def test_r2_registry_hygiene_mutation_detected() -> None:
+    """R2-4.4: reverting ONE corrected key to its bare final name in a
+    scratch registry makes the exact-identity hygiene check fail — the
+    Round-1 key-completeness miss can never silently recur."""
+    scratch = json.loads(json.dumps(REGISTRY))
+    exact_key = "client.api_client_nexus.WorkFlowyClientNexus.workflowy_scry"
+    bare_key = "client.api_client_nexus.workflowy_scry"
+    scratch["consumer_dispositions"][bare_key] = scratch[
+        "consumer_dispositions"
+    ].pop(exact_key)
+    failures = _registry_identity_failures(scratch)
+    assert any(
+        failure.startswith("consumer_dispositions") and "workflowy_scry" in failure
+        for failure in failures
+    ), f"hygiene check missed the reverted key: {failures}"
+
+
+# ---------------------------------------------------------------------------
 # Registry completeness: every production consumer site is registered
 # ---------------------------------------------------------------------------
 
@@ -1095,6 +1239,7 @@ def test_every_accessor_callsite_is_registered() -> None:
     from coherence_s03_fence_scanner import (
         _allowlist_functions,
         _disposition_functions,
+        _identity_cleared,
     )
 
     allow = _allowlist_functions(REGISTRY)
@@ -1115,10 +1260,10 @@ def test_every_accessor_callsite_is_registered() -> None:
                 continue
             fn = fn_map.get(node.lineno, "<module>")
             # A4.5: the allowlist matches by EXACT dotted function identity
-            # only; consumer dispositions keep their documented matching.
-            if (rel, fn) in allow or (rel, fn) in dispo or (
-                rel, fn.split(".")[-1]
-            ) in dispo:
+            # only (NO nested-scope inheritance); consumer dispositions
+            # clear via the ONE shared exact-or-genuine-nested rule (R2-2:
+            # no bare-final-name grammar anywhere).
+            if (rel, fn) in allow or _identity_cleared(rel, fn, dispo):
                 continue
             unregistered.append(f"{rel}:{node.lineno} in {fn}")
     assert unregistered == [], (
