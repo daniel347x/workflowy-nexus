@@ -41,6 +41,11 @@ Rules enforced (each maps to a named violation class):
                            and project-level ``create_isolated_context_task(...)``
                            calls (A4.6: safe with respect to ContextVar isolation,
                            but still ledgered — a new site needs its H1 disposition).
+
+Limitation (W5/O3, recorded honestly): the taint analysis is per-function —
+a published alias passed as an argument into another function that mutates
+its parameter is NOT tracked; runtime discipline and code review remain the
+guard there.
 """
 
 from __future__ import annotations
@@ -106,6 +111,9 @@ ACCESS_KIND_PERMISSIONS: dict[str, frozenset] = {
     "publisher_write": frozenset({PERM_PUBLISHER_LOAD, PERM_PUBLISHER_STORE}),
     "publisher_read": frozenset({PERM_PUBLISHER_LOAD}),
     "attribute_read": frozenset({PERM_ATTR_LOAD}),
+    # W2c: ONE vocabulary entry granting BOTH attribute and publisher load —
+    # never a silent inflation of plain ``attribute_read``'s meaning.
+    "attribute_read+publisher_read": frozenset({PERM_ATTR_LOAD, PERM_PUBLISHER_LOAD}),
     "attribute_write": frozenset({PERM_ATTR_LOAD, PERM_ATTR_STORE}),
     "cow_transform": frozenset({PERM_PUBLISHER_LOAD}),
     "accessor+snapshot_read": frozenset({PERM_PUBLISHER_LOAD, PERM_ATTR_LOAD}),
@@ -202,16 +210,21 @@ def _classify_spawn_call(node: ast.Call, imports: _ImportTable) -> str | None:
 
 
 def _spawn_site_cleared(rel: str, fn: str, spawns: set[tuple[str, str]]) -> bool:
-    """ONE shared registry-clearing predicate for spawn sites (exact dotted
-    function, short-name, and annotated-prefix matching)."""
+    """ONE shared registry-clearing predicate for spawn sites.
 
-    if (rel, fn) in spawns:
-        return True
-    short = fn.split(".")[-1]
-    if (rel, short) in spawns:
-        return True
-    for file_part, fn_part in spawns:
-        if file_part == rel and fn_part and fn_part.split("(")[0] in fn:
+    W4 (exact-identity clearing): a site clears ONLY on an exact dotted
+    function match or genuine nested scope beneath a registered function
+    (``fn == registered`` or ``fn.startswith(registered + ".")``) — never
+    by bare-final-name or substring borrowing (``websocket_handler_evil``
+    and ``class Evil: def websocket_handler`` are NOT the registered
+    ``websocket_handler``).  Registry-side annotation stripping happens in
+    ``_spawn_dispositions``.
+    """
+
+    for file_part, registered in spawns:
+        if file_part != rel or not registered:
+            continue
+        if fn == registered or fn.startswith(registered + "."):
             return True
     return False
 
@@ -372,13 +385,20 @@ class _FenceVisitor(ast.NodeVisitor):
         return self.fn_map.get(lineno, "<module>")
 
     def _dispo_cleared(self, lineno: int) -> bool:
+        """W3 (exact-identity clearing): a consumer call clears ONLY on an
+        exact dotted function match or genuine nested scope beneath a
+        registered function (``fn == registered`` or ``fn.startswith(
+        registered + ".")``) — never by bare-final-name borrowing (a
+        same-named method on another class is NOT the dispositioned
+        function)."""
+
         fn = self._fn(lineno)
-        if (self.rel, fn) in self.dispo:
-            return True
-        # Method entries: disposition match on the bare final name too (the
-        # registry stores the full dotted path).
-        short = fn.split(".")[-1]
-        return (self.rel, short) in self.dispo
+        for rel, registered in self.dispo:
+            if rel != self.rel or not registered:
+                continue
+            if fn == registered or fn.startswith(registered + "."):
+                return True
+        return False
 
     def _allow_cleared(self, lineno: int, attr: str, ctx: ast.expr_context) -> bool:
         """A4.4/A4.5: exact dotted function match + access_kind permission.
@@ -434,7 +454,21 @@ class _FenceVisitor(ast.NodeVisitor):
             name = func.id if isinstance(func, ast.Name) else (
                 func.attr if isinstance(func, ast.Attribute) else ""
             )
-            return name in CACHE_ORIGIN_CALLS
+            if name in CACHE_ORIGIN_CALLS:
+                return True
+            # W2b: ONLY the dynamic string-form read of the cache payload
+            # itself is a cache-data origin — the timestamp attribute is a
+            # scalar and the publisher attribute is permission-governed
+            # (reads through a captured view are caught by VIEW_ATTRS), so
+            # neither is a taint origin.
+            if name == "getattr" and len(node.args) >= 2:
+                second = node.args[1]
+                if (
+                    isinstance(second, ast.Constant)
+                    and second.value == "_nodes_export_cache"
+                ):
+                    return True
+            return False
         if isinstance(node, ast.Attribute) and node.attr in VIEW_ATTRS:
             return True
         return False
@@ -480,17 +514,50 @@ class _FenceVisitor(ast.NodeVisitor):
             # A subscript of a shallow copy yields a retained published
             # descendant — tainted, never shallow.
             return "tainted" if base in {"tainted", "shallow"} else None
+        if isinstance(node, ast.Dict):
+            # W1b(i): the {**x} unpacking display retains the unpacked
+            # mapping's published descendants — the new outer dict is
+            # OWNED-SHALLOW.  A plain display is NOT tainted merely for
+            # holding cache-derived scalar elements.
+            for key, value in zip(node.keys, node.values, strict=True):
+                if key is None and self._taint_of_expr(value) in {"tainted", "shallow"}:
+                    return "shallow"
+            return None
+        if isinstance(node, (ast.List, ast.Set, ast.Tuple)):
+            # W1b(ii): [*x] / {*x} / (*x,) starred unpacking — the new outer
+            # container is OWNED-SHALLOW; the unpacked elements stay
+            # published descendants.
+            for elt in node.elts:
+                if isinstance(elt, ast.Starred) and self._taint_of_expr(elt.value) in {
+                    "tainted",
+                    "shallow",
+                }:
+                    return "shallow"
+            return None
         if isinstance(node, ast.Call):
             func = node.func
             if isinstance(func, ast.Attribute) and func.attr == "get":
                 base = self._taint_of_expr(func.value)
                 return "tainted" if base in {"tainted", "shallow"} else None
             copy_kind = self._copy_kind(node)
-            if copy_kind is not None and node.args:
-                arg_taint = self._taint_of_expr(node.args[0])
-                if arg_taint is None:
-                    return None
-                return "shallow" if copy_kind == "shallow" else None
+            if copy_kind is not None:
+                if node.args:
+                    arg_taint = self._taint_of_expr(node.args[0])
+                    if arg_taint is None:
+                        return None
+                    return "shallow" if copy_kind == "shallow" else None
+                # W1a: a zero-arg receiver method copy — X.copy() — mirrors
+                # the dict(x)/list(x) rule with the RECEIVER as the copied
+                # object; copy.deepcopy(x) remains the only deep form.
+                if (
+                    copy_kind == "shallow"
+                    and isinstance(func, ast.Attribute)
+                    and func.attr == "copy"
+                    and not node.keywords
+                ):
+                    receiver_taint = self._taint_of_expr(func.value)
+                    return "shallow" if receiver_taint in {"tainted", "shallow"} else None
+                return None
             return None  # other calls break taint
         return None
 
@@ -593,6 +660,22 @@ class _FenceVisitor(ast.NodeVisitor):
 
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
         self._check_subscript_writes([node.target], node.lineno, "augmented subscript assignment")
+        # W1c: ``name += ...`` on a TAINTED bare name is an in-place
+        # mutation of the published structure (__iadd__); a SHALLOW name's
+        # outer container is owned and stays clean.
+        if (
+            isinstance(node.target, ast.Name)
+            and self._taint_state_of(node.target) == "tainted"
+        ):
+            self.violations.append(
+                Violation(
+                    "mutable_alias",
+                    self.rel,
+                    node.lineno,
+                    self._fn(node.lineno),
+                    "augmented assignment mutates published cache structure",
+                )
+            )
         self.generic_visit(node)
 
     def visit_Delete(self, node: ast.Delete) -> None:
@@ -652,6 +735,33 @@ class _FenceVisitor(ast.NodeVisitor):
                 Violation("timestamp_selector", self.rel, lineno, self._fn(lineno),
                           f"direct snapshot writer {name} outside the S02 authority")
             )
+        # W2a: dynamic string-form attribute access — a getattr/setattr call
+        # whose second argument is a constant forbidden-attribute name is
+        # governed by the SAME exact-function allowlist + access_kind
+        # permission rules as visit_Attribute (getattr -> the attr's load
+        # permission; setattr -> its store permission; _cache_view_publisher
+        # maps to publisher_load/store).
+        if name in {"getattr", "setattr"} and len(node.args) >= 2:
+            second = node.args[1]
+            if (
+                isinstance(second, ast.Constant)
+                and isinstance(second.value, str)
+                and second.value in FORBIDDEN_ATTRS
+            ):
+                dyn_attr = second.value
+                dyn_ctx = ast.Load() if name == "getattr" else ast.Store()
+                if not self._allow_cleared(lineno, dyn_attr, dyn_ctx):
+                    self.violations.append(
+                        Violation(
+                            "attr_access",
+                            self.rel,
+                            lineno,
+                            self._fn(lineno),
+                            f"forbidden dynamic attribute access "
+                            f"{name}(..., {dyn_attr!r}) (requires permission "
+                            f"{_required_permission(dyn_attr, dyn_ctx)!r})",
+                        )
+                    )
         spawn_form = _classify_spawn_call(node, self.imports)
         if spawn_form is not None and not self._spawn_cleared(lineno):
             detail = (

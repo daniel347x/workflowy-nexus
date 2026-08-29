@@ -552,6 +552,320 @@ async def f(coro):
 
 
 # ---------------------------------------------------------------------------
+# Round 2 (W1) — mutable_alias taint escapes: method .copy(), unpacking
+# displays, augmented assignment
+# ---------------------------------------------------------------------------
+
+
+def test_r2_method_copy_descendant_mutation_detected() -> None:
+    """W1a: X.copy() with zero args is a SHALLOW copy — the outer container
+    is owned, but retained descendants remain published (dict(x)/list(x)
+    parity)."""
+    src = """
+def f(snapshot):
+    rows = snapshot.nodes_export["nodes"].copy()
+    rows[0]["name"] = "bad"
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "mutable_alias" in _kinds(violations)
+
+
+def test_r2_method_copy_outer_mutation_clean() -> None:
+    """W1a companion: structural mutation of the OWNED outer .copy()
+    container is the sanctioned pattern and stays clean."""
+    src = """
+def f(snapshot, new_node):
+    rows = snapshot.nodes_export["nodes"].copy()
+    rows.append(new_node)
+    rows.sort()
+    return rows
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "mutable_alias" not in _kinds(violations)
+
+
+def test_r2_dict_unpack_descendant_mutation_detected() -> None:
+    """W1b(i): {**published} is a SHALLOW copy — descendant writes are
+    published-state mutations."""
+    src = """
+def f(snapshot):
+    working = {**snapshot.nodes_export}
+    working["nodes"][0]["name"] = "bad"
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "mutable_alias" in _kinds(violations)
+
+
+def test_r2_list_starred_unpack_descendant_mutation_detected() -> None:
+    """W1b(ii): [*published] is a SHALLOW copy."""
+    src = """
+def f(snapshot):
+    rows = [*snapshot.nodes_export["nodes"]]
+    rows[0]["name"] = "bad"
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "mutable_alias" in _kinds(violations)
+
+
+def test_r2_unpack_of_owned_clean_is_clean() -> None:
+    """{**owned} where the source is fully owned: the whole graph is
+    caller-owned, so descendant mutation is safe."""
+    src = """
+def f():
+    owned = {"nodes": [{"name": "a"}]}
+    working = {**owned}
+    working["nodes"][0]["name"] = "safe"
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "mutable_alias" not in _kinds(violations)
+
+
+def test_r2_display_with_cache_derived_scalar_elements_is_clean() -> None:
+    """W1b boundary: container displays are NOT tainted merely for holding
+    cache-derived scalar elements — only identity-retaining unpack forms
+    taint."""
+    src = """
+def f(snapshot):
+    names = [snapshot.nodes_by_id["x"]["name"]]
+    names.append("more")
+    names[0] = "replaced"
+    return names
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "mutable_alias" not in _kinds(violations)
+
+
+def test_r2_augassign_tainted_name_detected() -> None:
+    """W1c: X += ... on a TAINTED bare name mutates the published structure
+    in place (__iadd__)."""
+    src = """
+def f(snapshot):
+    nodes = snapshot.nodes_export["nodes"]
+    nodes += [{}]
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "mutable_alias" in _kinds(violations)
+
+
+def test_r2_augassign_clean_name_is_clean() -> None:
+    src = """
+def f():
+    items = [1]
+    items += [2]
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "mutable_alias" not in _kinds(violations)
+
+
+def test_r2_augassign_shallow_name_is_clean() -> None:
+    """A SHALLOW name's outer container is owned — X += ... on it is the
+    sanctioned pattern."""
+    src = """
+def f(snapshot, new_node):
+    rows = list(snapshot.nodes_export["nodes"])
+    rows += [new_node]
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "mutable_alias" not in _kinds(violations)
+
+
+# ---------------------------------------------------------------------------
+# Round 2 (W2) — dynamic getattr/setattr forbidden-attribute coverage
+# ---------------------------------------------------------------------------
+
+
+def test_r2_getattr_string_cache_read_detected() -> None:
+    """W2a: getattr(x, \"_nodes_export_cache\") is governed by the same
+    exact-function allowlist + access_kind rules as attribute access."""
+    src = """
+def f(self):
+    return getattr(self, "_nodes_export_cache")
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "attr_access" in _kinds(violations)
+
+
+def test_r2_getattr_string_timestamp_read_detected() -> None:
+    src = """
+def f(self):
+    return getattr(self, "_nodes_export_cache_timestamp")
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "attr_access" in _kinds(violations)
+
+
+def test_r2_getattr_string_publisher_read_detected() -> None:
+    src = """
+def f(self):
+    return getattr(self, "_cache_view_publisher", None)
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "attr_access" in _kinds(violations)
+
+
+def test_r2_setattr_string_store_detected() -> None:
+    """setattr maps to the attribute's STORE permission."""
+    src = """
+def f(self, payload):
+    setattr(self, "_nodes_export_cache", payload)
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "attr_access" in _kinds(violations)
+
+
+def test_r2_mutate_through_getattr_alias_detected() -> None:
+    """W2b: getattr(x, \"_nodes_export_cache\") is a cache-data origin —
+    taint flows through the alias to the mutation sink."""
+    src = """
+def f(self):
+    nodes = getattr(self, "_nodes_export_cache")
+    nodes[0]["name"] = "bad"
+"""
+    violations = scan_source("src/workflowy_mcp/fake_mod.py", src, REGISTRY)
+    assert "mutable_alias" in _kinds(violations)
+
+
+def test_r2_getattr_cleared_by_publisher_permission_is_clean() -> None:
+    registry = _a4_registry_with(
+        {
+            "file": "src/workflowy_mcp/fake_mod.py",
+            "function": "f",
+            "access_kind": "publisher_read",
+            "reason": "fixture",
+            "retirement_session": "never",
+        }
+    )
+    src = """
+def f(self):
+    return getattr(self, "_cache_view_publisher", None)
+"""
+    assert "attr_access" not in _kinds(
+        scan_source("src/workflowy_mcp/fake_mod.py", src, registry)
+    )
+
+
+def test_r2_getattr_attribute_read_covers_load_not_store() -> None:
+    registry = _a4_registry_with(
+        {
+            "file": "src/workflowy_mcp/fake_mod.py",
+            "function": "f",
+            "access_kind": "attribute_read",
+            "reason": "fixture",
+            "retirement_session": "never",
+        }
+    )
+    src_load = """
+def f(self):
+    return getattr(self, "_nodes_export_cache")
+"""
+    assert "attr_access" not in _kinds(
+        scan_source("src/workflowy_mcp/fake_mod.py", src_load, registry)
+    )
+    src_store = """
+def f(self, payload):
+    setattr(self, "_nodes_export_cache", payload)
+"""
+    assert "attr_access" in _kinds(
+        scan_source("src/workflowy_mcp/fake_mod.py", src_store, registry)
+    )
+
+
+def test_r2_attribute_read_plus_publisher_read_kind() -> None:
+    """The W2c vocabulary addition: ONE kind granting BOTH attribute_load
+    and publisher_load (never a silent inflation of attribute_read)."""
+    registry = _a4_registry_with(
+        {
+            "file": "src/workflowy_mcp/fake_mod.py",
+            "function": "f",
+            "access_kind": "attribute_read+publisher_read",
+            "reason": "fixture",
+            "retirement_session": "never",
+        }
+    )
+    src = """
+def f(self):
+    publisher = getattr(self, "_cache_view_publisher", None)
+    return getattr(self, "_nodes_export_cache")
+"""
+    assert "attr_access" not in _kinds(
+        scan_source("src/workflowy_mcp/fake_mod.py", src, registry)
+    )
+
+
+# ---------------------------------------------------------------------------
+# Round 2 (W3/W4) — exact-identity disposition/spawn clearing
+# ---------------------------------------------------------------------------
+
+
+def test_r2_class_method_borrowing_dispositioned_name_detected() -> None:
+    """W3: exact-identity disposition clearing — class Evil: def
+    _merge_slice_groups must NOT borrow server._merge_slice_groups'
+    consumer disposition via the bare final name."""
+    src = """
+class Evil:
+    def _merge_slice_groups(self, client):
+        return self._get_nodes_export_cache_nodes()
+"""
+    violations = scan_source("src/workflowy_mcp/server.py", src, REGISTRY)
+    assert "accessor_bypass" in _kinds(violations)
+
+
+def test_r2_nested_closure_under_dispositioned_function_is_clean() -> None:
+    """W3: genuine nested scope beneath the registered function still
+    clears (fn == registered or fn.startswith(registered + '.'))."""
+    src = """
+def _merge_slice_groups(client):
+    def inner(client):
+        return client._get_nodes_export_cache_nodes()
+    return inner(client)
+"""
+    violations = scan_source("src/workflowy_mcp/server.py", src, REGISTRY)
+    assert "accessor_bypass" not in _kinds(violations)
+
+
+def test_r2_spawn_substring_borrowing_detected() -> None:
+    """W4: websocket_handler_evil must NOT borrow websocket_handler's spawn
+    disposition via substring containment."""
+    src = """
+import asyncio
+
+async def websocket_handler_evil(coro):
+    asyncio.create_task(coro())
+"""
+    violations = scan_source("src/workflowy_mcp/server.py", src, REGISTRY)
+    assert "unclassified_spawn" in _kinds(violations)
+
+
+def test_r2_spawn_final_name_borrowing_detected() -> None:
+    """W4: class Evil: def websocket_handler must NOT borrow the spawn
+    disposition via the bare final name."""
+    src = """
+import asyncio
+
+class Evil:
+    async def websocket_handler(self, coro):
+        asyncio.create_task(coro())
+"""
+    violations = scan_source("src/workflowy_mcp/server.py", src, REGISTRY)
+    assert "unclassified_spawn" in _kinds(violations)
+
+
+def test_r2_spawn_nested_under_registered_function_is_clean() -> None:
+    """W4: a spawn inside a nested runner/closure beneath the registered
+    function still clears."""
+    src = """
+import asyncio
+
+async def websocket_handler(coro):
+    async def runner(inner_coro):
+        asyncio.create_task(inner_coro)
+    return runner(coro)
+"""
+    violations = scan_source("src/workflowy_mcp/server.py", src, REGISTRY)
+    assert "unclassified_spawn" not in _kinds(violations)
+
+
+# ---------------------------------------------------------------------------
 # A4.4/A4.5 — allowlist access_kind enforcement + exact function identity
 # ---------------------------------------------------------------------------
 
