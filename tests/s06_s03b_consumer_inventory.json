@@ -80,7 +80,7 @@
       "src/workflowy_mcp/client/api_client_etch.py": [
         183,
         1055,
-        1342
+        1311
       ],
       "src/workflowy_mcp/client/api_client_nexus.py": [
         1559,
@@ -105,9 +105,8 @@
         595
       ],
       "src/workflowy_mcp/client/api_client_etch.py": [
-        1103,
-        1112,
-        1162
+        1106,
+        1115
       ]
     },
     "publish_local_cache_view(": {

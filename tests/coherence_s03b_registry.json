@@ -23,7 +23,7 @@
       "slice_group.update": "config mutation; root_handle stored verbatim, never resolved against the cache",
       "slice_group.delete": "config mutation only"
     },
-    "legacy_profile_note": "the 37 @_legacy_tool surfaces are profile-gated off under the supported 'consolidated' profile (identity decorator). Under a hypothetical 'legacy' profile they would reach the loud §6.4 accessor and FAIL CLOSED (operation_failed), never silently stale — a documented, deliberate disposition: the consolidated 8-family surface is the only supported production MCP surface."
+    "legacy_profile_note": "the 37 @_legacy_tool surfaces are profile-gated off under the supported 'consolidated' profile (identity decorator). Under a hypothetical 'legacy' profile, cache-backed legacy surfaces FAIL CLOSED loudly (operation_failed) — via the loud §6.4 accessor OR the loudened export_nodes_impl boundary guard (S03 closure, CF-S03CR-01: the boundary-less property fallback is retired; no silent-stale route remains) — a documented, deliberate disposition: the consolidated 8-family surface is the only supported production MCP surface."
   },
   "ws_actions": {
     "owns_boundary": {
@@ -121,7 +121,7 @@
     "client.api_client_nexus.WorkFlowyClientNexus.preflight_beacon_write_from_node": "already-clean (boundary: beacon.tags.ensure/remove fronts)",
     "client.api_client_nexus.WorkFlowyClientNexus.plan_beacon_write_from_node": "already-clean (boundary: beacon.tags.ensure/remove fronts)",
     "client.api_client_nexus.WorkFlowyClientNexus.commit_beacon_write_plan": "already-clean (boundary: beacon.tags.ensure/remove fronts)",
-    "client.api_client_etch.export_nodes_impl": "migrated (§9: use_cache hit consumes the task-local OperationCacheSnapshot — welded view + dirty (B1.1); the _allow_api_refresh refresh branch and the boundary-less legacy/test fallback retained verbatim)",
+    "client.api_client_etch.export_nodes_impl": "migrated (§9: use_cache hit consumes the task-local OperationCacheSnapshot — welded view + dirty (B1.1); the _allow_api_refresh refresh branch preserved; boundary-less + populated publisher fails LOUD with CacheViewError — S03 closure, CF-S03CR-01)",
     "client.api_client_etch.WorkFlowyClientEtch.export_nodes": "already-clean (delegates to export_nodes_impl inside caller boundaries)",
     "client.api_client_etch.bulk_export_to_file_impl": "already-clean (boundary: node.scry output_file front path)",
     "markdown_generate_pipeline.run_markdown_generate_pipeline": "already-clean (boundary: detached-worker pin, Gate c)",
@@ -148,7 +148,7 @@
     {"file": "src/workflowy_mcp/client/api_client_core.py", "function": "WorkFlowyClientCore._load_nodes_export_cache_from_disk", "access_kind": "bootstrap_warmstart", "reason": "H2-e: manifest warm start (publishes through _publish_lineage_view)", "retirement_session": "never (permanent bootstrap seam)"},
     {"file": "src/workflowy_mcp/client/api_client_core.py", "function": "WorkFlowyClientCore.refresh_nodes_export_cache", "access_kind": "epoch_publication", "reason": "H2-c: the S02 refresh authority integration", "retirement_session": "never (the refresh authority itself)"},
     {"file": "src/workflowy_mcp/client/api_client_core.py", "function": "WorkFlowyClientCore.patch_nodes_export_snapshot_on_disk", "access_kind": "epoch_publication", "reason": "H2-c: the S02 compat-patch mini-epoch integration", "retirement_session": "S16"},
-    {"file": "src/workflowy_mcp/client/api_client_etch.py", "function": "export_nodes_impl", "access_kind": "attribute_read+publisher_read", "reason": "H2-c: the _allow_api_refresh refresh branch reads the adopted payload post-authority; the boundary-less legacy/test fallback (pre-S03 property read) is retained verbatim for non-boundary callers", "retirement_session": "S16"},
+    {"file": "src/workflowy_mcp/client/api_client_etch.py", "function": "export_nodes_impl", "access_kind": "attribute_read+publisher_read", "reason": "H2-c: the _allow_api_refresh refresh branch reads the adopted payload post-authority (the property read survives ONLY there); the pre-S03 boundary-less property fallback is RETIRED — boundary-less + populated publisher raises CacheViewError (S03 closure, CF-S03CR-01)", "retirement_session": "S16"},
     {"file": "src/workflowy_mcp/server.py", "function": "_select_manifest_linked_snapshot", "access_kind": "publisher_write", "reason": "H2-e: launcher-side job-basis local adoption through client._publish_lineage_view", "retirement_session": "S15/S16"},
     {"file": "src/workflowy_mcp/server.py", "function": "_manifest_base_usable", "access_kind": "manifest_read", "reason": "H2-c: S02 skip-toggle gate (usable-base check)", "retirement_session": "S17 (skip-toggle retirement)"},
     {"file": "src/workflowy_mcp/coherence/operation_cache.py", "function": "_authority_identity", "access_kind": "publisher_read", "reason": "B1.2 authority-identity derivation (getattr string form)", "retirement_session": "never (coherence authority internals)"},

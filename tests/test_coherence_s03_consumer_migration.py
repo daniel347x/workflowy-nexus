@@ -18,6 +18,7 @@ Three coverage tiers, deliberately distinguished:
 from __future__ import annotations
 
 import asyncio
+import json
 from functools import wraps
 from pathlib import Path
 
@@ -230,7 +231,7 @@ async def test_export_alias_escape(tmp_path, monkeypatch):
 @async_test
 async def test_export_refresh_branch_still_works_boundaryless(tmp_path, monkeypatch):
     """§9 compatibility: the _allow_api_refresh path (refresh authority) is
-    untouched by the snapshot contract."""
+    untouched by the snapshot contract AND by the S03-closure loudening."""
     client, _paths = _make_lineage_client(tmp_path, monkeypatch)
     refreshed = {"count": 0}
 
@@ -241,11 +242,132 @@ async def test_export_refresh_branch_still_works_boundaryless(tmp_path, monkeypa
 
     from workflowy_mcp.client.api_client_etch import export_nodes_impl
 
-    # Populated publisher + no boundary + _allow_api_refresh=False -> the
-    # legacy fallback (property read) works without a snapshot.
-    data = await export_nodes_impl(client, node_id=None, use_cache=True)
+    # Boundary-less + _allow_api_refresh=True: the refresh branch delegates to
+    # the authority with no operation snapshot required (H2-c), then returns
+    # the (populated) adopted payload.  This is the ONLY boundary-less route
+    # that survives the S03 closure (CF-S03CR-01).
+    data = await export_nodes_impl(
+        client, node_id=None, use_cache=False, _allow_api_refresh=True
+    )
     assert {n["id"] for n in data["nodes"]} == {"A", "B", "C"}
-    assert refreshed["count"] == 0
+    assert refreshed["count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# S03 closure (CF-S03CR-01) — the boundary-less property fallback is retired LOUD
+# ---------------------------------------------------------------------------
+
+
+CANONICAL_LEGACY_PROFILE_NOTE = (
+    "the 37 @_legacy_tool surfaces are profile-gated off under the supported "
+    "'consolidated' profile (identity decorator). Under a hypothetical "
+    "'legacy' profile, cache-backed legacy surfaces FAIL CLOSED loudly "
+    "(operation_failed) — via the loud §6.4 accessor OR the loudened "
+    "export_nodes_impl boundary guard (S03 closure, CF-S03CR-01: the "
+    "boundary-less property fallback is retired; no silent-stale route "
+    "remains) — a documented, deliberate disposition: the consolidated "
+    "8-family surface is the only supported production MCP surface."
+)
+
+
+def _make_lineage_nexus_client(tmp_path: Path, monkeypatch, nodes=BASE_NODES):
+    """A WorkFlowyClientNexus warm-started populated from the same lineage
+    the Core helper establishes (needed for the end-to-end scry route)."""
+    _client, paths = _make_lineage_client(tmp_path, monkeypatch, nodes=nodes)
+
+    from pydantic import SecretStr
+
+    from workflowy_mcp.client.api_client_nexus import WorkFlowyClientNexus
+    from workflowy_mcp.models import APIConfiguration
+
+    config = APIConfiguration(
+        api_key=SecretStr("test-key-1234"), base_url="https://workflowy.com/api/v1"
+    )
+    return WorkFlowyClientNexus(config), paths
+
+
+@async_test
+async def test_export_boundaryless_populated_publisher_fails_loud(tmp_path, monkeypatch):
+    """S03 closure (CF-S03CR-01, P1): a POPULATED publisher with NO operation
+    boundary now fails LOUDLY — the silent publisher-current serve is gone."""
+    client, _paths = _make_lineage_client(tmp_path, monkeypatch)
+
+    from workflowy_mcp.client.api_client_etch import export_nodes_impl
+    from workflowy_mcp.coherence.errors import CacheViewError
+
+    with pytest.raises(CacheViewError, match="no operation cache snapshot"):
+        await export_nodes_impl(client, node_id=None, use_cache=True)
+
+
+@async_test
+async def test_export_foreign_owner_boundary_fails_loud(tmp_path, monkeypatch):
+    """B1.2: an ACTIVE boundary owned by a DIFFERENT client authority must not
+    be borrowed — export_nodes_impl fails loud rather than serving the foreign
+    snapshot or falling through to a silent property read."""
+    client, _paths = _make_lineage_client(tmp_path, monkeypatch)
+    foreign, _jr, _sd = _make_client(tmp_path, monkeypatch)
+
+    from workflowy_mcp.client.api_client_etch import export_nodes_impl
+    from workflowy_mcp.coherence.errors import CacheViewError
+
+    async with cache_operation_boundary(foreign, "foreign-op"):
+        with pytest.raises(CacheViewError, match="no operation cache snapshot"):
+            await export_nodes_impl(client, node_id=None, use_cache=True)
+
+
+@async_test
+async def test_export_unpopulated_boundaryless_keeps_refresh_required_dialect(
+    tmp_path, monkeypatch
+):
+    """P2 split: unpopulated + boundary-less + no refresh flag keeps the
+    actionable ``NetworkError`` refresh-required dialect — ONLY the populated
+    boundary-less case is the migration-bug ``CacheViewError``."""
+    client, _jr, _sd = _make_client(tmp_path, monkeypatch)
+
+    from workflowy_mcp.client.api_client_etch import export_nodes_impl
+    from workflowy_mcp.models import NetworkError
+
+    with pytest.raises(NetworkError, match="nodes-export cache is not initialized"):
+        await export_nodes_impl(client, node_id=None, use_cache=True)
+
+
+@async_test
+async def test_boundaryless_scry_output_file_fails_loud_end_to_end(tmp_path, monkeypatch):
+    """CF-S03CR-01's concrete route: a boundary-less ``workflowy_scry`` with
+    ``output_file`` (the legacy-profile path that used to serve the publisher's
+    current view SILENTLY) now fails loudly end-to-end and writes NOTHING."""
+    client, _paths = _make_lineage_nexus_client(tmp_path, monkeypatch)
+
+    from workflowy_mcp.coherence.errors import CacheViewError
+
+    out = tmp_path / "legacy_scry_out.json"
+    with pytest.raises(CacheViewError, match="no operation cache snapshot"):
+        await client.workflowy_scry(node_id="A", output_file=str(out))
+    assert not out.exists()
+    assert not out.with_suffix(".md").exists()
+
+
+def test_registry_legacy_profile_note_states_closure_truth() -> None:
+    """Record-honesty lock (CF-S03CR-01, P4): the registry's legacy_profile_note
+    must state the post-closure truth VERBATIM — drift between the durable
+    record and the bytes trips CI immediately."""
+    registry = json.loads(
+        (Path(__file__).resolve().parent / "coherence_s03b_registry.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert (
+        registry["mcp_dispatch"]["legacy_profile_note"] == CANONICAL_LEGACY_PROFILE_NOTE
+    )
+    # The export surfaces no longer carry any retained-fallback clause.
+    dispo = registry["consumer_dispositions"]["client.api_client_etch.export_nodes_impl"]
+    assert "retained verbatim" not in dispo
+    assert "CacheViewError" in dispo
+    (allow_entry,) = [
+        entry for entry in registry["allowlist"] if entry["function"] == "export_nodes_impl"
+    ]
+    assert "retained verbatim" not in allow_entry["reason"]
+    assert "RETIRED" in allow_entry["reason"]
 
 
 # ---------------------------------------------------------------------------

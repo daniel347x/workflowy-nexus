@@ -7,8 +7,9 @@ wraps every prepared callback in ONE execution-site
 ``cache_operation_boundary`` — invoked by ``prepared_runner`` only AFTER
 ``obtain_freshness()`` has selected/published the current basis — so the
 callback adopts and pins that generation exactly once, keeps it for the
-complete callback, resets on every exit path, and never silently relies on
-``export_nodes_impl``'s retained boundaryless compatibility fallback.
+complete callback, resets on every exit path, and never relies on a
+boundary-less ``_nodes_export_cache`` property read (the retired fallback's
+route — S03 closure, CF-S03CR-01).
 """
 
 from __future__ import annotations
@@ -377,9 +378,9 @@ async def test_prepared_boundary_pins_t2_against_later_appends(tmp_path, monkeyp
 async def test_f12_on_ast_chain_reads_cache_through_the_boundary(tmp_path, monkeypatch):
     """W1.4: the F12-on-AST chain's cache-reading end (export_nodes_impl,
     the actual consumer beneath update_beacon_from_node) is served by the
-    preparation boundary's snapshot — NEVER by the retained boundaryless
-    compatibility fallback (a tripwire property fails the test if the
-    fallback is touched)."""
+    preparation boundary's snapshot — NEVER by a boundary-less
+    ``_nodes_export_cache`` property read (the retired fallback's route;
+    the tripwire property fails the test if the property is touched)."""
     client, paths, account, manifest, candidate, jobs_root = _seed_lineage(tmp_path, monkeypatch)
     _install_launch_mocks(monkeypatch, client, account, manifest, candidate, jobs_root, tmp_path)
     probes: dict = {}
@@ -387,7 +388,9 @@ async def test_f12_on_ast_chain_reads_cache_through_the_boundary(tmp_path, monke
     from workflowy_mcp.client.api_client_core import WorkFlowyClientCore
 
     def _tripwire(self):
-        raise AssertionError("boundaryless export fallback was used")
+        raise AssertionError(
+            "boundary-less _nodes_export_cache property read (retired fallback route)"
+        )
 
     monkeypatch.setattr(WorkFlowyClientCore, "_nodes_export_cache", property(_tripwire))
 

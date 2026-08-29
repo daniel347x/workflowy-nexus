@@ -1048,9 +1048,9 @@ async def fetch_nodes_export_uncached(
 
 # @beacon[
 #   id=auto-beacon@export_nodes_impl-bweo,
-#   role=export_nodes_impl,
 #   slice_labels=ra-workflowy-cache,
 #   kind=ast,
+#   comment=S03 §9 alias + one-generation contract: a use_cache hit consumes the pinned task-local OperationCacheSnapshot (welded view+dirty, B1.1); boundary-less + populated publisher is a migration bug — loud CacheViewError (S03 closure, CF-S03CR-01; the pre-S03 property fallback is retired); the refresh branch delegates to the S02 authority under _allow_api_refresh; an unpopulated cache keeps the NetworkError refresh-required dialect.,
 # ]
 async def export_nodes_impl(
     client: WorkFlowyClientCore,
@@ -1078,13 +1078,16 @@ async def export_nodes_impl(
     consumes the current task-local :class:`OperationCacheSnapshot` — the
     operation's PINNED immutable view payload plus its welded dirty
     bookkeeping (B1.1) — never a mutable publisher-owned global read at two
-    separate instants.  A caller outside an operation boundary (legacy/test
-    fronts only; production fronts all own boundaries) takes the pre-S03
-    property path verbatim.
+    separate instants.  A caller outside an operation boundary is a migration
+    bug: with a populated publisher it fails LOUDLY with ``CacheViewError``
+    (S03 closure, CF-S03CR-01 — the pre-S03 boundary-less property fallback
+    is retired); an unpopulated cache keeps the actionable ``NetworkError``
+    refresh-required dialect.
     """
     logger = _ClientLogger()
 
     from ..coherence.adoption import is_unpopulated_view
+    from ..coherence.errors import CacheViewError
     from ..coherence.operation_cache import current_operation_cache
 
     _snapshot = current_operation_cache(required=False)
@@ -1157,52 +1160,18 @@ async def export_nodes_impl(
                 else:
                     logger.info(f"Using cached export for {node_id}")
     else:
-        # Boundary-less legacy/test path (no operation snapshot): the pre-S03
-        # property read + separately-read dirty set, verbatim.
-        data = client._nodes_export_cache
-
-        # Check dirty IDs for subtree requests
-        if node_id is not None and client._nodes_export_dirty_ids:
-            all_nodes = data.get("nodes", []) or []
-            nodes_by_id = {n.get("id"): n for n in all_nodes if n.get("id")}
-
-            if node_id not in nodes_by_id:
-                # In manual mode, this indicates a stale snapshot; surface a
-                # clear error instead of silently triggering a fresh export.
-                logger.warning(
-                    "export_nodes_impl: node %s not present in cached /nodes-export; "
-                    "automatic refresh is disabled", node_id,
-                )
-                raise NetworkError(
-                    "nodes-export cache does not include requested node; run "
-                    "workflowy_refresh_nodes_export_cache from the UUID widget."
-                )
-            else:
-                dirty = client._nodes_export_dirty_ids
-                path_hits_dirty = False
-                cur = node_id
-                visited2: set[str] = set()
-
-                while cur and cur not in visited2:
-                    visited2.add(cur)
-                    if cur in dirty or "*" in dirty:
-                        path_hits_dirty = True
-                        break
-                    parent_id = (
-                        nodes_by_id[cur].get("parent_id")
-                        or nodes_by_id[cur].get("parentId")
-                    )
-                    cur = parent_id
-
-                if path_hits_dirty:
-                    # Honor Dan's preference: do NOT trigger API refresh here; just log.
-                    logger.info(
-                        "export_nodes_impl: path from %s hits dirty; using existing "
-                        "nodes-export cache (automatic refresh disabled)",
-                        node_id,
-                    )
-                else:
-                    logger.info(f"Using cached export for {node_id}")
+        # S03 closure (CF-S03CR-01): a POPULATED publisher with no valid
+        # same-authority operation snapshot is a migration bug — fail LOUDLY,
+        # never silently serve the publisher's CURRENT view with zero journal
+        # adoption.  The pre-S03 boundary-less property fallback (and its
+        # private dirty-walk duplicate) is retired; under a hypothetical
+        # legacy profile every cache-backed legacy front now fails closed
+        # here or at the §6.4 loud accessor.
+        raise CacheViewError(
+            "export_nodes_impl: no operation cache snapshot is active in "
+            "this task (cache-backed code must run inside a "
+            "cache_operation_boundary)"
+        )
 
     # Filter if needed
     all_nodes = data.get("nodes", []) or []
