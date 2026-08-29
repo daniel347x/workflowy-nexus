@@ -35,28 +35,25 @@ Contracts implemented (work order A–F):
 - B (same-operation read-your-writes): the process publisher receives the
   newer generation + the operation's sparse effect; the operation's task
   snapshot receives its pinned generation + the same sparse effect.
-- C (per-field authority): every transition effect is a sparse before/after
-  field mask over the OWNED vocabulary (``TRANSITION_OWNED_FIELDS``), a
-  canonical created record, or a tombstone — never an ID-only whole-node
-  claim.  Server-managed fields (createdAt/modifiedAt/data) and
-  unknown/cache-only metadata are NEVER owned and always ride the newer
-  offer.  Effects compose deterministically in publication order (earliest
-  prior, latest verified; last local effect wins only on overlapping
-  authoritative fields).
+- C (per-effect authority): transition effects separate creation/existence
+  authority from every sparse post-create write; repeated writes retain their
+  local predecessor chain so delayed intermediate offers are recognized;
+  subtree tombstones own absence for every descendant present in a newer
+  offer, including descendants the local basis did not know.  Server-managed
+  fields (createdAt/modifiedAt/data) and unknown/cache-only metadata are
+  NEVER owned and always ride the newer offer.
 - D (one authority): ``merge_offer_with_transition_effects`` is the single
   pure merge; the per-publisher ``TransitionEffectPolicy`` carries the
   effect store so the adoption engine (which never sees the client)
   applies the identical policy.
-- E (no clean permanent staleness): the merge is a three-way discriminator
-  per owned field — offered == verified ⇒ reflected (retire); offered ==
-  prior ⇒ stale offer (carry verified, keep the effect, mark legacy dirty);
-  anything else ⇒ genuine conflict: the OFFER wins, the field retires, and
-  legacy-dirty evidence is marked so the state is never clean-but-wrong.
-  A later legitimate server value therefore cannot be masked forever, and a
-  carried write always leaves refresh-required evidence until a reflecting
-  lineage retires it.  No S04 hard-barrier machinery is introduced; the
-  legacy process-local dirty set remains the transition-mode healer
-  surface (S16 retires it).
+- E (no clean permanent staleness): the merge is a causal discriminator
+  per owned field — offered == verified ⇒ reflected (retire); offered equal
+  to ANY local predecessor (initial or intermediate) ⇒ delayed offer (carry
+  verified, keep the effect, mark legacy dirty); anything else ⇒ genuine
+  conflict: the OFFER wins, the field retires, and legacy-dirty evidence is
+  marked.  Offered node presence reflects only creation, never later sparse
+  writes.  A subtree delete expands against the offered topology and remains
+  dirty/live until no offered member remains beneath its root.
 - F (publication atomicity): the merge is pure; the surviving-effect store
   and dirty bookkeeping commit under the SAME publisher critical section
   as the view swap; a failed publication leaves the last good view, the
@@ -119,32 +116,107 @@ def _canonical(node: Mapping[str, Any]) -> dict[str, Any]:
 
 @dataclass(frozen=True)
 class FieldWrite:
-    """One owned field's before/after pair (transition field authority).
+    """One owned field's causal local-write chain.
 
-    ``prior`` is the field's value in the operation's basis view BEFORE the
-    local write (``None`` when absent — text fields normalize to ``""``);
-    ``verified`` is the value the verified local write installed.  The
-    merge's three-way discriminator: offered == ``verified`` ⇒ reflected
-    (retire); offered == ``prior`` ⇒ stale offer (carry ``verified``);
-    anything else ⇒ genuine conflict (offer wins; retire dirty).
+    ``prior`` is the value before the first local write, ``intermediate``
+    retains every distinct locally-verified value superseded by a later
+    local write, and ``verified`` is the latest value.  During merge an
+    offered value equal to ANY predecessor is a delayed intermediate offer
+    and must carry the latest verified value; only a value outside the local
+    chain is a genuine later conflict.
     """
 
     prior: Any
     verified: Any
+    intermediate: tuple[Any, ...] = ()
 
 
 @dataclass(frozen=True)
 class TransitionEffect:
     """One sparse, field-authoritative transition-COW effect for one node.
 
-    - ``fields``: an exact before/after mask over the owned vocabulary.
-    - ``create``: the complete canonical created record (verbatim carry).
-    - ``delete``: a tombstone — the local write owns the node's ABSENCE.
+    - ``fields``: an exact causal before/after mask over the owned vocabulary.
+    - ``create``: the canonical record at creation PLUS any sparse writes
+      performed after creation (kept separate so an intermediate post-create
+      offer cannot retire those later writes).
+    - ``delete``: a subtree tombstone rooted at this node — it owns absence
+      for every descendant found in a newer offer, not only descendants the
+      stale local basis knew about.
     """
 
     kind: Literal["fields", "create", "delete"]
     fields: Mapping[str, FieldWrite] = field(default_factory=dict)
     record: Mapping[str, Any] | None = None
+
+
+def _compose_field_write(existing: FieldWrite, new: FieldWrite) -> FieldWrite:
+    """Preserve the complete causal predecessor chain for repeated writes."""
+
+    predecessors: list[Any] = []
+    for value in (
+        existing.prior,
+        *existing.intermediate,
+        existing.verified,
+        new.prior,
+        *new.intermediate,
+    ):
+        if not any(value == prior for prior in predecessors):
+            predecessors.append(value)
+    return FieldWrite(
+        prior=predecessors[0],
+        verified=new.verified,
+        intermediate=tuple(predecessors[1:]),
+    )
+
+
+def _compose_field_maps(
+    existing: Mapping[str, FieldWrite], new: Mapping[str, FieldWrite]
+) -> Mapping[str, FieldWrite]:
+    merged: dict[str, FieldWrite] = dict(existing)
+    for key, write in new.items():
+        merged[key] = (
+            _compose_field_write(merged[key], write) if key in merged else write
+        )
+    return MappingProxyType(merged)
+
+
+def _materialize_created_record(effect: TransitionEffect) -> dict[str, Any]:
+    record = dict(effect.record or {})
+    for key, write in effect.fields.items():
+        record[key] = write.verified
+    return record
+
+
+def _subtree_ids_present(nodes: Any, roots: Iterable[str]) -> set[str]:
+    """Return offered/pinned descendants of ``roots`` (cycle-safe).
+
+    The root itself need not be present: an orphan whose ``parent_id`` names
+    a deleted root is still structurally inside the tombstoned subtree and
+    must be removed.
+    """
+
+    present: set[str] = set()
+    children_by_parent: dict[str, list[str]] = {}
+    for node in nodes:
+        if not isinstance(node, Mapping) or node.get("id") is None:
+            continue
+        node_id = str(node["id"])
+        present.add(node_id)
+        parent_id = node.get("parent_id")
+        if parent_id is None:
+            parent_id = node.get("parentId")
+        if parent_id is not None:
+            children_by_parent.setdefault(str(parent_id), []).append(node_id)
+
+    visited: set[str] = set()
+    stack = [str(root) for root in roots]
+    while stack:
+        current = stack.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        stack.extend(children_by_parent.get(current, ()))
+    return visited & present
 
 
 # ---------------------------------------------------------------------------
@@ -214,13 +286,10 @@ def compose_transition_effect(
 ) -> TransitionEffect:
     """Compose two chronological effects on one node into one.
 
-    ``new`` is chronologically LATER.  Rules: a tombstone supersedes every
-    prior effect; a create supersedes defensively (same-ID recreation is
-    impossible server-side); a fields write onto a create updates the
-    created record in place (the whole record stays create-owned); fields
-    onto fields keeps the EARLIEST prior and the LATEST verified per field
-    (a stale lineage offer compares against the value before ALL local
-    writes), with the later effect winning only overlapping fields.
+    A create retains its original canonical record while later writes remain
+    sparse in ``fields``.  Repeated field writes retain their intermediate
+    locally-verified values so a delayed offer captured between two writes
+    is recognized as stale rather than misclassified as a later conflict.
     """
 
     if new.kind == "delete":
@@ -229,18 +298,12 @@ def compose_transition_effect(
         return new
     if new.kind == "create":
         return new  # defensive — same-ID recreation is impossible server-side
+    merged_fields = _compose_field_maps(existing.fields, new.fields)
     if existing.kind == "create":
-        record = dict(existing.record or {})
-        for key, write in new.fields.items():
-            record[key] = write.verified
-        return TransitionEffect(kind="create", record=record)
-    merged: dict[str, FieldWrite] = dict(existing.fields)
-    for key, write in new.fields.items():
-        if key in merged:
-            merged[key] = FieldWrite(prior=merged[key].prior, verified=write.verified)
-        else:
-            merged[key] = write
-    return TransitionEffect(kind="fields", fields=MappingProxyType(merged))
+        return TransitionEffect(
+            kind="create", fields=merged_fields, record=existing.record
+        )
+    return TransitionEffect(kind="fields", fields=merged_fields)
 
 
 # ---------------------------------------------------------------------------
@@ -260,37 +323,19 @@ class TransitionMerge:
 def merge_offer_with_transition_effects(
     offer: CacheView, effects: Mapping[str, TransitionEffect]
 ) -> TransitionMerge:
-    """Rebase one strict-newer lineage offer through the transition effects.
+    """Rebase one strict-newer lineage offer through transition effects.
 
-    Pure: consumes the offer and a consistent store snapshot, returns the
-    rebased view, the SURVIVING effect store (reflected/retired pieces
-    dropped), and the legacy-dirty evidence to mark — the caller commits
-    both under the same publisher critical section as the view swap.
-
-    Per effect, the causal policy (Contract E):
-
-    - ``delete`` + offered-absent ⇒ reflected (retire); offered-present ⇒
-      the offer predates the verified deletion: carry the removal, keep the
-      tombstone, mark dirty.
-    - ``create`` + offered-absent ⇒ the offer predates the verified
-      creation: carry the canonical record, keep the effect, mark dirty;
-      offered-present ⇒ the offer PROVABLY postdates the creation (a stale
-      offer cannot contain the node): the offer is the authority for every
-      field — retire cleanly, no dirt (the published offer node already
-      carries the server's latest values).
-    - ``fields`` + offered-absent ⇒ uncertain disappearance: the offer
-      wins, the effect retires, dirt preserves the evidence.
-    - ``fields`` per owned field: offered == verified ⇒ reflected (retire
-      the field); offered == prior ⇒ stale offer: carry the verified value,
-      keep the field, mark dirty; anything else ⇒ genuine conflict: the
-      offer wins the field, the field retires, dirt is marked.  A field
-      that never reflects therefore always leaves refresh-required
-      evidence — it can never linger as clean permanent staleness.
+    Create/existence authority and post-create sparse writes are evaluated
+    separately: offered presence reflects creation, while every later field
+    write still uses its causal local-write chain.  Delete effects are
+    subtree tombstones; each removes every descendant present in the offer,
+    including descendants absent from the stale local basis.
     """
 
     offered_raw_by_id: dict[str, dict[str, Any]] = {}
     offered_canonical_by_id: dict[str, dict[str, Any]] = {}
-    for node in offer.nodes_export["nodes"]:
+    offered_nodes = offer.nodes_export["nodes"]
+    for node in offered_nodes:
         if isinstance(node, dict) and node.get("id") is not None:
             node_id = str(node["id"])
             offered_raw_by_id[node_id] = node
@@ -306,31 +351,39 @@ def merge_offer_with_transition_effects(
         offered_raw = offered_raw_by_id.get(node_id)
         offered_c = offered_canonical_by_id.get(node_id)
         if effect.kind == "delete":
-            if offered_c is None:
-                continue  # reflected — the offer agrees the node is gone
-            removals.add(node_id)
+            scoped_ids = _subtree_ids_present(offered_nodes, (node_id,))
+            if not scoped_ids:
+                continue  # reflected — no offered member remains in the subtree
+            removals.update(scoped_ids)
+            surviving[node_id] = effect
+            dirty.add(node_id)
+            dirty.update(scoped_ids)
+            continue
+
+        if effect.kind == "create" and offered_c is None:
+            appends.append(_materialize_created_record(effect))
             surviving[node_id] = effect
             dirty.add(node_id)
             continue
-        if effect.kind == "create":
-            if offered_c is None:
-                appends.append(dict(effect.record or {}))
-                surviving[node_id] = effect
-                dirty.add(node_id)
-            # offered-present: the offer is newer and authoritative — retire.
-            continue
-        # fields
+
+        # For an offered-present create, existence is reflected but its
+        # post-create field writes remain causally live.  Any surviving mask
+        # becomes an ordinary fields effect because creation itself no longer
+        # needs carrying.  Ordinary fields effects use the same path.
         if offered_c is None:
             dirty.add(node_id)  # uncertain disappearance — offer wins, retire dirty
             continue
+
         kept: dict[str, FieldWrite] = {}
         patch: dict[str, Any] | None = None
         for key, write in effect.fields.items():
             offered_value = _comparable(key, offered_c.get(key))
             if offered_value == write.verified:
-                continue  # reflected — the offer already carries the write
-            if offered_value == write.prior:
-                # Stale offer — carry the verified local value.
+                continue  # reflected — the offer already carries the latest write
+            predecessors = (write.prior, *write.intermediate)
+            if any(offered_value == predecessor for predecessor in predecessors):
+                # Delayed offer — it predates the latest local write (possibly
+                # at an intermediate value in a repeated-write chain).
                 if patch is None:
                     patch = dict(offered_raw) if offered_raw is not None else {}
                 patch[key] = write.verified
@@ -350,7 +403,7 @@ def merge_offer_with_transition_effects(
         return TransitionMerge(offer, MappingProxyType(surviving), frozenset(dirty))
 
     new_nodes: list[dict[str, Any]] = []
-    for node in offer.nodes_export["nodes"]:
+    for node in offered_nodes:
         node_id = (
             str(node.get("id"))
             if isinstance(node, dict) and node.get("id") is not None
@@ -383,16 +436,12 @@ def merge_offer_with_transition_effects(
 def apply_transition_effects_to_nodes(
     nodes: Any, effects: Mapping[str, TransitionEffect]
 ) -> list[Any]:
-    """Apply the operation's OWN sparse effects to one pinned node list.
+    """Apply one operation's own effects to its pinned task view.
 
-    Used exclusively for the task-local read-your-writes overlay: the
-    running operation keeps its pinned epoch/sequence and gains ONLY its
-    own verified writes (never the newer publisher generation).  Only
-    ``verified`` values and structural operations apply here — priors are
-    merge discriminants, not inputs.  A fields effect on a node the pinned
-    view does not carry is skipped (in the pinned generation that node does
-    not exist); a create appends the canonical record; a delete removes the
-    node and its descendants within this list.
+    Markers never move.  Create records receive their post-create sparse
+    writes, and subtree tombstones expand over every descendant visible in
+    the pinned view using the same cycle-safe authority as epoch/recovery
+    merge.
     """
 
     if not effects:
@@ -404,29 +453,10 @@ def apply_transition_effects_to_nodes(
         if isinstance(node, dict) and node.get("id") is not None:
             by_id[str(node["id"])] = node
 
-    deletes = {node_id for node_id, e in effects.items() if e.kind == "delete"}
-    if deletes:
-        # Expand tombstones over descendants within THIS node list (the same
-        # descendant-collection algorithm as the production delete patcher).
-        children_by_parent: dict[str, list[str]] = {}
-        for node in node_list:
-            if not isinstance(node, dict):
-                continue
-            child_id = node.get("id")
-            parent_id = node.get("parent_id") or node.get("parentId")
-            if child_id and parent_id:
-                children_by_parent.setdefault(str(parent_id), []).append(str(child_id))
-        stack = list(deletes)
-        visited: set[str] = set()
-        while stack:
-            current = stack.pop()
-            if current in visited:
-                continue
-            visited.add(current)
-            for child_id in children_by_parent.get(current, []):
-                if child_id not in deletes:
-                    deletes.add(child_id)
-                    stack.append(child_id)
+    delete_roots = {
+        node_id for node_id, effect in effects.items() if effect.kind == "delete"
+    }
+    deletes = _subtree_ids_present(node_list, delete_roots)
 
     result: list[Any] = []
     for node in node_list:
@@ -447,7 +477,7 @@ def apply_transition_effects_to_nodes(
         result.append(patched)
     for node_id, effect in effects.items():
         if effect.kind == "create" and node_id not in by_id:
-            result.append(dict(effect.record or {}))
+            result.append(_materialize_created_record(effect))
     return result
 
 
@@ -460,20 +490,18 @@ def apply_transition_effects_to_nodes(
 #   id=coherence@transition-effect-policy,
 #   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,
 #   kind=ast,
-#   comment=S03-CR-02 sparse transition-effect authority: one pure merge (merge_offer_with_transition_effects) + one per-publisher policy consumed by EVERY epoch/lineage publication route (client _publish_lineage_view AND adoption _publish_epoch_view, incl. CF-S03CR-10 clean-base recovery); three-way per-field discriminator (reflect/stale-carry/conflict-offer-wins) with legacy-dirty evidence on every non-clean resolution; store mutations only inside the publisher critical section.,
+#   comment=S03 transition-effect authority (Family-5 compound closure): one pure merge + one per-publisher policy consumed by EVERY epoch/lineage publication route, including CF-S03CR-10 recovery. Creation/existence is distinct from sparse post-create writes; repeated fields retain intermediate local values; subtree tombstones expand over descendants present only in newer offers. Non-clean resolution always leaves legacy-dirty evidence; store mutation remains atomic with the view swap.,
 # ]
 class TransitionEffectPolicy:
     """Per-process transition-effect store and merge-commit authority.
 
-    One instance rides each client's ``CacheViewPublisher``
-    (``transition_policy`` attribute) so BOTH publication families — the
-    client lineage adapter and the adoption engine's epoch publication —
-    consume the identical sparse policy.  ``snapshot_effects`` returns one
-    consistent store reference (the store is copy-on-write replaced, never
-    mutated in place); ``compose_into`` and ``commit_merge`` run ONLY
-    inside the publisher critical section (bridge commit / merge commit),
-    so a store change always implies a view change and every CAS-retrying
-    merge recomputes against the freshest store.
+    One instance rides each client's ``CacheViewPublisher`` so client
+    lineage publication, ordinary cross-process adoption, and clean-base
+    recovery all apply the same compound-effect semantics.  Creation is
+    tracked separately from later sparse writes, repeated writes retain
+    intermediate predecessors, and delete tombstones own complete subtree
+    absence in the offered topology.  Store changes commit only under the
+    publisher mutex with the corresponding view swap.
     """
 
     def __init__(

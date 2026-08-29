@@ -297,6 +297,55 @@
           "why": "the client accumulates sparse effects under the publisher mutex and routes its lineage adapter through the one shared merge; the 4fb06a1 ID-only overlay symbols are removed, never grandfathered."
         }
       ]
+    },
+    {
+      "amendment": "S03 compound transition-effect and subtree-delete closure (one-shot work order; NOT a remediation chain)",
+      "baseline_commit": "7d8e7cd",
+      "correction": "The prior amendment closed simple field-write adoption/recovery but overclaimed complete S03-CR-02 and CF-S03CR-10 coverage. Compound create-plus-write and complete subtree-delete interactions remained open at 7d8e7cd; this entry records their implementation while CF-S03CR-10 remains open pending independent audit.",
+      "entries": [
+        {
+          "finding": "Family-5 F-1 — delayed intermediate offers after create/repeated writes",
+          "file": "src/workflowy_mcp/coherence/transition_effects.py",
+          "symbols": [
+            "FieldWrite (intermediate causal predecessor values)",
+            "TransitionEffect (creation authority plus separate post-create fields; subtree-delete semantics)",
+            "compose_transition_effect",
+            "merge_offer_with_transition_effects",
+            "apply_transition_effects_to_nodes",
+            "TransitionEffectPolicy beacon/contract",
+            "_compose_field_write",
+            "_compose_field_maps",
+            "_materialize_created_record"
+          ],
+          "disposition": "modified",
+          "why": "creation/existence reflection no longer retires later sparse writes; repeated local field values remain causally distinguishable so a delayed intermediate offer carries the latest verified value with dirty evidence, while unrelated offered metadata survives"
+        },
+        {
+          "finding": "Family-5 F-2 / CF-S03CR-10 — complete subtree deletion over newer offers/recovery",
+          "file": "src/workflowy_mcp/coherence/transition_effects.py",
+          "symbols": [
+            "merge_offer_with_transition_effects",
+            "apply_transition_effects_to_nodes",
+            "_subtree_ids_present"
+          ],
+          "disposition": "modified",
+          "why": "each delete tombstone owns subtree absence against the offered topology; cycle-safe traversal removes descendants unknown to the stale local basis in ordinary epoch publication and clean-base recovery without touching nodes outside the subtree"
+        },
+        {
+          "finding": "Required Family-5 interaction and failure-atomicity evidence",
+          "file": "tests/test_coherence_s03_cr02_sparse_effects.py",
+          "symbols": [
+            "post-create content/structural/completion matrix",
+            "actual manifest epoch-adoption test",
+            "Apple-to-Orange-to-Oranges intermediate-offer test",
+            "unknown-descendant cycle-safe subtree-delete test",
+            "exhausted-CAS failure-atomicity test",
+            "CF-S03CR-10 field/move/create-plus-update/subtree-delete recovery matrix"
+          ],
+          "disposition": "modified",
+          "why": "the mandatory recovery interleaving now introduces D beneath B at N+1, publishes pinned-N delete(B) during recovery materialization, and proves markers N+1 plus unrelated journal state survive while B/C/D are absent; the fix-sensitive cases fail against 7d8e7cd"
+        }
+      ]
     }
   ],
   "explicitly_out_of_scope": [

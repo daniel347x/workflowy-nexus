@@ -1,7 +1,9 @@
-"""S03-CR-02 sparse transition-effect repair + CF-S03CR-10 closure tests.
+"""S03 transition-effect repairs and pre-S07 closure evidence.
 
-Work order: repair the residual transition-COW/epoch-adoption defects left
-after `4fb06a1` (WO-1..WO-4) and close the pre-S07 blocker CF-S03CR-10.
+The original 7d8e7cd work order repaired simple field-write adoption and
+recovery.  This file now also covers the follow-up Family-5 compound-create,
+repeated-write, and complete-subtree-delete findings.  CF-S03CR-10 remains
+open in the program ledger until independent audit verifies this evidence.
 
 Covered contracts:
 
@@ -10,10 +12,11 @@ Covered contracts:
   ``_publish_epoch_view``) rebases through the SAME sparse merge authority
   as the client lineage adapter: a cross-process epoch publication can
   never erase a process-local verified COW write.
-- WO-2 / Contracts C/E — per-field authority (never whole-node
-  replacement) + causal conflict retirement: a later legitimate server
-  value is never masked forever, and every non-clean resolution leaves
-  legacy-dirty evidence (never clean-but-wrong).
+- WO-2 / Contracts C/E — per-field authority, including post-create
+  sparse writes and repeated-write causal chains, plus subtree-delete scope
+  that expands over descendants present only in a newer offer/recovery view.
+  Unrelated offered metadata survives and every non-clean resolution leaves
+  legacy-dirty evidence.
 - WO-3 / Contracts A/B — generation pinning (the reverse-order test lives
   in ``test_coherence_s03_closure_repairs.py``; this file adds the
   per-field and composition matrices).
@@ -452,7 +455,8 @@ async def test_overlay_composition_rules(tmp_path, monkeypatch):
     # Move plus content update on B.
     client._apply_move_to_nodes_export_cache("B", "Z-parent")
     await client.update_cached_node_name("B", "b-renamed")
-    # Create then update (stays a create with the updated record).
+    # Create then update (creation authority and later sparse write stay distinct).
+
     client._apply_create_to_nodes_export_cache(_node_model("N", name="created"), parent_id="A")
     await client.update_cached_node_name("N", "n-renamed")
     # Create then delete (a tombstone).
@@ -467,7 +471,10 @@ async def test_overlay_composition_rules(tmp_path, monkeypatch):
     assert effects["B"].fields["parent_id"].verified == "Z-parent"
     assert effects["B"].fields["name"].verified == "b-renamed"
     assert effects["N"].kind == "create"
-    assert effects["N"].record["name"] == "n-renamed"  # create owns the updated record
+    assert effects["N"].record["name"] == "created"
+    assert effects["N"].fields["name"].prior == "created"
+    assert effects["N"].fields["name"].verified == "n-renamed"
+
     assert effects["M"].kind == "delete"
 
     published = client._publish_lineage_view(
@@ -545,6 +552,307 @@ def test_later_server_value_retires_effect_and_survives_dirty(tmp_path, monkeypa
     )
     assert second.nodes_by_id["A"]["name"] == "Oranges"
     assert "A" not in client._nodes_export_dirty_ids
+
+
+# ===========================================================================
+# One-shot audit closure — compound create, repeated writes, subtree delete
+# ===========================================================================
+
+
+@async_test
+async def test_post_create_sparse_write_matrix_survives_intermediate_offer(
+    tmp_path, monkeypatch
+):
+    """F-1: creation reflection cannot retire a later sparse local write.
+
+    Each offer was captured after create and before the named local write.
+    The offer's unrelated metadata must survive while the later local field
+    remains carried with dirty evidence.
+    """
+
+    cases = ("name", "note", "move", "completion")
+    for index, case in enumerate(cases):
+        case_root = tmp_path / case
+        case_root.mkdir()
+        client, _jr, _sd = _make_client(case_root, monkeypatch)
+        _populate(client, nodes=[s02_node("A", name="parent")])
+        client._apply_create_to_nodes_export_cache(
+            _node_model(
+                "N",
+                name="first",
+                note="initial-note",
+                completed_flag=False,
+            ),
+            parent_id="A",
+        )
+        offered_n = dict(client._cache_view_publisher.capture().nodes_by_id["N"])
+        offered_n["modifiedAt"] = 900 + index
+        offered_n["offered_meta"] = case
+
+        if case == "name":
+            await client.update_cached_node_name("N", "second")
+            expected_fields = {"name"}
+        elif case == "note":
+            await client.update_cached_node_note("N", "second-note")
+            expected_fields = {"note"}
+        elif case == "move":
+            client._apply_move_to_nodes_export_cache("N", "Z")
+            expected_fields = {"parent_id"}
+        else:
+            client._apply_update_to_nodes_export_cache(
+                _node_model("N", completedAt=123, completed_flag=True)
+            )
+            expected_fields = {"completed", "completedAt"}
+
+        published = client._publish_lineage_view(
+            {"nodes": [s02_node("A", name="parent"), offered_n]},
+            epoch_number=2,
+            epoch_id=f"{index + 1:x}" * 32,
+            adopted_sequence=0,
+            snapshot_timestamp=NOW,
+            account_scope_id=client._safe_account_scope_id(),
+            clear_dirty=True,
+        )
+        node = published.nodes_by_id["N"]
+        if case == "name":
+            assert node["name"] == "second"
+        elif case == "note":
+            assert node["note"] == "second-note"
+        elif case == "move":
+            assert node["parent_id"] == "Z"
+        else:
+            assert node["completed"] is True
+            assert node["completedAt"] == 123
+        assert node["modifiedAt"] == 900 + index
+        assert node["offered_meta"] == case
+        effect = client._transition_cow_effects["N"]
+        assert effect.kind == "fields"  # creation reflected; later write remains
+        assert set(effect.fields) == expected_fields
+        assert "N" in client._nodes_export_dirty_ids
+
+
+@async_test
+async def test_actual_epoch_adoption_preserves_post_create_write(
+    tmp_path, monkeypatch
+):
+    """F-1 end-to-end adoption ordering: the epoch candidate is captured
+    after create but before update, published after the update, and adopted
+    through the real manifest-head reload path."""
+
+    client, paths = _make_lineage_client(
+        tmp_path, monkeypatch, nodes=[s02_node("A", name="parent")]
+    )
+    client._apply_create_to_nodes_export_cache(
+        _node_model("N", name="first"), parent_id="A"
+    )
+    delayed_offer = [
+        dict(node) for node in client._cache_view_publisher.capture().nodes_export["nodes"]
+    ]
+    await client.update_cached_node_name("N", "second")
+    _cut_epoch(paths, tmp_path, delayed_offer)
+
+    result = await client._adopt_coherence_head()
+    view = client._cache_view_publisher.capture()
+    assert result.disposition == "epoch_reloaded"
+    assert view.nodes_by_id["N"]["name"] == "second"
+    assert client._transition_cow_effects["N"].kind == "fields"
+    assert set(client._transition_cow_effects["N"].fields) == {"name"}
+    assert "N" in client._nodes_export_dirty_ids
+
+
+@async_test
+async def test_post_create_multiple_fields_remain_sparse(tmp_path, monkeypatch):
+    """F-1 symmetric matrix: create followed by content, move, completion,
+    and repeated writes carries only those later fields over an intermediate
+    post-create offer; offered metadata remains authoritative."""
+
+    client, _jr, _sd = _make_client(tmp_path, monkeypatch)
+    _populate(client, nodes=[s02_node("A", name="parent")])
+    client._apply_create_to_nodes_export_cache(
+        _node_model("N", name="first", note="note-1", completed_flag=False),
+        parent_id="A",
+    )
+    offered_n = dict(client._cache_view_publisher.capture().nodes_by_id["N"])
+    offered_n["data"] = {"offered": True}
+    offered_n["custom_meta"] = "keep"
+
+    await client.update_cached_node_name("N", "second")
+    await client.update_cached_node_name("N", "third")
+    await client.update_cached_node_note("N", "note-2")
+    client._apply_move_to_nodes_export_cache("N", "Z")
+    client._apply_update_to_nodes_export_cache(
+        _node_model("N", completedAt=456, completed_flag=True)
+    )
+
+    published = client._publish_lineage_view(
+        {"nodes": [s02_node("A", name="parent"), offered_n]},
+        epoch_number=2,
+        epoch_id="f" * 32,
+        adopted_sequence=0,
+        snapshot_timestamp=NOW,
+        account_scope_id=client._safe_account_scope_id(),
+        clear_dirty=True,
+    )
+    node = published.nodes_by_id["N"]
+    assert node["name"] == "third"
+    assert node["note"] == "note-2"
+    assert node["parent_id"] == "Z"
+    assert node["completed"] is True
+    assert node["completedAt"] == 456
+    assert node["data"] == {"offered": True}
+    assert node["custom_meta"] == "keep"
+    effect = client._transition_cow_effects["N"]
+    assert effect.kind == "fields"
+    assert set(effect.fields) == {
+        "name",
+        "note",
+        "parent_id",
+        "completed",
+        "completedAt",
+    }
+    assert effect.fields["name"].prior == "first"
+    assert "second" in effect.fields["name"].intermediate
+    assert effect.fields["name"].verified == "third"
+
+
+@async_test
+async def test_repeated_field_write_intermediate_offer_carries_latest(
+    tmp_path, monkeypatch
+):
+    """F-1 adjacent shape: Apple→Orange→Oranges with a delayed offer at
+    Orange.  Orange is a known local predecessor, not a later conflict, so
+    Oranges survives with effect + dirty evidence."""
+
+    client, _jr, _sd = _make_client(tmp_path, monkeypatch)
+    _populate(client, nodes=[s02_node("A", name="Apple")])
+    await client.update_cached_node_name("A", "Orange")
+    intermediate_offer = dict(client._cache_view_publisher.capture().nodes_by_id["A"])
+    intermediate_offer["custom_meta"] = "offered"
+    await client.update_cached_node_name("A", "Oranges")
+
+    published = client._publish_lineage_view(
+        {"nodes": [intermediate_offer]},
+        epoch_number=2,
+        epoch_id="f" * 32,
+        adopted_sequence=0,
+        snapshot_timestamp=NOW,
+        account_scope_id=client._safe_account_scope_id(),
+        clear_dirty=True,
+    )
+    assert published.nodes_by_id["A"]["name"] == "Oranges"
+    assert published.nodes_by_id["A"]["custom_meta"] == "offered"
+    write = client._transition_cow_effects["A"].fields["name"]
+    assert write.prior == "Apple"
+    assert write.intermediate == ("Orange",)
+    assert write.verified == "Oranges"
+    assert "A" in client._nodes_export_dirty_ids
+
+
+def test_subtree_delete_removes_unknown_offered_descendant_cycle_safely(
+    tmp_path, monkeypatch
+):
+    """F-2: a delete rooted at B removes offered descendant D even though
+    the stale local basis knew only B→C.  A B↔D cycle terminates safely and
+    unrelated X remains."""
+
+    client, _jr, _sd = _make_client(tmp_path, monkeypatch)
+    _populate(client)  # local A -> B -> C; D is unknown locally
+    client._apply_delete_to_nodes_export_cache("B")
+
+    published = client._publish_lineage_view(
+        {
+            "nodes": [
+                s02_node("A", name="alpha"),
+                s02_node("B", name="beta", parent_id="D"),
+                s02_node("C", name="gamma", parent_id="B"),
+                s02_node("D", name="unknown", parent_id="B"),
+                s02_node("X", name="outside", parent_id="A"),
+            ]
+        },
+        epoch_number=2,
+        epoch_id="f" * 32,
+        adopted_sequence=0,
+        snapshot_timestamp=NOW,
+        account_scope_id=client._safe_account_scope_id(),
+        clear_dirty=True,
+    )
+    assert set(published.nodes_by_id) == {"A", "X"}
+    assert set(client._transition_cow_effects) == {"B", "C"}
+    assert client._nodes_export_dirty_ids >= {"B", "C", "D"}
+
+    reflected = client._publish_lineage_view(
+        {
+            "nodes": [
+                s02_node("A", name="alpha"),
+                s02_node("X", name="outside", parent_id="A"),
+            ]
+        },
+        epoch_number=3,
+        epoch_id="1" * 32,
+        adopted_sequence=0,
+        snapshot_timestamp=NOW,
+        account_scope_id=client._safe_account_scope_id(),
+        clear_dirty=True,
+    )
+    assert set(reflected.nodes_by_id) == {"A", "X"}
+    assert client._transition_cow_effects == {}
+    assert not ({"B", "C", "D"} & client._nodes_export_dirty_ids)
+
+
+def test_failed_publication_keeps_view_effects_and_dirty_evidence(
+    tmp_path, monkeypatch
+):
+    """Failure atomicity: exhausted CAS publishes no partial epoch/view and
+    retains the compound create+write effect plus pre-existing dirty evidence."""
+
+    from workflowy_mcp.coherence.errors import CacheViewError
+
+    client, _jr, _sd = _make_client(tmp_path, monkeypatch)
+    _populate(client, nodes=[s02_node("A", name="parent")])
+    client._apply_create_to_nodes_export_cache(
+        _node_model("N", name="first"), parent_id="A"
+    )
+    asyncio.run(client.update_cached_node_name("N", "second"))
+    # An absent offer carries the create and establishes durable local dirt.
+    client._publish_lineage_view(
+        {"nodes": [s02_node("A", name="parent")]},
+        epoch_number=2,
+        epoch_id="f" * 32,
+        adopted_sequence=0,
+        snapshot_timestamp=NOW,
+        account_scope_id=client._safe_account_scope_id(),
+        clear_dirty=True,
+    )
+    before_view = client._cache_view_publisher.capture()
+    before_effects = client._transition_cow_effects
+    before_dirty = frozenset(client._nodes_export_dirty_ids)
+    assert before_effects["N"].kind == "create"
+    assert set(before_effects["N"].fields) == {"name"}
+
+    def _always_race(*_args, **_kwargs):
+        raise CacheViewError("forced exhausted CAS")
+
+    monkeypatch.setattr(
+        client._cache_view_publisher, "publish_with_commit", _always_race
+    )
+    try:
+        client._publish_lineage_view(
+            {"nodes": [s02_node("A", name="parent"), s02_node("N", name="first", parent_id="A")]},
+            epoch_number=3,
+            epoch_id="1" * 32,
+            adopted_sequence=0,
+            snapshot_timestamp=NOW,
+            account_scope_id=client._safe_account_scope_id(),
+            clear_dirty=True,
+        )
+    except CacheViewError as exc:
+        assert "publication raced beyond 4 attempts" in str(exc)
+    else:  # pragma: no cover - assertion form keeps the typed failure explicit
+        raise AssertionError("expected exhausted-CAS CacheViewError")
+
+    assert client._cache_view_publisher.capture() is before_view
+    assert client._transition_cow_effects is before_effects
+    assert frozenset(client._nodes_export_dirty_ids) == before_dirty
 
 
 # ===========================================================================
@@ -633,3 +941,117 @@ async def test_cf_s03cr10_cow_before_recovery_also_converges(tmp_path, monkeypat
     assert view.nodes_by_id["C2"]["name"] == "gamma-2"
     assert view.nodes_by_id["A"]["name"] == "cow-write"
     assert set(client._transition_cow_effects) == {"A"}
+
+
+async def _force_recovery_interleave(
+    client, paths, monkeypatch, *, journal_effects, local_mutation
+):
+    """Force local COW publication inside clean-base recovery materialization."""
+
+    _append(paths, journal_effects)
+
+    def _always_fail(*_args, **_kwargs):
+        raise EffectApplicationError("injected local divergence")
+
+    monkeypatch.setattr(adoption_module, "apply_journal_transaction", _always_fail)
+    real_materialize = adoption_module._materialize_reload
+    fired = {"done": False}
+
+    def _mutate_then_materialize(*args, **kwargs):
+        if not fired["done"]:
+            fired["done"] = True
+            local_mutation()
+        return real_materialize(*args, **kwargs)
+
+    monkeypatch.setattr(
+        adoption_module, "_materialize_reload", _mutate_then_materialize
+    )
+    result = await client._adopt_coherence_head()
+    assert fired["done"] is True
+    assert result.disposition == "recovered_from_base"
+    assert result.records_applied == 1
+    return result, client._cache_view_publisher.capture()
+
+
+@async_test
+async def test_cf_s03cr10_recovery_move_shape(tmp_path, monkeypatch):
+    """CF matrix — a pinned-N move landing during recovery preserves the
+    move while the unrelated N+1 journal state and markers survive."""
+
+    client, paths = _make_lineage_client(tmp_path, monkeypatch)
+    _result, view = await _force_recovery_interleave(
+        client,
+        paths,
+        monkeypatch,
+        journal_effects=[SemanticEffect.node_create(s02_node("U", name="unrelated"))],
+        local_mutation=lambda: client._apply_move_to_nodes_export_cache("C", "Z"),
+    )
+    assert view.adopted_sequence == 1
+    assert view.nodes_by_id["U"]["name"] == "unrelated"
+    assert view.nodes_by_id["C"]["parent_id"] == "Z"
+    assert set(client._transition_cow_effects["C"].fields) == {"parent_id"}
+    assert "C" in client._nodes_export_dirty_ids
+
+
+@async_test
+async def test_cf_s03cr10_recovery_create_then_update_shape(tmp_path, monkeypatch):
+    """CF matrix — N+1 contains the post-create/pre-update state while the
+    pinned-N operation publishes create→update during recovery.  The later
+    local write must survive; existence reflection retires only creation."""
+
+    client, paths = _make_lineage_client(tmp_path, monkeypatch)
+
+    def _create_then_update():
+        client._apply_create_to_nodes_export_cache(
+            _node_model("N", name="first"), parent_id="A"
+        )
+        client._apply_update_to_nodes_export_cache(_node_model("N", name="second"))
+
+    _result, view = await _force_recovery_interleave(
+        client,
+        paths,
+        monkeypatch,
+        journal_effects=[
+            SemanticEffect.node_create(s02_node("N", name="first", parent_id="A")),
+            SemanticEffect.node_create(s02_node("U", name="unrelated")),
+        ],
+        local_mutation=_create_then_update,
+    )
+    assert view.adopted_sequence == 1
+    assert view.nodes_by_id["U"]["name"] == "unrelated"
+    assert view.nodes_by_id["N"]["name"] == "second"
+    effect = client._transition_cow_effects["N"]
+    assert effect.kind == "fields"
+    assert effect.fields["name"].prior == "first"
+    assert effect.fields["name"].verified == "second"
+    assert "N" in client._nodes_export_dirty_ids
+
+
+@async_test
+async def test_cf_s03cr10_recovery_subtree_delete_unknown_descendant(
+    tmp_path, monkeypatch
+):
+    """CF-S03CR-10 mandatory S07-armed race.
+
+    The operation pins N with B→C; journal N+1 introduces D beneath B plus
+    unrelated U; recovery pauses; the pinned-N delete(B) publishes; recovery
+    resumes.  N+1 markers and U survive while B, C, and previously unseen D
+    are all absent.  This fails against 7d8e7cd, which leaves D orphaned.
+    """
+
+    client, paths = _make_lineage_client(tmp_path, monkeypatch)
+    _result, view = await _force_recovery_interleave(
+        client,
+        paths,
+        monkeypatch,
+        journal_effects=[
+            SemanticEffect.node_create(s02_node("D", name="new-child", parent_id="B")),
+            SemanticEffect.node_create(s02_node("U", name="unrelated", parent_id="A")),
+        ],
+        local_mutation=lambda: client._apply_delete_to_nodes_export_cache("B"),
+    )
+    assert view.adopted_sequence == 1
+    assert view.nodes_by_id["U"]["name"] == "unrelated"
+    assert {"B", "C", "D"}.isdisjoint(view.nodes_by_id)
+    assert set(client._transition_cow_effects) == {"B", "C"}
+    assert client._nodes_export_dirty_ids >= {"B", "C", "D"}
