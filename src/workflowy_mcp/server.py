@@ -9505,7 +9505,7 @@ def _carto_footprint_from_selection(
 #   id=carto-governance@server-refresh-wrapper,
 #   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-workflowy-cache,f9-f12-handlers,core-v1-keep,
 #   kind=ast,
-#   comment=Thin server compatibility wrapper over the dependency-light shared CARTO_REFRESH launch authority; supplies credentials, explicit snapshot freshness, and path/graph footprint resolution while preserving structured governance_cleanup_required launch failures unchanged.,
+#   comment=Thin server compatibility wrapper over the dependency-light shared CARTO_REFRESH launch authority; supplies credentials, explicit snapshot freshness, and path/graph footprint resolution while preserving structured governance_cleanup_required launch failures unchanged; S03B Chain-3 (W1): wraps every prepared callback in ONE execution-site cache_operation_boundary (the isolated prepared task's only operation boundary, entered via prepared_runner after obtain_freshness).,
 # ]
 async def _start_carto_refresh_job(
     root_uuid: str,
@@ -9554,6 +9554,36 @@ async def _start_carto_refresh_job(
             return
         _carto_inprocess_tasks[job_id] = task
         task.add_done_callback(lambda _done, jid=job_id: _carto_inprocess_tasks.pop(jid, None))
+
+    if preparation is not None:
+        user_preparation = preparation
+
+        async def preparation(
+            prepared_payload: Mapping[str, Any], selection: Mapping[str, Any]
+        ) -> Any:
+            # S03B Chain-3 (W1): prepared CARTO callbacks execute in an
+            # ISOLATED task (the inherited operation snapshot is cleared by
+            # _isolated_task_factory).  The ONE cache operation boundary for
+            # the whole preparation is established HERE at the execution
+            # site: prepared_runner invokes preparation only AFTER
+            # obtain_freshness() has selected/published the current basis,
+            # so the callback adopts and pins that generation exactly once,
+            # keeps it throughout the complete callback (a record appended
+            # afterwards stays invisible), and resets through normal
+            # context-manager semantics on success, exception, or
+            # cancellation.  Designed F12+4 interactions: update_node's
+            # same-generation eager COW publication may advance this task's
+            # snapshot (task-scoped read-your-writes, §6.3); a
+            # patch_nodes_export_snapshot_on_disk epoch publication never
+            # rewrites the already-pinned task snapshot (designed
+            # non-advance, not a defect).
+            async with _mcp_operation_boundary(f"carto-prepare:{mode}:{root_uuid}"):
+                import inspect
+
+                value = user_preparation(prepared_payload, selection)
+                if inspect.isawaitable(value):
+                    value = await value
+                return value
 
     result = await launch_carto_refresh_job(
         root_uuid=str(root_uuid),

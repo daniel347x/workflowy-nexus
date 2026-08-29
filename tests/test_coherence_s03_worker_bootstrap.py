@@ -123,10 +123,12 @@ def _make_lineage_client(tmp_path: Path, monkeypatch, nodes=BASE_NODES):
 async def test_worker_adopts_current_head_not_just_job_basis(tmp_path, monkeypatch):
     """The job-basis publish alone (the S03-A path) leaves the worker behind
     the journal head; Gate-(c) adoption replays the tail to head BEFORE any
-    mutation work."""
+    mutation work.  Chain-3 W3 honesty shape: NO direct
+    ``_adopt_coherence_head()`` call precedes the pin — the pin itself must
+    perform the ONE current-head adoption."""
     client, paths, _candidate = _make_lineage_client(tmp_path, monkeypatch)
 
-    # A post-basis journal record (a governed mutation committed elsewhere).
+    # A pre-pin journal record (a governed mutation committed elsewhere).
     append_journal_transaction(
         paths,
         operation_kind="test",
@@ -140,15 +142,35 @@ async def test_worker_adopts_current_head_not_just_job_basis(tmp_path, monkeypat
     assert warm.adopted_sequence == 0
     assert "C" not in warm.nodes_by_id
 
-    # Gate (c): current manifest-head adoption, then the worker pin.
-    result = await client._adopt_coherence_head()
-    assert result.disposition == "tail_replayed"
-    assert result.to_sequence == 1
+    adoptions = {"count": 0}
+    real_adopt = client._adopt_coherence_head
+
+    async def _counting(**kwargs):
+        adoptions["count"] += 1
+        return await real_adopt(**kwargs)
+
+    monkeypatch.setattr(client, "_adopt_coherence_head", _counting)
+
+    # The PIN ITSELF adopts the tail (exactly once) and installs the worker
+    # snapshot — the pre-pin record is present in the pinned view.
     pinned = await pin_worker_operation_cache(client, "worker:carto_refresh:job-1")
-    assert pinned.nodes_by_id["C"]["name"] == "gamma"
+    assert adoptions["count"] == 1
     assert pinned.view.adopted_sequence == 1
+    assert pinned.nodes_by_id["C"]["name"] == "gamma"
     # One view for the entire worker operation: the accessor serves it.
     assert client._get_nodes_export_cache_nodes() is pinned.view.nodes_export["nodes"]
+
+    # A POST-pin record remains invisible for the whole job (§10.3).
+    append_journal_transaction(
+        paths,
+        operation_kind="test",
+        effects=[SemanticEffect.node_create(s02_node("Z", name="zulu"))],
+        producer=_producer(),
+    )
+    assert "Z" not in pinned.nodes_by_id
+    assert "Z" not in {
+        node.get("id") for node in client._get_nodes_export_cache_nodes()
+    }
 
 
 @async_test
@@ -416,7 +438,7 @@ def _build_worker_environment(
     )
 
 
-def _install_worker_main_mocks(monkeypatch, env):
+def _install_worker_main_mocks(monkeypatch, env, *, client_key: str = "test-key-1234"):
     """Monkeypatch argv/config/dispatch + recorders for a worker-main run."""
     import sys
     from types import SimpleNamespace
@@ -433,6 +455,7 @@ def _install_worker_main_mocks(monkeypatch, env):
         "adoptions": 0,
         "refresh_calls": [],
         "pinned_has_zz": None,
+        "pinned_has_j0": None,
     }
 
     monkeypatch.setattr(
@@ -441,7 +464,7 @@ def _install_worker_main_mocks(monkeypatch, env):
         ["weave_worker.py", "--mode", "carto_refresh", "--carto-job-file", str(env.job_file)],
     )
     api_config = APIConfiguration(
-        api_key=SecretStr("test-key-1234"), base_url="https://workflowy.com/api/v1"
+        api_key=SecretStr(client_key), base_url="https://workflowy.com/api/v1"
     )
     fake_config = SimpleNamespace(
         get_api_config=lambda: api_config,
@@ -487,6 +510,9 @@ def _install_worker_main_mocks(monkeypatch, env):
 
         pinned = current_operation_cache(required=False)
         sentinels["pinned_has_zz"] = pinned is not None and "ZZ" in pinned.nodes_by_id
+        # Chain-3 W3: the FIRST real mutation/refresh sentinel must observe
+        # the PRE-PIN seeded journal record (the pin adopted the tail).
+        sentinels["pinned_has_j0"] = pinned is not None and "J0" in pinned.nodes_by_id
         return {"success": True, "refreshed_file_nodes": 1, "warnings": []}
 
     monkeypatch.setattr(
@@ -530,6 +556,9 @@ def test_worker_main_adopts_manifest_exactly_once(tmp_path, monkeypatch):
     assert sentinels["claim_adoptions"] == 1  # claim adoption FIRST
     assert sentinels["adoptions"] == 1  # A3: exactly one manifest-head adoption
     assert len(sentinels["refresh_calls"]) == 1
+    # Chain-3 W3: the first real mutation sentinel SEES the pre-pin seeded
+    # journal record (proof the pin adopted the tail before mutation work).
+    assert sentinels["pinned_has_j0"] is True
     # The post-pin journal record was never adopted into the pinned view.
     assert sentinels["pinned_has_zz"] is False
     # The job completed and the claim finalized (claim gone, tombstone written).
@@ -598,3 +627,235 @@ def test_worker_main_finalize_failure_leaves_blocking_claim(tmp_path, monkeypatc
     paths = gov.governance_paths(env.jobs_root)
     claims = list(paths.claims_dir.glob("*.lock.json"))
     assert claims != []
+
+
+# ---------------------------------------------------------------------------
+# Chain-3 W2 — explicit four-way account binding at detached-worker bootstrap
+#
+# After exact claim adoption and BEFORE current-head pinning (and any
+# mutation/path/progress work), the worker now verifies exact equality
+# across: the adopted CLAIM's account (primary ownership authority), the
+# admitted job's top-level account_scope_id (written by admit_carto_job —
+# the REAL admitted shape, never a hand-written pre-admission payload), the
+# launcher-recorded snapshot_lineage account, and the client/coherence-paths
+# account derivation.  A mismatch fails loudly with the distinct
+# account-mismatch diagnostic, zero mutation, via the existing
+# job-failure + claim-finalization path.
+# ---------------------------------------------------------------------------
+
+
+async def _build_w2_worker_environment(
+    tmp_path: Path, monkeypatch, *, tamper: str | None = None
+):
+    """Full isolated worker environment whose job is constructed through the
+    REAL admission authority (admit_carto_job) — the admitted payload shape
+    (top-level ``account_scope_id``) is production-real."""
+    import hashlib
+    import json
+    from types import SimpleNamespace
+
+    from workflowy_mcp import carto_job_governance as gov
+
+    probe, jobs_root, snapshot_dir = _make_client(tmp_path, monkeypatch)
+    paths = probe._coherence_paths()
+    account = paths.account_root.name
+    manifest = initialize_manifest_if_absent(
+        paths, new_bootstrap_manifest(account, now=NOW)
+    )
+    candidate = write_snapshot_candidate(
+        new_snapshot_candidate_path(snapshot_dir),
+        {"nodes": [dict(n) for n in BASE_NODES]},
+        account_scope_id=account,
+        epoch_number=manifest.epoch_number,
+        epoch_id=manifest.epoch_id,
+        incorporated_through_seq=0,
+        publication_kind="full_refresh",
+    )
+    write_manifest(
+        paths,
+        manifest_with_updates(
+            manifest, base_snapshot_path=candidate, coherence_mode="transition"
+        ),
+        expected_epoch_id=manifest.epoch_id,
+        expected_head_seq=0,
+    )
+    # One pre-pin journal record (adopted by the worker pin in the positive case).
+    append_journal_transaction(
+        paths,
+        operation_kind="test",
+        effects=[SemanticEffect.node_create(s02_node("J0", name="j-0", parent_id="B"))],
+        producer=_producer(),
+    )
+
+    job_id = "w2-worker-job"
+    job_file = jobs_root / f"{job_id}.json"
+    cache = {
+        "vault": {"id": "vault"},
+        "repo": {"id": "repo", "parent_id": "vault"},
+        "file": {"id": "file", "parent_id": "repo"},
+    }
+    admission = await gov.admit_carto_job(
+        job_file=job_file,
+        job_payload={
+            "id": job_id,
+            "type": "CARTO_REFRESH",
+            "mode": "file",
+            "root_uuid": "file",
+            "created_at": "2026-01-01T00:00:00",
+            "snapshot_path": str(candidate),
+            "snapshot_lineage": {
+                "account_scope_id": account,
+                "epoch_number": manifest.epoch_number,
+                "epoch_id": manifest.epoch_id,
+                "incorporated_through_seq": 0,
+            },
+        },
+        job_type="CARTO_REFRESH",
+        dedupe_key=hashlib.sha256(job_id.encode("utf-8")).hexdigest(),
+        account_scope_id=account,
+        footprint=gov.compute_footprint(
+            tmp_path / "repo" / "file.py", "file", cache, kind="file"
+        ),
+        launcher="system",
+        parent_job_id=None,
+        prepared=False,
+        jobs_root=jobs_root,
+    )
+    assert admission.get("admitted") is True, admission
+    # Real admitted-shape provenance: the admission authority itself wrote
+    # the top-level account_scope_id into the job file.
+    admitted_job = json.loads(job_file.read_text(encoding="utf-8"))
+    assert admitted_job["account_scope_id"] == account
+    if tamper == "job_account":
+        admitted_job["account_scope_id"] = "b" * 32
+        gov.atomic_write_json(job_file, admitted_job)
+    elif tamper == "lineage_account":
+        admitted_job["snapshot_lineage"] = {
+            **admitted_job["snapshot_lineage"],
+            "account_scope_id": "b" * 32,
+        }
+        gov.atomic_write_json(job_file, admitted_job)
+    return SimpleNamespace(
+        paths=paths,
+        account=account,
+        manifest=manifest,
+        candidate=candidate,
+        jobs_root=jobs_root,
+        job_file=job_file,
+        job_id=job_id,
+    )
+
+
+def test_w2_positive_four_way_binding_proceeds_and_pins_once(tmp_path, monkeypatch):
+    """W2 positive: claim = admitted job = snapshot lineage = client (all
+    Account A) — the worker proceeds, pins exactly once, mutates, and the
+    exact claim finalizes (gone + cooldown tombstone)."""
+    import json
+
+    from workflowy_mcp import carto_job_governance as gov
+
+    env = asyncio.run(_build_w2_worker_environment(tmp_path, monkeypatch))
+    sentinels = _install_worker_main_mocks(monkeypatch, env)
+
+    assert _run_worker_main_to_exit() == 0
+    assert sentinels["claim_adoptions"] == 1
+    assert sentinels["adoptions"] == 1  # pinned exactly once
+    assert len(sentinels["refresh_calls"]) == 1
+    assert sentinels["pinned_has_j0"] is True
+    job = json.loads(env.job_file.read_text(encoding="utf-8"))
+    assert job["status"] == "completed"
+    paths = gov.governance_paths(env.jobs_root)
+    assert list(paths.claims_dir.glob("*.lock.json")) == []
+    assert list(paths.tombstones_dir.glob("*.json")) != []
+
+
+def test_w2_client_account_mismatch_fails_before_mutation(tmp_path, monkeypatch):
+    """W2 client mismatch: Account-A claim/job/snapshot-lineage with an
+    Account-B client — fail loudly BEFORE current-head adoption and any
+    mutation/path/progress work, with the distinct account-mismatch
+    diagnostic; the exact claim finalizes."""
+    import json
+
+    from workflowy_mcp import carto_job_governance as gov
+
+    env = asyncio.run(_build_w2_worker_environment(tmp_path, monkeypatch))
+    sentinels = _install_worker_main_mocks(monkeypatch, env, client_key="test-key-9999")
+
+    assert _run_worker_main_to_exit() == 1
+    assert sentinels["claim_adoptions"] == 1  # claim adoption happened FIRST
+    assert sentinels["refresh_calls"] == []  # zero mutation dispatch
+    job = json.loads(env.job_file.read_text(encoding="utf-8"))
+    assert job["status"] == "failed"
+    assert "account mismatch" in str(job.get("error", ""))
+    paths = gov.governance_paths(env.jobs_root)
+    assert list(paths.claims_dir.glob("*.lock.json")) == []
+    assert list(paths.tombstones_dir.glob("*.json")) != []
+
+
+def test_w2_job_account_mismatch_fails_before_mutation(tmp_path, monkeypatch):
+    """W2 job mismatch: Account-A claim with an admitted job carrying
+    Account-B top-level account_scope_id — the job field is never trusted
+    over the claim; fail before current-head adoption/mutation."""
+    import json
+
+    from workflowy_mcp import carto_job_governance as gov
+
+    env = asyncio.run(
+        _build_w2_worker_environment(tmp_path, monkeypatch, tamper="job_account")
+    )
+    sentinels = _install_worker_main_mocks(monkeypatch, env)
+
+    assert _run_worker_main_to_exit() == 1
+    assert sentinels["refresh_calls"] == []
+    job = json.loads(env.job_file.read_text(encoding="utf-8"))
+    assert job["status"] == "failed"
+    assert "account mismatch" in str(job.get("error", ""))
+    paths = gov.governance_paths(env.jobs_root)
+    assert list(paths.claims_dir.glob("*.lock.json")) == []
+    assert list(paths.tombstones_dir.glob("*.json")) != []
+
+
+def test_w2_snapshot_lineage_mismatch_loud_failure(tmp_path, monkeypatch):
+    """W2 snapshot mismatch: Account-A claim with a snapshot_lineage field
+    naming Account B — a loud lineage/account failure before mutation (the
+    existing loud lineage-validation posture is preserved)."""
+    import json
+
+    from workflowy_mcp import carto_job_governance as gov
+
+    env = asyncio.run(
+        _build_w2_worker_environment(tmp_path, monkeypatch, tamper="lineage_account")
+    )
+    sentinels = _install_worker_main_mocks(monkeypatch, env)
+
+    assert _run_worker_main_to_exit() == 1
+    assert sentinels["refresh_calls"] == []
+    job = json.loads(env.job_file.read_text(encoding="utf-8"))
+    assert job["status"] == "failed"
+    assert "account mismatch" in str(job.get("error", ""))
+    paths = gov.governance_paths(env.jobs_root)
+    assert list(paths.claims_dir.glob("*.lock.json")) == []
+    assert list(paths.tombstones_dir.glob("*.json")) != []
+
+
+def test_w2_mismatch_finalize_failure_leaves_blocking_claim(tmp_path, monkeypatch):
+    """W2 cleanup outcome (fail-closed twin): when claim finalization
+    ITSELF fails after the account-mismatch refusal, the exact adopted claim
+    SURVIVES as deliberately blocking evidence (existing CARTO cleanup
+    doctrine) — never silently discarded."""
+    from workflowy_mcp import carto_job_governance as gov
+
+    env = asyncio.run(
+        _build_w2_worker_environment(tmp_path, monkeypatch, tamper="job_account")
+    )
+    sentinels = _install_worker_main_mocks(monkeypatch, env)
+
+    def _failing_finalize(*_args, **_kwargs):
+        raise RuntimeError("injected finalization failure")
+
+    monkeypatch.setattr(gov, "finalize_claim", _failing_finalize)
+
+    assert _run_worker_main_to_exit() == 1
+    assert sentinels["refresh_calls"] == []
+    paths = gov.governance_paths(env.jobs_root)
+    assert list(paths.claims_dir.glob("*.lock.json")) != []

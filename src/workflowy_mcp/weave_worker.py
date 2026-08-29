@@ -445,7 +445,7 @@ async def main():
     #   role=weave worker – refresh_nodes_export_cache,
     #   slice_labels=ra-workflowy-cache,
     #   kind=span,
-    #   comment=S02/S03-B launcher-selected lineage VALIDATION + the SINGLE current manifest-head adoption (pin_worker_operation_cache, audit amendment A3) in weave_worker main (Gate c),
+    #   comment=S02/S03-B launcher-selected lineage VALIDATION + the SINGLE current manifest-head adoption (pin_worker_operation_cache, audit amendment A3) in weave_worker main (Gate c); S03B Chain-3 (W2): explicit four-way account binding (adopted claim = admitted job = snapshot lineage = client/coherence paths) BEFORE the pin — a mismatch fails the bootstrap loudly with zero mutation work.,
     # ]
     # Load the exact launcher-selected snapshot for governed CARTO workers.
     # They never self-refresh /nodes-export; skip means an existing usable
@@ -465,6 +465,34 @@ async def main():
             if not isinstance(expected_lineage, dict) or not expected_lineage:
                 raise RuntimeError(
                     "governed job lacks manifest-linked snapshot lineage metadata"
+                )
+            # S03B Chain-3 (W2): explicit four-way account binding BEFORE
+            # current-head pinning and before any mutation/path/progress
+            # work.  The adopted CLAIM is the primary ownership authority;
+            # the admitted job's top-level account, the launcher-recorded
+            # snapshot lineage account, and the client/coherence-paths
+            # account derivation must ALL equal it exactly — no best-effort
+            # account selection, and the job field is never trusted over the
+            # claim.  A mismatch raises the distinct account-mismatch
+            # diagnostic into the existing failure path (job failed via the
+            # existing worker failure path, the exact adopted claim
+            # finalized through existing governance, the blocking claim
+            # preserved if finalization itself fails).
+            _claim_account = str(
+                (carto_adoption or {}).get("claim", {}).get("account_scope_id") or ""
+            )
+            _job_account = str((carto_boot_job or {}).get("account_scope_id") or "")
+            _lineage_account = str(expected_lineage.get("account_scope_id") or "")
+            _client_account = str(client._coherence_paths().account_root.name or "")
+            if not _claim_account or not (
+                _claim_account == _job_account == _lineage_account == _client_account
+            ):
+                raise RuntimeError(
+                    "governed worker account mismatch "
+                    "(claim/job/snapshot-lineage/client must be identical): "
+                    f"claim={_claim_account!r} job={_job_account!r} "
+                    f"snapshot_lineage={_lineage_account!r} client={_client_account!r}; "
+                    "zero mutation work"
                 )
             expected_lineage = {
                 **expected_lineage,

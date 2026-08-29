@@ -118,7 +118,7 @@
       "file": "src/workflowy_mcp/carto_job_governance.py",
       "symbols": [
         "_schedule_cleanup_obligation (loop.create_task → create_isolated_context_task for the long-lived cleanup supervisor — H5 new_operation_fresh_context)",
-        "launch_carto_refresh_job task_factory default (prepared-runner spawn at line ~4241 → isolated-context spawner; injectable test seam preserved)"
+        "launch_carto_refresh_job task_factory default (prepared-runner spawn at line ~4241 → isolated-context spawner; injectable test seam preserved; S03B Chain-3 W1: the prepared callback's ONE execution-site cache operation boundary is established by the server._start_carto_refresh_job wrapper before the callback runs)"
       ],
       "disposition": "modified",
       "why": "H5 task-spawn classification: long-lived/background spawns must not pin a spawner's operation generation"

@@ -69,7 +69,7 @@
     "src/workflowy_mcp/server.py::websocket_handler(8 task-dispatched WS handlers)": "new_operation_fresh_context + boundary inside each handler (@_ws_cache_boundary)",
     "src/workflowy_mcp/carto_job_governance.py::_schedule_cleanup_obligation": "new_operation_fresh_context (long-lived cleanup supervisor; cache_free)",
     "src/workflowy_mcp/carto_job_governance.py::_isolated_task_factory": "new_operation_fresh_context (the injectable isolated task factory itself — the default spawn authority for launch_carto_refresh_job prepared runners; audited A4.6 ledger closure)",
-    "src/workflowy_mcp/carto_job_governance.py::launch_carto_refresh_job(task_factory -> prepared runner)": "new_operation_fresh_context via the _isolated_task_factory default (injectable test seam preserved)",
+    "src/workflowy_mcp/carto_job_governance.py::launch_carto_refresh_job(task_factory -> prepared runner)": "new_operation_fresh_context via the _isolated_task_factory default (injectable test seam preserved) + preparation boundary established through server._start_carto_refresh_job (the prepared callback's ONE execution-site cache operation boundary, S03B Chain-3 W1)",
     "src/workflowy_mcp/client/api_client_core.py::WorkFlowyClientCore._send_workflowy_write": "same_operation_inherit (send_task: short-lived HTTP subtask of the calling operation)",
     "src/workflowy_mcp/client/api_client_core.py::WorkFlowyClientCore.create_node": "same_operation_inherit (get_task: the post-POST fetch follow-up subtask of the create operation)"
   },

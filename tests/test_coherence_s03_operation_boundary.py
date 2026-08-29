@@ -419,3 +419,130 @@ async def test_cumulative_cow_task_semantics(tmp_path, monkeypatch):
     # The pre-publication sibling legitimately retained S (W1: no rewrite),
     # read AFTER T2's publication, and still sees S's B.
     assert reads["sibling_B"] == "beta"
+
+
+# ---------------------------------------------------------------------------
+# Chain-3 W3 (§10) — exact §14.3 boundary reset semantics on every exit path
+# ---------------------------------------------------------------------------
+
+
+@async_test
+async def test_boundary_context_resets_on_normal_exit(tmp_path, monkeypatch):
+    """§14.3: a normal boundary exit leaves no task-local operation
+    snapshot behind."""
+    client, _paths = _make_lineage_client(tmp_path, monkeypatch)
+    async with cache_operation_boundary(client, "op"):
+        assert current_operation_cache(required=False) is not None
+    assert current_operation_cache(required=False) is None
+
+
+@async_test
+async def test_boundary_context_resets_on_ordinary_exception(tmp_path, monkeypatch):
+    """§14.3: an ordinary exception inside the boundary still resets the
+    task-local operation snapshot (the captured view is never altered)."""
+    client, _paths = _make_lineage_client(tmp_path, monkeypatch)
+    with pytest.raises(RuntimeError, match="boom"):
+        async with cache_operation_boundary(client, "op"):
+            assert current_operation_cache(required=False) is not None
+            raise RuntimeError("boom")
+    assert current_operation_cache(required=False) is None
+
+
+@async_test
+async def test_boundary_context_resets_on_cancellation(tmp_path, monkeypatch):
+    """§14.3: asyncio.CancelledError inside the boundary resets the
+    task-local operation snapshot exactly like any other exit."""
+    client, _paths = _make_lineage_client(tmp_path, monkeypatch)
+    with pytest.raises(asyncio.CancelledError):
+        async with cache_operation_boundary(client, "op"):
+            assert current_operation_cache(required=False) is not None
+            raise asyncio.CancelledError()
+    assert current_operation_cache(required=False) is None
+
+
+# ---------------------------------------------------------------------------
+# Chain-3 W3 (§11) — WS boundary execution shapes
+# ---------------------------------------------------------------------------
+
+
+@async_test
+async def test_ws_inline_handler_boundary_adopts_once_and_resets(tmp_path, monkeypatch):
+    """§11.1: an inline-awaited ``@_ws_cache_boundary`` handler runs its
+    whole body inside exactly ONE operation boundary (one adoption, snapshot
+    active inside), then resets its context."""
+    from workflowy_mcp import server
+
+    client, _paths = _make_lineage_client(tmp_path, monkeypatch)
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    adoptions = {"count": 0}
+    real_adopt = client._adopt_coherence_head
+
+    async def _counting(**kwargs):
+        adoptions["count"] += 1
+        return await real_adopt(**kwargs)
+
+    monkeypatch.setattr(client, "_adopt_coherence_head", _counting)
+
+    seen: dict[str, object] = {}
+
+    @server._ws_cache_boundary("ws:test-inline")
+    async def handler():
+        snapshot = current_operation_cache(required=False)
+        seen["active"] = snapshot is not None
+        seen["label"] = snapshot.label if snapshot else None
+        return {"ok": True}
+
+    assert await handler() == {"ok": True}
+    assert seen == {"active": True, "label": "ws:test-inline"}
+    assert adoptions["count"] == 1
+    assert current_operation_cache(required=False) is None
+
+
+@async_test
+async def test_ws_task_dispatched_handler_boundary_isolated(tmp_path, monkeypatch):
+    """§11.2: a task-dispatched ``@_ws_cache_boundary`` handler spawned
+    through ``create_isolated_context_task`` does NOT inherit the caller's
+    snapshot — it adopts its own generation (exactly one new adoption),
+    runs with its snapshot active, and resets; the caller's snapshot is
+    untouched."""
+    from workflowy_mcp import server
+    from workflowy_mcp.coherence.operation_cache import create_isolated_context_task
+
+    client, _paths = _make_lineage_client(tmp_path, monkeypatch)
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    adoptions = {"count": 0}
+    real_adopt = client._adopt_coherence_head
+
+    async def _counting(**kwargs):
+        adoptions["count"] += 1
+        return await real_adopt(**kwargs)
+
+    monkeypatch.setattr(client, "_adopt_coherence_head", _counting)
+
+    seen: dict[str, object] = {}
+
+    @server._ws_cache_boundary("ws:test-dispatch")
+    async def handler():
+        snapshot = current_operation_cache(required=False)
+        seen["active"] = snapshot is not None
+        seen["snapshot"] = snapshot
+        return {"ok": True}
+
+    async with cache_operation_boundary(client, "outer") as outer:
+        assert await create_isolated_context_task(handler()) == {"ok": True}
+        # The caller's own snapshot is intact after the dispatched handler ran.
+        assert current_operation_cache() is outer
+        # The dispatched handler did NOT inherit the caller's snapshot: it
+        # captured its OWN OperationCacheSnapshot (distinct operation
+        # identity) via its own adoption.  (The immutable view object may
+        # legitimately be SHARED when the head has not advanced — the
+        # already_current fast path returns the publisher's current view;
+        # non-inheritance is a snapshot-level property, not a view-object
+        # identity property.)
+        assert seen["active"] is True
+        assert seen["snapshot"] is not None
+        assert seen["snapshot"] is not outer
+        assert seen["snapshot"].operation_id != outer.operation_id
+        assert seen["snapshot"].view.adopted_sequence == outer.view.adopted_sequence
+    assert adoptions["count"] == 2  # outer + the handler's own (exactly one)
+    assert current_operation_cache(required=False) is None
