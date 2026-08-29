@@ -38,10 +38,12 @@ Contracts implemented (work order A–F):
 - C (per-effect authority): transition effects separate creation/existence
   authority from every sparse post-create write; repeated writes retain their
   local predecessor chain so delayed intermediate offers are recognized;
-  subtree tombstones own absence for every descendant present in a newer
-  offer, including descendants the local basis did not know.  Server-managed
-  fields (createdAt/modifiedAt/data) and unknown/cache-only metadata are
-  NEVER owned and always ride the newer offer.
+  delete authority is ROOT-SCOPED — a root tombstone owns absence for exactly
+  the nodes the OFFERED topology places beneath it (unknown added descendants
+  included), never for a descendant that escaped the subtree before the
+  delete committed.  Server-managed fields (createdAt/modifiedAt/data) and
+  unknown/cache-only metadata are NEVER owned and always ride the newer
+  offer.
 - D (one authority): ``merge_offer_with_transition_effects`` is the single
   pure merge; the per-publisher ``TransitionEffectPolicy`` carries the
   effect store so the adoption engine (which never sees the client)
@@ -52,8 +54,9 @@ Contracts implemented (work order A–F):
   verified, keep the effect, mark legacy dirty); anything else ⇒ genuine
   conflict: the OFFER wins, the field retires, and legacy-dirty evidence is
   marked.  Offered node presence reflects only creation, never later sparse
-  writes.  A subtree delete expands against the offered topology and remains
-  dirty/live until no offered member remains beneath its root.
+  writes.  A root tombstone remains dirty/live only while an offered member
+  remains beneath its root; an escaped descendant's survival never pins a
+  tombstone alive.
 - F (publication atomicity): the merge is pure; the surviving-effect store
   and dirty bookkeeping commit under the SAME publisher critical section
   as the view swap; a failed publication leaves the last good view, the
@@ -139,14 +142,22 @@ class TransitionEffect:
     - ``create``: the canonical record at creation PLUS any sparse writes
       performed after creation (kept separate so an intermediate post-create
       offer cannot retire those later writes).
-    - ``delete``: a subtree tombstone rooted at this node — it owns absence
-      for every descendant found in a newer offer, not only descendants the
-      stale local basis knew about.
+    - ``delete``: root-scoped subtree absence authority.  ``subtree_root``
+      distinguishes the two delete shapes: a ROOT tombstone
+      (``subtree_root`` is ``None`` or the node's own id) owns absence for
+      exactly the nodes the OFFERED topology places beneath its root; a
+      DESCENDANT marker (``subtree_root`` names another node) exists only so
+      composition retires the descendant's earlier create/fields effects —
+      it never removes an offered node on its own and never pins survival,
+      because a descendant offered ALIVE outside every tombstoned root's
+      offered subtree provably escaped before the delete committed (deleted
+      UUIDs never reappear).
     """
 
     kind: Literal["fields", "create", "delete"]
     fields: Mapping[str, FieldWrite] = field(default_factory=dict)
     record: Mapping[str, Any] | None = None
+    subtree_root: str | None = None
 
 
 def _compose_field_write(existing: FieldWrite, new: FieldWrite) -> FieldWrite:
@@ -185,6 +196,67 @@ def _materialize_created_record(effect: TransitionEffect) -> dict[str, Any]:
     for key, write in effect.fields.items():
         record[key] = write.verified
     return record
+
+
+def _is_root_tombstone(node_id: str, effect: TransitionEffect) -> bool:
+    """True when a delete effect carries root subtree-absence authority."""
+
+    return effect.kind == "delete" and effect.subtree_root in (None, node_id)
+
+
+def _local_delete_effects(
+    before_by_id: Mapping[str, Mapping[str, Any]], removed_ids: Iterable[str]
+) -> dict[str, TransitionEffect]:
+    """Root-scoped tombstones for one attempt's locally-removed id set.
+
+    A removed node whose local BEFORE-parent was not itself removed in the
+    same derivation becomes a ROOT tombstone; every other removed node
+    becomes a descendant marker pointing at the root whose before-topology
+    subtree covers it.  A removed cycle with no such root (every member's
+    parent also removed) falls back to per-member root tombstones so the
+    delete never silently loses authority.
+    """
+
+    removed = [str(node_id) for node_id in removed_ids]
+    removed_set = set(removed)
+
+    def _before_parent(node_id: str) -> str | None:
+        node = before_by_id[node_id]
+        parent_id = node.get("parent_id")
+        if parent_id is None:
+            parent_id = node.get("parentId")
+        return str(parent_id) if parent_id is not None else None
+
+    children_in_removed: dict[str, list[str]] = {}
+    for node_id in removed:
+        parent_id = _before_parent(node_id)
+        if parent_id in removed_set:
+            children_in_removed.setdefault(parent_id, []).append(node_id)
+
+    roots = [
+        node_id for node_id in removed if _before_parent(node_id) not in removed_set
+    ]
+    owner_by_id: dict[str, str] = {}
+
+    def _claim(root: str) -> None:
+        stack = [root]
+        while stack:
+            current = stack.pop()
+            if current in owner_by_id:
+                continue
+            owner_by_id[current] = root
+            stack.extend(children_in_removed.get(current, ()))
+
+    for root in roots:
+        _claim(root)
+    for node_id in removed:  # cycle fallback: uncovered members self-root
+        if node_id not in owner_by_id:
+            _claim(node_id)
+
+    return {
+        node_id: TransitionEffect(kind="delete", subtree_root=owner_by_id[node_id])
+        for node_id in removed
+    }
 
 
 def _subtree_ids_present(nodes: Any, roots: Iterable[str]) -> set[str]:
@@ -270,9 +342,9 @@ def derive_transition_effects(
             effects[node_id] = TransitionEffect(
                 kind="fields", fields=MappingProxyType(fields)
             )
-    for node_id in before_by_id:
-        if node_id not in seen:
-            effects[node_id] = TransitionEffect(kind="delete")
+    removed = [node_id for node_id in before_by_id if node_id not in seen]
+    if removed:
+        effects.update(_local_delete_effects(before_by_id, removed))
     return effects
 
 
@@ -327,9 +399,12 @@ def merge_offer_with_transition_effects(
 
     Create/existence authority and post-create sparse writes are evaluated
     separately: offered presence reflects creation, while every later field
-    write still uses its causal local-write chain.  Delete effects are
-    subtree tombstones; each removes every descendant present in the offer,
-    including descendants absent from the stale local basis.
+    write still uses its causal local-write chain.  Delete authority is
+    ROOT-SCOPED: a root tombstone removes exactly the nodes the OFFERED
+    topology places beneath its root (unknown added descendants and orphans
+    naming an absent root included), while an offered-alive node whose
+    offered parentage lies outside every tombstoned root's offered subtree
+    is never removed — it provably escaped before the delete committed.
     """
 
     offered_raw_by_id: dict[str, dict[str, Any]] = {}
@@ -351,6 +426,13 @@ def merge_offer_with_transition_effects(
         offered_raw = offered_raw_by_id.get(node_id)
         offered_c = offered_canonical_by_id.get(node_id)
         if effect.kind == "delete":
+            if not _is_root_tombstone(node_id, effect):
+                # Descendant marker — compositional only (it retired the
+                # descendant's earlier create/fields effects).  Absence
+                # authority belongs to its root; an offered-alive node
+                # outside every tombstoned root's offered subtree escaped
+                # before the delete and must never be removed or pinned.
+                continue
             scoped_ids = _subtree_ids_present(offered_nodes, (node_id,))
             if not scoped_ids:
                 continue  # reflected — no offered member remains in the subtree
@@ -439,9 +521,10 @@ def apply_transition_effects_to_nodes(
     """Apply one operation's own effects to its pinned task view.
 
     Markers never move.  Create records receive their post-create sparse
-    writes, and subtree tombstones expand over every descendant visible in
-    the pinned view using the same cycle-safe authority as epoch/recovery
-    merge.
+    writes, and ROOT tombstones expand over every descendant visible in
+    the pinned view using the same cycle-safe root-scoped authority as the
+    epoch/recovery merge (descendant markers carry no expansion authority
+    of their own).
     """
 
     if not effects:
@@ -454,7 +537,9 @@ def apply_transition_effects_to_nodes(
             by_id[str(node["id"])] = node
 
     delete_roots = {
-        node_id for node_id, effect in effects.items() if effect.kind == "delete"
+        node_id
+        for node_id, effect in effects.items()
+        if _is_root_tombstone(node_id, effect)
     }
     deletes = _subtree_ids_present(node_list, delete_roots)
 
@@ -490,7 +575,7 @@ def apply_transition_effects_to_nodes(
 #   id=coherence@transition-effect-policy,
 #   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,
 #   kind=ast,
-#   comment=S03 transition-effect authority (Family-5 compound closure): one pure merge + one per-publisher policy consumed by EVERY epoch/lineage publication route, including CF-S03CR-10 recovery. Creation/existence is distinct from sparse post-create writes; repeated fields retain intermediate local values; subtree tombstones expand over descendants present only in newer offers. Non-clean resolution always leaves legacy-dirty evidence; store mutation remains atomic with the view swap.,
+#   comment=S03 transition-effect authority (Family-5 compound + F-3 closure): one pure merge + one per-publisher policy consumed by EVERY epoch/lineage publication route, including CF-S03CR-10 recovery. Creation/existence is distinct from sparse post-create writes; repeated fields retain intermediate local values; delete authority is ROOT-SCOPED subtree absence over the OFFERED topology — escaped descendants (offered alive outside every tombstoned root) are never removed or pinned, while unknown added descendants beneath a root are removed. Non-clean resolution always leaves legacy-dirty evidence; store mutation remains atomic with the view swap.,
 # ]
 class TransitionEffectPolicy:
     """Per-process transition-effect store and merge-commit authority.
@@ -499,9 +584,10 @@ class TransitionEffectPolicy:
     lineage publication, ordinary cross-process adoption, and clean-base
     recovery all apply the same compound-effect semantics.  Creation is
     tracked separately from later sparse writes, repeated writes retain
-    intermediate predecessors, and delete tombstones own complete subtree
-    absence in the offered topology.  Store changes commit only under the
-    publisher mutex with the corresponding view swap.
+    intermediate predecessors, and delete authority is root-scoped subtree
+    absence in the offered topology (escaped descendants are never removed
+    or pinned).  Store changes commit only under the publisher mutex with
+    the corresponding view swap.
     """
 
     def __init__(

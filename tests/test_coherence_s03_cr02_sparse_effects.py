@@ -777,7 +777,9 @@ def test_subtree_delete_removes_unknown_offered_descendant_cycle_safely(
         clear_dirty=True,
     )
     assert set(published.nodes_by_id) == {"A", "X"}
-    assert set(client._transition_cow_effects) == {"B", "C"}
+    # F-3 root-scoped representation: absence authority lives on root B; C's
+    # descendant marker retires at first merge (it never carries authority).
+    assert set(client._transition_cow_effects) == {"B"}
     assert client._nodes_export_dirty_ids >= {"B", "C", "D"}
 
     reflected = client._publish_lineage_view(
@@ -797,6 +799,90 @@ def test_subtree_delete_removes_unknown_offered_descendant_cycle_safely(
     assert set(reflected.nodes_by_id) == {"A", "X"}
     assert client._transition_cow_effects == {}
     assert not ({"B", "C", "D"} & client._nodes_export_dirty_ids)
+
+
+# ===========================================================================
+# F-3 — root-authoritative tombstones: escaped descendants are never removed
+# ===========================================================================
+
+
+def test_escaped_descendant_survives_delete_and_tombstone_retires(
+    tmp_path, monkeypatch
+):
+    """F-3 (ordinary offer): C escaped B's subtree before the local delete
+    committed.  The offer has B absent and C alive under A: C and unrelated X
+    must survive, the B tombstone must retire, no surviving effect may pin C,
+    and a SECOND identical offer must be stable with zero delete-caused dirt.
+    """
+
+    client, _jr, _sd = _make_client(tmp_path, monkeypatch)
+    _populate(client)  # local basis A -> B -> C (stale: C already moved to A)
+    client._apply_delete_to_nodes_export_cache("B")
+
+    escaped_offer = {
+        "nodes": [
+            s02_node("A", name="alpha"),
+            s02_node("C", name="gamma", parent_id="A"),  # escaped: alive under A
+            s02_node("X", name="outside", parent_id="A"),
+        ]
+    }
+    first = client._publish_lineage_view(
+        {"nodes": [dict(n) for n in escaped_offer["nodes"]]},
+        epoch_number=2,
+        epoch_id="f" * 32,
+        adopted_sequence=0,
+        snapshot_timestamp=NOW,
+        account_scope_id=client._safe_account_scope_id(),
+        clear_dirty=True,
+    )
+    assert set(first.nodes_by_id) == {"A", "C", "X"}
+    assert first.nodes_by_id["C"]["parent_id"] == "A"
+    assert client._transition_cow_effects == {}  # B tombstone retired; C unpinned
+
+    second = client._publish_lineage_view(
+        {"nodes": [dict(n) for n in escaped_offer["nodes"]]},
+        epoch_number=3,
+        epoch_id="1" * 32,
+        adopted_sequence=0,
+        snapshot_timestamp=NOW,
+        account_scope_id=client._safe_account_scope_id(),
+        clear_dirty=True,
+    )
+    assert set(second.nodes_by_id) == {"A", "C", "X"}  # stable: C never re-removed
+    assert client._transition_cow_effects == {}
+    assert not ({"B", "C"} & client._nodes_export_dirty_ids)  # no dirt churn
+
+
+def test_escaped_descendant_with_added_unknown_descendant(tmp_path, monkeypatch):
+    """F-3 + F-2 combined: C escaped to A while unknown D was added beneath B.
+    C must survive; B and D must be absent (root authority removes exactly the
+    offered subtree beneath B, no more and no less)."""
+
+    client, _jr, _sd = _make_client(tmp_path, monkeypatch)
+    _populate(client)  # local A -> B -> C
+    client._apply_delete_to_nodes_export_cache("B")
+
+    published = client._publish_lineage_view(
+        {
+            "nodes": [
+                s02_node("A", name="alpha"),
+                s02_node("C", name="gamma", parent_id="A"),  # escaped
+                s02_node("D", name="unknown", parent_id="B"),  # added beneath B
+            ]
+        },
+        epoch_number=2,
+        epoch_id="f" * 32,
+        adopted_sequence=0,
+        snapshot_timestamp=NOW,
+        account_scope_id=client._safe_account_scope_id(),
+        clear_dirty=True,
+    )
+    assert set(published.nodes_by_id) == {"A", "C"}
+    assert published.nodes_by_id["C"]["parent_id"] == "A"
+    # D was beneath the root, so the tombstone acted and survives with dirt.
+    assert set(client._transition_cow_effects) == {"B"}
+    assert client._nodes_export_dirty_ids >= {"B", "D"}
+    assert "C" not in client._nodes_export_dirty_ids  # escaped C untouched
 
 
 def test_failed_publication_keeps_view_effects_and_dirty_evidence(
@@ -1053,5 +1139,40 @@ async def test_cf_s03cr10_recovery_subtree_delete_unknown_descendant(
     assert view.adopted_sequence == 1
     assert view.nodes_by_id["U"]["name"] == "unrelated"
     assert {"B", "C", "D"}.isdisjoint(view.nodes_by_id)
-    assert set(client._transition_cow_effects) == {"B", "C"}
+    # F-3 root-scoped representation: only root B survives as authority.
+    assert set(client._transition_cow_effects) == {"B"}
     assert client._nodes_export_dirty_ids >= {"B", "C", "D"}
+
+
+@async_test
+async def test_cf_s03cr10_recovery_escaped_descendant_shape(tmp_path, monkeypatch):
+    """CF-S03CR-10 escaped-descendant recovery shape (F-3, S07-armed).
+
+    The operation pins N with B→C; journal N+1 MOVES C out to A (parentage
+    effect) and creates unrelated U; recovery pauses during materialization;
+    the pinned-N delete(B) publishes; recovery resumes.  Final: markers N+1;
+    U and C present (C under A); B absent; coherent effect/dirty evidence —
+    the escaped C is never removed by B's tombstone.
+    """
+
+    client, paths = _make_lineage_client(tmp_path, monkeypatch)
+    _result, view = await _force_recovery_interleave(
+        client,
+        paths,
+        monkeypatch,
+        journal_effects=[
+            SemanticEffect.node_parentage("C", "A"),  # C escapes B before delete
+            SemanticEffect.node_create(s02_node("U", name="unrelated", parent_id="A")),
+        ],
+        local_mutation=lambda: client._apply_delete_to_nodes_export_cache("B"),
+    )
+    assert view.adopted_sequence == 1  # markers N+1 with the completed view
+    assert view.nodes_by_id["U"]["name"] == "unrelated"
+    assert view.nodes_by_id["C"]["parent_id"] == "A"  # escaped C survives
+    assert "B" not in view.nodes_by_id
+    # B was offered by the recovery candidate (the journal never touched it),
+    # so the root tombstone acted on exactly {B} and survives with dirt; C is
+    # neither pinned by an effect nor marked dirty by the delete.
+    assert set(client._transition_cow_effects) == {"B"}
+    assert "B" in client._nodes_export_dirty_ids
+    assert "C" not in client._nodes_export_dirty_ids

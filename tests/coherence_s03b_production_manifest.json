@@ -346,6 +346,40 @@
           "why": "the mandatory recovery interleaving now introduces D beneath B at N+1, publishes pinned-N delete(B) during recovery materialization, and proves markers N+1 plus unrelated journal state survive while B/C/D are absent; the fix-sensitive cases fail against 7d8e7cd"
         }
       ]
+    },
+    {
+      "amendment": "S03 root-authoritative subtree tombstones — escaped-descendant delete closure (F-3; one-shot work order; NOT a remediation chain)",
+      "baseline_commit": "3360c43",
+      "correction": "The prior amendment's claim 'without touching nodes outside the subtree' (and the matching work-order postcondition claim) was FALSIFIED at 3360c43: derive_transition_effects emitted an independent delete tombstone for every locally-removed id, so a descendant that had escaped the subtree before the delete committed was matched by its own tombstone, removed from every future offer, and its tombstone never retired — permanent, refresh-immune removal of a live node. Delete authority is now ROOT-SCOPED: root tombstones own exactly the offered subtree beneath their root; descendant markers are compositional only (they retire the descendant's earlier create/fields effects) and never remove or pin an offered node. RECORD CORRECTION carried with this amendment: the 3360c43 result's pre-fix mutation evidence stated eight failing tests; the correct count is nine — test_overlay_composition_rules also fails against 7d8e7cd. CF-S03CR-10 remains OPEN pending independent audit.",
+      "entries": [
+        {
+          "finding": "Family-5 F-3 — escaped descendants removed and permanently pinned by independent per-id tombstones",
+          "file": "src/workflowy_mcp/coherence/transition_effects.py",
+          "symbols": [
+            "TransitionEffect (new subtree_root field: root tombstone vs compositional descendant marker)",
+            "_is_root_tombstone (NEW)",
+            "_local_delete_effects (NEW — before-topology root computation with removed-cycle self-root fallback)",
+            "derive_transition_effects (root-scoped delete derivation)",
+            "merge_offer_with_transition_effects (descendant markers carry no absence authority; roots scope against the OFFERED topology)",
+            "apply_transition_effects_to_nodes (pinned-view expansion from root tombstones only)",
+            "TransitionEffectPolicy beacon/contract wording"
+          ],
+          "disposition": "modified",
+          "why": "a local delete's absence authority is exactly 'the deleted root plus whatever the offered topology places beneath it': unknown added descendants and orphans naming an absent root are still removed (F-2 preserved), while an offered-alive node whose offered parentage lies outside every tombstoned root's offered subtree provably escaped before the delete (deleted UUIDs never reappear) and is never removed or pinned; a root tombstone retires when no offered member remains beneath it"
+        },
+        {
+          "finding": "F-3 interaction evidence",
+          "file": "tests/test_coherence_s03_cr02_sparse_effects.py",
+          "symbols": [
+            "test_escaped_descendant_survives_delete_and_tombstone_retires",
+            "test_escaped_descendant_with_added_unknown_descendant",
+            "test_cf_s03cr10_recovery_escaped_descendant_shape",
+            "root-scoped representation assertions updated in the two existing subtree-delete tests (semantic outcomes unchanged)"
+          ],
+          "disposition": "modified",
+          "why": "each new test fails against 3360c43 on its load-bearing assertion (escaped C removed); the CF shape moves C out via a journal N+1 parentage effect, publishes the pinned-N delete during recovery materialization, and proves markers N+1, surviving U and C (under A), absent B, and coherent effect/dirty evidence"
+        }
+      ]
     }
   ],
   "explicitly_out_of_scope": [
