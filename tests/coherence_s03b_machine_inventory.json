@@ -182,8 +182,8 @@
  "task_spawn_sites": [
   "src/workflowy_mcp/carto_job_governance.py:2747::_schedule_cleanup_obligation [create_isolated_context_task]",
   "src/workflowy_mcp/carto_job_governance.py:3960::_isolated_task_factory [create_isolated_context_task]",
-  "src/workflowy_mcp/client/api_client_core.py:1581::WorkFlowyClientCore._send_workflowy_write [create_task]",
-  "src/workflowy_mcp/client/api_client_core.py:2581::WorkFlowyClientCore.create_node [create_task]",
+  "src/workflowy_mcp/client/api_client_core.py:1584::WorkFlowyClientCore._send_workflowy_write [create_task]",
+  "src/workflowy_mcp/client/api_client_core.py:2586::WorkFlowyClientCore.create_node [create_task]",
   "src/workflowy_mcp/server.py:11351::_start_carto_bulk_visible_apply_job [create_isolated_context_task]",
   "src/workflowy_mcp/server.py:8032::websocket_handler [create_isolated_context_task]",
   "src/workflowy_mcp/server.py:8458::websocket_handler [create_isolated_context_task]",

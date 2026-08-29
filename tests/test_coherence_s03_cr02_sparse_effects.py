@@ -30,11 +30,19 @@ session-wide test-runtime isolation seam covers spawned subprocesses).
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from functools import wraps
 from pathlib import Path
 
-from coherence_harness import NOW, run_subprocess, s02_node
+from coherence_harness import (
+    NOW,
+    launch_subprocess,
+    run_subprocess,
+    s02_node,
+    touch,
+    wait_for_file,
+)
 
 from workflowy_mcp.coherence import (
     JournalProducer,
@@ -155,7 +163,14 @@ def _make_lineage_client(tmp_path: Path, monkeypatch, nodes=BASE_NODES):
     return client, paths
 
 
-def _cut_epoch(paths, tmp_path: Path, new_nodes, *, new_epoch_id: str = "f" * 32):
+def _cut_epoch(
+    paths,
+    tmp_path: Path,
+    new_nodes,
+    *,
+    new_epoch_id: str = "f" * 32,
+    publication_kind: str = "full_refresh",
+):
     """Simulate an S02 epoch cut by ANOTHER publisher: new base + new epoch
     identity on the manifest (previous_epoch_id recorded, floor advanced)."""
 
@@ -167,7 +182,7 @@ def _cut_epoch(paths, tmp_path: Path, new_nodes, *, new_epoch_id: str = "f" * 32
         epoch_number=manifest.epoch_number + 1,
         epoch_id=new_epoch_id,
         incorporated_through_seq=0,
-        publication_kind="full_refresh",
+        publication_kind=publication_kind,
     )
     write_manifest(
         paths,
@@ -933,6 +948,288 @@ def test_removed_cycle_fallback_roots_component_once():
     assert merged.rebased.nodes_by_id["Y"]["parent_id"] == "A"
     assert dict(merged.surviving_effects) == {}  # nothing pins (root retired too)
     assert merged.dirty_ids == frozenset()
+
+
+# ===========================================================================
+# WO-S03-CLOSURE-F5-1 — authoritative retirement of orphaned CREATE effects
+# ===========================================================================
+
+
+def test_one_full_refresh_absence_carries_create(tmp_path, monkeypatch):
+    """P1: the first full-refresh absence may be an in-flight export race."""
+
+    client, _jr, _sd = _make_client(tmp_path, monkeypatch)
+    _populate(client, nodes=[s02_node("A", name="parent")])
+    client._apply_create_to_nodes_export_cache(
+        _node_model("N", name="new"), parent_id="A"
+    )
+
+    first = client._publish_lineage_view(
+        {"nodes": [s02_node("A", name="parent")]},
+        epoch_number=2,
+        epoch_id="f" * 32,
+        adopted_sequence=0,
+        snapshot_timestamp=NOW,
+        account_scope_id=client._safe_account_scope_id(),
+        publication_kind="full_refresh",
+        clear_dirty=True,
+    )
+
+    assert "N" in first.nodes_by_id
+    assert client._transition_cow_effects["N"].absent_full_refreshes == 1
+    assert client._nodes_export_dirty_ids == {"N"}
+
+
+def test_non_authoritative_absences_never_advance_create_counter(
+    tmp_path, monkeypatch
+):
+    """P2: compat-patch/checkpoint/job-basis offers cannot prove absence."""
+
+    client, _jr, _sd = _make_client(tmp_path, monkeypatch)
+    _populate(client, nodes=[s02_node("A", name="parent")])
+    client._apply_create_to_nodes_export_cache(
+        _node_model("N", name="new"), parent_id="A"
+    )
+
+    for epoch_number, publication_kind in enumerate(
+        ("compat_patch", "checkpoint", "job_basis"), start=2
+    ):
+        published = client._publish_lineage_view(
+            {"nodes": [s02_node("A", name="parent")]},
+            epoch_number=epoch_number,
+            epoch_id=str(epoch_number) * 32,
+            adopted_sequence=0,
+            snapshot_timestamp=NOW,
+            account_scope_id=client._safe_account_scope_id(),
+            publication_kind=publication_kind,
+            clear_dirty=True,
+        )
+        assert "N" in published.nodes_by_id
+        assert client._transition_cow_effects["N"].absent_full_refreshes == 0
+
+
+def test_new_local_write_resets_create_absence_evidence(tmp_path, monkeypatch):
+    """A new local write restarts the one-full-refresh race allowance."""
+
+    client, _jr, _sd = _make_client(tmp_path, monkeypatch)
+    _populate(client, nodes=[s02_node("A", name="parent")])
+    client._apply_create_to_nodes_export_cache(
+        _node_model("N", name="new"), parent_id="A"
+    )
+    client._publish_lineage_view(
+        {"nodes": [s02_node("A", name="parent")]},
+        epoch_number=2,
+        epoch_id="2" * 32,
+        adopted_sequence=0,
+        snapshot_timestamp=NOW,
+        account_scope_id=client._safe_account_scope_id(),
+        publication_kind="full_refresh",
+    )
+    assert client._transition_cow_effects["N"].absent_full_refreshes == 1
+
+    asyncio.run(client.update_cached_node_name("N", "newer-local-write"))
+    assert client._transition_cow_effects["N"].absent_full_refreshes == 0
+
+    carried = client._publish_lineage_view(
+        {"nodes": [s02_node("A", name="parent")]},
+        epoch_number=3,
+        epoch_id="3" * 32,
+        adopted_sequence=0,
+        snapshot_timestamp=NOW,
+        account_scope_id=client._safe_account_scope_id(),
+        publication_kind="full_refresh",
+    )
+    assert carried.nodes_by_id["N"]["name"] == "newer-local-write"
+    assert client._transition_cow_effects["N"].absent_full_refreshes == 1
+
+
+_CROSS_PROCESS_CREATE_HOLDER = r"""
+import asyncio, json, sys, time
+from pathlib import Path
+from pydantic import SecretStr
+
+import workflowy_mcp.carto_job_governance as gov
+import workflowy_mcp.client.api_client_core as core_module
+from workflowy_mcp.client.api_client_core import WorkFlowyClientCore
+from workflowy_mcp.models import APIConfiguration, WorkFlowyNode
+
+jobs_root, snapshot_dir, work_dir, ready_file, e2_file, first_file, e3_file, out_file = sys.argv[1:9]
+jobs_root = Path(jobs_root)
+snapshot_dir = Path(snapshot_dir)
+work_dir = Path(work_dir)
+gov.get_cartographer_jobs_dir = lambda: jobs_root
+
+def runtime_subdir(*parts):
+    if parts == ("nodes_export_cache",):
+        return snapshot_dir
+    return work_dir.joinpath(*parts)
+
+core_module.get_runtime_subdir = runtime_subdir
+client = WorkFlowyClientCore(APIConfiguration(
+    api_key=SecretStr("test-key-1234"), base_url="https://workflowy.com/api/v1"
+))
+client._apply_create_to_nodes_export_cache(
+    WorkFlowyNode(id="N", name="new"), parent_id="A"
+)
+Path(ready_file).write_text("ready", encoding="utf-8")
+
+def wait(path):
+    deadline = time.monotonic() + 60
+    while not Path(path).exists():
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"timeout waiting for {path}")
+        time.sleep(0.02)
+
+wait(e2_file)
+first = asyncio.run(client._adopt_coherence_head())
+first_state = {
+    "disposition": first.disposition,
+    "nodes": sorted(first.view.nodes_by_id),
+    "dirty": sorted(client._nodes_export_dirty_ids),
+}
+Path(first_file).write_text("ready", encoding="utf-8")
+wait(e3_file)
+second = asyncio.run(client._adopt_coherence_head())
+second_state = {
+    "disposition": second.disposition,
+    "nodes": sorted(second.view.nodes_by_id),
+    "effects": sorted(client._transition_cow_effects),
+    "dirty": sorted(client._nodes_export_dirty_ids),
+}
+Path(out_file).write_text(
+    json.dumps({"first": first_state, "second": second_state}, sort_keys=True),
+    encoding="utf-8",
+)
+"""
+
+
+_CROSS_PROCESS_DELETE = r"""
+import asyncio, json, sys
+from pathlib import Path
+from pydantic import SecretStr
+
+import workflowy_mcp.carto_job_governance as gov
+import workflowy_mcp.client.api_client_core as core_module
+from workflowy_mcp.client.api_client_core import WorkFlowyClientCore
+from workflowy_mcp.models import APIConfiguration
+
+jobs_root, snapshot_dir, work_dir, out_file = sys.argv[1:5]
+jobs_root = Path(jobs_root)
+snapshot_dir = Path(snapshot_dir)
+work_dir = Path(work_dir)
+gov.get_cartographer_jobs_dir = lambda: jobs_root
+
+def runtime_subdir(*parts):
+    if parts == ("nodes_export_cache",):
+        return snapshot_dir
+    return work_dir.joinpath(*parts)
+
+core_module.get_runtime_subdir = runtime_subdir
+client = WorkFlowyClientCore(APIConfiguration(
+    api_key=SecretStr("test-key-1234"), base_url="https://workflowy.com/api/v1"
+))
+adopted = asyncio.run(client._adopt_coherence_head())
+assert "N" in adopted.view.nodes_by_id
+client._apply_delete_to_nodes_export_cache("N")
+Path(out_file).write_text(json.dumps({
+    "nodes": sorted(client._cache_view_publisher.capture().nodes_by_id),
+    "effect_kind": client._transition_cow_effects["N"].kind,
+}, sort_keys=True), encoding="utf-8")
+"""
+
+
+@async_test
+async def test_cross_process_deleted_create_retires_after_second_full_refresh(
+    tmp_path, monkeypatch
+):
+    """Family 5 regression lock: two real MCP-process cache actors.
+
+    Process A mints a CREATE effect and crosses no boundary containing N.
+    Process B adopts E1 containing N and locally deletes it.  Full-refresh
+    offers E2/E3 both omit N: E2 carries the possible in-flight create, while
+    E3 is authoritative absence evidence and retires A's effect dirty.
+    """
+
+    probe, jobs_root, snapshot_dir = _make_client(tmp_path, monkeypatch)
+    paths = _seed_lineage(
+        probe, snapshot_dir, nodes=[s02_node("A", name="parent")]
+    )
+    ready = tmp_path / "a-ready"
+    e2_go = tmp_path / "e2-go"
+    first_ready = tmp_path / "a-first-ready"
+    e3_go = tmp_path / "e3-go"
+    a_out = tmp_path / "a-out.json"
+    a_proc = launch_subprocess(
+        _CROSS_PROCESS_CREATE_HOLDER,
+        str(jobs_root),
+        str(snapshot_dir),
+        str(tmp_path / "a-runtime"),
+        str(ready),
+        str(e2_go),
+        str(first_ready),
+        str(e3_go),
+        str(a_out),
+    )
+    try:
+        assert wait_for_file(ready, timeout=30), "process A never minted CREATE"
+
+        # E1 proves the create committed server-side, but A deliberately does
+        # not adopt it.  B does, then performs its own legacy eager delete.
+        _cut_epoch(
+            paths,
+            tmp_path,
+            [s02_node("A", name="parent"), s02_node("N", name="new", parent_id="A")],
+            new_epoch_id="1" * 32,
+            publication_kind="full_refresh",
+        )
+        b_out = tmp_path / "b-out.json"
+        b = run_subprocess(
+            _CROSS_PROCESS_DELETE,
+            str(jobs_root),
+            str(snapshot_dir),
+            str(tmp_path / "b-runtime"),
+            str(b_out),
+            timeout=60.0,
+        )
+        assert b.returncode == 0, b.stderr
+        b_state = json.loads(b_out.read_text(encoding="utf-8"))
+        assert "N" not in b_state["nodes"]
+        assert b_state["effect_kind"] == "delete"
+
+        # E2 is the first full-refresh absence.  P1 requires A to carry N.
+        _cut_epoch(
+            paths,
+            tmp_path,
+            [s02_node("A", name="parent")],
+            new_epoch_id="2" * 32,
+            publication_kind="full_refresh",
+        )
+        touch(e2_go)
+        assert wait_for_file(first_ready, timeout=30), "process A did not adopt E2"
+
+        # E3 repeats the authoritative absence.  The phantom must now retire.
+        _cut_epoch(
+            paths,
+            tmp_path,
+            [s02_node("A", name="parent")],
+            new_epoch_id="3" * 32,
+            publication_kind="full_refresh",
+        )
+        touch(e3_go)
+        stdout, stderr = a_proc.communicate(timeout=90)
+        assert a_proc.returncode == 0, (
+            f"process A failed:\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        )
+    finally:
+        if a_proc.poll() is None:
+            a_proc.kill()
+
+    state = json.loads(a_out.read_text(encoding="utf-8"))
+    assert "N" in state["first"]["nodes"]
+    assert state["first"]["dirty"] == ["N"]
+    assert "N" not in state["second"]["nodes"]
+    assert "N" not in state["second"]["effects"]
+    assert state["second"]["dirty"] == ["N"]  # one final set-valued dirty mark
 
 
 def test_failed_publication_keeps_view_effects_and_dirty_evidence(

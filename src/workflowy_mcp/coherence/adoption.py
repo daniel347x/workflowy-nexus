@@ -61,6 +61,7 @@ from .paths import (
 from .schema import CoherenceManifest, JournalTransaction, read_manifest
 from .snapshot_store import (
     MaterializedView,
+    load_manifest_base_envelope,
     materialize_current_payload,
     read_journal_records,
 )
@@ -387,6 +388,7 @@ def _publish_epoch_view(
     publisher: CacheViewPublisher,
     *,
     new_view: CacheView,
+    publication_kind: str | None,
     disposition: str,
     basis: CacheView | None,
     records_applied: int,
@@ -418,7 +420,9 @@ def _publish_epoch_view(
         effects = policy.snapshot_effects()
         if not effects:
             return new_view
-        merged = merge_offer_with_transition_effects(new_view, effects)
+        merged = merge_offer_with_transition_effects(
+            new_view, effects, publication_kind=publication_kind
+        )
 
         def _commit(_merged=merged) -> None:
             # Inside the same critical section as the swap: replace the
@@ -456,6 +460,11 @@ def _reload_from_manifest(
 
     diagnostics: list[dict[str, Any]] = list(prior_diagnostics or [])
     materialized = _materialize_reload(paths, manifest, diagnostics=diagnostics)
+    # The transition CREATE retirement discriminator is envelope provenance,
+    # not wall-clock time.  materialize_current_payload already validated this
+    # immutable manifest base; re-read its strict envelope here to thread the
+    # publication kind into the merge without widening CacheView's identity.
+    publication_kind = load_manifest_base_envelope(paths, manifest).publication_kind
     new_view = CacheView.build(
         epoch_number=manifest.epoch_number,
         epoch_id=manifest.epoch_id,
@@ -469,6 +478,7 @@ def _reload_from_manifest(
     return _publish_epoch_view(
         publisher,
         new_view=new_view,
+        publication_kind=publication_kind,
         disposition=disposition,
         basis=basis,
         records_applied=records_applied,
@@ -485,7 +495,7 @@ def _reload_from_manifest(
 #   id=coherence@adopt-manifest-head,
 #   slice_labels=ra-coherence,ra-coherence-journal,ra-workflowy-cache,nexus--architecture,core-v1-keep,
 #   kind=ast,
-#   comment=S03 journal adoption engine (§5): lock-free fast head check; slow-path snapshot capture under the coherence mutex (orphan recovery, contiguous record reads); same-epoch tail replay with rebase-on-race CAS (never discards a local patch, never regresses); epoch reload from the manifest base only; one clean-base recovery; markers publish only with a completed view; coherence mutex -> publisher mutex, replay always outside. S03-CR-02: epoch-reload/recovery publication rebases through the ONE sparse transition-effect merge when the publisher carries a policy (WO-1 cross-process overlay bypass closed; CF-S03CR-10 recovery/COW race converges).,
+#   comment=S03 journal adoption engine (§5): lock-free fast head check; slow-path snapshot capture under the coherence mutex (orphan recovery, contiguous record reads); same-epoch tail replay with rebase-on-race CAS (never discards a local patch, never regresses); epoch reload from the manifest base only; one clean-base recovery; markers publish only with a completed view; coherence mutex -> publisher mutex, replay always outside. S03-CR-02: epoch-reload/recovery publication rebases through the ONE sparse transition-effect merge when the publisher carries a policy (WO-1 cross-process overlay bypass closed; CF-S03CR-10 recovery/COW race converges). WO-S03-CLOSURE-F5-1: epoch reload threads the strict snapshot-envelope publication kind into that merge so only successive full-refresh absences can retire an orphaned CREATE effect; compat-patch/checkpoint/job-basis offers remain unconditional carries.,
 # ]
 async def adopt_manifest_head(
     *,

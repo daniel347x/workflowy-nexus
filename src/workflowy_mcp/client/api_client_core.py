@@ -493,7 +493,7 @@ class WorkFlowyClientCore:
     #   id=coherence@client-lineage-adoption,
     #   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,
     #   kind=ast,
-    #   comment=S03 client cache-view integration: _publish_lineage_view = the ONE real-adoption adapter (warm start / S02 refresh + compat-patch / job-basis / worker bootstrap) — builds a CacheView with NEW markers and publishes it regression-guarded with atomic timestamp/dirty bookkeeping; publish_local_cache_view = the §6.2 transition COW bridge for legacy eager patchers; _adopt_coherence_head = the §7.1 operation-boundary adoption adapter. S03-CR-02 (sparse repair, supersedes the 4fb06a1 ID-only overlay): a strict-newer lineage offer rebases through the ONE shared sparse merge authority (merge_offer_with_transition_effects) — per-field reflect/stale-carry/conflict-offer-wins with legacy-dirty evidence on every non-clean resolution, the surviving effect store committing atomically with the swap.,
+    #   comment=S03 client cache-view integration: _publish_lineage_view = the ONE real-adoption adapter (warm start / S02 refresh + compat-patch / job-basis / worker bootstrap) — builds a CacheView with NEW markers and publishes it regression-guarded with atomic timestamp/dirty bookkeeping; publish_local_cache_view = the §6.2 transition COW bridge for legacy eager patchers; _adopt_coherence_head = the §7.1 operation-boundary adoption adapter. S03-CR-02 (sparse repair, supersedes the 4fb06a1 ID-only overlay): a strict-newer lineage offer rebases through the ONE shared sparse merge authority (merge_offer_with_transition_effects) — per-field reflect/stale-carry/conflict-offer-wins with legacy-dirty evidence on every non-clean resolution, the surviving effect store committing atomically with the swap. WO-S03-CLOSURE-F5-1 threads snapshot publication kind into the merge: only two successive full-refresh absences retire an orphaned CREATE; compat-patch/checkpoint/job-basis offers carry it without advancing evidence.,
     # ]
     def _publish_lineage_view(
         self,
@@ -504,6 +504,7 @@ class WorkFlowyClientCore:
         adopted_sequence: int,
         snapshot_timestamp: str | None,
         account_scope_id: str | None = None,
+        publication_kind: str | None = None,
         clear_dirty: bool = False,
         discard_dirty: tuple[str, ...] = (),
     ) -> CacheView:
@@ -600,7 +601,9 @@ class WorkFlowyClientCore:
                 # (the merge's three-way discriminator + dirty evidence).
                 effects = self._transition_effect_policy.snapshot_effects()
                 if effects:
-                    merged = merge_offer_with_transition_effects(offer, effects)
+                    merged = merge_offer_with_transition_effects(
+                        offer, effects, publication_kind=publication_kind
+                    )
                     offer = merged.rebased
             effective_commit = commit
             if merged is not None:
@@ -2207,6 +2210,7 @@ class WorkFlowyClientCore:
             adopted_sequence=outcome.adopted_sequence,
             snapshot_timestamp=outcome.snapshot_timestamp or datetime.now().isoformat(),
             account_scope_id=self._safe_account_scope_id(),
+            publication_kind="compat_patch",
             discard_dirty=tuple(str(pid) for pid in details.get("patched_ids", [])),
         )
         return {
@@ -2415,6 +2419,7 @@ class WorkFlowyClientCore:
             adopted_sequence=outcome.adopted_sequence,
             snapshot_timestamp=outcome.snapshot_timestamp or datetime.now().isoformat(),
             account_scope_id=self._safe_account_scope_id(),
+            publication_kind="full_refresh",
             clear_dirty=True,
         )
         self._nodes_export_lineage_error = None

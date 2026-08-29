@@ -141,7 +141,10 @@ class TransitionEffect:
     - ``fields``: an exact causal before/after mask over the owned vocabulary.
     - ``create``: the canonical record at creation PLUS any sparse writes
       performed after creation (kept separate so an intermediate post-create
-      offer cannot retire those later writes).
+      offer cannot retire those later writes). ``absent_full_refreshes``
+      counts consecutive authoritative full-refresh offers that omit the
+      node; non-authoritative publication kinds never advance it, and any
+      new local write resets it.
     - ``delete``: root-scoped subtree absence authority.  ``subtree_root``
       distinguishes the two delete shapes: a ROOT tombstone
       (``subtree_root`` is ``None`` or the node's own id) owns absence for
@@ -158,6 +161,7 @@ class TransitionEffect:
     fields: Mapping[str, FieldWrite] = field(default_factory=dict)
     record: Mapping[str, Any] | None = None
     subtree_root: str | None = None
+    absent_full_refreshes: int = 0
 
 
 def _compose_field_write(existing: FieldWrite, new: FieldWrite) -> FieldWrite:
@@ -379,8 +383,13 @@ def compose_transition_effect(
         return new  # defensive — same-ID recreation is impossible server-side
     merged_fields = _compose_field_maps(existing.fields, new.fields)
     if existing.kind == "create":
+        # Any new local write resets absence evidence: a refresh already in
+        # flight may legitimately omit the newly written state again.
         return TransitionEffect(
-            kind="create", fields=merged_fields, record=existing.record
+            kind="create",
+            fields=merged_fields,
+            record=existing.record,
+            absent_full_refreshes=0,
         )
     return TransitionEffect(kind="fields", fields=merged_fields)
 
@@ -399,8 +408,17 @@ class TransitionMerge:
     dirty_ids: frozenset[str]
 
 
+# @beacon[
+#   id=coherence@merge-transition-effects,
+#   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,
+#   kind=ast,
+#   comment=S03 transition sparse-merge authority, including WO-S03-CLOSURE-F5-1 publication-kind evidence: an absent CREATE carries across non-authoritative offers and the first full refresh, then retires dirty on the second successive full-refresh absence; every new local write resets that evidence. Existing field authority and root-scoped DELETE semantics remain unchanged.,
+# ]
 def merge_offer_with_transition_effects(
-    offer: CacheView, effects: Mapping[str, TransitionEffect]
+    offer: CacheView,
+    effects: Mapping[str, TransitionEffect],
+    *,
+    publication_kind: str | None = None,
 ) -> TransitionMerge:
     """Rebase one strict-newer lineage offer through transition effects.
 
@@ -412,6 +430,14 @@ def merge_offer_with_transition_effects(
     naming an absent root included), while an offered-alive node whose
     offered parentage lies outside every tombstoned root's offered subtree
     is never removed — it provably escaped before the delete committed.
+
+    An absent CREATE remains carried across every non-authoritative offer
+    (``compat_patch``, ``checkpoint``, ``job_basis``, or unknown) and across
+    the first ``full_refresh`` offer, which may have been requested before
+    the create committed.  A second successive full-refresh absence is
+    authoritative server-side deletion evidence: the offer wins, the effect
+    retires, and one final dirty mark remains.  Any intervening local write
+    resets the counter during composition.
     """
 
     offered_raw_by_id: dict[str, dict[str, Any]] = {}
@@ -450,9 +476,22 @@ def merge_offer_with_transition_effects(
             continue
 
         if effect.kind == "create" and offered_c is None:
+            dirty.add(node_id)
+            if publication_kind == "full_refresh":
+                absent_full_refreshes = effect.absent_full_refreshes + 1
+                if absent_full_refreshes >= 2:
+                    # Two serialized full-refresh publications cannot both
+                    # predate this local create.  The second absence is sound
+                    # evidence that another Tier-1 actor deleted the node.
+                    continue
+                effect = TransitionEffect(
+                    kind="create",
+                    fields=effect.fields,
+                    record=effect.record,
+                    absent_full_refreshes=absent_full_refreshes,
+                )
             appends.append(_materialize_created_record(effect))
             surviving[node_id] = effect
-            dirty.add(node_id)
             continue
 
         # For an offered-present create, existence is reflected but its
@@ -582,7 +621,7 @@ def apply_transition_effects_to_nodes(
 #   id=coherence@transition-effect-policy,
 #   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,
 #   kind=ast,
-#   comment=S03 transition-effect authority (Family-5 compound + F-3 closure): one pure merge + one per-publisher policy consumed by EVERY epoch/lineage publication route, including CF-S03CR-10 recovery. Creation/existence is distinct from sparse post-create writes; repeated fields retain intermediate local values; delete authority is ROOT-SCOPED subtree absence over the OFFERED topology — escaped descendants (offered alive outside every tombstoned root) are never removed or pinned, while unknown added descendants beneath a root are removed. Non-clean resolution always leaves legacy-dirty evidence; store mutation remains atomic with the view swap.,
+#   comment=S03 transition-effect authority (Family-5 compound + F-3 + WO-S03-CLOSURE-F5-1 closure): one pure merge + one per-publisher policy consumed by EVERY epoch/lineage publication route, including CF-S03CR-10 recovery. Creation/existence is distinct from sparse post-create writes; absent creates carry across non-authoritative offers and one full-refresh race window, then retire dirty on a second successive full-refresh absence; repeated fields retain intermediate local values; delete authority is ROOT-SCOPED subtree absence over the OFFERED topology — escaped descendants (offered alive outside every tombstoned root) are never removed or pinned, while unknown added descendants beneath a root are removed. Non-clean resolution always leaves legacy-dirty evidence; store mutation remains atomic with the view swap.,
 # ]
 class TransitionEffectPolicy:
     """Per-process transition-effect store and merge-commit authority.
@@ -593,8 +632,10 @@ class TransitionEffectPolicy:
     tracked separately from later sparse writes, repeated writes retain
     intermediate predecessors, and delete authority is root-scoped subtree
     absence in the offered topology (escaped descendants are never removed
-    or pinned).  Store changes commit only under the publisher mutex with
-    the corresponding view swap.
+    or pinned).  Absent creates carry across non-authoritative publications
+    and one full-refresh race window, then retire dirty on a second successive
+    full-refresh absence.  Store changes commit only under the publisher
+    mutex with the corresponding view swap.
     """
 
     def __init__(
