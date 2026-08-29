@@ -120,8 +120,23 @@ def _seed_lineage(tmp_path: Path, monkeypatch):
     return client, paths, account, manifest, candidate, jobs_root
 
 
-def _install_launch_mocks(monkeypatch, client, account, manifest, candidate, jobs_root, tmp_path):
-    """Route the REAL server launch seam at the isolated environment."""
+def _install_launch_mocks(
+    monkeypatch,
+    client,
+    account,
+    manifest,
+    candidate,
+    jobs_root,
+    tmp_path,
+    *,
+    freshness=None,
+):
+    """Route the REAL server launch seam at the isolated environment.
+
+    ``freshness`` optionally overrides the default static snapshot
+    selection — e.g. a callback that establishes a new journal generation
+    while it executes, so a test can prove freshness precedes boundary
+    adoption by data dependency rather than fixture arrangement."""
     monkeypatch.setattr(server, "get_client", lambda: client)
     monkeypatch.setattr(server, "_governance_jobs_root", lambda: str(jobs_root))
     monkeypatch.setattr(server, "_carto_account_scope_and_env", lambda: (account, {}))
@@ -138,7 +153,7 @@ def _install_launch_mocks(monkeypatch, client, account, manifest, candidate, job
             },
         }
 
-    monkeypatch.setattr(server, "_carto_select_snapshot", _freshness)
+    monkeypatch.setattr(server, "_carto_select_snapshot", freshness or _freshness)
 
     spawned: list[dict] = []
 
@@ -240,20 +255,52 @@ async def test_prepared_callback_does_not_inherit_caller_snapshot(tmp_path, monk
 
 @async_test
 async def test_freshness_precedes_single_prepared_adoption(tmp_path, monkeypatch):
-    """W1.2: freshness publishes/adopts T2 first; the preparation boundary
-    then adopts T2 EXACTLY ONCE (no second manifest check inside the
-    callback, no adoption at all without the wrapper seam)."""
+    """W1.2 (Chain-3 Round-2 reshaped): T2 comes into existence DURING the
+    mocked freshness phase — the freshness callback itself appends the T2
+    journal record, advancing the manifest head while leaving the selected
+    base lineage unchanged.  prepared_runner enters the preparation
+    boundary only AFTER obtain_freshness(), so the callback can observe T2
+    exclusively when boundary adoption follows freshness; a boundary
+    entered before freshness would pin the T1 head (seq 0) and could never
+    see T2 (the data dependency is the ordering proof).  The boundary must
+    adopt EXACTLY ONCE, pin T2 (seq 1) for the complete callback, and a T3
+    record appended after boundary entry must stay invisible."""
     client, paths, account, manifest, candidate, jobs_root = _seed_lineage(tmp_path, monkeypatch)
-    _install_launch_mocks(monkeypatch, client, account, manifest, candidate, jobs_root, tmp_path)
     counter = _count_adoptions(monkeypatch, client)
     probes: dict = {}
 
-    # T2 lands before the launch; the prepared boundary must replay it.
-    append_journal_transaction(
-        paths,
-        operation_kind="test",
-        effects=[SemanticEffect.node_create(s02_node("T2", name="t-two"))],
-        producer=_producer(),
+    def _append(node_id: str, name: str) -> None:
+        append_journal_transaction(
+            paths,
+            operation_kind="test",
+            effects=[SemanticEffect.node_create(s02_node(node_id, name=name))],
+            producer=_producer(),
+        )
+
+    async def _freshness_establishes_t2(*, reason: str, source: str):
+        # T2 does not exist before this callback runs: freshness is what
+        # brings T2 into existence (manifest head T1 -> T2).
+        _append("T2", "t-two")
+        return {
+            "snapshot_path": str(candidate),
+            "freshness_disposition": "performed",
+            "snapshot_lineage": {
+                "account_scope_id": account,
+                "epoch_number": manifest.epoch_number,
+                "epoch_id": manifest.epoch_id,
+                "incorporated_through_seq": 0,
+            },
+        }
+
+    _install_launch_mocks(
+        monkeypatch,
+        client,
+        account,
+        manifest,
+        candidate,
+        jobs_root,
+        tmp_path,
+        freshness=_freshness_establishes_t2,
     )
 
     async def prepare(payload, selection):
@@ -263,14 +310,20 @@ async def test_freshness_precedes_single_prepared_adoption(tmp_path, monkeypatch
         # Nested helpers reuse the SAME snapshot (no duplicate adoption).
         async with cache_operation_boundary(client, "nested-helper") as nested:
             probes["nested_same"] = nested is snap
+        # T3 appended AFTER boundary entry stays invisible (one generation
+        # end-to-end) even though the manifest head has since advanced.
+        _append("T3", "t-three")
+        later = current_operation_cache()
+        probes["t3_invisible"] = later.view is snap.view and "T3" not in later.nodes_by_id
         return {"success": True, "operation": "probe"}
 
     before = counter["count"]
     await _launch_and_drain(prepare, tmp_path)
     assert counter["count"] - before == 1  # exactly one adoption inside the prepared task
-    assert probes["seq"] == 1
+    assert probes["seq"] == 1  # T2 — observable only because freshness ran first
     assert probes["has_t2"] is True
     assert probes["nested_same"] is True  # W1.7: no duplicate adoption in nested helpers
+    assert probes["t3_invisible"] is True
     assert current_operation_cache(required=False) is None
 
 
@@ -399,11 +452,29 @@ def test_all_three_prepared_callbacks_route_through_the_wrapped_seam() -> None:
 async def test_prepared_success_resets_and_leaves_claim_for_worker(tmp_path, monkeypatch):
     """W1.6a: success — the prepared task spawns the worker, leaves the
     claim live (the spawned worker owns it; NO finalization on this path),
-    and resets the preparation context (no ContextVar residue anywhere)."""
+    and resets the preparation context.  Chain-3 Round-2 (W2): the reset
+    is proven AT THE EXECUTION SITE — the worker-spawn seam is intercepted
+    inside the isolated prepared task (after the preparation wrapper and
+    its boundary have exited) and observes no active operation snapshot;
+    the originating task is independently verified empty afterwards."""
     client, paths, account, manifest, candidate, jobs_root = _seed_lineage(tmp_path, monkeypatch)
     spawned = _install_launch_mocks(
         monkeypatch, client, account, manifest, candidate, jobs_root, tmp_path
     )
+    # Chain-3 Round-2 (W2): observe the operation context at the
+    # worker-spawn seam — awaited by prepared_runner INSIDE the isolated
+    # prepared task AFTER the preparation wrapper (and its boundary) has
+    # exited — rather than only from this originating task.
+    origin_task = asyncio.current_task()
+    observed: dict = {}
+    installed_spawn = gov._spawn_governed_worker  # the recording double above
+
+    async def _spawn_observed(**kwargs):
+        observed["ctx"] = current_operation_cache(required=False)
+        observed["task"] = asyncio.current_task()
+        return await installed_spawn(**kwargs)
+
+    monkeypatch.setattr(gov, "_spawn_governed_worker", _spawn_observed)
 
     async def prepare(payload, selection):
         assert current_operation_cache(required=False) is not None
@@ -411,6 +482,9 @@ async def test_prepared_success_resets_and_leaves_claim_for_worker(tmp_path, mon
 
     await _launch_and_drain(prepare, tmp_path)
     assert spawned, "the prepared task must proceed to the worker spawn"
+    assert observed.get("task") is not None  # the spawn seam was reached
+    assert observed["task"] is not origin_task  # observed inside the prepared task
+    assert observed["ctx"] is None  # wrapper reset proven at its execution site
     assert current_operation_cache(required=False) is None
     # Success leaves the claim for the spawned worker (existing behavior).
     paths_gov = gov.governance_paths(jobs_root)
@@ -425,11 +499,27 @@ async def test_prepared_success_resets_and_leaves_claim_for_worker(tmp_path, mon
 async def test_prepared_exception_resets_and_finalizes_failed(tmp_path, monkeypatch):
     """W1.6b: an ordinary exception — the job is recorded failed and the
     claim finalized (existing behavior), with the preparation context
-    reset."""
+    reset.  Chain-3 Round-2 (W2): the reset is proven from within the
+    prepared task itself by intercepting the async finalize seam reached
+    by prepared_runner after the wrapped preparation raised (no active
+    operation snapshot observed there after wrapper exit)."""
     client, paths, account, manifest, candidate, jobs_root = _seed_lineage(tmp_path, monkeypatch)
     spawned = _install_launch_mocks(
         monkeypatch, client, account, manifest, candidate, jobs_root, tmp_path
     )
+    # Chain-3 Round-2 (W2): intercept the async finalize seam reached by
+    # prepared_runner after the wrapped preparation raises — INSIDE the
+    # isolated prepared task — and observe the operation context there.
+    origin_task = asyncio.current_task()
+    observed: dict = {}
+    real_finalize = gov.finalize_claim_async
+
+    async def _finalize_observed(claim_id, finalize_jobs_root):
+        observed["ctx"] = current_operation_cache(required=False)
+        observed["task"] = asyncio.current_task()
+        return await real_finalize(claim_id, finalize_jobs_root)
+
+    monkeypatch.setattr(gov, "finalize_claim_async", _finalize_observed)
 
     async def prepare(payload, selection):
         assert current_operation_cache(required=False) is not None
@@ -437,6 +527,9 @@ async def test_prepared_exception_resets_and_finalizes_failed(tmp_path, monkeypa
 
     result, job_id = await _launch_and_drain(prepare, tmp_path)
     assert spawned == []  # never reached the spawn step
+    assert observed.get("task") is not None  # the finalize seam was reached
+    assert observed["task"] is not origin_task  # observed inside the prepared task
+    assert observed["ctx"] is None  # wrapper reset proven at its execution site
     job = json.loads(Path(result["job_file"]).read_text(encoding="utf-8"))
     assert job["status"] == "failed"
     assert "preparation exploded" in str(job.get("error", ""))
@@ -453,11 +546,28 @@ async def test_prepared_exception_resets_and_finalizes_failed(tmp_path, monkeypa
 @async_test
 async def test_prepared_cancellation_resets_and_finalizes_cancelled(tmp_path, monkeypatch):
     """W1.6c: asyncio.CancelledError — the job is finalized through the
-    existing cancellation path (status cancelled, claim released), with the
-    preparation context reset."""
+    existing cancellation path (status cancelled, claim released), with
+    the preparation context reset.  Chain-3 Round-2 (W2): the reset is
+    proven from within the prepared task itself by intercepting the async
+    cancellation-finalize seam after wrapper exit."""
     client, paths, account, manifest, candidate, jobs_root = _seed_lineage(tmp_path, monkeypatch)
     spawned = _install_launch_mocks(
         monkeypatch, client, account, manifest, candidate, jobs_root, tmp_path
+    )
+    # Chain-3 Round-2 (W2): intercept the async cancellation-finalize seam
+    # reached after the wrapped callback raises CancelledError — INSIDE
+    # the isolated prepared task — and observe the operation context there.
+    origin_task = asyncio.current_task()
+    observed: dict = {}
+    real_finalize_cancelled = gov.finalize_cancelled_job_claim_async
+
+    async def _finalize_cancelled_observed(job_file, claim_id, **kwargs):
+        observed["ctx"] = current_operation_cache(required=False)
+        observed["task"] = asyncio.current_task()
+        return await real_finalize_cancelled(job_file, claim_id, **kwargs)
+
+    monkeypatch.setattr(
+        gov, "finalize_cancelled_job_claim_async", _finalize_cancelled_observed
     )
 
     async def prepare(payload, selection):
@@ -471,6 +581,9 @@ async def test_prepared_cancellation_resets_and_finalizes_cancelled(tmp_path, mo
 
     result, job_id = await _launch_and_drain(prepare, tmp_path)
     assert spawned == []
+    assert observed.get("task") is not None  # the cancellation-finalize seam was reached
+    assert observed["task"] is not origin_task  # observed inside the prepared task
+    assert observed["ctx"] is None  # wrapper reset proven at its execution site
     job = json.loads(Path(result["job_file"]).read_text(encoding="utf-8"))
     assert job["status"] == "cancelled"
     paths_gov = gov.governance_paths(jobs_root)
