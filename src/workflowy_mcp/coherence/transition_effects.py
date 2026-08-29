@@ -212,9 +212,14 @@ def _local_delete_effects(
     A removed node whose local BEFORE-parent was not itself removed in the
     same derivation becomes a ROOT tombstone; every other removed node
     becomes a descendant marker pointing at the root whose before-topology
-    subtree covers it.  A removed cycle with no such root (every member's
-    parent also removed) falls back to per-member root tombstones so the
-    delete never silently loses authority.
+    subtree covers it.  For a removed cycle with no such root (every
+    member's parent also removed), the FIRST uncovered member (before-list
+    order) becomes the component's root tombstone and claims its removed-
+    descendant chain, so the LATER ring members become descendant markers
+    naming that root — the delete never silently loses authority, and the
+    fallback deliberately grants root authority to exactly ONE member per
+    ring component (never per-member self-roots, which would let a ring
+    member's independent tombstone remove an offered-alive escapee).
     """
 
     removed = [str(node_id) for node_id in removed_ids]
@@ -249,7 +254,9 @@ def _local_delete_effects(
 
     for root in roots:
         _claim(root)
-    for node_id in removed:  # cycle fallback: uncovered members self-root
+    for node_id in removed:
+        # Cycle fallback: the FIRST uncovered member roots its whole ring
+        # component (the _claim sweep marks the rest as its descendants).
         if node_id not in owner_by_id:
             _claim(node_id)
 

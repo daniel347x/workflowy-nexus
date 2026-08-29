@@ -885,6 +885,56 @@ def test_escaped_descendant_with_added_unknown_descendant(tmp_path, monkeypatch)
     assert "C" not in client._nodes_export_dirty_ids  # escaped C untouched
 
 
+def test_removed_cycle_fallback_roots_component_once():
+    """F-3 record-fidelity lock: a removed 2-ring {X↔Y} with no qualifying
+    root yields exactly ONE root tombstone (the FIRST uncovered member in
+    before-list order) plus ONE descendant marker naming it — never
+    per-member self-roots.  Merging against an offer where the OTHER ring
+    member is offered-alive OUTSIDE the root's offered subtree proves it
+    survives and nothing pins.  This test FAILS if the fallback is changed
+    to per-member self-root tombstones (Y would then carry its own absence
+    authority: removed from the offer, pinned in the surviving store)."""
+
+    from workflowy_mcp.coherence.cache_view import CacheView
+    from workflowy_mcp.coherence.transition_effects import (
+        derive_transition_effects,
+        merge_offer_with_transition_effects,
+    )
+
+    before = [
+        s02_node("A", name="alpha"),
+        s02_node("X", name="ring-x", parent_id="Y"),  # first ring member
+        s02_node("Y", name="ring-y", parent_id="X"),  # second ring member
+    ]
+    after = [s02_node("A", name="alpha")]  # both ring members locally removed
+
+    effects = derive_transition_effects(before, after)
+    assert set(effects) == {"X", "Y"}
+    root_ids = {nid for nid, e in effects.items() if e.subtree_root in (None, nid)}
+    assert root_ids == {"X"}  # exactly one root: the FIRST uncovered member
+    assert effects["Y"].kind == "delete"
+    assert effects["Y"].subtree_root == "X"  # descendant marker naming the root
+
+    # Offer: Y escaped alive under A, OUTSIDE X's offered subtree; X absent.
+    offer = CacheView.build(
+        epoch_number=2,
+        epoch_id="f" * 32,
+        adopted_sequence=0,
+        nodes_export={
+            "nodes": [
+                s02_node("A", name="alpha"),
+                s02_node("Y", name="ring-y", parent_id="A"),  # offered-alive escapee
+            ]
+        },
+        account_scope_id=None,
+    )
+    merged = merge_offer_with_transition_effects(offer, effects)
+    assert "Y" in merged.rebased.nodes_by_id  # the escapee survives
+    assert merged.rebased.nodes_by_id["Y"]["parent_id"] == "A"
+    assert dict(merged.surviving_effects) == {}  # nothing pins (root retired too)
+    assert merged.dirty_ids == frozenset()
+
+
 def test_failed_publication_keeps_view_effects_and_dirty_evidence(
     tmp_path, monkeypatch
 ):
