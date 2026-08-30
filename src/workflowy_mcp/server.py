@@ -9060,7 +9060,7 @@ _LEGACY_CACHE_FREE_TOOLS = frozenset(
 
 
 # @beacon[
-#   id=coherence@legacy-tool-boundary,
+#   id=coherence@legacy-tool-boundary-refusal,
 #   slice_labels=nexus--mcp-api,nexus--architecture,ra-coherence,ra-workflowy-cache,core-v1-keep,
 #   kind=ast,
 #   comment=S03-CR-03 legacy-profile boundary migration: the selectable 'legacy' MCP profile is a first-class migrated surface — every cache-backed legacy tool is wrapped in ONE journal-adoption cache_operation_boundary at FastMCP registration (never a boundaryless loud failure, never a fail-soft cache-less render); cache-free legacy tools (system.* and slice-group CRUD equivalents per LEGACY_TOOL_MAPPING) keep zero-coherence-work contracts. Profile-inactive behavior is the unchanged identity decorator.
@@ -9134,7 +9134,7 @@ def _legacy_admission_spec(tool_name: str, call_kwargs: dict) -> Any:
 
 
 # @beacon[
-#   id=coherence@legacy-tool-boundary,
+#   id=coherence@legacy-tool-boundary-wrapper,
 #   slice_labels=nexus--mcp-api,nexus--architecture,ra-coherence,ra-workflowy-cache,core-v1-keep,
 #   kind=ast,
 #   comment=S03-CR-03 legacy-profile boundary migration: the selectable 'legacy' MCP profile is a first-class migrated surface — every cache-backed legacy tool is wrapped in ONE journal-adoption cache_operation_boundary at FastMCP registration (never a boundaryless loud failure, never a fail-soft cache-less render); cache-free legacy tools (system.* and slice-group CRUD equivalents per LEGACY_TOOL_MAPPING) keep zero-coherence-work contracts. Profile-inactive behavior is the unchanged identity decorator. S04: the same shared hard-stop admission gate and read advisory apply here too (resolved mode-aware through LEGACY_TOOL_MAPPING), with the legacy typed failure shape for refusals.,
