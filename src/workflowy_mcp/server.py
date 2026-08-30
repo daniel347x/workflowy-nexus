@@ -9065,20 +9065,136 @@ _LEGACY_CACHE_FREE_TOOLS = frozenset(
 #   kind=ast,
 #   comment=S03-CR-03 legacy-profile boundary migration: the selectable 'legacy' MCP profile is a first-class migrated surface — every cache-backed legacy tool is wrapped in ONE journal-adoption cache_operation_boundary at FastMCP registration (never a boundaryless loud failure, never a fail-soft cache-less render); cache-free legacy tools (system.* and slice-group CRUD equivalents per LEGACY_TOOL_MAPPING) keep zero-coherence-work contracts. Profile-inactive behavior is the unchanged identity decorator.
 # ]
+def _legacy_coherence_refusal(exc: Any) -> dict:
+    """S04 §7.1: the legacy-profile typed failure shape for a hard-barrier
+    refusal — equivalent fields, never a generic ``operation_failed``."""
+
+    return {
+        "success": False,
+        "error_code": "coherence_barrier_active",
+        "error": str(exc),
+        "extra": exc.refusal_extra(),
+    }
+
+
+_LEGACY_CANONICAL_LOOKUP: dict[str, str] | None = None
+
+
+def _legacy_canonical_operations() -> dict[str, str]:
+    """legacy tool name -> consolidated canonical operation (lazy, cached)."""
+
+    global _LEGACY_CANONICAL_LOOKUP
+    if _LEGACY_CANONICAL_LOOKUP is None:
+        from .legacy_tool_mapping import LEGACY_TOOL_MAPPING
+
+        _LEGACY_CANONICAL_LOOKUP = {
+            str(getattr(entry, "legacy_tool", "")): str(getattr(entry, "canonical", ""))
+            for entry in LEGACY_TOOL_MAPPING
+            if getattr(entry, "canonical", None)
+        }
+    return _LEGACY_CANONICAL_LOOKUP
+
+
+_LEGACY_LIGHTNING_ROUTE_CANONICAL = {
+    "gather": "lightning_rod.gather",
+    "render_tags": "lightning_rod.render_tags",
+    "render_search": "lightning_rod.render_search",
+    "render_symbols": "lightning_rod.render_symbols",
+    "ensure_beacons": "beacon.tags.ensure",
+    "remove_beacon_tags": "beacon.tags.remove",
+    "mutate_node_tags": "tag.batch",
+}
+
+
+def _legacy_admission_spec(tool_name: str, call_kwargs: dict) -> Any:
+    """Resolve the consolidated OperationSpec a legacy CALL routes to
+    (mode-aware for the split-by-mode legacy lightning_rod tool)."""
+
+    if tool_name == "lightning_rod":
+        canonical = _LEGACY_LIGHTNING_ROUTE_CANONICAL.get(
+            str(call_kwargs.get("mode") or "").strip()
+        )
+    else:
+        canonical = _legacy_canonical_operations().get(tool_name)
+    if not canonical:
+        return None
+    registries = {
+        "node": NODE_REGISTRY,
+        "tag": TAG_REGISTRY,
+        "anchor": ANCHOR_REGISTRY,
+        "slice_group": SLICE_GROUP_REGISTRY,
+        "beacon": BEACON_REGISTRY,
+        "system": SYSTEM_REGISTRY,
+        "glimpse": GLIMPSE_REGISTRY,
+        "lightning_rod": LIGHTNING_ROD_REGISTRY,
+    }
+    family, _, verb = canonical.partition(".")
+    registry = registries.get(family)
+    return registry.resolve(verb) if registry is not None else None
+
+
+# @beacon[
+#   id=coherence@legacy-tool-boundary,
+#   slice_labels=nexus--mcp-api,nexus--architecture,ra-coherence,ra-workflowy-cache,core-v1-keep,
+#   kind=ast,
+#   comment=S03-CR-03 legacy-profile boundary migration: the selectable 'legacy' MCP profile is a first-class migrated surface — every cache-backed legacy tool is wrapped in ONE journal-adoption cache_operation_boundary at FastMCP registration (never a boundaryless loud failure, never a fail-soft cache-less render); cache-free legacy tools (system.* and slice-group CRUD equivalents per LEGACY_TOOL_MAPPING) keep zero-coherence-work contracts. Profile-inactive behavior is the unchanged identity decorator. S04: the same shared hard-stop admission gate and read advisory apply here too (resolved mode-aware through LEGACY_TOOL_MAPPING), with the legacy typed failure shape for refusals.,
+# ]
 def _wrap_legacy_cache_operation_boundary(func: Any, tool_name: str) -> Any:
-    """Wrap one cache-backed legacy tool in the S03 §7.1 operation boundary."""
+    """Wrap one cache-backed legacy tool in the S03 §7.1 operation boundary.
+
+    S04: the wrap also runs the shared hard-stop admission gate for
+    refuse-class legacy calls (mode-aware for the split-by-mode legacy
+    lightning_rod), converts typed coherence refusals into the legacy typed
+    failure shape, and applies the standardized read advisory to
+    cache-backed read-safe results (idempotent with the internal render
+    seams the underlying impls already pass through).
+    """
 
     import functools
 
     @functools.wraps(func)
     async def _inner(*args, **kwargs):  # type: ignore[no-untyped-def]
-        async with _mcp_operation_boundary(f"legacy:{tool_name}"):
-            import inspect
+        import inspect
 
-            result = func(*args, **kwargs)
-            if inspect.isawaitable(result):
-                result = await result
-            return result
+        from .coherence.admission import (
+            ADMISSION_CLASS_REFUSE_HARD_DIRT,
+            mutation_admission_class,
+            require_coherence_mutation_admission,
+        )
+        from .coherence.errors import CoherenceBarrierActiveError
+        from .coherence.read_advisory import apply_coherence_read_advisory
+
+        spec = _legacy_admission_spec(tool_name, kwargs)
+        if (
+            spec is not None
+            and mutation_admission_class(
+                spec.canonical_name, spec.side_effects, spec.cache_backed
+            )
+            == ADMISSION_CLASS_REFUSE_HARD_DIRT
+        ):
+            try:
+                await require_coherence_mutation_admission(
+                    _admission_coherence_paths, operation=f"legacy:{tool_name}"
+                )
+            except CoherenceBarrierActiveError as exc:
+                return _legacy_coherence_refusal(exc)
+        try:
+            async with _mcp_operation_boundary(f"legacy:{tool_name}"):
+                result = func(*args, **kwargs)
+                if inspect.isawaitable(result):
+                    result = await result
+        except CoherenceBarrierActiveError as exc:
+            return _legacy_coherence_refusal(exc)
+        if (
+            spec is not None
+            and spec.cache_backed
+            and not (
+                set(spec.side_effects)
+                - {"pure_read", "render", "modal_push", "artifact_write"}
+            )
+        ):
+            result = apply_coherence_read_advisory(result)
+        return result
 
     return _inner
 
@@ -9183,6 +9299,15 @@ async def _start_background_job(
             from .coherence.operation_cache import cache_operation_boundary
 
             async with cache_operation_boundary(get_client(), f"job:{kind}"):
+                # S04 §7.2/§8.3: async recheck inside the independently
+                # dispatched operation — a barrier raised after queueing
+                # terminates the job with zero mutations (never merely
+                # because the request was clean when queued).
+                from .coherence.admission import require_coherence_mutation_admission
+
+                await require_coherence_mutation_admission(
+                    _admission_coherence_paths, operation=f"job:{kind}"
+                )
                 result = await coro_factory(job_id)
             _jobs[job_id]["result"] = result
             _jobs[job_id]["status"] = "completed" if result.get("success", True) else "failed"
@@ -9601,6 +9726,55 @@ def _carto_footprint_from_selection(
 
 
 # @beacon[
+#   id=carto-governance@coherence-launch-gate,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-coherence,core-v1-keep,
+#   kind=ast,
+#   comment=S04 §7.2 hard-stop admission for CARTO launches: every CARTO job family may mutate Workflowy, so all three server-side launch seams (detached refresh, markdown generate, in-process bulk apply) plus the phase-8 continuation refuse under the hard barrier BEFORE any job artifact, admission, or freshness work — the refusal uses the established error_kind idiom so every F12/WS/MCP ingress echoes it unchanged.,
+# ]
+def _carto_coherence_launch_refusal(exc: Any) -> dict:
+    """The established CARTO launch-refusal shape for a hard-barrier stop."""
+
+    return {
+        "success": False,
+        "error_kind": "coherence_barrier_active",
+        "error": str(exc),
+        "coherence_admission": exc.refusal_extra(),
+    }
+
+
+def _admission_coherence_paths():
+    """Lazy CoherencePaths resolution for the S04 admission gates.
+
+    Passed BY REFERENCE to the shared gates, which invoke it only when they
+    actually run — never merely because a call site was reached (a stubbed
+    gate in a test harness then never touches client configuration).
+    """
+
+    _client = get_client()
+    return _client._coherence_paths()
+
+
+async def _require_carto_launch_admission(operation: str) -> dict | None:
+    """S04 §7.2: hard-stop admission for CARTO launches (may mutate Workflowy).
+
+    Returns None to proceed, or the established refusal dict
+    (``error_kind`` idiom).  Runs before job creation, admission, governor
+    acquisition, freshness, or any Workflowy send.
+    """
+
+    from .coherence.admission import require_coherence_mutation_admission
+    from .coherence.errors import CoherenceBarrierActiveError
+
+    try:
+        await require_coherence_mutation_admission(
+            _admission_coherence_paths, operation=operation
+        )
+    except CoherenceBarrierActiveError as exc:
+        return _carto_coherence_launch_refusal(exc)
+    return None
+
+
+# @beacon[
 #   id=carto-governance@server-refresh-wrapper,
 #   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-workflowy-cache,f9-f12-handlers,core-v1-keep,
 #   kind=ast,
@@ -9623,6 +9797,12 @@ async def _start_carto_refresh_job(
     freshness_disposition: str | None = None,
 ) -> dict:
     """Compatibility wrapper preserving the historical launch result shape."""
+    # S04 §7.2: hard-stop admission BEFORE any job artifact/freshness work.
+    _coherence_refusal = await _require_carto_launch_admission(
+        f"carto.refresh_launch:{mode}"
+    )
+    if _coherence_refusal is not None:
+        return _coherence_refusal
     if mode not in {"file", "folder"}:
         return {"success": False, "error": f"Invalid mode {mode!r}; expected 'file' or 'folder'."}
     extra = dict(extra_job_fields or {})
@@ -9729,6 +9909,12 @@ async def _start_carto_markdown_generate_job(
     """Admit a whole-life MARKDOWN_GENERATE path claim and detach its worker."""
     from uuid import uuid4
 
+    # S04 §7.2: hard-stop admission BEFORE any job artifact/admission work.
+    _coherence_refusal = await _require_carto_launch_admission(
+        "carto.markdown_generate_launch"
+    )
+    if _coherence_refusal is not None:
+        return _coherence_refusal
     try:
         account_scope_id, env = _carto_account_scope_and_env()
         dedupe_key = derive_dedupe_key(
@@ -11178,6 +11364,12 @@ async def _start_carto_bulk_visible_apply_job(
     """L10: admit an in-process BULK_APPLY region claim before scheduling."""
     from uuid import uuid4
 
+    # S04 §7.2: hard-stop admission BEFORE any job artifact/admission work.
+    _coherence_refusal = await _require_carto_launch_admission(
+        f"carto.bulk_apply_launch:{mode}"
+    )
+    if _coherence_refusal is not None:
+        return _coherence_refusal
     if mode not in {"file", "folder"}:
         return {"success": False, "error": f"Invalid bulk-apply root kind: {mode!r}"}
     root_node = _build_bulk_visible_root_from_payload({"visible_tree": visible_tree_payload})
@@ -11297,6 +11489,15 @@ async def _start_carto_bulk_visible_apply_job(
                     async with cache_operation_boundary(
                         get_client(), f"carto-bulk-apply:{job_id}"
                     ):
+                        # S04 §7.2/§8.3: async recheck inside the dispatched
+                        # job — a barrier raised after admission terminates
+                        # the job with zero mutations.
+                        from .coherence.admission import require_coherence_mutation_admission
+
+                        await require_coherence_mutation_admission(
+                            _admission_coherence_paths,
+                            operation=f"carto-bulk-apply:{job_id}",
+                        )
                         await _run_carto_bulk_visible_apply_job(str(job_file), root_node, mode)
                 if job_cancel():
                     await finalize_cancelled_job_claim_async(
@@ -14058,6 +14259,9 @@ async def system(verb: str, params: dict | str | None = None):  # type: ignore[n
         params,
         error_logger=log_event,
         operation_boundary=_mcp_operation_boundary,
+        mutation_admission=_mcp_mutation_admission,
+        exception_mapper=_mcp_exception_mapper,
+        result_finalizer=_mcp_operation_result_finalizer,
     )
 
 
@@ -14488,7 +14692,10 @@ def render_stage2_filter_sort(
             empty_payload["preview_tree"] = []
         # Emit rows [] explicitly so the client clears the top-half list.
         empty_payload["rows"] = []
-        return empty_payload
+        # S04 §7.5: an empty window is still a cache-backed read result.
+        from .coherence.read_advisory import apply_coherence_read_advisory
+
+        return apply_coherence_read_advisory(empty_payload)
 
     # Render through the same composer / preview-tree renderer the live-DOM
     # GLIMPSE uses. headings_only is honored in both modes (drops note bodies
@@ -14709,6 +14916,17 @@ def render_stage2_filter_sort(
             render_policy=_mrd_full.policy_by_occurrence,
         )
 
+    # S04 §7.5: the standardized hard-barrier advisory is applied to the
+    # composed preview BEFORE agent shaping, modal delivery, or file
+    # writing — one authority, idempotent, byte-identical when clean.
+    from .coherence.read_advisory import (
+        apply_coherence_advisory_to_text,
+        apply_coherence_read_advisory,
+    )
+
+    if isinstance(preview_markdown, str):
+        preview_markdown = apply_coherence_advisory_to_text(preview_markdown)
+
     # Optional disk write, mirroring the DOM GLIMPSE output_file contract for
     # the markdown case (single compact .md). Full-mode disk export of a cache
     # subtree is out of scope here (callers guard it loudly); we still return
@@ -14732,7 +14950,8 @@ def render_stage2_filter_sort(
         written.update(source_meta)
         if _since_applied is not None:
             written["since_applied"] = _since_applied
-        return written
+        # S04 §7.5: the returned file summary carries the structured advisory.
+        return apply_coherence_read_advisory(written)
 
     payload: dict[str, Any] = {
         "success": True,
@@ -14761,7 +14980,9 @@ def render_stage2_filter_sort(
         payload["rows"] = _out_rows
     except Exception:
         payload["rows"] = []
-    return payload
+    # S04 §7.5: structured advisory on the internal render dictionary
+    # (preview already prefixed above; idempotent).
+    return apply_coherence_read_advisory(payload)
 
 
 # @beacon[
@@ -15725,7 +15946,11 @@ async def _lightning_rod_render_symbols(
         written.update(source_meta)
         if result.get("since_applied") is not None:
             written["since_applied"] = result["since_applied"]
-        return written
+        # S04 §7.5: the returned file summary carries the structured advisory
+        # (the preview itself was already advised inside the shared tail).
+        from .coherence.read_advisory import apply_coherence_read_advisory
+
+        return apply_coherence_read_advisory(written)
 
     return result
 
@@ -16597,6 +16822,27 @@ async def _handle_mutate_node_tags(data: dict[str, Any], websocket) -> None:
         )
         return
 
+    # S04 §7.2: hard-stop admission — refuse BEFORE any plan/mutation work
+    # (browser WS ingresses converge on the same orchestrators as the MCP
+    # fronts; the gate attaches at this shared seam, A4).
+    from .coherence.admission import require_coherence_mutation_admission
+    from .coherence.errors import CoherenceBarrierActiveError
+
+    try:
+        await require_coherence_mutation_admission(
+            _admission_coherence_paths, operation="ws:mutate_node_tags"
+        )
+    except CoherenceBarrierActiveError as exc:
+        await _reply(
+            {
+                "success": False,
+                "error": str(exc),
+                "error_code": "coherence_barrier_active",
+                "coherence_admission": exc.refusal_extra(),
+            }
+        )
+        return
+
     try:
         spec, _wire_err = WorkflowyTagMutationSpec.from_wire(data)
         if _wire_err:
@@ -17297,6 +17543,27 @@ async def _handle_merge_slice_groups(data: dict[str, Any], websocket) -> None:
         )
         return
 
+    # S04 §7.2: hard-stop admission — refuse BEFORE any plan/mutation work
+    # (the merge.persist cache-compiled plan and its Q4 commit both derive
+    # from the cache; the gate attaches at this shared WS seam, A4).
+    from .coherence.admission import require_coherence_mutation_admission
+    from .coherence.errors import CoherenceBarrierActiveError
+
+    try:
+        await require_coherence_mutation_admission(
+            _admission_coherence_paths, operation="ws:merge_slice_groups"
+        )
+    except CoherenceBarrierActiveError as exc:
+        await _reply(
+            {
+                "success": False,
+                "error": str(exc),
+                "error_code": "coherence_barrier_active",
+                "coherence_admission": exc.refusal_extra(),
+            }
+        )
+        return
+
     try:
         spec, _wire_err = MergeSliceGroupsSpec.from_wire(data)
         if _wire_err:
@@ -17681,7 +17948,7 @@ async def _lightning_rod_from_cache(
         # "one rendered string" slot every other mode fills, just from the tag
         # serializer. The modal gather path calls the SAME render_tags_outline()
         # so the two surfaces cannot drift.
-        return {
+        result = {
             "success": True,
             "_source": "lightning_rod_gather",
             "root_uuid": resolved,
@@ -17707,6 +17974,11 @@ async def _lightning_rod_from_cache(
                 ).with_overrides(root_uuid=resolved),
             ),
         }
+        # S04 §7.5: the gather raw-text outline carries the standardized
+        # advisory (preview_text prefix + structured field; idempotent).
+        from .coherence.read_advisory import apply_coherence_read_advisory
+
+        return apply_coherence_read_advisory(result)
 
     # ---- Build the SELECTION predicate for the two render modes -----------
     # selection_kind is used for the `_source` suffix; _compose_render_scope
@@ -20339,7 +20611,10 @@ async def _glimpse_dispatch_dom_capture(
             empty_payload["preview_markdown"] = ""
         else:
             empty_payload["preview_tree"] = []
-        return empty_payload
+        # S04 §7.5: an empty window is still a cache-backed read result.
+        from .coherence.read_advisory import apply_coherence_read_advisory
+
+        return apply_coherence_read_advisory(empty_payload)
 
     # Render through the same composer / serializer as the cache tail. Both
     # branches consume the one materialized document (_mrd_dc): notes are
@@ -20379,6 +20654,16 @@ async def _glimpse_dispatch_dom_capture(
             render_policy=_mrd_dc.policy_by_occurrence,
         )
 
+    # S04 §7.5: advisory applied BEFORE agent shaping, modal delivery, or
+    # file writing (idempotent; byte-identical when clean).
+    from .coherence.read_advisory import (
+        apply_coherence_advisory_to_text,
+        apply_coherence_read_advisory,
+    )
+
+    if isinstance(preview_markdown, str):
+        preview_markdown = apply_coherence_advisory_to_text(preview_markdown)
+
     # ---- Optional single compact .md disk write (markdown mode only) -------
     if output_file is not None and as_markdown and isinstance(preview_markdown, str):
         try:
@@ -20399,7 +20684,8 @@ async def _glimpse_dispatch_dom_capture(
         written.update(source_meta)
         if _since_applied is not None:
             written["since_applied"] = _since_applied
-        return written
+        # S04 §7.5: the returned file summary carries the structured advisory.
+        return apply_coherence_read_advisory(written)
 
     payload: dict = {"success": True, "node_count": node_count, "depth": depth}
     payload.update(source_meta)
@@ -20423,7 +20709,9 @@ async def _glimpse_dispatch_dom_capture(
         payload["rows"] = _out_rows
     except Exception:
         payload["rows"] = []
-    return payload
+    # S04 §7.5: structured advisory on the internal render dictionary
+    # (preview already prefixed above; idempotent).
+    return apply_coherence_read_advisory(payload)
 
 
 # @beacon[
@@ -24010,7 +24298,17 @@ def build_node_registry() -> OperationRegistry:
                 "required": ["node_handle"],
                 "additionalProperties": False,
             },
-            returns={"description": "Raw document text by default; structured node when requested."},
+            returns={
+                "description": (
+                    "Raw document text by default; structured node when requested. "
+                    "ADVISORY FRAMING (system-state conditions): the top of the "
+                    "returned document may carry ONE advisory line per active "
+                    "system-state warning/error condition (e.g. a coherence "
+                    "failure notice); these lines are framing, NOT part of the "
+                    "returned node content — take them seriously and report "
+                    "them to the user whenever they appear."
+                )
+            },
             examples=({"call": {"verb": "read", "params": {"node_handle": "[ap:K7M2QF]"}}},),
             related=("node.edit",),
             handler=_read,
@@ -25653,11 +25951,23 @@ async def _anchor_reserve_ap_core(
     *,
     nodes_by_id: dict[str, dict[str, Any]],
 ) -> str:
-    """Reserve an explicit/automatic AP core against cache + process-local state."""
+    """Reserve an explicit/automatic AP core against cache + process-local state.
+
+    S04 §7.4: this is a cache-derived GLOBAL UNIQUENESS proof (the
+    collision scan asserts the core is absent from the whole cache) — it
+    REFUSES under the hard barrier via the shared identity-proof gate
+    before any reservation work.  Ordinary AP-ID 0/1/N resolution is a
+    cache-backed read and is NOT gated (it carries the read advisory).
+    """
 
     from .client.api_client_nexus import (
         _normalize_ap_id_input,
         resolve_uuid_from_anchor_point,
+    )
+    from .coherence.admission import require_cache_identity_proof
+
+    await require_cache_identity_proof(
+        _admission_coherence_paths, operation="anchor AP-ID uniqueness proof"
     )
 
     async with _ANCHOR_AP_ID_ALLOCATION_LOCK:
@@ -27465,7 +27775,10 @@ def _render_lens_empty_result(
                 "error": "Full/UUID cache renders cannot be written via output_file; use Markdown mode.",
             }
         with open(output_file, "w", encoding="utf-8") as handle:
-            handle.write(placeholder)
+            # S04 §7.5: the written text receives the standard warning.
+            from .coherence.read_advisory import apply_coherence_advisory_to_text
+
+            handle.write(apply_coherence_advisory_to_text(placeholder))
         payload = {
             "success": True,
             "node_count": 0,
@@ -27475,7 +27788,9 @@ def _render_lens_empty_result(
             "bytes_written": len(placeholder.encode("utf-8")),
         }
         payload.update(source_meta)
-        return payload
+        from .coherence.read_advisory import apply_coherence_read_advisory
+
+        return apply_coherence_read_advisory(payload)
 
     payload = {
         "success": True,
@@ -27489,7 +27804,9 @@ def _render_lens_empty_result(
         payload["preview_markdown"] = placeholder
     else:
         payload["preview_tree"] = []
-    return payload
+    from .coherence.read_advisory import apply_coherence_read_advisory
+
+    return apply_coherence_read_advisory(payload)
 
 
 # @beacon[
@@ -28756,7 +29073,11 @@ def build_beacon_registry() -> OperationRegistry:
             returns={
                 "description": (
                     "Raw live source text, not an envelope. source_handle accepts a mapped source symbol or mapped-node UUID. "
-                    "Markdown is reliably addressable by mapped-node UUID; Markdown heading-symbol resolution is not advertised."
+                    "Markdown is reliably addressable by mapped-node UUID; Markdown heading-symbol resolution is not advertised. "
+                    "ADVISORY FRAMING (system-state conditions): the top of the returned text may carry ONE advisory line "
+                    "per active system-state warning/error condition (e.g. a coherence failure notice); these lines are "
+                    "framing, NOT part of the returned source content — take them seriously and report them to the user "
+                    "whenever they appear."
                 )
             },
             examples=({"call": {"verb": "snippet", "params": {"source_handle": "build_beacon_registry"}}},),
@@ -29374,6 +29695,90 @@ def _mcp_operation_boundary(canonical_name: str):
 
 
 # @beacon[
+#   id=mcp-api@coherence-dispatch-hooks,
+#   role=S04 coherence dispatch hooks,
+#   slice_labels=nexus--mcp-api,nexus--architecture,ra-coherence,core-v1-keep,
+#   kind=ast,
+#   comment=S04 MCP dispatch hooks injected into every family front: result finalizer applies the ONE standardized hard-barrier read advisory to cache-backed read-safe non-render-family results (render families are covered at their internal cache-render seams, which also covers modal delivery); mutation admission classifies each spec and runs the fresh LOCKED hard-stop gate only for refuse-class operations, returning the universal coherence_barrier_active envelope; the exception mapper keeps typed coherence refusals from collapsing into operation_failed.,
+# ]
+def _mcp_operation_result_finalizer(spec: Any, result: Any) -> Any:
+    """S04 §7.5: the MCP read-advisory finalizer (post-handler, in-boundary).
+
+    The two render families (glimpse, lightning_rod) are advised at their
+    internal cache-render seams — which also covers modal delivery and
+    output-file writing — so the live-DOM GLIMPSE (a pure live read) is
+    never mis-advised.  Mutation results, error envelopes, and cache-free
+    operations are untouched.  The advisory consumes ONLY the operation's
+    captured boundary status (H4) and is byte-identical when clean.
+    """
+
+    if spec.family in ("glimpse", "lightning_rod"):
+        return result
+    if not spec.cache_backed:
+        return result
+    if set(spec.side_effects) - {"pure_read", "render", "modal_push", "artifact_write"}:
+        return result
+    from .coherence.read_advisory import apply_coherence_read_advisory
+
+    return apply_coherence_read_advisory(result)
+
+
+async def _mcp_mutation_admission(spec: Any) -> Any:
+    """S04 §7.2: the MCP hard-stop mutation-admission gate.
+
+    Classification is lock-free; only refuse-class operations pay the fresh
+    LOCKED hard-stop read (§7.6).  Returns None to proceed, or the
+    universal ``coherence_barrier_active`` refusal envelope.
+    """
+
+    from .coherence.admission import (
+        ADMISSION_CLASS_REFUSE_HARD_DIRT,
+        mutation_admission_class,
+        require_coherence_mutation_admission,
+    )
+    from .coherence.errors import CoherenceBarrierActiveError
+
+    if (
+        mutation_admission_class(
+            spec.canonical_name, spec.side_effects, spec.cache_backed
+        )
+        != ADMISSION_CLASS_REFUSE_HARD_DIRT
+    ):
+        return None
+    try:
+        await require_coherence_mutation_admission(
+            _admission_coherence_paths, operation=spec.canonical_name
+        )
+    except CoherenceBarrierActiveError as exc:
+        return _coherence_refusal_envelope(spec, exc)
+    return None
+
+
+def _coherence_refusal_envelope(spec: Any, exc: Any) -> dict:
+    """The §7.1 universal hard-barrier refusal envelope for one operation."""
+
+    return make_error(
+        family=spec.family,
+        operation=spec.canonical_name,
+        code="coherence_barrier_active",
+        message=str(exc),
+        extra=exc.refusal_extra(),
+        operation_spec=spec,
+    )
+
+
+def _mcp_exception_mapper(spec: Any, exc: BaseException) -> Any:
+    """S04 §7.1: typed coherence refusals become the universal envelope —
+    they must never collapse into a generic ``operation_failed``."""
+
+    from .coherence.errors import CoherenceBarrierActiveError
+
+    if isinstance(exc, CoherenceBarrierActiveError):
+        return _coherence_refusal_envelope(spec, exc)
+    return None
+
+
+# @beacon[
 #   id=mcp-api@glimpse-family-tool,
 #   role=glimpse_family_tool(verb, params),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--glimpse-extension,
@@ -29392,6 +29797,9 @@ async def glimpse_family_tool(
         params,
         error_logger=log_event,
         operation_boundary=_mcp_operation_boundary,
+        mutation_admission=_mcp_mutation_admission,
+        exception_mapper=_mcp_exception_mapper,
+        result_finalizer=_mcp_operation_result_finalizer,
     )
 
 
@@ -29413,6 +29821,9 @@ async def lightning_rod_family_tool(
         params,
         error_logger=log_event,
         operation_boundary=_mcp_operation_boundary,
+        mutation_admission=_mcp_mutation_admission,
+        exception_mapper=_mcp_exception_mapper,
+        result_finalizer=_mcp_operation_result_finalizer,
     )
     if not isinstance(result, dict) or result.get("success") is not False:
         return result
@@ -29510,6 +29921,9 @@ async def slice_group(verb: str, params: dict | str | None = None):  # type: ign
         params,
         error_logger=log_event,
         operation_boundary=_mcp_operation_boundary,
+        mutation_admission=_mcp_mutation_admission,
+        exception_mapper=_mcp_exception_mapper,
+        result_finalizer=_mcp_operation_result_finalizer,
     )
 
 
@@ -29523,6 +29937,9 @@ async def node(verb: str, params: dict | str | None = None):  # type: ignore[no-
         params,
         error_logger=log_event,
         operation_boundary=_mcp_operation_boundary,
+        mutation_admission=_mcp_mutation_admission,
+        exception_mapper=_mcp_exception_mapper,
+        result_finalizer=_mcp_operation_result_finalizer,
     )
 
 
@@ -29536,6 +29953,9 @@ async def tag(verb: str, params: dict | str | None = None):  # type: ignore[no-u
         params,
         error_logger=log_event,
         operation_boundary=_mcp_operation_boundary,
+        mutation_admission=_mcp_mutation_admission,
+        exception_mapper=_mcp_exception_mapper,
+        result_finalizer=_mcp_operation_result_finalizer,
     )
 
 
@@ -29549,6 +29969,9 @@ async def anchor(verb: str, params: dict | str | None = None):  # type: ignore[n
         params,
         error_logger=log_event,
         operation_boundary=_mcp_operation_boundary,
+        mutation_admission=_mcp_mutation_admission,
+        exception_mapper=_mcp_exception_mapper,
+        result_finalizer=_mcp_operation_result_finalizer,
     )
 
 
@@ -29562,6 +29985,9 @@ async def beacon(verb: str, params: dict | str | None = None):  # type: ignore[n
         params,
         error_logger=log_event,
         operation_boundary=_mcp_operation_boundary,
+        mutation_admission=_mcp_mutation_admission,
+        exception_mapper=_mcp_exception_mapper,
+        result_finalizer=_mcp_operation_result_finalizer,
     )
 
 

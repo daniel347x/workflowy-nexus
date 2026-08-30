@@ -201,6 +201,36 @@ class GovernanceConfiguration(BaseModel):
 
 
 # @beacon[
+#   id=config-models@coherence-configuration,
+#   slice_labels=nexus--config,nexus-loading-flow,ra-coherence,
+#   kind=ast,
+#   comment=S04 §9.1 coherence checkpoint configuration: count/byte rotation thresholds (active replay tail only), oversized-record diagnostic threshold (diagnostic only — a valid oversized transaction is never rejected), and the bounded head catch-up pass budget. Tests inject tiny thresholds; production never waits on them.,
+# ]
+class CoherenceConfiguration(BaseModel):
+    """S04 coherence checkpoint rotation settings."""
+
+    checkpoint_record_threshold: int = Field(
+        500, alias="checkpointRecordThreshold", ge=1
+    )
+    checkpoint_byte_threshold: int = Field(
+        67_108_864, alias="checkpointByteThreshold", ge=1
+    )
+    journal_record_warning_bytes: int = Field(
+        8_388_608, alias="journalRecordWarningBytes", ge=1
+    )
+    checkpoint_max_catchup_passes: int = Field(
+        3, alias="checkpointMaxCatchupPasses", ge=1, le=20
+    )
+
+    model_config = {
+        "populate_by_name": True,
+        "validate_by_name": True,
+        "validate_by_alias": True,
+        "extra": "forbid",
+    }
+
+
+# @beacon[
 #   id=config-models@server-config,
 #   role=ServerConfig,
 #   slice_labels=nexus--config,nexus-loading-flow,
@@ -241,6 +271,7 @@ class ServerConfig(BaseSettings):
     write_governor: WriteGovernorConfiguration = Field(default_factory=WriteGovernorConfiguration)
     admission: AdmissionConfiguration = Field(default_factory=AdmissionConfiguration)
     governance: GovernanceConfiguration = Field(default_factory=GovernanceConfiguration)
+    coherence: CoherenceConfiguration = Field(default_factory=CoherenceConfiguration)
 
     model_config = {
         "env_file": ".env",

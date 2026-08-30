@@ -1334,6 +1334,16 @@ class TestWireHandlerDispatch:
         reply merge_slice_groups_result echoing request_id."""
         import json as _json
 
+        async def _noop_gate(paths, *, operation):
+            return None
+
+        # S04: the hard-stop admission gate is covered by the S04 suites; this
+        # test exercises the wire-handler dispatch in isolation.
+        monkeypatch.setattr(
+            "workflowy_mcp.coherence.admission.require_coherence_mutation_admission",
+            _noop_gate,
+        )
+
         class _WS:
             def __init__(self):
                 self.sent = []

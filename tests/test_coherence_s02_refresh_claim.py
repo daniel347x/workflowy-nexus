@@ -145,8 +145,14 @@ def test_refresh_claim_rejects_unknown_keys_and_bad_enums(tmp_path):
     claim = _fake_claim(paths)
     with pytest.raises(CoherenceSchemaError):
         RefreshPublicationClaim.from_dict({**claim.to_dict(), "surprise": 1})
+    # S04 widened the enum: "checkpoint" is now a VALID claim kind (S02
+    # ledger item 13); a genuinely unknown kind still fails closed.
+    checkpoint_claim = RefreshPublicationClaim.from_dict(
+        {**claim.to_dict(), "refresh_kind": "checkpoint", "cut_token": None}
+    )
+    assert checkpoint_claim.refresh_kind == "checkpoint"
     with pytest.raises(CoherenceSchemaError):
-        RefreshPublicationClaim.from_dict({**claim.to_dict(), "refresh_kind": "checkpoint"})
+        RefreshPublicationClaim.from_dict({**claim.to_dict(), "refresh_kind": "warp_drive"})
     with pytest.raises(CoherenceSchemaError):
         RefreshPublicationClaim.from_dict({**claim.to_dict(), "status": "exploded"})
 

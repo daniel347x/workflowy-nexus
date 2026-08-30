@@ -225,21 +225,23 @@ async def publish_epoch(
             effective_hard_ceiling = None
             effective_external_ceiling = None
         else:
-            # checkpoint (A5.1): the claim kind must be "checkpoint" — which
-            # the v1 claim schema deliberately cannot construct (W1), so this
-            # branch is structurally unreachable until S04 widens the enum.
-            # A full-refresh or compat-patch claim can never be borrowed for
-            # a checkpoint publication.
+            # checkpoint (A5.1, activated by S04): the claim kind must be a
+            # genuine checkpoint claim — a full-refresh or compat-patch
+            # claim can never be borrowed for a checkpoint publication.
+            # Checkpoint accepts no refresh cut and clears NO generations
+            # (only an authoritative full refresh may clear); the dirty
+            # barrier and external dirt are carried forward from the
+            # PUBLICATION-TIME manifest (A3 — read under this same mutex
+            # below), never restored from a basis-captured state.
             if claim.refresh_kind != "checkpoint":
                 raise CoherenceSchemaError(
                     "publish_epoch: checkpoint publication requires a checkpoint "
-                    f"claim, not {claim.refresh_kind!r} (the checkpoint claim kind "
-                    "is activated by S04)",
+                    f"claim, not {claim.refresh_kind!r}",
                     path=paths.refresh_publication_path,
                 )
             if refresh_cut is not None:
                 raise CoherenceSchemaError(
-                    "publish_epoch: checkpoint accepts no refresh cut in S02",
+                    "publish_epoch: checkpoint accepts no refresh cut",
                     path=paths.refresh_publication_path,
                 )
             effective_hard_ceiling = None

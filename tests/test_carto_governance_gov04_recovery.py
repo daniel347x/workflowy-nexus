@@ -643,6 +643,16 @@ def test_bulk_apply_cleanup_failure_overrides_clean_terminal_state(tmp_path, mon
     monkeypatch.setattr(server, "_run_carto_bulk_visible_apply_job", fake_bulk_run)
     monkeypatch.setattr(server, "_refresh_carto_job_tracker_once", no_refresh)
 
+    async def _noop_gate(paths, *, operation):
+        return None
+
+    # S04: the hard-stop launch/recheck gates are covered by the S04 suites;
+    # this test exercises the cleanup-override lifecycle in isolation.
+    monkeypatch.setattr(
+        "workflowy_mcp.coherence.admission.require_coherence_mutation_admission",
+        _noop_gate,
+    )
+
     # S03-B: the in-process bulk runner establishes its own operation boundary
     # before the bulk call; install a boundary-capable client double.
     from types import SimpleNamespace

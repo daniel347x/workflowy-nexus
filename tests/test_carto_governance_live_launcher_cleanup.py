@@ -647,6 +647,16 @@ def test_server_and_legacy_refresh_wrappers_preserve_cleanup_payload(tmp_path, m
     monkeypatch.setattr(server, "_carto_account_scope_and_env", lambda: (ACCOUNT, {}))
     monkeypatch.setattr(server, "_governance_jobs_root", lambda: tmp_path / "jobs")
 
+    async def _noop_gate(paths, *, operation):
+        return None
+
+    # S04: the hard-stop launch gate is covered by the S04 suites; this test
+    # exercises the cleanup-payload wrapper preservation in isolation.
+    monkeypatch.setattr(
+        "workflowy_mcp.coherence.admission.require_coherence_mutation_admission",
+        _noop_gate,
+    )
+
     async def scenario() -> None:
         wrapped = await server._start_carto_refresh_job("file", "file")
         assert wrapped == payload

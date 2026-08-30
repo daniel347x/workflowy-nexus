@@ -742,6 +742,20 @@ class WorkFlowyClientCore:
         gov_paths = self._write_governor.paths
         return coherence_paths(gov_paths.account_scope_id, jobs_root=gov_paths.jobs_root)
 
+    def _coherence_boundary_status(self):
+        """S04 §7.6: the operation-boundary boundary-status capture hook.
+
+        One lock-free (complete-or-old) read of the hard barrier + external
+        dirt through the ONE boundary-status authority.  Consumed by
+        ``coherence.operation_cache.capture_operation_cache`` at each
+        operation's adoption boundary; read-advisory shaping never queries
+        the manifest mid-operation (H4).  Returns None when no manifest
+        exists yet (pre-bootstrap).
+        """
+        from ..coherence.barrier import read_coherence_boundary_status
+
+        return read_coherence_boundary_status(self._coherence_paths(), required=False)
+
     def _refresh_settle_seconds(self, override: float | None) -> float:
         """Resolve the refresh settle delay: explicit override, else config,
         else the S02 default (2.0s)."""

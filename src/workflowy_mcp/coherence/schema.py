@@ -1200,8 +1200,8 @@ def new_epoch_id() -> str:
 # Refresh cut token & publication claim v1 (S02 §5.2/§5.3)
 # ---------------------------------------------------------------------------
 
-# S02 refresh kinds.  ``checkpoint`` is DELIBERATELY ABSENT (Wave-A audit
-# amendment W1): S04 widens this enum when checkpoint rotation arrives.
+# S02 refresh kinds, widened by S04 with ``checkpoint`` (the checkpoint
+# rotation publisher reuses the ONE publication-claim lifecycle, H2).
 REFRESH_KINDS = frozenset(
     {
         "manual",
@@ -1212,6 +1212,7 @@ REFRESH_KINDS = frozenset(
         "confidence",
         "carto_preflight",
         "compat_patch",
+        "checkpoint",
     }
 )
 FULL_REFRESH_KINDS = frozenset(
@@ -1361,6 +1362,11 @@ class RefreshPublicationClaim:
     # Additive S02 field: while active, names the in-flight candidate
     # snapshot so manifest-aware GC can protect it (§11.2).
     candidate_snapshot_path: str | None = None
+    # Additive S04 field: for a ``checkpoint`` claim, the journal head
+    # captured at acquisition (a LOWER bound of the head the checkpoint
+    # will incorporate) — the checkpoint↔checkpoint dedupe-coverage input
+    # (§10.1).  Always None for full-refresh and compat-patch claims.
+    basis_head_seq: int | None = None
 
     _KEYS = (
         "schema_version",
@@ -1379,6 +1385,7 @@ class RefreshPublicationClaim:
         "updated_at",
         "result",
         "candidate_snapshot_path",
+        "basis_head_seq",
     )
 
     def __post_init__(self) -> None:
@@ -1442,6 +1449,14 @@ class RefreshPublicationClaim:
             raise CoherenceSchemaError(
                 "refresh claim: candidate_snapshot_path must be a string or null"
             )
+        if self.basis_head_seq is not None and (
+            isinstance(self.basis_head_seq, bool)
+            or not isinstance(self.basis_head_seq, int)
+            or self.basis_head_seq < 0
+        ):
+            raise CoherenceSchemaError(
+                "refresh claim: basis_head_seq must be a non-negative integer or null"
+            )
 
     @property
     def is_terminal(self) -> bool:
@@ -1465,6 +1480,7 @@ class RefreshPublicationClaim:
             "updated_at": self.updated_at,
             "result": self.result,
             "candidate_snapshot_path": self.candidate_snapshot_path,
+            "basis_head_seq": self.basis_head_seq,
         }
 
     @classmethod
@@ -1508,6 +1524,7 @@ class RefreshPublicationClaim:
                 candidate_snapshot_path=_optional_str(
                     payload, "candidate_snapshot_path", "refresh claim", path=path
                 ),
+                basis_head_seq=payload.get("basis_head_seq"),
             )
         except CoherenceError as exc:
             raise _attach_context(exc, path=path, account=account) from exc

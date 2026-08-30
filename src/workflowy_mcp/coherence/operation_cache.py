@@ -68,6 +68,13 @@ class OperationCacheSnapshot:
       is the same object — a cross-client nested call captures a fresh
       snapshot for its own authority instead of borrowing a foreign
       generation.
+    - ``boundary_status`` (S04 §7.6): the coherence boundary state
+      (hard barrier + external dirt) captured AT the operation's adoption
+      boundary via the client's optional ``_coherence_boundary_status()``
+      hook — None when the authority provides no hook (coherence-internal
+      and harness-double clients).  Read-advisory shaping consumes this
+      captured value ONLY: no manifest read, journal adoption, or fresh
+      hard-stop query ever happens during result shaping (H4).
     """
 
     operation_id: str
@@ -77,6 +84,7 @@ class OperationCacheSnapshot:
     nodes_by_id: Mapping[str, Mapping[str, Any]]
     dirty_ids: frozenset = frozenset()
     owner: Any = None
+    boundary_status: Any = None
 
 
 _OPERATION_CACHE_SNAPSHOT: contextvars.ContextVar[OperationCacheSnapshot | None] = (
@@ -162,6 +170,14 @@ async def capture_operation_cache(
         if not is_unpopulated_view(welded_view):
             view = welded_view
             dirty_ids = frozenset(welded_dirty)
+    # S04 §7.6: capture the coherence boundary status AT this adoption
+    # boundary (lock-free, complete-or-old) through the client's optional
+    # hook.  Clients without the hook (coherence-internal test doubles,
+    # harness fixtures) capture None — the read advisory then no-ops.
+    boundary_status: Any = None
+    status_hook = getattr(client, "_coherence_boundary_status", None)
+    if callable(status_hook):
+        boundary_status = status_hook()
     return OperationCacheSnapshot(
         operation_id=secrets.token_hex(8),
         label=label,
@@ -170,6 +186,7 @@ async def capture_operation_cache(
         nodes_by_id=view.nodes_by_id,
         dirty_ids=dirty_ids,
         owner=_authority_identity(client),
+        boundary_status=boundary_status,
     )
 
 

@@ -89,6 +89,7 @@ def make_boundary_capable(
     *,
     nodes: Iterable[Mapping[str, Any]] = (),
     dirty_ids: Iterable[str] = (),
+    boundary_status: Any = None,
 ) -> Any:
     """Install the S03-B operation-boundary surface on a client double.
 
@@ -103,6 +104,16 @@ def make_boundary_capable(
     - ``_adopt_coherence_head()`` — a no-I/O stand-in returning the current
       view with disposition ``already_current``;
     - ``_capture_view_and_dirty()`` — the welded (view, dirty) pair (B1.1).
+
+    S04 adds a fourth:
+
+    - ``_coherence_boundary_status()`` — the §7.6 boundary-status capture
+      hook.  The REAL method lives on ``WorkFlowyClientCore`` and therefore
+      EXISTS on uninitialized doubles, where it would dereference missing
+      governor state — so the double ALWAYS installs this stand-in shadow
+      (the same pattern as the other three hooks).  Default None (no
+      advisory); pass a ``CoherenceBoundaryStatus`` to exercise advisory
+      paths.
 
     ``dirty_ids`` seeds the welded dirty bookkeeping.  Returns the client.
     """
@@ -136,6 +147,7 @@ def make_boundary_capable(
 
     client._adopt_coherence_head = _adopt_coherence_head
     client._capture_view_and_dirty = lambda: (publisher.capture(), welded_dirty)
+    client._coherence_boundary_status = lambda: boundary_status
     return client
 
 
@@ -709,3 +721,191 @@ class TransportScript:
         if not self._outcomes:
             raise AssertionError("TransportScript exhausted")
         return self._outcomes.pop(0)
+
+
+# ---------------------------------------------------------------------------
+# S04 helpers — barrier / checkpoint / boundary-status fixtures
+# ---------------------------------------------------------------------------
+
+
+def s04_checkpoint_config(
+    *,
+    record_threshold: int = 500,
+    byte_threshold: int = 67_108_864,
+    warning_bytes: int = 8_388_608,
+    max_catchup_passes: int = 3,
+) -> Any:
+    """A duck-typed CoherenceConfiguration for checkpoint tests (tiny defaults)."""
+
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        checkpoint_record_threshold=record_threshold,
+        checkpoint_byte_threshold=byte_threshold,
+        journal_record_warning_bytes=warning_bytes,
+        checkpoint_max_catchup_passes=max_catchup_passes,
+    )
+
+
+def s04_boundary_status(
+    *,
+    hard_dirty: bool = False,
+    hard_generation: int = 0,
+    hard_reason_code: str | None = None,
+    hard_transaction_id: str | None = None,
+    external_dirty: bool = False,
+    external_generation: int = 0,
+    external_mutation_kind: str | None = None,
+    epoch_id: str = "e" * 32,
+    journal_head_seq: int = 0,
+) -> Any:
+    """One CoherenceBoundaryStatus fixture (hard-dirty off by default)."""
+
+    from workflowy_mcp.coherence.barrier import CoherenceBoundaryStatus
+
+    return CoherenceBoundaryStatus(
+        epoch_id=epoch_id,
+        journal_head_seq=journal_head_seq,
+        hard_dirty=hard_dirty,
+        hard_generation=hard_generation,
+        hard_reason_code=hard_reason_code,
+        hard_transaction_id=hard_transaction_id,
+        external_dirty=external_dirty,
+        external_generation=external_generation,
+        external_mutation_kind=external_mutation_kind,
+    )
+
+
+def s04_producer() -> Any:
+    """One deterministic JournalProducer fixture."""
+
+    from workflowy_mcp.coherence import JournalProducer
+
+    return JournalProducer(
+        pid=os.getpid(), pid_create_time=1.0, owner_kind="process", ownership_kind="none"
+    )
+
+
+def s04_append(
+    paths,
+    *,
+    operation_kind: str = "test",
+    effects: Any = None,
+    transaction_id: str | None = None,
+    fs_ops: Any = None,
+    checkpoint_request: Any = None,
+):
+    """Seal one trivial verified transaction via the S04 sealer."""
+
+    from workflowy_mcp.coherence import SemanticEffect, seal_verified_journal_transaction
+
+    if effects is None:
+        effects = [SemanticEffect.tombstone(["s04-ghost"])]
+    return seal_verified_journal_transaction(
+        paths,
+        operation_kind=operation_kind,
+        effects=effects,
+        producer=s04_producer(),
+        transaction_id=transaction_id,
+        fs_ops=fs_ops,
+        checkpoint_request=checkpoint_request,
+    )
+
+
+def s04_append_n(paths, count: int, *, operation_kind: str = "test") -> list:
+    """Seal N trivial verified transactions (checkpoint fixtures)."""
+
+    from workflowy_mcp.coherence import SemanticEffect
+
+    out = []
+    for index in range(count):
+        out.append(
+            s04_append(
+                paths,
+                operation_kind=operation_kind,
+                effects=[SemanticEffect.tombstone([f"s04-ghost-{index}"])],
+            )
+        )
+    return out
+
+
+def s04_write_base_snapshot(paths, snapshot_dir, nodes, *, epoch_number: int, epoch_id: str, incorporated: int = 0) -> str:
+    """Serialize a durable full_refresh lineage base candidate (test fixture)."""
+
+    from workflowy_mcp.coherence import new_snapshot_candidate_path, write_snapshot_candidate
+
+    return write_snapshot_candidate(
+        new_snapshot_candidate_path(snapshot_dir),
+        {"nodes": nodes},
+        account_scope_id=paths.account_root.name,
+        epoch_number=epoch_number,
+        epoch_id=epoch_id,
+        incorporated_through_seq=incorporated,
+        publication_kind="full_refresh",
+    )
+
+
+def s04_install_base_manifest(
+    paths,
+    *,
+    base_snapshot_path: str,
+    epoch_number: int = 0,
+    epoch_id: str | None = None,
+    incorporated: int = 0,
+    journal_head: int = 0,
+):
+    """Replace the bootstrap manifest with a transition manifest naming a base.
+
+    Epoch 0 + transition + base snapshot is the bootstrap-from-legacy shape
+    (no previous_epoch_id); epoch >= 1 carries a durable predecessor.
+    """
+
+    from workflowy_mcp.coherence import (
+        CoherenceManifest,
+        DirtyBarrierState,
+        new_epoch_id,
+        read_manifest,
+        write_manifest,
+    )
+
+    account = paths.account_root.name
+    current = read_manifest(paths, required=True)
+    manifest = CoherenceManifest(
+        schema_version=1,
+        account_scope_id=account,
+        epoch_number=epoch_number,
+        epoch_id=epoch_id or new_epoch_id(),
+        base_snapshot_path=str(base_snapshot_path),
+        base_incorporated_through_seq=incorporated,
+        journal_floor_seq=incorporated + 1,
+        journal_head_seq=journal_head,
+        coherence_mode="transition",
+        dirty_status=DirtyBarrierState.clean(account),
+        created_at=NOW,
+        updated_at=NOW,
+        previous_epoch_id=("p" * 32) if epoch_number >= 1 else None,
+    )
+    return write_manifest(paths, manifest, expected_epoch_id=current.epoch_id)
+
+
+def s04_raise_barrier(
+    paths,
+    *,
+    reason_code: str = "journal_publication_failed",
+    transaction_id: str | None = "tx-s04",
+    affected_region: dict | None = None,
+    detail: str | None = None,
+    fs_ops: Any = None,
+):
+    """Thin fixture wrapper over the S04 barrier authority."""
+
+    from workflowy_mcp.coherence import raise_global_dirty_barrier
+
+    return raise_global_dirty_barrier(
+        paths,
+        reason_code=reason_code,
+        transaction_id=transaction_id,
+        affected_region=affected_region,
+        detail=detail,
+        fs_ops=fs_ops,
+    )

@@ -36,6 +36,7 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -329,6 +330,155 @@ def inspect_journal(
         "quarantined": quarantine,
         "contiguous_active_range": not missing,
     }
+
+
+# ---------------------------------------------------------------------------
+# Active-tail statistics + incorporated-record retirement (S04 §9.2/§10.7)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class JournalTailStats:
+    """Statistics over the ACTIVE replay tail (floor..head) only (S04 §9.2).
+
+    Files already incorporated at or below the base watermark are cleanup
+    residue, never active replay debt, and never count toward checkpoint
+    due state (invariant 14).
+    """
+
+    floor_seq: int
+    head_seq: int
+    record_count: int
+    total_bytes: int
+    largest_record_bytes: int
+    largest_record_sequence: int | None
+
+
+def inspect_active_journal_tail(
+    paths: CoherencePaths,
+    manifest: CoherenceManifest,
+    *,
+    diagnostics: list[dict[str, Any]] | None = None,
+) -> JournalTailStats:
+    """Exact active-tail statistics with strict contiguity + schema validation.
+
+    Only ``journal_floor_seq..journal_head_seq`` count (§9.2).  Every record
+    in the range is read and validated through the S01 interfaces (missing,
+    malformed, or unchained records fail closed as JournalIntegrityError).
+    File sizes come from the same record files.  A record above
+    ``journal_record_warning_bytes`` (config) is reported by the CALLER as a
+    bounded diagnostic naming sequence and bytes — this function records
+    only the measurement, never payload content.
+    """
+
+    floor = manifest.journal_floor_seq
+    head = manifest.journal_head_seq
+    if head < floor:
+        return JournalTailStats(
+            floor_seq=floor,
+            head_seq=head,
+            record_count=0,
+            total_bytes=0,
+            largest_record_bytes=0,
+            largest_record_sequence=None,
+        )
+    # Strict contiguous-range validation through the S01 read authority.
+    records = []
+    for sequence in range(floor, head + 1):
+        record_path = paths.journal_dir / journal_record_filename(sequence)
+        if not record_path.exists():
+            raise JournalIntegrityError(
+                "manifest points at a missing committed journal record",
+                path=record_path,
+                epoch_id=manifest.epoch_id,
+                sequence=sequence,
+            )
+        records.append((sequence, record_path, _read_record_file(record_path, paths)))
+    total_bytes = 0
+    largest_bytes = 0
+    largest_sequence: int | None = None
+    for sequence, record_path, _record in records:
+        size = record_path.stat().st_size
+        total_bytes += size
+        if size > largest_bytes:
+            largest_bytes = size
+            largest_sequence = sequence
+    if diagnostics is not None:
+        diagnostics.append(
+            {
+                "kind": "active_journal_tail",
+                "floor_seq": floor,
+                "head_seq": head,
+                "record_count": len(records),
+                "total_bytes": total_bytes,
+            }
+        )
+    return JournalTailStats(
+        floor_seq=floor,
+        head_seq=head,
+        record_count=len(records),
+        total_bytes=total_bytes,
+        largest_record_bytes=largest_bytes,
+        largest_record_sequence=largest_sequence,
+    )
+
+
+# @beacon[
+#   id=coherence@journal-retirement,
+#   slice_labels=nexus--architecture,ra-coherence,ra-coherence-journal,carto-governance,core-v1-keep,
+#   kind=ast,
+#   comment=S04 physical journal retirement (§10.7): under the coherence mutex read the CURRENT durable floor and capture exact below-floor record paths; delete outside the mutex, exact-path/sequence re-checked against the captured floor (the floor never moves backward; adopters hold the mutex while copying; a Windows sharing failure merely leaves retryable residue). Cleanup failure warns, never hard-dirties — the published epoch is already coherent. Retires residue from checkpoint, full-refresh, and compat-patch cuts alike (A5).,
+# ]
+def retire_incorporated_journal_records(
+    paths: CoherencePaths,
+    *,
+    fs_ops: DurableFileOps | None = None,
+) -> tuple[int, list[str]]:
+    """Physically retire incorporated (below-floor) journal record files.
+
+    The SYNCHRONIZATION CONTRACT (§10.7/A5): under the coherence mutex, read
+    the CURRENT durable manifest floor and capture the exact below-floor
+    record paths eligible for retirement; release the mutex; delete those
+    immutable files outside it.  A sequence at or above the captured floor
+    is NEVER deleted (re-checked per file).  Safety: the floor never moves
+    backward; S03 adopters copy/read the records they require while HOLDING
+    the coherence mutex; a process entering adoption after publication sees
+    the new epoch/base; a Windows sharing failure merely leaves retryable
+    residue.
+
+    Crash after manifest publication but before retirement is harmless;
+    crash before manifest publication retires nothing.  Cleanup failure
+    produces a warning, never a hard barrier — the new epoch is already
+    coherent.  Returns ``(retired_count, warnings)``.
+    """
+
+    with coherence_lock(paths):
+        manifest = read_manifest(paths, required=True)
+        assert manifest is not None
+        floor = manifest.journal_floor_seq
+        eligible: list[Path] = []
+        if paths.journal_dir.exists():
+            for entry in sorted(paths.journal_dir.iterdir()):
+                sequence = parse_journal_record_filename(entry.name)
+                if sequence is not None and sequence < floor:
+                    eligible.append(entry)
+    retired = 0
+    warnings: list[str] = []
+    for path in eligible:
+        sequence = parse_journal_record_filename(path.name)
+        if sequence is None or sequence >= floor:
+            # Exact-path/sequence re-check: never delete a sequence at or
+            # above the captured floor (an append landed meanwhile).
+            continue
+        try:
+            if fs_ops is not None:
+                fs_ops.unlink(path)
+            else:
+                path.unlink()
+            retired += 1
+        except OSError as exc:
+            warnings.append(f"journal retirement could not delete {path.name}: {exc}")
+    return retired, warnings
 
 
 # ---------------------------------------------------------------------------

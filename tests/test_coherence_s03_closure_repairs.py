@@ -476,6 +476,16 @@ def _install_markdown_launch_mocks(monkeypatch, tmp_path: Path, captured: list):
         return None
 
     monkeypatch.setattr(server, "negative_exact_intent_gate", _no_gate)
+
+    async def _no_coherence_gate(paths, *, operation):
+        return None
+
+    # S04: the hard-stop launch gate is covered separately by the S04 suites;
+    # these tests exercise launch/admission mechanics in isolation.
+    monkeypatch.setattr(
+        "workflowy_mcp.coherence.admission.require_coherence_mutation_admission",
+        _no_coherence_gate,
+    )
     monkeypatch.setattr(
         server,
         "_carto_footprint_from_selection",

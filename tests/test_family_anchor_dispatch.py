@@ -17,6 +17,23 @@ from workflowy_mcp.mcp_api_registry import (
 )
 
 
+async def _noop_identity_proof(paths, *, operation):
+    """S04 test seam: bypass the hard-barrier identity-proof gate.
+
+    The gate itself is covered separately by the S04 suites; these tests
+    exercise AP-ID reservation/assignment mechanics in isolation.
+    """
+
+    return None
+
+
+def _stub_identity_proof(monkeypatch):
+    monkeypatch.setattr(
+        "workflowy_mcp.coherence.admission.require_cache_identity_proof",
+        _noop_identity_proof,
+    )
+
+
 def test_anchor_registry_routes_all_eleven_verbs_and_wraps_mutations(monkeypatch):
     calls = []
 
@@ -337,6 +354,12 @@ def test_render_is_bounded_preset_and_since_alias_reaches_tail(monkeypatch):
 
 
 def test_generate_reserve_and_release_close_in_process_ap_id_races(monkeypatch):
+    _stub_identity_proof(monkeypatch)
+    monkeypatch.setattr(
+        server,
+        "get_client",
+        lambda: SimpleNamespace(_coherence_paths=lambda: None),
+    )
     values = iter("AAAAAABBBBBB")
     monkeypatch.setattr(secrets, "choice", lambda _alphabet: next(values))
     assert server.generate_ap_core(lambda core: core == "AAAAAA") == "BBBBBB"
@@ -354,6 +377,7 @@ def test_generate_reserve_and_release_close_in_process_ap_id_races(monkeypatch):
 
 
 def test_assign_id_refuses_existing_preserves_name_and_releases_failed_reservation(monkeypatch):
+    _stub_identity_proof(monkeypatch)
     monkeypatch.setattr(server, "_resolve_generic_node_handle", lambda value, **_kw: _async_value("N"))
     monkeypatch.setattr(server, "_anchor_cache_by_id", lambda: {})
     monkeypatch.setattr(server, "generate_ap_core", lambda _check, tries=8: "NEW123")
@@ -400,6 +424,7 @@ def test_assign_id_refuses_existing_preserves_name_and_releases_failed_reservati
 
 
 def test_remove_id_is_idempotent_and_preserves_decoration_title_tags(monkeypatch):
+    _stub_identity_proof(monkeypatch)
     monkeypatch.setattr(
         server,
         "_resolve_generic_node_handle",
@@ -458,9 +483,13 @@ def test_remove_id_is_idempotent_and_preserves_decoration_title_tags(monkeypatch
 
 
 def test_capture_ap_id_policy_is_pre_etch_atomic_and_single_root_only(monkeypatch):
+    _stub_identity_proof(monkeypatch)
     class Client:
         def __init__(self):
             self.payloads = []
+
+        def _coherence_paths(self):
+            return None
 
         async def add_to_anchor(self, **kwargs):
             self.payloads.append(kwargs)

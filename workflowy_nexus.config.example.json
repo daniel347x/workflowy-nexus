@@ -28,5 +28,11 @@
   },
   "retention": {
     "cartoJobMaxAgeSeconds": 3600
+  },
+  "coherence": {
+    "checkpointRecordThreshold": 500,
+    "checkpointByteThreshold": 67108864,
+    "journalRecordWarningBytes": 8388608,
+    "checkpointMaxCatchupPasses": 3
   }
 }

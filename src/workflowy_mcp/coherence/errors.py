@@ -150,3 +150,99 @@ class RefreshClaimError(CoherenceError):
     """Refresh-publication claim acquisition/join/wait failure (S02)."""
 
     recovery_class = "retry"
+
+
+class CoherenceBarrierActiveError(CoherenceError):
+    """Admission refusal: the durable global hard dirty barrier is active (S04).
+
+    Raised by the shared hard-stop gates (mutation admission, cache-derived
+    identity proofs) BEFORE any side effect.  Family seams convert it into
+    the universal ``coherence_barrier_active`` public error envelope; it
+    must never collapse into a generic ``operation_failed``.
+
+    Attributes beyond the base context carry the refusal diagnostics the
+    public envelope needs (never fabricated — unavailable values are None
+    and are simply omitted downstream).
+    """
+
+    recovery_class = "refresh"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        dirty_generation: int | None = None,
+        reason_code: str | None = None,
+        transaction_id: str | None = None,
+        operation: str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self.dirty_generation = dirty_generation
+        self.reason_code = reason_code
+        self.transaction_id = transaction_id
+        self.operation = operation
+        super().__init__(message, **kwargs)
+
+    def refusal_extra(self) -> dict[str, Any]:
+        """The structured ``error.extra`` payload (S04 §7.1).
+
+        Omits unavailable diagnostic values rather than fabricating them.
+        """
+
+        extra: dict[str, Any] = {
+            "refresh_required": True,
+            "hard_dirty": True,
+            "recovery": {"family": "system", "verb": "cache.refresh", "params": {}},
+        }
+        if self.dirty_generation is not None:
+            extra["dirty_generation"] = self.dirty_generation
+        if self.reason_code is not None:
+            extra["reason_code"] = self.reason_code
+        if self.transaction_id is not None:
+            extra["transaction_id"] = self.transaction_id
+        return extra
+
+
+class DirtyBarrierPublicationError(CoherenceError):
+    """The durable dirty barrier could NOT be published (S04 §5.3).
+
+    Carries the original reason/transaction, the manifest/account/epoch/head
+    known at the attempt, and the underlying durable-I/O failure.  When this
+    surfaces, NO coherent success may be reported for the triggering
+    mutation: the only durable evidence of a possibly-committed unjournaled
+    mutation failed to persist.  ``recovery_required`` is always True.
+    """
+
+    recovery_class = "refresh"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        original_reason_code: str | None = None,
+        original_transaction_id: str | None = None,
+        journal_head_seq: int | None = None,
+        underlying: BaseException | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self.original_reason_code = original_reason_code
+        self.original_transaction_id = original_transaction_id
+        self.journal_head_seq = journal_head_seq
+        self.underlying = underlying
+        self.recovery_required = True
+        super().__init__(
+            f"{message} — no coherent success may be reported",
+            sequence=journal_head_seq if journal_head_seq is not None else kwargs.pop("sequence", None),
+            **kwargs,
+        )
+
+
+class CheckpointError(CoherenceError):
+    """Checkpoint rotation operational failure (S04).
+
+    A checkpoint failure is never hard dirt by itself: the previous lineage
+    remains wholly authoritative and a later trigger retries.  Typed lineage
+    corruption still propagates as its own S01 error class instead.
+    """
+
+    recovery_class = "retry"

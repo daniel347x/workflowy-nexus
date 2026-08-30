@@ -37,6 +37,12 @@ CORE_ERROR_CODES = (
     "invalid_parameter_combination",
     "unknown_operation",
     "operation_failed",
+    # S04 §7.1 universal codes: ONE kernel-owned declaration each (H1(c)) —
+    # every family expresses the coherence hard-barrier refusal and the
+    # external-dirt refresh refusal through these, never through duplicated
+    # domain-code declarations.
+    "coherence_barrier_active",
+    "refresh_required",
 )
 READ_SAFE_FINAL_SEGMENTS = frozenset(
     {
@@ -734,6 +740,9 @@ async def dispatch_operation(
     params: Any,
     error_logger: Callable[[str], Any] | None = None,
     operation_boundary: Callable[[str], Any] | None = None,
+    mutation_admission: Callable[[OperationSpec], Any] | None = None,
+    exception_mapper: Callable[[OperationSpec, BaseException], Any] | None = None,
+    result_finalizer: Callable[[OperationSpec, Any], Any] | None = None,
 ) -> Any:
     """Normalize, validate, resolve, and invoke one registered operation.
 
@@ -742,7 +751,24 @@ async def dispatch_operation(
     the server fronts.  When the resolved spec is ``cache_backed`` and the
     hook is present, the HANDLER INVOCATION ONLY runs inside the boundary —
     describe, unknown-verb, and validation-failure paths never adopt.  The
-    kernel stays client/server independent (the hook is injected)."""
+    kernel stays client/server independent (the hook is injected).
+
+    S04 §7 (coherence admission + result shaping, all injected and optional):
+
+    - ``mutation_admission`` — called with the resolved spec BEFORE any
+      handler invocation/boundary; returns ``None`` to proceed or a
+      ready-made error envelope to return verbatim (the universal
+      hard-barrier refusal).  Runs before side effects by construction.
+    - ``result_finalizer`` — called with ``(spec, result)`` after a
+      successful handler invocation (inside the operation boundary when
+      one wraps the call); may return a replacement result (the
+      standardized read advisory).  Never applied to validation/describe
+      paths.
+    - ``exception_mapper`` — called with ``(spec, exception)`` when the
+      handler raises; may return a ready-made error envelope (typed
+      coherence refusals) or ``None`` to fall back to the standard
+      ``operation_failed`` wrapping.
+    """
 
     index_text = "\n".join(registry.index_lines())
     if not isinstance(verb, str) or not verb.strip():
@@ -814,18 +840,42 @@ async def dispatch_operation(
             operation_spec=spec,
         )
 
+    # S04 §7.2: mutation/identity admission is checked BEFORE any side
+    # effect (before the operation boundary, job creation, governor
+    # acquisition, or handler invocation).  The injected gate returns None
+    # (proceed) or a ready-made refusal envelope.
+    if mutation_admission is not None:
+        refusal = mutation_admission(spec)
+        if inspect.isawaitable(refusal):
+            refusal = await refusal
+        if refusal is not None:
+            return refusal
+
+    async def _invoke() -> Any:
+        result = spec.handler(normalized_params)
+        if inspect.isawaitable(result):
+            result = await result
+        else:
+            raise TypeError("operation handler did not return an awaitable")
+        if result_finalizer is not None:
+            finalized = result_finalizer(spec, result)
+            if inspect.isawaitable(finalized):
+                finalized = await finalized
+            result = finalized
+        return result
+
     try:
         if spec.cache_backed and operation_boundary is not None:
             async with operation_boundary(spec.canonical_name):
-                result = spec.handler(normalized_params)
-                if inspect.isawaitable(result):
-                    return await result
-                raise TypeError("operation handler did not return an awaitable")
-        result = spec.handler(normalized_params)
-        if inspect.isawaitable(result):
-            return await result
-        raise TypeError("operation handler did not return an awaitable")
+                return await _invoke()
+        return await _invoke()
     except Exception as exc:  # noqa: BLE001 - dispatcher is the public boundary
+        if exception_mapper is not None:
+            mapped = exception_mapper(spec, exc)
+            if inspect.isawaitable(mapped):
+                mapped = await mapped
+            if mapped is not None:
+                return mapped
         if error_logger is not None:
             try:
                 error_logger(

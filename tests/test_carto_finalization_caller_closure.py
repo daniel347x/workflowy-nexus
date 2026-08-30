@@ -267,6 +267,16 @@ DELETION_CALLSITE_REGISTRY = {
         "path",
     ): ("expired_snapshot", 1),
     (
+        "workflowy_mcp.coherence.journal_store:retire_incorporated_journal_records",
+        "attribute.unlink",
+        "fs_ops",
+    ): ("journal_record_residue", 1),
+    (
+        "workflowy_mcp.coherence.journal_store:retire_incorporated_journal_records",
+        "attribute.unlink",
+        "path",
+    ): ("journal_record_residue", 1),
+    (
         "workflowy_mcp.client.api_client_core:WorkFlowyClientCore._nodes_export_snapshot_lock",
         "os.unlink",
         "lock_path",

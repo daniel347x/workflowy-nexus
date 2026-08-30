@@ -1,0 +1,534 @@
+"""Durable global hard dirty barrier, boundary status, and journal sealing (S04 §5/§6).
+
+The hard barrier is the machine-wide, account-scoped durable signal that the
+system can no longer prove shared cache lineage contains every committed
+machine-local mutation.  It is **global-simple in V1** (invariant 2): one
+active barrier blocks coherence-sensitive mutation across the account —
+there is deliberately no regional barrier intersection math.
+
+Contracts implemented here:
+
+- **Publication** (:func:`raise_global_dirty_barrier`, §5.2): monotonic
+  generation, idempotent same-fully-specified-event handling (A2: anonymous
+  events with a blank/absent ``transaction_id`` NEVER deduplicate — a
+  spurious extra generation is harmless, while a post-cut event deduped
+  onto a pre-cut generation would be wrongly cleared by an in-flight
+  refresh cut), exact bounded diagnostics, and durable-only return.
+- **Status** (:func:`read_coherence_boundary_status` /
+  :func:`hard_stop_state`): the ONE boundary-status authority (H1).  The
+  lock-free capture path serves operation-boundary advisory capture; the
+  locked fresh path serves mutation/identity admission.  S05 extends the
+  ONE predicate to treat live ``barrier_required`` ownership artifacts as
+  equivalent — nothing else may decide hard-stop state by reading the
+  manifest directly.
+- **Sealing** (:func:`seal_verified_journal_transaction`, §6.1): the ONE
+  production journal-publication door (H3).  Future S07+ mutation funnels
+  and S15 accumulators call THIS wrapper, never the raw S01 appender.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from .durable_io import DurableFileOps
+from .effects import SemanticEffect
+from .errors import (
+    CoherenceError,
+    CoherenceSchemaError,
+    DirtyBarrierPublicationError,
+    JournalIntegrityError,
+    JournalPublicationError,
+)
+from .journal_store import (
+    _read_record_file,
+    _recover_orphans_locked,
+    _validate_committed_range,
+    append_journal_transaction,
+    retire_incorporated_journal_records,
+)
+from .paths import (
+    CoherencePaths,
+    coherence_lock,
+    coherence_lock_async,
+    journal_record_filename,
+)
+from .schema import (
+    CoherenceManifest,
+    DirtyBarrierState,
+    JournalProducer,
+    JournalTransaction,
+    VerificationEvidence,
+    manifest_with_updates,
+    read_external_dirt,
+    read_manifest,
+    utc_now,
+    write_manifest,
+)
+
+# ---------------------------------------------------------------------------
+# Barrier reason vocabulary (§5.1)
+# ---------------------------------------------------------------------------
+
+#: Reasons S04 may activate.  The schema's string field stays
+#: forward-compatible; unknown reasons are rejected HERE, at the writer.
+BARRIER_REASONS_ACTIVE = frozenset(
+    {
+        "ambiguous_commit_outcome",
+        "verified_effect_unpublishable",
+        "journal_publication_failed",
+    }
+)
+
+#: Documented future reasons — reserved, never activated by S04.
+BARRIER_REASONS_RESERVED = frozenset(
+    {
+        "lease_owner_died_after_send",  # S05
+        "carto_unsealed_ambiguous",  # S15
+    }
+)
+
+_DETAIL_LIMIT = 500
+
+
+# ---------------------------------------------------------------------------
+# Boundary status / result types (§4.1)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CoherenceBoundaryStatus:
+    """One captured boundary-state snapshot: hard barrier + external dirt.
+
+    Captured at an operation's adoption boundary for read advisories
+    (lock-free, complete-or-old) or read fresh under the coherence mutex at
+    a mutation/identity admission point.  Advisory shaping consumes the
+    captured value; it never re-reads the manifest mid-operation (H4).
+    """
+
+    epoch_id: str
+    journal_head_seq: int
+    hard_dirty: bool
+    hard_generation: int
+    hard_reason_code: str | None
+    hard_transaction_id: str | None
+    external_dirty: bool
+    external_generation: int
+    external_mutation_kind: str | None
+
+
+@dataclass(frozen=True)
+class BarrierPublicationResult:
+    """The outcome of one :func:`raise_global_dirty_barrier` call."""
+
+    state: DirtyBarrierState
+    changed: bool
+    disposition: Literal["raised", "already_raised_same_event"]
+
+
+@dataclass(frozen=True)
+class JournalSealResult:
+    """The outcome of one :func:`seal_verified_journal_transaction` call."""
+
+    transaction: JournalTransaction
+    manifest: CoherenceManifest
+    disposition: Literal["published", "recovered_orphan"]
+    checkpoint_requested: bool
+
+
+# ---------------------------------------------------------------------------
+# Boundary status authority (H1)
+# ---------------------------------------------------------------------------
+
+
+def _compose_boundary_status(
+    manifest: CoherenceManifest, dirt: Any
+) -> CoherenceBoundaryStatus:
+    barrier = manifest.dirty_status
+    return CoherenceBoundaryStatus(
+        epoch_id=manifest.epoch_id,
+        journal_head_seq=manifest.journal_head_seq,
+        hard_dirty=bool(barrier.active),
+        hard_generation=barrier.generation,
+        hard_reason_code=barrier.reason_code if barrier.active else None,
+        hard_transaction_id=barrier.transaction_id if barrier.active else None,
+        external_dirty=bool(dirt.active),
+        external_generation=dirt.generation,
+        external_mutation_kind=dirt.mutation_kind if dirt.active else None,
+    )
+
+
+def read_coherence_boundary_status(
+    paths: CoherencePaths, *, required: bool = False
+) -> CoherenceBoundaryStatus | None:
+    """The lock-free boundary-status capture authority.
+
+    Complete-or-old by the S01/S02 durable-replacement doctrine (identical
+    to the adoption engine's fast-path manifest read).  Used at operation
+    adoption boundaries where a torn read is impossible and a slightly-old
+    capture is a documented linearization (S04 §7.6).  Returns None only
+    when no manifest exists and ``required`` is False.
+    """
+
+    manifest = read_manifest(paths, required=required)
+    if manifest is None:
+        return None
+    dirt = read_external_dirt(paths)
+    assert dirt is not None
+    return _compose_boundary_status(manifest, dirt)
+
+
+async def hard_stop_state(paths: CoherencePaths) -> CoherenceBoundaryStatus:
+    """THE sole hard-stop predicate (H1): a fresh, locked boundary read.
+
+    Mutation and identity-proof admission consult THIS function and no
+    other (§7.6 — the read must be fresh and locked at the admission
+    point).  In S04 it reflects ``manifest.dirty_status.active``; S05
+    extends THIS ONE function to treat a live ``barrier_required``
+    ownership artifact as equivalent, so no S05 check scatters.
+    """
+
+    async with coherence_lock_async(paths):
+        manifest = read_manifest(paths, required=True)
+        assert manifest is not None
+        dirt = read_external_dirt(paths)
+        assert dirt is not None
+        return _compose_boundary_status(manifest, dirt)
+
+
+# ---------------------------------------------------------------------------
+# Barrier publication (§5.2)
+# ---------------------------------------------------------------------------
+
+
+def _canonical_region_identity(affected_region: dict | None) -> str | None:
+    """Canonical comparison form for the event-identity region component."""
+
+    if affected_region is None:
+        return None
+    return json.dumps(affected_region, sort_keys=True, separators=(",", ":"))
+
+
+# @beacon[
+#   id=coherence@dirty-barrier,
+#   slice_labels=nexus--architecture,ra-coherence,carto-governance,core-v1-keep,
+#   kind=ast,
+#   comment=S04 durable global hard dirty barrier authority: monotonic generation under the coherence mutex; idempotent same-fully-specified-event dedupe (anonymous blank-transaction events ALWAYS advance — the post-cut clearing hole, A2); bounded secret-free diagnostics; durable-only return; only an authoritative S02 full refresh may clear.,
+# ]
+def raise_global_dirty_barrier(
+    paths: CoherencePaths,
+    *,
+    reason_code: str,
+    transaction_id: str | None = None,
+    affected_region: dict | None = None,
+    detail: str | None = None,
+    fs_ops: DurableFileOps | None = None,
+) -> BarrierPublicationResult:
+    """Durably raise (or idempotently re-report) the global hard barrier.
+
+    Flow (§5.2), all under the cross-process coherence mutex:
+
+    1. read and strictly validate the manifest/account/journal integrity
+       required to replace the manifest — a malformed or unclassifiable
+       lineage keeps its S01 fail-closed error; the barrier NEVER guesses
+       through corrupt lineage (invariant 6);
+    2. normalize reason / transaction / region / bounded detail;
+    3. compare the event identity ``(reason_code, transaction_id, canonical
+       affected_region)`` against the active barrier — the identity is
+       fully specified ONLY when ``transaction_id`` is nonblank (A2);
+    4. the exact same fully specified event already active returns
+       unchanged (``already_raised_same_event``) so retries do not
+       manufacture generations; an anonymous event ALWAYS advances;
+    5. otherwise increment ``generation`` exactly once, activate, and
+       persist through the S01 durable manifest replacement with CAS
+       guards — every non-dirt manifest field preserved byte-for-byte
+       apart from ``updated_at``;
+    6. return only after the new manifest is durable.
+    """
+
+    if reason_code not in BARRIER_REASONS_ACTIVE:
+        raise CoherenceSchemaError(
+            f"dirty barrier: reason_code must be one of {sorted(BARRIER_REASONS_ACTIVE)} "
+            f"(reserved future reasons {sorted(BARRIER_REASONS_RESERVED)} are never "
+            "activated by S04)"
+        )
+    # Normalize: a blank/whitespace transaction id is ANONYMOUS (A2).
+    tx = str(transaction_id).strip() if transaction_id is not None else ""
+    tx = tx or None
+    if affected_region is not None and not isinstance(affected_region, dict):
+        raise CoherenceSchemaError(
+            "dirty barrier: affected_region must be an object or null"
+        )
+    bounded_detail = None
+    if detail is not None:
+        bounded_detail = str(detail)
+        if len(bounded_detail) > _DETAIL_LIMIT:
+            bounded_detail = bounded_detail[:_DETAIL_LIMIT]
+
+    with coherence_lock(paths):
+        manifest = read_manifest(paths, required=True)
+        assert manifest is not None
+        _validate_committed_range(paths, manifest)
+
+        active = manifest.dirty_status
+        if (
+            active.active
+            and tx is not None
+            and active.transaction_id == tx
+            and active.reason_code == reason_code
+            and _canonical_region_identity(active.affected_region)
+            == _canonical_region_identity(affected_region)
+        ):
+            # The exact same FULLY SPECIFIED event is already active:
+            # idempotent re-report, no manufactured generation (§5.2 step 4).
+            return BarrierPublicationResult(
+                state=active, changed=False, disposition="already_raised_same_event"
+            )
+
+        new_barrier = DirtyBarrierState(
+            schema_version=1,
+            account_scope_id=manifest.account_scope_id,
+            active=True,
+            generation=active.generation + 1,
+            reason_code=reason_code,
+            detail=bounded_detail,
+            transaction_id=tx,
+            affected_region=affected_region,
+            raised_at=utc_now(),
+        )
+        new_manifest = write_manifest(
+            paths,
+            manifest_with_updates(manifest, dirty_status=new_barrier),
+            expected_epoch_id=manifest.epoch_id,
+            expected_head_seq=manifest.journal_head_seq,
+            fs_ops=fs_ops,
+        )
+        return BarrierPublicationResult(
+            state=new_manifest.dirty_status, changed=True, disposition="raised"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Verified journal sealing (§6.1) — the ONE production publication door
+# ---------------------------------------------------------------------------
+
+
+# @beacon[
+#   id=coherence@journal-seal,
+#   slice_labels=nexus--architecture,ra-coherence,ra-coherence-journal,carto-governance,core-v1-keep,
+#   kind=ast,
+#   comment=S04 ONE production journal-sealing door (H3): wraps the S01 physical append; the record-durable/head-not-advanced fault reacquires through deterministic orphan recovery and returns recovered_orphan when the exact transaction is committed at the expected sequence; otherwise raises the hard barrier BEFORE any coherent-failure report (DirtyBarrierPublicationError preserves both failures); local cache application is callers' post-seal concern, never pre-publication; checkpoint evaluation happens only after a successful seal, outside every mutex.,
+# ]
+def seal_verified_journal_transaction(
+    paths: CoherencePaths,
+    *,
+    operation_kind: str,
+    effects: list[SemanticEffect] | tuple[SemanticEffect, ...],
+    producer: JournalProducer,
+    verification: tuple[VerificationEvidence, ...] | list[VerificationEvidence] = (),
+    transaction_id: str | None = None,
+    committed_at: str | None = None,
+    cache_by_id: dict[str, dict[str, Any]] | None = None,
+    fs_ops: DurableFileOps | None = None,
+    checkpoint_request: Callable[[], Any] | None = None,
+) -> JournalSealResult:
+    """Seal one verified semantic transaction into the journal — or go dirty.
+
+    Required flow (§6.1):
+
+    1. validate the complete transaction in ``publication_strict`` mode
+       against the producer's authoritative basis (inside the S01 append);
+    2. call the S01 physical append protocol;
+    3. on success return ``published`` — checkpoint thresholds are evaluated
+       ONLY after every coherence mutex is released (the caller-supplied
+       ``checkpoint_request`` hook runs here, never mid-append);
+    4. on the known record-durable/head-not-advanced fault, reacquire
+       through the S01 deterministic orphan recovery path;
+    5. if the exact transaction is now committed at the expected
+       sequence/head, return ``recovered_orphan`` with NO barrier;
+    6. otherwise raise the hard barrier with reason
+       ``verified_effect_unpublishable`` (durable evidence of the verified
+       effect exists but could not be committed) or
+       ``journal_publication_failed`` (publication failed without durable
+       committable evidence) BEFORE any coherent failure may be reported;
+    7. if barrier publication ALSO fails, raise
+       :class:`DirtyBarrierPublicationError` preserving both failures;
+    8. the sealer NEVER touches the caller's local cache — local cache
+       application is strictly a post-seal caller concern, so no effect is
+       ever applied locally before journal publication is durable.
+
+    Typed lineage/integrity/account/schema failures (a corrupt committed
+    range, an account mismatch, an invalid orphan) propagate as their own
+    S01 errors: the barrier is never a mechanism for guessing through an
+    already-unclassifiable manifest (invariant 6).
+    """
+
+    tx = str(transaction_id).strip() if transaction_id is not None else ""
+    # The sealer ALWAYS knows the transaction id (generated here when the
+    # caller omits it): exact-transaction identification in the recovery
+    # path is tx-based, never dependent on exception-carried sequences.
+    if not tx:
+        from .schema import new_transaction_id
+
+        tx = new_transaction_id()
+    try:
+        record, new_manifest = append_journal_transaction(
+            paths,
+            operation_kind=operation_kind,
+            effects=effects,
+            producer=producer,
+            verification=verification,
+            transaction_id=tx,
+            committed_at=committed_at,
+            cache_by_id=cache_by_id,
+            fs_ops=fs_ops,
+        )
+    except JournalPublicationError as exc:
+        return _seal_recovery_or_barrier(
+            paths,
+            publication_error=exc,
+            operation_kind=operation_kind,
+            transaction_id=tx,
+            fs_ops=fs_ops,
+            checkpoint_request=checkpoint_request,
+        )
+
+    # 3. Successful seal: checkpoint evaluation happens ONLY now, after the
+    # append's coherence mutex has been released (§9.3).
+    _quiet_retire_incorporated(paths, fs_ops=fs_ops)
+    checkpoint_requested = False
+    if checkpoint_request is not None:
+        checkpoint_requested = bool(checkpoint_request())
+    return JournalSealResult(
+        transaction=record,
+        manifest=new_manifest,
+        disposition="published",
+        checkpoint_requested=checkpoint_requested,
+    )
+
+
+def _quiet_retire_incorporated(
+    paths: CoherencePaths, *, fs_ops: DurableFileOps | None
+) -> None:
+    """§10.7 'open' maintenance: every successful seal also retries
+    below-floor retirement residue (incl. residue an S02 full-refresh or
+    compat-patch cut deferred here).  Cleanup failure is deliberately
+    silent here — residue is harmless, later maintenance retries, and the
+    seal result has no warnings channel (CheckpointResult carries the
+    warnings where the result type supports them)."""
+
+    try:
+        retire_incorporated_journal_records(paths, fs_ops=fs_ops)
+    except Exception:  # noqa: BLE001 — quiet maintenance; never masks a seal
+        pass
+
+
+def _seal_recovery_or_barrier(
+    paths: CoherencePaths,
+    *,
+    publication_error: JournalPublicationError,
+    operation_kind: str,
+    transaction_id: str | None,
+    fs_ops: DurableFileOps | None,
+    checkpoint_request: Callable[[], Any] | None,
+) -> JournalSealResult:
+    """§6.1 steps 4–7: recover conclusively, else raise the hard barrier.
+
+    Identification is transaction-id based and robust to every S01 append
+    failure shape (the append re-raises publication errors in their original
+    form, which does not reliably carry the allocated sequence): read the
+    pre-recovery head, run the deterministic orphan-recovery authority, and
+    then verify whether OUR transaction is committed in the recovered tail.
+    """
+
+    recovered: tuple[JournalTransaction, CoherenceManifest] | None = None
+    durable_evidence = False
+    try:
+        with coherence_lock(paths):
+            manifest = read_manifest(paths, required=True)
+            assert manifest is not None
+            pre_head = manifest.journal_head_seq
+            # The deterministic orphan-recovery authority: adopts a valid
+            # contiguous above-head tail (including our record when durable),
+            # quarantines+raises on anything unclassifiable.  Typed
+            # integrity/account errors propagate (invariant 6).
+            try:
+                manifest = _recover_orphans_locked(paths, manifest, fs_ops=fs_ops)
+            except JournalPublicationError:
+                # The recovery path's OWN durable write failed: the commit
+                # could not be established.  Fall through to identification
+                # with the unadvanced head — the barrier phase must still run.
+                pass
+            head = manifest.journal_head_seq
+            # Is OUR exact transaction committed in the recovered tail?
+            for sequence in range(pre_head + 1, head + 1):
+                record_path = paths.journal_dir / journal_record_filename(sequence)
+                if not record_path.exists():
+                    continue
+                record = _read_record_file(record_path, paths)
+                if record.transaction_id == transaction_id:
+                    recovered = (record, manifest)
+                    break
+            if recovered is None and transaction_id is not None:
+                # Not committed: is there DURABLE EVIDENCE of our verified
+                # effect that could not be committed (record written, head
+                # never advanced past it)?
+                candidate = paths.journal_dir / journal_record_filename(pre_head + 1)
+                if candidate.exists():
+                    try:
+                        record = _read_record_file(candidate, paths)
+                        durable_evidence = record.transaction_id == transaction_id
+                    except JournalIntegrityError:
+                        # Present but unreadable — durable evidence exists.
+                        durable_evidence = True
+    except JournalPublicationError:
+        # Lock/manifest read failures during recovery: treat as unrecovered
+        # and let the barrier phase run (its own failure is preserved).
+        recovered = None
+    if recovered is not None:
+        record, manifest = recovered
+        # 5. Conclusively committed: NO barrier.  Checkpoint evaluation
+        # follows the same post-seal, outside-mutex rule.
+        _quiet_retire_incorporated(paths, fs_ops=fs_ops)
+        checkpoint_requested = False
+        if checkpoint_request is not None:
+            checkpoint_requested = bool(checkpoint_request())
+        return JournalSealResult(
+            transaction=record,
+            manifest=manifest,
+            disposition="recovered_orphan",
+            checkpoint_requested=checkpoint_requested,
+        )
+
+    # 6. Not conclusively committed: the hard barrier MUST be durable before
+    # any coherent failure may be reported (invariant 5 — no false clean).
+    reason = (
+        "verified_effect_unpublishable" if durable_evidence else "journal_publication_failed"
+    )
+    try:
+        raise_global_dirty_barrier(
+            paths,
+            reason_code=reason,
+            transaction_id=transaction_id,
+            affected_region=None,
+            detail=(
+                f"journal seal for operation_kind={operation_kind!r} could not "
+                f"conclusively publish: {publication_error}"
+            ),
+            fs_ops=fs_ops,
+        )
+    except CoherenceError as barrier_error:
+        # 7. BOTH failures are preserved; no coherent success may be reported.
+        raise DirtyBarrierPublicationError(
+            f"dirty barrier publication failed after journal publication failure "
+            f"({reason}): {barrier_error}",
+            original_reason_code=reason,
+            original_transaction_id=transaction_id,
+            journal_head_seq=publication_error.sequence,
+            underlying=barrier_error,
+            path=paths.manifest_path,
+        ) from barrier_error
+    # The barrier is durable; surface the original publication failure.
+    raise publication_error

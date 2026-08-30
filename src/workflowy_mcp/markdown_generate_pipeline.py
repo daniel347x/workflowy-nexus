@@ -948,6 +948,24 @@ async def _launch_phase8_refresh_via_authority(
     """Launch the validated phase-8 co-claim through the one shared authority."""
     from workflowy_mcp.carto_job_governance import launch_carto_refresh_job
 
+    # S04 §7.2: hard-stop admission — the phase-8 child is an independently
+    # owned CARTO launch that may mutate Workflowy; refuse under the hard
+    # barrier BEFORE any job artifact/admission work.
+    from workflowy_mcp.coherence.admission import require_coherence_mutation_admission
+    from workflowy_mcp.coherence.errors import CoherenceBarrierActiveError
+
+    try:
+        await require_coherence_mutation_admission(
+            client._coherence_paths, operation="carto.phase8_refresh_launch"
+        )
+    except CoherenceBarrierActiveError as exc:
+        return {
+            "success": False,
+            "error_kind": "coherence_barrier_active",
+            "error": str(exc),
+            "coherence_admission": exc.refusal_extra(),
+        }
+
     snapshot_path = str(parent_job.get("snapshot_path") or "")
     footprint = parent_job.get("footprint")
     account_scope_id = str(parent_job.get("account_scope_id") or "")

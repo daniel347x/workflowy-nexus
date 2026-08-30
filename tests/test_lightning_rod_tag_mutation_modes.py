@@ -36,6 +36,19 @@ _H3 = "handle-three"
 _AP1 = "[ap:K7M2QF]"
 
 
+async def _noop_mutation_gate(paths, *, operation):
+    """S04 test seam: bypass the hard-stop admission gate (covered by S04 suites)."""
+
+    return None
+
+
+def _stub_coherence_mutation_gate(monkeypatch):
+    monkeypatch.setattr(
+        "workflowy_mcp.coherence.admission.require_coherence_mutation_admission",
+        _noop_mutation_gate,
+    )
+
+
 def _norm(*, operations=None, comment=None, symbols=None, tags=None,
           root_uuids=None, root_uuid=None, favor="uuid", mode="mutate_node_tags"):
     return WorkflowyTagMutationSpec.normalize_from_tool_args(
@@ -579,6 +592,7 @@ class _FakeWebSocket:
 def test_wire_handler_replies_with_full_ledger(monkeypatch):
     client = _TagMutationClient(handles={_H1: _NODE_A, _AP1: _NODE_B})
     monkeypatch.setattr(srv, "get_client", lambda: client)
+    _stub_coherence_mutation_gate(monkeypatch)
     ws = _FakeWebSocket()
     asyncio.run(srv._handle_mutate_node_tags({
         "action": "mutate_node_tags",
@@ -602,6 +616,7 @@ def test_wire_handler_replies_with_full_ledger(monkeypatch):
 def test_wire_handler_invalid_frame_replies_error(monkeypatch):
     client = _TagMutationClient(handles={})
     monkeypatch.setattr(srv, "get_client", lambda: client)
+    _stub_coherence_mutation_gate(monkeypatch)
     ws = _FakeWebSocket()
     asyncio.run(srv._handle_mutate_node_tags({
         "action": "mutate_node_tags",

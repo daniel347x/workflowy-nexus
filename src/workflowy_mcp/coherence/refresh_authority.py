@@ -43,7 +43,11 @@ from .errors import (
     CoherenceStateMissingError,
     RefreshClaimError,
 )
-from .journal_store import _recover_orphans_locked, _validate_committed_range
+from .journal_store import (
+    _recover_orphans_locked,
+    _validate_committed_range,
+    retire_incorporated_journal_records,
+)
 from .paths import CoherencePaths, coherence_lock_async
 from .schema import (
     COMPAT_PATCH_KIND,
@@ -698,6 +702,17 @@ async def _own_full_refresh(
             fs_ops=fs_ops,
         )
 
+        # 7b. S04 §10.7 (A5): physically retire the journal records this
+        # cut just incorporated (their physical deletion was deferred to
+        # S04).  Warning-only — the new epoch is already authoritative.
+        retirement_warnings: list[str] = []
+        try:
+            _retired, retirement_warnings = retire_incorporated_journal_records(
+                paths, fs_ops=fs_ops
+            )
+        except Exception as exc:  # noqa: BLE001 — warning only
+            retirement_warnings = [f"journal retirement failed: {exc}"]
+
         # 8. Construct the refreshing process's current cache: new base +
         # any surviving tail through the final manifest head.
         final_manifest = read_manifest(paths, required=True)
@@ -724,6 +739,11 @@ async def _own_full_refresh(
             node_count=len(view.payload.get("nodes", [])),
             snapshot_timestamp=view.snapshot_timestamp,
             nodes_export=view.payload,
+            details=(
+                {"journal_retirement_warnings": list(retirement_warnings)}
+                if retirement_warnings
+                else None
+            ),
         )
         result_payload = outcome.to_result_dict()
         await _write_claim_status(
@@ -908,10 +928,31 @@ async def run_compat_patch(
             fs_ops=fs_ops,
         )
 
+        # 5b. S04 §10.7 (A5): retire incorporated journal records after a
+        # successful mini-epoch cut as well (warning-only).
+        retirement_warnings: list[str] = []
+        try:
+            _retired, retirement_warnings = retire_incorporated_journal_records(
+                paths, fs_ops=fs_ops
+            )
+        except Exception as exc:  # noqa: BLE001 — warning only
+            retirement_warnings = [f"journal retirement failed: {exc}"]
+
         # 6. Adopt the fully materialized new lineage locally.
         final_manifest = read_manifest(paths, required=True)
         assert final_manifest is not None
         view = materialize_current_payload(paths, final_manifest)
+
+        outcome_details: dict[str, Any] = {
+            "patched": len(targets),
+            "patched_ids": list(targets),
+            "missing_ids": [],
+            "locked": True,
+            "loaded_latest": envelope.path,
+            "snapshot_path": candidate_path,
+        }
+        if retirement_warnings:
+            outcome_details["journal_retirement_warnings"] = list(retirement_warnings)
 
         outcome = RefreshOutcome(
             status="published",
@@ -933,14 +974,7 @@ async def run_compat_patch(
             node_count=len(view.payload.get("nodes", [])),
             snapshot_timestamp=view.snapshot_timestamp,
             nodes_export=view.payload,
-            details={
-                "patched": len(targets),
-                "patched_ids": list(targets),
-                "missing_ids": [],
-                "locked": True,
-                "loaded_latest": envelope.path,
-                "snapshot_path": candidate_path,
-            },
+            details=outcome_details,
         )
         await _write_claim_status(
             paths,

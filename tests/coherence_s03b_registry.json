@@ -6,9 +6,17 @@
     "boundary_factory": "server._mcp_operation_boundary(canonical_name) -> cache_operation_boundary(get_client(), canonical_name)",
     "rule": "the funnel wraps ONLY the handler invocation of specs with cache_backed=True; describe/unknown-verb/validation-failure paths never adopt",
     "cache_free_operations": [
-      "system.ping", "system.broker.status", "system.cache.refresh", "system.config.get",
-      "system.job.status", "system.job.cancel",
-      "slice_group.list", "slice_group.get", "slice_group.create", "slice_group.update", "slice_group.delete"
+      "system.ping",
+      "system.broker.status",
+      "system.cache.refresh",
+      "system.config.get",
+      "system.job.status",
+      "system.job.cancel",
+      "slice_group.list",
+      "slice_group.get",
+      "slice_group.create",
+      "slice_group.update",
+      "slice_group.delete"
     ],
     "cache_free_evidence": {
       "system.ping": "health probe; zero external I/O by contract",
@@ -71,7 +79,8 @@
     "src/workflowy_mcp/carto_job_governance.py::_isolated_task_factory": "new_operation_fresh_context (the injectable isolated task factory itself — the default spawn authority for launch_carto_refresh_job prepared runners; audited A4.6 ledger closure)",
     "src/workflowy_mcp/carto_job_governance.py::launch_carto_refresh_job(task_factory -> prepared runner)": "new_operation_fresh_context via the _isolated_task_factory default (injectable test seam preserved) + preparation boundary established through server._start_carto_refresh_job (the prepared callback's ONE execution-site cache operation boundary, S03B Chain-3 W1)",
     "src/workflowy_mcp/client/api_client_core.py::WorkFlowyClientCore._send_workflowy_write": "same_operation_inherit (send_task: short-lived HTTP subtask of the calling operation)",
-    "src/workflowy_mcp/client/api_client_core.py::WorkFlowyClientCore.create_node": "same_operation_inherit (get_task: the post-POST fetch follow-up subtask of the create operation)"
+    "src/workflowy_mcp/client/api_client_core.py::WorkFlowyClientCore.create_node": "same_operation_inherit (get_task: the post-POST fetch follow-up subtask of the create operation)",
+    "src/workflowy_mcp/coherence/checkpoint.py::request_checkpoint_if_due": "new_operation_fresh_context (S04 checkpoint rotation is an independent operation spawned by the one-flight scheduler, §9.3)"
   },
   "consumer_dispositions": {
     "server._maybe_create_ast_beacon_from_tags": "already-clean (boundary: ws:refresh_file_node front)",
@@ -129,33 +138,462 @@
     "weave_worker.main": "migrated (Gate c + audit A3: claim adoption -> job-basis lineage validation -> pin_worker_operation_cache, the SINGLE manifest-head adoption authority, before mutation work)"
   },
   "allowlist": [
-    {"file": "src/workflowy_mcp/client/api_client_core.py", "function": "WorkFlowyClientCore.__init__", "access_kind": "publisher_write", "reason": "H2-b: the CacheViewPublisher ownership construction (the sole authoritative current-cache root, H3)", "retirement_session": "never (permanent ownership seam)"},
-    {"file": "src/workflowy_mcp/client/api_client_core.py", "function": "WorkFlowyClientCore._cache_populated", "access_kind": "publisher_read", "reason": "H2-b/d: the ONE sanctioned cache-presence check for client-internal legacy eager-patch guards (replaces pre-S03 property reads)", "retirement_session": "S12-S14 per mutation family"},
-    {"file": "src/workflowy_mcp/client/api_client_core.py", "function": "WorkFlowyClientCore._nodes_export_cache (property)", "access_kind": "attribute_read+publisher_read", "reason": "H2-b: the READ-ONLY compatibility derivation of the publisher's current view (the sole surviving ._nodes_export_cache accessor)", "retirement_session": "S16"},
-    {"file": "src/workflowy_mcp/client/api_client_core.py", "function": "WorkFlowyClientCore._nodes_export_cache_timestamp (property)", "access_kind": "attribute_read+publisher_read", "reason": "H2-b: the READ-ONLY timestamp derivation of the current view's base lineage", "retirement_session": "S16"},
-    {"file": "src/workflowy_mcp/client/api_client_core.py", "function": "WorkFlowyClientCore._get_nodes_export_cache_nodes", "access_kind": "accessor+snapshot_read", "reason": "H2-b: the §6.4 accessor itself (explicit view= or task-local snapshot; loud outside a boundary)", "retirement_session": "S16"},
-    {"file": "src/workflowy_mcp/client/api_client_core.py", "function": "WorkFlowyClientCore._publish_lineage_view", "access_kind": "publisher_write", "reason": "H2-c/e: the ONE real-adoption adapter (warm start, S02 refresh/compat-patch local adoption, job-basis lineage integration)", "retirement_session": "S16"},
-    {"file": "src/workflowy_mcp/client/api_client_core.py", "function": "WorkFlowyClientCore.publish_local_cache_view", "access_kind": "publisher_write", "reason": "H2-d: the §6.2 transition COW bridge (client-bound)", "retirement_session": "S12-S14 per mutation family"},
-    {"file": "src/workflowy_mcp/client/api_client_core.py", "function": "WorkFlowyClientCore._capture_view_and_dirty", "access_kind": "publisher_read", "reason": "H2-b: the B1.1 welded (view, dirty) read inside ONE publisher-synchronized section", "retirement_session": "S16"},
-    {"file": "src/workflowy_mcp/client/api_client_core.py", "function": "WorkFlowyClientCore._adopt_coherence_head", "access_kind": "adoption_adapter", "reason": "H2-a: the §7.1 operation-boundary adoption adapter", "retirement_session": "never (permanent coherence seam)"},
-    {"file": "src/workflowy_mcp/client/api_client_core.py", "function": "WorkFlowyClientCore._mark_nodes_export_dirty", "access_kind": "publisher_write", "reason": "H2-d: legacy dirty bookkeeping serialized under the publisher mutex (§6.2)", "retirement_session": "S16"},
-    {"file": "src/workflowy_mcp/client/api_client_core.py", "function": "WorkFlowyClientCore._apply_create_to_nodes_export_cache", "access_kind": "cow_transform", "reason": "H2-d: transition COW patcher", "retirement_session": "S07"},
-    {"file": "src/workflowy_mcp/client/api_client_core.py", "function": "WorkFlowyClientCore._apply_update_to_nodes_export_cache", "access_kind": "cow_transform", "reason": "H2-d: transition COW patcher", "retirement_session": "S12"},
-    {"file": "src/workflowy_mcp/client/api_client_core.py", "function": "WorkFlowyClientCore._apply_delete_to_nodes_export_cache", "access_kind": "cow_transform", "reason": "H2-d: transition COW patcher", "retirement_session": "S14"},
-    {"file": "src/workflowy_mcp/client/api_client_core.py", "function": "WorkFlowyClientCore._apply_move_to_nodes_export_cache", "access_kind": "cow_transform", "reason": "H2-d: transition COW patcher", "retirement_session": "S13"},
-    {"file": "src/workflowy_mcp/client/api_client_core.py", "function": "WorkFlowyClientCore.update_cached_node_name", "access_kind": "cow_transform", "reason": "H2-d: transition COW patcher", "retirement_session": "S12"},
-    {"file": "src/workflowy_mcp/client/api_client_core.py", "function": "WorkFlowyClientCore.update_cached_node_note", "access_kind": "cow_transform", "reason": "H2-d: transition COW patcher", "retirement_session": "S12"},
-    {"file": "src/workflowy_mcp/client/api_client_core.py", "function": "WorkFlowyClientCore._load_nodes_export_cache_from_disk", "access_kind": "bootstrap_warmstart", "reason": "H2-e: manifest warm start (publishes through _publish_lineage_view)", "retirement_session": "never (permanent bootstrap seam)"},
-    {"file": "src/workflowy_mcp/client/api_client_core.py", "function": "WorkFlowyClientCore.refresh_nodes_export_cache", "access_kind": "epoch_publication", "reason": "H2-c: the S02 refresh authority integration", "retirement_session": "never (the refresh authority itself)"},
-    {"file": "src/workflowy_mcp/client/api_client_core.py", "function": "WorkFlowyClientCore.patch_nodes_export_snapshot_on_disk", "access_kind": "epoch_publication", "reason": "H2-c: the S02 compat-patch mini-epoch integration", "retirement_session": "S16"},
-    {"file": "src/workflowy_mcp/client/api_client_etch.py", "function": "export_nodes_impl", "access_kind": "attribute_read+publisher_read", "reason": "H2-c: the _allow_api_refresh refresh branch reads the adopted payload post-authority (the property read survives ONLY there); the pre-S03 boundary-less property fallback is RETIRED — boundary-less + populated publisher raises CacheViewError (S03 closure, CF-S03CR-01)", "retirement_session": "S16"},
-    {"file": "src/workflowy_mcp/server.py", "function": "_select_manifest_linked_snapshot", "access_kind": "publisher_write", "reason": "H2-e: launcher-side job-basis local adoption through client._publish_lineage_view", "retirement_session": "S15/S16"},
-    {"file": "src/workflowy_mcp/server.py", "function": "_manifest_base_usable", "access_kind": "manifest_read", "reason": "H2-c: S02 skip-toggle gate (usable-base check)", "retirement_session": "S17 (skip-toggle retirement)"},
-    {"file": "src/workflowy_mcp/coherence/operation_cache.py", "function": "_authority_identity", "access_kind": "publisher_read", "reason": "B1.2 authority-identity derivation (getattr string form)", "retirement_session": "never (coherence authority internals)"},
-    {"file": "src/workflowy_mcp/coherence/operation_cache.py", "function": "capture_operation_cache", "access_kind": "snapshot_capture", "reason": "H2-a: the operation-boundary authority itself", "retirement_session": "never"},
-    {"file": "src/workflowy_mcp/coherence/operation_cache.py", "function": "cache_operation_boundary", "access_kind": "snapshot_capture", "reason": "H2-a: the operation-boundary authority itself", "retirement_session": "never"},
-    {"file": "src/workflowy_mcp/coherence/operation_cache.py", "function": "pin_worker_operation_cache", "access_kind": "snapshot_capture", "reason": "H2-a: the §7.1 worker-scope pin (Gate c)", "retirement_session": "never"},
-    {"file": "src/workflowy_mcp/coherence/operation_cache.py", "function": "publish_local_cache_view", "access_kind": "publisher_write", "reason": "H2-d: the §6.2 transition COW bridge (module-level)", "retirement_session": "S16"},
-    {"file": "src/workflowy_mcp/coherence/adoption.py", "function": "adopt_manifest_head", "access_kind": "publisher_write", "reason": "H2-a: the journal adoption engine", "retirement_session": "never"}
-  ]
+    {
+      "file": "src/workflowy_mcp/client/api_client_core.py",
+      "function": "WorkFlowyClientCore.__init__",
+      "access_kind": "publisher_write",
+      "reason": "H2-b: the CacheViewPublisher ownership construction (the sole authoritative current-cache root, H3)",
+      "retirement_session": "never (permanent ownership seam)"
+    },
+    {
+      "file": "src/workflowy_mcp/client/api_client_core.py",
+      "function": "WorkFlowyClientCore._cache_populated",
+      "access_kind": "publisher_read",
+      "reason": "H2-b/d: the ONE sanctioned cache-presence check for client-internal legacy eager-patch guards (replaces pre-S03 property reads)",
+      "retirement_session": "S12-S14 per mutation family"
+    },
+    {
+      "file": "src/workflowy_mcp/client/api_client_core.py",
+      "function": "WorkFlowyClientCore._nodes_export_cache (property)",
+      "access_kind": "attribute_read+publisher_read",
+      "reason": "H2-b: the READ-ONLY compatibility derivation of the publisher's current view (the sole surviving ._nodes_export_cache accessor)",
+      "retirement_session": "S16"
+    },
+    {
+      "file": "src/workflowy_mcp/client/api_client_core.py",
+      "function": "WorkFlowyClientCore._nodes_export_cache_timestamp (property)",
+      "access_kind": "attribute_read+publisher_read",
+      "reason": "H2-b: the READ-ONLY timestamp derivation of the current view's base lineage",
+      "retirement_session": "S16"
+    },
+    {
+      "file": "src/workflowy_mcp/client/api_client_core.py",
+      "function": "WorkFlowyClientCore._get_nodes_export_cache_nodes",
+      "access_kind": "accessor+snapshot_read",
+      "reason": "H2-b: the §6.4 accessor itself (explicit view= or task-local snapshot; loud outside a boundary)",
+      "retirement_session": "S16"
+    },
+    {
+      "file": "src/workflowy_mcp/client/api_client_core.py",
+      "function": "WorkFlowyClientCore._publish_lineage_view",
+      "access_kind": "publisher_write",
+      "reason": "H2-c/e: the ONE real-adoption adapter (warm start, S02 refresh/compat-patch local adoption, job-basis lineage integration)",
+      "retirement_session": "S16"
+    },
+    {
+      "file": "src/workflowy_mcp/client/api_client_core.py",
+      "function": "WorkFlowyClientCore.publish_local_cache_view",
+      "access_kind": "publisher_write",
+      "reason": "H2-d: the §6.2 transition COW bridge (client-bound)",
+      "retirement_session": "S12-S14 per mutation family"
+    },
+    {
+      "file": "src/workflowy_mcp/client/api_client_core.py",
+      "function": "WorkFlowyClientCore._capture_view_and_dirty",
+      "access_kind": "publisher_read",
+      "reason": "H2-b: the B1.1 welded (view, dirty) read inside ONE publisher-synchronized section",
+      "retirement_session": "S16"
+    },
+    {
+      "file": "src/workflowy_mcp/client/api_client_core.py",
+      "function": "WorkFlowyClientCore._adopt_coherence_head",
+      "access_kind": "adoption_adapter",
+      "reason": "H2-a: the §7.1 operation-boundary adoption adapter",
+      "retirement_session": "never (permanent coherence seam)"
+    },
+    {
+      "file": "src/workflowy_mcp/client/api_client_core.py",
+      "function": "WorkFlowyClientCore._mark_nodes_export_dirty",
+      "access_kind": "publisher_write",
+      "reason": "H2-d: legacy dirty bookkeeping serialized under the publisher mutex (§6.2)",
+      "retirement_session": "S16"
+    },
+    {
+      "file": "src/workflowy_mcp/client/api_client_core.py",
+      "function": "WorkFlowyClientCore._apply_create_to_nodes_export_cache",
+      "access_kind": "cow_transform",
+      "reason": "H2-d: transition COW patcher",
+      "retirement_session": "S07"
+    },
+    {
+      "file": "src/workflowy_mcp/client/api_client_core.py",
+      "function": "WorkFlowyClientCore._apply_update_to_nodes_export_cache",
+      "access_kind": "cow_transform",
+      "reason": "H2-d: transition COW patcher",
+      "retirement_session": "S12"
+    },
+    {
+      "file": "src/workflowy_mcp/client/api_client_core.py",
+      "function": "WorkFlowyClientCore._apply_delete_to_nodes_export_cache",
+      "access_kind": "cow_transform",
+      "reason": "H2-d: transition COW patcher",
+      "retirement_session": "S14"
+    },
+    {
+      "file": "src/workflowy_mcp/client/api_client_core.py",
+      "function": "WorkFlowyClientCore._apply_move_to_nodes_export_cache",
+      "access_kind": "cow_transform",
+      "reason": "H2-d: transition COW patcher",
+      "retirement_session": "S13"
+    },
+    {
+      "file": "src/workflowy_mcp/client/api_client_core.py",
+      "function": "WorkFlowyClientCore.update_cached_node_name",
+      "access_kind": "cow_transform",
+      "reason": "H2-d: transition COW patcher",
+      "retirement_session": "S12"
+    },
+    {
+      "file": "src/workflowy_mcp/client/api_client_core.py",
+      "function": "WorkFlowyClientCore.update_cached_node_note",
+      "access_kind": "cow_transform",
+      "reason": "H2-d: transition COW patcher",
+      "retirement_session": "S12"
+    },
+    {
+      "file": "src/workflowy_mcp/client/api_client_core.py",
+      "function": "WorkFlowyClientCore._load_nodes_export_cache_from_disk",
+      "access_kind": "bootstrap_warmstart",
+      "reason": "H2-e: manifest warm start (publishes through _publish_lineage_view)",
+      "retirement_session": "never (permanent bootstrap seam)"
+    },
+    {
+      "file": "src/workflowy_mcp/client/api_client_core.py",
+      "function": "WorkFlowyClientCore.refresh_nodes_export_cache",
+      "access_kind": "epoch_publication",
+      "reason": "H2-c: the S02 refresh authority integration",
+      "retirement_session": "never (the refresh authority itself)"
+    },
+    {
+      "file": "src/workflowy_mcp/client/api_client_core.py",
+      "function": "WorkFlowyClientCore.patch_nodes_export_snapshot_on_disk",
+      "access_kind": "epoch_publication",
+      "reason": "H2-c: the S02 compat-patch mini-epoch integration",
+      "retirement_session": "S16"
+    },
+    {
+      "file": "src/workflowy_mcp/client/api_client_etch.py",
+      "function": "export_nodes_impl",
+      "access_kind": "attribute_read+publisher_read",
+      "reason": "H2-c: the _allow_api_refresh refresh branch reads the adopted payload post-authority (the property read survives ONLY there); the pre-S03 boundary-less property fallback is RETIRED — boundary-less + populated publisher raises CacheViewError (S03 closure, CF-S03CR-01)",
+      "retirement_session": "S16"
+    },
+    {
+      "file": "src/workflowy_mcp/server.py",
+      "function": "_select_manifest_linked_snapshot",
+      "access_kind": "publisher_write",
+      "reason": "H2-e: launcher-side job-basis local adoption through client._publish_lineage_view",
+      "retirement_session": "S15/S16"
+    },
+    {
+      "file": "src/workflowy_mcp/server.py",
+      "function": "_manifest_base_usable",
+      "access_kind": "manifest_read",
+      "reason": "H2-c: S02 skip-toggle gate (usable-base check)",
+      "retirement_session": "S17 (skip-toggle retirement)"
+    },
+    {
+      "file": "src/workflowy_mcp/coherence/operation_cache.py",
+      "function": "_authority_identity",
+      "access_kind": "publisher_read",
+      "reason": "B1.2 authority-identity derivation (getattr string form)",
+      "retirement_session": "never (coherence authority internals)"
+    },
+    {
+      "file": "src/workflowy_mcp/coherence/operation_cache.py",
+      "function": "capture_operation_cache",
+      "access_kind": "snapshot_capture",
+      "reason": "H2-a: the operation-boundary authority itself",
+      "retirement_session": "never"
+    },
+    {
+      "file": "src/workflowy_mcp/coherence/operation_cache.py",
+      "function": "cache_operation_boundary",
+      "access_kind": "snapshot_capture",
+      "reason": "H2-a: the operation-boundary authority itself",
+      "retirement_session": "never"
+    },
+    {
+      "file": "src/workflowy_mcp/coherence/operation_cache.py",
+      "function": "pin_worker_operation_cache",
+      "access_kind": "snapshot_capture",
+      "reason": "H2-a: the §7.1 worker-scope pin (Gate c)",
+      "retirement_session": "never"
+    },
+    {
+      "file": "src/workflowy_mcp/coherence/operation_cache.py",
+      "function": "publish_local_cache_view",
+      "access_kind": "publisher_write",
+      "reason": "H2-d: the §6.2 transition COW bridge (module-level)",
+      "retirement_session": "S16"
+    },
+    {
+      "file": "src/workflowy_mcp/coherence/adoption.py",
+      "function": "adopt_manifest_head",
+      "access_kind": "publisher_write",
+      "reason": "H2-a: the journal adoption engine",
+      "retirement_session": "never"
+    }
+  ],
+  "admission_classes": {
+    "mcp:node.edit": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'node' (dispatch_operation)",
+      "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
+      "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
+    },
+    "mcp:node.update_emoji": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'node' (dispatch_operation)",
+      "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
+      "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
+    },
+    "mcp:node.prepend_emoji": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'node' (dispatch_operation)",
+      "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
+      "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
+    },
+    "mcp:node.append_emoji": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'node' (dispatch_operation)",
+      "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
+      "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
+    },
+    "mcp:node.etch": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'node' (dispatch_operation)",
+      "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
+      "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
+    },
+    "mcp:node.move": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'node' (dispatch_operation)",
+      "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
+      "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
+    },
+    "mcp:node.complete": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'node' (dispatch_operation)",
+      "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
+      "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
+    },
+    "mcp:node.uncomplete": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'node' (dispatch_operation)",
+      "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
+      "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
+    },
+    "mcp:node.delete": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'node' (dispatch_operation)",
+      "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
+      "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
+    },
+    "mcp:tag.add": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'tag' (dispatch_operation)",
+      "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
+      "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
+    },
+    "mcp:tag.remove": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'tag' (dispatch_operation)",
+      "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
+      "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
+    },
+    "mcp:tag.rename": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'tag' (dispatch_operation)",
+      "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
+      "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
+    },
+    "mcp:tag.batch": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'tag' (dispatch_operation)",
+      "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
+      "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
+    },
+    "mcp:tag.purge.apply": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'tag' (dispatch_operation)",
+      "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
+      "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
+    },
+    "mcp:anchor.dock.create": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'anchor' (dispatch_operation)",
+      "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
+      "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
+    },
+    "mcp:anchor.dock.update": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'anchor' (dispatch_operation)",
+      "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
+      "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
+    },
+    "mcp:anchor.dock.promote": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'anchor' (dispatch_operation)",
+      "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
+      "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
+    },
+    "mcp:anchor.dock.demote": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'anchor' (dispatch_operation)",
+      "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
+      "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
+    },
+    "mcp:anchor.point.capture": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'anchor' (dispatch_operation)",
+      "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
+      "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
+    },
+    "mcp:anchor.point.assign_id": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'anchor' (dispatch_operation)",
+      "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
+      "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
+    },
+    "mcp:anchor.point.remove_id": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'anchor' (dispatch_operation)",
+      "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
+      "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
+    },
+    "mcp:slice_group.merge.persist": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'slice_group' (dispatch_operation)",
+      "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
+      "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
+    },
+    "mcp:slice_group.purge.apply": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'slice_group' (dispatch_operation)",
+      "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
+      "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
+    },
+    "mcp:beacon.tags.ensure": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'beacon' (dispatch_operation)",
+      "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
+      "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
+    },
+    "mcp:beacon.tags.remove": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'beacon' (dispatch_operation)",
+      "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
+      "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
+    },
+    "mcp:beacon.sync_node": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'beacon' (dispatch_operation)",
+      "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
+      "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
+    },
+    "mcp:beacon.map.refresh": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'beacon' (dispatch_operation)",
+      "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
+      "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
+    },
+    "ws:mutate_node_tags": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "require_coherence_mutation_admission",
+      "owner": "server._handle_mutate_node_tags",
+      "first_side_effect": "wire spec parse + _lightning_rod_mutate_tags orchestrator",
+      "recheck": null
+    },
+    "ws:merge_slice_groups": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "require_coherence_mutation_admission",
+      "owner": "server._handle_merge_slice_groups",
+      "first_side_effect": "wire spec parse + _merge_slice_groups orchestrator (cache-compiled plan)",
+      "recheck": null
+    },
+    "carto:refresh_launch": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_require_carto_launch_admission",
+      "owner": "server._start_carto_refresh_job (all detached F12+1/3/4/5 + beacon.map.refresh)",
+      "first_side_effect": "credential/env build + job artifact creation + admission",
+      "recheck": "detached worker is launch-gated (no mid-flight abort in S04); weave_worker.main adopts at bootstrap"
+    },
+    "carto:markdown_generate_launch": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_require_carto_launch_admission",
+      "owner": "server._start_carto_markdown_generate_job",
+      "first_side_effect": "dedupe/gate evaluation + job artifact creation + admission",
+      "recheck": "detached worker is launch-gated (no mid-flight abort in S04)"
+    },
+    "carto:bulk_apply_launch": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_require_carto_launch_admission",
+      "owner": "server._start_carto_bulk_visible_apply_job",
+      "first_side_effect": "dedupe/gate evaluation + job artifact creation + admission",
+      "recheck": "runner recheck inside the dispatched job (require_coherence_mutation_admission before _run_carto_bulk_visible_apply_job)"
+    },
+    "carto:phase8_refresh_launch": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "require_coherence_mutation_admission",
+      "owner": "markdown_generate_pipeline._launch_phase8_refresh_via_authority",
+      "first_side_effect": "env build + phase-8 claim admission",
+      "recheck": "detached worker is launch-gated (no mid-flight abort in S04)"
+    },
+    "job:background_task": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "require_coherence_mutation_admission (runner recheck)",
+      "owner": "server._start_background_job (async etch / merge.persist / purge.apply runners)",
+      "first_side_effect": "job record creation (front admission runs at dispatch BEFORE creation)",
+      "recheck": "runner recheck inside the independently dispatched task (zero mutations when dirt became active after queueing)"
+    },
+    "worker:weave_worker.main": {
+      "class": "launch_gated",
+      "gate": "launch admission only (no mid-flight abort in S04; transition terminal-refresh heals)",
+      "owner": "weave_worker.main (detached CARTO workers)",
+      "first_side_effect": "claim adoption at bootstrap (post-launch)",
+      "recheck": null
+    },
+    "legacy:mutation_tools": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_wrap_legacy_cache_operation_boundary (mode-aware resolution via LEGACY_TOOL_MAPPING)",
+      "owner": "legacy-profile FastMCP tools (37)",
+      "first_side_effect": "legacy handler invocation",
+      "recheck": null
+    },
+    "ws:save_nodes_export_cache": {
+      "class": "proceed_exception",
+      "gate": "n/a — disabled-in-transition surface (structured refusal by S02)",
+      "owner": "websocket_handler save_nodes_export_cache action",
+      "first_side_effect": "none (always refused)",
+      "recheck": null
+    }
+  }
 }
