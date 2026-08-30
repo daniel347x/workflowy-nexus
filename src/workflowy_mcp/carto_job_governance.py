@@ -3964,7 +3964,7 @@ def _isolated_task_factory(coro: Any) -> Any:
 #   id=carto-governance@refresh-launch-authority,
 #   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-workflowy-cache,f9-f12-handlers,core-v1-keep,
 #   kind=ast,
-#   comment=Only CARTO_REFRESH detached-worker launch authority: exact negative gate, PRE/B0/INHERIT freshness, admission, prepared background task, structured launcher rollback with exact blocked-cleanup supervision, public governance_cleanup_required classification with blocking artifacts, universal finalize, and launcher-to-worker handoff.,
+#   comment=Only CARTO_REFRESH detached-worker launch authority: exact negative gate, PRE/B0/INHERIT freshness, admission, prepared background task, structured launcher rollback with exact blocked-cleanup supervision, public governance_cleanup_required classification with blocking artifacts, universal finalize, and launcher-to-worker handoff; the prepared task terminalizes a coherence hard-stop refusal as typed coherence_barrier_active diagnostics + exact-token finalize with zero preparation side effects and no worker spawn (S04 Remediation Chain 2).,
 # ]
 async def launch_carto_refresh_job(
     *,
