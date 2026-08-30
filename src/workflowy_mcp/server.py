@@ -9778,7 +9778,7 @@ async def _require_carto_launch_admission(operation: str) -> dict | None:
 #   id=carto-governance@server-refresh-wrapper,
 #   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-workflowy-cache,f9-f12-handlers,core-v1-keep,
 #   kind=ast,
-#   comment=Thin server compatibility wrapper over the dependency-light shared CARTO_REFRESH launch authority; supplies credentials, explicit snapshot freshness, and path/graph footprint resolution while preserving structured governance_cleanup_required launch failures unchanged; S03B Chain-3 (W1): wraps every prepared callback in ONE execution-site cache_operation_boundary (the isolated prepared task's only operation boundary, entered via prepared_runner after obtain_freshness).,
+#   comment=Thin server compatibility wrapper over the dependency-light shared CARTO_REFRESH launch authority; supplies credentials, explicit snapshot freshness, and path/graph footprint resolution while preserving structured governance_cleanup_required launch failures unchanged; S03B Chain-3 (W1): wraps every prepared callback in ONE execution-site cache_operation_boundary (the isolated prepared task's only operation boundary, entered via prepared_runner after obtain_freshness); S04 Remediation Chain 2: the wrapped callback rechecks the shared require_coherence_mutation_admission authority AFTER boundary adoption + freshness, immediately before preparation side effects — refusal persists typed coherence_barrier_active diagnostics, finalizes the exact claim, and never spawns the worker.,
 # ]
 async def _start_carto_refresh_job(
     root_uuid: str,
@@ -9857,6 +9857,25 @@ async def _start_carto_refresh_job(
             # rewrites the already-pinned task snapshot (designed
             # non-advance, not a defect).
             async with _mcp_operation_boundary(f"carto-prepare:{mode}:{root_uuid}"):
+                # S04 Remediation Chain 2 (work-order item 2): the execution-side
+                # hard-stop recheck — AFTER this task's operation-boundary
+                # adoption and the prepared runner's freshness work, IMMEDIATELY
+                # BEFORE the preparation callback's side effects (source-file
+                # writes, update_node, compat-patch epoch publication, local
+                # cache mutation).  The front launch gate may have been clean
+                # while another process raised the barrier mid-flight; this is
+                # the ONE shared authority (no second hard-stop predicate).  A
+                # refusal propagates to prepared_runner, which persists typed
+                # coherence_barrier_active job diagnostics, finalizes the exact
+                # CARTO claim through the existing token-safe path, and never
+                # spawns the detached worker.  The weave_worker.main recheck
+                # (Chain 1) remains as the DISTINCT worker-dispatch gate.
+                from .coherence.admission import require_coherence_mutation_admission
+
+                await require_coherence_mutation_admission(
+                    _admission_coherence_paths,
+                    operation=f"carto.prepare:{mode}",
+                )
                 import inspect
 
                 value = user_preparation(prepared_payload, selection)

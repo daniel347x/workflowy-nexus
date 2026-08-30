@@ -47,6 +47,7 @@ from .journal_store import (
     _read_record_file,
     _recover_orphans_locked,
     _validate_committed_range,
+    _validate_record_against_manifest,
     append_journal_transaction,
     retire_incorporated_journal_records,
 )
@@ -135,11 +136,19 @@ class BarrierPublicationResult:
 
 @dataclass(frozen=True)
 class JournalSealResult:
-    """The outcome of one :func:`seal_verified_journal_transaction` call."""
+    """The outcome of one :func:`seal_verified_journal_transaction` call.
 
-    transaction: JournalTransaction
+    ``transaction`` is None exactly when the disposition is
+    ``recovered_incorporated``: the exact transaction was conclusively
+    committed (its attempted sequence was adopted and then incorporated
+    into the base by an epoch publisher) but its immutable record was
+    physically retired before the recovery resumed, so it can no longer
+    be returned.  Never fabricated.
+    """
+
+    transaction: JournalTransaction | None
     manifest: CoherenceManifest
-    disposition: Literal["published", "recovered_orphan"]
+    disposition: Literal["published", "recovered_orphan", "recovered_incorporated"]
     checkpoint_requested: bool
 
 
@@ -324,7 +333,7 @@ def raise_global_dirty_barrier(
 #   id=coherence@journal-seal,
 #   slice_labels=nexus--architecture,ra-coherence,ra-coherence-journal,carto-governance,core-v1-keep,
 #   kind=ast,
-#   comment=S04 ONE production journal-sealing door (H3): wraps the S01 physical append; the record-durable/head-not-advanced fault reacquires through deterministic orphan recovery and returns recovered_orphan when the exact transaction is committed at the expected sequence; otherwise raises the hard barrier BEFORE any coherent-failure report (DirtyBarrierPublicationError preserves both failures); local cache application is callers' post-seal concern, never pre-publication; checkpoint evaluation happens only after a successful seal, outside every mutex, and checkpoint scheduling/maintenance failure NEVER propagates out of the sealer once record+head are durable (bounded logger diagnostics; Remediation Chain 1 item 2).,
+#   comment=S04 ONE production journal-sealing door (H3): wraps the S01 physical append; the record-durable/head-not-advanced fault reacquires through deterministic orphan recovery and recognizes the exact transaction by ATTEMPTED identity (pre-generated transaction id + attempted sequence stamped on every post-record failure) — committed when its record is committed at the attempted sequence (own recovery, own visible manifest write, or another process's adoption) or already incorporated at/below the base watermark (recovered_incorporated), never restricted to records adopted by the current invocation; otherwise raises the hard barrier BEFORE any coherent-failure report (DirtyBarrierPublicationError preserves both failures); local cache application is callers' post-seal concern, never pre-publication; checkpoint evaluation happens only after a successful seal, outside every mutex, and checkpoint scheduling/maintenance failure NEVER propagates out of the sealer once record+head are durable (bounded logger diagnostics; Remediation Chain 1 item 2).,
 # ]
 def seal_verified_journal_transaction(
     paths: CoherencePaths,
@@ -351,8 +360,14 @@ def seal_verified_journal_transaction(
        ``checkpoint_request`` hook runs here, never mid-append);
     4. on the known record-durable/head-not-advanced fault, reacquire
        through the S01 deterministic orphan recovery path;
-    5. if the exact transaction is now committed at the expected
-       sequence/head, return ``recovered_orphan`` with NO barrier;
+    5. if the exact transaction is conclusively committed — its immutable
+       record committed at the ATTEMPTED SEQUENCE (adopted by this
+       recovery, made visible by our own failed manifest write, or adopted
+       by ANOTHER process), or the attempted sequence already incorporated
+       at/below the base watermark — return ``recovered_orphan`` /
+       ``recovered_incorporated`` with NO barrier (identification is never
+       restricted to records adopted by the current recovery invocation —
+       S04 Remediation Chain 2);
     6. otherwise raise the hard barrier with reason
        ``verified_effect_unpublishable`` (durable evidence of the verified
        effect exists but could not be committed) or
@@ -465,20 +480,41 @@ def _seal_recovery_or_barrier(
 ) -> JournalSealResult:
     """§6.1 steps 4–7: recover conclusively, else raise the hard barrier.
 
-    Identification is transaction-id based and robust to every S01 append
-    failure shape (the append re-raises publication errors in their original
-    form, which does not reliably carry the allocated sequence): read the
-    pre-recovery head, run the deterministic orphan-recovery authority, and
-    then verify whether OUR transaction is committed in the recovered tail.
+    Identification (S04 Remediation Chain 2) is exact-transaction based and
+    NEVER restricted to records adopted by the current recovery invocation:
+
+    - the ATTEMPTED identity is reliable: the sealer pre-generates the
+      transaction id, and the append stamps the ATTEMPTED SEQUENCE onto
+      every post-record publication failure;
+    - sequence allocation is serialized under the coherence lock, so only
+      this append can have written a record at the attempted sequence, and
+      the manifest head / base watermark can advance past that sequence
+      ONLY by adopting (and later incorporating) that exact record;
+    - the exact transaction is therefore CONCLUSIVELY COMMITTED when
+      (a) its immutable record exists at the attempted sequence and the
+      current head covers it — whether the head advanced via THIS
+      recovery, became visible from our own failed manifest write, or was
+      advanced by ANOTHER process that already adopted the orphan; or
+      (b) the attempted sequence already lies at or below the base
+      incorporation watermark — the record was adopted, checkpointed into
+      the new base, and physically retired before this recovery resumed
+      (disposition ``recovered_incorporated``; no barrier).
+
+    A genuinely unprovable outcome still raises the hard barrier; strict
+    account/epoch/sequence integrity checks are unchanged (a head covering
+    the attempted sequence while its record is absent WITHOUT
+    incorporation is impossible by construction and fails closed as
+    :class:`JournalIntegrityError`).
     """
 
+    attempted_sequence = publication_error.sequence
     recovered: tuple[JournalTransaction, CoherenceManifest] | None = None
+    incorporated_manifest: CoherenceManifest | None = None
     durable_evidence = False
     try:
         with coherence_lock(paths):
             manifest = read_manifest(paths, required=True)
             assert manifest is not None
-            pre_head = manifest.journal_head_seq
             # The deterministic orphan-recovery authority: adopts a valid
             # contiguous above-head tail (including our record when durable),
             # quarantines+raises on anything unclassifiable.  Typed
@@ -491,31 +527,82 @@ def _seal_recovery_or_barrier(
                 # with the unadvanced head — the barrier phase must still run.
                 pass
             head = manifest.journal_head_seq
-            # Is OUR exact transaction committed in the recovered tail?
-            for sequence in range(pre_head + 1, head + 1):
-                record_path = paths.journal_dir / journal_record_filename(sequence)
-                if not record_path.exists():
-                    continue
-                record = _read_record_file(record_path, paths)
-                if record.transaction_id == transaction_id:
-                    recovered = (record, manifest)
-                    break
-            if recovered is None and transaction_id is not None:
-                # Not committed: is there DURABLE EVIDENCE of our verified
-                # effect that could not be committed (record written, head
-                # never advanced past it)?
-                candidate = paths.journal_dir / journal_record_filename(pre_head + 1)
-                if candidate.exists():
-                    try:
-                        record = _read_record_file(candidate, paths)
-                        durable_evidence = record.transaction_id == transaction_id
-                    except JournalIntegrityError:
-                        # Present but unreadable — durable evidence exists.
+            floor = manifest.journal_floor_seq
+            watermark = manifest.base_incorporated_through_seq
+            if attempted_sequence is not None:
+                if attempted_sequence <= watermark:
+                    # Incorporated: adoption is the ONLY path past an
+                    # attempted sequence (sequence ownership + contiguity),
+                    # so the exact transaction is conclusively committed even
+                    # though its record was retired before we resumed.
+                    incorporated_manifest = manifest
+                else:
+                    record_path = paths.journal_dir / journal_record_filename(
+                        attempted_sequence
+                    )
+                    if record_path.exists():
                         durable_evidence = True
+                        record: JournalTransaction | None
+                        try:
+                            record = _read_record_file(record_path, paths)
+                        except JournalIntegrityError:
+                            # Present but unreadable — durable evidence exists.
+                            record = None
+                        if (
+                            record is not None
+                            and record.transaction_id == transaction_id
+                            and head >= attempted_sequence
+                        ):
+                            # Committed at the attempted sequence (strict
+                            # account/epoch/sequence checks unchanged).
+                            _validate_record_against_manifest(
+                                record, manifest, path=record_path
+                            )
+                            recovered = (record, manifest)
+                    elif head >= attempted_sequence:
+                        # Impossible by construction: the head covers the
+                        # attempted sequence while its record is absent and
+                        # the sequence was never incorporated (only
+                        # retirement deletes, only below the floor).
+                        raise JournalIntegrityError(
+                            "journal head advanced past an attempted sequence "
+                            "whose record is absent without incorporation",
+                            path=record_path,
+                            epoch_id=manifest.epoch_id,
+                            sequence=attempted_sequence,
+                        )
+                    # else: the record never became durable (or was
+                    # quarantined as corrupt) — no durable evidence.
+            else:
+                # Defensive fallback (the failure carried no attempted
+                # sequence): scan the WHOLE active tail by transaction id —
+                # identification is still never restricted to records adopted
+                # by THIS recovery invocation.
+                for sequence in range(floor, head + 1):
+                    record_path = paths.journal_dir / journal_record_filename(sequence)
+                    if not record_path.exists():
+                        continue
+                    try:
+                        record = _read_record_file(record_path, paths)
+                    except JournalIntegrityError:
+                        continue
+                    if record.transaction_id == transaction_id:
+                        recovered = (record, manifest)
+                        break
+                if recovered is None and transaction_id is not None:
+                    candidate = paths.journal_dir / journal_record_filename(head + 1)
+                    if candidate.exists():
+                        try:
+                            record = _read_record_file(candidate, paths)
+                            durable_evidence = record.transaction_id == transaction_id
+                        except JournalIntegrityError:
+                            # Present but unreadable — durable evidence exists.
+                            durable_evidence = True
     except JournalPublicationError:
         # Lock/manifest read failures during recovery: treat as unrecovered
         # and let the barrier phase run (its own failure is preserved).
         recovered = None
+        incorporated_manifest = None
     if recovered is not None:
         record, manifest = recovered
         # 5. Conclusively committed: NO barrier.  Checkpoint evaluation
@@ -526,6 +613,19 @@ def _seal_recovery_or_barrier(
             transaction=record,
             manifest=manifest,
             disposition="recovered_orphan",
+            checkpoint_requested=checkpoint_requested,
+        )
+    if incorporated_manifest is not None:
+        # 5b. Conclusively committed AND already incorporated into the base
+        # by an epoch publisher (the record retired before we resumed): NO
+        # barrier.  The exact committed record is no longer retrievable, so
+        # the result carries the current manifest and no transaction.
+        _quiet_retire_incorporated(paths, fs_ops=fs_ops)
+        checkpoint_requested = _invoke_checkpoint_request_safely(checkpoint_request)
+        return JournalSealResult(
+            transaction=None,
+            manifest=incorporated_manifest,
+            disposition="recovered_incorporated",
             checkpoint_requested=checkpoint_requested,
         )
 

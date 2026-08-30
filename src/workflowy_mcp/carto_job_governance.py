@@ -4243,7 +4243,25 @@ async def launch_carto_refresh_job(
                         primary_error=exc,
                     )
             else:
-                _persist_terminal_job(job_file, "failed", str(exc))
+                # S04 Remediation Chain 2 (work-order item 2): a coherence
+                # hard-stop refusal from the prepared task's execution-side
+                # recheck persists TYPED coherence_barrier_active job
+                # diagnostics (mirroring the detached worker's recheck
+                # shape); zero preparation disk/API/cache mutation occurred
+                # and the worker is never spawned.  Lazy import: this module
+                # must stay import-clean of the coherence package (circular
+                # via coherence.durable_io -> this module).
+                from .coherence.errors import CoherenceBarrierActiveError
+
+                if isinstance(exc, CoherenceBarrierActiveError):
+                    _persist_terminal_job(
+                        job_file,
+                        "failed",
+                        f"coherence_barrier_active: {exc}",
+                        error_kind="coherence_barrier_active",
+                    )
+                else:
+                    _persist_terminal_job(job_file, "failed", str(exc))
                 try:
                     await finalize_claim_async(str(claim["claim_id"]), jobs)
                 except GovernanceCleanupError as cleanup_error:

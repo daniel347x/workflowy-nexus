@@ -1,9 +1,19 @@
-"""S04 §12.3 — the mandatory Axiom-7 commutativity race.
+"""S04 §12.3 — the Axiom-7 commutativity ORDER matrix (sequential ordering
+coverage, honestly labeled).
 
 A concurrent exact-node UPDATE (owns name/note/completion) and a sibling
 CREATE's child-order publication (owns membership/order/priority ranks),
-replayed in BOTH sequence orders through two real processes + checkpoint +
-epoch reload, must converge to identical cache state.
+replayed in BOTH sequence orders through checkpoint + epoch reload, must
+converge to identical cache state.
+
+⚠️ HONEST SCOPE LABEL (S04 Remediation Chain 2, work-order item 3): this is
+SEQUENTIAL reducer-ORDER coverage, NOT concurrent-process evidence.  Each
+subprocess below performs BOTH appends itself, one subprocess per ordering
+— "two real processes" in the S04 result meant the two order-run
+subprocesses, never two live concurrent actors.  The GENUINE multi-process
+acceptance matrix (separate live U/C actor subprocesses publishing only
+their own transaction, forced orders, same three oracles) lives in
+``tests/test_coherence_s04_multiprocess_acceptance.py``.
 """
 
 from __future__ import annotations
@@ -127,6 +137,8 @@ def _run_order(tmp_path: Path, order: str, label: str) -> dict:
 
 
 def test_update_vs_sibling_create_commute_through_checkpoint_in_both_orders(tmp_path):
+    """SEQUENTIAL reducer-order coverage: one actor per ordering run (see the
+    module docstring for the honest scope label)."""
     uc = _run_order(tmp_path, "UC", "order_uc")
     cu = _run_order(tmp_path, "CU", "order_cu")
 

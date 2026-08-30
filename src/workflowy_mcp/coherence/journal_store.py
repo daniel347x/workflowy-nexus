@@ -490,7 +490,7 @@ def retire_incorporated_journal_records(
 #   id=coherence@journal-append,
 #   slice_labels=nexus--architecture,carto-governance,core-v1-keep,
 #   kind=ast,
-#   comment=S01 physical journal commit protocol: locked validate/recover/allocate/write-record/advance-head; manifest never points past a missing record; deterministic orphan adoption/quarantine with F2 epoch-lineage rule.,
+#   comment=S01 physical journal commit protocol: locked validate/recover/allocate/write-record/advance-head; manifest never points past a missing record; deterministic orphan adoption/quarantine with F2 epoch-lineage rule; the ATTEMPTED SEQUENCE is stamped onto every post-record publication failure (type preserved) so the S04 sealer's recovery can identify the exact transaction (Remediation Chain 2).,
 # ]
 def append_journal_transaction(
     paths: CoherencePaths,
@@ -536,7 +536,25 @@ def append_journal_transaction(
 
         # 6. Durably write the complete immutable record file FIRST.
         record_path = paths.journal_dir / journal_record_filename(next_sequence)
-        atomic_write_json_durable(record_path, record.to_dict(), fs_ops=fs_ops)
+        try:
+            atomic_write_json_durable(record_path, record.to_dict(), fs_ops=fs_ops)
+        except JournalPublicationError as exc:
+            # Attempted-identity preservation (S04 Remediation Chain 2): the
+            # ATTEMPTED SEQUENCE must ride EVERY post-record append failure
+            # so the sealer's recovery can identify the exact transaction
+            # without depending on the durable layer's error shape (a bare
+            # JournalPublicationError — e.g. the harness's InjectedFault —
+            # does not reliably carry it).  The exception TYPE is preserved
+            # (S01 fault tests assert the exact injected seam).
+            exc.sequence = next_sequence
+            raise
+        except Exception as exc:
+            raise JournalPublicationError(
+                f"journal record publication failed before durability: {exc}",
+                path=record_path,
+                epoch_id=manifest.epoch_id,
+                sequence=next_sequence,
+            ) from exc
 
         # 7. Only after record durability, advance the manifest head.
         try:
@@ -547,11 +565,16 @@ def append_journal_transaction(
                 expected_head_seq=manifest.journal_head_seq,
                 fs_ops=fs_ops,
             )
+        except JournalIntegrityError:
+            raise
+        except JournalPublicationError as exc:
+            # Same attempted-sequence preservation on the head-advancement
+            # failure (the record IS durable above head: leave it as
+            # recoverable evidence — a later locked open adopts it exactly
+            # once).  Type preserved for the S01/S02 injected-fault seams.
+            exc.sequence = next_sequence
+            raise
         except Exception as exc:
-            # The record IS durable above head: leave it as recoverable
-            # evidence (a later locked open adopts it exactly once).
-            if isinstance(exc, (JournalPublicationError, JournalIntegrityError)):
-                raise
             raise JournalPublicationError(
                 f"manifest head publication failed after durable record write: {exc}",
                 path=paths.manifest_path,

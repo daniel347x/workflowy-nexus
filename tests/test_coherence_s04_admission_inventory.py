@@ -193,3 +193,25 @@ def test_every_legacy_mutation_tool_resolves_to_a_classified_canonical():
             ), tool_name
             checked += 1
     assert checked > 0
+
+
+def test_carto_recheck_descriptions_are_current():
+    """S04 Remediation Chain 2 (work-order item 4) — currency assertion:
+    the CARTO recheck descriptions record the PREPARED execution recheck
+    (before preparation side effects) and the DETACHED WORKER recheck
+    (before mutation dispatch); the stale 'launch-gated / no mid-flight
+    abort' wording must never return."""
+
+    classes = _admission_classes()
+    blob = json.dumps(classes).lower()
+    assert "launch-gated" not in blob, "stale 'launch-gated' wording returned"
+    assert "mid-flight abort" not in blob, "stale 'no mid-flight abort' wording returned"
+    refresh = str(classes["carto:refresh_launch"]["recheck"]).lower()
+    assert "prepared" in refresh, "prepared execution recheck not recorded"
+    assert "before preparation" in refresh, "preparation-side-effect timing not recorded"
+    assert "mutation dispatch" in refresh, "detached worker recheck not recorded"
+    assert "weave_worker.main" in refresh
+    for name in ("carto:markdown_generate_launch", "carto:phase8_refresh_launch"):
+        recheck = str(classes[name]["recheck"]).lower()
+        assert "mutation dispatch" in recheck, f"{name}: worker recheck not recorded"
+        assert "weave_worker.main" in recheck, f"{name}: worker gate not named"

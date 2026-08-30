@@ -314,6 +314,10 @@ def test_kill_at_record_write_commits_nothing_and_raises_no_barrier(tmp_path):
 
 
 def test_barrier_and_append_serialize_without_lost_state(tmp_path):
+    """IN-PROCESS THREAD serialization (honest label, S04 Remediation Chain 2):
+    useful thread-level coverage of the mutex discipline; the GENUINE
+    cross-process twin (barrier raiser + journal appender as separate live
+    subprocesses) lives in tests/test_coherence_s04_multiprocess_acceptance.py."""
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
     errors: list[BaseException] = []
     from coherence_harness import s04_append
@@ -347,6 +351,10 @@ def test_barrier_and_append_serialize_without_lost_state(tmp_path):
 
 
 def test_concurrent_rotations_publish_exactly_once(tmp_path):
+    """IN-PROCESS THREAD one-flight coverage (honest label, S04 Remediation
+    Chain 2): the GENUINE cross-process twin (two checkpoint requesters as
+    separate live subprocesses sharing the fixed claim) lives in
+    tests/test_coherence_s04_multiprocess_acceptance.py."""
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
     _based_manifest(paths, tmp_path)
     s04_append_n(paths, 3)
