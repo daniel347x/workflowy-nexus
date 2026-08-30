@@ -1,30 +1,53 @@
 """S04 Remediation Chain 2 (work-order item 3) — the Family-5 acceptance
-matrix, genuinely multi-process.
+matrix, genuinely multi-process AND deterministically rendezvoused
+(Round 2).
 
 Every actor below is a REAL live subprocess sharing one coherence root;
 synchronization is deterministic file/event barriers (sentinel files via
-the harness's ``launch_subprocess`` / ``wait_for_file`` / ``touch``), never
-probabilistic sleeps.  This file supersedes the S04-era evidence that read
+the harness's ``launch_subprocess`` / ``wait_for_file`` / ``touch``) plus
+injected test seams (a durable-writer fsync pause, an acquisition-loop
+sleep ack), never probabilistic sleeps or polling margins as the
+load-bearing proof.  This file supersedes the S04-era evidence that read
 as "two real processes" while running one actor per ordering (the U/C
 reducer-order test) and in-process thread pairs (barrier-vs-append and
 concurrent-rotation) — those remain as honest sequential/in-process
 coverage in their own files; THIS file is the cross-process evidence.
 
-Matrix:
-1. barrier raiser and journal appender as separate live subprocesses;
-2. two checkpoint requesters as separate live subprocesses sharing the
-   fixed RefreshPublicationClaim;
-3. checkpoint publisher versus full-refresh publisher in BOTH claim-first
-   orderings;
-4. U (exact-node UPDATE) and C (sibling CREATE + child-order) as separate
-   process actors, each publishing only its own transaction, forced U→C
-   and C→U, then replay / checkpoint / reload with the same three oracles.
+Round-2 strengthening (work-order item 3): every shared go signal is now
+gated by an explicit actor-ready rendezvous, and every contention claim is
+backed by a forced ordering, not process scheduling:
+
+1. barrier raiser vs journal appender: actor-ready rendezvous + a forced
+   mid-run crossing that HARD-PARKS both actors inside the contention
+   window (the parent verifies both are unfinished at the crossing), so
+   the raiser's first barrier provably lands between the appender's 2nd
+   and 3rd append;
+2. two checkpoint requesters: actor-ready rendezvous; the winning owner is
+   paused AFTER claim acquisition (inside the candidate write, claim
+   held); the loser provably attempts while THAT fixed claim is active —
+   its dedupe disposition (reachable ONLY under an active covering
+   checkpoint claim) plus the still-active winner-owned claim at that
+   moment are the proof;
+3. checkpoint-first vs full refresh: the checkpoint is released only after
+   the refresh actor's injected sleep seam acknowledges it OBSERVED the
+   active checkpoint claim and entered the contended acquisition path
+   (never merely a pre-call launched marker), with the fixed claim
+   verified still active and winner-owned at the release instant;
+4. full-refresh-first vs checkpoint: already rendezvous-forced in Round 1
+   (the checkpoint defer actor launches only after the refresh holds the
+   claim, and its defer disposition is reachable only under an active
+   non-checkpoint claim) — unchanged;
+5. U and C as separate process actors, each publishing only its own
+   transaction: publication orders were already fully forced by
+   go/done sentinels in Round 1 — unchanged; replay / checkpoint / reload
+   in the parent (a third actor) with the same three oracles.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 
 from coherence_harness import (
@@ -45,6 +68,7 @@ from workflowy_mcp.coherence import (
     materialize_current_payload,
     parse_journal_record_filename,
     read_manifest,
+    read_refresh_claim,
     run_checkpoint_rotation,
 )
 
@@ -89,8 +113,14 @@ from coherence_harness import ACCOUNT_A, make_coherence_root, s04_append_n, touc
 
 root = Path(sys.argv[1])
 paths = make_coherence_root(root, ACCOUNT_A, bootstrap=False)
-assert wait_for_file(root / "go", timeout=30)
-s04_append_n(paths, 5)
+touch(root / "ready_appender")
+assert wait_for_file(root / "go", timeout=60)
+# Two appends, then HARD-PARK at the mid-run crossing: the barrier raiser's
+# first raise provably lands while THIS actor is live and mid-run.
+s04_append_n(paths, 2)
+touch(root / "app_mid")
+assert wait_for_file(root / "go_app", timeout=60)
+s04_append_n(paths, 3)
 touch(root / "append_done")
 print("appended")
 """
@@ -103,9 +133,16 @@ from coherence_harness import ACCOUNT_A, make_coherence_root, s04_raise_barrier,
 
 root = Path(sys.argv[1])
 paths = make_coherence_root(root, ACCOUNT_A, bootstrap=False)
-assert wait_for_file(root / "go", timeout=30)
-for index in range(3):
-    s04_raise_barrier(paths, transaction_id=f"tx-actor-{index}")
+touch(root / "ready_raiser")
+assert wait_for_file(root / "go", timeout=60)
+# HARD-PARK at the same crossing until the appender is provably mid-run.
+assert wait_for_file(root / "app_mid", timeout=60)
+touch(root / "raise_ready")
+assert wait_for_file(root / "go_raise", timeout=60)
+s04_raise_barrier(paths, transaction_id="tx-actor-0")
+touch(root / "go_app")
+s04_raise_barrier(paths, transaction_id="tx-actor-1")
+s04_raise_barrier(paths, transaction_id="tx-actor-2")
 touch(root / "barrier_done")
 print("barriers raised")
 """
@@ -113,16 +150,38 @@ print("barriers raised")
 
 def test_barrier_raiser_and_journal_appender_as_separate_subprocesses(tmp_path):
     """Two REAL processes — one appending journal records, one raising
-    barriers — contend on ONE coherence root.  The cross-process mutex
-    serializes every artifact: the journal tail is complete and contiguous,
-    distinct barrier events produce strictly increasing generations, and no
-    valid append clears or masks the barrier (§11.2)."""
+    barriers — contend on ONE coherence root.  Strengthened (Round 2,
+    item 3): an explicit actor-ready rendezvous gates the shared go signal,
+    then a forced mid-run crossing HARD-PARKS both actors inside the
+    contention window (the parent verifies both are unfinished at the
+    crossing), so the raiser's first barrier provably lands between the
+    appender's 2nd and 3rd append — never a scheduler ordering where one
+    actor completes before the other attempts contention.  The
+    cross-process mutex serializes every artifact: the journal tail is
+    complete and contiguous, distinct barrier events produce strictly
+    increasing generations, and no valid append clears or masks the
+    barrier (§11.2)."""
 
     root = tmp_path / "share"
     paths = make_coherence_root(root, ACCOUNT_A)
     appender = launch_subprocess(_APPEND_ACTOR, str(root), str(REPO))
     raiser = launch_subprocess(_BARRIER_ACTOR, str(root), str(REPO))
+    # Actor-ready rendezvous: BOTH actors must signal ready before the
+    # shared go signal is released.
+    assert wait_for_file(root / "ready_appender", timeout=60), "appender never ready"
+    assert wait_for_file(root / "ready_raiser", timeout=60), "raiser never ready"
     touch(root / "go")
+    # The forced mid-run crossing: the appender signals mid-run; the raiser
+    # then signals it is parked at the crossing too.  Both actors are
+    # provably LIVE and UNFINISHED at this moment (both hard-parked on
+    # sentinels the other side has not released).
+    assert wait_for_file(root / "app_mid", timeout=60), "appender never reached mid-run"
+    assert wait_for_file(root / "raise_ready", timeout=60), "raiser never reached the crossing"
+    assert not (root / "append_done").exists()
+    assert not (root / "barrier_done").exists()
+    # Release the raiser: barrier-0 lands while the appender is still
+    # parked; go_app then releases the appender and the remainder races.
+    touch(root / "go_raise")
     out_a, err_a = appender.communicate(timeout=120)
     out_b, err_b = raiser.communicate(timeout=120)
     assert appender.returncode == 0, f"appender failed:\n{err_a}"
@@ -138,49 +197,122 @@ def test_barrier_raiser_and_journal_appender_as_separate_subprocesses(tmp_path):
 # 2. Two checkpoint requesters as separate live subprocesses
 # ---------------------------------------------------------------------------
 
-_CHECKPOINT_ACTOR = r"""
+_CHECKPOINT_RACER = r"""
 import asyncio
 import json
+import os
 import sys
-sys.path.insert(0, sys.argv[2] + "/tests")
+sys.path.insert(0, sys.argv[3] + "/tests")
 from pathlib import Path
-from coherence_harness import ACCOUNT_A, make_coherence_root, s04_checkpoint_config, wait_for_file
-from workflowy_mcp.coherence import run_checkpoint_rotation
+from coherence_harness import (
+    ACCOUNT_A,
+    make_coherence_root,
+    s04_checkpoint_config,
+    touch,
+    wait_for_file,
+)
+from workflowy_mcp.carto_job_governance import (
+    _default_mkdir,
+    _default_replace,
+    _default_tmp_name,
+    _default_unlink,
+    _default_write_fsync,
+)
+from workflowy_mcp.coherence import DurableFileOps, run_checkpoint_rotation
 
 root = Path(sys.argv[1])
+name = sys.argv[2]
 paths = make_coherence_root(root, ACCOUNT_A, bootstrap=False)
-assert wait_for_file(root / "go", timeout=30)
+
+
+def write_fsync(path, text):
+    # The WINNING owner pauses mid-rotation while holding the fixed
+    # checkpoint claim (the candidate snapshot write): signal held, then
+    # await the release.  Only the claim owner ever reaches this write.
+    if path.parent.name != "journal" and "nodes_export_snapshot" in path.name:
+        touch(root / f"ck_holding_{name}", str(os.getpid()))
+        assert wait_for_file(root / "release_ck", timeout=90)
+    _default_write_fsync(path, text)
+
+
+fs_ops = DurableFileOps(
+    write_fsync=write_fsync,
+    replace=_default_replace,
+    mkdir=_default_mkdir,
+    unlink=_default_unlink,
+    tmp_name=_default_tmp_name,
+)
+touch(root / f"ready_{name}")
+assert wait_for_file(root / "go", timeout=60)
 result = asyncio.run(
     run_checkpoint_rotation(
         paths,
         snapshot_dir=root / "nodes_export_cache",
         config=s04_checkpoint_config(record_threshold=2),
+        fs_ops=fs_ops,
     )
 )
+touch(root / f"result_{name}", json.dumps({"status": result.status}))
 print(json.dumps({"status": result.status}))
 """
 
 
 def test_two_checkpoint_requesters_as_separate_subprocesses(tmp_path):
     """Two REAL checkpoint requesters race on the ONE fixed
-    RefreshPublicationClaim: exactly one epoch publication; the loser lands
-    on an explicit non-publication disposition (deduped / deferred / the
-    Chain-1 post-acquisition not_due revalidation)."""
+    RefreshPublicationClaim — strengthened (Round 2, item 3): an explicit
+    actor-ready rendezvous gates the go signal; the WINNING owner is paused
+    after claim acquisition (inside the candidate write, claim held); the
+    LOSER provably attempts acquisition while THAT fixed claim is active —
+    its dedupe disposition (reachable ONLY under an active covering
+    checkpoint claim) plus the still-active winner-owned claim at that
+    moment are the deterministic contention proof.  Exactly one epoch
+    publication results."""
 
     root = tmp_path / "share"
     paths, _sd = _based_root(root, records=3)
-    first = launch_subprocess(_CHECKPOINT_ACTOR, str(root), str(REPO))
-    second = launch_subprocess(_CHECKPOINT_ACTOR, str(root), str(REPO))
+    first = launch_subprocess(_CHECKPOINT_RACER, str(root), "A", str(REPO))
+    second = launch_subprocess(_CHECKPOINT_RACER, str(root), "B", str(REPO))
+    # Actor-ready rendezvous before the shared go signal.
+    assert wait_for_file(root / "ready_A", timeout=60), "racer A never ready"
+    assert wait_for_file(root / "ready_B", timeout=60), "racer B never ready"
     touch(root / "go")
-    out1, err1 = first.communicate(timeout=120)
-    out2, err2 = second.communicate(timeout=120)
-    assert first.returncode == 0, f"first requester failed:\n{err1}"
-    assert second.returncode == 0, f"second requester failed:\n{err2}"
-    statuses = sorted(
-        json.loads(out.strip().splitlines()[-1])["status"] for out in (out1, out2)
-    )
-    assert statuses.count("published") == 1, statuses
-    assert statuses[0] in ("deduped", "deferred_publisher_busy", "not_due"), statuses
+    # Whichever actor wins the claim pauses holding it mid-rotation — poll
+    # BOTH sentinels under one shared deadline (a sequential per-name wait
+    # would burn the whole budget when the second name wins).
+    winner = None
+    deadline = time.monotonic() + 90
+    while winner is None and time.monotonic() < deadline:
+        for name in ("A", "B"):
+            if (root / f"ck_holding_{name}").exists():
+                winner = name
+                break
+        if winner is None:
+            time.sleep(0.05)
+    assert winner is not None, "neither requester acquired the checkpoint claim"
+    loser = "B" if winner == "A" else "A"
+    # The LOSER must complete its acquisition attempt while the fixed claim
+    # is active.  The dedupe disposition is reachable ONLY under an active
+    # covering checkpoint claim — the deterministic proof of contention.
+    assert wait_for_file(root / f"result_{loser}", timeout=60), "loser never attempted"
+    loser_result = json.loads((root / f"result_{loser}").read_text())
+    assert loser_result == {"status": "deferred_publisher_busy"}, loser_result
+    # … and the winner's fixed claim is STILL active at that moment (the
+    # loser attempted while THAT claim was held), owned by the winner
+    # actor's real interpreter pid (the venv python.exe is a launcher shim
+    # on this machine, so Popen.pid is the shim, not the interpreter).
+    claim = read_refresh_claim(paths)
+    assert claim is not None and not claim.is_terminal
+    assert claim.refresh_kind == "checkpoint"
+    winner_pid = int((root / f"ck_holding_{winner}").read_text().strip())
+    assert claim.owner_pid == winner_pid
+    touch(root / "release_ck")
+    out1, err1 = first.communicate(timeout=180)
+    out2, err2 = second.communicate(timeout=180)
+    assert first.returncode == 0, f"racer A failed:\n{err1}"
+    assert second.returncode == 0, f"racer B failed:\n{err2}"
+    winner_out = out1 if winner == "A" else out2
+    r_winner = json.loads(winner_out.strip().splitlines()[-1])
+    assert r_winner == {"status": "published"}, r_winner
     manifest = read_manifest(paths, required=True)
     assert manifest.epoch_number == 1  # the epoch advanced EXACTLY once
     assert manifest.base_incorporated_through_seq == 3
@@ -193,6 +325,7 @@ def test_two_checkpoint_requesters_as_separate_subprocesses(tmp_path):
 _CHECKPOINT_HOLDER = r"""
 import asyncio
 import json
+import os
 import sys
 sys.path.insert(0, sys.argv[2] + "/tests")
 from pathlib import Path
@@ -218,9 +351,11 @@ paths = make_coherence_root(root, ACCOUNT_A, bootstrap=False)
 
 def write_fsync(path, text):
     # Pause INSIDE the rotation while holding the checkpoint claim (the
-    # candidate snapshot write): signal held, then await the release.
+    # candidate snapshot write): signal held (with this actor's real
+    # interpreter pid — the venv python.exe is a launcher shim), then
+    # await the release.
     if path.parent.name != "journal" and "nodes_export_snapshot" in path.name:
-        touch(root / "ck_holding")
+        touch(root / "ck_holding", str(os.getpid()))
         assert wait_for_file(root / "release_ck", timeout=60)
     _default_write_fsync(path, text)
 
@@ -261,7 +396,24 @@ from workflowy_mcp.coherence import run_full_refresh
 
 root = Path(sys.argv[1])
 paths = make_coherence_root(root, ACCOUNT_A, bootstrap=False)
-touch(root / "fr_launched")
+
+_contended = {"signaled": False}
+
+
+async def ack_sleep(seconds):
+    # The first acquisition-loop POLL sleep (seconds > 0 — never the
+    # post-acquisition settle sleep, which is 0.0 here) is the
+    # deterministic acknowledgement: it fires only because this actor
+    # observed the ACTIVE checkpoint claim and entered the contended
+    # acquisition path (it could neither acquire nor join).  A pre-call
+    # "launched" marker proves nothing about contention; this injected
+    # sleep seam does (Round 2, item 3).
+    if seconds > 0 and not _contended["signaled"]:
+        _contended["signaled"] = True
+        touch(root / "fr_contending")
+    await asyncio.sleep(seconds)
+
+
 outcome = asyncio.run(
     run_full_refresh(
         paths=paths,
@@ -269,6 +421,7 @@ outcome = asyncio.run(
         refresh_kind="system",
         settle_seconds=0,
         snapshot_dir=root / "nodes_export_cache",
+        sleep=ack_sleep,
         poll_seconds=0.05,
         max_wait_seconds=60,
     )
@@ -281,14 +434,28 @@ def test_checkpoint_first_full_refresh_waits_and_publishes_after(tmp_path):
     """Claim-first ordering A: the CHECKPOINT publisher wins the fixed
     claim; the full-refresh publisher (a second REAL subprocess) cannot
     publish concurrently — it waits through the claim lifecycle and
-    publishes only after the checkpoint's epoch is durable."""
+    publishes only after the checkpoint's epoch is durable.  Strengthened
+    (Round 2, item 3): the checkpoint is NOT released merely because the
+    refresh actor launched — the parent requires the injected-sleep-seam
+    acknowledgement that the refresh OBSERVED the active checkpoint claim
+    and entered the contended acquisition path, and verifies the fixed
+    claim is still active (and winner-owned) at the release instant."""
 
     root = tmp_path / "share"
     paths, _sd = _based_root(root, records=3)
     ck = launch_subprocess(_CHECKPOINT_HOLDER, str(root), str(REPO))
     assert wait_for_file(root / "ck_holding", timeout=90), "checkpoint never held the claim"
     fr = launch_subprocess(_FULL_REFRESH_ACTOR, str(root), str(REPO))
-    assert wait_for_file(root / "fr_launched", timeout=30), "full refresh never launched"
+    # The deterministic acknowledgement (Round 2, item 3): the refresh must
+    # have reached/observed the ACTIVE checkpoint claim (entered the
+    # contended acquisition path) BEFORE the checkpoint is released.
+    assert wait_for_file(root / "fr_contending", timeout=60), (
+        "full refresh never entered the contended acquisition path"
+    )
+    claim = read_refresh_claim(paths)
+    assert claim is not None and not claim.is_terminal
+    assert claim.refresh_kind == "checkpoint"
+    assert claim.owner_pid == int((root / "ck_holding").read_text().strip())
     touch(root / "release_ck")
     out_ck, err_ck = ck.communicate(timeout=180)
     out_fr, err_fr = fr.communicate(timeout=180)

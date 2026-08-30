@@ -490,7 +490,7 @@ def retire_incorporated_journal_records(
 #   id=coherence@journal-append,
 #   slice_labels=nexus--architecture,carto-governance,core-v1-keep,
 #   kind=ast,
-#   comment=S01 physical journal commit protocol: locked validate/recover/allocate/write-record/advance-head; manifest never points past a missing record; deterministic orphan adoption/quarantine with F2 epoch-lineage rule; the ATTEMPTED SEQUENCE is stamped onto every post-record publication failure (type preserved) so the S04 sealer's recovery can identify the exact transaction (Remediation Chain 2).,
+#   comment=S01 physical journal commit protocol: locked validate/recover/allocate/write-record/advance-head; manifest never points past a missing record; deterministic orphan adoption/quarantine with F2 epoch-lineage rule; the ATTEMPTED SEQUENCE is stamped onto every post-record publication failure (type preserved) so the S04 sealer's recovery can identify the exact transaction, and PHASE-AWARE exact-record durability evidence (record_durable: True exactly when the failure phase proves the exact record occupied the attempted sequence) rides with it so sequence allocation alone can never manufacture committed recovery (Remediation Chain 2, Rounds 1–2).,
 # ]
 def append_journal_transaction(
     paths: CoherencePaths,
@@ -547,14 +547,26 @@ def append_journal_transaction(
             # does not reliably carry it).  The exception TYPE is preserved
             # (S01 fault tests assert the exact injected seam).
             exc.sequence = next_sequence
+            # Phase-aware exact-record durability evidence (Remediation
+            # Chain 2 Round 2, item 1): the failure surfaced from the
+            # record-write step, so the exact record is durable EXACTLY
+            # when its atomic replace landed.  The final path was absent
+            # before this write (orphan recovery ran under this same held
+            # lock and nothing exists above the head), so file presence
+            # here is proof that OUR record — never another transaction's —
+            # occupies the attempted sequence.  Sequence ALLOCATION alone
+            # is never durable ownership.
+            exc.record_durable = record_path.exists()
             raise
         except Exception as exc:
-            raise JournalPublicationError(
+            wrapped = JournalPublicationError(
                 f"journal record publication failed before durability: {exc}",
                 path=record_path,
                 epoch_id=manifest.epoch_id,
                 sequence=next_sequence,
-            ) from exc
+            )
+            wrapped.record_durable = record_path.exists()
+            raise wrapped from exc
 
         # 7. Only after record durability, advance the manifest head.
         try:
@@ -573,12 +585,19 @@ def append_journal_transaction(
             # recoverable evidence — a later locked open adopts it exactly
             # once).  Type preserved for the S01/S02 injected-fault seams.
             exc.sequence = next_sequence
+            # The record write COMPLETED before this failure: the exact
+            # record is durably occupied at the attempted sequence
+            # (phase-aware durability evidence, Remediation Chain 2
+            # Round 2, item 1).
+            exc.record_durable = True
             raise
         except Exception as exc:
-            raise JournalPublicationError(
+            wrapped = JournalPublicationError(
                 f"manifest head publication failed after durable record write: {exc}",
                 path=paths.manifest_path,
                 epoch_id=manifest.epoch_id,
                 sequence=next_sequence,
-            ) from exc
+            )
+            wrapped.record_durable = True
+            raise wrapped from exc
         return record, new_manifest

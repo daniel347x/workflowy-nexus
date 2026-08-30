@@ -333,7 +333,7 @@ def raise_global_dirty_barrier(
 #   id=coherence@journal-seal,
 #   slice_labels=nexus--architecture,ra-coherence,ra-coherence-journal,carto-governance,core-v1-keep,
 #   kind=ast,
-#   comment=S04 ONE production journal-sealing door (H3): wraps the S01 physical append; the record-durable/head-not-advanced fault reacquires through deterministic orphan recovery and recognizes the exact transaction by ATTEMPTED identity (pre-generated transaction id + attempted sequence stamped on every post-record failure) — committed when its record is committed at the attempted sequence (own recovery, own visible manifest write, or another process's adoption) or already incorporated at/below the base watermark (recovered_incorporated), never restricted to records adopted by the current invocation; otherwise raises the hard barrier BEFORE any coherent-failure report (DirtyBarrierPublicationError preserves both failures); local cache application is callers' post-seal concern, never pre-publication; checkpoint evaluation happens only after a successful seal, outside every mutex, and checkpoint scheduling/maintenance failure NEVER propagates out of the sealer once record+head are durable (bounded logger diagnostics; Remediation Chain 1 item 2).,
+#   comment=S04 ONE production journal-sealing door (H3): wraps the S01 physical append; the record-durable/head-not-advanced fault reacquires through deterministic orphan recovery and recognizes the exact transaction by ATTEMPTED identity (pre-generated transaction id + attempted sequence stamped on every post-record failure + PHASE-AWARE record_durable evidence — sequence allocation alone never manufactures recovered_incorporated) — committed when its record is committed at the attempted sequence (own recovery, own visible manifest write, or another process's adoption) or durably occupied a sequence already incorporated at/below the base watermark (recovered_incorporated), never restricted to records adopted by the current invocation; a recovery publication error RE-READS the current durable manifest under the held mutex before identification (Remediation Chain 2 Rounds 1–2); otherwise raises the hard barrier BEFORE any coherent-failure report (DirtyBarrierPublicationError preserves both failures); local cache application is callers' post-seal concern, never pre-publication; checkpoint evaluation happens only after a successful seal, outside every mutex, and checkpoint scheduling/maintenance failure NEVER propagates out of the sealer once record+head are durable (bounded logger diagnostics; Remediation Chain 1 item 2).,
 # ]
 def seal_verified_journal_transaction(
     paths: CoherencePaths,
@@ -364,10 +364,12 @@ def seal_verified_journal_transaction(
        record committed at the ATTEMPTED SEQUENCE (adopted by this
        recovery, made visible by our own failed manifest write, or adopted
        by ANOTHER process), or the attempted sequence already incorporated
-       at/below the base watermark — return ``recovered_orphan`` /
-       ``recovered_incorporated`` with NO barrier (identification is never
-       restricted to records adopted by the current recovery invocation —
-       S04 Remediation Chain 2);
+       at/below the base watermark WITH phase-aware proof the exact record
+       was durable there (``record_durable`` — sequence allocation alone
+       never manufactures recovery; Remediation Chain 2 Round 2) — return
+       ``recovered_orphan`` / ``recovered_incorporated`` with NO barrier
+       (identification is never restricted to records adopted by the
+       current recovery invocation — S04 Remediation Chain 2);
     6. otherwise raise the hard barrier with reason
        ``verified_effect_unpublishable`` (durable evidence of the verified
        effect exists but could not be committed) or
@@ -486,19 +488,36 @@ def _seal_recovery_or_barrier(
     - the ATTEMPTED identity is reliable: the sealer pre-generates the
       transaction id, and the append stamps the ATTEMPTED SEQUENCE onto
       every post-record publication failure;
-    - sequence allocation is serialized under the coherence lock, so only
-      this append can have written a record at the attempted sequence, and
-      the manifest head / base watermark can advance past that sequence
-      ONLY by adopting (and later incorporating) that exact record;
+    - sequence allocation is serialized under the coherence lock, so when
+      this append's record DID become durable no other record can occupy
+      the attempted sequence, and the manifest head / base watermark can
+      advance past that sequence ONLY by adopting (and later
+      incorporating) that exact record;
     - the exact transaction is therefore CONCLUSIVELY COMMITTED when
       (a) its immutable record exists at the attempted sequence and the
       current head covers it — whether the head advanced via THIS
       recovery, became visible from our own failed manifest write, or was
       advanced by ANOTHER process that already adopted the orphan; or
       (b) the attempted sequence already lies at or below the base
-      incorporation watermark — the record was adopted, checkpointed into
-      the new base, and physically retired before this recovery resumed
-      (disposition ``recovered_incorporated``; no barrier).
+      incorporation watermark AND the failure phase PROVES the exact
+      record was durable there (``record_durable``) — the record was
+      adopted, checkpointed into the new base, and physically retired
+      before this recovery resumed (disposition
+      ``recovered_incorporated``; no barrier).
+
+    Round 2 (item 1) — sequence reuse can never manufacture recovery:
+    sequence ALLOCATION alone is not durable ownership.  When the failure
+    phase does not prove record durability (``record_durable`` falsy), the
+    attempted record never existed; if the attempted sequence was reused
+    by another transaction and incorporated, the original outcome is
+    UNPROVABLE and the hard barrier is raised — never a false
+    ``recovered_incorporated``.
+
+    Round 2 (item 2) — a recovery publication error re-reads durable
+    state: if the recovery's own manifest replacement became visible and
+    then reported failure, the CURRENT durable manifest is re-read and
+    strictly validated under the same held mutex and identification runs
+    against that state (the stale pre-recovery object never decides).
 
     A genuinely unprovable outcome still raises the hard barrier; strict
     account/epoch/sequence integrity checks are unchanged (a head covering
@@ -508,9 +527,18 @@ def _seal_recovery_or_barrier(
     """
 
     attempted_sequence = publication_error.sequence
+    # Phase-aware exact-record durability evidence (S04 Remediation Chain 2
+    # Round 2, item 1): the append stamps ``record_durable`` onto every
+    # post-record publication failure — True EXACTLY when the failure phase
+    # proves the exact record became durable (a head-advancement failure,
+    # or a record-step failure whose atomic replace had already landed).
+    # Sequence ALLOCATION is never durable ownership: without this evidence
+    # the attempted record never existed, and any record later occupying
+    # the attempted sequence belongs to ANOTHER transaction.
+    record_durable = getattr(publication_error, "record_durable", None) is True
     recovered: tuple[JournalTransaction, CoherenceManifest] | None = None
     incorporated_manifest: CoherenceManifest | None = None
-    durable_evidence = False
+    durable_evidence = record_durable
     try:
         with coherence_lock(paths):
             manifest = read_manifest(paths, required=True)
@@ -522,43 +550,61 @@ def _seal_recovery_or_barrier(
             try:
                 manifest = _recover_orphans_locked(paths, manifest, fs_ops=fs_ops)
             except JournalPublicationError:
-                # The recovery path's OWN durable write failed: the commit
-                # could not be established.  Fall through to identification
-                # with the unadvanced head — the barrier phase must still run.
-                pass
+                # The recovery path's OWN durable write reported failure —
+                # but its manifest replacement may have BECOME VISIBLE
+                # before the failure surfaced (Remediation Chain 2 Round 2,
+                # item 2).  Re-read and strictly validate the CURRENT
+                # durable manifest under this same held coherence mutex and
+                # re-run identification against that durable state: the
+                # stale pre-recovery object must not decide (a visible
+                # adoption makes the exact transaction committed — the
+                # pre-fix continuation false-dirtied it).  Typed lineage
+                # errors from the re-read propagate (invariant 6): never
+                # guess through malformed or incomplete journal lineage.
+                manifest = read_manifest(paths, required=True)
+                assert manifest is not None
             head = manifest.journal_head_seq
             floor = manifest.journal_floor_seq
             watermark = manifest.base_incorporated_through_seq
             if attempted_sequence is not None:
                 if attempted_sequence <= watermark:
-                    # Incorporated: adoption is the ONLY path past an
-                    # attempted sequence (sequence ownership + contiguity),
-                    # so the exact transaction is conclusively committed even
-                    # though its record was retired before we resumed.
-                    incorporated_manifest = manifest
+                    if record_durable:
+                        # Incorporated: the failure phase PROVES our exact
+                        # record was durable at the attempted sequence, and
+                        # adoption is the ONLY path past it (sequence
+                        # ownership + contiguity) — the exact transaction
+                        # is conclusively committed even though its record
+                        # was retired before we resumed.
+                        incorporated_manifest = manifest
+                    # else: the attempted sequence was ALLOCATED to us but
+                    # our record never became durable — the record that was
+                    # adopted and incorporated at that sequence belongs to
+                    # ANOTHER transaction.  The original outcome is
+                    # UNPROVABLE and falls through to the hard barrier
+                    # (never a false recovered_incorporated).
                 else:
                     record_path = paths.journal_dir / journal_record_filename(
                         attempted_sequence
                     )
                     if record_path.exists():
-                        durable_evidence = True
                         record: JournalTransaction | None
                         try:
                             record = _read_record_file(record_path, paths)
                         except JournalIntegrityError:
-                            # Present but unreadable — durable evidence exists.
                             record = None
                         if (
                             record is not None
                             and record.transaction_id == transaction_id
-                            and head >= attempted_sequence
                         ):
-                            # Committed at the attempted sequence (strict
-                            # account/epoch/sequence checks unchanged).
-                            _validate_record_against_manifest(
-                                record, manifest, path=record_path
-                            )
-                            recovered = (record, manifest)
+                            # Exact-record evidence of OUR transaction.
+                            durable_evidence = True
+                            if head >= attempted_sequence:
+                                # Committed at the attempted sequence (strict
+                                # account/epoch/sequence checks unchanged).
+                                _validate_record_against_manifest(
+                                    record, manifest, path=record_path
+                                )
+                                recovered = (record, manifest)
                     elif head >= attempted_sequence:
                         # Impossible by construction: the head covers the
                         # attempted sequence while its record is absent and
