@@ -440,3 +440,118 @@ def test_stage2_tail_clean_is_byte_identical(monkeypatch):
     payload = asyncio.run(_run())
     assert "coherence_advisory" not in payload
     assert not payload["preview_markdown"].startswith("⚠️")
+
+
+# ---------------------------------------------------------------------------
+# S04 Remediation Chain 1 (work-order item 4) — node.scry output-FILE advisory
+# ---------------------------------------------------------------------------
+
+_SCRY_FLAT_NODES = [
+    {"id": "ROOT", "name": "Root Node", "note": "root note", "priority": 1},
+    {"id": "CHILD", "name": "Child Node", "parent_id": "ROOT", "priority": 1},
+]
+
+
+def _install_scry_stubs(monkeypatch, status):
+    """Drive the REAL node.scry output-file path end-to-end through dispatch:
+    real ``_node_scry_impl`` → real ``workflowy_scry`` → real
+    ``bulk_export_to_file_impl`` (only the cache fetch and the client's
+    prefix-fallback export are stubbed)."""
+    import json as _json  # noqa: F401 — kept for parity with readers of this fixture
+
+    from workflowy_mcp.client import api_client_etch
+
+    client = _double(status=status)
+
+    async def _no_export(*_a, **_kw):
+        raise RuntimeError("export_nodes unavailable in this test")
+
+    client.export_nodes = _no_export
+
+    async def _export_impl(_client, node_id=None, **_kw):
+        return {
+            "nodes": [dict(node) for node in _SCRY_FLAT_NODES],
+            "_total_fetched_from_api": len(_SCRY_FLAT_NODES),
+        }
+
+    monkeypatch.setattr(api_client_etch, "export_nodes_impl", _export_impl)
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    monkeypatch.setattr(server, "_rate_limiter", None)
+    return client
+
+
+def _dispatch_scry(output_file):
+    registry = server.build_node_registry()
+    return _dispatch(registry, "scry", {"root_handle": "ROOT", "output_file": str(output_file)})
+
+
+def test_node_scry_output_file_hard_dirty_advises_terrain_markdown_and_summary(
+    tmp_path, monkeypatch
+):
+    """Under a captured hard-dirty boundary status, node.scry(output_file=...)
+    advises ALL THREE surfaces through the ONE authority: valid terrain JSON
+    with structured coherence_advisory metadata, the companion Markdown
+    prefixed with the canonical warning line + blank separator, and the
+    structured advisory in the returned file summary (exactly once).
+    """
+    import json as _json
+
+    _install_scry_stubs(monkeypatch, HARD)
+    out = tmp_path / "scry_out.json"
+    summary = _dispatch_scry(out)
+
+    # 1. The returned file summary carries the structured advisory once.
+    assert summary["success"] is True
+    assert summary["coherence_advisory"]["status"] == "hard_dirty"
+    assert summary["coherence_advisory"]["dirty_generation"] == 7
+    assert summary["coherence_advisory"]["reason_code"] == "verified_effect_unpublishable"
+    assert summary["coherence_advisory"]["transaction_id"] == "tx-advisory"
+    assert list(summary.keys()).count("coherence_advisory") == 1
+    # Idempotence across the producer seam + the dispatch finalizer.
+    assert apply_coherence_read_advisory(summary, status=HARD) == summary
+
+    # 2. The terrain JSON stays VALID and gains the structured metadata.
+    terrain = _json.loads(out.read_text(encoding="utf-8"))
+    assert terrain["coherence_advisory"]["status"] == "hard_dirty"
+    assert terrain["coherence_advisory"]["dirty_generation"] == 7
+    assert terrain["nodes"], "payload nodes still present"
+
+    # 3. The companion Markdown carries the canonical warning line + ONE
+    # blank separator, exactly once, with the payload following.
+    markdown = (tmp_path / "scry_out.md").read_text(encoding="utf-8")
+    assert markdown.startswith(COHERENCE_READ_ADVISORY_LINE + "\n\n")
+    assert markdown.count("COHERENCE FAILURE") == 1
+    assert "Root Node" in markdown
+
+
+def test_node_scry_output_file_clean_path_byte_identical(tmp_path, monkeypatch):
+    """Clean-path lock: no advisory anywhere — artifacts and summary are
+    byte-identical to the pre-fix output."""
+    import json as _json
+
+    _install_scry_stubs(monkeypatch, None)
+    out = tmp_path / "scry_out.json"
+    summary = _dispatch_scry(out)
+
+    assert "coherence_advisory" not in summary
+    terrain_text = out.read_text(encoding="utf-8")
+    terrain = _json.loads(terrain_text)
+    assert "coherence_advisory" not in terrain
+    markdown = (tmp_path / "scry_out.md").read_text(encoding="utf-8")
+    assert "COHERENCE FAILURE" not in markdown
+    assert markdown.startswith("<!-- EXPORTED_ROOT_UUID: ROOT -->")
+    assert not markdown.startswith("⚠️")
+
+
+def test_node_scry_output_file_advisory_exactly_once_across_seams(
+    tmp_path, monkeypatch
+):
+    """The producer seam and the dispatch finalizer BOTH legitimately touch
+    the same result: exactly one advisory survives (idempotence lock)."""
+    _install_scry_stubs(monkeypatch, HARD)
+    out = tmp_path / "scry_out.json"
+    summary = _dispatch_scry(out)
+    assert list(summary.keys()).count("coherence_advisory") == 1
+    markdown = (tmp_path / "scry_out.md").read_text(encoding="utf-8")
+    assert markdown.count(COHERENCE_READ_ADVISORY_LINE) == 1
+    assert markdown.count("COHERENCE FAILURE") == 1

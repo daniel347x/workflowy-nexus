@@ -445,7 +445,7 @@ async def main():
     #   role=weave worker – refresh_nodes_export_cache,
     #   slice_labels=ra-workflowy-cache,
     #   kind=span,
-    #   comment=S02/S03-B launcher-selected lineage VALIDATION + the SINGLE current manifest-head adoption (pin_worker_operation_cache, audit amendment A3) in weave_worker main (Gate c); S03B Chain-3 (W2): explicit four-way account binding (adopted claim = admitted job = snapshot lineage = client/coherence paths) BEFORE the pin — a mismatch fails the bootstrap loudly with zero mutation work.,
+    #   comment=S02/S03-B launcher-selected lineage VALIDATION + the SINGLE current manifest-head adoption (pin_worker_operation_cache, audit amendment A3) in weave_worker main (Gate c); S03B Chain-3 (W2): explicit four-way account binding (adopted claim = admitted job = snapshot lineage = client/coherence paths) BEFORE the pin — a mismatch fails the bootstrap loudly with zero mutation work. S04 Remediation Chain 1 (item 1): execution-side coherence barrier recheck via the shared require_coherence_mutation_admission authority after adoption/validation/pin and BEFORE any mutation dispatch — refusal persists a typed coherence_barrier_active job failure and finalizes the adopted claim through the exact-token path with zero mutation dispatch.,
     # ]
     # Load the exact launcher-selected snapshot for governed CARTO workers.
     # They never self-refresh /nodes-export; skip means an existing usable
@@ -552,6 +552,80 @@ async def main():
                 )
             except Exception as final_exc:
                 log_worker(f"ERROR: snapshot-failure finalization failed: {final_exc}", "CARTO")
+            await client.close()
+            sys.exit(1)
+
+        # S04 Remediation Chain 1 (work-order item 1): execution-side
+        # coherence barrier recheck.  The launch-side admission gate ran in
+        # the LAUNCHER process possibly minutes ago; a hard barrier raised
+        # by another process after this worker's launch/adoption must still
+        # stop THIS worker BEFORE any mutation dispatch.  One shared
+        # authority (require_coherence_mutation_admission over the ONE
+        # hard-stop predicate — never a second predicate), positioned after
+        # exact claim adoption + lineage validation + the worker pin and
+        # before the dispatch branches.
+        try:
+            from workflowy_mcp.coherence.admission import (
+                require_coherence_mutation_admission,
+            )
+            from workflowy_mcp.coherence.errors import CoherenceBarrierActiveError
+
+            await require_coherence_mutation_admission(
+                client._coherence_paths(),
+                operation=f"worker:weave_worker.main:{mode}",
+            )
+            log_worker(
+                "Coherence barrier recheck passed before mutation dispatch.", "CARTO"
+            )
+        except CoherenceBarrierActiveError as barrier_exc:
+            log_worker(
+                "ERROR: coherence barrier active at execution-side recheck; "
+                f"zero mutation dispatch: {barrier_exc}",
+                "CARTO",
+            )
+            try:
+                failed = dict(carto_boot_job or {})
+                failed["status"] = "failed"
+                failed["error"] = f"coherence_barrier_active: {barrier_exc}"
+                failed["error_kind"] = "coherence_barrier_active"
+                failed["updated_at"] = datetime.utcnow().isoformat()
+                _merge_write_carto_job_status(args.carto_job_file, failed)
+                finalize_claim(
+                    str((carto_adoption or {}).get("claim", {}).get("claim_id") or ""),
+                    Path(args.carto_job_file).parent,
+                )
+            except Exception as final_exc:
+                # Cleanup-required doctrine: a failed finalization leaves the
+                # claim deliberately blocking for exact-token async retry —
+                # the failure is logged loudly, never silently discarded.
+                log_worker(
+                    f"ERROR: barrier-refusal claim finalization failed: {final_exc}",
+                    "CARTO",
+                )
+            await client.close()
+            sys.exit(1)
+        except BaseException as gate_exc:
+            # Unexpected gate-infrastructure failure (never the typed
+            # refusal): fail the job and finalize the adopted claim through
+            # the same exact-token path rather than stranding it.
+            log_worker(
+                f"ERROR: coherence admission gate error; zero mutation work: {gate_exc}",
+                "CARTO",
+            )
+            try:
+                failed = dict(carto_boot_job or {})
+                failed["status"] = "failed"
+                failed["error"] = f"coherence admission gate error: {gate_exc}"
+                failed["updated_at"] = datetime.utcnow().isoformat()
+                _merge_write_carto_job_status(args.carto_job_file, failed)
+                finalize_claim(
+                    str((carto_adoption or {}).get("claim", {}).get("claim_id") or ""),
+                    Path(args.carto_job_file).parent,
+                )
+            except Exception as final_exc:
+                log_worker(
+                    f"ERROR: gate-error claim finalization failed: {final_exc}", "CARTO"
+                )
             await client.close()
             sys.exit(1)
     # @beacon-close[

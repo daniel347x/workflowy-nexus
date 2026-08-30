@@ -10128,7 +10128,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 child_count_limit=None,
                 max_nodes=size_limit,
             )
-            return {
+            summary = {
                 "success": True,
                 "mode": "file",
                 "terrain_file": output_file,
@@ -10137,6 +10137,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "depth": result.get("depth"),
                 "_source": "api",
             }
+            # S04 §7.5 (Remediation Chain 1, item 4): the returned file
+            # summary carries the structured advisory through the ONE
+            # authority — idempotent with the dispatch finalizer, and
+            # byte-identical when clean.
+            from ..coherence.read_advisory import apply_coherence_read_advisory
+
+            return apply_coherence_read_advisory(summary)
 
         # In-memory return
         if use_efficient_traversal:

@@ -29,6 +29,7 @@ Contracts implemented here:
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -67,6 +68,10 @@ from .schema import (
     utc_now,
     write_manifest,
 )
+
+# Bounded diagnostics channel for post-seal checkpoint-scheduling failures
+# (the same stdlib convention the governance modules use).
+LOGGER = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Barrier reason vocabulary (§5.1)
@@ -319,7 +324,7 @@ def raise_global_dirty_barrier(
 #   id=coherence@journal-seal,
 #   slice_labels=nexus--architecture,ra-coherence,ra-coherence-journal,carto-governance,core-v1-keep,
 #   kind=ast,
-#   comment=S04 ONE production journal-sealing door (H3): wraps the S01 physical append; the record-durable/head-not-advanced fault reacquires through deterministic orphan recovery and returns recovered_orphan when the exact transaction is committed at the expected sequence; otherwise raises the hard barrier BEFORE any coherent-failure report (DirtyBarrierPublicationError preserves both failures); local cache application is callers' post-seal concern, never pre-publication; checkpoint evaluation happens only after a successful seal, outside every mutex.,
+#   comment=S04 ONE production journal-sealing door (H3): wraps the S01 physical append; the record-durable/head-not-advanced fault reacquires through deterministic orphan recovery and returns recovered_orphan when the exact transaction is committed at the expected sequence; otherwise raises the hard barrier BEFORE any coherent-failure report (DirtyBarrierPublicationError preserves both failures); local cache application is callers' post-seal concern, never pre-publication; checkpoint evaluation happens only after a successful seal, outside every mutex, and checkpoint scheduling/maintenance failure NEVER propagates out of the sealer once record+head are durable (bounded logger diagnostics; Remediation Chain 1 item 2).,
 # ]
 def seal_verified_journal_transaction(
     paths: CoherencePaths,
@@ -398,15 +403,39 @@ def seal_verified_journal_transaction(
     # 3. Successful seal: checkpoint evaluation happens ONLY now, after the
     # append's coherence mutex has been released (§9.3).
     _quiet_retire_incorporated(paths, fs_ops=fs_ops)
-    checkpoint_requested = False
-    if checkpoint_request is not None:
-        checkpoint_requested = bool(checkpoint_request())
+    checkpoint_requested = _invoke_checkpoint_request_safely(checkpoint_request)
     return JournalSealResult(
         transaction=record,
         manifest=new_manifest,
         disposition="published",
         checkpoint_requested=checkpoint_requested,
     )
+
+
+def _invoke_checkpoint_request_safely(
+    checkpoint_request: Callable[[], Any] | None,
+) -> bool:
+    """Post-seal checkpoint scheduling is OPTIONAL maintenance (§9.3): once
+    the journal record and manifest head are durable, a scheduling failure
+    must NEVER propagate out of the sealer and fail a durably sealed
+    mutation (S04 Remediation Chain 1, work-order item 2).  Bounded
+    diagnostics through the module logger; the seal still reports
+    published/recovered; optional compaction scheduling failure NEVER
+    hard-dirties."""
+
+    if checkpoint_request is None:
+        return False
+    try:
+        return bool(checkpoint_request())
+    except Exception as exc:  # noqa: BLE001 — maintenance failure must not propagate
+        LOGGER.warning(
+            "coherence checkpoint scheduling failed after a durable journal "
+            "seal (the sealed mutation is unaffected; no barrier raised): "
+            "%s: %.500s",
+            type(exc).__name__,
+            exc,
+        )
+        return False
 
 
 def _quiet_retire_incorporated(
@@ -492,9 +521,7 @@ def _seal_recovery_or_barrier(
         # 5. Conclusively committed: NO barrier.  Checkpoint evaluation
         # follows the same post-seal, outside-mutex rule.
         _quiet_retire_incorporated(paths, fs_ops=fs_ops)
-        checkpoint_requested = False
-        if checkpoint_request is not None:
-            checkpoint_requested = bool(checkpoint_request())
+        checkpoint_requested = _invoke_checkpoint_request_safely(checkpoint_request)
         return JournalSealResult(
             transaction=record,
             manifest=manifest,

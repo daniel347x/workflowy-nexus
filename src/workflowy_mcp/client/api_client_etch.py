@@ -1413,17 +1413,40 @@ async def bulk_export_to_file_impl(
         "nodes": hierarchical_tree,
         "original_ids_seen": original_ids_seen
     }
-    
+
+    markdown_file = output_file.replace('.json', '.md')
+    markdown_content = client._generate_markdown(hierarchical_tree, root_node_info=root_node_info)
+
+    # S04 Remediation Chain 1 (work-order item 4): under a CAPTURED
+    # hard-dirty boundary status, the scry output ARTIFACTS carry the one
+    # standardized advisory through the ONE authority (coherence.read_advisory
+    # — never a copied literal, never a second applicability decision): the
+    # terrain JSON gains structured ``coherence_advisory`` metadata (valid
+    # JSON), and the companion Markdown is prefixed with the canonical
+    # warning line + ONE blank separator.  Clean status adds nothing
+    # (byte-identical artifacts).  The ``.original`` twins mirror the
+    # primary artifacts exactly as written.
+    from ..coherence.read_advisory import (
+        apply_coherence_advisory_to_text,
+        coherence_advisory_payload,
+        current_boundary_status,
+    )
+
+    _scry_boundary_status = current_boundary_status()
+    if _scry_boundary_status is not None and _scry_boundary_status.hard_dirty:
+        export_package.update(coherence_advisory_payload(_scry_boundary_status))
+        markdown_content = apply_coherence_advisory_to_text(
+            markdown_content, status=_scry_boundary_status
+        )
+
     # Write files
     with open(output_file, 'w', encoding='utf-8') as f:
         json.dump(export_package, f, indent=2, ensure_ascii=False)
-    
+
     json_backup = output_file.replace('.json', '.original.json')
     with open(json_backup, 'w', encoding='utf-8') as f:
         json.dump(export_package, f, indent=2, ensure_ascii=False)
-    
-    markdown_file = output_file.replace('.json', '.md')
-    markdown_content = client._generate_markdown(hierarchical_tree, root_node_info=root_node_info)
+
     with open(markdown_file, 'w', encoding='utf-8') as f:
         f.write(markdown_content)
     

@@ -86,7 +86,7 @@ EXPECTED_FINALIZATION_EDGES = Counter(
         (
             "workflowy_mcp.weave_worker:main",
             "workflowy_mcp.carto_job_governance:finalize_claim",
-        ): 3,
+        ): 5,
         (
             "workflowy_mcp.carto_job_governance:finalize_cancelled_job_claim_async",
             "workflowy_mcp.carto_job_governance:finalize_claim_async",

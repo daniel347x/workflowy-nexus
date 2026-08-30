@@ -531,3 +531,76 @@ def test_bootstrap_manifest_without_base_fails_cleanly(tmp_path):
     )
     assert result.status == "failed"
     assert any("non-bootstrap base lineage" in warning for warning in result.warnings)
+
+
+def test_due_state_revalidated_after_claim_acquisition_no_empty_checkpoint(tmp_path):
+    """S04 Remediation Chain 1 (work-order item 3): requester A observes due
+    state and is deterministically paused; requester B publishes and
+    terminalizes; A resumes, wins its own claim, REVALIDATES the current
+    tail, and terminalizes not_due instead of serializing/publishing an
+    EMPTY checkpoint.  Exactly one epoch publication; the final
+    epoch_number advances once.  Checkpoint/checkpoint dedupe and
+    defer-not-queue are untouched.
+
+    PRE-FIX: A has no revalidation — it proceeds to materialize over the
+    incorporated tail and publishes a second (empty) epoch.
+    """
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    _based_manifest(paths, tmp_path)
+    s04_append_n(paths, 3)
+    config = s04_checkpoint_config(record_threshold=2)
+
+    observed = asyncio.Event()
+    release = asyncio.Event()
+    real_acquire = checkpoint_module._acquire_checkpoint_claim
+    acquire_calls = {"n": 0}
+    candidate_writes: list[int] = []
+    real_write = checkpoint_module.write_snapshot_candidate
+
+    async def _pausing_acquire(*args, **kwargs):
+        acquire_calls["n"] += 1
+        if acquire_calls["n"] == 1:
+            # A observed due state; pause it BEFORE claim acquisition.
+            observed.set()
+            await release.wait()
+        return await real_acquire(*args, **kwargs)
+
+    def _spy_write(*args, **kwargs):
+        candidate_writes.append(1)
+        return real_write(*args, **kwargs)
+
+    async def _scenario():
+        checkpoint_module._acquire_checkpoint_claim = _pausing_acquire
+        checkpoint_module.write_snapshot_candidate = _spy_write
+        try:
+            task_a = asyncio.create_task(
+                run_checkpoint_rotation(
+                    paths, snapshot_dir=_snapshot_dir(tmp_path), config=config
+                )
+            )
+            await observed.wait()
+            # B runs a full rotation (publishes + terminalizes) while A is
+            # paused after observing due state.
+            result_b = await run_checkpoint_rotation(
+                paths, snapshot_dir=_snapshot_dir(tmp_path), config=config
+            )
+            b_writes = len(candidate_writes)
+            release.set()
+            result_a = await task_a
+            return result_a, result_b, b_writes
+        finally:
+            checkpoint_module._acquire_checkpoint_claim = real_acquire
+            checkpoint_module.write_snapshot_candidate = real_write
+
+    result_a, result_b, b_writes = asyncio.run(_scenario())
+    assert result_b.status == "published", result_b.warnings
+    assert result_a.status == "not_due", result_a.warnings
+    # Exactly one epoch publication (B's); A never serialized a candidate.
+    assert b_writes == 1
+    assert len(candidate_writes) == 1
+    manifest = read_manifest(paths, required=True)
+    assert manifest.epoch_number == 1
+    # A's claim terminalized explicitly as a non-publication disposition.
+    claim = read_refresh_claim(paths)
+    assert claim is not None and claim.is_terminal and claim.status == "completed"
+    assert (claim.result or {}).get("not_due") is True

@@ -53,6 +53,7 @@ from .journal_store import (
 )
 from .paths import (
     CoherencePaths,
+    coherence_lock,
     coherence_lock_async,
     journal_record_filename,
 )
@@ -262,7 +263,7 @@ async def _terminalize_checkpoint_quiet(
 #   id=coherence@checkpoint-rotation,
 #   slice_labels=nexus--architecture,ra-coherence,ra-coherence-journal,carto-governance,core-v1-keep,
 #   kind=ast,
-#   comment=S04 checkpoint-and-rotate compaction: count/byte trigger; ONE publication-claim lifecycle (checkpoint/checkpoint dedupe by captured-head coverage, defer-not-queue on other publishers); basis capture under the mutex, private replay outside it, bounded head catch-up, epoch-identity revalidation, sole publish_epoch authority with publication-time dirt carry-forward (A3); post-publish journal retirement; expected races defer, never hard-dirty; no Workflowy I/O.,
+#   comment=S04 checkpoint-and-rotate compaction: count/byte trigger; ONE publication-claim lifecycle (checkpoint/checkpoint dedupe by captured-head coverage, defer-not-queue on other publishers); due state revalidated AFTER claim acquisition before materialization (no empty checkpoints — Remediation Chain 1 item 3); basis capture under the mutex, private replay outside it, bounded head catch-up, epoch-identity revalidation, sole publish_epoch authority with publication-time dirt carry-forward (A3); post-publish journal retirement; expected races defer, never hard-dirty; no Workflowy I/O.,
 # ]
 async def run_checkpoint_rotation(
     paths: CoherencePaths,
@@ -325,6 +326,47 @@ async def run_checkpoint_rotation(
 
     basis_epoch_id: str | None = None
     try:
+        # 2b. Post-acquisition due-state REVALIDATION (S04 Remediation
+        # Chain 1, work-order item 3): another publisher may have
+        # incorporated the active tail between this owner's trigger
+        # observation and claim acquisition.  Re-read the current
+        # manifest/tail state under ONE brief locked hold (no replay, no
+        # serialization under the mutex); if the tail is no longer due,
+        # terminalize the claim and return an explicit non-publication
+        # disposition instead of serializing and publishing an EMPTY
+        # checkpoint.  Checkpoint/checkpoint dedupe (above) and the
+        # defer-not-queue posture against full refresh / compat patch are
+        # untouched.
+        async with coherence_lock_async(paths):
+            current = read_manifest(paths, required=True)
+            assert current is not None
+            current_stats = _light_tail_stats(paths, current)
+        if not checkpoint_is_due(current_stats, config):
+            try:
+                await _write_claim_status(
+                    paths,
+                    claim,
+                    "completed",
+                    result={
+                        "checkpoint": False,
+                        "not_due": True,
+                        "reason": "active tail incorporated by another "
+                        "publisher before materialization",
+                    },
+                    fs_ops=fs_ops,
+                )
+            except Exception as exc:  # noqa: BLE001 — warning-only terminal write
+                warnings.append(f"not-due claim terminal write failed: {exc}")
+            return CheckpointResult(
+                status="not_due",
+                basis_epoch_id=current.epoch_id,
+                warnings=(
+                    *warnings,
+                    "checkpoint no longer due after claim acquisition; "
+                    "claim terminalized without publication",
+                ),
+            )
+
         # 3. Basis capture (§10.2) — under the coherence mutex only.
         async with coherence_lock_async(paths):
             manifest = read_manifest(paths, required=True)
@@ -562,6 +604,12 @@ async def _scheduled_checkpoint(
         )
 
 
+# @beacon[
+#   id=coherence@checkpoint-trigger,
+#   slice_labels=nexus--architecture,ra-coherence,ra-coherence-journal,carto-governance,core-v1-keep,
+#   kind=ast,
+#   comment=S04 §9.3 process-local one-flight checkpoint trigger: due evaluation runs OUTSIDE every filesystem mutex after a successful seal, but the manifest observation AND the record file facts are captured under ONE coherence-mutex hold (Remediation Chain 1 item 2 — the manifest→record-stat TOCTOU that could fail a durably sealed mutation is closed); the mutating caller never waits for compaction and scheduling failure never propagates out of the sealer.,
+# ]
 def request_checkpoint_if_due(
     paths: CoherencePaths,
     *,
@@ -586,10 +634,18 @@ def request_checkpoint_if_due(
     existing = _CHECKPOINT_TASKS.get(account)
     if existing is not None and not existing.done():
         return existing  # one-flight: dedupe onto the in-flight rotation
-    manifest = read_manifest(paths, required=False)
-    if manifest is None:
-        return None
-    stats = _light_tail_stats(paths, manifest)
+    # S04 Remediation Chain 1 (work-order item 2): the manifest observation
+    # AND the record file facts are captured under ONE coherence-mutex hold,
+    # so a cooperating epoch publication + journal retirement can land only
+    # BEFORE or AFTER the pair — never BETWEEN them (the lock-free
+    # manifest→record-stat TOCTOU that could raise CheckpointError out of a
+    # durably sealed mutation).  The hold is brief (manifest read + file
+    # stats only; no replay, no serialization under the mutex).
+    with coherence_lock(paths):
+        manifest = read_manifest(paths, required=False)
+        if manifest is None:
+            return None
+        stats = _light_tail_stats(paths, manifest)
     if not checkpoint_is_due(stats, config):
         return None
     from .operation_cache import create_isolated_context_task

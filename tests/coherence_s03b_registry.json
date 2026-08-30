@@ -575,11 +575,11 @@
       "recheck": "runner recheck inside the independently dispatched task (zero mutations when dirt became active after queueing)"
     },
     "worker:weave_worker.main": {
-      "class": "launch_gated",
-      "gate": "launch admission only (no mid-flight abort in S04; transition terminal-refresh heals)",
+      "class": "refuse_under_hard_dirt",
+      "gate": "require_coherence_mutation_admission",
       "owner": "weave_worker.main (detached CARTO workers)",
       "first_side_effect": "claim adoption at bootstrap (post-launch)",
-      "recheck": null
+      "recheck": "internal execution-side recheck after exact claim adoption + lineage validation + pin_worker_operation_cache, before any mutation dispatch (S04 Remediation Chain 1, item 1)"
     },
     "legacy:mutation_tools": {
       "class": "refuse_under_hard_dirt",
