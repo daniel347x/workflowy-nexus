@@ -17,11 +17,29 @@ Round-2 strengthening (work-order item 3): every shared go signal is now
 gated by an explicit actor-ready rendezvous, and every contention claim is
 backed by a forced ordering, not process scheduling:
 
-1. barrier raiser vs journal appender: actor-ready rendezvous + a forced
-   mid-run crossing that HARD-PARKS both actors inside the contention
-   window (the parent verifies both are unfinished at the crossing), so
-   the raiser's first barrier provably lands between the appender's 2nd
-   and 3rd append;
+1. barrier raiser vs journal appender — TWO DISTINCT COVERAGES:
+   (a) deterministic interleaving (retained, honestly relabeled in
+       Round 3): actor-ready rendezvous + a forced mid-run crossing that
+       HARD-PARKS both actors mid-run (the parent verifies both are
+       unfinished at the crossing), so the raiser's first barrier
+       provably lands between the appender's 2nd and 3rd append.  The
+       appender waits on go_app OUTSIDE the coherence mutex and the
+       barrier raiser completes s04_raise_barrier before releasing
+       go_app, so the two actors' coherence-lock acquisitions never
+       overlap — this is NOT mutex-contention evidence and proves
+       nothing about the cross-process mutex;
+   (b) GENUINE cross-process coherence-MUTEX contention (Round 3, work
+       order item 1): the appender is parked INSIDE the held coherence
+       mutex (an injected DurableFileOps write/fsync seam at append
+       #3's journal-record write — the record write runs under the
+       locked region in append_journal_transaction) while the barrier
+       raiser's lock acquisition spins on the busy mutex, acknowledged
+       by a test-only sleep hook on the mutex RETRY path
+       (acquire_os_lock sleeps only after a BUSY attempt — never a
+       pre-call "attempting" marker).  Before releasing the holder the
+       parent asserts: the holder still owns the contested operation,
+       the contender acknowledged the busy acquisition path, and the
+       contender has not completed;
 2. two checkpoint requesters: actor-ready rendezvous; the winning owner is
    paused AFTER claim acquisition (inside the candidate write, claim
    held); the loser provably attempts while THAT fixed claim is active —
@@ -102,7 +120,11 @@ def _based_root(root: Path, *, nodes: list[dict] | None = None, records: int = 3
 
 
 # ---------------------------------------------------------------------------
-# 1. Barrier raiser + journal appender as separate live subprocesses
+# 1. Barrier raiser + journal appender as separate live subprocesses —
+#    (a) deterministic INTERLEAVING coverage (retained from Round 2,
+#        honestly relabeled — NOT mutex-contention evidence);
+#    (b) GENUINE cross-process coherence-MUTEX contention coverage
+#        (Round 3, work-order item 1).
 # ---------------------------------------------------------------------------
 
 _APPEND_ACTOR = r"""
@@ -148,19 +170,24 @@ print("barriers raised")
 """
 
 
-def test_barrier_raiser_and_journal_appender_as_separate_subprocesses(tmp_path):
+def test_barrier_raiser_and_journal_appender_deterministic_interleaving(tmp_path):
     """Two REAL processes — one appending journal records, one raising
-    barriers — contend on ONE coherence root.  Strengthened (Round 2,
-    item 3): an explicit actor-ready rendezvous gates the shared go signal,
-    then a forced mid-run crossing HARD-PARKS both actors inside the
-    contention window (the parent verifies both are unfinished at the
-    crossing), so the raiser's first barrier provably lands between the
-    appender's 2nd and 3rd append — never a scheduler ordering where one
-    actor completes before the other attempts contention.  The
-    cross-process mutex serializes every artifact: the journal tail is
+    barriers — driven into a DETERMINISTIC INTERLEAVING on ONE coherence
+    root: an actor-ready rendezvous gates the shared go signal, then a
+    forced mid-run crossing HARD-PARKS both actors mid-run (the parent
+    verifies both are unfinished at the crossing), so the raiser's first
+    barrier provably lands between the appender's 2nd and 3rd append.
+    HONEST SCOPE (Round 3): this is deterministic INTERLEAVING coverage,
+    NOT mutex-contention evidence — the appender waits on go_app OUTSIDE
+    the coherence mutex and the raiser completes s04_raise_barrier before
+    releasing go_app, so the two actors' coherence-lock acquisitions
+    never overlap; a broken cross-process mutex could pass this test.
+    It is retained as useful artifact-serialization coverage: the
+    cross-process mutex serializes every artifact, the journal tail is
     complete and contiguous, distinct barrier events produce strictly
     increasing generations, and no valid append clears or masks the
-    barrier (§11.2)."""
+    barrier (§11.2).  The GENUINE mutex-contention evidence is
+    test_barrier_raiser_and_journal_appender_genuine_mutex_contention."""
 
     root = tmp_path / "share"
     paths = make_coherence_root(root, ACCOUNT_A)
@@ -191,6 +218,169 @@ def test_barrier_raiser_and_journal_appender_as_separate_subprocesses(tmp_path):
     assert _journal_sequences(paths) == [1, 2, 3, 4, 5]
     assert manifest.dirty_status.active is True
     assert manifest.dirty_status.generation == 3
+
+
+# ---------------------------------------------------------------------------
+# 1b. GENUINE mutex contention — the appender parked INSIDE the held
+#     coherence mutex while the barrier raiser acknowledges the busy
+#     acquisition/retry path (Round 3, work-order item 1)
+# ---------------------------------------------------------------------------
+
+_HOLDING_APPEND_ACTOR = r"""
+import os
+import sys
+sys.path.insert(0, sys.argv[2] + "/tests")
+from pathlib import Path
+from coherence_harness import ACCOUNT_A, make_coherence_root, s04_append, s04_append_n, touch, wait_for_file
+from workflowy_mcp.carto_job_governance import (
+    _default_mkdir,
+    _default_replace,
+    _default_tmp_name,
+    _default_unlink,
+    _default_write_fsync,
+)
+from workflowy_mcp.coherence import DurableFileOps, SemanticEffect
+
+root = Path(sys.argv[1])
+paths = make_coherence_root(root, ACCOUNT_A, bootstrap=False)
+
+_parked = {"done": False}
+
+
+def write_fsync(path, text):
+    # HOLDER SEAM (the load-bearing proof): append #3's journal-record
+    # write fires UNDER the held coherence mutex (append_journal_transaction
+    # writes the record inside the locked region).  Park INSIDE it: this
+    # actor provably OWNS the coherence mutex while paused here — paused
+    # only AFTER acquiring the mutex and while still owning it.
+    if not _parked["done"] and path.parent.name == "journal":
+        _parked["done"] = True
+        touch(root / "holder_parked", str(os.getpid()))
+        assert wait_for_file(root / "release_holder", timeout=90)
+    _default_write_fsync(path, text)
+
+
+fs_ops = DurableFileOps(
+    write_fsync=write_fsync,
+    replace=_default_replace,
+    mkdir=_default_mkdir,
+    unlink=_default_unlink,
+    tmp_name=_default_tmp_name,
+)
+touch(root / "ready_appender")
+assert wait_for_file(root / "go", timeout=60)
+s04_append_n(paths, 2)  # appends 1-2, uncontended
+# Append 3 parks INSIDE the held coherence mutex at its record write.
+s04_append(paths, effects=[SemanticEffect.tombstone(["s04-holder-park"])], fs_ops=fs_ops)
+s04_append_n(paths, 2)  # appends 4-5 after the release
+touch(root / "append_done")
+print("appended")
+"""
+
+_CONTENDING_BARRIER_ACTOR = r"""
+import json
+import sys
+import time as _time
+sys.path.insert(0, sys.argv[2] + "/tests")
+from pathlib import Path
+from coherence_harness import ACCOUNT_A, make_coherence_root, s04_raise_barrier, touch, wait_for_file
+
+root = Path(sys.argv[1])
+paths = make_coherence_root(root, ACCOUNT_A, bootstrap=False)
+
+_real_sleep = _time.sleep
+_acked = {"done": False}
+
+
+def ack_sleep(seconds):
+    # CONTENTION ACK (test-only, from the mutex RETRY path): after the
+    # patch point below, the FIRST sleep in this process is reachable
+    # ONLY from acquire_os_lock's busy-retry branch (it sleeps exactly
+    # there, after a BUSY lock attempt) — the raise path performs no
+    # other sleep.  Firing therefore proves this actor OBSERVED the busy
+    # coherence mutex and ENTERED the contended acquisition/retry path.
+    # A pre-call "attempting" marker would prove nothing (work order).
+    if not _acked["done"]:
+        _acked["done"] = True
+        touch(root / "contender_contending", repr(seconds))
+    _real_sleep(seconds)
+
+
+touch(root / "ready_raiser")
+assert wait_for_file(root / "go", timeout=60)
+# Begin the raise only once the holder is PROVABLY parked inside the held
+# mutex — the first acquisition attempt is then guaranteed busy.
+assert wait_for_file(root / "holder_parked", timeout=90)
+_time.sleep = ack_sleep
+try:
+    result = s04_raise_barrier(paths, transaction_id="tx-contender")
+finally:
+    _time.sleep = _real_sleep
+touch(root / "raise_done")
+print(json.dumps({"generation": result.state.generation, "disposition": result.disposition}))
+"""
+
+
+def test_barrier_raiser_and_journal_appender_genuine_mutex_contention(tmp_path):
+    """Two REAL processes — one appending journal records, one raising
+    barriers — forced into GENUINE cross-process coherence-MUTEX
+    contention on ONE coherence root (Round 3, work-order item 1).  The
+    appender (HOLDER) is paused ONLY AFTER acquiring the coherence mutex
+    and WHILE it still owns it: an injected DurableFileOps write/fsync
+    seam at append #3's journal-record write (the record write runs
+    under the locked region in append_journal_transaction).  The barrier
+    raiser (CONTENDER) launches its raise only after the holder is
+    parked, so its first lock attempt is guaranteed busy; a test-only
+    sleep hook on the mutex RETRY path (acquire_os_lock sleeps only
+    after a BUSY attempt) acknowledges its entry into the contended
+    acquisition path.  BEFORE releasing the holder the parent asserts:
+    the holder still owns the contested operation (parked inside the
+    seam, mid-append), the contender acknowledged the busy path, and
+    NEITHER actor has completed.  After the release both must finish
+    successfully, and the final state must show no lost append, no
+    masked barrier, and no torn or missing committed record: journal
+    head 5 with a contiguous 1..5 range, and the contender's barrier
+    durable at generation 1."""
+
+    root = tmp_path / "share"
+    paths = make_coherence_root(root, ACCOUNT_A)
+    appender = launch_subprocess(_HOLDING_APPEND_ACTOR, str(root), str(REPO))
+    raiser = launch_subprocess(_CONTENDING_BARRIER_ACTOR, str(root), str(REPO))
+    # Actor-ready rendezvous before the shared go signal.
+    assert wait_for_file(root / "ready_appender", timeout=60), "appender never ready"
+    assert wait_for_file(root / "ready_raiser", timeout=60), "raiser never ready"
+    touch(root / "go")
+    # The HOLDER parks INSIDE the held coherence mutex (mid-append-3).
+    assert wait_for_file(root / "holder_parked", timeout=90), (
+        "holder never parked inside the held coherence mutex"
+    )
+    # The CONTENDER must acknowledge the busy acquisition/retry path
+    # BEFORE the holder is released.
+    assert wait_for_file(root / "contender_contending", timeout=60), (
+        "contender never acknowledged the contended acquisition path "
+        "(no busy-mutex retry observed)"
+    )
+    # PRE-RELEASE ASSERTIONS (work-order item 1): the holder still owns
+    # the contested operation (it is parked inside the seam and cannot
+    # proceed without the release), the contender has acknowledged the
+    # busy acquisition path (above), and NEITHER actor has completed.
+    assert not (root / "append_done").exists()
+    assert not (root / "raise_done").exists()
+    # Release the holder: the record write lands, the mutex frees, the
+    # contender's retry acquires it, and both actors finish.
+    touch(root / "release_holder")
+    out_a, err_a = appender.communicate(timeout=120)
+    out_b, err_b = raiser.communicate(timeout=120)
+    assert appender.returncode == 0, f"appender failed:\n{err_a}"
+    assert raiser.returncode == 0, f"raiser failed:\n{err_b}"
+    r_raise = json.loads(out_b.strip().splitlines()[-1])
+    assert r_raise == {"generation": 1, "disposition": "raised"}, r_raise
+    manifest = read_manifest(paths, required=True)
+    assert manifest.journal_head_seq == 5
+    assert _journal_sequences(paths) == [1, 2, 3, 4, 5]
+    assert manifest.dirty_status.active is True
+    assert manifest.dirty_status.generation == 1
+    assert manifest.dirty_status.transaction_id == "tx-contender"
 
 
 # ---------------------------------------------------------------------------
