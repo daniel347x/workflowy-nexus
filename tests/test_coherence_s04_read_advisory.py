@@ -243,6 +243,37 @@ def test_recovery_and_control_exceptions_proceed(monkeypatch, tmp_path):
     assert calls == ["refresh", "status", "cancel"]
 
 
+def test_slice_group_crud_proceeds_under_hard_dirt(monkeypatch, tmp_path):
+    """S04 Remediation Chain 4 (work-order item 2): cache-free slice-group
+    CRUD (class ``proceed``) is NOT blocked under hard dirt — the mutation
+    gate fires only for refuse-class operations, and these fronts are
+    cache-free config writes."""
+    paths = _barrier_paths(tmp_path)
+    monkeypatch.setattr(server, "_admission_coherence_paths", lambda: paths)
+    calls: list[str] = []
+    monkeypatch.setattr(
+        server,
+        "_slice_group_create_impl",
+        lambda *_a, **_kw: calls.append("create") or {"success": True},
+    )
+    monkeypatch.setattr(
+        server,
+        "_slice_group_update_impl",
+        lambda *_a, **_kw: calls.append("update") or {"success": True},
+    )
+    monkeypatch.setattr(
+        server,
+        "_slice_group_delete_impl",
+        lambda *_a, **_kw: calls.append("delete") or {"success": True},
+    )
+    monkeypatch.setattr(server, "get_client", lambda: _double(status=HARD))
+    registry = server.build_slice_group_registry()
+    _dispatch(registry, "create", {"name": "g", "root_handle": "r", "tags": ["t"]})
+    _dispatch(registry, "update", {"group_handle": "g", "name": "g2"})
+    _dispatch(registry, "delete", {"group_handle": "g2"})
+    assert calls == ["create", "update", "delete"]
+
+
 def test_disk_table_refusals(monkeypatch, tmp_path):
     paths = _barrier_paths(tmp_path)
     monkeypatch.setattr(server, "_admission_coherence_paths", lambda: paths)

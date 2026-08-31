@@ -4573,6 +4573,10 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
                 sort_direction=sort_direction,
                 since=since,
                 output_file=None,
+                # S04 Remediation Chain 4 (item 1): the modal's visible DOM
+                # tree is browser-captured content, not /nodes-export-derived
+                # — never advised (same source axis as the frozen DOM read).
+                cache_sourced=False,
             )
             await _reply({
                 "success": bool(result.get("success", False)),
@@ -20335,6 +20339,11 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
             since=(since or None),
             output_file=None,
             lightning_selection_echo=selection_echo,
+            # S04 Remediation Chain 4 (item 1): provenance follows the
+            # SOURCE — a genuinely DOM-frozen source is cache-free
+            # (unadvised); a slice-frozen source was re-projected from the
+            # cache above (was_slice=True) and stays advised.
+            cache_sourced=was_slice,
         )
         if not result.get("success"):
             await _reply(result)
@@ -20388,7 +20397,7 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
 #   id=slice-groups@_glimpse_dispatch_dom_capture,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
 #   kind=ast,
-#   comment=The DOM-FROZEN sibling of _glimpse_dispatch_spec for render_spec="modal". It does NOT use the cache-projection path, because a frozen DOM view is a DIFFERENT SOURCE AXIS: an EPHEMERAL captured tree the tab pinned at freeze, not a durable /nodes-export scope. It composes that captured tree through the SAME composer + row-identity + focus primitives the cache path uses: normalize the {root,children} payload to one forest; prepare_stage2_render_forest for sort/since/counts (curated since is rejected -- no slice tags); then the shared materializer. TWO deliberate departures from the cache tail: (1) focus is EXACT-OR-ERROR -- an unresolvable focus triple returns a loud stale error, not the lenient whole-document fallback; (2) full/UUID mode is supported ONLY with headings_only=True (the {UUID<->title} harvest; a full body dump is rejected). The render_scope echo is honest kind='dom_capture' (durable_scope=False, live_gui_sync_supported=False) -- it never masquerades as raw_root/slice. GUARDRAIL: the captured tree is never folded into a RenderProjectionSpec.
+#   comment=The DOM-FROZEN sibling of _glimpse_dispatch_spec for render_spec="modal". It does NOT use the cache-projection path, because a frozen DOM view is a DIFFERENT SOURCE AXIS: an EPHEMERAL captured tree the tab pinned at freeze, not a durable /nodes-export scope. It composes that captured tree through the SAME composer + row-identity + focus primitives the cache path uses: normalize the {root,children} payload to one forest; prepare_stage2_render_forest for sort/since/counts (curated since is rejected -- no slice tags); then the shared materializer. TWO deliberate departures from the cache tail: (1) focus is EXACT-OR-ERROR -- an unresolvable focus triple returns a loud stale error, not the lenient whole-document fallback; (2) full/UUID mode is supported ONLY with headings_only=True (the {UUID<->title} harvest; a full body dump is rejected). The render_scope echo is honest kind='dom_capture' (durable_scope=False, live_gui_sync_supported=False) -- it never masquerades as raw_root/slice. GUARDRAIL: the captured tree is never folded into a RenderProjectionSpec. ADVISORY PROVENANCE (S04 Remediation Chain 4): the hard-barrier read advisory is a cache-provenance claim applied ONLY when the composed content is /nodes-export-derived -- the cache_sourced kwarg (default False, this function composes browser-captured trees) is carried explicitly to the ONE advisory authority; the render_spec="modal" dom_captured_tree read and genuinely DOM-frozen Scoped Lightning are unadvised, while a slice-frozen Scoped run passes cache_sourced=True and stays advised.
 # ]
 async def _glimpse_dispatch_dom_capture(
     *,
@@ -20402,6 +20411,7 @@ async def _glimpse_dispatch_dom_capture(
     since: _SinceSpec | None,
     output_file: str | None,
     lightning_selection_echo: dict | None = None,
+    cache_sourced: bool = False,
 ) -> dict:
     """Compose the pinned DOM-frozen captured tree for render_spec="modal".
 
@@ -20419,6 +20429,18 @@ async def _glimpse_dispatch_dom_capture(
     Scoped handler filters the captured forest first and passes the
     already-filtered tree here, so this stays a single 'compose this forest'
     path. None for a plain render_spec="modal" read.
+
+    ``cache_sourced`` (S04 Remediation Chain 4, work-order item 1): the
+    hard-barrier read advisory is a CACHE-PROVENANCE claim, so it is applied
+    here ONLY when the composed content is actually /nodes-export-derived.
+    This function composes CAPTURED trees — browser-captured by construction
+    — so the default is False: the render_spec="modal" dom_captured_tree
+    read, a genuinely DOM-frozen Scoped Lightning run, and the live-DOM
+    modal render are all cache-free.  The ONE cache-derived caller is the
+    Scoped Lightning handler running over a SLICE-frozen source, which
+    re-projects the durable scope from the cache first and passes
+    ``cache_sourced=True`` (it stays advised).  Provenance is carried
+    explicitly to the ONE advisory authority; no warning logic is copied.
     """
     client = get_client()
 
@@ -20645,10 +20667,11 @@ async def _glimpse_dispatch_dom_capture(
             empty_payload["preview_markdown"] = ""
         else:
             empty_payload["preview_tree"] = []
-        # S04 §7.5: an empty window is still a cache-backed read result.
+        # S04 §7.5: an empty window is advised exactly when the composed
+        # content is cache-derived (cache_sourced provenance, item 1).
         from .coherence.read_advisory import apply_coherence_read_advisory
 
-        return apply_coherence_read_advisory(empty_payload)
+        return apply_coherence_read_advisory(empty_payload, cache_sourced=cache_sourced)
 
     # Render through the same composer / serializer as the cache tail. Both
     # branches consume the one materialized document (_mrd_dc): notes are
@@ -20689,14 +20712,18 @@ async def _glimpse_dispatch_dom_capture(
         )
 
     # S04 §7.5: advisory applied BEFORE agent shaping, modal delivery, or
-    # file writing (idempotent; byte-identical when clean).
+    # file writing (idempotent; byte-identical when clean).  Provenance is
+    # carried explicitly (item 1): cache-free browser-captured content is
+    # never prefixed.
     from .coherence.read_advisory import (
         apply_coherence_advisory_to_text,
         apply_coherence_read_advisory,
     )
 
     if isinstance(preview_markdown, str):
-        preview_markdown = apply_coherence_advisory_to_text(preview_markdown)
+        preview_markdown = apply_coherence_advisory_to_text(
+            preview_markdown, cache_sourced=cache_sourced
+        )
 
     # ---- Optional single compact .md disk write (markdown mode only) -------
     if output_file is not None and as_markdown and isinstance(preview_markdown, str):
@@ -20718,8 +20745,9 @@ async def _glimpse_dispatch_dom_capture(
         written.update(source_meta)
         if _since_applied is not None:
             written["since_applied"] = _since_applied
-        # S04 §7.5: the returned file summary carries the structured advisory.
-        return apply_coherence_read_advisory(written)
+        # S04 §7.5: the returned file summary carries the structured advisory
+        # exactly when the written content is cache-derived (item 1).
+        return apply_coherence_read_advisory(written, cache_sourced=cache_sourced)
 
     payload: dict = {"success": True, "node_count": node_count, "depth": depth}
     payload.update(source_meta)
@@ -20744,8 +20772,8 @@ async def _glimpse_dispatch_dom_capture(
     except Exception:
         payload["rows"] = []
     # S04 §7.5: structured advisory on the internal render dictionary
-    # (preview already prefixed above; idempotent).
-    return apply_coherence_read_advisory(payload)
+    # (preview already prefixed above when cache-derived; idempotent).
+    return apply_coherence_read_advisory(payload, cache_sourced=cache_sourced)
 
 
 # @beacon[
@@ -20940,6 +20968,10 @@ async def _glimpse_read_modal(
             sort_direction=_eff_sort_dir,
             since=_eff_since,
             output_file=output_file,
+            # S04 Remediation Chain 4 (item 1): a dom_captured_tree read is
+            # browser-captured content, not /nodes-export-derived — it is
+            # never advised.
+            cache_sourced=False,
         )
 
     if _payload_kind and _payload_kind != "cache_render_spec":
@@ -27808,18 +27840,26 @@ def _render_lens_empty_result(
                 "success": False,
                 "error": "Full/UUID cache renders cannot be written via output_file; use Markdown mode.",
             }
-        with open(output_file, "w", encoding="utf-8") as handle:
-            # S04 §7.5: the written text receives the standard warning.
-            from .coherence.read_advisory import apply_coherence_advisory_to_text
+        from .coherence.read_advisory import apply_coherence_advisory_to_text
 
-            handle.write(apply_coherence_advisory_to_text(placeholder))
+        # S04 §7.5 + Remediation Chain 4 (work-order item 3): build the FINAL
+        # advisory-framed string ONCE, write exactly that string, and report
+        # the ACTUAL bytes written (pre-fix reported the unframed
+        # placeholder's length while the file held the framed text).
+        # newline="": write the EXACT composed bytes — the default text-mode
+        # newline translation (CRLF on Windows) would make the file larger
+        # than the reported len(final_text.encode("utf-8")), re-breaking the
+        # required bytes_written == actual-file-bytes equality.
+        final_text = apply_coherence_advisory_to_text(placeholder)
+        with open(output_file, "w", encoding="utf-8", newline="") as handle:
+            handle.write(final_text)
         payload = {
             "success": True,
             "node_count": 0,
             "depth": 0,
             "empty_selection": True,
             "output_file": output_file,
-            "bytes_written": len(placeholder.encode("utf-8")),
+            "bytes_written": len(final_text.encode("utf-8")),
         }
         payload.update(source_meta)
         from .coherence.read_advisory import apply_coherence_read_advisory

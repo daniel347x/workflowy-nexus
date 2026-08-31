@@ -161,9 +161,12 @@ DISK_OPERATION_HARD_DIRT_POLICY: dict[str, dict[str, str]] = {
 }
 
 #: §7.2 recovery/control exceptions — these proceed under hard dirt.
-#: (Enumerated for the H5 closed current-surface record; each is cache-free
-#: or the recovery authority itself, so the generic classification never
-#: refuses them anyway.)
+#: The classifier below returns ADMISSION_CLASS_PROCEED_EXCEPTION for these
+#: named fronts (S04 Remediation Chain 4, work-order item 2): an HONEST
+#: boundary-map distinction, never a runtime change — refuse branches
+#: always win, so a hypothetical future exception-named operation carrying
+#: Workflowy/disk/cache-dependent-config mutation effects still refuses
+#: (fail closed), and proceed vs proceed_exception are both ungated.
 HARD_DIRT_PROCEED_EXCEPTIONS: dict[str, str] = {
     "system.cache.refresh": "The recovery authority itself — must proceed.",
     "system.job.status": "Control/observability read; no nodes cache.",
@@ -176,6 +179,12 @@ HARD_DIRT_PROCEED_EXCEPTIONS: dict[str, str] = {
 CACHE_DEPENDENT_CONFIG_MUTATIONS: frozenset[str] = frozenset()
 
 
+# @beacon[
+#   id=coherence@mutation-admission-class,
+#   slice_labels=nexus--architecture,ra-coherence,carto-governance,core-v1-keep,
+#   kind=ast,
+#   comment=S04 A4 operation → hard-dirt admission classification authority mirrored by the admission_classes registry fence: workflowy_mutation refuses; disk_mutation follows the §7.3 provenance table (unregistered refuses); config_mutation refuses only when cache-dependent (none today); the named §7.2 recovery/control fronts (system.cache.refresh / job.status / job.cancel) classify proceed_exception, everything else proceeds — refuse branches always win so runtime refusal behavior is unchanged (Remediation Chain 4: proceed_exception is now a live runtime class recorded in the honest complete boundary map).,
+# ]
 def mutation_admission_class(
     canonical_name: str, side_effects: tuple[str, ...] | list[str], cache_backed: bool
 ) -> str:
@@ -190,6 +199,11 @@ def mutation_admission_class(
       unregistered disk mutations refuse (fail closed);
     - ``config_mutation`` alone → refuse only when the operation is
       registered as cache-dependent (none today);
+    - a named §7.2 recovery/control exception (``system.cache.refresh`` /
+      ``system.job.status`` / ``system.job.cancel``) → ``proceed_exception``
+      (S04 Remediation Chain 4, work-order item 2 — an explicit boundary-map
+      class; checked AFTER every refuse branch so fail-closed always wins
+      and runtime refusal behavior is unchanged);
     - anything else (pure_read/render/modal_push/artifact_write/
       local_state_mutation) → proceed.
     """
@@ -206,6 +220,8 @@ def mutation_admission_class(
         if canonical_name in CACHE_DEPENDENT_CONFIG_MUTATIONS:
             return ADMISSION_CLASS_REFUSE_HARD_DIRT
         return ADMISSION_CLASS_PROCEED
+    if canonical_name in HARD_DIRT_PROCEED_EXCEPTIONS:
+        return ADMISSION_CLASS_PROCEED_EXCEPTION
     return ADMISSION_CLASS_PROCEED
 
 

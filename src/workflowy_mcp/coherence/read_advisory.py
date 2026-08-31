@@ -19,6 +19,17 @@ Single-authority rules (H1(b)):
   may both legitimately touch the same result — the second is a no-op);
 - clean runs are byte-identical to the pre-S04 output (no field, no prefix).
 
+PROVENANCE (S04 Remediation Chain 4, work-order item 1): the advisory makes
+a CACHE-PROVENANCE claim ("this cache-backed result may be stale"), so
+content that is NOT /nodes-export-derived must never carry it.  Callers
+declare that provenance EXPLICITLY via ``cache_sourced=False`` — the one
+authority still owns the literal and all shaping; no caller copies warning
+logic.  Browser-captured frozen DOM content (a ``render_spec="modal"``
+``dom_captured_tree`` read, a Scoped Lightning run over a genuinely
+DOM-frozen source, a live-DOM modal render) is cache-free and passes
+``cache_sourced=False``; a Scoped Lightning run whose source was a
+cache-projected slice passes ``cache_sourced=True`` and stays advised.
+
 The advisory reflects the manifest state captured at the operation's
 adoption boundary (§7.6): a barrier raised after that linearization point
 need not retroactively alter the in-flight result.
@@ -83,13 +94,22 @@ def _prefix_text(text: str) -> str:
 
 
 def apply_coherence_advisory_to_text(
-    text: str, *, status: CoherenceBoundaryStatus | None = None
+    text: str,
+    *,
+    status: CoherenceBoundaryStatus | None = None,
+    cache_sourced: bool = True,
 ) -> str:
     """Thin raw-text adapter: prefix the standard warning under hard dirt.
 
     Clean status or unavailable capture returns the input byte-identically.
+    ``cache_sourced=False`` declares cache-free (browser-captured) content
+    and returns the input byte-identically even under hard dirt (S04
+    Remediation Chain 4, item 1 — the advisory is a cache-provenance claim
+    and must never ride content that is not /nodes-export-derived).
     """
 
+    if not cache_sourced:
+        return text
     if status is None:
         status = current_boundary_status()
     if status is None or not status.hard_dirty:
@@ -101,10 +121,13 @@ def apply_coherence_advisory_to_text(
 #   id=coherence@read-advisory,
 #   slice_labels=nexus--architecture,ra-coherence,ra-workflowy-cache,core-v1-keep,
 #   kind=ast,
-#   comment=S04 ONE hard-barrier read-advisory authority (H1(b)): the exact frozen warning literal at one definition site; idempotent per-shape application (raw string, preview_markdown/preview_text render dicts, generic structured dicts); errors never double-wrapped; pure live/API or disk reads and clean runs byte-identical; consumes only the operation's CAPTURED CoherenceBoundaryStatus (H4).,
+#   comment=S04 ONE hard-barrier read-advisory authority (H1(b)): the exact frozen warning literal at one definition site; idempotent per-shape application (raw string, preview_markdown/preview_text render dicts, generic structured dicts); errors never double-wrapped; pure live/API or disk reads and clean runs byte-identical; consumes only the operation's CAPTURED CoherenceBoundaryStatus (H4); the advisory is a CACHE-PROVENANCE claim — callers declare cache-free browser-captured content explicitly via cache_sourced=False (frozen DOM captures, genuinely DOM-frozen Scoped Lightning) while cache-derived renders stay advised, one literal + one shaping authority with provenance carried explicitly (Remediation Chain 4).,
 # ]
 def apply_coherence_read_advisory(
-    result: Any, *, status: CoherenceBoundaryStatus | None = None
+    result: Any,
+    *,
+    status: CoherenceBoundaryStatus | None = None,
+    cache_sourced: bool = True,
 ) -> Any:
     """Apply the standardized hard-barrier advisory to one operation result.
 
@@ -123,9 +146,14 @@ def apply_coherence_read_advisory(
 
     Idempotent: a result already carrying the advisory (field present, or a
     preview/string already prefixed) is returned unchanged.  Clean status
-    returns the input byte-identically.
+    returns the input byte-identically.  ``cache_sourced=False`` declares
+    cache-free (browser-captured) content and returns the input
+    byte-identically even under hard dirt (S04 Remediation Chain 4,
+    item 1).
     """
 
+    if not cache_sourced:
+        return result
     if status is None:
         status = current_boundary_status()
     if status is None or not status.hard_dirty:

@@ -492,7 +492,7 @@ def retire_incorporated_journal_records(
 #   id=coherence@journal-append,
 #   slice_labels=nexus--architecture,carto-governance,core-v1-keep,
 #   kind=ast,
-#   comment=S01 physical journal commit protocol: locked validate/recover/allocate/write-record/advance-head; manifest never points past a missing record; deterministic orphan adoption/quarantine with F2 epoch-lineage rule; the ATTEMPTED SEQUENCE is stamped onto every post-record publication failure (type preserved) so the S04 sealer's recovery can identify the exact transaction, and PHASE-AWARE exact-record durability evidence (record_durable: True exactly when the failure phase proves the exact record occupied the attempted sequence) rides with it so sequence allocation alone can never manufacture committed recovery (Remediation Chain 2, Rounds 1–2); CALLER-SUPPLIED effect-validation / verified-record-construction failures are stamped (verified_record_construction_failed) so the sealer hard-dirties them as verified_effect_unpublishable before the failure returns, never confused with EXISTING-lineage typed errors which propagate unstamped under invariant 6 (Remediation Chain 3).,
+#   comment=S01 physical journal commit protocol: locked validate/recover/allocate/write-record/advance-head; manifest never points past a missing record; deterministic orphan adoption/quarantine with F2 epoch-lineage rule; the ATTEMPTED SEQUENCE is stamped onto every post-record publication failure (type preserved) so the S04 sealer's recovery can identify the exact transaction, and PHASE-AWARE exact-record durability evidence (record_durable: True exactly when the failure phase proves the exact record occupied the attempted sequence) rides with it so sequence allocation alone can never manufacture committed recovery (Remediation Chain 2, Rounds 1–2); CALLER-SUPPLIED effect-validation / verified-record-construction failures are stamped (verified_record_construction_failed) so the sealer hard-dirties them as verified_effect_unpublishable before the failure returns, never confused with EXISTING-lineage typed errors which propagate unstamped under invariant 6 (Remediation Chain 3); the append's in-lock LINEAGE CONTEXT (actual pre-attempt manifest journal head + account/epoch, plus the attempted sequence as a distinct value) is stamped onto every caller-supplied failure so the sealer's DirtyBarrierPublicationError carries real lineage coordinates with no second manifest read (Remediation Chain 4).,
 # ]
 def append_journal_transaction(
     paths: CoherencePaths,
@@ -547,6 +547,17 @@ def append_journal_transaction(
             # verified_effect_unpublishable BEFORE returning the failure;
             # the exception TYPE is preserved.
             exc.verified_record_construction_failed = True
+            # Lineage-context threading (S04 Remediation Chain 4, work-order
+            # item 4): the append already holds the strictly-read manifest
+            # under the lock, so stamp the ACTUAL pre-attempt manifest
+            # journal head + account/epoch and the ATTEMPTED sequence as a
+            # distinct value — the sealer's DirtyBarrierPublicationError can
+            # then carry real lineage coordinates with NO second manifest
+            # read or speculative rewrite.
+            exc.manifest_journal_head_seq = manifest.journal_head_seq
+            exc.manifest_account_scope_id = manifest.account_scope_id
+            exc.manifest_epoch_id = manifest.epoch_id
+            exc.attempted_journal_sequence = next_sequence
             raise
 
         # 6. Durably write the complete immutable record file FIRST.
@@ -572,6 +583,12 @@ def append_journal_transaction(
             # occupies the attempted sequence.  Sequence ALLOCATION alone
             # is never durable ownership.
             exc.record_durable = record_path.exists()
+            # Lineage-context threading (Remediation Chain 4, item 4): the
+            # ACTUAL pre-attempt manifest head + account/epoch ride the
+            # failure; exc.sequence remains the ATTEMPTED sequence.
+            exc.manifest_journal_head_seq = manifest.journal_head_seq
+            exc.manifest_account_scope_id = manifest.account_scope_id
+            exc.manifest_epoch_id = manifest.epoch_id
             raise
         except Exception as exc:
             wrapped = JournalPublicationError(
@@ -581,6 +598,10 @@ def append_journal_transaction(
                 sequence=next_sequence,
             )
             wrapped.record_durable = record_path.exists()
+            # Lineage-context threading (Remediation Chain 4, item 4).
+            wrapped.manifest_journal_head_seq = manifest.journal_head_seq
+            wrapped.manifest_account_scope_id = manifest.account_scope_id
+            wrapped.manifest_epoch_id = manifest.epoch_id
             raise wrapped from exc
 
         # 7. Only after record durability, advance the manifest head.
@@ -605,6 +626,12 @@ def append_journal_transaction(
             # (phase-aware durability evidence, Remediation Chain 2
             # Round 2, item 1).
             exc.record_durable = True
+            # Lineage-context threading (Remediation Chain 4, item 4): the
+            # ACTUAL pre-attempt manifest head + account/epoch ride the
+            # failure; exc.sequence remains the ATTEMPTED sequence.
+            exc.manifest_journal_head_seq = manifest.journal_head_seq
+            exc.manifest_account_scope_id = manifest.account_scope_id
+            exc.manifest_epoch_id = manifest.epoch_id
             raise
         except Exception as exc:
             wrapped = JournalPublicationError(
@@ -614,5 +641,9 @@ def append_journal_transaction(
                 sequence=next_sequence,
             )
             wrapped.record_durable = True
+            # Lineage-context threading (Remediation Chain 4, item 4).
+            wrapped.manifest_journal_head_seq = manifest.journal_head_seq
+            wrapped.manifest_account_scope_id = manifest.account_scope_id
+            wrapped.manifest_epoch_id = manifest.epoch_id
             raise wrapped from exc
         return record, new_manifest

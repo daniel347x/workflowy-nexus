@@ -5,6 +5,15 @@ Permanent inventory test: an UNCLASSIFIED mutating boundary fails loudly —
 covering consolidated MCP fronts, legacy-profile tools, browser WS
 ingresses, CARTO launches, and worker jobs.  The classifications live in
 ``tests/coherence_s03b_registry.json`` under ``admission_classes``.
+
+S04 Remediation Chain 4 (work-order item 2): the map is an HONEST COMPLETE
+boundary map — an effectful MCP boundary can no longer DISAPPEAR merely
+because its correct class is ``proceed`` (slice-group CRUD) or
+``proceed_exception`` (the §7.2 recovery/control fronts).  Every
+OperationSpec carrying workflowy_mutation / config_mutation /
+disk_mutation / local_state_mutation requires an explicit registry entry,
+and the runtime classifier names the named recovery/control exceptions
+``proceed_exception`` (runtime refusal behavior unchanged).
 """
 
 from __future__ import annotations
@@ -15,7 +24,16 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 REGISTRY_PATH = REPO / "tests" / "coherence_s03b_registry.json"
 
-MUTATING_EFFECTS = {"workflowy_mutation", "config_mutation", "disk_mutation"}
+# The effectful census (S04 Remediation Chain 4, item 2): any operation
+# carrying one of these side effects is an effectful boundary that must
+# carry an explicit admission_classes entry — including boundaries whose
+# correct class is proceed / proceed_exception.
+MUTATING_EFFECTS = {
+    "workflowy_mutation",
+    "config_mutation",
+    "disk_mutation",
+    "local_state_mutation",
+}
 
 NAMED_NON_MCP_BOUNDARIES = {
     "ws:mutate_node_tags",
@@ -53,15 +71,14 @@ def _admission_classes() -> dict:
 def collect_unclassified_mutating_boundaries(
     registries=None, admission_classes: dict | None = None
 ) -> list[str]:
-    """Every mutating OperationSpec must have an ``mcp:`` admission class.
+    """Every effectful OperationSpec must have an ``mcp:`` admission class.
 
-    Returns the list of UNCLASSIFIED mutating boundaries (must be empty).
+    Returns the list of UNCLASSIFIED effectful boundaries (must be empty).
+    S04 Remediation Chain 4 (item 2): there is deliberately NO proceed-class
+    skip — a boundary whose correct class is ``proceed`` or
+    ``proceed_exception`` must STILL be recorded explicitly, or the
+    boundary map silently loses it.
     """
-
-    from workflowy_mcp.coherence.admission import (
-        ADMISSION_CLASS_PROCEED,
-        mutation_admission_class,
-    )
 
     if registries is None:
         registries = _registries()
@@ -72,18 +89,66 @@ def collect_unclassified_mutating_boundaries(
         for spec in registry.operations():
             if not (set(spec.side_effects) & MUTATING_EFFECTS):
                 continue
-            cls = mutation_admission_class(
-                spec.canonical_name, spec.side_effects, spec.cache_backed
-            )
-            if cls == ADMISSION_CLASS_PROCEED:
-                continue  # proceed-class (cache-free config mutations et al.)
             if f"mcp:{spec.canonical_name}" not in admission_classes:
                 missing.append(spec.canonical_name)
     return missing
 
 
 def test_every_mutating_mcp_operation_is_classified():
+    """Required test (a): EVERY OperationSpec carrying workflowy_mutation /
+    config_mutation / disk_mutation / local_state_mutation has an explicit
+    registry entry (proceed and proceed_exception classes included)."""
     assert collect_unclassified_mutating_boundaries() == []
+
+
+def test_slice_group_crud_registered_as_proceed():
+    """Required test (b): the three slice-group CRUD fronts are present and
+    classified ``proceed`` (cache-free config mutations), with owner,
+    gate/no-gate reason, first side effect, and recheck recorded."""
+    classes = _admission_classes()
+    for name in ("slice_group.create", "slice_group.update", "slice_group.delete"):
+        entry = classes.get(f"mcp:{name}")
+        assert entry is not None, f"{name}: missing from admission_classes"
+        assert entry["class"] == "proceed", entry
+        for field in ("class", "gate", "owner", "first_side_effect", "recheck"):
+            assert entry.get(field), f"{name}: admission entry missing {field}"
+
+
+def test_recovery_control_exceptions_registered_as_proceed_exception():
+    """Required test (c): cache.refresh, job.status, and job.cancel are
+    present as explicit §7.2 recovery/control ``proceed_exception``
+    entries, with owner, gate/no-gate reason, first side effect, and
+    recheck recorded."""
+    classes = _admission_classes()
+    for name in ("system.cache.refresh", "system.job.status", "system.job.cancel"):
+        entry = classes.get(f"mcp:{name}")
+        assert entry is not None, f"{name}: missing from admission_classes"
+        assert entry["class"] == "proceed_exception", entry
+        for field in ("class", "gate", "owner", "first_side_effect", "recheck"):
+            assert entry.get(field) is not None, (
+                f"{name}: admission entry missing {field}"
+            )
+
+
+def test_missing_proceed_entry_fails_the_fence():
+    """Required test (d): an injected missing ``proceed`` entry is reported
+    loudly (slice-group CRUD cannot silently disappear from the map)."""
+    classes = {k: v for k, v in _admission_classes().items() if k != "mcp:slice_group.create"}
+    assert collect_unclassified_mutating_boundaries(admission_classes=classes) == [
+        "slice_group.create"
+    ]
+
+
+def test_missing_proceed_exception_entry_fails_the_fence():
+    """Required test (d): an injected missing ``proceed_exception`` entry
+    is reported loudly (a recovery/control front cannot silently
+    disappear)."""
+    classes = {
+        k: v for k, v in _admission_classes().items() if k != "mcp:system.cache.refresh"
+    }
+    assert collect_unclassified_mutating_boundaries(admission_classes=classes) == [
+        "system.cache.refresh"
+    ]
 
 
 def test_named_non_mcp_boundaries_are_classified():

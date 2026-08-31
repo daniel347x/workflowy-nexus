@@ -211,6 +211,17 @@ class DirtyBarrierPublicationError(CoherenceError):
     surfaces, NO coherent success may be reported for the triggering
     mutation: the only durable evidence of a possibly-committed unjournaled
     mutation failed to persist.  ``recovery_required`` is always True.
+
+    Lineage context contract (S04 Remediation Chain 4, work-order item 4):
+
+    - ``journal_head_seq`` is the ACTUAL pre-attempt/current manifest
+      journal head — never the attempted sequence mislabeled as the head;
+    - ``attempted_journal_sequence`` is the DISTINCT sequence the failed
+      transaction attempted (when applicable — e.g. None when publication
+      failed before sequence allocation);
+    - ``account_scope_id`` / ``epoch_id`` ride the base context (never
+      fabricated — None when genuinely unknown, e.g. the manifest itself
+      could not be read).
     """
 
     recovery_class = "refresh"
@@ -222,12 +233,14 @@ class DirtyBarrierPublicationError(CoherenceError):
         original_reason_code: str | None = None,
         original_transaction_id: str | None = None,
         journal_head_seq: int | None = None,
+        attempted_journal_sequence: int | None = None,
         underlying: BaseException | None = None,
         **kwargs: Any,
     ) -> None:
         self.original_reason_code = original_reason_code
         self.original_transaction_id = original_transaction_id
         self.journal_head_seq = journal_head_seq
+        self.attempted_journal_sequence = attempted_journal_sequence
         self.underlying = underlying
         self.recovery_required = True
         super().__init__(

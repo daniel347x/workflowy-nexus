@@ -334,7 +334,7 @@ def raise_global_dirty_barrier(
 #   id=coherence@journal-seal,
 #   slice_labels=nexus--architecture,ra-coherence,ra-coherence-journal,carto-governance,core-v1-keep,
 #   kind=ast,
-#   comment=S04 ONE production journal-sealing door (H3): wraps the S01 physical append; the record-durable/head-not-advanced fault reacquires through deterministic orphan recovery and recognizes the exact transaction by ATTEMPTED identity (pre-generated transaction id + attempted sequence stamped on every post-record failure + PHASE-AWARE record_durable evidence — sequence allocation alone never manufactures recovered_incorporated) — committed when its record is committed at the attempted sequence (own recovery, own visible manifest write, or another process's adoption) or durably occupied a sequence already incorporated at/below the base watermark (recovered_incorporated), never restricted to records adopted by the current invocation; a recovery publication error RE-READS the current durable manifest under the held mutex before identification (Remediation Chain 2 Rounds 1–2); otherwise raises the hard barrier BEFORE any coherent-failure report (DirtyBarrierPublicationError preserves both failures); a CALLER-SUPPLIED transaction failing publication-strict effect validation or verified-record construction (append-stamped) hard-dirties as verified_effect_unpublishable before the failure returns, while unstamped existing-lineage typed errors propagate untouched under invariant 6 (Remediation Chain 3); local cache application is callers' post-seal concern, never pre-publication; checkpoint evaluation happens only after a successful seal, outside every mutex, and checkpoint scheduling/maintenance failure NEVER propagates out of the sealer once record+head are durable (bounded logger diagnostics; Remediation Chain 1 item 2).,
+#   comment=S04 ONE production journal-sealing door (H3): wraps the S01 physical append; the record-durable/head-not-advanced fault reacquires through deterministic orphan recovery and recognizes the exact transaction by ATTEMPTED identity (pre-generated transaction id + attempted sequence stamped on every post-record failure + PHASE-AWARE record_durable evidence — sequence allocation alone never manufactures recovered_incorporated) — committed when its record is committed at the attempted sequence (own recovery, own visible manifest write, or another process's adoption) or durably occupied a sequence already incorporated at/below the base watermark (recovered_incorporated), never restricted to records adopted by the current invocation; a recovery publication error RE-READS the current durable manifest under the held mutex before identification (Remediation Chain 2 Rounds 1–2); otherwise raises the hard barrier BEFORE any coherent-failure report (DirtyBarrierPublicationError preserves both failures); a CALLER-SUPPLIED transaction failing publication-strict effect validation or verified-record construction (append-stamped) hard-dirties as verified_effect_unpublishable before the failure returns, while unstamped existing-lineage typed errors propagate untouched under invariant 6 (Remediation Chain 3); local cache application is callers' post-seal concern, never pre-publication; checkpoint evaluation happens only after a successful seal, outside every mutex, and checkpoint scheduling/maintenance failure NEVER propagates out of the sealer once record+head are durable (bounded logger diagnostics; Remediation Chain 1 item 2); DirtyBarrierPublicationError carries the full lineage coordinates required by S04 §5.3 — account scope, epoch, the ACTUAL pre-attempt/current manifest journal head (recovery-read preferred, append-stamped fallback), and the ATTEMPTED journal sequence as a distinct value, never mislabeled as the head (Remediation Chain 4).,
 # ]
 def seal_verified_journal_transaction(
     paths: CoherencePaths,
@@ -565,6 +565,13 @@ def _seal_recovery_or_barrier(
     recovered: tuple[JournalTransaction, CoherenceManifest] | None = None
     incorporated_manifest: CoherenceManifest | None = None
     durable_evidence = record_durable
+    # Lineage-context threading (S04 Remediation Chain 4, work-order item 4):
+    # the CURRENT manifest read during this recovery (when one succeeds) is
+    # the preferred source of the ACTUAL journal head/account/epoch for a
+    # later DirtyBarrierPublicationError; the append-stamped pre-attempt
+    # context on the publication error is the fallback.  No second manifest
+    # read or speculative rewrite is performed for context alone.
+    recovery_manifest: CoherenceManifest | None = None
     try:
         with coherence_lock(paths):
             manifest = read_manifest(paths, required=True)
@@ -589,6 +596,7 @@ def _seal_recovery_or_barrier(
                 # guess through malformed or incomplete journal lineage.
                 manifest = read_manifest(paths, required=True)
                 assert manifest is not None
+            recovery_manifest = manifest
             head = manifest.journal_head_seq
             floor = manifest.journal_floor_seq
             watermark = manifest.base_incorporated_through_seq
@@ -720,12 +728,33 @@ def _seal_recovery_or_barrier(
         )
     except CoherenceError as barrier_error:
         # 7. BOTH failures are preserved; no coherent success may be reported.
+        # Lineage context (S04 Remediation Chain 4, work-order item 4): the
+        # ACTUAL pre-attempt/current manifest journal head (the recovery
+        # read when available, else the append-stamped pre-attempt head),
+        # the account scope and epoch, and the ATTEMPTED journal sequence as
+        # a DISTINCT value — the attempted sequence is never mislabeled as
+        # the manifest head.
         raise DirtyBarrierPublicationError(
             f"dirty barrier publication failed after journal publication failure "
             f"({reason}): {barrier_error}",
             original_reason_code=reason,
             original_transaction_id=transaction_id,
-            journal_head_seq=publication_error.sequence,
+            journal_head_seq=(
+                recovery_manifest.journal_head_seq
+                if recovery_manifest is not None
+                else getattr(publication_error, "manifest_journal_head_seq", None)
+            ),
+            attempted_journal_sequence=publication_error.sequence,
+            account_scope_id=(
+                recovery_manifest.account_scope_id
+                if recovery_manifest is not None
+                else getattr(publication_error, "manifest_account_scope_id", None)
+            ),
+            epoch_id=(
+                recovery_manifest.epoch_id
+                if recovery_manifest is not None
+                else getattr(publication_error, "manifest_epoch_id", None)
+            ),
             underlying=barrier_error,
             path=paths.manifest_path,
         ) from barrier_error
@@ -773,13 +802,25 @@ def _seal_effect_validation_barrier(
         )
     except CoherenceError as barrier_error:
         # BOTH failures are preserved; no coherent success may be reported.
+        # Lineage context (S04 Remediation Chain 4, work-order item 4):
+        # threaded from the append's validation/construction stamping region
+        # (the ACTUAL pre-attempt manifest head/account/epoch, plus the
+        # ATTEMPTED sequence as a distinct value) — no second manifest read
+        # or speculative rewrite.
         raise DirtyBarrierPublicationError(
             f"dirty barrier publication failed after verified-effect "
             f"validation/construction failure (verified_effect_unpublishable): "
             f"{barrier_error}",
             original_reason_code="verified_effect_unpublishable",
             original_transaction_id=transaction_id,
-            journal_head_seq=validation_error.sequence,
+            journal_head_seq=getattr(validation_error, "manifest_journal_head_seq", None),
+            attempted_journal_sequence=getattr(
+                validation_error, "attempted_journal_sequence", None
+            ),
+            account_scope_id=getattr(
+                validation_error, "manifest_account_scope_id", None
+            ),
+            epoch_id=getattr(validation_error, "manifest_epoch_id", None),
             underlying=barrier_error,
             path=paths.manifest_path,
         ) from barrier_error

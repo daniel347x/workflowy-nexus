@@ -497,6 +497,27 @@
       "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
       "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
     },
+    "mcp:slice_group.create": {
+      "class": "proceed",
+      "gate": "no gate — cache-free configuration mutation (root_handle stored verbatim, never resolved against the cache; not a cache-dependent config mutation)",
+      "owner": "MCP family front 'slice_group' (dispatch_operation)",
+      "first_side_effect": "extension-options configuration write (_write_slice_group_config)",
+      "recheck": "none — synchronous operation; no independently dispatched job"
+    },
+    "mcp:slice_group.update": {
+      "class": "proceed",
+      "gate": "no gate — cache-free configuration mutation (root_handle stored verbatim, never resolved against the cache; not a cache-dependent config mutation)",
+      "owner": "MCP family front 'slice_group' (dispatch_operation)",
+      "first_side_effect": "extension-options configuration write (_write_slice_group_config)",
+      "recheck": "none — synchronous operation; no independently dispatched job"
+    },
+    "mcp:slice_group.delete": {
+      "class": "proceed",
+      "gate": "no gate — cache-free configuration mutation (stored configuration only; node tags are never deleted from Workflowy nodes)",
+      "owner": "MCP family front 'slice_group' (dispatch_operation)",
+      "first_side_effect": "extension-options configuration write (_write_slice_group_config)",
+      "recheck": "none — synchronous operation; no independently dispatched job"
+    },
     "mcp:beacon.tags.ensure": {
       "class": "refuse_under_hard_dirt",
       "gate": "_mcp_mutation_admission (dispatch_operation hook)",
@@ -524,6 +545,27 @@
       "owner": "MCP family front 'beacon' (dispatch_operation)",
       "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
       "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
+    },
+    "mcp:system.cache.refresh": {
+      "class": "proceed_exception",
+      "gate": "no gate — §7.2 recovery/control exception: the recovery authority itself must proceed (hard-dirty recovery refreshes ignore the skip toggle unconditionally)",
+      "owner": "MCP family front 'system' (dispatch_operation)",
+      "first_side_effect": "coherence epoch publication / local snapshot write (_system_cache_refresh_impl)",
+      "recheck": "none — the refresh IS the recovery authority; it clears only barrier/external-dirt generations at or before its captured cut"
+    },
+    "mcp:system.job.status": {
+      "class": "proceed_exception",
+      "gate": "no gate — §7.2 recovery/control exception: control/observability read; no nodes cache",
+      "owner": "MCP family front 'system' (dispatch_operation)",
+      "first_side_effect": "none (pure read of the job registries and on-disk job logs)",
+      "recheck": "none — synchronous read"
+    },
+    "mcp:system.job.cancel": {
+      "class": "proceed_exception",
+      "gate": "no gate — §7.2 recovery/control exception: unsafe/in-flight work must remain stoppable",
+      "owner": "MCP family front 'system' (dispatch_operation)",
+      "first_side_effect": "durable cancellation sentinel write (local job control; no Workflowy mutation)",
+      "recheck": "none — synchronous operation"
     },
     "ws:mutate_node_tags": {
       "class": "refuse_under_hard_dirt",

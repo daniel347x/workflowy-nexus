@@ -13,6 +13,7 @@ from coherence_harness import ACCOUNT_A, make_coherence_root, s02_set_external_d
 
 from workflowy_mcp.coherence import (
     ADMISSION_CLASS_PROCEED,
+    ADMISSION_CLASS_PROCEED_EXCEPTION,
     ADMISSION_CLASS_REFUSE_HARD_DIRT,
     ADMISSION_OP_KINDS,
     DISK_OPERATION_HARD_DIRT_POLICY,
@@ -160,10 +161,38 @@ def test_mutation_admission_class_config_and_read_safe():
         mutation_admission_class("node.read", ("pure_read",), True)
         == ADMISSION_CLASS_PROCEED
     )
-    # local_state_mutation alone (job cancel) proceeds.
+    # A generic local_state_mutation operation proceeds.
+    assert (
+        mutation_admission_class("future.local_thing", ("local_state_mutation",), False)
+        == ADMISSION_CLASS_PROCEED
+    )
+
+
+def test_mutation_admission_class_named_recovery_control_exceptions():
+    """S04 Remediation Chain 4 (work-order item 2): the named §7.2
+    recovery/control fronts classify as ``proceed_exception`` (an explicit
+    boundary-map class) — runtime refusal behavior unchanged (both
+    proceed and proceed_exception are ungated), and the exception never
+    outranks a refuse branch."""
+    assert (
+        mutation_admission_class("system.cache.refresh", ("local_state_mutation",), False)
+        == ADMISSION_CLASS_PROCEED_EXCEPTION
+    )
+    assert (
+        mutation_admission_class("system.job.status", ("pure_read",), False)
+        == ADMISSION_CLASS_PROCEED_EXCEPTION
+    )
     assert (
         mutation_admission_class("system.job.cancel", ("local_state_mutation",), False)
-        == ADMISSION_CLASS_PROCEED
+        == ADMISSION_CLASS_PROCEED_EXCEPTION
+    )
+    # Fail-closed always wins: an exception-named operation carrying a
+    # Workflowy mutation still refuses.
+    assert (
+        mutation_admission_class(
+            "system.cache.refresh", ("workflowy_mutation", "local_state_mutation"), False
+        )
+        == ADMISSION_CLASS_REFUSE_HARD_DIRT
     )
 
 
