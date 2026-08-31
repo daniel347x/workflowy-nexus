@@ -129,7 +129,15 @@ def test_closed_config_defaults_and_no_extra_keys():
         "spawn_grace_seconds": 60.0,
         "orphan_grace_seconds": 120.0,
     }
-    assert config.governance.model_dump() == {"mutex_wait_seconds": 10.0}
+    # S05 §7.3: the four mutation-lease contention fields join the locked
+    # closed-config default set (governance section, alias-carrying).
+    assert config.governance.model_dump() == {
+        "mutex_wait_seconds": 10.0,
+        "mutation_lease_wait_seconds": 3.0,
+        "mutation_lease_poll_seconds": 0.05,
+        "mutation_lease_retry_after_seconds": 1.0,
+        "carto_mutation_lease_retry_after_seconds": 1.0,
+    }
     with pytest.raises(ValueError):
         ServerConfig.model_validate(
             {

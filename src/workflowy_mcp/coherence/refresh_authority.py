@@ -51,6 +51,7 @@ from .journal_store import (
 from .paths import CoherencePaths, coherence_lock_async
 from .schema import (
     COMPAT_PATCH_KIND,
+    REFRESH_CUT_SCHEMA_VERSION,
     REFRESH_KINDS,
     CoherenceManifest,
     DirtyBarrierState,
@@ -114,6 +115,12 @@ class RefreshOutcome:
     snapshot_timestamp: str | None
     nodes_export: dict[str, Any]
     details: Mapping[str, Any] | None = None
+    # S05 §10.3: exact lease ids whose barrier_required artifacts this
+    # refresh's cut covered and cleared (full refresh only; checkpoint and
+    # compat patch NEVER clear).  A cleanup failure keeps the artifact
+    # (hard-stop equivalence stays active) and sets the advisory flag.
+    barrier_required_cleared: tuple[str, ...] = ()
+    barrier_required_clear_failed: bool = False
 
     def to_result_dict(self) -> dict[str, Any]:
         """Additive coherence metadata atop the legacy success shape."""
@@ -136,6 +143,10 @@ class RefreshOutcome:
         }
         if self.external_dirt_clear_failed:
             result["external_dirt_clear_failed"] = True
+        if self.barrier_required_cleared:
+            result["barrier_required_cleared"] = list(self.barrier_required_cleared)
+        if self.barrier_required_clear_failed:
+            result["barrier_required_clear_failed"] = True
         if self.details:
             result.update(dict(self.details))
         return result
@@ -184,13 +195,33 @@ def _required_generations(
     return hard, external
 
 
-def _cut_covers(cut: RefreshCutToken | None, req_hard: int, req_external: int) -> bool:
+def _cut_covers(
+    cut: RefreshCutToken | None,
+    req_hard: int,
+    req_external: int,
+    req_lease_ids: Any = (),
+) -> bool:
     if cut is None:
         return False
-    return (
+    if not (
         cut.hard_barrier_generation >= req_hard
         and cut.external_dirt_generation >= req_external
-    )
+    ):
+        return False
+    # S05 §10.4 (W1): a requester whose motivating LIVE barrier_required
+    # lease id is NOT listed in the active refresh's captured cut NEVER
+    # dedupes onto it — it waits and then acquires one serialized
+    # SUCCESSOR refresh (exactly mirroring the newer-generation rule), so
+    # no recovery refresh can report success while a blocking artifact
+    # survives uncovered.
+    return set(cut.barrier_required_lease_ids) >= set(req_lease_ids)
+
+
+def _jobs_root(paths: CoherencePaths) -> Any:
+    """The governance jobs root beside the coherence subtree (account root is
+    ``<jobs_root>/.coherence/<account>`` by the ONE paths authority)."""
+
+    return paths.account_root.parent.parent
 
 
 def _ensure_manifest(paths: CoherencePaths, *, snapshot_dir: str | os.PathLike[str]) -> CoherenceManifest:
@@ -386,6 +417,20 @@ async def _acquire_or_join(
                 path=paths.refresh_publication_path,
             )
         manifest = _ensure_manifest(paths, snapshot_dir=snapshot_dir)
+        # S05 §10.2 step 1: capture the sorted exact barrier_required lease
+        # ids for this account under admission.mutex BEFORE the coherence
+        # mutex is touched (no nested locks).  Captured fresh per iteration:
+        # claim minting persists them into the v2 cut, and the join coverage
+        # predicate (§10.4/W1) evaluates the requester's CURRENT live set —
+        # a token created after step 1 is not in any captured cut and
+        # survives; a token removed between steps is an idempotent absent
+        # cleanup.  Lazy import: the lease substrate imports the coherence
+        # package eagerly (circular safety).
+        from ..mutation_lease_governance import capture_barrier_required_token_ids
+
+        req_lease_ids = capture_barrier_required_token_ids(
+            _jobs_root(paths), manifest.account_scope_id, cancel_check=cancel_check
+        )
         async with coherence_lock_async(paths):
             manifest = read_manifest(paths, required=True)
             assert manifest is not None
@@ -396,9 +441,11 @@ async def _acquire_or_join(
 
             if claim is None or claim.is_terminal:
                 # Acquire: mint the claim with its cut in ONE mutex-held write.
+                # S05 §10.2 step 1 ran BEFORE this coherence-mutex entry
+                # (admission.mutex captured the token set; no nested locks).
                 owner_pid, owner_create = _owner_identity()
                 cut = RefreshCutToken(
-                    schema_version=1,
+                    schema_version=REFRESH_CUT_SCHEMA_VERSION,
                     account_scope_id=manifest.account_scope_id,
                     epoch_number=manifest.epoch_number,
                     epoch_id=manifest.epoch_id,
@@ -406,6 +453,7 @@ async def _acquire_or_join(
                     hard_barrier_generation=manifest.dirty_status.generation,
                     external_dirt_generation=dirt.generation,
                     captured_at=utc_now(),
+                    barrier_required_lease_ids=req_lease_ids,
                 )
                 now = utc_now()
                 new_claim = RefreshPublicationClaim(
@@ -443,7 +491,7 @@ async def _acquire_or_join(
                 # compat_patch publications never dedupe; wait for the active
                 # publisher, then acquire a fresh token.
                 pass
-            elif _cut_covers(claim.cut_token, req_hard, req_external):
+            elif _cut_covers(claim.cut_token, req_hard, req_external, req_lease_ids):
                 return _Acquisition("joined", claim, req_hard, req_external, successor)
         # Outside the mutex: bounded local sleep, then re-evaluate.
         successor = True
@@ -586,6 +634,12 @@ async def _join_refresh(
                 node_count=len(view.payload.get("nodes", [])),
                 snapshot_timestamp=view.snapshot_timestamp,
                 nodes_export=view.payload,
+                barrier_required_cleared=tuple(
+                    result.get("barrier_required_cleared") or ()
+                ),
+                barrier_required_clear_failed=bool(
+                    result.get("barrier_required_clear_failed")
+                ),
             )
         # Winner failed: this caller becomes a successor owner.
         break
@@ -713,6 +767,32 @@ async def _own_full_refresh(
         except Exception as exc:  # noqa: BLE001 — warning only
             retirement_warnings = [f"journal retirement failed: {exc}"]
 
+        # 7c. S05 §10.3: exact-token-clear the barrier_required mutation
+        # lease artifacts this cut covered (FULL REFRESH ONLY — a failed
+        # refresh clears none, and checkpoint/compat-patch publications
+        # never clear).  A full export reflects every write committed before
+        # the request, so the covered uncertainty is conclusively healed —
+        # even when no ordinary barrier generation was minted.  Advisory
+        # only: the epoch is already authoritative; a preserved token keeps
+        # hard-stop equivalence active until a later trigger cleans it.
+        barrier_required_cleared: tuple[str, ...] = ()
+        barrier_clear_advisories: list[str] = []
+        if cut is not None and cut.barrier_required_lease_ids:
+            from ..mutation_lease_governance import clear_covered_barrier_required_tokens
+
+            try:
+                clearing = clear_covered_barrier_required_tokens(
+                    _jobs_root(paths),
+                    manifest.account_scope_id,
+                    cut.barrier_required_lease_ids,
+                )
+                barrier_required_cleared = tuple(clearing["cleared"])
+                barrier_clear_advisories = list(clearing["advisories"])
+            except Exception as exc:  # noqa: BLE001 — advisory; never roll back
+                barrier_clear_advisories = [
+                    f"barrier_required token clearing failed: {exc}"
+                ]
+
         # 8. Construct the refreshing process's current cache: new base +
         # any surviving tail through the final manifest head.
         final_manifest = read_manifest(paths, required=True)
@@ -744,8 +824,14 @@ async def _own_full_refresh(
                 if retirement_warnings
                 else None
             ),
+            barrier_required_cleared=barrier_required_cleared,
+            barrier_required_clear_failed=bool(barrier_clear_advisories),
         )
         result_payload = outcome.to_result_dict()
+        if barrier_clear_advisories:
+            result_payload["barrier_required_clear_advisories"] = list(
+                barrier_clear_advisories
+            )
         await _write_claim_status(
             paths, claim, "completed", result=result_payload, fs_ops=fs_ops
         )

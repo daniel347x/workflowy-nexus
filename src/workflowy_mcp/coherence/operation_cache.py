@@ -190,11 +190,77 @@ async def capture_operation_cache(
     )
 
 
+# ---------------------------------------------------------------------------
+# S05 admission-phase seams (§12.4) — fenced to the mutation-lease orchestrator
+# ---------------------------------------------------------------------------
+
+
+async def establish_admission_snapshot(
+    client: Any, label: str, *, cancel_check: Any = None
+) -> OperationCacheSnapshot:
+    """S05 §12.4: capture + SET the task-local snapshot WITHOUT a reset hook.
+
+    The mutation-lease revalidated orchestrator IS the operation's adoption
+    point (S07's ADOPT step): it must leave the captured snapshot active for
+    the caller, so it cannot use the context-managed boundary (whose exit
+    resets the ContextVar).  If a snapshot for the SAME cache authority is
+    already active (a nested orchestrator call), it is returned unchanged —
+    no second adoption.  Fenced (H5-family): the ONLY direct production
+    caller is ``acquire_revalidated_mutation_lease_async``.
+    """
+
+    existing = _OPERATION_CACHE_SNAPSHOT.get()
+    if existing is not None and existing.owner is _authority_identity(client):
+        return existing
+    snapshot = await capture_operation_cache(client, label, cancel_check=cancel_check)
+    _OPERATION_CACHE_SNAPSHOT.set(snapshot)
+    return snapshot
+
+
+async def rebase_during_admission(
+    client: Any, label: str, *, cancel_check: Any = None
+) -> OperationCacheSnapshot:
+    """S05 §12.4 / W2: the ONE narrow admission-phase rebase seam (A1/A1b).
+
+    Re-adopts the manifest head ONCE and replaces the task-local snapshot
+    with a same-operation-id snapshot carrying the fresh view, dirty set,
+    owner, and CAPTURED boundary status — BEFORE the execution snapshot is
+    finalized.  This legitimately re-adopts inside an operation boundary
+    (the S03 one-adoption rule resumes the instant the revalidated lease
+    result returns); it is NOT a general mid-operation adoption API.
+
+    Fenced (H5b): invocable ONLY by
+    ``acquire_revalidated_mutation_lease_async`` (or its exact internal
+    orchestration helper), while admission is incomplete.  Requires an
+    active admission-phase snapshot in this task.
+    """
+
+    snapshot = _OPERATION_CACHE_SNAPSHOT.get()
+    if snapshot is None:
+        raise CacheViewError(
+            "rebase_during_admission requires an active admission-phase "
+            "operation snapshot in this task"
+        )
+    fresh = await capture_operation_cache(client, label, cancel_check=cancel_check)
+    rebased = OperationCacheSnapshot(
+        operation_id=snapshot.operation_id,
+        label=snapshot.label,
+        view=fresh.view,
+        nodes_export=fresh.nodes_export,
+        nodes_by_id=fresh.nodes_by_id,
+        dirty_ids=fresh.dirty_ids,
+        owner=snapshot.owner,
+        boundary_status=fresh.boundary_status,
+    )
+    _OPERATION_CACHE_SNAPSHOT.set(rebased)
+    return rebased
+
+
 # @beacon[
 #   id=coherence@operation-boundary,
 #   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,
 #   kind=ast,
-#   comment=S03 operation-boundary authority (§7): one adoption per cache-backed operation via a ContextVar snapshot; nested reuse; cancellation-safe set/reset; create_isolated_context_task clears the snapshot for NEW-operation spawns (asyncio.create_task copies context by default); publish_local_cache_view COW bridge with task-scoped read-your-writes overlay (§6.3/W1).,
+#   comment=S03 operation-boundary authority (§7): one adoption per cache-backed operation via a ContextVar snapshot; nested reuse; cancellation-safe set/reset; create_isolated_context_task clears the snapshot for NEW-operation spawns (asyncio.create_task copies context by default); publish_local_cache_view COW bridge with task-scoped read-your-writes overlay (§6.3/W1). S05 §12.4 admission-phase seams (establish_admission_snapshot / rebase_during_admission) are fenced to the mutation-lease revalidated orchestrator.,
 # ]
 @asynccontextmanager
 async def cache_operation_boundary(

@@ -474,6 +474,7 @@ async def test_forged_cut_cannot_clear_post_cut_barrier(tmp_path):
     manifest = read_manifest(paths, required=True)
     claim = read_refresh_claim(paths)
     from workflowy_mcp.coherence.schema import (
+        REFRESH_CUT_SCHEMA_VERSION,
         RefreshCutToken,
         claim_with_updates,
         write_refresh_claim,
@@ -493,7 +494,7 @@ async def test_forged_cut_cannot_clear_post_cut_barrier(tmp_path):
     s02_set_barrier(paths, 1, active=True)
     # The caller FORGES a cut that claims generation 1 coverage.
     forged_cut = RefreshCutToken(
-        schema_version=1,
+        schema_version=REFRESH_CUT_SCHEMA_VERSION,
         account_scope_id=ACCOUNT_A,
         epoch_number=reopened.cut_token.epoch_number,
         epoch_id=reopened.cut_token.epoch_id,

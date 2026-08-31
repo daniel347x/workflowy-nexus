@@ -232,7 +232,9 @@ def mutation_admission_class(
 
 def barrier_refusal_extra(status: CoherenceBoundaryStatus) -> dict[str, Any]:
     """The §7.1 structured refusal ``error.extra`` payload, built from a
-    boundary status (omits unavailable values; never fabricates)."""
+    boundary status (omits unavailable values; never fabricates).  S05
+    §9.4: under a barrier_required-equivalent hard stop the payload names
+    the equivalence and the exact blocking artifacts."""
 
     extra: dict[str, Any] = {
         "refresh_required": True,
@@ -244,6 +246,10 @@ def barrier_refusal_extra(status: CoherenceBoundaryStatus) -> dict[str, Any]:
         extra["reason_code"] = status.hard_reason_code
     if status.hard_transaction_id is not None:
         extra["transaction_id"] = status.hard_transaction_id
+    if status.hard_dirty_equivalent is not None:
+        extra["hard_dirty_equivalent"] = status.hard_dirty_equivalent
+    if status.blocking_artifacts:
+        extra["blocking_artifacts"] = list(status.blocking_artifacts)
     return extra
 
 
@@ -254,6 +260,11 @@ def _raise_barrier_refusal(status: CoherenceBoundaryStatus, operation: str) -> N
         + (
             f", reason {status.hard_reason_code}"
             if status.hard_reason_code
+            else ""
+        )
+        + (
+            f", equivalent {status.hard_dirty_equivalent}"
+            if status.hard_dirty_equivalent
             else ""
         )
         + "); run a full system.cache.refresh to recover",

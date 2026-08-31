@@ -2487,6 +2487,7 @@ class WorkFlowyClientCore:
         max_retries: int = 10,
         *,
         fetch_created_node: bool = True,
+        _governance_coverage_hint=None,
     ) -> WorkFlowyNode:
         """Create a new node in WorkFlowy with exponential backoff retry.
 
@@ -2551,6 +2552,36 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         )
         if not note_ok:
             raise NetworkError(note_err or "Invalid NOTE field")
+
+        # S05 §14 (H5c): transition-mode governance-coverage diagnostic,
+        # invoked by create_node ITSELF on every production entry BEFORE the
+        # send path.  Diagnostic only — a passed hint suppresses the warning
+        # but confers NO authorization; the helper NEVER scans the
+        # governance directory.  S07 replaces the hint with the
+        # transaction-bound MutationContext; S11 flips to hard enforcement.
+        try:
+            import sys as _sys
+
+            from ..mutation_lease_governance import warn_create_governance_coverage
+
+            _frame = _sys._getframe(1)
+            _caller = f"{_frame.f_code.co_filename.rsplit(chr(92), 1)[-1]}:{_frame.f_lineno} ({_frame.f_code.co_name})"
+            try:
+                _account = self._safe_account_scope_id
+            except Exception:  # noqa: BLE001 — config-less test doubles
+                _account = None
+            warn_create_governance_coverage(
+                operation_label="create_node",
+                caller_summary=_caller,
+                account_scope_id=_account,
+                parent_uuid=getattr(request, "parent_id", None),
+                coverage_hint=_governance_coverage_hint,
+            )
+        except Exception as _coverage_exc:  # noqa: BLE001 — never breaks a create
+            logger.warning(
+                "create_node: coverage-warning diagnostic failed (create proceeds): "
+                f"{_coverage_exc}"
+            )
 
         # Encode for Workflowy API exactly once. This is the single point of
         # NAME/NOTE encoding for all create paths (ETCH, F12, direct calls).

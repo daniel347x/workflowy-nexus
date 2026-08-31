@@ -1799,7 +1799,7 @@ async def _sweep_carto_governance(trigger: str) -> None:
         paths.admission_mutex,
         timeout_seconds=config.governance.mutex_wait_seconds,
     ):
-        sweep_region_governance_locked(
+        sweep = sweep_region_governance_locked(
             paths.jobs_root,
             cooldown_seconds=config.admission.cooldown_seconds,
             start_grace_seconds=config.admission.start_grace_seconds,
@@ -1811,6 +1811,20 @@ async def _sweep_carto_governance(trigger: str) -> None:
             orphan_grace_seconds=config.admission.orphan_grace_seconds,
             diagnostic=diagnostic,
         )
+    # S05 (§9.3): the watcher/startup trigger advances any sweep-produced
+    # mutation-lease recovery plans POST-LOCK (stage 2+ of the no-nested-lock
+    # protocol): hard-barrier publication (idempotent on the lease's
+    # transaction id) + exact-token cleanup of covered artifacts.  Startup,
+    # watcher, and admission triggers all advance the same exact plan without
+    # ever duplicating ownership deletion.
+    if sweep.mutation_recovery_plans:
+        from . import mutation_lease_governance as _mlg
+
+        summary = await _mlg.advance_mutation_recovery_plans_async(
+            paths.jobs_root, sweep.mutation_recovery_plans
+        )
+        for entry in summary.get("plans", []):
+            diagnostic(f"mutation-lease recovery advance: {entry}")
 
 
 # @beacon-close[
@@ -9778,6 +9792,7 @@ def _carto_footprint_from_selection(
     mode: str,
     selection: Mapping[str, Any],
     source_regime: str,
+    cache_by_id_override: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     # S03-CR-04: derive the admission footprint from the operation's pinned
     # view when a boundary is active.  The launch fronts (beacon.map.refresh
@@ -9786,14 +9801,20 @@ def _carto_footprint_from_selection(
     # pinned generation BEFORE freshness selection may publish a newer one,
     # so admission must evaluate the same generation end-to-end.  The
     # selection's cache_by_id is the correct source only when no operation
-    # boundary is active (launcher-internal/defensive paths).
+    # boundary is active (launcher-internal/defensive paths).  S05 (A1c): an
+    # explicit cache_by_id_override wins over both — the head-stale
+    # revalidation hook re-derives the footprint from the freshly ADOPTED
+    # view, which is newer than the pinned task snapshot by construction.
     from .coherence.operation_cache import current_operation_cache
 
-    pinned = current_operation_cache(required=False)
-    if pinned is not None and pinned.nodes_by_id:
-        cache_by_id = dict(pinned.nodes_by_id)
+    if cache_by_id_override is not None:
+        cache_by_id = dict(cache_by_id_override)
     else:
-        cache_by_id = dict(selection.get("cache_by_id") or {})
+        pinned = current_operation_cache(required=False)
+        if pinned is not None and pinned.nodes_by_id:
+            cache_by_id = dict(pinned.nodes_by_id)
+        else:
+            cache_by_id = dict(selection.get("cache_by_id") or {})
     if source_regime == "temp_override":
         return compute_footprint(None, root_uuid, cache_by_id, kind=mode)
     from .client.api_client_nexus import resolve_cartographer_path_from_node
@@ -9803,6 +9824,55 @@ def _carto_footprint_from_selection(
     if not path:
         raise RuntimeError(f"Could not resolve canonical CARTO path for {root_uuid}.")
     return compute_footprint(path, root_uuid, cache_by_id, kind=mode)
+
+
+def _carto_admission_coherence_kwargs(
+    *,
+    root_uuid: str,
+    mode: str,
+    source_regime: str,
+    selection: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """S05 (A1c): head-currency + mutation-lease overlap kwargs for CARTO
+    admission call sites, derived from the operation's pinned snapshot.
+
+    Returns an empty dict when no operation boundary is active (defensive /
+    launcher-internal paths behave exactly as before, except that a live
+    mutation lease with no view still fails closed per A1).  The
+    ``revalidate_fn`` hook adopts the manifest head and re-derives the
+    footprint from the freshly adopted view so the admission retry never
+    proceeds on stale topology.
+    """
+
+    from .coherence.operation_cache import current_operation_cache
+
+    pinned = current_operation_cache(required=False)
+    if pinned is None or not pinned.nodes_by_id:
+        return {}
+    basis_sequence = pinned.view.adopted_sequence
+    basis_epoch_id = pinned.view.epoch_id
+    view = dict(pinned.nodes_by_id)
+
+    async def adopt_fn() -> dict[str, Any]:
+        # S05 (A1c): adopt the manifest head and hand the fresh view/markers
+        # to the admission wrapper, which re-derives the candidate footprint
+        # itself from the stored canonical path/root/kind (compute_footprint
+        # remains the ONE derivation authority; the disk path does not move).
+        client = get_client()
+        adoption = await client._adopt_coherence_head()
+        fresh_view = adoption.view
+        return {
+            "view": dict(fresh_view.nodes_by_id),
+            "basis_sequence": fresh_view.adopted_sequence,
+            "basis_epoch_id": fresh_view.epoch_id,
+        }
+
+    return {
+        "footprint_basis_sequence": basis_sequence,
+        "footprint_basis_epoch_id": basis_epoch_id,
+        "live_mutation_lease_view": view,
+        "adopt_fn": adopt_fn,
+    }
 
 
 # @beacon[
@@ -9987,6 +10057,13 @@ async def _start_carto_refresh_job(
         initial_footprint=initial_footprint,
         cancel_scope_factory=operation_cancel_scope,
         task_observer=observe_inprocess_task,
+        # S05 (A1c): head-currency gate + mutation-lease overlap view +
+        # head-stale revalidation hook, derived from the pinned snapshot.
+        **_carto_admission_coherence_kwargs(
+            root_uuid=str(root_uuid),
+            mode=mode,
+            source_regime=str(source_regime),
+        ),
     )
     if isinstance(result, dict):
         result.setdefault("mode", "carto_refresh")
@@ -10100,6 +10177,14 @@ async def _start_carto_markdown_generate_job(
             parent_job_id=None,
             prepared=False,
             jobs_root=jobs,
+            # S05 (A1c): head-currency gate + mutation-lease overlap view +
+            # head-stale revalidation hook, from the pinned snapshot.
+            **_carto_admission_coherence_kwargs(
+                root_uuid=str(root_uuid),
+                mode="file",
+                source_regime="standard",
+                selection=selection,
+            ),
         )
         if admission.get("deduplicated"):
             return admission
@@ -11553,6 +11638,14 @@ async def _start_carto_bulk_visible_apply_job(
             parent_job_id=None,
             prepared=True,
             jobs_root=jobs,
+            # S05 (A1c): head-currency gate + mutation-lease overlap view +
+            # head-stale revalidation hook, from the pinned snapshot.
+            **_carto_admission_coherence_kwargs(
+                root_uuid=str(root_uuid),
+                mode=mode,
+                source_regime="standard",
+                selection=selection,
+            ),
         )
         if admission.get("deduplicated"):
             return admission

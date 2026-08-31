@@ -29,6 +29,12 @@
   "retention": {
     "cartoJobMaxAgeSeconds": 3600
   },
+  "governance": {
+    "mutationLeaseWaitSeconds": 3.0,
+    "mutationLeasePollSeconds": 0.05,
+    "mutationLeaseRetryAfterSeconds": 1.0,
+    "cartoMutationLeaseRetryAfterSeconds": 1.0
+  },
   "coherence": {
     "checkpointRecordThreshold": 500,
     "checkpointByteThreshold": 67108864,

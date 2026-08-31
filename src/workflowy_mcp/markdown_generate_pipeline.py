@@ -982,6 +982,36 @@ async def _launch_phase8_refresh_via_authority(
     env["WORKFLOWY_API_KEY"] = api_key
     worker_script = Path(__file__).parent / "weave_worker.py"
 
+    # S05 (A1c): head-currency gate + mutation-lease overlap view + head-stale
+    # revalidation hook, derived from this job's pinned snapshot.  The
+    # inherited footprint's basis is the PARENT's admission view (potentially
+    # minutes old), so the phase-8 child enforces the same head-currency
+    # invariant as every other CARTO admission; on a stale basis the hook
+    # adopts the manifest head and re-derives the footprint from the freshly
+    # adopted view (the inherited canonical path is reused as-is).
+    from workflowy_mcp.coherence.operation_cache import current_operation_cache
+
+    admission_kwargs: dict[str, Any] = {}
+    pinned = current_operation_cache(required=False)
+    if pinned is not None and pinned.nodes_by_id:
+        admission_kwargs["footprint_basis_sequence"] = pinned.view.adopted_sequence
+        admission_kwargs["footprint_basis_epoch_id"] = pinned.view.epoch_id
+        admission_kwargs["live_mutation_lease_view"] = dict(pinned.nodes_by_id)
+
+        async def _adopt_phase8() -> dict[str, Any]:
+            # S05 (A1c): adopt the manifest head; the admission wrapper
+            # re-derives the footprint itself from the inherited canonical
+            # path/root/kind via the ONE compute_footprint authority.
+            adoption = await client._adopt_coherence_head()
+            fresh_view = adoption.view
+            return {
+                "view": dict(fresh_view.nodes_by_id),
+                "basis_sequence": fresh_view.adopted_sequence,
+                "basis_epoch_id": fresh_view.epoch_id,
+            }
+
+        admission_kwargs["adopt_fn"] = _adopt_phase8
+
     result = await launch_carto_refresh_job(
         root_uuid=str(root_uuid),
         mode="file",
@@ -994,6 +1024,7 @@ async def _launch_phase8_refresh_via_authority(
         parent_job_id=parent_job_id,
         inherited_snapshot_path=snapshot_path,
         freshness_disposition="inherited_parent",
+        **admission_kwargs,
     )
     if result.get("success"):
         _append_log(

@@ -52,7 +52,17 @@ def async_test(function):
     return wrapper
 
 
-BASE_NODES = [s02_node("A", name="alpha"), s02_node("B", name="beta", parent_id="A")]
+BASE_NODES = [
+    s02_node("A", name="alpha"),
+    s02_node("B", name="beta", parent_id="A"),
+    # S05 (A1c): the vault/repo/file chain mirrors _footprint's local cache
+    # so the CARTO head-currency gate's revalidation can rehydrate the
+    # candidate chain from the adopted view when a journal append lands
+    # between the origin boundary and the prepared launch.
+    s02_node("vault", name="vault"),
+    s02_node("repo", name="repo", parent_id="vault"),
+    s02_node("file", name="file", parent_id="repo"),
+]
 
 
 def _producer() -> JournalProducer:
@@ -251,7 +261,13 @@ async def test_prepared_callback_does_not_inherit_caller_snapshot(tmp_path, monk
         # The originating operation is still pinned to T1 afterwards.
         assert current_operation_cache().view is t1_view
     assert current_operation_cache(required=False) is None
-    assert counter["count"] == 2  # origin boundary + the prepared boundary (fresh capture)
+    # S05 (W2/A1c): the journal append between the origin boundary and the
+    # prepared launch trips the CARTO head-currency gate, whose ONE
+    # admission-phase revalidation adoption (adopt -> re-derive -> retry) is
+    # a sanctioned S05 seam DISTINCT from the callback's fresh capture —
+    # updating this count to recognize it is the W2-authorized S05 amendment,
+    # not a plan deviation.
+    assert counter["count"] == 3  # origin boundary + A1c admission revalidation + the prepared boundary (fresh capture)
 
 
 @async_test

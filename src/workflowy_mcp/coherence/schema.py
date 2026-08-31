@@ -1235,14 +1235,54 @@ REFRESH_CLAIM_TERMINAL_STATUSES = frozenset({"completed", "failed"})
 REFRESH_CLAIM_STATUSES = REFRESH_CLAIM_ACTIVE_STATUSES | REFRESH_CLAIM_TERMINAL_STATUSES
 
 
+# S05 §10.1 (H2a): the cut schema evolves IN PLACE to v2 — one type,
+# version-widened; no sidecar token artifact, no second cut file.  The
+# writer emits v2; the reader accepts v1 as an empty token tuple and fails
+# closed on any unknown future version.
+REFRESH_CUT_SCHEMA_VERSION = 2
+_REFRESH_CUT_V1_KEYS = (
+    "schema_version",
+    "account_scope_id",
+    "epoch_number",
+    "epoch_id",
+    "journal_head_seq",
+    "hard_barrier_generation",
+    "external_dirt_generation",
+    "captured_at",
+)
+
+
+def _validate_lease_id_tuple(value: Any, *, path: Any = None) -> tuple[str, ...]:
+    if not isinstance(value, tuple) or any(
+        not isinstance(item, str)
+        or len(item) != 32
+        or any(ch not in "0123456789abcdef" for ch in item)
+        for item in value
+    ):
+        raise CoherenceSchemaError(
+            "refresh cut: barrier_required_lease_ids entries must be 32 lowercase hex",
+            path=path,
+        )
+    if list(value) != sorted(value) or len(set(value)) != len(value):
+        raise CoherenceSchemaError(
+            "refresh cut: barrier_required_lease_ids must be sorted and duplicate-free",
+            path=path,
+        )
+    return value
+
+
 @dataclass(frozen=True)
 class RefreshCutToken:
-    """The refresh cut (S02 §5.2): the shared-state generations captured
-    atomically under the coherence mutex at refresh INITIATION, before the
-    settle delay and before the export request is issued.
+    """The refresh cut (S02 §5.2, S05 §10.1 v2): the shared-state generations
+    captured atomically at refresh INITIATION, before the settle delay and
+    before the export request is issued.
 
     Publication clears ONLY hard-barrier/external-dirt generations at or
-    before this cut; any signal arriving after the cut SURVIVES.
+    before this cut — and exact-token-clears ONLY the ``barrier_required``
+    mutation-lease artifacts whose exact lease ids were captured here; any
+    signal or token arriving after the cut SURVIVES.  v2 adds
+    ``barrier_required_lease_ids`` (sorted, duplicate-free, 32-hex lease
+    ids); a v1 artifact reads as the empty tuple.
     """
 
     schema_version: int
@@ -1253,21 +1293,18 @@ class RefreshCutToken:
     hard_barrier_generation: int
     external_dirt_generation: int
     captured_at: str
+    barrier_required_lease_ids: tuple[str, ...] = ()
 
-    _KEYS = (
-        "schema_version",
-        "account_scope_id",
-        "epoch_number",
-        "epoch_id",
-        "journal_head_seq",
-        "hard_barrier_generation",
-        "external_dirt_generation",
-        "captured_at",
-    )
+    _KEYS = _REFRESH_CUT_V1_KEYS + ("barrier_required_lease_ids",)
 
     def __post_init__(self) -> None:
-        if isinstance(self.schema_version, bool) or self.schema_version != SCHEMA_VERSION:
-            raise CoherenceSchemaError("refresh cut: schema_version must be 1")
+        if (
+            isinstance(self.schema_version, bool)
+            or self.schema_version != REFRESH_CUT_SCHEMA_VERSION
+        ):
+            raise CoherenceSchemaError(
+                f"refresh cut: schema_version must be {REFRESH_CUT_SCHEMA_VERSION}"
+            )
         validate_account_scope_id(self.account_scope_id)
         for key in (
             "epoch_number",
@@ -1283,6 +1320,7 @@ class RefreshCutToken:
         if not isinstance(self.epoch_id, str) or not self.epoch_id:
             raise CoherenceSchemaError("refresh cut: epoch_id must be a nonempty string")
         _require_timestamp(self.captured_at, "captured_at", "refresh cut")
+        _validate_lease_id_tuple(self.barrier_required_lease_ids)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1294,18 +1332,38 @@ class RefreshCutToken:
             "hard_barrier_generation": self.hard_barrier_generation,
             "external_dirt_generation": self.external_dirt_generation,
             "captured_at": self.captured_at,
+            "barrier_required_lease_ids": list(self.barrier_required_lease_ids),
         }
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any], *, path: Any = None) -> RefreshCutToken:
-        _artifact_version(payload, "refresh cut", path=path)
-        _reject_unknown_keys(payload, cls._KEYS, "refresh cut", path=path)
+        version = payload.get("schema_version")
+        if isinstance(version, bool) or not isinstance(version, int):
+            raise CoherenceSchemaError(
+                "refresh cut: schema_version missing or not an integer", path=path
+            )
+        token_ids: tuple[str, ...] = ()
+        if version == 1:
+            # v1 reads as the empty token tuple (S05 §10.1 compatibility).
+            _reject_unknown_keys(payload, _REFRESH_CUT_V1_KEYS, "refresh cut", path=path)
+        elif version == REFRESH_CUT_SCHEMA_VERSION:
+            _reject_unknown_keys(payload, cls._KEYS, "refresh cut", path=path)
+            raw_ids = payload.get("barrier_required_lease_ids")
+            if not isinstance(raw_ids, list):
+                raise CoherenceSchemaError(
+                    "refresh cut: barrier_required_lease_ids must be an array", path=path
+                )
+            token_ids = _validate_lease_id_tuple(tuple(raw_ids), path=path)
+        else:
+            raise UnsupportedCoherenceSchemaError(
+                f"refresh cut: unsupported schema_version {version}", path=path
+            )
         account = payload.get("account_scope_id")
         if not isinstance(account, str):
             raise CoherenceSchemaError("refresh cut: account_scope_id required", path=path)
         try:
             return cls(
-                schema_version=SCHEMA_VERSION,
+                schema_version=REFRESH_CUT_SCHEMA_VERSION,
                 account_scope_id=validate_account_scope_id(account),
                 epoch_number=_require_int(payload, "epoch_number", "refresh cut", minimum=0, path=path),
                 epoch_id=_require_str(payload, "epoch_id", "refresh cut", path=path),
@@ -1321,6 +1379,7 @@ class RefreshCutToken:
                 captured_at=_require_timestamp(
                     payload.get("captured_at"), "captured_at", "refresh cut", path=path
                 ),
+                barrier_required_lease_ids=token_ids,
             )
         except CoherenceError as exc:
             raise _attach_context(exc, path=path, account=account) from exc

@@ -22,6 +22,7 @@ from coherence_harness import (
 
 from workflowy_mcp.coherence import (
     COMPAT_PATCH_KIND,
+    REFRESH_CUT_SCHEMA_VERSION,
     RefreshCutToken,
     RefreshPublicationClaim,
     new_claim_id,
@@ -83,7 +84,7 @@ def _fake_claim(
         refresh_kind=refresh_kind,
         status=status,
         cut_token=RefreshCutToken(
-            schema_version=1,
+            schema_version=REFRESH_CUT_SCHEMA_VERSION,
             account_scope_id=ACCOUNT_A,
             epoch_number=manifest.epoch_number,
             epoch_id=manifest.epoch_id,
@@ -115,7 +116,7 @@ def test_refresh_cut_token_roundtrip(tmp_path):
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
     manifest = read_manifest(paths, required=True)
     cut = RefreshCutToken(
-        schema_version=1,
+        schema_version=REFRESH_CUT_SCHEMA_VERSION,
         account_scope_id=ACCOUNT_A,
         epoch_number=manifest.epoch_number,
         epoch_id=manifest.epoch_id,

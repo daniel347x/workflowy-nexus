@@ -70,7 +70,9 @@ def coherence_advisory_payload(
     status: CoherenceBoundaryStatus,
 ) -> dict[str, Any]:
     """The one structured advisory object for ``status`` (which must be
-    hard-dirty).  Omits unavailable diagnostic values (never fabricated)."""
+    hard-dirty).  Omits unavailable diagnostic values (never fabricated).
+    S05 §9.4: under a barrier_required-equivalent hard stop the payload
+    names the equivalence and the exact blocking artifacts."""
 
     advisory: dict[str, Any] = {
         "status": "hard_dirty",
@@ -82,6 +84,10 @@ def coherence_advisory_payload(
         advisory["reason_code"] = status.hard_reason_code
     if status.hard_transaction_id is not None:
         advisory["transaction_id"] = status.hard_transaction_id
+    if status.hard_dirty_equivalent is not None:
+        advisory["hard_dirty_equivalent"] = status.hard_dirty_equivalent
+    if status.blocking_artifacts:
+        advisory["blocking_artifacts"] = list(status.blocking_artifacts)
     return {"coherence_advisory": advisory}
 
 

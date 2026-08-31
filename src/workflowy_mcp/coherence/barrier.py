@@ -82,18 +82,20 @@ LOGGER = logging.getLogger(__name__)
 
 #: Reasons S04 may activate.  The schema's string field stays
 #: forward-compatible; unknown reasons are rejected HERE, at the writer.
+#: S05 activated ``lease_owner_died_after_send`` (dead mutation-lease owner
+#: at sent/verified without conclusive durable journal proof).
 BARRIER_REASONS_ACTIVE = frozenset(
     {
         "ambiguous_commit_outcome",
         "verified_effect_unpublishable",
         "journal_publication_failed",
+        "lease_owner_died_after_send",  # S05
     }
 )
 
 #: Documented future reasons — reserved, never activated by S04.
 BARRIER_REASONS_RESERVED = frozenset(
     {
-        "lease_owner_died_after_send",  # S05
         "carto_unsealed_ambiguous",  # S15
     }
 )
@@ -114,6 +116,13 @@ class CoherenceBoundaryStatus:
     (lock-free, complete-or-old) or read fresh under the coherence mutex at
     a mutation/identity admission point.  Advisory shaping consumes the
     captured value; it never re-reads the manifest mid-operation (H4).
+
+    S05 §9.4 additive fields: when a live ``barrier_required`` mutation
+    lease (or an unclassifiable lease artifact whose flag state cannot be
+    safely established) hard-stops the machine WITHOUT a manifest barrier,
+    ``hard_dirty`` is True and ``hard_dirty_equivalent`` names the cause
+    (``barrier_required_artifact`` | ``unclassifiable_mutation_lease``) with
+    ``blocking_artifacts`` carrying the exact artifact paths.
     """
 
     epoch_id: str
@@ -125,6 +134,8 @@ class CoherenceBoundaryStatus:
     external_dirty: bool
     external_generation: int
     external_mutation_kind: str | None
+    hard_dirty_equivalent: str | None = None
+    blocking_artifacts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -176,6 +187,46 @@ def _compose_boundary_status(
     )
 
 
+def _apply_barrier_required_equivalence(
+    paths: CoherencePaths, status: CoherenceBoundaryStatus
+) -> CoherenceBoundaryStatus:
+    """S05 §9.4: merge barrier_required hard-stop equivalence into a status.
+
+    THE ONE merge point, consulted by both boundary-status read paths so
+    EVERY S04 hard-stop boundary (the read advisory, mutation admission,
+    and later S17 elision criterion 6) treats a live ``barrier_required``
+    ownership artifact — and any unclassifiable lease artifact whose flag
+    state cannot be safely established — as EQUIVALENT to the hard barrier.
+    Lazy import: barrier.py stays import-clean of the lease substrate (the
+    lease module imports THIS module eagerly).  Account-scoped: equivalence
+    binds to the manifest's account, mirroring the barrier itself.
+    """
+
+    from ..mutation_lease_governance import mutation_barrier_required_tokens
+
+    account = paths.account_root.name
+    jobs_root = paths.account_root.parent.parent
+    result = mutation_barrier_required_tokens(jobs_root, account_scope_id=account)
+    if not result.tokens and not result.blocking_artifacts:
+        return status
+    equivalent = (
+        "barrier_required_artifact" if result.tokens else "unclassifiable_mutation_lease"
+    )
+    return CoherenceBoundaryStatus(
+        epoch_id=status.epoch_id,
+        journal_head_seq=status.journal_head_seq,
+        hard_dirty=True,
+        hard_generation=status.hard_generation,
+        hard_reason_code=status.hard_reason_code,
+        hard_transaction_id=status.hard_transaction_id,
+        external_dirty=status.external_dirty,
+        external_generation=status.external_generation,
+        external_mutation_kind=status.external_mutation_kind,
+        hard_dirty_equivalent=status.hard_dirty_equivalent or equivalent,
+        blocking_artifacts=tuple(status.blocking_artifacts) + result.blocking_artifacts,
+    )
+
+
 def read_coherence_boundary_status(
     paths: CoherencePaths, *, required: bool = False
 ) -> CoherenceBoundaryStatus | None:
@@ -185,7 +236,9 @@ def read_coherence_boundary_status(
     to the adoption engine's fast-path manifest read).  Used at operation
     adoption boundaries where a torn read is impossible and a slightly-old
     capture is a documented linearization (S04 §7.6).  Returns None only
-    when no manifest exists and ``required`` is False.
+    when no manifest exists and ``required`` is False.  S05 §9.4: the
+    capture is barrier_required-equivalence-aware, so the standardized
+    read advisory also fires under an artifact-only hard stop.
     """
 
     manifest = read_manifest(paths, required=required)
@@ -193,7 +246,7 @@ def read_coherence_boundary_status(
         return None
     dirt = read_external_dirt(paths)
     assert dirt is not None
-    return _compose_boundary_status(manifest, dirt)
+    return _apply_barrier_required_equivalence(paths, _compose_boundary_status(manifest, dirt))
 
 
 async def hard_stop_state(paths: CoherencePaths) -> CoherenceBoundaryStatus:
@@ -201,9 +254,11 @@ async def hard_stop_state(paths: CoherencePaths) -> CoherenceBoundaryStatus:
 
     Mutation and identity-proof admission consult THIS function and no
     other (§7.6 — the read must be fresh and locked at the admission
-    point).  In S04 it reflects ``manifest.dirty_status.active``; S05
-    extends THIS ONE function to treat a live ``barrier_required``
-    ownership artifact as equivalent, so no S05 check scatters.
+    point).  It returns hard-stopped when the manifest dirty barrier is
+    active OR a valid mutation lease carries ``barrier_required=true`` OR
+    a mutation lease in uncertain state is unreadable/unclassifiable such
+    that the flag cannot be safely established (S05 §9.4) — no S05 check
+    scatters.
     """
 
     async with coherence_lock_async(paths):
@@ -211,7 +266,9 @@ async def hard_stop_state(paths: CoherencePaths) -> CoherenceBoundaryStatus:
         assert manifest is not None
         dirt = read_external_dirt(paths)
         assert dirt is not None
-        return _compose_boundary_status(manifest, dirt)
+        return _apply_barrier_required_equivalence(
+            paths, _compose_boundary_status(manifest, dirt)
+        )
 
 
 # ---------------------------------------------------------------------------
