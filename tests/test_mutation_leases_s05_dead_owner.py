@@ -5,16 +5,20 @@ liveness doctrine, and malformed-artifact preservation.
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from coherence_harness import fault_ops
 from mutation_lease_harness import (
     ACCOUNT_A,
+    admission_lock_holder,
     append_tx,
     async_test,
     build_region_child_set,
     cache_of,
     dead_identity,
     effects_create,
+    finish_lock_holder,
     live_identity,
     make_lease,
     make_lease_env,
@@ -240,3 +244,50 @@ async def test_recover_dead_mutation_leases_async_sweep_and_advance(tmp_path):
     assert read_manifest(env.paths).dirty_status.active is True
     assert read_manifest(env.paths).dirty_status.transaction_id == lease.transaction_id
     assert _files(env) == []
+
+
+def test_recover_async_yields_while_admission_mutex_contended(tmp_path):
+    """A1 (S05 Remediation Chain 1): another REAL process parks inside
+    admission.mutex; the async recovery entry point must keep the event loop
+    responsive while it waits (never the synchronous sweep wrapper), then
+    complete the sweep-and-advance once the mutex is released."""
+    env = make_lease_env(tmp_path, ACCOUNT_A)
+    lease = make_lease(env, regions=_regions(), phase="sent", owner=dead_identity())
+    paths = gov.governance_paths(env.jobs_root)
+    process, _ready, release = admission_lock_holder(paths.admission_mutex, tmp_path)
+
+    async def scenario() -> int:
+        ticks = 0
+        stop = asyncio.Event()
+
+        async def ticker() -> None:
+            nonlocal ticks
+            while not stop.is_set():
+                ticks += 1
+                await asyncio.sleep(0.01)
+
+        ticker_task = asyncio.create_task(ticker())
+        recovery_task = asyncio.create_task(
+            mlg.recover_dead_mutation_leases_async(env.jobs_root)
+        )
+        await asyncio.sleep(0.12)
+        # The event loop stayed responsive while the sweep waited on the mutex.
+        assert ticks >= 5
+        release.write_text("release", encoding="utf-8")
+        summary = await recovery_task
+        assert summary["plans"][0]["outcome"] == "cleaned"
+        stop.set()
+        await ticker_task
+        return ticks
+
+    try:
+        assert asyncio.run(scenario()) >= 5
+        assert read_manifest(env.paths).dirty_status.active is True
+        assert read_manifest(env.paths).dirty_status.transaction_id == lease.transaction_id
+        assert _files(env) == []
+    finally:
+        if process.poll() is None:
+            finish_lock_holder(process, release)
+        else:
+            out, err = process.communicate()
+            assert process.returncode == 0, f"{out}\n{err}"

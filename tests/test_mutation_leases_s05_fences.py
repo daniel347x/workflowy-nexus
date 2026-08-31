@@ -99,6 +99,24 @@ def test_barrier_inspector_caller_confinement():
     )
 
 
+def test_reference_collector_caller_confinement():
+    """A2 (S05 Remediation Chain 1): `sent_verified_transaction_references`
+    is called ONLY by the one journal-retirement authority (and inside the
+    lease substrate itself) — a narrow read-only reference collector, never
+    a second general lease-directory scanner."""
+    offenders = _offenders_for(
+        {"sent_verified_transaction_references"},
+        allowed_modules={
+            "workflowy_mcp/mutation_lease_governance.py",
+            "workflowy_mcp/coherence/journal_store.py",
+        },
+    )
+    assert offenders == [], (
+        "the A2 reference collector gained an unregistered caller:\n"
+        + "\n".join(offenders)
+    )
+
+
 def test_create_node_invokes_coverage_warning_itself():
     """H5c: WorkFlowyClientCore.create_node ITSELF invokes the coverage
     warning authority (a warning installed only in outer wrappers does not

@@ -203,6 +203,78 @@ def dead_identity() -> tuple[int, float]:
     return process.pid, create_time
 
 
+def live_subprocess_owner() -> tuple[subprocess.Popen, tuple[int, float]]:
+    """A REAL live subprocess plus its (pid, create_time) owner identity, for
+    fixtures that must kill the owner at a precise point in a sequence
+    (A2 adversarial ordering: the owner dies BEFORE the journaled phase)."""
+
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    assert process.pid is not None
+    import psutil
+
+    create_time = psutil.Process(process.pid).create_time()
+    return process, (process.pid, create_time)
+
+
+def kill_owner(process: subprocess.Popen) -> None:
+    """Kill the live-owner subprocess and let the OS reap its handle."""
+
+    process.kill()
+    process.wait(timeout=10)
+    time.sleep(0.05)
+
+
+# ---------------------------------------------------------------------------
+# Real-process OS-lock holder (A1 contention tests — the gov02 shape)
+# ---------------------------------------------------------------------------
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def admission_lock_holder(lock_path: Path, tmp_path: Path) -> tuple[subprocess.Popen, Path, Path]:
+    """Park one REAL subprocess inside an OS lock until released."""
+
+    ready = tmp_path / "lock-ready"
+    release = tmp_path / "lock-release"
+    code = r"""
+import sys, time
+from pathlib import Path
+from workflowy_mcp.carto_job_governance import acquire_os_lock
+lock_path, ready, release = map(Path, sys.argv[1:])
+held = acquire_os_lock(lock_path, timeout_seconds=5.0, poll_seconds=0.01)
+ready.write_text("ready", encoding="utf-8")
+try:
+    deadline = time.monotonic() + 10.0
+    while not release.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+finally:
+    held.release()
+"""
+    process = subprocess.Popen(
+        [sys.executable, "-c", code, str(lock_path), str(ready), str(release)],
+        cwd=_REPO_ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    deadline = time.monotonic() + 5.0
+    while not ready.exists() and time.monotonic() < deadline:
+        if process.poll() is not None:
+            out, err = process.communicate()
+            raise AssertionError(f"lock holder exited early: {out}\n{err}")
+        time.sleep(0.01)
+    assert ready.exists()
+    return process, ready, release
+
+
+def finish_lock_holder(process: subprocess.Popen, release: Path) -> None:
+    """Release the parked holder and assert a clean exit."""
+
+    release.write_text("release", encoding="utf-8")
+    out, err = process.communicate(timeout=5)
+    assert process.returncode == 0, f"{out}\n{err}"
+
+
 def make_lease(
     env: SimpleNamespace,
     *,

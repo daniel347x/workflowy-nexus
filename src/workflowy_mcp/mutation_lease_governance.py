@@ -895,6 +895,13 @@ def _transaction_journaled_proof(
     either the manifest head covers its sequence, the base incorporation
     watermark has already incorporated it, or it is a valid above-head
     orphan (recoverable evidence the deterministic adoption will fold).
+
+    A2 (S05 Remediation Chain 1): when the artifact carries NO sequence
+    (sent/verified), the scan also covers PRESERVED below-floor
+    incorporated residue — retirement defers records still referenced by a
+    sent/verified lease, so an incorporated record naming the transaction
+    remains readable and is CONCLUSIVE committed proof.  This is never a
+    watermark-only guess: the exact record must name the transaction.
     """
 
     try:
@@ -927,19 +934,21 @@ def _transaction_journaled_proof(
         # Above-head: a valid orphan naming the transaction is durable
         # recoverable evidence (deterministic adoption folds it).
         return _record_matches(journal_sequence) is True
-    # No sequence on the artifact (sent/verified): scan the active tail and
-    # any above-head orphan for an exact transaction match.
+    # No sequence on the artifact (sent/verified): scan every record file
+    # for an exact transaction match — the active tail, any above-head
+    # orphan, AND preserved below-floor incorporated residue (A2: an
+    # incorporated record naming the transaction is conclusive committed
+    # proof; retirement defers it while a sent/verified lease references
+    # it, so exact proof survives incorporation/retirement races).
     candidates: list[int] = []
     if paths.journal_dir.exists():
         from .coherence.paths import parse_journal_record_filename
 
         for entry in sorted(paths.journal_dir.iterdir()):
             sequence = parse_journal_record_filename(entry.name)
-            if sequence is not None and sequence >= manifest.journal_floor_seq:
+            if sequence is not None:
                 candidates.append(sequence)
     for sequence in candidates:
-        if sequence <= watermark:
-            continue
         if _record_matches(sequence) is True:
             return True
     return False
@@ -1223,6 +1232,60 @@ def clear_covered_barrier_required_tokens(
 
 
 # ---------------------------------------------------------------------------
+# Referenced-transaction collector (A2: journal-retirement proof preservation)
+# ---------------------------------------------------------------------------
+
+
+# @beacon[
+#   id=carto-governance@mutation-proof-references,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-coherence,core-v1-keep,
+#   kind=ast,
+#   comment=S05 Remediation A2 narrow read-only reference collector (the retirement twin of the H1 barrier inspector): the exact transaction IDs referenced by sent/verified mutation leases of one account, gathered under admission.mutex as a STAGED — never coherence-nested — read so S04 journal retirement can defer incorporated records whose exact proof a later dead-owner sweep may still require; an unclassifiable lease artifact fails closed (defer-all + warning) because an unreadable lease may reference any transaction; journaled/released/removed leases never block retirement.,
+# ]
+def sent_verified_transaction_references(
+    jobs_root: str | os.PathLike[str] | None,
+    account_scope_id: str,
+) -> tuple[frozenset[str] | None, str | None]:
+    """Exact transaction IDs referenced by sent/verified mutation leases.
+
+    A2 (S05 Remediation Chain 1): the journal-retirement preservation
+    authority collects these under ``admission.mutex`` as a STAGED read
+    (never nested inside the coherence mutex — invariant 12) and defers
+    physical retirement of incorporated records whose transaction IDs a
+    sent/verified lease still references, so the dead-owner exact proof
+    remains recoverable until the lease reaches ``journaled`` or
+    disappears.  Only ``sent``/``verified`` phases need record-level
+    proof: ``acquired`` never sent, and ``journaled`` carries its own
+    durable sequence evidence (watermark-covered without the record).
+
+    Returns ``(refs, None)`` normally; an unclassifiable lease artifact
+    fails closed as ``(None, warning)`` — an unreadable lease may
+    reference any transaction, so the whole retirement pass defers
+    (warning-only cleanup semantics; the artifact already hard-stops the
+    machine through §9.4 clause 3).
+    """
+
+    paths = governance_paths(jobs_root)
+    if not paths.mutation_leases_dir.exists():
+        return frozenset(), None
+    referenced: set[str] = set()
+    with gov.os_lock(paths.admission_mutex):
+        for artifact_path in sorted(paths.mutation_leases_dir.glob("*.lease.json")):
+            try:
+                lease = read_mutation_lease_set(artifact_path)
+            except Exception as exc:  # noqa: BLE001 — fail closed (defer-all)
+                return None, (
+                    f"journal retirement deferred: mutation lease unreadable at "
+                    f"'{artifact_path}': {exc}"
+                )
+            if lease.account_scope_id != account_scope_id:
+                continue
+            if lease.phase in ("sent", "verified"):
+                referenced.add(lease.transaction_id)
+    return frozenset(referenced), None
+
+
+# ---------------------------------------------------------------------------
 # Post-lock recovery advance (§9.3 two-stage protocol)
 # ---------------------------------------------------------------------------
 
@@ -1326,6 +1389,12 @@ async def advance_mutation_recovery_plans_async(
     return {"plans": outcomes}
 
 
+# @beacon[
+#   id=carto-governance@mutation-recovery-entry,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-coherence,core-v1-keep,
+#   kind=ast,
+#   comment=S05 §4 stable dead-owner recovery entry point: with plans=None it discovers pending recovery plans through the ONE shared sweep — acquiring admission.mutex through the ASYNC facade only (the gov02 fence; never the synchronous sweep wrapper from async production code, which could park the event loop for the admission-mutex ceiling), running sweep_region_governance_locked under it, and releasing BEFORE the post-lock barrier publication/exact-token cleanup advance (§9.3 staged, no nested locks); with an explicit plan set it advances exactly those; barrier publication is idempotent per transaction id so overlapping triggers never duplicate ownership deletion.,
+# ]
 async def recover_dead_mutation_leases_async(
     jobs_root: str | os.PathLike[str] | None = None,
     plans: Iterable[Mapping[str, Any]] | None = None,
@@ -1340,10 +1409,22 @@ async def recover_dead_mutation_leases_async(
     wrappers' shape).  Barrier publication is idempotent on each lease's
     transaction id, so overlapping triggers never duplicate ownership
     deletion or manufacture generations.
+
+    A1 (S05 Remediation Chain 1): the sweep is driven ASYNCHRONOUSLY —
+    ``admission.mutex`` is acquired through :func:`async_os_lock` (never the
+    synchronous :func:`sweep_region_governance` wrapper from async code, the
+    gov02 fence), ONLY :func:`sweep_region_governance_locked` runs while the
+    mutex is held, and the mutex is released BEFORE any barrier publication
+    or exact-token cleanup is awaited (§9.3 staged protocol).
     """
 
     if plans is None:
-        sweep = gov.sweep_region_governance(jobs_root)
+        paths = governance_paths(jobs_root)
+        async with gov.async_os_lock(
+            paths.admission_mutex,
+            cancel_check=advance_kwargs.get("cancel_check"),
+        ):
+            sweep = gov.sweep_region_governance_locked(paths.jobs_root)
         plans = sweep.mutation_recovery_plans
     return await advance_mutation_recovery_plans_async(jobs_root, plans, **advance_kwargs)
 

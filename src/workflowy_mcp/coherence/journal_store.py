@@ -429,7 +429,7 @@ def inspect_active_journal_tail(
 #   id=coherence@journal-retirement,
 #   slice_labels=nexus--architecture,ra-coherence,ra-coherence-journal,carto-governance,core-v1-keep,
 #   kind=ast,
-#   comment=S04 physical journal retirement (§10.7): under the coherence mutex read the CURRENT durable floor and capture exact below-floor record paths; delete outside the mutex, exact-path/sequence re-checked against the captured floor (the floor never moves backward; adopters hold the mutex while copying; a Windows sharing failure merely leaves retryable residue). Cleanup failure warns, never hard-dirties — the published epoch is already coherent. Retires residue from checkpoint, full-refresh, and compat-patch cuts alike (A5).,
+#   comment=S04 physical journal retirement (§10.7): under the coherence mutex read the CURRENT durable floor and capture exact below-floor record paths; delete outside the mutex, exact-path/sequence re-checked against the captured floor (the floor never moves backward; adopters hold the mutex while copying; a Windows sharing failure merely leaves retryable residue). Cleanup failure warns, never hard-dirties — the published epoch is already coherent. Retires residue from checkpoint, full-refresh, and compat-patch cuts alike (A5). S05 Remediation A2: physical retirement is DEFERRED for incorporated records whose transaction IDs a sent/verified mutation lease still references (staged, non-nested admission-mutex reference collection AFTER the coherence-mutex floor capture; defer-all fail-closed on an unclassifiable lease artifact) — exact dead-owner journal proof remains recoverable until the lease reaches journaled or disappears, then ordinary maintenance retires the residue.,
 # ]
 def retire_incorporated_journal_records(
     paths: CoherencePaths,
@@ -448,6 +448,21 @@ def retire_incorporated_journal_records(
     the new epoch/base; a Windows sharing failure merely leaves retryable
     residue.
 
+    A2 (S05 Remediation Chain 1): EXACT-PROOF PRESERVATION.  A sent/verified
+    mutation lease may outlive its transaction's incorporation — a
+    checkpoint or full refresh can advance the floor past the sealed record
+    before ``mark_mutation_journaled`` persists sequence evidence, and a
+    later dead-owner sweep must still identify the EXACT incorporated
+    transaction (never a watermark-only guess).  Physical retirement is
+    therefore DEFERRED for any below-floor record whose transaction id a
+    sent/verified lease of this account still references.  The reference
+    collection is a STAGED, NON-NESTED read: it acquires ``admission.mutex``
+    only AFTER the coherence mutex has been released (invariant 12).  A
+    collection failure or unclassifiable lease artifact defers the whole
+    pass with a warning (warning-only cleanup semantics preserved).  Once
+    every referencing lease reaches ``journaled`` or disappears, ordinary
+    maintenance retires the residue on a later pass.
+
     Crash after manifest publication but before retirement is harmless;
     crash before manifest publication retires nothing.  Cleanup failure
     produces a warning, never a hard barrier — the new epoch is already
@@ -458,6 +473,7 @@ def retire_incorporated_journal_records(
         manifest = read_manifest(paths, required=True)
         assert manifest is not None
         floor = manifest.journal_floor_seq
+        account_scope_id = manifest.account_scope_id
         eligible: list[Path] = []
         if paths.journal_dir.exists():
             for entry in sorted(paths.journal_dir.iterdir()):
@@ -466,12 +482,55 @@ def retire_incorporated_journal_records(
                     eligible.append(entry)
     retired = 0
     warnings: list[str] = []
+    referenced: frozenset[str] = frozenset()
+    if eligible:
+        # A2 staged reference collection (the coherence mutex is RELEASED
+        # above; the admission-mutex stage below is never nested inside it).
+        # The jobs root derives from the ONE paths authority layout
+        # (``<jobs_root>/.coherence/<account>`` — the same derivation
+        # refresh_authority._jobs_root documents).
+        try:
+            from ..mutation_lease_governance import (
+                sent_verified_transaction_references,
+            )
+
+            referenced, reference_warning = sent_verified_transaction_references(
+                paths.account_root.parent.parent,
+                account_scope_id,
+            )
+        except Exception as exc:  # noqa: BLE001 — warning-only maintenance
+            warnings.append(
+                f"journal retirement deferred: reference collection failed: {exc}"
+            )
+            return retired, warnings
+        if reference_warning is not None:
+            warnings.append(reference_warning)
+        if referenced is None:
+            # Fail closed: an unclassifiable lease may reference any
+            # transaction — defer the whole pass (the artifact already
+            # hard-stops the machine through §9.4 clause 3).
+            return retired, warnings
     for path in eligible:
         sequence = parse_journal_record_filename(path.name)
         if sequence is None or sequence >= floor:
             # Exact-path/sequence re-check: never delete a sequence at or
             # above the captured floor (an append landed meanwhile).
             continue
+        if referenced:
+            try:
+                record = _read_record_file(path, paths)
+            except JournalIntegrityError as exc:
+                # Fail closed: residue that cannot be classified is never
+                # deleted while references are outstanding.
+                warnings.append(
+                    f"journal retirement preserved unclassifiable residue "
+                    f"{path.name}: {exc}"
+                )
+                continue
+            if record.transaction_id in referenced:
+                # A2: exact proof preserved while a sent/verified lease
+                # references this transaction.
+                continue
         try:
             if fs_ops is not None:
                 fs_ops.unlink(path)
