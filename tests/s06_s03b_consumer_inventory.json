@@ -19,19 +19,19 @@
         6063,
         7454,
         7635,
-        11172,
-        15081,
-        15753,
-        16214,
-        16914,
-        17322,
-        17902,
-        18387,
-        18876,
-        19614,
-        19712,
-        20955,
-        21548
+        11187,
+        15096,
+        15768,
+        16229,
+        16929,
+        17337,
+        17917,
+        18402,
+        18891,
+        19629,
+        19727,
+        20970,
+        21563
       ],
       "src/workflowy_mcp/weave_worker.py": [
         253
@@ -48,9 +48,9 @@
     },
     "load_nodes_by_id_from_cache(": {
       "src/workflowy_mcp/server.py": [
-        24769,
-        25765,
-        27586
+        24784,
+        25780,
+        27601
       ],
       "src/workflowy_mcp/client/api_client_nexus.py": [
         1561,
@@ -63,7 +63,7 @@
     },
     "_publish_lineage_view(": {
       "src/workflowy_mcp/server.py": [
-        9613
+        9628
       ],
       "src/workflowy_mcp/client/api_client_core.py": [
         498,

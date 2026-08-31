@@ -9264,6 +9264,7 @@ apply_strip_output_schema_workaround(mcp)
 #   role=_start_background_job,
 #   slice_labels=core-v1-keep,
 #   kind=ast,
+#   comment=S04 Remediation Chain 3 (work-order item 2): the runner's hard-barrier recheck refusal now persists the universal typed contract — error_code="coherence_barrier_active" + error_extra=refusal_extra() (machine-readable via system.job.status) with the human error text retained and the terminal status vocabulary unchanged; zero-mutation behavior and clean success shapes untouched; legacy optional-async fronts converge on this runner.,
 # ]
 async def _start_background_job(
     kind: str,
@@ -9290,6 +9291,8 @@ async def _start_background_job(
     }
 
     async def runner() -> None:
+        from .coherence.errors import CoherenceBarrierActiveError
+
         try:
             _jobs[job_id]["status"] = "running"
             # S03 §7.1: an async job is a NEW operation — it establishes its
@@ -9314,6 +9317,18 @@ async def _start_background_job(
         except asyncio.CancelledError:
             # Explicit cancellation via mcp_cancel_job
             _jobs[job_id]["error"] = "CancelledError: Job was cancelled by user request"
+            _jobs[job_id]["status"] = "failed"
+        except CoherenceBarrierActiveError as e:
+            # S04 Remediation Chain 3 (work-order item 2): the universal typed
+            # refusal contract for independently dispatched in-memory jobs —
+            # system.job.status must machine-read coherence_barrier_active and
+            # the standard recovery payload, not only an error string.  The
+            # human error text is retained; the terminal status vocabulary is
+            # unchanged ("failed"); zero-mutation behavior is preserved (the
+            # refusal fires BEFORE coro_factory runs).
+            _jobs[job_id]["error"] = f"{type(e).__name__}: {e}"
+            _jobs[job_id]["error_code"] = "coherence_barrier_active"
+            _jobs[job_id]["error_extra"] = e.refusal_extra()
             _jobs[job_id]["status"] = "failed"
         except Exception as e:  # noqa: BLE001
             _jobs[job_id]["error"] = f"{type(e).__name__}: {e}"

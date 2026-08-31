@@ -40,6 +40,7 @@ from .errors import (
     CoherenceError,
     CoherenceSchemaError,
     DirtyBarrierPublicationError,
+    EffectValidationError,
     JournalIntegrityError,
     JournalPublicationError,
 )
@@ -333,7 +334,7 @@ def raise_global_dirty_barrier(
 #   id=coherence@journal-seal,
 #   slice_labels=nexus--architecture,ra-coherence,ra-coherence-journal,carto-governance,core-v1-keep,
 #   kind=ast,
-#   comment=S04 ONE production journal-sealing door (H3): wraps the S01 physical append; the record-durable/head-not-advanced fault reacquires through deterministic orphan recovery and recognizes the exact transaction by ATTEMPTED identity (pre-generated transaction id + attempted sequence stamped on every post-record failure + PHASE-AWARE record_durable evidence — sequence allocation alone never manufactures recovered_incorporated) — committed when its record is committed at the attempted sequence (own recovery, own visible manifest write, or another process's adoption) or durably occupied a sequence already incorporated at/below the base watermark (recovered_incorporated), never restricted to records adopted by the current invocation; a recovery publication error RE-READS the current durable manifest under the held mutex before identification (Remediation Chain 2 Rounds 1–2); otherwise raises the hard barrier BEFORE any coherent-failure report (DirtyBarrierPublicationError preserves both failures); local cache application is callers' post-seal concern, never pre-publication; checkpoint evaluation happens only after a successful seal, outside every mutex, and checkpoint scheduling/maintenance failure NEVER propagates out of the sealer once record+head are durable (bounded logger diagnostics; Remediation Chain 1 item 2).,
+#   comment=S04 ONE production journal-sealing door (H3): wraps the S01 physical append; the record-durable/head-not-advanced fault reacquires through deterministic orphan recovery and recognizes the exact transaction by ATTEMPTED identity (pre-generated transaction id + attempted sequence stamped on every post-record failure + PHASE-AWARE record_durable evidence — sequence allocation alone never manufactures recovered_incorporated) — committed when its record is committed at the attempted sequence (own recovery, own visible manifest write, or another process's adoption) or durably occupied a sequence already incorporated at/below the base watermark (recovered_incorporated), never restricted to records adopted by the current invocation; a recovery publication error RE-READS the current durable manifest under the held mutex before identification (Remediation Chain 2 Rounds 1–2); otherwise raises the hard barrier BEFORE any coherent-failure report (DirtyBarrierPublicationError preserves both failures); a CALLER-SUPPLIED transaction failing publication-strict effect validation or verified-record construction (append-stamped) hard-dirties as verified_effect_unpublishable before the failure returns, while unstamped existing-lineage typed errors propagate untouched under invariant 6 (Remediation Chain 3); local cache application is callers' post-seal concern, never pre-publication; checkpoint evaluation happens only after a successful seal, outside every mutex, and checkpoint scheduling/maintenance failure NEVER propagates out of the sealer once record+head are durable (bounded logger diagnostics; Remediation Chain 1 item 2).,
 # ]
 def seal_verified_journal_transaction(
     paths: CoherencePaths,
@@ -384,7 +385,13 @@ def seal_verified_journal_transaction(
     Typed lineage/integrity/account/schema failures (a corrupt committed
     range, an account mismatch, an invalid orphan) propagate as their own
     S01 errors: the barrier is never a mechanism for guessing through an
-    already-unclassifiable manifest (invariant 6).
+    already-unclassifiable manifest (invariant 6).  A CALLER-SUPPLIED
+    transaction that fails publication-strict effect validation or
+    verified-record construction (stamped by the append) is instead
+    ``verified_effect_unpublishable``: the barrier is raised durably BEFORE
+    the validation failure returns (DirtyBarrierPublicationError preserves
+    both failures if the barrier write also fails), with no local cache
+    application (S04 Remediation Chain 3).
     """
 
     tx = str(transaction_id).strip() if transaction_id is not None else ""
@@ -415,6 +422,25 @@ def seal_verified_journal_transaction(
             transaction_id=tx,
             fs_ops=fs_ops,
             checkpoint_request=checkpoint_request,
+        )
+    except (EffectValidationError, CoherenceSchemaError) as exc:
+        # S04 Remediation Chain 3 (work-order item 1): a semantic
+        # transaction that cannot pass publication-strict effect validation
+        # or verified-record construction is verified_effect_unpublishable
+        # — the global barrier MUST be durable before the failure returns.
+        # ONLY append-stamped failures (arising from the caller's
+        # new-transaction validation/construction region) take this path;
+        # UNSTAMPED typed errors arise from EXISTING manifest/journal
+        # lineage and propagate as their original typed integrity/schema
+        # errors with no speculative barrier rewrite (invariant 6).
+        if getattr(exc, "verified_record_construction_failed", None) is not True:
+            raise
+        return _seal_effect_validation_barrier(
+            paths,
+            validation_error=exc,
+            operation_kind=operation_kind,
+            transaction_id=tx,
+            fs_ops=fs_ops,
         )
 
     # 3. Successful seal: checkpoint evaluation happens ONLY now, after the
@@ -705,3 +731,57 @@ def _seal_recovery_or_barrier(
         ) from barrier_error
     # The barrier is durable; surface the original publication failure.
     raise publication_error
+
+
+def _seal_effect_validation_barrier(
+    paths: CoherencePaths,
+    *,
+    validation_error: CoherenceError,
+    operation_kind: str,
+    transaction_id: str | None,
+    fs_ops: DurableFileOps | None,
+) -> JournalSealResult:
+    """§6.1 pre-record validation/construction failure (S04 Remediation
+    Chain 3, work-order item 1): the caller's verified transaction failed
+    publication-strict effect validation or verified-record construction
+    BEFORE any record write — nothing was committed and this transaction
+    can never commit.  There is no orphan to recover and no ambiguous
+    outcome: the unpublishable verified effect itself is the coherence
+    event, so the global hard barrier (reason
+    ``verified_effect_unpublishable``) must be durable BEFORE the failure
+    returns.  If barrier publication also fails,
+    :class:`DirtyBarrierPublicationError` preserves both failures.  The
+    sealer NEVER applies any effect to the caller's local cache (here
+    trivially: nothing validated, nothing to apply).  EXISTING
+    manifest/journal lineage errors never take this path — they carry no
+    append stamp and propagate as their original typed errors (invariant
+    6, no speculative barrier rewrite).
+    """
+
+    try:
+        raise_global_dirty_barrier(
+            paths,
+            reason_code="verified_effect_unpublishable",
+            transaction_id=transaction_id,
+            affected_region=None,
+            detail=(
+                f"journal seal for operation_kind={operation_kind!r} rejected "
+                f"the verified transaction before any record write: "
+                f"{type(validation_error).__name__}: {validation_error}"
+            ),
+            fs_ops=fs_ops,
+        )
+    except CoherenceError as barrier_error:
+        # BOTH failures are preserved; no coherent success may be reported.
+        raise DirtyBarrierPublicationError(
+            f"dirty barrier publication failed after verified-effect "
+            f"validation/construction failure (verified_effect_unpublishable): "
+            f"{barrier_error}",
+            original_reason_code="verified_effect_unpublishable",
+            original_transaction_id=transaction_id,
+            journal_head_seq=validation_error.sequence,
+            underlying=barrier_error,
+            path=paths.manifest_path,
+        ) from barrier_error
+    # The barrier is durable; surface the original validation failure.
+    raise validation_error

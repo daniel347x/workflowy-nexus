@@ -150,3 +150,278 @@ def test_dirty_status_fence_catches_injected_direct_read(tmp_path):
     )
     violations = _scan_dirty_status("src/workflowy_mcp/rogue.py", fixture.read_text(encoding="utf-8"))
     assert violations, "dirty-status fence missed an injected direct read"
+
+
+# ---------------------------------------------------------------------------
+# H4(a) closure — exact write_manifest caller + CoherenceManifest construction
+# registries (S04 Remediation Chain 3, work-order item 3)
+# ---------------------------------------------------------------------------
+#
+# The S02 fence (test_fence_single_epoch_writer) scans only
+# manifest_with_updates calls carrying lineage kwargs; a DIRECT
+# CoherenceManifest / write_manifest writer evades it.  This closure records
+# every legitimate write_manifest caller by file + function + permitted
+# field role, and every legitimate direct CoherenceManifest construction
+# site, so any new caller/construction fails until explicitly classified.
+# Cheap AST scanning only — deliberately NO interprocedural taint analysis:
+# the field-role check is enforced on manifest_with_updates kwargs inside
+# each registered function (the mechanical proxy for the permitted role).
+
+#: Every legitimate production write_manifest caller, with its permitted
+#: field role.  ``permitted_fields=None`` marks the sole epoch-lineage
+#: publisher (unrestricted).  Any other caller is a violation; a registered
+#: entry with no call site is a stale-registry violation.
+WRITE_MANIFEST_CALLER_REGISTRY = {
+    (
+        "src/workflowy_mcp/coherence/barrier.py",
+        "raise_global_dirty_barrier",
+    ): {
+        "role": "barrier-only write",
+        "permitted_fields": frozenset({"dirty_status"}),
+    },
+    (
+        "src/workflowy_mcp/coherence/journal_store.py",
+        "append_journal_transaction",
+    ): {
+        "role": "journal-head-only write",
+        "permitted_fields": frozenset({"journal_head_seq"}),
+    },
+    (
+        "src/workflowy_mcp/coherence/journal_store.py",
+        "_recover_orphans_locked",
+    ): {
+        "role": "journal-head-only write",
+        "permitted_fields": frozenset({"journal_head_seq"}),
+    },
+    (
+        "src/workflowy_mcp/coherence/epoch_publisher.py",
+        "publish_epoch",
+    ): {
+        "role": "the sole epoch-lineage publisher",
+        "permitted_fields": None,
+    },
+}
+
+#: Every legitimate direct CoherenceManifest construction site.  Bootstrap
+#: is the narrowly documented legitimate lineage construction; the schema
+#: internals are deserialization / the validated pure updater.
+COHERENCE_MANIFEST_CONSTRUCTION_REGISTRY = {
+    (
+        "src/workflowy_mcp/coherence/schema.py",
+        "new_bootstrap_manifest",
+    ): "bootstrap construction",
+    (
+        "src/workflowy_mcp/coherence/refresh_authority.py",
+        "bootstrap_coherence_from_legacy",
+    ): "bootstrap-from-legacy construction (epoch-0 transition lineage)",
+    (
+        "src/workflowy_mcp/coherence/schema.py",
+        "CoherenceManifest.from_dict",
+    ): "deserialization of existing durable state",
+    (
+        "src/workflowy_mcp/coherence/schema.py",
+        "manifest_with_updates",
+    ): "the validated pure updater",
+}
+
+
+def _call_name(node: ast.Call) -> str:
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return ""
+
+
+def _scan_write_manifest_calls(rel: str, text: str, seen: set | None = None) -> list[str]:
+    """Every production write_manifest call must be a registry member, and a
+    member's manifest_with_updates kwargs must stay inside its permitted
+    field role."""
+    tree = ast.parse(text, filename=rel)
+    mapper = _FunctionMapper()
+    mapper.visit(tree)
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = _call_name(node)
+        if name == "write_manifest":
+            fn = mapper.map.get(node.lineno, "<module>")
+            entry = WRITE_MANIFEST_CALLER_REGISTRY.get((rel, fn))
+            if entry is None:
+                violations.append(
+                    f"{rel}:{node.lineno} in {fn}: unregistered write_manifest caller"
+                )
+            elif seen is not None:
+                seen.add((rel, fn))
+        elif name == "manifest_with_updates":
+            fn = mapper.map.get(node.lineno, "<module>")
+            entry = WRITE_MANIFEST_CALLER_REGISTRY.get((rel, fn))
+            if entry is None:
+                continue  # non-writer functions are the S02 fence's concern
+            permitted = entry["permitted_fields"]
+            if permitted is None:
+                continue  # the sole epoch-lineage publisher is unrestricted
+            used = {kw.arg for kw in node.keywords if kw.arg is not None}
+            overreach = sorted(used - permitted)
+            if overreach:
+                violations.append(
+                    f"{rel}:{node.lineno} in {fn}: {entry['role']} may not write "
+                    f"fields {overreach} (permitted: {sorted(permitted)})"
+                )
+    return violations
+
+
+def _scan_manifest_constructions(rel: str, text: str, seen: set | None = None) -> list[str]:
+    """Every direct CoherenceManifest construction (Name or cls(...) inside
+    the CoherenceManifest class) must be a registry member."""
+    tree = ast.parse(text, filename=rel)
+    mapper = _FunctionMapper()
+    mapper.visit(tree)
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = _call_name(node)
+        fn = mapper.map.get(node.lineno, "<module>")
+        is_construction = name == "CoherenceManifest" or (
+            name == "cls" and fn.startswith("CoherenceManifest.")
+        )
+        if not is_construction:
+            continue
+        if (rel, fn) in COHERENCE_MANIFEST_CONSTRUCTION_REGISTRY:
+            if seen is not None:
+                seen.add((rel, fn))
+            continue
+        violations.append(
+            f"{rel}:{node.lineno} in {fn}: unregistered CoherenceManifest "
+            "construction (bootstrap is the only legitimate lineage construction)"
+        )
+    return violations
+
+
+def test_write_manifest_caller_closure_current_tree():
+    """Required test (a): the current production tree has EXACTLY the
+    expected write_manifest caller set (and every registered caller is
+    still present — no stale registry entries), with field roles honored."""
+    seen: set = set()
+    violations: list[str] = []
+    for path in _production_files():
+        rel = str(path.relative_to(REPO)).replace("\\", "/")
+        violations.extend(
+            _scan_write_manifest_calls(rel, path.read_text(encoding="utf-8"), seen)
+        )
+    assert violations == []
+    missing = set(WRITE_MANIFEST_CALLER_REGISTRY) - seen
+    assert missing == set(), f"stale write_manifest registry entries: {missing}"
+
+
+def test_manifest_construction_registry_current_tree():
+    """Companion to (a): the current production tree has EXACTLY the
+    expected CoherenceManifest construction set."""
+    seen: set = set()
+    violations: list[str] = []
+    for path in _production_files():
+        rel = str(path.relative_to(REPO)).replace("\\", "/")
+        violations.extend(
+            _scan_manifest_constructions(rel, path.read_text(encoding="utf-8"), seen)
+        )
+    assert violations == []
+    missing = set(COHERENCE_MANIFEST_CONSTRUCTION_REGISTRY) - seen
+    assert missing == set(), f"stale construction registry entries: {missing}"
+
+
+def test_write_manifest_fence_catches_injected_rogue_writer(tmp_path):
+    """Required test (b): an injected rogue write_manifest epoch writer is
+    detected."""
+    fixture = tmp_path / "rogue.py"
+    fixture.write_text(
+        "def rogue(paths, manifest):\n"
+        "    updated = manifest_with_updates(manifest, epoch_number=7, epoch_id='f' * 32)\n"
+        "    return write_manifest(paths, updated)\n",
+        encoding="utf-8",
+    )
+    violations = _scan_write_manifest_calls(
+        "src/workflowy_mcp/rogue.py", fixture.read_text(encoding="utf-8")
+    )
+    assert violations, "write_manifest caller closure missed an injected rogue writer"
+
+
+def test_write_manifest_fence_catches_field_role_violation(tmp_path):
+    """A REGISTERED caller exceeding its permitted field role (a barrier-only
+    writer touching journal lineage) is detected."""
+    fixture = tmp_path / "barrier.py"
+    fixture.write_text(
+        "def raise_global_dirty_barrier(paths, manifest):\n"
+        "    updated = manifest_with_updates(manifest, journal_head_seq=9)\n"
+        "    return write_manifest(paths, updated)\n",
+        encoding="utf-8",
+    )
+    violations = _scan_write_manifest_calls(
+        "src/workflowy_mcp/coherence/barrier.py", fixture.read_text(encoding="utf-8")
+    )
+    assert violations, "field-role violation inside a registered caller went undetected"
+
+
+def test_manifest_construction_fence_catches_injected_rogue_construction(tmp_path):
+    """Required test (c): an injected direct CoherenceManifest epoch
+    construction outside bootstrap is detected."""
+    fixture = tmp_path / "rogue.py"
+    fixture.write_text(
+        "def rogue(account):\n"
+        "    return CoherenceManifest(\n"
+        "        schema_version=1, account_scope_id=account, epoch_number=3,\n"
+        "        epoch_id='e' * 32,\n"
+        "    )\n",
+        encoding="utf-8",
+    )
+    violations = _scan_manifest_constructions(
+        "src/workflowy_mcp/rogue.py", fixture.read_text(encoding="utf-8")
+    )
+    assert violations, "construction registry missed an injected rogue construction"
+
+
+def _legacy_lineage_kwarg_scan(rel: str, text: str) -> list[str]:
+    """The S02 single-epoch-writer scan, verbatim (retained in
+    test_coherence_s02_carto_lineage.py): manifest_with_updates lineage
+    kwargs outside epoch_publisher.py."""
+    lineage_kwargs = {
+        "epoch_number",
+        "epoch_id",
+        "base_snapshot_path",
+        "base_incorporated_through_seq",
+        "journal_floor_seq",
+    }
+    violations: list[str] = []
+    tree = ast.parse(text, filename=rel)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if _call_name(node) != "manifest_with_updates":
+            continue
+        used = {kw.arg for kw in node.keywords if kw.arg in lineage_kwargs}
+        if used and not rel.endswith("coherence/epoch_publisher.py"):
+            violations.append(f"{rel}: manifest_with_updates({sorted(used)})")
+    return violations
+
+
+def test_old_lineage_scan_alone_misses_rogue_write_manifest(tmp_path):
+    """Required test (d) — mutation sensitivity: the OLD scanner alone
+    misses at least one rogue form (a direct write_manifest caller whose
+    manifest was NOT built via manifest_with_updates); the new closure
+    catches it."""
+    fixture = tmp_path / "rogue.py"
+    fixture.write_text(
+        "def rogue(paths, manifest):\n"
+        "    return write_manifest(paths, manifest)\n",
+        encoding="utf-8",
+    )
+    rel = "src/workflowy_mcp/rogue.py"
+    text = fixture.read_text(encoding="utf-8")
+    assert _legacy_lineage_kwarg_scan(rel, text) == [], (
+        "the old lineage-kwarg scan unexpectedly caught the rogue form"
+    )
+    assert _scan_write_manifest_calls(rel, text), (
+        "the caller closure missed the rogue form the old scan let through"
+    )

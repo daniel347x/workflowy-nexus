@@ -50,6 +50,8 @@ from .effects import (
 from .errors import (
     CoherenceAccountMismatchError,
     CoherenceError,
+    CoherenceSchemaError,
+    EffectValidationError,
     JournalIntegrityError,
     JournalPublicationError,
 )
@@ -490,7 +492,7 @@ def retire_incorporated_journal_records(
 #   id=coherence@journal-append,
 #   slice_labels=nexus--architecture,carto-governance,core-v1-keep,
 #   kind=ast,
-#   comment=S01 physical journal commit protocol: locked validate/recover/allocate/write-record/advance-head; manifest never points past a missing record; deterministic orphan adoption/quarantine with F2 epoch-lineage rule; the ATTEMPTED SEQUENCE is stamped onto every post-record publication failure (type preserved) so the S04 sealer's recovery can identify the exact transaction, and PHASE-AWARE exact-record durability evidence (record_durable: True exactly when the failure phase proves the exact record occupied the attempted sequence) rides with it so sequence allocation alone can never manufacture committed recovery (Remediation Chain 2, Rounds 1–2).,
+#   comment=S01 physical journal commit protocol: locked validate/recover/allocate/write-record/advance-head; manifest never points past a missing record; deterministic orphan adoption/quarantine with F2 epoch-lineage rule; the ATTEMPTED SEQUENCE is stamped onto every post-record publication failure (type preserved) so the S04 sealer's recovery can identify the exact transaction, and PHASE-AWARE exact-record durability evidence (record_durable: True exactly when the failure phase proves the exact record occupied the attempted sequence) rides with it so sequence allocation alone can never manufacture committed recovery (Remediation Chain 2, Rounds 1–2); CALLER-SUPPLIED effect-validation / verified-record-construction failures are stamped (verified_record_construction_failed) so the sealer hard-dirties them as verified_effect_unpublishable before the failure returns, never confused with EXISTING-lineage typed errors which propagate unstamped under invariant 6 (Remediation Chain 3).,
 # ]
 def append_journal_transaction(
     paths: CoherencePaths,
@@ -519,20 +521,33 @@ def append_journal_transaction(
         manifest = _recover_orphans_locked(paths, manifest, fs_ops=fs_ops)
 
         next_sequence = manifest.journal_head_seq + 1
-        validated_effects = validate_transaction_effects(effects, cache_by_id, mode=mode)
-        record = JournalTransaction(
-            schema_version=1,
-            account_scope_id=manifest.account_scope_id,
-            sequence=next_sequence,
-            previous_sequence=manifest.journal_head_seq,
-            transaction_id=transaction_id or new_transaction_id(),
-            published_epoch_id=manifest.epoch_id,
-            operation_kind=operation_kind,
-            committed_at=committed_at or utc_now(),
-            producer=producer,
-            verification=tuple(verification),
-            effects=validated_effects,
-        )
+        try:
+            validated_effects = validate_transaction_effects(effects, cache_by_id, mode=mode)
+            record = JournalTransaction(
+                schema_version=1,
+                account_scope_id=manifest.account_scope_id,
+                sequence=next_sequence,
+                previous_sequence=manifest.journal_head_seq,
+                transaction_id=transaction_id or new_transaction_id(),
+                published_epoch_id=manifest.epoch_id,
+                operation_kind=operation_kind,
+                committed_at=committed_at or utc_now(),
+                producer=producer,
+                verification=tuple(verification),
+                effects=validated_effects,
+            )
+        except (EffectValidationError, CoherenceSchemaError) as exc:
+            # Verified-record construction failure stamping (S04 Remediation
+            # Chain 3, work-order item 1): the failure arose from the
+            # CALLER's new-transaction validation/construction region —
+            # never from EXISTING manifest/journal lineage (the read /
+            # committed-range / orphan-recovery steps above carry NO stamp
+            # and propagate as their original typed errors, invariant 6).
+            # The sealer hard-dirties stamped failures as
+            # verified_effect_unpublishable BEFORE returning the failure;
+            # the exception TYPE is preserved.
+            exc.verified_record_construction_failed = True
+            raise
 
         # 6. Durably write the complete immutable record file FIRST.
         record_path = paths.journal_dir / journal_record_filename(next_sequence)
