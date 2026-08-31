@@ -1326,6 +1326,28 @@ async def advance_mutation_recovery_plans_async(
     return {"plans": outcomes}
 
 
+async def recover_dead_mutation_leases_async(
+    jobs_root: str | os.PathLike[str] | None = None,
+    plans: Iterable[Mapping[str, Any]] | None = None,
+    **advance_kwargs: Any,
+) -> dict[str, Any]:
+    """The S05 §4 stable recovery entry point: one dead-owner recovery pass.
+
+    With ``plans=None`` (the ordinary trigger path), runs the ONE shared
+    governance sweep to discover every pending mutation-lease recovery plan
+    and advances them through the no-nested-lock two-stage protocol; with an
+    explicit plan set, advances exactly those (the admission/watcher
+    wrappers' shape).  Barrier publication is idempotent on each lease's
+    transaction id, so overlapping triggers never duplicate ownership
+    deletion or manufacture generations.
+    """
+
+    if plans is None:
+        sweep = gov.sweep_region_governance(jobs_root)
+        plans = sweep.mutation_recovery_plans
+    return await advance_mutation_recovery_plans_async(jobs_root, plans, **advance_kwargs)
+
+
 # ---------------------------------------------------------------------------
 # Conflict evaluation (shared by acquisition + the A1b revalidation rescan)
 # ---------------------------------------------------------------------------

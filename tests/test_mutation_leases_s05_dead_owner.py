@@ -227,3 +227,16 @@ async def test_malformed_artifact_preserved_unclassifiable(tmp_path):
     sweep = gov.sweep_region_governance(env.jobs_root)
     assert [str(broken)] == [path for path in sweep.unclassifiable_artifacts if "lease" in path]
     assert broken.exists()
+
+
+@async_test
+async def test_recover_dead_mutation_leases_async_sweep_and_advance(tmp_path):
+    """The §4 stable recovery entry point: with no explicit plan set it
+    discovers pending plans through the ONE shared sweep and advances them."""
+    env = make_lease_env(tmp_path, ACCOUNT_A)
+    lease = make_lease(env, regions=_regions(), phase="sent", owner=dead_identity())
+    summary = await mlg.recover_dead_mutation_leases_async(env.jobs_root)
+    assert summary["plans"][0]["outcome"] == "cleaned"
+    assert read_manifest(env.paths).dirty_status.active is True
+    assert read_manifest(env.paths).dirty_status.transaction_id == lease.transaction_id
+    assert _files(env) == []
