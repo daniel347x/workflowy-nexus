@@ -268,10 +268,10 @@ def test_persistent_double_fault_raises_dirty_barrier_publication_error(
     acquisition fails.  DirtyBarrierPublicationError is raised; BOTH
     failures and the exception chaining are preserved; no false coherent
     success is possible (the barrier never lands and nothing reports
-    success).  No lineage context was ever knowable: the append failed
-    before any manifest read and sequence allocation was never reached, so
-    account/epoch/actual head are None and attempted_journal_sequence is
-    None (never fabricated)."""
+    success).  The ACCOUNT is known from the validated CoherencePaths even
+    though no manifest was ever read (Chain 6 Round 2, item 1); epoch,
+    actual head, and the attempted sequence remain genuinely unknown (no
+    manifest read; allocation never reached — never fabricated)."""
 
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
     append_lock_failure = CoherenceLockError(
@@ -296,11 +296,14 @@ def test_persistent_double_fault_raises_dirty_barrier_publication_error(
     error = captured.value
     assert error.original_reason_code == "journal_publication_failed"
     assert error.original_transaction_id == "tx-double-fault"
-    # No fabricated lineage context (allocation was never reached).
+    # The account is KNOWN from the validated CoherencePaths even though no
+    # manifest was ever read (Chain 6 Round 2, item 1).
+    assert error.account_scope_id == ACCOUNT_A
+    # epoch/head/attempted remain genuinely unknown (no manifest read;
+    # allocation never reached).
+    assert error.epoch_id is None
     assert error.journal_head_seq is None
     assert error.attempted_journal_sequence is None
-    assert error.account_scope_id is None
-    assert error.epoch_id is None
     # BOTH failures preserved: the barrier-publication failure is the
     # underlying/cause; the original sealing (append lock) failure rides
     # the exception chain beneath it.
@@ -383,8 +386,12 @@ def test_recovery_acquisition_failure_double_fault(tmp_path, monkeypatch):
     the barrier acquisition fails.  DirtyBarrierPublicationError is raised;
     all KNOWN lineage context is preserved (the append-stamped pre-attempt
     head/account/epoch and the DISTINCT attempted sequence — the recovery
-    never read a manifest of its own); the original publication failure
-    rides the exception chain; never a clean escape."""
+    never read a manifest of its own); ALL THREE failures remain separately
+    inspectable exception objects (Chain 6 Round 2, item 2): the original
+    publication failure rides the chain beneath the barrier failure, the
+    recovery CoherenceLockError is the explicit recovery_error field, and
+    the barrier-publication failure is the underlying/cause; never a clean
+    escape."""
 
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
     recovery_lock_failure = CoherenceLockError(
@@ -424,6 +431,10 @@ def test_recovery_acquisition_failure_double_fault(tmp_path, monkeypatch):
     assert error.__cause__ is barrier_lock_failure
     assert isinstance(barrier_lock_failure.__context__, JournalPublicationError)
     assert barrier_lock_failure.__context__.sequence == 1
+    # ALL THREE failures are separately inspectable (Chain 6 Round 2, item
+    # 2): the recovery CoherenceLockError is the explicit recovery_error
+    # field (the current graph DROPS it — the baseline mutation observation).
+    assert error.recovery_error is recovery_lock_failure
     assert error.recovery_required is True
     assert lock_calls["barrier"] == 2
     # No false coherent success: the barrier never landed; the orphan

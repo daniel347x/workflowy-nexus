@@ -335,7 +335,7 @@ def raise_global_dirty_barrier(
 #   id=coherence@journal-seal,
 #   slice_labels=nexus--architecture,ra-coherence,ra-coherence-journal,carto-governance,core-v1-keep,
 #   kind=ast,
-#   comment=S04 ONE production journal-sealing door (H3): wraps the S01 physical append; the record-durable/head-not-advanced fault reacquires through deterministic orphan recovery and recognizes the exact transaction by ATTEMPTED identity (pre-generated transaction id + attempted sequence stamped on every post-record failure + PHASE-AWARE record_durable evidence — sequence allocation alone never manufactures recovered_incorporated) — committed when its record is committed at the attempted sequence (own recovery, own visible manifest write, or another process's adoption) or durably occupied a sequence already incorporated at/below the base watermark (recovered_incorporated), never restricted to records adopted by the current invocation; a recovery publication error RE-READS the current durable manifest under the held mutex before identification (Remediation Chain 2 Rounds 1–2); otherwise raises the hard barrier BEFORE any coherent-failure report (DirtyBarrierPublicationError preserves both failures); a CALLER-SUPPLIED transaction failing publication-strict effect validation or verified-record construction (append-stamped) hard-dirties as verified_effect_unpublishable before the failure returns, while unstamped existing-lineage typed errors propagate untouched under invariant 6 (Remediation Chain 3); local cache application is callers' post-seal concern, never pre-publication; checkpoint evaluation happens only after a successful seal, outside every mutex, and checkpoint scheduling/maintenance failure NEVER propagates out of the sealer once record+head are durable (bounded logger diagnostics; Remediation Chain 1 item 2); DirtyBarrierPublicationError carries the full lineage coordinates required by S04 §5.3 — account scope, epoch, the ACTUAL pre-attempt/current manifest journal head (recovery-read preferred, append-stamped fallback), and the ATTEMPTED journal sequence as a distinct value, never mislabeled as the head (Remediation Chain 4); a CoherenceLockError from the initial append's lock acquisition or from the recovery's lock acquisition is journal publication failure, never a clean retry — the hard barrier (journal_publication_failed) is durable before the original failure returns, DirtyBarrierPublicationError preserves both failures on a double fault, the original publication failure stays the primary failed seal with the recovery lock failure as diagnostic context, no lineage context is fabricated when the lock failure precedes any manifest read (attempted_journal_sequence None), and the catch is never broadened beyond CoherenceLockError (Remediation Chain 6).,
+#   comment=S04 ONE production journal-sealing door (H3): wraps the S01 physical append; the record-durable/head-not-advanced fault reacquires through deterministic orphan recovery and recognizes the exact transaction by ATTEMPTED identity (pre-generated transaction id + attempted sequence stamped on every post-record failure + PHASE-AWARE record_durable evidence — sequence allocation alone never manufactures recovered_incorporated) — committed when its record is committed at the attempted sequence (own recovery, own visible manifest write, or another process's adoption) or durably occupied a sequence already incorporated at/below the base watermark (recovered_incorporated), never restricted to records adopted by the current invocation; a recovery publication error RE-READS the current durable manifest under the held mutex before identification (Remediation Chain 2 Rounds 1–2); otherwise raises the hard barrier BEFORE any coherent-failure report (DirtyBarrierPublicationError preserves both failures); a CALLER-SUPPLIED transaction failing publication-strict effect validation or verified-record construction (append-stamped) hard-dirties as verified_effect_unpublishable before the failure returns, while unstamped existing-lineage typed errors propagate untouched under invariant 6 (Remediation Chain 3); local cache application is callers' post-seal concern, never pre-publication; checkpoint evaluation happens only after a successful seal, outside every mutex, and checkpoint scheduling/maintenance failure NEVER propagates out of the sealer once record+head are durable (bounded logger diagnostics; Remediation Chain 1 item 2); DirtyBarrierPublicationError carries the full lineage coordinates required by S04 §5.3 — account scope, epoch, the ACTUAL pre-attempt/current manifest journal head (recovery-read preferred, append-stamped fallback), and the ATTEMPTED journal sequence as a distinct value, never mislabeled as the head (Remediation Chain 4); a CoherenceLockError from the initial append's lock acquisition or from the recovery's lock acquisition is journal publication failure, never a clean retry — the hard barrier (journal_publication_failed) is durable before the original failure returns, DirtyBarrierPublicationError preserves both failures on a double fault, the original publication failure stays the primary failed seal with the recovery lock failure as diagnostic context, no manifest lineage context is fabricated when the lock failure precedes any manifest read (the account is preserved from the validated paths; attempted_journal_sequence None), a recovery double fault keeps ALL THREE failures inspectable (original publication failure on the chain + recovery lock failure via recovery_error + barrier failure as underlying/cause), and the catch is never broadened beyond CoherenceLockError (Remediation Chain 6 Rounds 1–2).,
 # ]
 def seal_verified_journal_transaction(
     paths: CoherencePaths,
@@ -402,9 +402,14 @@ def seal_verified_journal_transaction(
     original failure returns, or :class:`DirtyBarrierPublicationError`
     preserves both failures on a double fault.  The original publication
     failure stays the primary failed seal on the recovery path, with the
-    recovery lock failure preserved as diagnostic context; no lineage
-    context is fabricated when the lock failure precedes any manifest read
-    (the attempted journal sequence is None when allocation was never
+    recovery lock failure preserved as diagnostic context; on a recovery
+    double fault ALL THREE failures stay separately inspectable (the
+    original publication failure on the chain, the recovery lock failure
+    via ``recovery_error``, the barrier failure as underlying/cause —
+    Chain 6 Round 2).  No manifest lineage context is fabricated when the
+    lock failure precedes any manifest read: the account is preserved from
+    the validated paths (Chain 6 Round 2) while epoch/head stay unknown
+    and the attempted journal sequence is None (allocation was never
     reached).  The catch is never broadened beyond CoherenceLockError.
     """
 
@@ -463,8 +468,10 @@ def seal_verified_journal_transaction(
         # mutation must not escape sealing with the global hard barrier
         # still clean merely because the coherence mutex could not be
         # acquired.  The initial append's acquisition failed BEFORE any
-        # manifest read and BEFORE sequence allocation: no lineage context
-        # is knowable and the attempted journal sequence is None.  The
+        # manifest read and BEFORE sequence allocation: no manifest lineage
+        # context is knowable (the ACCOUNT is preserved from the validated
+        # paths — Chain 6 Round 2) and the attempted journal sequence is
+        # None.  The
         # catch is deliberately CoherenceLockError ONLY — never broadened
         # to every CoherenceError (invariant 6 untouched).
         return _seal_lock_failure_barrier(
@@ -591,7 +598,12 @@ def _seal_recovery_or_barrier(
     must not claim ``verified_effect_unpublishable`` either).  The
     ORIGINAL publication failure remains the primary failed seal; the
     recovery lock failure is preserved as diagnostic context (barrier
-    detail text and the exception chain).  The catch is
+    detail text and the exception chain).  On a recovery double fault the
+    raised :class:`DirtyBarrierPublicationError` keeps ALL THREE failures
+    separately inspectable: the original publication failure rides the
+    exception chain beneath the barrier failure, the recovery lock failure
+    is the explicit ``recovery_error`` field, and the barrier-publication
+    failure is the underlying/cause (Chain 6 Round 2).  The catch is
     :class:`CoherenceLockError` ONLY — never broadened to every
     CoherenceError (invariant 6 untouched).
     """
@@ -809,7 +821,12 @@ def _seal_recovery_or_barrier(
         # read when available, else the append-stamped pre-attempt head),
         # the account scope and epoch, and the ATTEMPTED journal sequence as
         # a DISTINCT value — the attempted sequence is never mislabeled as
-        # the manifest head.
+        # the manifest head.  Remediation Chain 6 Round 2: on a recovery
+        # double fault ALL THREE failures stay separately inspectable — the
+        # original publication failure rides the exception chain beneath
+        # the barrier failure, the recovery lock failure is the explicit
+        # recovery_error field, and the barrier-publication failure is the
+        # underlying/cause.
         raise DirtyBarrierPublicationError(
             f"dirty barrier publication failed after journal publication failure "
             f"({reason}): {barrier_error}",
@@ -832,6 +849,7 @@ def _seal_recovery_or_barrier(
                 else getattr(publication_error, "manifest_epoch_id", None)
             ),
             underlying=barrier_error,
+            recovery_error=recovery_lock_error,
             path=paths.manifest_path,
         ) from barrier_error
     # The barrier is durable; surface the original publication failure (the
@@ -926,11 +944,13 @@ def _seal_lock_failure_barrier(
     the failure returns, with the pre-generated transaction identity
     preserved.  If barrier publication also fails,
     :class:`DirtyBarrierPublicationError` preserves both failures — and NO
-    lineage context is fabricated: the lock failure preceded any manifest
-    read, so account/epoch/actual head are genuinely unknown and the
+    manifest lineage context is fabricated: the lock failure preceded any
+    manifest read, so epoch/actual head are genuinely unknown and the
     attempted journal sequence is None (allocation was never reached).
-    No effect is ever applied to the caller's local cache (strictly a
-    post-seal caller concern).
+    The ACCOUNT is still preserved from the validated CoherencePaths
+    (``paths.account_root.name`` — Chain 6 Round 2).  No effect is ever
+    applied to the caller's local cache (strictly a post-seal caller
+    concern).
     """
 
     try:
@@ -948,6 +968,9 @@ def _seal_lock_failure_barrier(
         )
     except CoherenceError as barrier_error:
         # BOTH failures are preserved; no coherent success may be reported.
+        # The ACCOUNT is known from the validated paths even though no
+        # manifest was ever read (Chain 6 Round 2); epoch/head/attempted
+        # remain genuinely unknown.
         raise DirtyBarrierPublicationError(
             f"dirty barrier publication failed after coherence-mutex "
             f"acquisition failure during journal sealing "
@@ -956,6 +979,7 @@ def _seal_lock_failure_barrier(
             original_transaction_id=transaction_id,
             journal_head_seq=None,
             attempted_journal_sequence=None,
+            account_scope_id=paths.account_root.name,
             underlying=barrier_error,
             path=paths.manifest_path,
         ) from barrier_error

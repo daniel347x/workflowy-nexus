@@ -221,7 +221,23 @@ class DirtyBarrierPublicationError(CoherenceError):
       failed before sequence allocation);
     - ``account_scope_id`` / ``epoch_id`` ride the base context (never
       fabricated — None when genuinely unknown, e.g. the manifest itself
-      could not be read).
+      could not be read; the ACCOUNT is still preserved from the validated
+      paths in that case — Chain 6 Round 2).
+
+    Double-fault failure preservation (S04 Remediation Chain 6 Round 2):
+
+    - ``underlying`` (and the ``__cause__`` chain) is the
+      barrier-publication failure; the original seal/publication failure
+      rides the exception chain beneath it; the optional ``recovery_error``
+      carries a recovery-phase failure that a double fault would otherwise
+      DROP from the raised graph (currently: a CoherenceLockError from the
+      recovery's coherence-mutex acquisition).  None when no recovery
+      failure occurred, and never a string-only diagnostic.
+    - the account is preserved whenever it is knowable at all — including
+      the lock-acquisition double fault, where no manifest was ever read
+      but the validated CoherencePaths already carries the account scope;
+      only genuinely unknowable coordinates (epoch / head / attempted
+      sequence there) stay None.
     """
 
     recovery_class = "refresh"
@@ -235,6 +251,7 @@ class DirtyBarrierPublicationError(CoherenceError):
         journal_head_seq: int | None = None,
         attempted_journal_sequence: int | None = None,
         underlying: BaseException | None = None,
+        recovery_error: BaseException | None = None,
         **kwargs: Any,
     ) -> None:
         self.original_reason_code = original_reason_code
@@ -242,6 +259,7 @@ class DirtyBarrierPublicationError(CoherenceError):
         self.journal_head_seq = journal_head_seq
         self.attempted_journal_sequence = attempted_journal_sequence
         self.underlying = underlying
+        self.recovery_error = recovery_error
         self.recovery_required = True
         super().__init__(
             f"{message} — no coherent success may be reported",
