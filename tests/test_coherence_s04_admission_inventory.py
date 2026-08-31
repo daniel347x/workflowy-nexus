@@ -221,43 +221,174 @@ def test_unclassified_mutating_boundary_fails_the_check():
 
 
 def test_every_legacy_mutation_tool_resolves_to_a_classified_canonical():
+    """S04 Remediation Chain 5 (expanded item 3): the strengthened legacy
+    census — NO ``spec is None: continue`` escape for a wrapped legacy
+    tool.  Every non-cache-free, non-split legacy tool resolves to its
+    unique canonical OperationSpec; every Lightning mode resolves to its
+    expected canonical operation; every mutating legacy route classifies
+    ``refuse_under_hard_dirt``; every read route carries its intended
+    read-safe classification (``proceed`` / ``proceed_exception``)."""
     from workflowy_mcp import server
     from workflowy_mcp.coherence.admission import (
+        ADMISSION_CLASS_PROCEED,
+        ADMISSION_CLASS_PROCEED_EXCEPTION,
         ADMISSION_CLASS_REFUSE_HARD_DIRT,
         mutation_admission_class,
     )
     from workflowy_mcp.legacy_tool_mapping import LEGACY_TOOL_MAPPING
 
+    def _assert_intended_class(tool_name: str, spec) -> None:
+        runtime = mutation_admission_class(
+            spec.canonical_name, spec.side_effects, spec.cache_backed
+        )
+        if set(spec.side_effects) & MUTATING_EFFECTS:
+            assert runtime == ADMISSION_CLASS_REFUSE_HARD_DIRT, (
+                tool_name,
+                spec.canonical_name,
+                runtime,
+            )
+        else:
+            assert runtime in (ADMISSION_CLASS_PROCEED, ADMISSION_CLASS_PROCEED_EXCEPTION), (
+                tool_name,
+                spec.canonical_name,
+                runtime,
+            )
+
     checked = 0
     for entry in LEGACY_TOOL_MAPPING:
         tool_name = str(getattr(entry, "legacy_tool", ""))
-        if not tool_name:
+        if not tool_name or tool_name in server._LEGACY_CACHE_FREE_TOOLS:
             continue
         if tool_name == "lightning_rod":
-            # The split-by-mode legacy tool: each mutation MODE must classify.
-            for mode in ("ensure_beacons", "remove_beacon_tags", "mutate_node_tags"):
+            # The split-by-mode legacy tool: EVERY mode must resolve to its
+            # expected canonical operation and classify correctly.
+            for mode, expected in server._LEGACY_LIGHTNING_ROUTE_CANONICAL.items():
                 spec = server._legacy_admission_spec(tool_name, {"mode": mode})
                 assert spec is not None, mode
-                assert (
-                    mutation_admission_class(
-                        spec.canonical_name, spec.side_effects, spec.cache_backed
-                    )
-                    == ADMISSION_CLASS_REFUSE_HARD_DIRT
-                ), mode
+                assert spec.canonical_name == expected, (mode, spec.canonical_name)
+                _assert_intended_class(f"lightning_rod[{mode}]", spec)
                 checked += 1
             continue
+        # Non-cache-free, non-split: resolution is MANDATORY (no escape).
         spec = server._legacy_admission_spec(tool_name, {})
-        if spec is None:
-            continue  # read-safe or cache-free legacy tools
-        if set(spec.side_effects) & MUTATING_EFFECTS:
-            assert (
-                mutation_admission_class(
-                    spec.canonical_name, spec.side_effects, spec.cache_backed
-                )
-                == ADMISSION_CLASS_REFUSE_HARD_DIRT
-            ), tool_name
-            checked += 1
-    assert checked > 0
+        assert spec is not None, f"wrapped legacy tool unresolved: {tool_name}"
+        assert spec.canonical_name == server._legacy_canonical_operations()[tool_name]
+        _assert_intended_class(tool_name, spec)
+        checked += 1
+    # 26 wrapped non-split tools + 7 lightning modes.
+    assert checked == 26 + 7
+
+
+def test_every_wrapped_legacy_tool_resolves_to_its_unique_canonical():
+    """S04 Remediation Chain 5 (expanded item 3): the resolution census —
+    every non-cache-free, non-split legacy tool resolves to its unique
+    canonical OperationSpec derived from its single unqualified route."""
+    from workflowy_mcp import server
+    from workflowy_mcp.legacy_tool_mapping import LEGACY_TOOL_MAPPING
+
+    expected = {
+        "workflowy_edit_node": "node.edit",
+        "workflowy_add_tag": "tag.add",
+        "workflowy_remove_tag": "tag.remove",
+        "workflowy_rename_tag": "tag.rename",
+        "workflowy_read_node": "node.read",
+        "workflowy_delete_node": "node.delete",
+        "workflowy_complete_node": "node.complete",
+        "workflowy_uncomplete_node": "node.uncomplete",
+        "workflowy_move_node": "node.move",
+        "workflowy_export_node": "node.export",
+        "merge_slice_groups": "slice_group.merge.persist",
+        "workflowy_glimpse": "glimpse.run",
+        "list_anchors": "anchor.dock.list",
+        "create_anchor": "anchor.dock.create",
+        "update_anchor": "anchor.dock.update",
+        "add_to_anchor": "anchor.point.capture",
+        "workflowy_scry": "node.scry",
+        "workflowy_etch": "node.etch",
+        "workflowy_etch_async": "node.etch",
+        "read_text_snippet": "beacon.snippet",
+        "read_text_snippet_by_uuid": "beacon.snippet",
+        "read_text_snippet_by_symbol": "beacon.snippet",
+        "read_uuid_from_symbol": "beacon.resolve",
+        "read_uuid_from_anchor_point": "anchor.point.resolve",
+        "update_beacon_from_node": "beacon.sync_node",
+        "cartographer_refresh_async": "beacon.map.refresh",
+    }
+    mapped_names = {
+        str(getattr(entry, "legacy_tool", ""))
+        for entry in LEGACY_TOOL_MAPPING
+        if str(getattr(entry, "disposition", "")) == "mapped"
+    }
+    wrapped = mapped_names - set(server._LEGACY_CACHE_FREE_TOOLS)
+    assert set(expected) == wrapped
+    for tool_name, canonical in expected.items():
+        assert server._legacy_canonical_operations()[tool_name] == canonical
+        spec = server._legacy_admission_spec(tool_name, {})
+        assert spec is not None, tool_name
+        assert spec.canonical_name == canonical
+
+
+def test_every_lightning_mode_resolves_to_expected_canonical():
+    """S04 Remediation Chain 5 (expanded item 3): every Lightning mode
+    resolves to its expected canonical operation."""
+    from workflowy_mcp import server
+
+    expected = {
+        "gather": "lightning_rod.gather",
+        "render_tags": "lightning_rod.render_tags",
+        "render_search": "lightning_rod.render_search",
+        "render_symbols": "lightning_rod.render_symbols",
+        "ensure_beacons": "beacon.tags.ensure",
+        "remove_beacon_tags": "beacon.tags.remove",
+        "mutate_node_tags": "tag.batch",
+    }
+    assert dict(server._LEGACY_LIGHTNING_ROUTE_CANONICAL) == expected
+    for mode, canonical in expected.items():
+        spec = server._legacy_admission_spec("lightning_rod", {"mode": mode})
+        assert spec is not None, mode
+        assert spec.canonical_name == canonical
+
+
+def test_malformed_ordinary_mapping_row_fails_loudly(monkeypatch):
+    """S04 Remediation Chain 5 (expanded item 3): a future ordinary
+    (``disposition=\"mapped\"``) mapping row with zero, multiple, or
+    selector-qualified routes fails loudly — never a silent ``targets[0]``
+    pick."""
+    import pytest
+
+    from workflowy_mcp import server
+    from workflowy_mcp.legacy_tool_mapping import LegacyRoute, LegacyToolMapping
+
+    def _run_with(rows):
+        monkeypatch.setattr(
+            "workflowy_mcp.legacy_tool_mapping.LEGACY_TOOL_MAPPING", tuple(rows)
+        )
+        monkeypatch.setattr(server, "_LEGACY_CANONICAL_LOOKUP", None)
+        with pytest.raises(ValueError, match="exactly one unqualified route"):
+            server._legacy_canonical_operations()
+
+    # Zero routes.
+    _run_with([LegacyToolMapping(legacy_tool="rogue_zero", disposition="mapped", routes=())])
+    # Multiple routes.
+    _run_with(
+        [
+            LegacyToolMapping(
+                legacy_tool="rogue_multi",
+                disposition="mapped",
+                routes=(LegacyRoute("node.read"), LegacyRoute("node.scry")),
+            )
+        ]
+    )
+    # Selector-qualified route.
+    _run_with(
+        [
+            LegacyToolMapping(
+                legacy_tool="rogue_selector",
+                disposition="mapped",
+                routes=(LegacyRoute("node.read", "mode=x"),),
+            )
+        ]
+    )
 
 
 def test_carto_recheck_descriptions_are_current():

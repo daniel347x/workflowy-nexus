@@ -4254,11 +4254,16 @@ async def launch_carto_refresh_job(
                 from .coherence.errors import CoherenceBarrierActiveError
 
                 if isinstance(exc, CoherenceBarrierActiveError):
+                    # S04 Remediation Chain 5 (work-order item 1): persist
+                    # the standard refusal_extra() payload alongside the
+                    # typed code so system.job.status exposes the recovery
+                    # contract for this execution-side refusal too.
                     _persist_terminal_job(
                         job_file,
                         "failed",
                         f"coherence_barrier_active: {exc}",
                         error_kind="coherence_barrier_active",
+                        error_extra=exc.refusal_extra(),
                     )
                 else:
                     _persist_terminal_job(job_file, "failed", str(exc))

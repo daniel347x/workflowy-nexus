@@ -1238,28 +1238,42 @@ def _scan_carto_job_files(base_dir_str: str | None = None) -> list[dict[str, Any
             detached=detached_flag,
             liveness_view=liveness_view,
         )
-        results.append(
-            {
-                "job_id": jid,
-                "kind": job_type,
-                "status": status,
-                "mode": job.get("mode"),
-                "root_uuid": job.get("root_uuid"),
-                "detached": detached_flag,
-                "carto_job_file": str(job_path),
-                "log_file": job.get("logs_path"),
-                "created_at": job.get("created_at"),
-                "updated_at": job.get("updated_at"),
-                "progress": job.get("progress"),
-                "result_summary": job.get("result_summary"),
-                "error": error,
-                "pid": pid,
-                "cache_refresh_required": job.get("cache_refresh_required"),
-                "warnings": warnings_list,
-                "warning_count": warning_count,
-                "heartbeat": heartbeat,
-            }
-        )
+        row = {
+            "job_id": jid,
+            "kind": job_type,
+            "status": status,
+            "mode": job.get("mode"),
+            "root_uuid": job.get("root_uuid"),
+            "detached": detached_flag,
+            "carto_job_file": str(job_path),
+            "log_file": job.get("logs_path"),
+            "created_at": job.get("created_at"),
+            "updated_at": job.get("updated_at"),
+            "progress": job.get("progress"),
+            "result_summary": job.get("result_summary"),
+            "error": error,
+            "pid": pid,
+            "cache_refresh_required": job.get("cache_refresh_required"),
+            "warnings": warnings_list,
+            "warning_count": warning_count,
+            "heartbeat": heartbeat,
+        }
+        # S04 Remediation Chain 5 (work-order item 1): forward the typed
+        # refusal contract so system.job.status can machine-read it.  The
+        # execution-side refusal paths (prepared task, detached worker,
+        # in-process bulk runner) persist error_kind="coherence_barrier_active"
+        # plus the standard refusal_extra() payload in the job JSON; the scan
+        # historically dropped both, so the status view could not expose them.
+        # Normalized: forwarded verbatim only when present and well-typed — a
+        # clean job carries neither key, so clean job-status shapes are
+        # byte-identical to before.
+        error_kind = job.get("error_kind")
+        if isinstance(error_kind, str) and error_kind:
+            row["error_kind"] = error_kind
+        error_extra = job.get("error_extra")
+        if isinstance(error_extra, dict):
+            row["error_extra"] = error_extra
+        results.append(row)
 
     return results
 
@@ -9085,17 +9099,40 @@ _LEGACY_CANONICAL_LOOKUP: dict[str, str] | None = None
 
 
 def _legacy_canonical_operations() -> dict[str, str]:
-    """legacy tool name -> consolidated canonical operation (lazy, cached)."""
+    """legacy tool name -> consolidated canonical operation (lazy, cached).
+
+    Derived from ``LegacyToolMapping.routes``.  An ordinary
+    ``disposition=\"mapped\"`` row must carry EXACTLY ONE unqualified
+    route — its ``target`` is the canonical operation.  Split-by-mode
+    rows (the legacy ``lightning_rod`` tool) are skipped here and
+    resolve mode-aware through :data:`_LEGACY_LIGHTNING_ROUTE_CANONICAL`
+    instead.  A malformed ordinary row (zero, multiple, or
+    selector-qualified routes) raises loudly — never a silent
+    ``targets[0]`` pick (S04 Remediation Chain 5, expanded item 3).
+    """
 
     global _LEGACY_CANONICAL_LOOKUP
     if _LEGACY_CANONICAL_LOOKUP is None:
         from .legacy_tool_mapping import LEGACY_TOOL_MAPPING
 
-        _LEGACY_CANONICAL_LOOKUP = {
-            str(getattr(entry, "legacy_tool", "")): str(getattr(entry, "canonical", ""))
-            for entry in LEGACY_TOOL_MAPPING
-            if getattr(entry, "canonical", None)
-        }
+        lookup: dict[str, str] = {}
+        for entry in LEGACY_TOOL_MAPPING:
+            name = str(getattr(entry, "legacy_tool", ""))
+            if not name:
+                continue
+            if str(getattr(entry, "disposition", "")) != "mapped":
+                # Split-by-mode rows resolve mode-aware elsewhere.
+                continue
+            routes = tuple(getattr(entry, "routes", ()) or ())
+            if len(routes) != 1 or getattr(routes[0], "selector", None):
+                raise ValueError(
+                    "Ordinary legacy tool mapping row must carry exactly one "
+                    "unqualified route to derive its canonical operation: "
+                    f"{name!r} (disposition={getattr(entry, 'disposition', None)!r}, "
+                    f"routes={routes!r})"
+                )
+            lookup[name] = str(getattr(routes[0], "target", ""))
+        _LEGACY_CANONICAL_LOOKUP = lookup
     return _LEGACY_CANONICAL_LOOKUP
 
 
@@ -9112,7 +9149,14 @@ _LEGACY_LIGHTNING_ROUTE_CANONICAL = {
 
 def _legacy_admission_spec(tool_name: str, call_kwargs: dict) -> Any:
     """Resolve the consolidated OperationSpec a legacy CALL routes to
-    (mode-aware for the split-by-mode legacy lightning_rod tool)."""
+    (mode-aware for the split-by-mode legacy lightning_rod tool).
+
+    S04 Remediation Chain 5 (expanded item 3): the lookup is derived from
+    ``LegacyToolMapping.routes`` (repaired — it previously read a
+    nonexistent ``canonical`` attribute and was therefore EMPTY, leaving
+    the wrapper's gate/advisory branches dead for every non-Lightning
+    legacy tool).  ``None`` is now returned only for an unknown tool
+    name or an unmapped lightning_rod mode."""
 
     if tool_name == "lightning_rod":
         canonical = _LEGACY_LIGHTNING_ROUTE_CANONICAL.get(
@@ -9141,7 +9185,7 @@ def _legacy_admission_spec(tool_name: str, call_kwargs: dict) -> Any:
 #   id=coherence@legacy-tool-boundary-wrapper,
 #   slice_labels=nexus--mcp-api,nexus--architecture,ra-coherence,ra-workflowy-cache,core-v1-keep,
 #   kind=ast,
-#   comment=S03-CR-03 legacy-profile boundary migration: the selectable 'legacy' MCP profile is a first-class migrated surface — every cache-backed legacy tool is wrapped in ONE journal-adoption cache_operation_boundary at FastMCP registration (never a boundaryless loud failure, never a fail-soft cache-less render); cache-free legacy tools (system.* and slice-group CRUD equivalents per LEGACY_TOOL_MAPPING) keep zero-coherence-work contracts. Profile-inactive behavior is the unchanged identity decorator. S04: the same shared hard-stop admission gate and read advisory apply here too (resolved mode-aware through LEGACY_TOOL_MAPPING), with the legacy typed failure shape for refusals.,
+#   comment=S03-CR-03 legacy-profile boundary migration: the selectable 'legacy' MCP profile is a first-class migrated surface — every cache-backed legacy tool is wrapped in ONE journal-adoption cache_operation_boundary at FastMCP registration (never a boundaryless loud failure, never a fail-soft cache-less render); cache-free legacy tools (system.* and slice-group CRUD equivalents per LEGACY_TOOL_MAPPING) keep zero-coherence-work contracts. Profile-inactive behavior is the unchanged identity decorator. S04: the same shared hard-stop admission gate and read advisory apply here too (resolved mode-aware through LEGACY_TOOL_MAPPING), with the legacy typed failure shape for refusals. S04 Remediation Chain 5 (expanded item 3): the canonical lookup is repaired (derived from LegacyToolMapping.routes — the gate is now LIVE for every legacy mutation tool) and the read advisory is shaped INSIDE the boundary while the captured status is live, with the glimpse/lightning_rod family skip (internal render seams own provenance).,
 # ]
 def _wrap_legacy_cache_operation_boundary(func: Any, tool_name: str) -> Any:
     """Wrap one cache-backed legacy tool in the S03 §7.1 operation boundary.
@@ -9187,17 +9231,34 @@ def _wrap_legacy_cache_operation_boundary(func: Any, tool_name: str) -> Any:
                 result = func(*args, **kwargs)
                 if inspect.isawaitable(result):
                     result = await result
+                if (
+                    spec is not None
+                    and spec.cache_backed
+                    # S04 Remediation Chain 5 (work-order item 3): mirror the
+                    # consolidated render-family rule (the dispatch finalizer's
+                    # `spec.family in ("glimpse", "lightning_rod") -> skip`): the
+                    # internal render seams own advisory shaping for the render
+                    # families, with EXPLICIT provenance (cache_sourced) — the
+                    # outer wrapper must not guess provenance.  A blanket
+                    # application here re-advised cache-free browser captures (a
+                    # legacy workflowy_glimpse(render_spec="modal") read over a
+                    # dom_captured_tree) with a FALSE cache-staleness warning.
+                    # Non-render legacy cache reads keep this wrapper's advisory.
+                    and spec.family not in ("glimpse", "lightning_rod")
+                    and not (
+                        set(spec.side_effects)
+                        - {"pure_read", "render", "modal_push", "artifact_write"}
+                    )
+                ):
+                    # S04 §7.5 (Remediation Chain 5, expanded item 3): the
+                    # advisory reflects the operation's CAPTURED boundary
+                    # status, so it must be shaped while that capture is
+                    # still live — INSIDE the boundary.  (Previously applied
+                    # after the `async with` exited, when the ContextVar was
+                    # already reset and the application no-op'd.)
+                    result = apply_coherence_read_advisory(result)
         except CoherenceBarrierActiveError as exc:
             return _legacy_coherence_refusal(exc)
-        if (
-            spec is not None
-            and spec.cache_backed
-            and not (
-                set(spec.side_effects)
-                - {"pure_read", "render", "modal_push", "artifact_write"}
-            )
-        ):
-            result = apply_coherence_read_advisory(result)
         return result
 
     return _inner
@@ -11555,9 +11616,28 @@ async def _start_carto_bulk_visible_apply_job(
                     )
                     finalized = True
                 else:
+                    # S04 Remediation Chain 5 (work-order item 1): a coherence
+                    # hard-stop refusal from the runner's internal recheck
+                    # persists the TYPED universal contract (the same shape
+                    # the prepared task and detached worker persist) —
+                    # error_kind="coherence_barrier_active" plus the standard
+                    # refusal_extra() payload — while retaining the human
+                    # error text and the closed terminal status vocabulary.
+                    # Zero mutation occurred (the recheck fired before the
+                    # bulk operation).  Lazy import, consistent with the
+                    # runner's other coherence imports.
+                    from .coherence.errors import CoherenceBarrierActiveError
+
                     fresh = _read_carto_job_payload(str(job_file)) or payload
                     fresh["status"] = "failed"
-                    fresh["error"] = str(exc)
+                    if isinstance(exc, CoherenceBarrierActiveError):
+                        # The uniform typed diagnostics shape (identical to
+                        # the prepared task's and detached worker's).
+                        fresh["error"] = f"coherence_barrier_active: {exc}"
+                        fresh["error_kind"] = "coherence_barrier_active"
+                        fresh["error_extra"] = exc.refusal_extra()
+                    else:
+                        fresh["error"] = str(exc)
                     fresh["updated_at"] = datetime.utcnow().isoformat()
                     _write_carto_job_payload(str(job_file), fresh)
             finally:
@@ -14971,7 +15051,12 @@ def render_stage2_filter_sort(
     # the in-memory preview either way.
     if output_file is not None and as_markdown and isinstance(preview_markdown, str):
         try:
-            with open(output_file, "w", encoding="utf-8") as f:
+            # S04 Remediation Chain 5 (work-order item 4): exact-byte write
+            # (newline="" suppresses Windows CRLF translation) so the file
+            # holds the EXACT composed bytes and bytes_written equals
+            # len(Path(output_file).read_bytes()) on every platform — the
+            # _render_lens_empty_result precedent (Remediation Chain 4).
+            with open(output_file, "w", encoding="utf-8", newline="") as f:
                 # One composer string, three surfaces: write the exact bytes
                 # returned to the agent and painted in the modal. Do not append
                 # a file-only newline that would break byte identity.
@@ -15968,10 +16053,14 @@ async def _lightning_rod_render_symbols(
             and isinstance(result.get("preview_markdown"), str):
         _md_out = result["preview_markdown"]
         try:
-            with open(output_file, "w", encoding="utf-8") as f:
-                f.write(_md_out)
-                if not _md_out.endswith("\n"):
-                    f.write("\n")
+            # S04 Remediation Chain 5 (work-order item 4): build the final
+            # string ONCE (including the conditional trailing-newline append),
+            # write those EXACT bytes (newline="" suppresses Windows CRLF
+            # translation), and report the actual artifact size —
+            # bytes_written == len(Path(output_file).read_bytes()).
+            _md_final = _md_out if _md_out.endswith("\n") else _md_out + "\n"
+            with open(output_file, "w", encoding="utf-8", newline="") as f:
+                f.write(_md_final)
         except Exception as e:  # noqa: BLE001
             return {"success": False, "error": f"Failed to write output_file: {e}"}
         written: dict[str, Any] = {
@@ -15979,7 +16068,7 @@ async def _lightning_rod_render_symbols(
             "node_count": result.get("node_count", 0),
             "depth": result.get("depth", 0),
             "output_file": output_file,
-            "bytes_written": len(_md_out.encode("utf-8")),
+            "bytes_written": len(_md_final.encode("utf-8")),
         }
         written.update(source_meta)
         if result.get("since_applied") is not None:
@@ -20219,7 +20308,20 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
                 }]
                 if _dr_id else []
             )
-            await _reply({
+            # S04 Remediation Chain 5 (work-order item 2): the ONE advisory
+            # authority shapes the slice-derived gather too — provenance
+            # follows the SOURCE (cache_sourced=was_slice): a slice-derived
+            # Scoped gather is cache-derived (warning framing + structured
+            # advisory); a genuinely DOM-frozen gather is cache-free and
+            # stays byte-identical/unadvised.  No warning literal copied;
+            # no second hard-stop decision (the captured boundary status).
+            from .coherence.read_advisory import (
+                apply_coherence_advisory_to_text,
+                apply_coherence_read_advisory,
+            )
+
+            outline = apply_coherence_advisory_to_text(outline, cache_sourced=was_slice)
+            await _reply(apply_coherence_read_advisory({
                 "success": True,
                 "markdown": outline,
                 "render_scope": _gather_scope,
@@ -20232,7 +20334,7 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
                 # was_slice drives the client's 'you collapsed the slice into an
                 # ephemeral view' yellow bar; threaded through EVERY reply shape.
                 "was_slice": was_slice,
-            })
+            }, cache_sourced=was_slice))
             return
 
         # Filter the (possibly re-rooted) domain with the SAME singular
@@ -20305,9 +20407,18 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
                 "focus": None,
                 "selection": selection_echo,
             }
-            await _reply({
+            # S04 Remediation Chain 5 (work-order item 2): the slice-
+            # derived empty match is shaped by the ONE advisory authority too
+            # (warning framing + structured advisory; cache_sourced=was_slice
+            # keeps a genuinely DOM-frozen empty match byte-identical).
+            from .coherence.read_advisory import (
+                apply_coherence_advisory_to_text,
+                apply_coherence_read_advisory,
+            )
+
+            await _reply(apply_coherence_read_advisory({
                 "success": True,
-                "markdown": "",
+                "markdown": apply_coherence_advisory_to_text("", cache_sourced=was_slice),
                 "render_scope": _empty_scope,
                 "filtered_forest": [],
                 "rows": [],
@@ -20318,7 +20429,7 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
                 # the durable slice into an ephemeral empty view, so the yellow
                 # bar must still fire -- thread was_slice on the empty path too.
                 "was_slice": was_slice,
-            })
+            }, cache_sourced=was_slice))
             return
 
         # focus=None: the `focus` row triple was FULLY CONSUMED by the domain
@@ -20359,7 +20470,7 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
             rows = []
 
         _md = result.get("preview_markdown")
-        await _reply({
+        _final_reply = {
             "success": True,
             "markdown": _md if isinstance(_md, str) else "",
             "preview_tree": result.get("preview_tree"),
@@ -20377,7 +20488,17 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
             # was_slice -> the client paints the 'collapsed the slice into an
             # ephemeral frozen view; re-apply to curate-and-refresh' yellow bar.
             "was_slice": was_slice,
-        })
+        }
+        # S04 Remediation Chain 5 (work-order item 2): preserve the structured
+        # advisory the dispatch computed (the ONE authority, already applied
+        # inside _glimpse_dispatch_dom_capture under cache_sourced=was_slice)
+        # through the final WS reply — the nonempty slice-derived branch kept
+        # the warning text but historically DROPPED the structured field.
+        # Forwarded verbatim only when present, so DOM-frozen and clean
+        # replies keep their exact pre-existing shape.
+        if "coherence_advisory" in result:
+            _final_reply["coherence_advisory"] = result["coherence_advisory"]
+        await _reply(_final_reply)
     except Exception as e:  # noqa: BLE001
         import traceback as _tb
         _etype = type(e).__name__
@@ -20728,7 +20849,11 @@ async def _glimpse_dispatch_dom_capture(
     # ---- Optional single compact .md disk write (markdown mode only) -------
     if output_file is not None and as_markdown and isinstance(preview_markdown, str):
         try:
-            with open(output_file, "w", encoding="utf-8") as f:
+            # S04 Remediation Chain 5 (work-order item 4): exact-byte write
+            # (newline="" suppresses Windows CRLF translation) so the file
+            # holds the EXACT composed bytes and bytes_written equals
+            # len(Path(output_file).read_bytes()) on every platform.
+            with open(output_file, "w", encoding="utf-8", newline="") as f:
                 # One composer string, three surfaces: write the exact bytes
                 # returned to the agent and painted in the modal. Do not append
                 # a file-only newline that would break byte identity.

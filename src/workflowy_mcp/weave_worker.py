@@ -588,6 +588,11 @@ async def main():
                 failed["status"] = "failed"
                 failed["error"] = f"coherence_barrier_active: {barrier_exc}"
                 failed["error_kind"] = "coherence_barrier_active"
+                # S04 Remediation Chain 5 (work-order item 1): persist the
+                # standard refusal_extra() payload alongside the typed code
+                # so system.job.status exposes the recovery contract for
+                # this execution-side refusal too.
+                failed["error_extra"] = barrier_exc.refusal_extra()
                 failed["updated_at"] = datetime.utcnow().isoformat()
                 _merge_write_carto_job_status(args.carto_job_file, failed)
                 finalize_claim(

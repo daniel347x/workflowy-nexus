@@ -8579,17 +8579,24 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                     headings_only=headings_only,
                                 )
 
-                            with open(output_file, "w", encoding="utf-8") as f:
-                                f.write(preview_md)
-                                if preview_md and not preview_md.endswith("\n"):
-                                    f.write("\n")
+                            # S04 Remediation Chain 5 (work-order item 4):
+                            # build the final string ONCE (including the
+                            # conditional trailing-newline append), write those
+                            # EXACT bytes (newline="" suppresses Windows CRLF
+                            # translation), and report the actual artifact size
+                            # — bytes_written == len(Path(output_file).read_bytes()).
+                            _md_final = preview_md
+                            if preview_md and not preview_md.endswith("\n"):
+                                _md_final = preview_md + "\n"
+                            with open(output_file, "w", encoding="utf-8", newline="") as f:
+                                f.write(_md_final)
                             return {
                                 "success": True,
                                 "_source": response.get("_source"),
                                 "node_count": response.get("node_count"),
                                 "depth": response.get("depth"),
                                 "output_file": output_file,
-                                "bytes_written": len(preview_md.encode("utf-8")) if isinstance(preview_md, str) else 0,
+                                "bytes_written": len(_md_final.encode("utf-8")) if isinstance(preview_md, str) else 0,
                             }
 
                         return await self._write_glimpse_as_terrain(node_id, response, output_file)
