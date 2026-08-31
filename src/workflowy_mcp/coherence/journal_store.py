@@ -429,7 +429,7 @@ def inspect_active_journal_tail(
 #   id=coherence@journal-retirement,
 #   slice_labels=nexus--architecture,ra-coherence,ra-coherence-journal,carto-governance,core-v1-keep,
 #   kind=ast,
-#   comment=S04 physical journal retirement (§10.7): under the coherence mutex read the CURRENT durable floor and capture exact below-floor record paths; delete outside the mutex, exact-path/sequence re-checked against the captured floor (the floor never moves backward; adopters hold the mutex while copying; a Windows sharing failure merely leaves retryable residue). Cleanup failure warns, never hard-dirties — the published epoch is already coherent. Retires residue from checkpoint, full-refresh, and compat-patch cuts alike (A5). S05 Remediation A2: physical retirement is DEFERRED for incorporated records whose transaction IDs a sent/verified mutation lease still references (staged, non-nested admission-mutex reference collection AFTER the coherence-mutex floor capture; defer-all fail-closed on an unclassifiable lease artifact) — exact dead-owner journal proof remains recoverable until the lease reaches journaled or disappears, then ordinary maintenance retires the residue.,
+#   comment=S04 physical journal retirement (§10.7): under the coherence mutex read the CURRENT durable floor and capture exact below-floor record paths; delete outside the mutex, exact-path/sequence re-checked against the captured floor (the floor never moves backward; adopters hold the mutex while copying; a Windows sharing failure merely leaves retryable residue). Cleanup failure warns, never hard-dirties — the published epoch is already coherent. Retires residue from checkpoint, full-refresh, and compat-patch cuts alike (A5). S05 Remediation A2: physical retirement is DEFERRED for incorporated records whose transaction IDs a sent/verified mutation lease still references (staged, non-nested admission-mutex reference collection AFTER the coherence-mutex floor capture; defer-all fail-closed on an unclassifiable lease artifact) — exact dead-owner journal proof remains recoverable until the lease reaches journaled or disappears, then ordinary maintenance retires the residue. Remediation Round 2 (F1): the staged admission-mutex reference collection is NON-BLOCKING (timeout_seconds=0) — a busy mutex defers the whole warning-only pass to the next run rather than stalling the async checkpoint/refresh callers' event loop.,
 # ]
 def retire_incorporated_journal_records(
     paths: CoherencePaths,
@@ -462,6 +462,14 @@ def retire_incorporated_journal_records(
     pass with a warning (warning-only cleanup semantics preserved).  Once
     every referencing lease reaches ``journaled`` or disappears, ordinary
     maintenance retires the residue on a later pass.
+
+    Round 2 (F1): the staged admission-mutex attempt is NON-BLOCKING (one
+    try, zero wait) — the async checkpoint/refresh callers must never
+    stall the MCP event loop behind a busy mutex (up to the 10-second
+    ceiling).  A busy mutex defers the whole pass to the next run through
+    the same ``referenced is None`` defer channel as an unclassifiable
+    artifact; exact-proof preservation is never weakened (unknown
+    references retire nothing).
 
     Crash after manifest publication but before retirement is harmless;
     crash before manifest publication retires nothing.  Cleanup failure
@@ -507,8 +515,11 @@ def retire_incorporated_journal_records(
             warnings.append(reference_warning)
         if referenced is None:
             # Fail closed: an unclassifiable lease may reference any
-            # transaction — defer the whole pass (the artifact already
-            # hard-stops the machine through §9.4 clause 3).
+            # transaction — OR (Round 2 F1) admission.mutex was busy and
+            # the references are unknown; either way the whole pass defers
+            # (warning-only; an unclassifiable artifact already hard-stops
+            # the machine through §9.4 clause 3, and the next pass retries
+            # a busy mutex).
             return retired, warnings
     for path in eligible:
         sequence = parse_journal_record_filename(path.name)

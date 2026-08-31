@@ -19,6 +19,8 @@ disappears, ordinary maintenance retires the residue.
 
 from __future__ import annotations
 
+import asyncio
+import time
 from contextlib import contextmanager
 
 from coherence_harness import (
@@ -30,12 +32,14 @@ from coherence_harness import (
 )
 from mutation_lease_harness import (
     ACCOUNT_A,
+    admission_lock_holder,
     append_tx,
     async_test,
     build_region_child_set,
     cache_of,
     dead_identity,
     effects_create,
+    finish_lock_holder,
     kill_owner,
     live_identity,
     live_subprocess_owner,
@@ -328,3 +332,82 @@ async def test_retirement_defers_all_when_lease_artifact_unclassifiable(tmp_path
     assert retired == 0
     assert any("deferred" in warning for warning in warnings)
     assert _record_path(env, record.sequence).exists()
+
+
+def test_retirement_defers_nonblocking_when_admission_mutex_held(tmp_path):
+    """F1 (S05 Remediation Chain 1, Round 2): a REAL child process parks
+    inside admission.mutex; the async checkpoint/refresh retirement path
+    must NOT block the MCP event loop.  The reference collection attempts
+    the mutex non-blockingly and defers the whole warning-only pass to the
+    next run; once the mutex frees, the same pass retries — exact-proof
+    preservation intact."""
+    env = make_lease_env(tmp_path, ACCOUNT_A)
+    lease = make_lease(env, regions=_regions("file"), phase="verified", owner=live_identity())
+    record, _manifest = append_tx(
+        env, lease.transaction_id, effects_create(node("committed"))
+    )
+    record_path = _record_path(env, record.sequence)
+    paths = gov.governance_paths(env.jobs_root)
+    process, _ready, release = admission_lock_holder(paths.admission_mutex, tmp_path)
+
+    async def scenario() -> int:
+        ticks = 0
+        stop = asyncio.Event()
+
+        async def ticker() -> None:
+            nonlocal ticks
+            while not stop.is_set():
+                ticks += 1
+                await asyncio.sleep(0.01)
+
+        ticker_task = asyncio.create_task(ticker())
+        await asyncio.sleep(0.12)  # ~10 ticks: the loop is demonstrably alive
+        # The REAL async checkpoint retirement path with the mutex held:
+        # its finish retirement defers instead of stalling the event loop.
+        result = await _publish_checkpoint(env)
+        assert result.status == "published", result.warnings
+        assert any("admission.mutex busy" in warning for warning in result.warnings)
+        assert ticks >= 5
+        manifest = read_manifest(env.paths, required=True)
+        assert record.sequence < manifest.journal_floor_seq  # incorporated
+        assert record_path.exists()  # deferred, never retired
+
+        # The exact inline call shape used from the async bodies at
+        # checkpoint.py:286/559 and refresh_authority.py:764/1021 — with
+        # the mutex STILL held by the child process.
+        before = time.monotonic()
+        retired, warnings = retire_incorporated_journal_records(env.paths)
+        elapsed = time.monotonic() - before
+        ticks_at_call = ticks
+        await asyncio.sleep(0.05)
+        assert ticks > ticks_at_call  # the event loop kept advancing
+        assert elapsed < 5.0  # pre-fix: the ~10 s synchronous ceiling stall
+        assert retired == 0
+        assert any("admission.mutex busy" in warning for warning in warnings)
+        assert not any("failed" in warning for warning in warnings)
+        assert record_path.exists()
+        stop.set()
+        await ticker_task
+        return ticks
+
+    try:
+        assert asyncio.run(scenario()) >= 5
+        # Mutex freed: the deferred pass retries — the live reference
+        # preserves the exact proof (retires nothing), and once the lease
+        # disappears the same pass completes ordinary retirement.
+        finish_lock_holder(process, release)
+        retired, warnings = retire_incorporated_journal_records(env.paths)
+        assert warnings == []
+        assert retired == 0
+        assert record_path.exists()
+        mlg.mutation_lease_path_for(lease.lease_id, env.jobs_root).unlink()
+        retired, warnings = retire_incorporated_journal_records(env.paths)
+        assert warnings == []
+        assert retired == 1
+        assert not record_path.exists()
+    finally:
+        if process.poll() is None:
+            finish_lock_holder(process, release)
+        else:
+            out, err = process.communicate()
+            assert process.returncode == 0, f"{out}\n{err}"

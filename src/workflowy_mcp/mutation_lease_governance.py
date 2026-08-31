@@ -1240,8 +1240,18 @@ def clear_covered_barrier_required_tokens(
 #   id=carto-governance@mutation-proof-references,
 #   slice_labels=carto-governance,ra-carto-jobs,ra-coherence,core-v1-keep,
 #   kind=ast,
-#   comment=S05 Remediation A2 narrow read-only reference collector (the retirement twin of the H1 barrier inspector): the exact transaction IDs referenced by sent/verified mutation leases of one account, gathered under admission.mutex as a STAGED — never coherence-nested — read so S04 journal retirement can defer incorporated records whose exact proof a later dead-owner sweep may still require; an unclassifiable lease artifact fails closed (defer-all + warning) because an unreadable lease may reference any transaction; journaled/released/removed leases never block retirement.,
+#   comment=S05 Remediation A2 narrow read-only reference collector (the retirement twin of the H1 barrier inspector): the exact transaction IDs referenced by sent/verified mutation leases of one account, gathered under admission.mutex as a STAGED — never coherence-nested — read so S04 journal retirement can defer incorporated records whose exact proof a later dead-owner sweep may still require; an unclassifiable lease artifact fails closed (defer-all + warning) because an unreadable lease may reference any transaction; journaled/released/removed leases never block retirement. Remediation Round 2 (F1): the admission.mutex attempt is NON-BLOCKING (timeout_seconds=0) because the callers are ASYNC checkpoint/refresh retirement paths — a busy mutex defers the whole warning-only pass to the next run instead of stalling the MCP event loop (the same defer-all channel as unclassifiable, with a distinct diagnostic).,
 # ]
+# F1 (S05 Remediation Chain 1, Round 2): the reference collection runs from
+# ASYNC checkpoint/refresh retirement paths (checkpoint rotation start/finish
+# and refresh post-publish / compat-patch), where a synchronous admission.mutex
+# wait would block the MCP event loop for the whole 10-second ceiling.  Journal
+# retirement is optional, warning-only background cleanup, so the collection
+# attempts the mutex NON-BLOCKINGLY (one try, zero wait) and defers the pass
+# to the next run when busy.
+_REFERENCE_COLLECTION_MUTEX_TIMEOUT_SECONDS = 0.0
+
+
 def sent_verified_transaction_references(
     jobs_root: str | os.PathLike[str] | None,
     account_scope_id: str,
@@ -1258,6 +1268,16 @@ def sent_verified_transaction_references(
     proof: ``acquired`` never sent, and ``journaled`` carries its own
     durable sequence evidence (watermark-covered without the record).
 
+    F1 (S05 Remediation Chain 1, Round 2): the mutex attempt is
+    NON-BLOCKING (``timeout_seconds=0`` — a single try).  The callers are
+    async checkpoint/refresh retirement paths, and a busy
+    ``admission.mutex`` must never synchronously stall the MCP event loop
+    (up to the 10-second ceiling).  Because journal retirement is
+    optional, warning-only background cleanup, a busy mutex returns
+    ``(None, warning)`` and the whole retirement pass defers to the next
+    run — the same defer-all channel as an unclassifiable artifact, with
+    a distinct diagnostic.
+
     Returns ``(refs, None)`` normally; an unclassifiable lease artifact
     fails closed as ``(None, warning)`` — an unreadable lease may
     reference any transaction, so the whole retirement pass defers
@@ -1269,19 +1289,32 @@ def sent_verified_transaction_references(
     if not paths.mutation_leases_dir.exists():
         return frozenset(), None
     referenced: set[str] = set()
-    with gov.os_lock(paths.admission_mutex):
-        for artifact_path in sorted(paths.mutation_leases_dir.glob("*.lease.json")):
-            try:
-                lease = read_mutation_lease_set(artifact_path)
-            except Exception as exc:  # noqa: BLE001 — fail closed (defer-all)
-                return None, (
-                    f"journal retirement deferred: mutation lease unreadable at "
-                    f"'{artifact_path}': {exc}"
-                )
-            if lease.account_scope_id != account_scope_id:
-                continue
-            if lease.phase in ("sent", "verified"):
-                referenced.add(lease.transaction_id)
+    try:
+        with gov.os_lock(
+            paths.admission_mutex,
+            timeout_seconds=_REFERENCE_COLLECTION_MUTEX_TIMEOUT_SECONDS,
+        ):
+            for artifact_path in sorted(paths.mutation_leases_dir.glob("*.lease.json")):
+                try:
+                    lease = read_mutation_lease_set(artifact_path)
+                except Exception as exc:  # noqa: BLE001 — fail closed (defer-all)
+                    return None, (
+                        f"journal retirement deferred: mutation lease unreadable at "
+                        f"'{artifact_path}': {exc}"
+                    )
+                if lease.account_scope_id != account_scope_id:
+                    continue
+                if lease.phase in ("sent", "verified"):
+                    referenced.add(lease.transaction_id)
+    except gov.AdmissionBusyTimeoutError:
+        # Round-2 F1: busy — defer the whole warning-only pass to the next
+        # run rather than stalling the caller's event loop.  Fail-closed in
+        # effect (references unknown => nothing may be retired), exactly
+        # like an unclassifiable artifact, with a distinct diagnostic.
+        return None, (
+            "journal retirement deferred: admission.mutex busy; "
+            f"reference collection deferred to the next pass: '{paths.admission_mutex}'"
+        )
     return frozenset(referenced), None
 
 
