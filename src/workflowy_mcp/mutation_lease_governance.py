@@ -2347,7 +2347,7 @@ def _release_mutation_lease_locked_outcome(
 #   id=carto-governance@mutation-lease-release,
 #   slice_labels=carto-governance,ra-carto-jobs,ra-coherence,core-v1-keep,
 #   kind=ast,
-#   comment=S05 live-owner mutation-lease release authority: four closed dispositions (journaled / nothing_sent / conclusively_not_committed / hard_barrier_established) with phase/evidence preconditions enforced under admission.mutex — a plain sent/verified release is forbidden; exact-token bounded retry mirrors the audited Q3 release with one persistent process-local cleanup supervisor per obligation; token mismatch preserves the replacement and reports non-release without deleting it. Remediation Chain 3 (Item B): hard_barrier_established barrier-generation evidence is now generation-MONOTONIC — the counter is preserved across clears and the S02 epoch publisher is the only clearing authority, so hard_generation >= G is valid evidence whether G remains active (uncertainty represented) OR was conclusively cleared by a covering full refresh (uncertainty healed); a queued release obligation therefore survives an authoritative covering refresh instead of failing before the artifact is ever inspected, while a generation that was never reached (or an unrelated non-covering event) can never authorize deletion.,
+#   comment=S05 live-owner mutation-lease release authority: four closed dispositions (journaled / nothing_sent / conclusively_not_committed / hard_barrier_established) with phase/evidence preconditions enforced under admission.mutex — a plain sent/verified release is forbidden; exact-token bounded retry mirrors the audited Q3 release with one persistent process-local cleanup supervisor per obligation; token mismatch preserves the replacement and reports non-release without deleting it. Remediation Chain 3 (Item B): hard_barrier_established barrier-generation evidence is now generation-MONOTONIC — the counter is preserved across clears and the S02 epoch publisher is the only clearing authority, so hard_generation >= G is valid evidence whether G remains active (uncertainty represented) OR was conclusively cleared by a covering full refresh (uncertainty healed); a queued release obligation therefore survives an authoritative covering refresh instead of failing before the artifact is ever inspected, while a generation that was never reached (or an unrelated non-covering event) can never authorize deletion. Remediation Chain 4 (Item B — whole-body supervision): the exact cleanup-obligation handoff is established BEFORE the awaited hard_stop_state/barrier-generation evidence precheck, so cancellation, CoherenceLockError, or an equivalent infrastructure failure anywhere in the asynchronous body leaves either a released artifact or a retained artifact with exactly ONE supervised release obligation; caller-contract errors (unknown disposition, unmet phase/evidence preconditions) still fail loudly and are never queued.,
 # ]
 async def release_mutation_lease_set_async(
     handle: MutationLeaseHandle,
@@ -2386,6 +2386,42 @@ async def release_mutation_lease_set_async(
     release_started = monotonic_fn()
     try:
         root = gov.get_jobs_root(jobs_root)
+        paths = governance_paths(root)
+        key = f"mutation-lease-release:{handle.lease_id}"
+        artifact_paths = [handle.artifact_path]
+
+        def _queue() -> None:
+            if queue_on_failure:
+                gov._schedule_cleanup_obligation(
+                    key,
+                    {
+                        "key": key,
+                        "kind": "mutation_lease_release",
+                        "jobs_root": str(root),
+                        "handle": {
+                            "lease_id": handle.lease_id,
+                            "transaction_id": handle.transaction_id,
+                            "account_scope_id": handle.account_scope_id,
+                            "regions": [region.to_dict() for region in handle.regions],
+                            "hold_mode": handle.hold_mode,
+                            "artifact_path": handle.artifact_path,
+                        },
+                        "disposition": disposition,
+                        "barrier_generation": barrier_generation,
+                        "mutex_wait_seconds": float(mutex_wait_seconds),
+                        "artifact_paths": list(artifact_paths),
+                    },
+                )
+
+        # Item B (S05 Remediation Chain 4): the exact cleanup-obligation
+        # handoff is established HERE — before any awaited barrier-evidence
+        # operation — and covers the whole asynchronous body: cancellation,
+        # CoherenceLockError, or an equivalent infrastructure failure during
+        # the hard_stop_state precheck (or any later step) leaves either a
+        # released artifact or a retained artifact with exactly ONE
+        # supervised release obligation.  Caller-contract errors (the
+        # unknown disposition above; unmet phase/evidence preconditions
+        # below) continue to fail loudly and are NEVER queued.
         barrier_evidence_ok = False
         if disposition == "hard_barrier_established" and barrier_generation is not None:
             status = await hard_stop_state(
@@ -2417,33 +2453,6 @@ async def release_mutation_lease_set_async(
                     f"nor conclusively cleared by a covering refresh (current "
                     f"barrier generation counter {status.hard_generation})"
                 )
-        paths = governance_paths(root)
-        key = f"mutation-lease-release:{handle.lease_id}"
-        artifact_paths = [handle.artifact_path]
-
-        def _queue() -> None:
-            if queue_on_failure:
-                gov._schedule_cleanup_obligation(
-                    key,
-                    {
-                        "key": key,
-                        "kind": "mutation_lease_release",
-                        "jobs_root": str(root),
-                        "handle": {
-                            "lease_id": handle.lease_id,
-                            "transaction_id": handle.transaction_id,
-                            "account_scope_id": handle.account_scope_id,
-                            "regions": [region.to_dict() for region in handle.regions],
-                            "hold_mode": handle.hold_mode,
-                            "artifact_path": handle.artifact_path,
-                        },
-                        "disposition": disposition,
-                        "barrier_generation": barrier_generation,
-                        "mutex_wait_seconds": float(mutex_wait_seconds),
-                        "artifact_paths": list(artifact_paths),
-                    },
-                )
-
         outcome = CleanupAttemptResult("blocked", tuple(artifact_paths))
         try:
             for attempt in range(max(1, int(immediate_attempts))):
@@ -2498,6 +2507,32 @@ async def release_mutation_lease_set_async(
         )
         if raise_on_failure:
             raise MutationLeaseReleaseError(message, artifact_paths=artifact_paths)
+        return list(artifact_paths)
+    except asyncio.CancelledError:
+        # Item B (S05 Remediation Chain 4): cancellation anywhere in the
+        # asynchronous body (including the barrier-evidence precheck)
+        # preserves the artifact under the ONE supervised obligation.
+        _queue()
+        raise
+    except (MutationLeasePhaseError, MutationLeaseReleaseError):
+        # Caller-contract errors and the already-supervised bounded-retry
+        # failure: fail loudly — never (re)queued by this outer handoff.
+        raise
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:  # noqa: BLE001
+        # CoherenceLockError / equivalent infrastructure failure during the
+        # barrier-evidence precheck or any other awaited step before the
+        # artifact was released: the lease remains owned — retain it under
+        # exactly ONE supervised release obligation.
+        _queue()
+        message = (
+            "Mutation lease release could not complete its barrier-evidence "
+            "precheck or an equivalent infrastructure step; region ownership "
+            f"remains fail-closed at {artifact_paths}: {exc}"
+        )
+        if raise_on_failure:
+            raise MutationLeaseReleaseError(message, artifact_paths=artifact_paths) from exc
         return list(artifact_paths)
     finally:
         _emit_lease_timing(
@@ -2583,11 +2618,42 @@ async def _rescan_conflicts_after_rebase(
         )
 
 
+async def _release_candidate_lease_after_failure(
+    handle: MutationLeaseHandle, *, jobs_root: Any
+) -> None:
+    """Item A (S05 Remediation Chain 4): ownership-total admission cleanup.
+
+    Release an ACQUIRED candidate lease whose revalidated admission failed
+    before the result returned — manifest-head read failure, cancellation
+    or error during ``rebase_during_admission``, rebased region derivation
+    failure, rescan failure, or the final hard-stop recheck, across every
+    BaseException class.  The exact-token release runs with disposition
+    ``nothing_sent`` (the candidate is acquired-phase, so nothing was ever
+    sent).  When the release itself cannot complete, the release authority
+    has already registered the ONE supervised mutation-lease-release
+    cleanup obligation and the artifact is preserved — the original
+    admission failure propagates regardless.
+    """
+
+    try:
+        await release_mutation_lease_set_async(
+            handle, disposition="nothing_sent", jobs_root=jobs_root
+        )
+    except BaseException as exc:  # noqa: BLE001 — best-effort cleanup; the
+        LOGGER.warning(  # supervised release obligation retains the artifact.
+            "mutation lease admission cleanup: candidate release did not complete "
+            "for lease %s; the supervised mutation-lease-release obligation "
+            "retains the artifact: %s",
+            getattr(handle, "lease_id", "?"),
+            exc,
+        )
+
+
 # @beacon[
 #   id=carto-governance@mutation-lease-orchestrator,
 #   slice_labels=carto-governance,ra-carto-jobs,ra-coherence,nexus--architecture,core-v1-keep,
 #   kind=ast,
-#   comment=S05 ADOPT->LEASE->REVALIDATE orchestrator (A1/A1b/A1c — the SOLE production mutation-lease acquisition path; raw acquisition is fenced to substrate internals): adopt manifest head T1, derive typed regions from the immutable view, acquire via the bounded-wait adapter, then re-read the manifest head; on an advanced head rebase through the narrow admission-phase seam, re-derive regions, and rerun the COMPLETE overlap rescan against every live owner (excluding only the candidate lease id) with chains rehydrated from the rebased view; unchanged candidate regions with no newly discovered conflict retain the lease (unrelated journal activity never forces a retry); changed regions or a discovered conflict release with nothing_sent and reacquire exactly once — never spin; the hard-stop gate rechecks before the finalized handle/snapshot returns; the finalized task snapshot then stays frozen one-generation end-to-end (§12.4).,
+#   comment=S05 ADOPT->LEASE->REVALIDATE orchestrator (A1/A1b/A1c — the SOLE production mutation-lease acquisition path; raw acquisition is fenced to substrate internals): adopt manifest head T1, derive typed regions from the immutable view, acquire via the bounded-wait adapter, then re-read the manifest head; on an advanced head rebase through the narrow admission-phase seam, re-derive regions, and rerun the COMPLETE overlap rescan against every live owner (excluding only the candidate lease id) with chains rehydrated from the rebased view; unchanged candidate regions with no newly discovered conflict retain the lease (unrelated journal activity never forces a retry); changed regions or a discovered conflict release with nothing_sent and reacquire exactly once — never spin; the hard-stop gate rechecks before the finalized handle/snapshot returns; the finalized task snapshot then stays frozen one-generation end-to-end (§12.4). S05 Remediation Chain 4 (Item A — ownership-total): from the moment the candidate handle exists, EVERY BaseException path before the result returns (manifest-head read, rebase cancellation/error, rebased region derivation, rescan, final hard-stop recheck) exact-token releases the candidate with nothing_sent via the per-attempt wrapper — or, when the release cannot complete, preserves the artifact under the ONE supervised mutation-lease-release obligation; ownership successfully returned to the caller is never released.,
 # ]
 async def acquire_revalidated_mutation_lease_async(
     *,
@@ -2667,18 +2733,12 @@ async def acquire_revalidated_mutation_lease_async(
 
     async def _finalize(handle: MutationLeaseHandle, view: Any, contention: dict[str, Any], disposition: str) -> MutationLeaseAcquisitionResult:
         # §12.3 step 11: recheck the S04 hard-stop state before returning.
-        # A barrier raised MID-ADMISSION refuses here — and the acquired
-        # candidate must NOT leak: release it cleanly (nothing was sent)
-        # before the refusal escapes.
-        try:
-            await require_coherence_mutation_admission(
-                coherence, operation=f"mutation lease acquisition ({operation_kind})"
-            )
-        except BaseException:
-            await release_mutation_lease_set_async(
-                handle, disposition="nothing_sent", jobs_root=root
-            )
-            raise
+        # A barrier raised MID-ADMISSION refuses here; the per-attempt
+        # ownership wrapper below exact-token releases the acquired
+        # candidate before the refusal escapes (Item A — never leaked).
+        await require_coherence_mutation_admission(
+            coherence, operation=f"mutation lease acquisition ({operation_kind})"
+        )
         timings = MutationLeaseTimingRecord(
             adoption_ms=adoption_ms,
             region_derivation_ms=region_derivation_ms,
@@ -2729,48 +2789,60 @@ async def acquire_revalidated_mutation_lease_async(
         contention["contention_count"] += int(per_attempt.get("contention_count", 0))
 
         # 4/5. Post-acquisition manifest-head revalidation (lock-free read).
-        if not _head_advanced_since(snapshot.view):
-            # Head unchanged: any governed topology mutation that could
-            # change overlap is already in T1 or still holds a conflicting
-            # lease/claim.  For the SECOND (reacquired) acquisition the spec
-            # repeats the full overlap rescan (§12.3 step 9).
-            if attempt == 2:
-                conflict = await _rescan_conflicts_after_rebase(
-                    jobs_root=root,
-                    regions=regions,
-                    account_scope_id=account,
-                    hold_mode=hold_mode,
-                    cache_by_id=snapshot.nodes_by_id,
-                    exclude_lease_id=handle.lease_id,
-                    config=config,
-                    sweep_kwargs=sweep_kwargs,
-                    cancel_check=cancel_check,
-                    monotonic_fn=monotonic_fn,
-                    sweep_timing=sweep_timing,
-                )
-                if conflict is not None:
-                    await release_mutation_lease_set_async(
-                        handle, disposition="nothing_sent", jobs_root=root
-                    )
-                    raise conflict
-            return await _finalize(
-                handle,
-                snapshot.view,
-                contention,
-                "released_reacquired_regions_changed" if reacquired else "head_unchanged",
-            )
-
-        # 6/7. Head advanced: rebase during the admission phase, re-derive,
-        # and rerun the COMPLETE overlap predicate (A1b).
-        adoption_started = monotonic_fn()
-        rebased = await rebase_during_admission(
-            client, operation_label, cancel_check=cancel_check
-        )
-        adoption_ms += max(0.0, (monotonic_fn() - adoption_started) * 1000.0)
-        region_started = monotonic_fn()
-        regions2 = normalize_mutation_regions(region_factory(rebased))
-        region_derivation_ms += max(0.0, (monotonic_fn() - region_started) * 1000.0)
+        # Item A (S05 Remediation Chain 4): the candidate lease is OWNED
+        # from here until the result returns.  EVERY BaseException path —
+        # manifest-head read failure, cancellation/error during
+        # rebase_during_admission, rebased region derivation failure,
+        # rescan failure, or the final hard-stop recheck — either
+        # exact-token releases it (disposition nothing_sent) or, when the
+        # release itself cannot complete, preserves the artifact under the
+        # ONE supervised mutation-lease-release obligation.  Deliberate
+        # release sites null the handle so the wrapper never re-releases;
+        # ownership successfully returned to the caller is never released.
         try:
+            if not _head_advanced_since(snapshot.view):
+                # Head unchanged: any governed topology mutation that could
+                # change overlap is already in T1 or still holds a
+                # conflicting lease/claim.  For the SECOND (reacquired)
+                # acquisition the spec repeats the full overlap rescan
+                # (§12.3 step 9).
+                if attempt == 2:
+                    conflict = await _rescan_conflicts_after_rebase(
+                        jobs_root=root,
+                        regions=regions,
+                        account_scope_id=account,
+                        hold_mode=hold_mode,
+                        cache_by_id=snapshot.nodes_by_id,
+                        exclude_lease_id=handle.lease_id,
+                        config=config,
+                        sweep_kwargs=sweep_kwargs,
+                        cancel_check=cancel_check,
+                        monotonic_fn=monotonic_fn,
+                        sweep_timing=sweep_timing,
+                    )
+                    if conflict is not None:
+                        await release_mutation_lease_set_async(
+                            handle, disposition="nothing_sent", jobs_root=root
+                        )
+                        handle = None
+                        raise conflict
+                return await _finalize(
+                    handle,
+                    snapshot.view,
+                    contention,
+                    "released_reacquired_regions_changed" if reacquired else "head_unchanged",
+                )
+
+            # 6/7. Head advanced: rebase during the admission phase,
+            # re-derive, and rerun the COMPLETE overlap predicate (A1b).
+            adoption_started = monotonic_fn()
+            rebased = await rebase_during_admission(
+                client, operation_label, cancel_check=cancel_check
+            )
+            adoption_ms += max(0.0, (monotonic_fn() - adoption_started) * 1000.0)
+            region_started = monotonic_fn()
+            regions2 = normalize_mutation_regions(region_factory(rebased))
+            region_derivation_ms += max(0.0, (monotonic_fn() - region_started) * 1000.0)
             conflict = await _rescan_conflicts_after_rebase(
                 jobs_root=root,
                 regions=regions2,
@@ -2784,39 +2856,39 @@ async def acquire_revalidated_mutation_lease_async(
                 monotonic_fn=monotonic_fn,
                 sweep_timing=sweep_timing,
             )
-        except BaseException:
-            # A2 plan / unclassifiable / unexpected: release the candidate
-            # cleanly (nothing was sent) before the refusal surfaces.
+            # 8. Unchanged candidate regions AND no newly discovered
+            # conflict: retain the lease; unrelated journal activity never
+            # forces a retry.
+            if regions2 == regions and conflict is None:
+                return await _finalize(
+                    handle,
+                    rebased.view,
+                    contention,
+                    "released_reacquired_regions_changed" if reacquired else "head_advanced_regions_unchanged",
+                )
+            # 9/10. Changed regions or a discovered conflict: release and
+            # either reacquire exactly once (attempt 1) or fail without
+            # spinning.
             await release_mutation_lease_set_async(
                 handle, disposition="nothing_sent", jobs_root=root
             )
-            raise
-        # 8. Unchanged candidate regions AND no newly discovered conflict:
-        # retain the lease; unrelated journal activity never forces a retry.
-        if regions2 == regions and conflict is None:
-            return await _finalize(
-                handle,
-                rebased.view,
-                contention,
-                "released_reacquired_regions_changed" if reacquired else "head_advanced_regions_unchanged",
-            )
-        # 9/10. Changed regions or a discovered conflict: release and either
-        # reacquire exactly once (attempt 1) or fail without spinning.
-        await release_mutation_lease_set_async(
-            handle, disposition="nothing_sent", jobs_root=root
-        )
-        if attempt == 2:
-            if conflict is not None:
+            handle = None
+            if attempt == 2:
+                if conflict is not None:
+                    raise conflict
+                raise MutationLeaseFootprintChangedError(
+                    "mutation lease region set changed across two admissions; "
+                    "refusing to spin (retry the operation for a fresh basis)"
+                )
+            if conflict is not None and not conflict.waitable:
                 raise conflict
-            raise MutationLeaseFootprintChangedError(
-                "mutation lease region set changed across two admissions; "
-                "refusing to spin (retry the operation for a fresh basis)"
-            )
-        if conflict is not None and not conflict.waitable:
-            raise conflict
-        snapshot = rebased
-        regions = regions2
-        reacquired = True
+            snapshot = rebased
+            regions = regions2
+            reacquired = True
+        except BaseException:
+            if handle is not None:
+                await _release_candidate_lease_after_failure(handle, jobs_root=root)
+            raise
     raise MutationLeaseFootprintChangedError(  # pragma: no cover - unreachable
         "mutation lease revalidation exhausted its bounded acquisition attempts"
     )

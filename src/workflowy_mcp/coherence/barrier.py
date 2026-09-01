@@ -475,7 +475,7 @@ def _refresh_claim_lease_token_coverage(
 #   id=coherence@dirty-barrier-async,
 #   slice_labels=nexus--architecture,ra-coherence,carto-governance,core-v1-keep,
 #   kind=ast,
-#   comment=S05 Remediation Chain 3 (Items A+C) async-safe adapter around the ONE S04 barrier authority: identical publication semantics (the shared locked body), but the coherence mutex is acquired through the async facade so MCP event-loop threads never synchronously poll the ~10s ceiling; an acquisition timeout/cancellation surfaces as an ordinary failure the caller's double-fault retention handles (flagged lease + cleanup obligation retained — uncertain ownership is never cleaned). The optional exact lease-token coverage guard (skip_if_lease_token_covered) is evaluated UNDER THE SAME coherence-mutex hold as the raise, and the refresh claim (with its cut) is minted under that same mutex — so no refresh can finalize a covering cut between the check and the raise: a token already covered by a completed full refresh terminates as healed (no false post-refresh barrier), a token captured by an in-flight full refresh keeps its recovery obligation pending, and anything else publishes normally.,
+#   comment=S05 Remediation Chain 3 (Items A+C) async-safe adapter around the ONE S04 barrier authority: identical publication semantics (the shared locked body), but the coherence mutex is acquired through the async facade so MCP event-loop threads never synchronously poll the ~10s ceiling; an acquisition timeout/cancellation surfaces as an ordinary failure the caller's double-fault retention handles (flagged lease + cleanup obligation retained — uncertain ownership is never cleaned). The optional exact lease-token coverage guard (skip_if_lease_token_covered) is evaluated UNDER THE SAME coherence-mutex hold as the raise, and the refresh claim (with its cut) plus the manifest coverage receipt are minted under that same mutex — so no refresh can finalize a covering cut or receipt between the check and the raise: a token already covered by a completed full refresh terminates as healed (no false post-refresh barrier), a token captured by an in-flight full refresh keeps its recovery obligation pending, and anything else publishes normally. S05 Remediation Chain 4 (Item C): the MANIFEST's durable exact-token coverage receipt (covered_barrier_required_lease_ids — written only by a completed full-refresh publication's manifest CAS) is consulted FIRST, so the guard's completed coverage survives refresh_publication.json turnover and any post-publication clearing interruption (cancellation, admission-lock timeout, wholesale raise, or process death).,
 # ]
 async def raise_global_dirty_barrier_async(
     paths: CoherencePaths,
@@ -500,14 +500,19 @@ async def raise_global_dirty_barrier_async(
     failure — callers retain the flagged lease and its cleanup obligation
     and NEVER clean uncertain ownership on this path.
 
-    ``skip_if_lease_token_covered`` (S05 Remediation Chain 3, Item A):
-    when it names an exact ``barrier_required`` mutation-lease id, the
-    raise is SKIPPED with a coverage disposition (``changed=False``) when
-    the persisted refresh claim's cut conclusively covers that token.  The
-    guard is evaluated UNDER THE SAME coherence-mutex hold as the raise,
-    and the refresh claim (with its captured cut) is minted under that
-    same mutex — so the check and the raise are atomic against cut
-    finalization: a barrier raised before a refresh mints its cut is
+    ``skip_if_lease_token_covered`` (S05 Remediation Chain 3, Item A;
+    Chain 4 Item C): when it names an exact ``barrier_required``
+    mutation-lease id, the raise is SKIPPED with a coverage disposition
+    (``changed=False``) when coverage conclusively exists.  Coverage is
+    evaluated UNDER THE SAME coherence-mutex hold as the raise, and the
+    refresh claim (with its captured cut) plus the manifest coverage
+    receipt are minted under that same mutex — so the check and the raise
+    are atomic against cut finalization and publication.  The MANIFEST's
+    durable receipt (Chain 4 Item C — written only by a completed
+    full-refresh manifest CAS) is consulted FIRST and survives claim
+    turnover plus any post-publication clearing interruption; the
+    persisted refresh claim's cut is then consulted for genuinely
+    in-flight coverage: a barrier raised before a refresh mints its cut is
     captured by that cut and cleared (covered), while a token already
     covered by a completed full refresh terminates as healed instead of
     manufacturing a false post-refresh barrier.
@@ -523,12 +528,28 @@ async def raise_global_dirty_barrier_async(
         lock_kwargs["cancel_check"] = cancel_check
     async with coherence_lock_async(paths, **lock_kwargs):
         if skip_if_lease_token_covered:
-            coverage = _refresh_claim_lease_token_coverage(
-                read_refresh_claim(paths), skip_if_lease_token_covered
-            )
+            manifest = read_manifest(paths, required=True)
+            assert manifest is not None
+            # S05 Remediation Chain 4 (Item C): the manifest's DURABLE
+            # exact-token coverage receipt is consulted FIRST.  It is
+            # written ONLY by a COMPLETED full-refresh publication (the
+            # manifest CAS under this same mutex), so membership is
+            # conclusive completed coverage that survives
+            # refresh_publication.json turnover AND any post-publication
+            # token-clearing interruption (cancellation, admission-lock
+            # timeout, wholesale raise, or process death) — a later recovery
+            # retry never raises a new barrier for a covered token.  The
+            # claim-carried check then distinguishes genuinely IN-FLIGHT
+            # coverage (pending) from no coverage.
+            if skip_if_lease_token_covered in set(
+                manifest.covered_barrier_required_lease_ids
+            ):
+                coverage = "covered_by_completed_refresh"
+            else:
+                coverage = _refresh_claim_lease_token_coverage(
+                    read_refresh_claim(paths), skip_if_lease_token_covered
+                )
             if coverage is not None:
-                manifest = read_manifest(paths, required=True)
-                assert manifest is not None
                 return BarrierPublicationResult(
                     state=manifest.dirty_status, changed=False, disposition=coverage
                 )

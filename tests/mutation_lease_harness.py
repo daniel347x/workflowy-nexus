@@ -275,6 +275,23 @@ def finish_lock_holder(process: subprocess.Popen, release: Path) -> None:
     assert process.returncode == 0, f"{out}\n{err}"
 
 
+async def quiet_supervisor(key: str) -> None:
+    """Cancel the process-local cleanup supervisor for one obligation so a
+    test drives ``retry_cleanup_obligations_async`` manually and
+    deterministically (the obligation itself REMAINS registered)."""
+
+    import asyncio as _asyncio
+    import contextlib as _contextlib
+
+    from workflowy_mcp import carto_job_governance as _gov
+
+    task = _gov._CLEANUP_TASKS.get(key)
+    if task is not None and not task.done():
+        task.cancel()
+        with _contextlib.suppress(_asyncio.CancelledError):
+            await task
+
+
 def make_lease(
     env: SimpleNamespace,
     *,

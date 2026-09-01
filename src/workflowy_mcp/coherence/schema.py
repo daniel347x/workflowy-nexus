@@ -466,12 +466,15 @@ class ExternalDirtState:
 #   id=coherence@schema-models,
 #   slice_labels=nexus--architecture,carto-governance,core-v1-keep,
 #   kind=ast,
-#   comment=S01 durable manifest authority model: account/epoch identity (with durable previous_epoch_id for post-cut lineage), base incorporation watermark, journal floor/head, coherence mode, nested hard dirty barrier; strict v1 validation with every lineage invariant fail-closed.,
+#   comment=S01 durable manifest authority model: account/epoch identity (with durable previous_epoch_id for post-cut lineage), base incorporation watermark, journal floor/head, coherence mode, nested hard dirty barrier; strict v1 validation with every lineage invariant fail-closed. S05 Remediation Chain 4 (Item C): the additive-optional covered_barrier_required_lease_ids field is the DURABLE exact-token coverage receipt — written only by a full-refresh publication's manifest CAS (naming the persisted cut's barrier_required lease ids), preserved by every other epoch publisher, and the claim-turnover-resistant proof a later recovery advance consults before it may raise a new barrier for a covered token.,
 # ]
 @dataclass(frozen=True)
 class CoherenceManifest:
     """The Coherence Manifest: account/epoch identity, base snapshot lineage,
-    journal watermarks, coherence mode, and the nested hard dirty barrier."""
+    journal watermarks, coherence mode, the nested hard dirty barrier, and
+    the durable exact-token ``barrier_required`` lease coverage receipt
+    (S05 Remediation Chain 4, Item C — full-refresh publications write it;
+    every other publisher preserves it)."""
 
     schema_version: int
     account_scope_id: str
@@ -488,6 +491,16 @@ class CoherenceManifest:
     # Durable immediate-predecessor epoch identity (S02 forward-blocking
     # lineage fix): set by the epoch publisher at a cut; None in bootstrap.
     previous_epoch_id: str | None = None
+    # DURABLE exact-token coverage receipt (S05 Remediation Chain 4, Item C):
+    # written ONLY by a full-refresh publication (the manifest CAS names the
+    # persisted cut's barrier_required lease ids); every other epoch
+    # publisher (checkpoint / compat patch) preserves it, so the coverage
+    # proof survives refresh_publication.json turnover AND any
+    # post-publication token-clearing interruption (cancellation,
+    # admission-lock timeout, wholesale raise, or process death).  A failed
+    # refresh writes nothing; a later full refresh overwrites it with its
+    # own cut's complete live-flagged set.  Empty in bootstrap.
+    covered_barrier_required_lease_ids: tuple[str, ...] = ()
 
     _KEYS = (
         "schema_version",
@@ -503,6 +516,7 @@ class CoherenceManifest:
         "created_at",
         "updated_at",
         "previous_epoch_id",
+        "covered_barrier_required_lease_ids",
     )
 
     def __post_init__(self) -> None:
@@ -576,6 +590,18 @@ class CoherenceManifest:
                 account_scope_id=self.account_scope_id,
                 epoch_id=self.epoch_id,
             )
+        # The coverage receipt tolerates a serialized list (to_dict /
+        # manifest_with_updates round-trip) and normalizes to the canonical
+        # sorted, duplicate-free, 32-hex tuple.
+        if isinstance(self.covered_barrier_required_lease_ids, list):
+            object.__setattr__(
+                self,
+                "covered_barrier_required_lease_ids",
+                tuple(self.covered_barrier_required_lease_ids),
+            )
+        _validate_lease_id_tuple(
+            self.covered_barrier_required_lease_ids, label="manifest"
+        )
         _require_timestamp(self.created_at, "created_at", "manifest")
         _require_timestamp(self.updated_at, "updated_at", "manifest")
 
@@ -594,6 +620,9 @@ class CoherenceManifest:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "previous_epoch_id": self.previous_epoch_id,
+            "covered_barrier_required_lease_ids": list(
+                self.covered_barrier_required_lease_ids
+            ),
         }
 
     @classmethod
@@ -610,6 +639,18 @@ class CoherenceManifest:
         if base_path is not None and not isinstance(base_path, str):
             raise CoherenceSchemaError(
                 "manifest: base_snapshot_path must be a string or null", path=path
+            )
+        raw_covered_ids = payload.get("covered_barrier_required_lease_ids")
+        if raw_covered_ids is None:
+            covered_ids: tuple[str, ...] = ()  # pre-Chain-4 artifact reads uncovered
+        elif not isinstance(raw_covered_ids, list):
+            raise CoherenceSchemaError(
+                "manifest: covered_barrier_required_lease_ids must be an array",
+                path=path,
+            )
+        else:
+            covered_ids = _validate_lease_id_tuple(
+                tuple(raw_covered_ids), path=path, label="manifest"
             )
         try:
             return cls(
@@ -638,6 +679,7 @@ class CoherenceManifest:
                 previous_epoch_id=_optional_str(
                     payload, "previous_epoch_id", "manifest", path=path
                 ),
+                covered_barrier_required_lease_ids=covered_ids,
             )
         except CoherenceError as exc:
             raise _attach_context(exc, path=path, account=account) from exc
@@ -1252,7 +1294,9 @@ _REFRESH_CUT_V1_KEYS = (
 )
 
 
-def _validate_lease_id_tuple(value: Any, *, path: Any = None) -> tuple[str, ...]:
+def _validate_lease_id_tuple(
+    value: Any, *, path: Any = None, label: str = "refresh cut"
+) -> tuple[str, ...]:
     if not isinstance(value, tuple) or any(
         not isinstance(item, str)
         or len(item) != 32
@@ -1260,12 +1304,12 @@ def _validate_lease_id_tuple(value: Any, *, path: Any = None) -> tuple[str, ...]
         for item in value
     ):
         raise CoherenceSchemaError(
-            "refresh cut: barrier_required_lease_ids entries must be 32 lowercase hex",
+            f"{label}: barrier_required_lease_ids entries must be 32 lowercase hex",
             path=path,
         )
     if list(value) != sorted(value) or len(set(value)) != len(value):
         raise CoherenceSchemaError(
-            "refresh cut: barrier_required_lease_ids must be sorted and duplicate-free",
+            f"{label}: barrier_required_lease_ids must be sorted and duplicate-free",
             path=path,
         )
     return value

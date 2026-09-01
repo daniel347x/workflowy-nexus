@@ -5,6 +5,9 @@ A2 plan refusal, and the no-nested-locks instrumented proof.
 
 from __future__ import annotations
 
+import asyncio
+from pathlib import Path
+
 import pytest
 from mutation_lease_harness import (
     ACCOUNT_A,
@@ -20,6 +23,7 @@ from mutation_lease_harness import (
     make_lease,
     make_lease_env,
     node,
+    quiet_supervisor,
     regions_child_set,
 )
 
@@ -364,3 +368,141 @@ async def test_rescan_short_conflict_releases_waits_and_reacquires(tmp_path):
     # Only the conflicting holder's artifact remains.
     files = list(gov.governance_paths(env.jobs_root).mutation_leases_dir.glob("*.lease.json"))
     assert len(files) == 1
+
+
+# ---------------------------------------------------------------------------
+# Item A (S05 Remediation Chain 4) — ownership-total revalidated acquisition
+# ---------------------------------------------------------------------------
+
+
+@async_test
+async def test_cancel_during_rebase_releases_candidate_no_unsupervised_artifacts(
+    tmp_path, monkeypatch
+):
+    """Item A: force a head advance, park rebase_during_admission, cancel
+    the task — the acquired-phase candidate is exact-token released
+    (nothing_sent): ZERO unsupervised lease artifacts and zero cleanup
+    obligations remain."""
+    env = make_lease_env(tmp_path, ACCOUNT_A, nodes=_CACHE.values())
+    from workflowy_mcp.coherence import operation_cache as oc
+
+    entered = asyncio.Event()
+
+    async def parked_rebase(client, label, *, cancel_check=None):
+        entered.set()
+        await asyncio.Event().wait()  # parked until cancellation
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    monkeypatch.setattr(oc, "rebase_during_admission", parked_rebase)
+
+    calls = {"count": 0}
+
+    def factory(snapshot):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            append_tx(env, "b" * 32, effects_create(node("unrelated-node")))
+        return [build_region_child_set("file", cache_by_id=snapshot.nodes_by_id)]
+
+    task = asyncio.create_task(_orchestrate(env, factory))
+    await asyncio.wait_for(entered.wait(), timeout=5.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # The candidate was exact-token released (nothing_sent) — zero
+    # unsupervised lease artifacts, and no obligation was needed.
+    files = list(gov.governance_paths(env.jobs_root).mutation_leases_dir.glob("*.lease.json"))
+    assert files == []
+    assert not any(
+        entry["key"].startswith("mutation-lease")
+        for entry in gov.pending_cleanup_obligations()
+    )
+
+
+@async_test
+async def test_rebase_integrity_error_releases_candidate_exactly(tmp_path, monkeypatch):
+    """Item A: an adoption/integrity error injected during
+    rebase_during_admission releases the candidate exactly (nothing_sent)
+    before the error surfaces — exact cleanup, no residue."""
+    env = make_lease_env(tmp_path, ACCOUNT_A, nodes=_CACHE.values())
+    from workflowy_mcp.coherence import operation_cache as oc
+    from workflowy_mcp.coherence.errors import CacheAdoptionError
+
+    async def failing_rebase(client, label, *, cancel_check=None):
+        raise CacheAdoptionError("injected adoption/integrity failure")
+
+    monkeypatch.setattr(oc, "rebase_during_admission", failing_rebase)
+
+    calls = {"count": 0}
+
+    def factory(snapshot):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            append_tx(env, "c" * 32, effects_create(node("advance")))
+        return [build_region_child_set("file", cache_by_id=snapshot.nodes_by_id)]
+
+    with pytest.raises(CacheAdoptionError):
+        await _orchestrate(env, factory)
+    files = list(gov.governance_paths(env.jobs_root).mutation_leases_dir.glob("*.lease.json"))
+    assert files == []
+    assert not any(
+        entry["key"].startswith("mutation-lease")
+        for entry in gov.pending_cleanup_obligations()
+    )
+
+
+@async_test
+async def test_cleanup_release_failure_registers_one_supervised_obligation(
+    tmp_path, monkeypatch
+):
+    """Item A: when the cleanup release itself cannot complete on those
+    paths, the artifact is preserved with exactly ONE supervised
+    mutation-lease-release cleanup obligation (registered by the release
+    authority) — and a later retry discharges it."""
+    env = make_lease_env(tmp_path, ACCOUNT_A, nodes=_CACHE.values())
+    from workflowy_mcp.coherence import operation_cache as oc
+    from workflowy_mcp.coherence.errors import CacheAdoptionError
+
+    async def failing_rebase(client, label, *, cancel_check=None):
+        raise CacheAdoptionError("injected adoption/integrity failure")
+
+    monkeypatch.setattr(oc, "rebase_during_admission", failing_rebase)
+
+    lease_dir = gov.governance_paths(env.jobs_root).mutation_leases_dir
+    real_unlink = Path.unlink
+
+    def failing_unlink(self, *args, **kwargs):
+        if str(self).endswith(".lease.json"):
+            raise OSError("simulated unlink failure")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+
+    calls = {"count": 0}
+
+    def factory(snapshot):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            append_tx(env, "d" * 32, effects_create(node("advance")))
+        return [build_region_child_set("file", cache_by_id=snapshot.nodes_by_id)]
+
+    # The ORIGINAL admission failure propagates (never the release failure).
+    with pytest.raises(CacheAdoptionError):
+        await _orchestrate(env, factory)
+    # The artifact is preserved with exactly ONE supervised obligation.
+    files = list(lease_dir.glob("*.lease.json"))
+    assert len(files) == 1
+    lease = mlg.read_mutation_lease_set(files[0])
+    key = f"mutation-lease-release:{lease.lease_id}"
+    obligations = [
+        entry for entry in gov.pending_cleanup_obligations() if entry["key"] == key
+    ]
+    assert len(obligations) == 1
+    await quiet_supervisor(key)
+    try:
+        monkeypatch.undo()  # restore Path.unlink (and the rebase mock)
+        result = await gov.retry_cleanup_obligations_async(keys=(key,))
+        assert result["released"] == [key]
+        assert result["remaining"] == []
+        assert list(lease_dir.glob("*.lease.json")) == []
+    finally:
+        gov._clear_cleanup_obligation(key)

@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from .durable_io import DurableFileOps
 from .errors import (
@@ -114,7 +114,7 @@ def _cleared_external_dirt(state: ExternalDirtState) -> ExternalDirtState:
 #   id=coherence@epoch-publisher,
 #   slice_labels=nexus--architecture,carto-governance,ra-workflowy-cache,core-v1-keep,
 #   kind=ast,
-#   comment=S02 single epoch-publication authority: exact-claim-token + basis-epoch validation, pre-crossing orphan recovery, contiguous-range proof, barrier/external-dirt exact-generation clearing, durable manifest CAS; the sole writer of epoch identity and base lineage.,
+#   comment=S02 single epoch-publication authority: exact-claim-token + basis-epoch validation, pre-crossing orphan recovery, contiguous-range proof, barrier/external-dirt exact-generation clearing, durable manifest CAS; the sole writer of epoch identity and base lineage. S05 Remediation Chain 4 (Item C): a full-refresh publication also binds the DURABLE exact-token coverage receipt — the manifest CAS names the persisted cut's barrier_required lease ids (covered_barrier_required_lease_ids), so coverage proof survives refresh-claim turnover and any post-publication token-clearing interruption (cancellation, admission-lock timeout, wholesale raise, or process death); failed-before-publication refreshes, checkpoint, and compat patch write/clear nothing and preserve the receipt.,
 # ]
 async def publish_epoch(
     *,
@@ -353,6 +353,25 @@ async def publish_epoch(
         new_mode = (
             "transition" if manifest.coherence_mode == "bootstrap" else manifest.coherence_mode
         )
+        coverage_receipt: dict[str, Any] = {}
+        if publication_kind == "full_refresh":
+            # S05 Remediation Chain 4 (Item C): bind the DURABLE exact-token
+            # coverage receipt to the publication itself — the manifest CAS
+            # names every barrier_required lease id in the persisted cut, so
+            # the proof survives refresh_publication.json turnover and ANY
+            # post-publication token-clearing interruption (cancellation
+            # before it begins, admission-lock timeout, wholesale raise
+            # before per-token processing, or process death).  A refresh
+            # that fails BEFORE this CAS never writes it (failed-before-
+            # publication clears no token); checkpoint/compat-patch
+            # publications never touch it (they clear no token) but preserve
+            # it via the manifest round-trip; the next full refresh
+            # overwrites it with its own cut's complete live-flagged set.
+            cut_for_receipt = claim.cut_token
+            assert cut_for_receipt is not None  # proven at step 1b
+            coverage_receipt["covered_barrier_required_lease_ids"] = tuple(
+                cut_for_receipt.barrier_required_lease_ids
+            )
         new_manifest = manifest_with_updates(
             manifest,
             epoch_number=expected_epoch_number,
@@ -364,6 +383,7 @@ async def publish_epoch(
             journal_head_seq=manifest.journal_head_seq,
             coherence_mode=new_mode,
             dirty_status=new_barrier,
+            **coverage_receipt,
         )
         new_manifest = write_manifest(
             paths,
