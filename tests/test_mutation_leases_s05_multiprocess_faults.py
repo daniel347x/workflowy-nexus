@@ -7,6 +7,16 @@ At every kill point exactly ONE of these holds after the sweep (+advance):
   - verified transaction journaled + lease gone (proof reap)
   - hard barrier active
   - barrier_required artifact retained and globally hard-stopping
+
+Chain 2 (A4) corrections:
+  - 'after journal record, before manifest head' is now GENUINELY exercised
+    (an artifact-classified os._exit at the manifest replace leaves a
+    durable orphan above an unadvanced head) — previously append_tx
+    completed the head advance, so that kill point was never covered.
+  - 'after local cache apply, before release' now performs an OBSERVABLE
+    mocked local cache application before death; at the S05 substrate the
+    durable governance state is identical with or without a local cache
+    apply (S07 owns the real cache-apply kill point).
 """
 
 from __future__ import annotations
@@ -19,6 +29,7 @@ from mutation_lease_harness import ACCOUNT_A, make_lease_env
 
 from workflowy_mcp import carto_job_governance as gov
 from workflowy_mcp import mutation_lease_governance as mlg
+from workflowy_mcp.coherence.paths import journal_record_filename
 from workflowy_mcp.coherence.schema import read_manifest
 
 REPO = Path(__file__).parent.parent
@@ -199,6 +210,56 @@ def test_kill_after_journal_record_before_journaled_phase(tmp_path):
     assert _leases(env) == []
 
 
+def test_kill_after_journal_record_before_manifest_head(tmp_path):
+    """§16.5 'after journal record, before manifest head' — GENUINELY
+    exercised (Chain 2, A4): the subprocess dies via an artifact-classified
+    os._exit at the manifest REPLACE — the immutable journal record is
+    durable, the head NEVER advanced.  The durable orphan is exact
+    recoverable proof: the dead-owner sweep reaps the lease cleanly with NO
+    barrier, and the next locked journal open adopts the orphan exactly
+    once — never silent loss, never a false barrier."""
+    env = make_lease_env(tmp_path, ACCOUNT_A)
+    code = _driver(
+        _JOURNAL_HELPERS
+        + "sys.path.insert(0, r\"%s\")\n" % (REPO / "tests")
+        + "from coherence_harness import s02_exit_ops\n"
+        + "handle = asyncio.run(acquire())\n"
+        + "asyncio.run(mlg.mark_mutation_sent(handle, jobs_root=JOBS))\n"
+        + "asyncio.run(mlg.mark_mutation_verified(handle, 'canonical_get', jobs_root=JOBS))\n"
+        + "producer = JournalProducer(pid=os.getpid(), pid_create_time=1.0, owner_kind='process', ownership_kind='none')\n"
+        + "append_journal_transaction(\n"
+        + "    paths, operation_kind='fault_op',\n"
+        + "    effects=[SemanticEffect.node_create({'id': 'fx', 'name': 'fx', 'parent_id': None, 'priority': 0, 'createdAt': 1, 'modifiedAt': 1, 'completed': None, 'note': '', 'data': None})],\n"
+        + "    producer=producer, transaction_id=handle.transaction_id,\n"
+        + "    fs_ops=s02_exit_ops('manifest_replace'))\n"
+        + "os._exit(42)  # unreachable — the seam exits at the manifest replace first\n"
+    )
+    proc = run_subprocess(code, str(env.jobs_root))
+    assert proc.returncode == 42, proc.stderr
+    # The immutable record is durable; the manifest head NEVER advanced.
+    record_path = env.paths.journal_dir / journal_record_filename(1)
+    assert record_path.exists()
+    assert read_manifest(env.paths).journal_head_seq == 0
+    # Exact orphan proof: the dead-owner sweep reaps the lease cleanly —
+    # no recovery plan, no barrier, no retained flagged artifact.
+    sweep = _sweep_and_advance(env)
+    assert len(sweep.reaped_mutation_lease_ids) == 1
+    assert sweep.mutation_recovery_plans == []
+    assert sweep.mutation_barrier_required == []
+    assert read_manifest(env.paths).dirty_status.active is False
+    assert _leases(env) == []
+    # No silent loss: the next locked journal open adopts the orphan
+    # exactly once (head 0 -> 1), then the new append lands at seq 2.
+    from mutation_lease_harness import append_tx as harness_append_tx
+    from mutation_lease_harness import effects_create, node
+
+    harness_append_tx(env, "7" * 32, effects_create(node("second")))
+    assert read_manifest(env.paths).journal_head_seq == 2
+    assert record_path.exists()  # adopted, never quarantined
+    assert list(env.paths.quarantine_dir.iterdir()) == []
+    assert read_manifest(env.paths).dirty_status.active is False
+
+
 def test_kill_after_journaled_before_cache_apply(tmp_path):
     env = make_lease_env(tmp_path, ACCOUNT_A)
     code = _driver(
@@ -218,6 +279,12 @@ def test_kill_after_journaled_before_cache_apply(tmp_path):
 
 
 def test_kill_after_cache_apply_before_release(tmp_path):
+    """§16.5 'after local cache apply, before release' (Chain 2, A4): now
+    performs an OBSERVABLE mocked local cache application before death (the
+    'cache-applied' marker).  The S05 substrate has no real cache-apply
+    step — S07 owns it — so the durable governance state is deliberately
+    state-equivalent to 'after journaled, before local cache apply'; the
+    marker proves the application genuinely preceded the kill."""
     env = make_lease_env(tmp_path, ACCOUNT_A)
     code = _driver(
         _JOURNAL_HELPERS
@@ -226,11 +293,16 @@ def test_kill_after_cache_apply_before_release(tmp_path):
         + "asyncio.run(mlg.mark_mutation_verified(handle, 'canonical_get', jobs_root=JOBS))\n"
         + "record, _m = append_tx(handle.transaction_id)\n"
         + "asyncio.run(mlg.mark_mutation_journaled(handle, record.sequence, record.transaction_id, jobs_root=JOBS))\n"
-        + "# (process-local cache application is replay-recoverable)\n"
+        + "# Observable mocked local cache application BEFORE death: process-\n"
+        + "# local cache application is replay-recoverable, so a journaled\n"
+        + "# lease reaps cleanly whether or not it happened — but the\n"
+        + "# application genuinely precedes the kill here.\n"
+        + "open(os.path.join(JOBS, 'cache-applied'), 'w').write('applied')\n"
         + "os._exit(42)"
     )
     proc = run_subprocess(code, str(env.jobs_root))
     assert proc.returncode == 42, proc.stderr
+    assert (env.jobs_root / "cache-applied").exists()  # the application preceded death
     sweep = _sweep_and_advance(env)
     assert len(sweep.reaped_mutation_lease_ids) == 1
     assert read_manifest(env.paths).dirty_status.active is False

@@ -428,7 +428,7 @@ async def _acquire_or_join(
         # package eagerly (circular safety).
         from ..mutation_lease_governance import capture_barrier_required_token_ids
 
-        req_lease_ids = capture_barrier_required_token_ids(
+        req_lease_ids = await capture_barrier_required_token_ids(
             _jobs_root(paths), manifest.account_scope_id, cancel_check=cancel_check
         )
         async with coherence_lock_async(paths):
@@ -781,7 +781,7 @@ async def _own_full_refresh(
             from ..mutation_lease_governance import clear_covered_barrier_required_tokens
 
             try:
-                clearing = clear_covered_barrier_required_tokens(
+                clearing = await clear_covered_barrier_required_tokens(
                     _jobs_root(paths),
                     manifest.account_scope_id,
                     cut.barrier_required_lease_ids,

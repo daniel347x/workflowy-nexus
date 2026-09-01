@@ -50,6 +50,7 @@ from .effects import (
 from .errors import (
     CoherenceAccountMismatchError,
     CoherenceError,
+    CoherenceLockError,
     CoherenceSchemaError,
     EffectValidationError,
     JournalIntegrityError,
@@ -425,11 +426,19 @@ def inspect_active_journal_tail(
     )
 
 
+# Chain 2 (S05 Remediation, A1): the retirement path is called INLINE from
+# async checkpoint/full-refresh/compat-patch bodies, so BOTH mutex attempts it
+# makes are non-blocking (one try, zero wait) — a busy coherence.mutex (here)
+# or admission.mutex (the F1 staged reference collection) defers the whole
+# warning-only pass to the next run instead of stalling the event loop.
+_RETIREMENT_MUTEX_TIMEOUT_SECONDS = 0.0
+
+
 # @beacon[
 #   id=coherence@journal-retirement,
 #   slice_labels=nexus--architecture,ra-coherence,ra-coherence-journal,carto-governance,core-v1-keep,
 #   kind=ast,
-#   comment=S04 physical journal retirement (§10.7): under the coherence mutex read the CURRENT durable floor and capture exact below-floor record paths; delete outside the mutex, exact-path/sequence re-checked against the captured floor (the floor never moves backward; adopters hold the mutex while copying; a Windows sharing failure merely leaves retryable residue). Cleanup failure warns, never hard-dirties — the published epoch is already coherent. Retires residue from checkpoint, full-refresh, and compat-patch cuts alike (A5). S05 Remediation A2: physical retirement is DEFERRED for incorporated records whose transaction IDs a sent/verified mutation lease still references (staged, non-nested admission-mutex reference collection AFTER the coherence-mutex floor capture; defer-all fail-closed on an unclassifiable lease artifact) — exact dead-owner journal proof remains recoverable until the lease reaches journaled or disappears, then ordinary maintenance retires the residue. Remediation Round 2 (F1): the staged admission-mutex reference collection is NON-BLOCKING (timeout_seconds=0) — a busy mutex defers the whole warning-only pass to the next run rather than stalling the async checkpoint/refresh callers' event loop.,
+#   comment=S04 physical journal retirement (§10.7): under the coherence mutex read the CURRENT durable floor and capture exact below-floor record paths; delete outside the mutex, exact-path/sequence re-checked against the captured floor (the floor never moves backward; adopters hold the mutex while copying; a Windows sharing failure merely leaves retryable residue). Cleanup failure warns, never hard-dirties — the published epoch is already coherent. Retires residue from checkpoint, full-refresh, and compat-patch cuts alike (A5). S05 Remediation A2: physical retirement is DEFERRED for incorporated records whose transaction IDs a sent/verified mutation lease still references (staged, non-nested admission-mutex reference collection AFTER the coherence-mutex floor capture; defer-all fail-closed on an unclassifiable lease artifact) — exact dead-owner journal proof remains recoverable until the lease reaches journaled or disappears, then ordinary maintenance retires the residue. Remediation Round 2 (F1): the staged admission-mutex reference collection is NON-BLOCKING (timeout_seconds=0) — a busy mutex defers the whole warning-only pass to the next run rather than stalling the async checkpoint/refresh callers' event loop. Remediation Chain 2 (A1): the coherence-mutex floor-capture attempt is NON-BLOCKING too — this warning-only path runs inline from async checkpoint/refresh/compat-patch bodies, so a busy mutex defers the ENTIRE pass with a distinct diagnostic rather than polling behind the contention ceiling.,
 # ]
 def retire_incorporated_journal_records(
     paths: CoherencePaths,
@@ -471,23 +480,48 @@ def retire_incorporated_journal_records(
     artifact; exact-proof preservation is never weakened (unknown
     references retire nothing).
 
+    Chain 2 (A1): the COHERENCE-mutex floor-capture attempt is likewise
+    NON-BLOCKING (one try, zero wait).  This warning-only retirement path
+    is called inline from async checkpoint/full-refresh/compat-patch
+    bodies, and a synchronous wait behind a contended coherence mutex
+    would stall the event loop exactly like the admission-mutex case F1
+    closed.  A busy coherence mutex defers the ENTIRE pass (nothing is
+    retired; eligibility was never computed) with a distinct diagnostic;
+    the next checkpoint/refresh/seal-open pass retries.  Only BUSY is
+    handled in-band — a broken/unavailable mutex keeps its pre-existing
+    propagation into the callers' warning channels.
+
     Crash after manifest publication but before retirement is harmless;
     crash before manifest publication retires nothing.  Cleanup failure
     produces a warning, never a hard barrier — the new epoch is already
     coherent.  Returns ``(retired_count, warnings)``.
     """
 
-    with coherence_lock(paths):
-        manifest = read_manifest(paths, required=True)
-        assert manifest is not None
-        floor = manifest.journal_floor_seq
-        account_scope_id = manifest.account_scope_id
-        eligible: list[Path] = []
-        if paths.journal_dir.exists():
-            for entry in sorted(paths.journal_dir.iterdir()):
-                sequence = parse_journal_record_filename(entry.name)
-                if sequence is not None and sequence < floor:
-                    eligible.append(entry)
+    try:
+        with coherence_lock(
+            paths, timeout_seconds=_RETIREMENT_MUTEX_TIMEOUT_SECONDS
+        ):
+            manifest = read_manifest(paths, required=True)
+            assert manifest is not None
+            floor = manifest.journal_floor_seq
+            account_scope_id = manifest.account_scope_id
+            eligible: list[Path] = []
+            if paths.journal_dir.exists():
+                for entry in sorted(paths.journal_dir.iterdir()):
+                    sequence = parse_journal_record_filename(entry.name)
+                    if sequence is not None and sequence < floor:
+                        eligible.append(entry)
+    except CoherenceLockError as exc:
+        if exc.busy:
+            # Chain 2 (A1): busy — defer the ENTIRE warning-only pass to
+            # the next run rather than stalling an async caller's event
+            # loop behind the contention ceiling.  Fail-closed in effect:
+            # eligibility was never computed, so nothing is retired.
+            return 0, [
+                "journal retirement deferred: coherence.mutex busy; the "
+                "warning-only pass defers to the next run"
+            ]
+        raise
     retired = 0
     warnings: list[str] = []
     referenced: frozenset[str] = frozenset()

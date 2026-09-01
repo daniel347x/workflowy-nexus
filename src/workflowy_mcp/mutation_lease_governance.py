@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 import math
 import os
@@ -782,6 +783,76 @@ class MutationLeaseHandle:
         )
 
 
+_TIMING_KEYS = (
+    "adoption_ms",
+    "region_derivation_ms",
+    "admission_sweep_ms",
+    "waited_ms",
+    "phase_write_ms",
+    "release_ms",
+)
+
+
+@dataclass(frozen=True)
+class MutationLeaseTimingRecord:
+    """§15.3 bounded internal production timing record (Chain 2, A3).
+
+    ONE record type covers revalidated acquisition, phase transitions, and
+    release; each surface populates only its own spans and leaves the rest
+    at 0.0, so every emitted record carries ALL locked keys.  Internal
+    diagnostics only — never a verbose payload on public MCP replies
+    (S18 owns any verbose surface).
+    """
+
+    adoption_ms: float = 0.0
+    region_derivation_ms: float = 0.0
+    admission_sweep_ms: float = 0.0
+    waited_ms: float = 0.0
+    phase_write_ms: float = 0.0
+    release_ms: float = 0.0
+
+    def to_dict(self) -> dict[str, float]:
+        return {key: float(getattr(self, key)) for key in _TIMING_KEYS}
+
+
+def _emit_lease_timing(operation: str, record: MutationLeaseTimingRecord) -> None:
+    """The ONE structured §15.3 timing log event (Chain 2, A3).
+
+    Diagnostic-only: a logging failure must never break a mutation
+    lifecycle, and there is no second timing authority anywhere.
+    """
+
+    try:
+        LOGGER.info(
+            "mutation_lease_timing operation=%s %s",
+            operation,
+            json.dumps(record.to_dict(), sort_keys=True),
+        )
+    except Exception:  # noqa: BLE001 — diagnostics never break mutations
+        pass
+
+
+def _sweep_with_optional_timing(
+    jobs_root: Any,
+    sweep_kwargs: Mapping[str, Any] | None,
+    *,
+    monotonic_fn: Callable[[], float],
+    sweep_timing: dict[str, float] | None,
+) -> Any:
+    """The ONE shared-sweep call with optional §15.3 admission_sweep_ms
+    accumulation (Chain 2, A3) — never a second sweep, only measurement."""
+
+    if sweep_timing is None:
+        return gov.sweep_region_governance_locked(jobs_root, **dict(sweep_kwargs or {}))
+    started = monotonic_fn()
+    try:
+        return gov.sweep_region_governance_locked(jobs_root, **dict(sweep_kwargs or {}))
+    finally:
+        sweep_timing["admission_sweep_ms"] = sweep_timing.get(
+            "admission_sweep_ms", 0.0
+        ) + max(0.0, (monotonic_fn() - started) * 1000.0)
+
+
 @dataclass(frozen=True)
 class MutationLeaseAcquisitionResult:
     """The orchestrator's finalized acquisition outcome (§4.1/§12)."""
@@ -793,6 +864,7 @@ class MutationLeaseAcquisitionResult:
     adopted_epoch_id: str
     adopted_sequence: int
     finalized_snapshot: Any = None
+    timings: MutationLeaseTimingRecord | None = None
 
 
 def mutation_lease_path_for(
@@ -1150,7 +1222,7 @@ def mutation_barrier_required_tokens(
     return MutationBarrierTokens(tuple(sorted(tokens)), tuple(sorted(blocking)))
 
 
-def capture_barrier_required_token_ids(
+async def capture_barrier_required_token_ids(
     jobs_root: str | os.PathLike[str] | None,
     account_scope_id: str,
     *,
@@ -1159,18 +1231,26 @@ def capture_barrier_required_token_ids(
     """§10.2 step 1: capture the sorted exact flagged lease IDs for one account
     under ``admission.mutex`` (released before any coherence-mutex use — no
     nested locks).  Lock-free early exit when no lease directory exists.
+
+    Chain 2 (A1): the mutex is acquired through the ASYNC admission-lock
+    facade.  The sole caller is the async refresh orchestration
+    (``_acquire_or_join``), where the cut MUST be captured before claim
+    publication — so the capture awaits contention with cancel-aware
+    event-loop-safe polling rather than stalling the loop in a
+    synchronous wait (and rather than deferring: the cut cannot be
+    skipped).
     """
 
     paths = governance_paths(jobs_root)
     if not paths.mutation_leases_dir.exists():
         return ()
-    with gov.os_lock(paths.admission_mutex, cancel_check=cancel_check):
+    async with gov.async_os_lock(paths.admission_mutex, cancel_check=cancel_check):
         return mutation_barrier_required_tokens(
             paths.jobs_root, account_scope_id=account_scope_id
         ).tokens
 
 
-def clear_covered_barrier_required_tokens(
+async def clear_covered_barrier_required_tokens(
     jobs_root: str | os.PathLike[str] | None,
     account_scope_id: str,
     lease_ids: Iterable[str],
@@ -1186,6 +1266,13 @@ def clear_covered_barrier_required_tokens(
     idempotent no-ops; a replacement/mismatch/newer token is preserved.
     Checkpoint/compat-patch publications NEVER call this.  Cleanup failure
     returns an advisory and keeps the artifact (hard-stop stays active).
+
+    Chain 2 (A1): the mutex is acquired through the ASYNC admission-lock
+    facade.  The sole caller is the async owning full refresh (step 7c),
+    so a contended mutex is awaited with cancel-aware event-loop-safe
+    polling; on inability to clear (including the acquisition ceiling
+    surfacing as an error to the caller's advisory channel) the token is
+    preserved and hard-stop equivalence stays active.
     """
 
     paths = governance_paths(jobs_root)
@@ -1196,7 +1283,7 @@ def clear_covered_barrier_required_tokens(
     ids = [str(value) for value in lease_ids if str(value or "").strip()]
     if not ids:
         return {"cleared": cleared, "preserved": preserved, "advisories": advisories}
-    with gov.os_lock(paths.admission_mutex, cancel_check=cancel_check):
+    async with gov.async_os_lock(paths.admission_mutex, cancel_check=cancel_check):
         for lease_id in ids:
             try:
                 artifact_path = mutation_lease_path_for(lease_id, paths.jobs_root)
@@ -1564,6 +1651,8 @@ async def acquire_mutation_lease_set_async(
     unlink_fn: Callable[[Path], Any] | None = None,
     sweep_kwargs: Mapping[str, Any] | None = None,
     now_epoch: float | None = None,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+    sweep_timing: dict[str, float] | None = None,
 ) -> MutationLeaseHandle:
     """Acquire one all-or-none lease set over typed regions (§7.1).
 
@@ -1595,7 +1684,12 @@ async def acquire_mutation_lease_set_async(
         timeout_seconds=mutex_wait_seconds,
         cancel_check=cancel_check,
     ):
-        sweep = gov.sweep_region_governance_locked(paths.jobs_root, **dict(sweep_kwargs or {}))
+        sweep = _sweep_with_optional_timing(
+            paths.jobs_root,
+            sweep_kwargs,
+            monotonic_fn=monotonic_fn,
+            sweep_timing=sweep_timing,
+        )
         # A2: a sweep-produced recovery plan / newly established
         # barrier_required artifact refuses the acquisition BEFORE the
         # candidate artifact is written.
@@ -1748,8 +1842,17 @@ async def _acquire_lease_with_bounded_wait_async(
             count += 1
             now = monotonic_fn()
             if now >= deadline:
+                # Chain 2 (A2): the bounded wait has ENDED — the re-raised
+                # refusal carries the configured retry guidance, the waited
+                # duration, and the contention count, and is no longer
+                # marked waitable (a fresh wait is the caller's decision,
+                # never a hidden continuation of this one).  Immediate
+                # long-lived/CARTO refusals (waitable=False above) are
+                # untouched.
                 exc.conflict["waited_seconds"] = max(0.0, now - start)
                 exc.conflict["contention_count"] = count
+                exc.retry_after = float(config.mutation_lease_retry_after_seconds)
+                exc.waitable = False
                 raise
             paths = governance_paths(acquire_kwargs.get("jobs_root"))
             await _cancel_check_async(cancel_check, paths.admission_mutex)
@@ -1805,6 +1908,7 @@ async def advance_mutation_lease_phase_async(
     cancel_check: Callable[[], Any] | None = None,
     atomic_writer: Callable[[str | os.PathLike[str], Mapping[str, Any]], Any] = atomic_write_json,
     now_epoch: float | None = None,
+    monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> MutationLeaseSet:
     """Advance one live-owned lease through its monotonic lifecycle (§8.1).
 
@@ -1850,43 +1954,55 @@ async def advance_mutation_lease_phase_async(
     root = gov.get_jobs_root(jobs_root)
     paths = governance_paths(root)
     artifact_path = Path(handle.artifact_path)
-    async with gov.async_os_lock(
-        paths.admission_mutex,
-        timeout_seconds=mutex_wait_seconds,
-        cancel_check=cancel_check,
-    ):
-        try:
-            lease = read_mutation_lease_set(artifact_path)
-        except FileNotFoundError as exc:
-            raise MutationLeasePhaseError(
-                f"mutation lease artifact is absent at '{artifact_path}'"
-            ) from exc
-        _verify_owner_token(handle, lease)
-        current = _PHASE_ORDER[lease.phase]
-        target = _PHASE_ORDER[target_phase]
-        if target == current:
-            # Same-phase exact retry is idempotent (§8.1) — identical
-            # evidence only; conflicting evidence on a retry fails loudly.
-            if target_phase == "journaled" and (
-                lease.journal_sequence != journal_sequence
-                or lease.journal_transaction_id != journal_transaction_id
-            ):
+    # §15.3 (Chain 2, A3): measure the durable phase-write block and emit the
+    # ONE structured timing event (fires on success AND failure — a failed
+    # phase write is exactly the DO-NOT-SEND signal and its cost is real).
+    write_started = monotonic_fn()
+    try:
+        async with gov.async_os_lock(
+            paths.admission_mutex,
+            timeout_seconds=mutex_wait_seconds,
+            cancel_check=cancel_check,
+        ):
+            try:
+                lease = read_mutation_lease_set(artifact_path)
+            except FileNotFoundError as exc:
                 raise MutationLeasePhaseError(
-                    "journaled retry carries different journal evidence"
+                    f"mutation lease artifact is absent at '{artifact_path}'"
+                ) from exc
+            _verify_owner_token(handle, lease)
+            current = _PHASE_ORDER[lease.phase]
+            target = _PHASE_ORDER[target_phase]
+            if target == current:
+                # Same-phase exact retry is idempotent (§8.1) — identical
+                # evidence only; conflicting evidence on a retry fails loudly.
+                if target_phase == "journaled" and (
+                    lease.journal_sequence != journal_sequence
+                    or lease.journal_transaction_id != journal_transaction_id
+                ):
+                    raise MutationLeasePhaseError(
+                        "journaled retry carries different journal evidence"
+                    )
+                return lease
+            if target != current + 1:
+                raise MutationLeasePhaseError(
+                    f"illegal lease phase transition {lease.phase} -> {target_phase} "
+                    "(monotonic acquired->sent->verified->journaled; no skips/regressions)"
                 )
-            return lease
-        if target != current + 1:
-            raise MutationLeasePhaseError(
-                f"illegal lease phase transition {lease.phase} -> {target_phase} "
-                "(monotonic acquired->sent->verified->journaled; no skips/regressions)"
-            )
-        changes: dict[str, Any] = {"phase": target_phase}
-        if target_phase == "journaled":
-            changes["journal_sequence"] = int(journal_sequence)
-            changes["journal_transaction_id"] = str(journal_transaction_id)
-        updated = lease.with_updates(now=gov.utc_now_iso(now_epoch), **changes)
-        atomic_writer(artifact_path, updated.to_dict())
-        return updated
+            changes: dict[str, Any] = {"phase": target_phase}
+            if target_phase == "journaled":
+                changes["journal_sequence"] = int(journal_sequence)
+                changes["journal_transaction_id"] = str(journal_transaction_id)
+            updated = lease.with_updates(now=gov.utc_now_iso(now_epoch), **changes)
+            atomic_writer(artifact_path, updated.to_dict())
+            return updated
+    finally:
+        _emit_lease_timing(
+            f"phase_write:{target_phase}",
+            MutationLeaseTimingRecord(
+                phase_write_ms=max(0.0, (monotonic_fn() - write_started) * 1000.0)
+            ),
+        )
 
 
 async def mark_mutation_sent(handle: MutationLeaseHandle, **kwargs: Any) -> MutationLeaseSet:
@@ -2025,6 +2141,7 @@ async def release_mutation_lease_set_async(
     sleep_fn: Callable[[float], Any] = asyncio.sleep,
     queue_on_failure: bool = True,
     raise_on_failure: bool = True,
+    monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> list[str]:
     """Release one live-owned lease with bounded retry + supervision (§8.4).
 
@@ -2040,103 +2157,115 @@ async def release_mutation_lease_set_async(
             f"unknown release disposition {disposition!r} "
             f"(closed set: {sorted(_RELEASE_DISPOSITIONS)})"
         )
-    root = gov.get_jobs_root(jobs_root)
-    barrier_evidence_ok = False
-    if disposition == "hard_barrier_established" and barrier_generation is not None:
-        status = await hard_stop_state(
-            coherence_paths(handle.account_scope_id, jobs_root=root)
-        )
-        barrier_evidence_ok = bool(
-            status.hard_dirty and status.hard_generation >= int(barrier_generation)
-        )
-        if not barrier_evidence_ok:
-            raise MutationLeasePhaseError(
-                f"release disposition 'hard_barrier_established': generation "
-                f"{barrier_generation} is not covered by the active hard barrier "
-                f"(generation {status.hard_generation})"
-            )
-    paths = governance_paths(root)
-    key = f"mutation-lease-release:{handle.lease_id}"
-    artifact_paths = [handle.artifact_path]
-
-    def _queue() -> None:
-        if queue_on_failure:
-            gov._schedule_cleanup_obligation(
-                key,
-                {
-                    "key": key,
-                    "kind": "mutation_lease_release",
-                    "jobs_root": str(root),
-                    "handle": {
-                        "lease_id": handle.lease_id,
-                        "transaction_id": handle.transaction_id,
-                        "account_scope_id": handle.account_scope_id,
-                        "regions": [region.to_dict() for region in handle.regions],
-                        "hold_mode": handle.hold_mode,
-                        "artifact_path": handle.artifact_path,
-                    },
-                    "disposition": disposition,
-                    "barrier_generation": barrier_generation,
-                    "mutex_wait_seconds": float(mutex_wait_seconds),
-                    "artifact_paths": list(artifact_paths),
-                },
-            )
-
-    outcome = CleanupAttemptResult("blocked", tuple(artifact_paths))
+    # §15.3 (Chain 2, A3): measure the release operation and emit the ONE
+    # structured timing event on every exit (success, token-mismatch, and
+    # bounded-retry failure alike).
+    release_started = monotonic_fn()
     try:
-        for attempt in range(max(1, int(immediate_attempts))):
-            async with gov.async_os_lock(
-                paths.admission_mutex,
-                timeout_seconds=mutex_wait_seconds,
-                cancel_check=cancel_check,
-            ):
-                outcome = _release_mutation_lease_locked_outcome(
-                    handle,
-                    disposition=disposition,
-                    barrier_evidence_ok=barrier_evidence_ok,
-                    jobs_root=paths.jobs_root,
-                    unlink_fn=unlink_fn,
+        root = gov.get_jobs_root(jobs_root)
+        barrier_evidence_ok = False
+        if disposition == "hard_barrier_established" and barrier_generation is not None:
+            status = await hard_stop_state(
+                coherence_paths(handle.account_scope_id, jobs_root=root)
+            )
+            barrier_evidence_ok = bool(
+                status.hard_dirty and status.hard_generation >= int(barrier_generation)
+            )
+            if not barrier_evidence_ok:
+                raise MutationLeasePhaseError(
+                    f"release disposition 'hard_barrier_established': generation "
+                    f"{barrier_generation} is not covered by the active hard barrier "
+                    f"(generation {status.hard_generation})"
                 )
-            artifact_paths = list(outcome.artifact_paths)
-            if outcome.status in {"released", "already_absent"}:
-                gov._clear_cleanup_obligation(key)
-                return []
-            if outcome.status == "token_mismatch_or_ambiguous":
-                gov._clear_cleanup_obligation(key)
-                LOGGER.warning(
-                    "Mutation lease release token mismatch at %s; exact original "
-                    "artifact is absent and the replacement is preserved.",
-                    outcome.artifact_paths[0] if outcome.artifact_paths else handle.artifact_path,
+        paths = governance_paths(root)
+        key = f"mutation-lease-release:{handle.lease_id}"
+        artifact_paths = [handle.artifact_path]
+
+        def _queue() -> None:
+            if queue_on_failure:
+                gov._schedule_cleanup_obligation(
+                    key,
+                    {
+                        "key": key,
+                        "kind": "mutation_lease_release",
+                        "jobs_root": str(root),
+                        "handle": {
+                            "lease_id": handle.lease_id,
+                            "transaction_id": handle.transaction_id,
+                            "account_scope_id": handle.account_scope_id,
+                            "regions": [region.to_dict() for region in handle.regions],
+                            "hold_mode": handle.hold_mode,
+                            "artifact_path": handle.artifact_path,
+                        },
+                        "disposition": disposition,
+                        "barrier_generation": barrier_generation,
+                        "mutex_wait_seconds": float(mutex_wait_seconds),
+                        "artifact_paths": list(artifact_paths),
+                    },
                 )
-                return []
-            if attempt + 1 < max(1, int(immediate_attempts)):
-                awaited = sleep_fn(float(retry_delay_seconds))
-                if inspect.isawaitable(awaited):
-                    await awaited
-    except asyncio.CancelledError:
-        _queue()
-        raise
-    except MutationLeasePhaseError:
-        raise
-    except BaseException as exc:  # noqa: BLE001
-        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+
+        outcome = CleanupAttemptResult("blocked", tuple(artifact_paths))
+        try:
+            for attempt in range(max(1, int(immediate_attempts))):
+                async with gov.async_os_lock(
+                    paths.admission_mutex,
+                    timeout_seconds=mutex_wait_seconds,
+                    cancel_check=cancel_check,
+                ):
+                    outcome = _release_mutation_lease_locked_outcome(
+                        handle,
+                        disposition=disposition,
+                        barrier_evidence_ok=barrier_evidence_ok,
+                        jobs_root=paths.jobs_root,
+                        unlink_fn=unlink_fn,
+                    )
+                artifact_paths = list(outcome.artifact_paths)
+                if outcome.status in {"released", "already_absent"}:
+                    gov._clear_cleanup_obligation(key)
+                    return []
+                if outcome.status == "token_mismatch_or_ambiguous":
+                    gov._clear_cleanup_obligation(key)
+                    LOGGER.warning(
+                        "Mutation lease release token mismatch at %s; exact original "
+                        "artifact is absent and the replacement is preserved.",
+                        outcome.artifact_paths[0] if outcome.artifact_paths else handle.artifact_path,
+                    )
+                    return []
+                if attempt + 1 < max(1, int(immediate_attempts)):
+                    awaited = sleep_fn(float(retry_delay_seconds))
+                    if inspect.isawaitable(awaited):
+                        await awaited
+        except asyncio.CancelledError:
+            _queue()
             raise
+        except MutationLeasePhaseError:
+            raise
+        except BaseException as exc:  # noqa: BLE001
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            _queue()
+            message = (
+                "Mutation lease release could not acquire or use admission.mutex; "
+                f"region ownership remains fail-closed at {artifact_paths}: {exc}"
+            )
+            if raise_on_failure:
+                raise MutationLeaseReleaseError(message, artifact_paths=artifact_paths) from exc
+            return list(artifact_paths)
         _queue()
         message = (
-            "Mutation lease release could not acquire or use admission.mutex; "
-            f"region ownership remains fail-closed at {artifact_paths}: {exc}"
+            f"Mutation lease release remains fail-closed after bounded retry; blocking "
+            f"artifacts: {artifact_paths}. Automatic cleanup retry remains active."
         )
         if raise_on_failure:
-            raise MutationLeaseReleaseError(message, artifact_paths=artifact_paths) from exc
+            raise MutationLeaseReleaseError(message, artifact_paths=artifact_paths)
         return list(artifact_paths)
-    _queue()
-    message = (
-        f"Mutation lease release remains fail-closed after bounded retry; blocking "
-        f"artifacts: {artifact_paths}. Automatic cleanup retry remains active."
-    )
-    if raise_on_failure:
-        raise MutationLeaseReleaseError(message, artifact_paths=artifact_paths)
-    return list(artifact_paths)
+    finally:
+        _emit_lease_timing(
+            "release",
+            MutationLeaseTimingRecord(
+                release_ms=max(0.0, (monotonic_fn() - release_started) * 1000.0)
+            ),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2155,6 +2284,8 @@ async def _rescan_conflicts_after_rebase(
     config: Any,
     sweep_kwargs: Mapping[str, Any] | None,
     cancel_check: Callable[[], Any] | None,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+    sweep_timing: dict[str, float] | None = None,
 ) -> MutationLeaseConflictError | None:
     """The A1b post-acquisition COMPLETE overlap rescan (§12.3 step 7).
 
@@ -2169,7 +2300,12 @@ async def _rescan_conflicts_after_rebase(
 
     paths = governance_paths(jobs_root)
     async with gov.async_os_lock(paths.admission_mutex, cancel_check=cancel_check):
-        sweep = gov.sweep_region_governance_locked(paths.jobs_root, **dict(sweep_kwargs or {}))
+        sweep = _sweep_with_optional_timing(
+            paths.jobs_root,
+            sweep_kwargs,
+            monotonic_fn=monotonic_fn,
+            sweep_timing=sweep_timing,
+        )
         if sweep.mutation_recovery_plans:
             raise MutationBarrierRequiredError(
                 "mutation lease revalidation refused: the sweep established a "
@@ -2266,13 +2402,20 @@ async def acquire_revalidated_mutation_lease_async(
         root = coherence.account_root.parent.parent
 
     # 1. Establish/enter the S03 operation boundary and adopt manifest head T1.
+    # §15.3 (Chain 2, A3): bounded internal timing accumulators — populated
+    # through the admission and emitted as ONE record at finalization.
+    adoption_ms = 0.0
+    region_derivation_ms = 0.0
+    sweep_timing: dict[str, float] = {}
     existing = current_operation_cache(required=False)
     if existing is not None and existing.owner is _authority_identity(client):
         snapshot = existing
     else:
+        adoption_started = monotonic_fn()
         snapshot = await establish_admission_snapshot(
             client, operation_label, cancel_check=cancel_check
         )
+        adoption_ms += max(0.0, (monotonic_fn() - adoption_started) * 1000.0)
 
     def _head_advanced_since(view: Any) -> bool:
         manifest = read_manifest(coherence, required=True)
@@ -2296,6 +2439,13 @@ async def acquire_revalidated_mutation_lease_async(
                 handle, disposition="nothing_sent", jobs_root=root
             )
             raise
+        timings = MutationLeaseTimingRecord(
+            adoption_ms=adoption_ms,
+            region_derivation_ms=region_derivation_ms,
+            admission_sweep_ms=float(sweep_timing.get("admission_sweep_ms", 0.0)),
+            waited_ms=max(0.0, float(contention.get("waited_seconds", 0.0)) * 1000.0),
+        )
+        _emit_lease_timing("acquisition", timings)
         return MutationLeaseAcquisitionResult(
             handle=handle,
             waited_seconds=float(contention.get("waited_seconds", 0.0)),
@@ -2304,10 +2454,13 @@ async def acquire_revalidated_mutation_lease_async(
             adopted_epoch_id=view.epoch_id,
             adopted_sequence=view.adopted_sequence,
             finalized_snapshot=current_operation_cache(required=False),
+            timings=timings,
         )
 
     contention: dict[str, Any] = {"waited_seconds": 0.0, "contention_count": 0}
+    region_started = monotonic_fn()
     regions = normalize_mutation_regions(region_factory(snapshot))
+    region_derivation_ms += max(0.0, (monotonic_fn() - region_started) * 1000.0)
     reacquired = False
     for attempt in (1, 2):
         # 3/9. Acquire the lease set over the current region derivation.
@@ -2329,6 +2482,7 @@ async def acquire_revalidated_mutation_lease_async(
             atomic_writer=atomic_writer,
             unlink_fn=unlink_fn,
             sweep_kwargs=sweep_kwargs,
+            sweep_timing=sweep_timing,
             contention=per_attempt,
         )
         contention["waited_seconds"] += float(per_attempt.get("waited_seconds", 0.0))
@@ -2351,6 +2505,8 @@ async def acquire_revalidated_mutation_lease_async(
                     config=config,
                     sweep_kwargs=sweep_kwargs,
                     cancel_check=cancel_check,
+                    monotonic_fn=monotonic_fn,
+                    sweep_timing=sweep_timing,
                 )
                 if conflict is not None:
                     await release_mutation_lease_set_async(
@@ -2366,10 +2522,14 @@ async def acquire_revalidated_mutation_lease_async(
 
         # 6/7. Head advanced: rebase during the admission phase, re-derive,
         # and rerun the COMPLETE overlap predicate (A1b).
+        adoption_started = monotonic_fn()
         rebased = await rebase_during_admission(
             client, operation_label, cancel_check=cancel_check
         )
+        adoption_ms += max(0.0, (monotonic_fn() - adoption_started) * 1000.0)
+        region_started = monotonic_fn()
         regions2 = normalize_mutation_regions(region_factory(rebased))
+        region_derivation_ms += max(0.0, (monotonic_fn() - region_started) * 1000.0)
         try:
             conflict = await _rescan_conflicts_after_rebase(
                 jobs_root=root,
@@ -2381,6 +2541,8 @@ async def acquire_revalidated_mutation_lease_async(
                 config=config,
                 sweep_kwargs=sweep_kwargs,
                 cancel_check=cancel_check,
+                monotonic_fn=monotonic_fn,
+                sweep_timing=sweep_timing,
             )
         except BaseException:
             # A2 plan / unclassifiable / unexpected: release the candidate

@@ -108,6 +108,44 @@ async def test_wait_budget_expiry_returns_typed_refusal(tmp_path):
 
 
 @async_test
+async def test_short_conflict_expiry_carries_configured_retry_after(tmp_path):
+    """Chain 2 (A2) regression: at wait-budget expiry the short-lease conflict
+    result carries the CONFIGURED mutation_lease_retry_after_seconds, the
+    waited duration, the contention count, and a waitable/refusal state
+    consistent with the wait having ended (no hidden continuation).  The
+    immediate long-lived refusal behavior is locked separately below."""
+    env = make_lease_env(tmp_path, ACCOUNT_A, nodes=_CACHE.values())
+    make_lease(env, regions=_regions())  # short holder stays acquired
+    monotonic = {"now": 0.0}
+
+    def fake_monotonic() -> float:
+        monotonic["now"] += 0.05
+        return monotonic["now"]
+
+    async def noop_sleep(seconds: float) -> None:
+        return None
+
+    with pytest.raises(MutationLeaseConflictError) as exc_info:
+        await _acquire_lease_with_bounded_wait_async(
+            account_scope_id=env.account,
+            operation_kind="test_op",
+            regions=_regions(),
+            jobs_root=env.jobs_root,
+            cache_by_id=_CACHE,
+            wait_seconds=0.2,
+            poll_seconds=0.05,
+            sleep_fn=noop_sleep,
+            monotonic_fn=fake_monotonic,
+        )
+    configured = float(mlg._governance_config().mutation_lease_retry_after_seconds)
+    assert exc_info.value.retry_after == pytest.approx(configured)
+    assert exc_info.value.conflict["waited_seconds"] >= 0.2
+    assert exc_info.value.conflict["contention_count"] >= 1
+    # The bounded wait has ENDED: not marked waitable any longer.
+    assert exc_info.value.waitable is False
+
+
+@async_test
 async def test_cancellation_during_wait(tmp_path):
     env = make_lease_env(tmp_path, ACCOUNT_A, nodes=_CACHE.values())
     make_lease(env, regions=_regions())
