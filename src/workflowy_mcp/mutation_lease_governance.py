@@ -1829,8 +1829,12 @@ async def _acquire_lease_with_bounded_wait_async(
     count = 0
     while True:
         try:
+            # Chain 2 Round 2 (F1): forward the adapter's clock into the raw
+            # acquisition helper so its §15.3 sweep measurement uses the SAME
+            # injected monotonic_fn as every other span (previously the raw
+            # helper fell back to real time.monotonic).
             handle = await acquire_mutation_lease_set_async(
-                cancel_check=cancel_check, **acquire_kwargs
+                cancel_check=cancel_check, monotonic_fn=monotonic_fn, **acquire_kwargs
             )
             if contention is not None:
                 contention["waited_seconds"] = max(0.0, monotonic_fn() - start)

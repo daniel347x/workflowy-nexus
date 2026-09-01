@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 
+import pytest
 from mutation_lease_harness import (
     ACCOUNT_A,
     async_test,
@@ -122,7 +123,11 @@ async def test_acquisition_timings_with_injected_clock_are_deterministic(tmp_pat
     # each populated span is a positive multiple of the 1ms injected step.
     assert payload["adoption_ms"] > 0.0  # a fresh T1 adoption was measured
     assert payload["region_derivation_ms"] > 0.0
-    assert payload["admission_sweep_ms"] > 0.0  # the one shared sweep ran
+    # Chain 2 Round 2 (F1): the injected clock is now forwarded through the
+    # bounded-wait adapter into the raw acquisition helper, so the initial
+    # sweep's measured span is EXACTLY one injected 1ms step (start+end) —
+    # strictly deterministic, never a wall-clock measurement.
+    assert payload["admission_sweep_ms"] == pytest.approx(1.0, abs=1e-9)
     assert payload["phase_write_ms"] == 0.0  # no phase write at acquisition
     assert payload["release_ms"] == 0.0
     await mlg.release_mutation_lease_set_async(
