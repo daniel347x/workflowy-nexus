@@ -14,6 +14,9 @@ Contracts implemented here:
   spurious extra generation is harmless, while a post-cut event deduped
   onto a pre-cut generation would be wrongly cleared by an in-flight
   refresh cut), exact bounded diagnostics, and durable-only return.
+  :func:`raise_global_dirty_barrier_async` (S05 Remediation Chain 3) is
+  the same ONE authority for asyncio event-loop threads (async lock
+  facade + an exact lease-token coverage guard), never a second writer.
 - **Status** (:func:`read_coherence_boundary_status` /
   :func:`hard_stop_state`): the ONE boundary-status authority (H1).  The
   lock-free capture path serves operation-boundary advisory capture; the
@@ -60,6 +63,8 @@ from .paths import (
     journal_record_filename,
 )
 from .schema import (
+    FULL_REFRESH_KINDS,
+    REFRESH_CLAIM_ACTIVE_STATUSES,
     CoherenceManifest,
     DirtyBarrierState,
     JournalProducer,
@@ -68,6 +73,7 @@ from .schema import (
     manifest_with_updates,
     read_external_dirt,
     read_manifest,
+    read_refresh_claim,
     utc_now,
     write_manifest,
 )
@@ -140,11 +146,24 @@ class CoherenceBoundaryStatus:
 
 @dataclass(frozen=True)
 class BarrierPublicationResult:
-    """The outcome of one :func:`raise_global_dirty_barrier` call."""
+    """The outcome of one :func:`raise_global_dirty_barrier` call.
+
+    The two ``covered_by_*`` dispositions (``changed=False``) are returned
+    only by the async adapter when its exact lease-token coverage guard
+    skips the raise: an authoritative full refresh's persisted claim cut
+    conclusively covers the token (completed), or an in-flight full
+    refresh's claim cut already captured it (active — coverage pending,
+    not yet proven).
+    """
 
     state: DirtyBarrierState
     changed: bool
-    disposition: Literal["raised", "already_raised_same_event"]
+    disposition: Literal[
+        "raised",
+        "already_raised_same_event",
+        "covered_by_completed_refresh",
+        "covered_by_active_refresh",
+    ]
 
 
 @dataclass(frozen=True)
@@ -284,42 +303,13 @@ def _canonical_region_identity(affected_region: dict | None) -> str | None:
     return json.dumps(affected_region, sort_keys=True, separators=(",", ":"))
 
 
-# @beacon[
-#   id=coherence@dirty-barrier,
-#   slice_labels=nexus--architecture,ra-coherence,carto-governance,core-v1-keep,
-#   kind=ast,
-#   comment=S04 durable global hard dirty barrier authority: monotonic generation under the coherence mutex; idempotent same-fully-specified-event dedupe (anonymous blank-transaction events ALWAYS advance — the post-cut clearing hole, A2); bounded secret-free diagnostics; durable-only return; only an authoritative S02 full refresh may clear.,
-# ]
-def raise_global_dirty_barrier(
-    paths: CoherencePaths,
-    *,
+def _normalize_barrier_event(
     reason_code: str,
-    transaction_id: str | None = None,
-    affected_region: dict | None = None,
-    detail: str | None = None,
-    fs_ops: DurableFileOps | None = None,
-) -> BarrierPublicationResult:
-    """Durably raise (or idempotently re-report) the global hard barrier.
-
-    Flow (§5.2), all under the cross-process coherence mutex:
-
-    1. read and strictly validate the manifest/account/journal integrity
-       required to replace the manifest — a malformed or unclassifiable
-       lineage keeps its S01 fail-closed error; the barrier NEVER guesses
-       through corrupt lineage (invariant 6);
-    2. normalize reason / transaction / region / bounded detail;
-    3. compare the event identity ``(reason_code, transaction_id, canonical
-       affected_region)`` against the active barrier — the identity is
-       fully specified ONLY when ``transaction_id`` is nonblank (A2);
-    4. the exact same fully specified event already active returns
-       unchanged (``already_raised_same_event``) so retries do not
-       manufacture generations; an anonymous event ALWAYS advances;
-    5. otherwise increment ``generation`` exactly once, activate, and
-       persist through the S01 durable manifest replacement with CAS
-       guards — every non-dirt manifest field preserved byte-for-byte
-       apart from ``updated_at``;
-    6. return only after the new manifest is durable.
-    """
+    transaction_id: str | None,
+    affected_region: dict | None,
+    detail: str | None,
+) -> tuple[str | None, dict | None, str | None]:
+    """Pre-lock event validation/normalization shared by BOTH facades."""
 
     if reason_code not in BARRIER_REASONS_ACTIVE:
         raise CoherenceSchemaError(
@@ -339,47 +329,216 @@ def raise_global_dirty_barrier(
         bounded_detail = str(detail)
         if len(bounded_detail) > _DETAIL_LIMIT:
             bounded_detail = bounded_detail[:_DETAIL_LIMIT]
+    return tx, affected_region, bounded_detail
 
-    with coherence_lock(paths):
-        manifest = read_manifest(paths, required=True)
-        assert manifest is not None
-        _validate_committed_range(paths, manifest)
 
-        active = manifest.dirty_status
-        if (
-            active.active
-            and tx is not None
-            and active.transaction_id == tx
-            and active.reason_code == reason_code
-            and _canonical_region_identity(active.affected_region)
-            == _canonical_region_identity(affected_region)
-        ):
-            # The exact same FULLY SPECIFIED event is already active:
-            # idempotent re-report, no manufactured generation (§5.2 step 4).
-            return BarrierPublicationResult(
-                state=active, changed=False, disposition="already_raised_same_event"
-            )
+def _raise_global_dirty_barrier_locked(
+    paths: CoherencePaths,
+    *,
+    reason_code: str,
+    tx: str | None,
+    affected_region: dict | None,
+    bounded_detail: str | None,
+    fs_ops: DurableFileOps | None,
+) -> BarrierPublicationResult:
+    """THE ONE locked barrier-publication body (§5.2), shared by the sync
+    authority and the async adapter so there is exactly ONE implementation:
 
-        new_barrier = DirtyBarrierState(
-            schema_version=1,
-            account_scope_id=manifest.account_scope_id,
-            active=True,
-            generation=active.generation + 1,
-            reason_code=reason_code,
-            detail=bounded_detail,
-            transaction_id=tx,
-            affected_region=affected_region,
-            raised_at=utc_now(),
+    1. read and strictly validate the manifest/account/journal integrity
+       required to replace the manifest — a malformed or unclassifiable
+       lineage keeps its S01 fail-closed error; the barrier NEVER guesses
+       through corrupt lineage (invariant 6);
+    2. compare the event identity ``(reason_code, transaction_id, canonical
+       affected_region)`` against the active barrier — the identity is
+       fully specified ONLY when ``transaction_id`` is nonblank (A2);
+    3. the exact same fully specified event already active returns
+       unchanged (``already_raised_same_event``) so retries do not
+       manufacture generations; an anonymous event ALWAYS advances;
+    4. otherwise increment ``generation`` exactly once, activate, and
+       persist through the S01 durable manifest replacement with CAS
+       guards — every non-dirt manifest field preserved byte-for-byte
+       apart from ``updated_at``;
+    5. return only after the new manifest is durable.
+    """
+
+    manifest = read_manifest(paths, required=True)
+    assert manifest is not None
+    _validate_committed_range(paths, manifest)
+
+    active = manifest.dirty_status
+    if (
+        active.active
+        and tx is not None
+        and active.transaction_id == tx
+        and active.reason_code == reason_code
+        and _canonical_region_identity(active.affected_region)
+        == _canonical_region_identity(affected_region)
+    ):
+        # The exact same FULLY SPECIFIED event is already active:
+        # idempotent re-report, no manufactured generation (§5.2 step 4).
+        return BarrierPublicationResult(
+            state=active, changed=False, disposition="already_raised_same_event"
         )
-        new_manifest = write_manifest(
+
+    new_barrier = DirtyBarrierState(
+        schema_version=1,
+        account_scope_id=manifest.account_scope_id,
+        active=True,
+        generation=active.generation + 1,
+        reason_code=reason_code,
+        detail=bounded_detail,
+        transaction_id=tx,
+        affected_region=affected_region,
+        raised_at=utc_now(),
+    )
+    new_manifest = write_manifest(
+        paths,
+        manifest_with_updates(manifest, dirty_status=new_barrier),
+        expected_epoch_id=manifest.epoch_id,
+        expected_head_seq=manifest.journal_head_seq,
+        fs_ops=fs_ops,
+    )
+    return BarrierPublicationResult(
+        state=new_manifest.dirty_status, changed=True, disposition="raised"
+    )
+
+
+# @beacon[
+#   id=coherence@dirty-barrier,
+#   slice_labels=nexus--architecture,ra-coherence,carto-governance,core-v1-keep,
+#   kind=ast,
+#   comment=S04 durable global hard dirty barrier authority: monotonic generation under the coherence mutex; idempotent same-fully-specified-event dedupe (anonymous blank-transaction events ALWAYS advance — the post-cut clearing hole, A2); bounded secret-free diagnostics; durable-only return; only an authoritative S02 full refresh may clear. S05 Remediation Chain 3 (Items A+C): the locked publication body is now ONE shared implementation (_raise_global_dirty_barrier_locked) run by this synchronous facade under coherence_lock and by raise_global_dirty_barrier_async under coherence_lock_async — one authority, two lock facades, never a second barrier writer.,
+# ]
+def raise_global_dirty_barrier(
+    paths: CoherencePaths,
+    *,
+    reason_code: str,
+    transaction_id: str | None = None,
+    affected_region: dict | None = None,
+    detail: str | None = None,
+    fs_ops: DurableFileOps | None = None,
+) -> BarrierPublicationResult:
+    """Durably raise (or idempotently re-report) the global hard barrier.
+
+    The synchronous facade: normalize the event, then run THE ONE locked
+    publication body under the synchronous cross-process coherence mutex.
+    Callers on an asyncio event-loop thread must use
+    :func:`raise_global_dirty_barrier_async` instead — a synchronous
+    acquisition parks the loop for the whole mutex ceiling.
+    """
+
+    tx, affected_region, bounded_detail = _normalize_barrier_event(
+        reason_code, transaction_id, affected_region, detail
+    )
+    with coherence_lock(paths):
+        return _raise_global_dirty_barrier_locked(
             paths,
-            manifest_with_updates(manifest, dirty_status=new_barrier),
-            expected_epoch_id=manifest.epoch_id,
-            expected_head_seq=manifest.journal_head_seq,
+            reason_code=reason_code,
+            tx=tx,
+            affected_region=affected_region,
+            bounded_detail=bounded_detail,
             fs_ops=fs_ops,
         )
-        return BarrierPublicationResult(
-            state=new_manifest.dirty_status, changed=True, disposition="raised"
+
+
+def _refresh_claim_lease_token_coverage(
+    claim: Any, lease_id: str
+) -> str | None:
+    """Exact lease-token coverage evidence from the persisted refresh claim.
+
+    Returns ``covered_by_completed_refresh`` when a COMPLETED full-refresh
+    claim's captured cut lists the exact ``barrier_required`` lease id (the
+    covering epoch already published — coverage PROVEN, even when the
+    post-publish token deletion failed and the artifact survives), and
+    ``covered_by_active_refresh`` when an IN-FLIGHT full-refresh claim's
+    cut already captured the token (coverage PENDING — the refresh may
+    still fail, so neither a barrier raise nor a deletion is justified
+    yet).  ``None`` otherwise: no claim, a failed claim, a claim without a
+    cut, a checkpoint/compat-patch claim (those NEVER clear generations or
+    tokens), or a cut that does not list the token.
+    """
+
+    if claim is None or claim.cut_token is None:
+        return None
+    if claim.refresh_kind not in FULL_REFRESH_KINDS:
+        return None
+    if lease_id not in set(claim.cut_token.barrier_required_lease_ids):
+        return None
+    if claim.status == "completed":
+        return "covered_by_completed_refresh"
+    if claim.status in REFRESH_CLAIM_ACTIVE_STATUSES:
+        return "covered_by_active_refresh"
+    return None
+
+
+# @beacon[
+#   id=coherence@dirty-barrier-async,
+#   slice_labels=nexus--architecture,ra-coherence,carto-governance,core-v1-keep,
+#   kind=ast,
+#   comment=S05 Remediation Chain 3 (Items A+C) async-safe adapter around the ONE S04 barrier authority: identical publication semantics (the shared locked body), but the coherence mutex is acquired through the async facade so MCP event-loop threads never synchronously poll the ~10s ceiling; an acquisition timeout/cancellation surfaces as an ordinary failure the caller's double-fault retention handles (flagged lease + cleanup obligation retained — uncertain ownership is never cleaned). The optional exact lease-token coverage guard (skip_if_lease_token_covered) is evaluated UNDER THE SAME coherence-mutex hold as the raise, and the refresh claim (with its cut) is minted under that same mutex — so no refresh can finalize a covering cut between the check and the raise: a token already covered by a completed full refresh terminates as healed (no false post-refresh barrier), a token captured by an in-flight full refresh keeps its recovery obligation pending, and anything else publishes normally.,
+# ]
+async def raise_global_dirty_barrier_async(
+    paths: CoherencePaths,
+    *,
+    reason_code: str,
+    transaction_id: str | None = None,
+    affected_region: dict | None = None,
+    detail: str | None = None,
+    fs_ops: DurableFileOps | None = None,
+    skip_if_lease_token_covered: str | None = None,
+    lock_timeout_seconds: float | None = None,
+    cancel_check: Callable[[], Any] | None = None,
+) -> BarrierPublicationResult:
+    """Async-safe adapter around THE ONE S04 barrier authority.
+
+    Identical semantics to :func:`raise_global_dirty_barrier` (the shared
+    locked body runs verbatim), but the coherence mutex is acquired
+    through :func:`coherence_lock_async` (bounded cancel-aware async
+    polling) so an event-loop thread is never parked in a synchronous
+    sleep-poll.  An acquisition timeout or cancellation raises
+    :class:`CoherenceLockError` (busy/broken) like any other publication
+    failure — callers retain the flagged lease and its cleanup obligation
+    and NEVER clean uncertain ownership on this path.
+
+    ``skip_if_lease_token_covered`` (S05 Remediation Chain 3, Item A):
+    when it names an exact ``barrier_required`` mutation-lease id, the
+    raise is SKIPPED with a coverage disposition (``changed=False``) when
+    the persisted refresh claim's cut conclusively covers that token.  The
+    guard is evaluated UNDER THE SAME coherence-mutex hold as the raise,
+    and the refresh claim (with its captured cut) is minted under that
+    same mutex — so the check and the raise are atomic against cut
+    finalization: a barrier raised before a refresh mints its cut is
+    captured by that cut and cleared (covered), while a token already
+    covered by a completed full refresh terminates as healed instead of
+    manufacturing a false post-refresh barrier.
+    """
+
+    tx, affected_region, bounded_detail = _normalize_barrier_event(
+        reason_code, transaction_id, affected_region, detail
+    )
+    lock_kwargs: dict[str, Any] = {}
+    if lock_timeout_seconds is not None:
+        lock_kwargs["timeout_seconds"] = float(lock_timeout_seconds)
+    if cancel_check is not None:
+        lock_kwargs["cancel_check"] = cancel_check
+    async with coherence_lock_async(paths, **lock_kwargs):
+        if skip_if_lease_token_covered:
+            coverage = _refresh_claim_lease_token_coverage(
+                read_refresh_claim(paths), skip_if_lease_token_covered
+            )
+            if coverage is not None:
+                manifest = read_manifest(paths, required=True)
+                assert manifest is not None
+                return BarrierPublicationResult(
+                    state=manifest.dirty_status, changed=False, disposition=coverage
+                )
+        return _raise_global_dirty_barrier_locked(
+            paths,
+            reason_code=reason_code,
+            tx=tx,
+            affected_region=affected_region,
+            bounded_detail=bounded_detail,
+            fs_ops=fs_ops,
         )
 
 

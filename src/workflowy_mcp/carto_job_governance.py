@@ -3157,8 +3157,24 @@ async def retry_cleanup_obligations_async(
                     obligation["jobs_root"],
                     [obligation["plan"]],
                 )
+                # S05 Remediation Chain 3 (Item A): the obligation discharges
+                # when the plan TERMINATES — cleaned (barrier raised here),
+                # cleaned_covered (a completed covering refresh healed the
+                # uncertainty), already_absent / already_healed (the exact
+                # artifact is gone), or token_mismatch_preserved (a
+                # replacement artifact is preserved and the stale plan
+                # terminates).  barrier_publication_failed, cleanup_failed,
+                # unclassifiable_preserved, and covered_pending_refresh all
+                # KEEP the obligation (fail-closed; never discharge while
+                # the outcome is uncertain or coverage is merely pending).
                 success = all(
-                    entry.get("outcome") in {"cleaned", "already_absent", "token_mismatch_preserved"}
+                    entry.get("outcome") in {
+                        "cleaned",
+                        "cleaned_covered",
+                        "already_absent",
+                        "already_healed",
+                        "token_mismatch_preserved",
+                    }
                     for entry in _summary.get("plans", [])
                 )
             else:

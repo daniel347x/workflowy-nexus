@@ -69,7 +69,7 @@ from .carto_job_governance import (
     current_process_identity,
     governance_paths,
 )
-from .coherence.barrier import hard_stop_state, raise_global_dirty_barrier
+from .coherence.barrier import hard_stop_state, raise_global_dirty_barrier_async
 from .coherence.journal_store import _read_record_file
 from .coherence.paths import CoherencePaths, coherence_paths
 from .coherence.schema import read_manifest
@@ -1414,7 +1414,7 @@ def sent_verified_transaction_references(
 #   id=carto-governance@mutation-recovery-advance,
 #   slice_labels=carto-governance,ra-carto-jobs,ra-coherence,core-v1-keep,
 #   kind=ast,
-#   comment=S05 no-nested-lock dead-owner recovery advance (§9.3 stage 2+): after admission.mutex release, publish S04's hard barrier (lease_owner_died_after_send; lease transaction id makes trigger retries idempotently dedupe), then reacquire admission.mutex and exact-token-clean the covered artifact; barrier-publication failure retains the artifact (globally hard-stopping through barrier_required) and registers ONE exact-token cleanup/barrier supervisor (§9.5) — the only durable evidence of a possibly-committed unjournaled mutation is never discarded.,
+#   comment=S05 no-nested-lock dead-owner recovery advance (§9.3 stage 2+): after admission.mutex release, publish S04's hard barrier (lease_owner_died_after_send; lease transaction id makes trigger retries idempotently dedupe), then reacquire admission.mutex and exact-token-clean the covered artifact; barrier-publication failure retains the artifact (globally hard-stopping through barrier_required) and registers ONE exact-token cleanup/barrier supervisor (§9.5) — the only durable evidence of a possibly-committed unjournaled mutation is never discarded. Remediation Chain 3 (Items A+C): advancement is now generation/token aware — an exact-token pre-check under admission.mutex terminates an already-absent plan as healed (already_healed) and preserves a replacement artifact (token_mismatch_preserved) without any barrier, the barrier publication runs through the ASYNC adapter (event-loop-safe; timeout/cancellation retains flag + obligation), and its exact lease-token coverage guard (evaluated under the same coherence-mutex hold as the raise) skips the raise when an authoritative full refresh's claim cut covers the token — completed coverage exact-token-deletes a retained artifact (cleaned_covered), in-flight coverage keeps the obligation pending (covered_pending_refresh) — closing the stale-retry/publish-after-refresh race with durable serialized evidence, never a mere unlocked pre-check.,
 # ]
 async def advance_mutation_recovery_plans_async(
     jobs_root: str | os.PathLike[str] | None,
@@ -1425,17 +1425,42 @@ async def advance_mutation_recovery_plans_async(
     atomic_writer: Callable[[str | os.PathLike[str], Mapping[str, Any]], Any] = atomic_write_json,
     unlink_fn: Callable[[Path], Any] | None = None,
     fs_ops: Any = None,
+    barrier_lock_timeout_seconds: float | None = None,
 ) -> dict[str, Any]:
     """Advance sweep-produced recovery plans AFTER ``admission.mutex`` release.
 
-    Stage 2+ of the no-nested-lock protocol (§9.3): publish S04's hard
-    barrier (reason ``lease_owner_died_after_send``; the lease's transaction
-    id makes retries idempotently dedupe), then reacquire ``admission.mutex``
-    and exact-token-clean the covered artifact.  On a barrier-publication
-    failure the artifact is retained (still globally hard-stopping through
-    ``barrier_required``) and ONE exact-token async cleanup/barrier
-    supervisor is registered (§9.5) — the only durable evidence of a
-    possibly-committed unjournaled mutation is never discarded.
+    Stage 2+ of the no-nested-lock protocol (§9.3), generation/token aware
+    (S05 Remediation Chain 3, Items A+C):
+
+    * STAGE A (``admission.mutex``) — exact-token liveness check BEFORE any
+      barrier consideration.  An already-absent exact artifact terminates
+      as ``already_healed`` (only exact-token authorities ever delete it:
+      a covering refresh's clearing or a completed advance's cleanup — the
+      uncertainty is represented/resolved either way, so NO new barrier is
+      raised).  A replacement/mismatch artifact is preserved and the stale
+      plan terminates (``token_mismatch_preserved``) — historical barrier
+      evidence never authorizes touching someone else's artifact.  An
+      exact match missing its flag is re-flagged durably (fail-closed).
+    * STAGE B (``coherence.mutex``, ASYNC — never a synchronous sleep-poll
+      on the event-loop thread) — publish S04's hard barrier through the
+      async adapter (reason ``lease_owner_died_after_send``; the lease's
+      transaction id makes retries idempotently dedupe).  The adapter's
+      exact lease-token coverage guard is evaluated UNDER THE SAME
+      coherence-mutex hold as the raise, and the refresh claim (with its
+      cut) is minted under that same mutex, so the decision is atomic
+      against cut finalization: a token covered by a COMPLETED full
+      refresh skips the raise (``covered_by_completed_refresh``) and a
+      token captured by an IN-FLIGHT full refresh skips it pending proof
+      (``covered_by_active_refresh``).  Acquisition timeout/cancellation
+      and every other publication failure retains the artifact (still
+      globally hard-stopping through ``barrier_required``) and registers
+      ONE exact-token async cleanup/barrier supervisor (§9.5) — uncertain
+      ownership is never cleaned on this path.
+    * STAGE C (``admission.mutex``) — exact-token cleanup: delete after a
+      raise (``cleaned``) or after completed-refresh coverage
+      (``cleaned_covered``); a token captured by an in-flight refresh is
+      left for the refresh's own clearing and the obligation stays pending
+      (``covered_pending_refresh``).
     """
 
     root = gov.get_jobs_root(jobs_root)
@@ -1446,8 +1471,53 @@ async def advance_mutation_recovery_plans_async(
         account = str(plan.get("account_scope_id") or "")
         artifact_path = Path(str(plan.get("artifact_path") or ""))
         entry: dict[str, Any] = {"lease_id": lease_id, "artifact_path": str(artifact_path)}
+        # ── Stage A (admission.mutex): exact-token liveness check (Item A) ──
+        paths = governance_paths(root)
+        async with gov.async_os_lock(paths.admission_mutex, cancel_check=cancel_check):
+            if not artifact_path.exists():
+                # Already exact-token-cleared (a covering refresh's clearing
+                # or a completed advance's cleanup): terminate as healed —
+                # a stale obligation must NOT recreate hard dirt (Item A).
+                entry["outcome"] = "already_healed"
+                outcomes.append(entry)
+                continue
+            try:
+                current = read_mutation_lease_set(artifact_path)
+            except Exception as exc:  # noqa: BLE001 — preserve fail-closed
+                entry["outcome"] = "unclassifiable_preserved"
+                entry["error"] = str(exc)
+                outcomes.append(entry)
+                continue
+            if (
+                current.lease_id != lease_id
+                or current.transaction_id != transaction_id
+                or current.account_scope_id != account
+            ):
+                # A replacement/mismatch artifact is NOT this plan's lease:
+                # preserve it and terminate the stale plan — never delete it
+                # on this plan's historical barrier evidence.
+                entry["outcome"] = "token_mismatch_preserved"
+                outcomes.append(entry)
+                continue
+            if not current.barrier_required:
+                # The exact artifact lost its flag (anomalous — no shipped
+                # path unsets it): re-establish the durable evidence under
+                # this mutex before proceeding (fail-closed; invariant 10).
+                try:
+                    atomic_writer(
+                        artifact_path,
+                        current.with_updates(
+                            barrier_required=True, now=gov.utc_now_iso(now_epoch)
+                        ).to_dict(),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    entry["outcome"] = "unclassifiable_preserved"
+                    entry["error"] = str(exc)
+                    outcomes.append(entry)
+                    continue
+        # ── Stage B (coherence.mutex, ASYNC — Item C): conditional publish ──
         try:
-            raise_global_dirty_barrier(
+            publication = await raise_global_dirty_barrier_async(
                 coherence_paths(account, jobs_root=root),
                 reason_code=LEASE_OWNER_DIED_AFTER_SEND,
                 transaction_id=transaction_id or None,
@@ -1458,6 +1528,9 @@ async def advance_mutation_recovery_plans_async(
                     f"operation {plan.get('operation_kind')!r})"
                 ),
                 fs_ops=fs_ops,
+                skip_if_lease_token_covered=lease_id or None,
+                lock_timeout_seconds=barrier_lock_timeout_seconds,
+                cancel_check=cancel_check,
             )
         except Exception as exc:  # noqa: BLE001 — double-fault retention (§9.5)
             entry["outcome"] = "barrier_publication_failed"
@@ -1481,8 +1554,21 @@ async def advance_mutation_recovery_plans_async(
                 exc,
             )
             continue
-        # Barrier durable (raised or idempotent same event): exact-token clean.
-        paths = governance_paths(root)
+        if publication.disposition == "covered_by_active_refresh":
+            # An authoritative full refresh IN FLIGHT already captured this
+            # exact token in its persisted cut: raising now would mint a
+            # post-cut generation that survives the refresh (the Item A
+            # race).  Coverage is not yet PROVEN (the refresh may fail), so
+            # the plan is NOT discharged: no barrier, no deletion — the
+            # obligation stays pending and re-evaluates after the refresh
+            # resolves (its own clearing deletes the artifact on success;
+            # a failed refresh re-plans at the next sweep and the barrier
+            # is raised then).
+            entry["outcome"] = "covered_pending_refresh"
+            outcomes.append(entry)
+            continue
+        # ── Stage C (admission.mutex): exact-token cleanup ──
+        covered_by_completed = publication.disposition == "covered_by_completed_refresh"
         async with gov.async_os_lock(paths.admission_mutex, cancel_check=cancel_check):
             if not artifact_path.exists():
                 entry["outcome"] = "already_absent"
@@ -1495,13 +1581,18 @@ async def advance_mutation_recovery_plans_async(
                 entry["error"] = str(exc)
                 outcomes.append(entry)
                 continue
-            if current.lease_id != lease_id or not current.barrier_required:
+            if (
+                current.lease_id != lease_id
+                or current.transaction_id != transaction_id
+                or current.account_scope_id != account
+                or not current.barrier_required
+            ):
                 entry["outcome"] = "token_mismatch_preserved"
                 outcomes.append(entry)
                 continue
             try:
                 (unlink_fn or (lambda path: path.unlink()))(artifact_path)
-                entry["outcome"] = "cleaned"
+                entry["outcome"] = "cleaned_covered" if covered_by_completed else "cleaned"
             except Exception as exc:  # noqa: BLE001 — retry next trigger
                 entry["outcome"] = "cleanup_failed"
                 entry["error"] = str(exc)
@@ -2129,7 +2220,7 @@ def _release_mutation_lease_locked_outcome(
 #   id=carto-governance@mutation-lease-release,
 #   slice_labels=carto-governance,ra-carto-jobs,ra-coherence,core-v1-keep,
 #   kind=ast,
-#   comment=S05 live-owner mutation-lease release authority: four closed dispositions (journaled / nothing_sent / conclusively_not_committed / hard_barrier_established) with phase/evidence preconditions enforced under admission.mutex — a plain sent/verified release is forbidden; exact-token bounded retry mirrors the audited Q3 release with one persistent process-local cleanup supervisor per obligation; token mismatch preserves the replacement and reports non-release without deleting it.,
+#   comment=S05 live-owner mutation-lease release authority: four closed dispositions (journaled / nothing_sent / conclusively_not_committed / hard_barrier_established) with phase/evidence preconditions enforced under admission.mutex — a plain sent/verified release is forbidden; exact-token bounded retry mirrors the audited Q3 release with one persistent process-local cleanup supervisor per obligation; token mismatch preserves the replacement and reports non-release without deleting it. Remediation Chain 3 (Item B): hard_barrier_established barrier-generation evidence is now generation-MONOTONIC — the counter is preserved across clears and the S02 epoch publisher is the only clearing authority, so hard_generation >= G is valid evidence whether G remains active (uncertainty represented) OR was conclusively cleared by a covering full refresh (uncertainty healed); a queued release obligation therefore survives an authoritative covering refresh instead of failing before the artifact is ever inspected, while a generation that was never reached (or an unrelated non-covering event) can never authorize deletion.,
 # ]
 async def release_mutation_lease_set_async(
     handle: MutationLeaseHandle,
@@ -2150,10 +2241,11 @@ async def release_mutation_lease_set_async(
     """Release one live-owned lease with bounded retry + supervision (§8.4).
 
     ``hard_barrier_established`` accepts the artifact's own
-    ``barrier_required`` flag, or an exact S04 barrier generation covered by
-    the currently active hard barrier (verified OUTSIDE the mutex — the
-    hard-stop read takes the coherence mutex and must never nest under
-    ``admission.mutex``, invariant 12).
+    ``barrier_required`` flag, or an exact S04 barrier generation that is
+    either still ACTIVE or was CONCLUSIVELY CLEARED by a covering full
+    refresh (generation-monotonic evidence, S05 Remediation Chain 3 Item B;
+    verified OUTSIDE the mutex — the hard-stop read takes the coherence
+    mutex and must never nest under ``admission.mutex``, invariant 12).
     """
 
     if disposition not in _RELEASE_DISPOSITIONS:
@@ -2172,14 +2264,31 @@ async def release_mutation_lease_set_async(
             status = await hard_stop_state(
                 coherence_paths(handle.account_scope_id, jobs_root=root)
             )
+            # S05 Remediation Chain 3 (Item B): generation-MONOTONIC
+            # historical evidence.  The barrier generation counter is
+            # monotonic and PRESERVED across clears, and the S02 epoch
+            # publisher is the ONLY clearing authority — so a counter >= G
+            # means exactly one of two safe states: (a) the barrier is
+            # still ACTIVE at/above G (the lease's uncertainty remains
+            # represented — the pre-Chain-3 case), or (b) generation G was
+            # CONCLUSIVELY CLEARED by an authoritative full refresh whose
+            # cut covered it (the uncertainty G represented is healed,
+            # which is sufficient historical evidence for exact-token
+            # release).  A counter < G is unreachable once G was genuinely
+            # raised, so an unrelated non-covering event can never
+            # authorize the deletion — and a queued release obligation
+            # survives the covering refresh instead of failing before the
+            # artifact is ever inspected.
             barrier_evidence_ok = bool(
-                status.hard_dirty and status.hard_generation >= int(barrier_generation)
+                int(barrier_generation) >= 1
+                and status.hard_generation >= int(barrier_generation)
             )
             if not barrier_evidence_ok:
                 raise MutationLeasePhaseError(
                     f"release disposition 'hard_barrier_established': generation "
-                    f"{barrier_generation} is not covered by the active hard barrier "
-                    f"(generation {status.hard_generation})"
+                    f"{barrier_generation} was never raised, or was neither active "
+                    f"nor conclusively cleared by a covering refresh (current "
+                    f"barrier generation counter {status.hard_generation})"
                 )
         paths = governance_paths(root)
         key = f"mutation-lease-release:{handle.lease_id}"

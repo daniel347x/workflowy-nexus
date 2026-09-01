@@ -38,7 +38,8 @@ DIRTY_STATUS_READ_ALLOWLIST = {
     ("src/workflowy_mcp/coherence/schema.py", "CoherenceManifest.__post_init__"): "schema validation",
     ("src/workflowy_mcp/coherence/schema.py", "CoherenceManifest.to_dict"): "serialization",
     ("src/workflowy_mcp/coherence/barrier.py", "_compose_boundary_status"): "the boundary-status authority",
-    ("src/workflowy_mcp/coherence/barrier.py", "raise_global_dirty_barrier"): "barrier publication",
+    ("src/workflowy_mcp/coherence/barrier.py", "_raise_global_dirty_barrier_locked"): "barrier publication (the ONE locked body, both facades)",
+    ("src/workflowy_mcp/coherence/barrier.py", "raise_global_dirty_barrier_async"): "barrier publication (async adapter coverage-state read)",
     ("src/workflowy_mcp/coherence/epoch_publisher.py", "publish_epoch"): "S02 clearing + A3 publication-time carry-forward",
     ("src/workflowy_mcp/coherence/refresh_authority.py", "_required_generations"): "S02 cut computation",
     ("src/workflowy_mcp/coherence/refresh_authority.py", "_acquire_or_join"): "S02 cut minting",
@@ -174,9 +175,9 @@ def test_dirty_status_fence_catches_injected_direct_read(tmp_path):
 WRITE_MANIFEST_CALLER_REGISTRY = {
     (
         "src/workflowy_mcp/coherence/barrier.py",
-        "raise_global_dirty_barrier",
+        "_raise_global_dirty_barrier_locked",
     ): {
-        "role": "barrier-only write",
+        "role": "barrier-only write (the ONE locked body shared by both facades)",
         "permitted_fields": frozenset({"dirty_status"}),
     },
     (

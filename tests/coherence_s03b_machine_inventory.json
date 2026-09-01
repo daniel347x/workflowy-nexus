@@ -133,7 +133,7 @@
   "registry_file": "tests/coherence_s03b_registry.json",
   "task_spawn_sites": [
     "src/workflowy_mcp/carto_job_governance.py:2781::_schedule_cleanup_obligation [create_isolated_context_task]",
-    "src/workflowy_mcp/carto_job_governance.py:4187::_isolated_task_factory [create_isolated_context_task]",
+    "src/workflowy_mcp/carto_job_governance.py:4203::_isolated_task_factory [create_isolated_context_task]",
     "src/workflowy_mcp/client/api_client_core.py:1598::WorkFlowyClientCore._send_workflowy_write [create_task]",
     "src/workflowy_mcp/client/api_client_core.py:2631::WorkFlowyClientCore.create_node [create_task]",
     "src/workflowy_mcp/coherence/checkpoint.py:653::request_checkpoint_if_due [create_isolated_context_task]",
