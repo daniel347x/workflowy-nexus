@@ -785,6 +785,11 @@ async def _own_full_refresh(
                     _jobs_root(paths),
                     manifest.account_scope_id,
                     cut.barrier_required_lease_ids,
+                    # F1 (S05 Remediation Chain 3, Round 2): when a deletion
+                    # fails, the covering epoch/cut evidence is recorded on
+                    # the retained artifact so coverage proof survives
+                    # refresh_publication.json turnover.
+                    covered_epoch_id=publication.epoch_id,
                 )
                 barrier_required_cleared = tuple(clearing["cleared"])
                 barrier_clear_advisories = list(clearing["advisories"])

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from pathlib import Path
 
 import pytest
 from coherence_harness import fault_ops
@@ -43,7 +44,7 @@ from mutation_lease_harness import (
 from workflowy_mcp import carto_job_governance as gov
 from workflowy_mcp import mutation_lease_governance as mlg
 from workflowy_mcp.coherence.barrier import raise_global_dirty_barrier
-from workflowy_mcp.coherence.refresh_authority import run_full_refresh
+from workflowy_mcp.coherence.refresh_authority import run_compat_patch, run_full_refresh
 from workflowy_mcp.coherence.schema import read_manifest, read_refresh_claim
 
 _NODES = [node("vault"), node("repo", parent_id="vault"), node("file", parent_id="repo")]
@@ -430,6 +431,91 @@ async def test_completed_covering_refresh_deletes_retained_artifact(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# Round-2 F1 — completed-refresh coverage survives refresh-claim turnover
+# ---------------------------------------------------------------------------
+
+
+@async_test
+async def test_completed_refresh_coverage_survives_claim_turnover(tmp_path, monkeypatch):
+    """F1 (WO-S05-REMEDIATION-CHAIN-3-ROUND-2): a covering full refresh
+    publishes → the exact token unlink fails and the artifact survives (the
+    covering epoch/cut evidence is recorded ON the retained artifact) → a
+    compat patch REPLACES refresh_publication.json (the claim-carried
+    coverage is gone) → the stale recovery retry executes.  Assert: no
+    barrier is raised, the exact artifact is cleaned, the obligation is
+    removed.  Pre-fix the retry saw no surviving full-refresh coverage in
+    the rotated claim and raised a FALSE dirty barrier
+    (lease_owner_died_after_send)."""
+    env = make_lease_env(tmp_path, ACCOUNT_A, nodes=_NODES)
+    lease, plan = await _flag_dead_sent_lease(env)
+    key = await _queue_failed_recovery_obligation(env, plan)
+    artifact_name = f"{lease.lease_id}.lease.json"
+    try:
+        # The covering refresh's exact-token deletion fails (injected, only
+        # for the lease artifact): the artifact survives — WITH the covering
+        # epoch evidence recorded on it.
+        real_unlink = Path.unlink
+
+        def failing_unlink(self, *args, **kwargs):
+            if str(self).endswith(artifact_name):
+                raise OSError("simulated unlink failure")
+            return real_unlink(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", failing_unlink)
+        outcome = await run_full_refresh(
+            paths=env.paths,
+            fetch=_fetch(),
+            refresh_kind="recovery",
+            settle_seconds=0.0,
+            snapshot_dir=env.snapshot_dir,
+        )
+        assert outcome.status == "published"
+        assert outcome.barrier_required_cleared == ()
+        assert outcome.barrier_required_clear_failed is True
+        survivors = _files(env)
+        assert len(survivors) == 1
+        retained = mlg.read_mutation_lease_set(survivors[0])
+        assert retained.lease_id == lease.lease_id
+        assert retained.barrier_required is True
+        # The durable coverage evidence rides the retained artifact itself.
+        assert getattr(retained, "covered_by_epoch_id", None) == outcome.epoch_id
+        assert getattr(retained, "covered_at", None)
+        monkeypatch.undo()  # restore Path.unlink so later cleanup can delete
+
+        # A compat patch publishes an epoch and REPLACES
+        # refresh_publication.json with its own claim — the completed
+        # full-refresh coverage no longer appears in the fixed-path claim.
+        patch_outcome = await run_compat_patch(
+            paths=env.paths,
+            patches=[{"id": "file", "name": "renamed-by-compat-patch"}],
+            snapshot_dir=env.snapshot_dir,
+        )
+        assert patch_outcome.status == "published"
+        claim = read_refresh_claim(env.paths)
+        assert claim is not None and claim.refresh_kind == "compat_patch"
+
+        # The stale recovery retry: the artifact-carried coverage evidence
+        # survives the claim turnover — NO barrier is raised, the exact
+        # artifact is cleaned, and the obligation discharges.
+        summary = await mlg.advance_mutation_recovery_plans_async(env.jobs_root, [plan])
+        assert summary["plans"][0]["outcome"] == "cleaned_covered"
+        assert _files(env) == []
+        manifest = read_manifest(env.paths)
+        assert manifest.dirty_status.active is False
+        assert manifest.dirty_status.generation == 0  # no false post-refresh barrier
+        result = await gov.retry_cleanup_obligations_async(keys=(key,))
+        assert result["released"] == [key]
+        assert result["remaining"] == []
+        assert not any(entry["key"] == key for entry in gov.pending_cleanup_obligations())
+        tokens = mlg.mutation_barrier_required_tokens(
+            env.jobs_root, account_scope_id=env.account
+        )
+        assert tokens.tokens == ()
+    finally:
+        gov._clear_cleanup_obligation(key)
+
+
+# ---------------------------------------------------------------------------
 # Mandatory scenario 5 — event-loop responsiveness (Item C)
 # ---------------------------------------------------------------------------
 
@@ -535,6 +621,69 @@ async def test_recovery_advance_lock_timeout_retains_flag_and_obligation(tmp_pat
         assert manifest.dirty_status.active is True
         assert manifest.dirty_status.reason_code == "lease_owner_died_after_send"
         assert _files(env) == []
+    finally:
+        gov._clear_cleanup_obligation(key)
+        if process.poll() is None:
+            finish_lock_holder(process, release)
+        else:
+            out, err = process.communicate()
+            assert process.returncode == 0, f"{out}\n{err}"
+
+
+# ---------------------------------------------------------------------------
+# Round-2 F2 — cancellation handoff across recovery advancement
+# ---------------------------------------------------------------------------
+
+
+def test_cancelled_recovery_advance_retains_flag_and_obligation(tmp_path):
+    """F2 (WO-S05-REMEDIATION-CHAIN-3-ROUND-2): Task.cancel() during the
+    recovery advance must not escape without trace — the explicit
+    cancellation handoff registers/retains the exact mutation_lease_recovery
+    obligation in the scheduler and leaves the flagged lease blocking, then
+    re-raises CancelledError.  Pre-fix the cancellation escaped the
+    `except Exception` handlers (BaseException) and NO obligation was
+    registered."""
+    env = make_lease_env(tmp_path, ACCOUNT_A)
+    lease = make_lease(env, regions=_regions(), phase="sent", owner=dead_identity())
+    sweep = gov.sweep_region_governance(env.jobs_root)
+    plan = sweep.mutation_recovery_plans[0]
+    key = f"mutation-lease-recovery:{lease.lease_id}"
+    process, _ready, release = admission_lock_holder(env.paths.coherence_mutex, tmp_path)
+
+    async def scenario() -> None:
+        advance_task = asyncio.create_task(
+            mlg.advance_mutation_recovery_plans_async(env.jobs_root, [plan])
+        )
+        # Let the advance reach the contended async coherence-mutex
+        # acquisition (Stage B), then cancel it mid-advance.
+        await asyncio.sleep(0.15)
+        advance_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await advance_task
+        # The flagged lease remains durable and globally blocking ...
+        survivors = _files(env)
+        assert len(survivors) == 1
+        assert mlg.read_mutation_lease_set(survivors[0]).barrier_required is True
+        # ... and the exact recovery obligation IS registered in the
+        # scheduler (pre-fix the cancellation registered none).
+        assert any(entry["key"] == key for entry in gov.pending_cleanup_obligations())
+        assert read_manifest(env.paths).dirty_status.active is False
+        await _quiet_supervisor(key)
+        # After the holder releases, the retained obligation's plan still
+        # publishes the barrier and cleans — recovery survived cancellation.
+        release.write_text("release", encoding="utf-8")
+        summary = await mlg.advance_mutation_recovery_plans_async(env.jobs_root, [plan])
+        assert summary["plans"][0]["outcome"] == "cleaned"
+        manifest = read_manifest(env.paths)
+        assert manifest.dirty_status.active is True
+        assert manifest.dirty_status.reason_code == "lease_owner_died_after_send"
+        assert manifest.dirty_status.transaction_id == lease.transaction_id
+        assert _files(env) == []
+        result = await gov.retry_cleanup_obligations_async(keys=(key,))
+        assert result["released"] == [key]
+
+    try:
+        asyncio.run(scenario())
     finally:
         gov._clear_cleanup_obligation(key)
         if process.poll() is None:

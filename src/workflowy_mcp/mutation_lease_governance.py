@@ -601,6 +601,16 @@ class MutationLeaseSet:
     journal_transaction_id: str | None
     created_at: str
     updated_at: str
+    # F1 (S05 Remediation Chain 3, Round 2): ADDITIVE-OPTIONAL completed-
+    # refresh coverage evidence (both None when uncovered).  Written onto a
+    # RETAINED artifact by the full-refresh exact-token clearing when its
+    # deletion failed, so a later stale recovery retry can verify that this
+    # exact lease was covered by that epoch even after
+    # refresh_publication.json has rotated to a newer (compat-patch/
+    # checkpoint) claim — the claim-carried coverage the barrier guard
+    # consults is then gone, but this artifact-carried evidence survives.
+    covered_by_epoch_id: str | None = None
+    covered_at: str | None = None
 
     _KEYS = (
         "schema_version",
@@ -619,6 +629,8 @@ class MutationLeaseSet:
         "journal_transaction_id",
         "created_at",
         "updated_at",
+        "covered_by_epoch_id",
+        "covered_at",
     )
 
     def __post_init__(self) -> None:
@@ -685,6 +697,26 @@ class MutationLeaseSet:
                 )
         _validate_lease_timestamp(self.created_at, "created_at")
         _validate_lease_timestamp(self.updated_at, "updated_at")
+        # F1 (S05 Remediation Chain 3, Round 2): the coverage-evidence pair
+        # is all-or-nothing — the covering epoch id (32-hex) plus its
+        # recording timestamp.
+        if self.covered_by_epoch_id is None:
+            if self.covered_at is not None:
+                raise MutationLeaseUnclassifiableError(
+                    "mutation lease: covered_at requires covered_by_epoch_id"
+                )
+        else:
+            if not isinstance(self.covered_by_epoch_id, str) or not _HEX_32_RE.fullmatch(
+                self.covered_by_epoch_id
+            ):
+                raise MutationLeaseUnclassifiableError(
+                    "mutation lease: covered_by_epoch_id must be 32 lowercase hex characters"
+                )
+            if self.covered_at is None:
+                raise MutationLeaseUnclassifiableError(
+                    "mutation lease: covered_by_epoch_id requires covered_at"
+                )
+            _validate_lease_timestamp(self.covered_at, "covered_at")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -704,6 +736,8 @@ class MutationLeaseSet:
             "journal_transaction_id": self.journal_transaction_id,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
+            "covered_by_epoch_id": self.covered_by_epoch_id,
+            "covered_at": self.covered_at,
         }
 
     @classmethod
@@ -744,6 +778,10 @@ class MutationLeaseSet:
             journal_transaction_id=payload.get("journal_transaction_id"),
             created_at=_validate_lease_timestamp(payload.get("created_at"), "created_at"),
             updated_at=_validate_lease_timestamp(payload.get("updated_at"), "updated_at"),
+            # F1 (Round 2): additive-optional — artifacts written before this
+            # field existed read as uncovered (None).
+            covered_by_epoch_id=payload.get("covered_by_epoch_id"),
+            covered_at=payload.get("covered_at"),
         )
 
     def with_updates(self, *, now: str | None = None, **changes: Any) -> MutationLeaseSet:
@@ -1257,6 +1295,9 @@ async def clear_covered_barrier_required_tokens(
     *,
     unlink_fn: Callable[[Path], Any] | None = None,
     cancel_check: Callable[[], Any] | None = None,
+    covered_epoch_id: str | None = None,
+    atomic_writer: Callable[[str | os.PathLike[str], Mapping[str, Any]], Any] = atomic_write_json,
+    now_epoch: float | None = None,
 ) -> dict[str, Any]:
     """§10.3 exact-token clearing after a successful full-refresh publication.
 
@@ -1273,6 +1314,17 @@ async def clear_covered_barrier_required_tokens(
     polling; on inability to clear (including the acquisition ceiling
     surfacing as an error to the caller's advisory channel) the token is
     preserved and hard-stop equivalence stays active.
+
+    F1 (S05 Remediation Chain 3, Round 2): when the exact-token deletion
+    FAILS, the covering epoch/cut evidence is first recorded directly onto
+    the RETAINED artifact (``covered_by_epoch_id``/``covered_at``,
+    best-effort) — so a later stale recovery retry can verify this exact
+    lease was covered by that epoch even after ``refresh_publication.json``
+    rotates to a newer (compat-patch/checkpoint) claim, where the
+    claim-carried coverage the barrier guard consults is gone.  If the
+    evidence write ALSO fails, the artifact stays flagged without evidence
+    (fail-closed): the claim-carried coverage still heals it while the
+    claim survives, and the next covering refresh re-covers it.
     """
 
     paths = governance_paths(jobs_root)
@@ -1311,6 +1363,22 @@ async def clear_covered_barrier_required_tokens(
                 remover(artifact_path)
                 cleared.append(lease_id)
             except Exception as exc:  # noqa: BLE001 — advisory; stays blocking
+                # F1 (S05 Remediation Chain 3, Round 2): record the covering
+                # epoch/cut evidence onto the RETAINED artifact FIRST
+                # (best-effort), so a stale recovery retry can verify this
+                # exact lease was covered even after refresh_publication.json
+                # rotates away from the covering full-refresh claim.
+                if covered_epoch_id is not None:
+                    try:
+                        atomic_writer(
+                            artifact_path,
+                            lease.with_updates(
+                                covered_by_epoch_id=str(covered_epoch_id),
+                                covered_at=gov.utc_now_iso(now_epoch),
+                            ).to_dict(),
+                        )
+                    except Exception:  # noqa: BLE001 — advisory only; the
+                        pass  # artifact stays flagged (fail-closed).
                 advisories.append(
                     f"barrier_required clear: could not delete '{artifact_path}': {exc}"
                 )
@@ -1414,7 +1482,7 @@ def sent_verified_transaction_references(
 #   id=carto-governance@mutation-recovery-advance,
 #   slice_labels=carto-governance,ra-carto-jobs,ra-coherence,core-v1-keep,
 #   kind=ast,
-#   comment=S05 no-nested-lock dead-owner recovery advance (§9.3 stage 2+): after admission.mutex release, publish S04's hard barrier (lease_owner_died_after_send; lease transaction id makes trigger retries idempotently dedupe), then reacquire admission.mutex and exact-token-clean the covered artifact; barrier-publication failure retains the artifact (globally hard-stopping through barrier_required) and registers ONE exact-token cleanup/barrier supervisor (§9.5) — the only durable evidence of a possibly-committed unjournaled mutation is never discarded. Remediation Chain 3 (Items A+C): advancement is now generation/token aware — an exact-token pre-check under admission.mutex terminates an already-absent plan as healed (already_healed) and preserves a replacement artifact (token_mismatch_preserved) without any barrier, the barrier publication runs through the ASYNC adapter (event-loop-safe; timeout/cancellation retains flag + obligation), and its exact lease-token coverage guard (evaluated under the same coherence-mutex hold as the raise) skips the raise when an authoritative full refresh's claim cut covers the token — completed coverage exact-token-deletes a retained artifact (cleaned_covered), in-flight coverage keeps the obligation pending (covered_pending_refresh) — closing the stale-retry/publish-after-refresh race with durable serialized evidence, never a mere unlocked pre-check.,
+#   comment=S05 no-nested-lock dead-owner recovery advance (§9.3 stage 2+): after admission.mutex release, publish S04's hard barrier (lease_owner_died_after_send; lease transaction id makes trigger retries idempotently dedupe), then reacquire admission.mutex and exact-token-clean the covered artifact; barrier-publication failure retains the artifact (globally hard-stopping through barrier_required) and registers ONE exact-token cleanup/barrier supervisor (§9.5) — the only durable evidence of a possibly-committed unjournaled mutation is never discarded. Remediation Chain 3 (Items A+C): advancement is now generation/token aware — an exact-token pre-check under admission.mutex terminates an already-absent plan as healed (already_healed) and preserves a replacement artifact (token_mismatch_preserved) without any barrier, the barrier publication runs through the ASYNC adapter (event-loop-safe; timeout/cancellation retains flag + obligation), and its exact lease-token coverage guard (evaluated under the same coherence-mutex hold as the raise) skips the raise when an authoritative full refresh's claim cut covers the token — completed coverage exact-token-deletes a retained artifact (cleaned_covered), in-flight coverage keeps the obligation pending (covered_pending_refresh) — closing the stale-retry/publish-after-refresh race with durable serialized evidence, never a mere unlocked pre-check. Remediation Chain 3 Round 2 (F1+F2): completed-refresh coverage ALSO rides the retained artifact itself (covered_by_epoch_id/covered_at, written by the full-refresh clearing when its exact-token deletion failed), so coverage proof survives refresh_publication.json turnover — an artifact carrying it skips the barrier publication entirely and is exact-token-cleaned (cleaned_covered); and the whole per-plan advance is wrapped in an explicit asyncio.CancelledError handoff that registers/retains the exact mutation_lease_recovery obligation (flagged lease left blocking) before re-raising.,
 # ]
 async def advance_mutation_recovery_plans_async(
     jobs_root: str | os.PathLike[str] | None,
@@ -1441,6 +1509,13 @@ async def advance_mutation_recovery_plans_async(
       plan terminates (``token_mismatch_preserved``) — historical barrier
       evidence never authorizes touching someone else's artifact.  An
       exact match missing its flag is re-flagged durably (fail-closed).
+      F1 (Round 2): an exact match carrying completed-refresh coverage
+      evidence ON THE ARTIFACT (``covered_by_epoch_id`` — recorded by the
+      covering full refresh's clearing when its exact-token deletion
+      failed) is conclusively covered even after
+      ``refresh_publication.json`` rotates to a newer claim: the barrier
+      publication is SKIPPED entirely and Stage C exact-token-cleans it
+      (``cleaned_covered``).
     * STAGE B (``coherence.mutex``, ASYNC — never a synchronous sleep-poll
       on the event-loop thread) — publish S04's hard barrier through the
       async adapter (reason ``lease_owner_died_after_send``; the lease's
@@ -1457,10 +1532,17 @@ async def advance_mutation_recovery_plans_async(
       ONE exact-token async cleanup/barrier supervisor (§9.5) — uncertain
       ownership is never cleaned on this path.
     * STAGE C (``admission.mutex``) — exact-token cleanup: delete after a
-      raise (``cleaned``) or after completed-refresh coverage
-      (``cleaned_covered``); a token captured by an in-flight refresh is
-      left for the refresh's own clearing and the obligation stays pending
-      (``covered_pending_refresh``).
+      raise (``cleaned``) or after completed-refresh coverage proven by
+      the claim OR by the artifact itself (``cleaned_covered``); a token
+      captured by an in-flight refresh is left for the refresh's own
+      clearing and the obligation stays pending (``covered_pending_refresh``).
+
+    F2 (Round 2): the whole per-plan advance is wrapped in an explicit
+    :class:`asyncio.CancelledError` handoff (BaseException — it escapes
+    ``except Exception``).  On cancellation the flagged lease artifact is
+    left durable and globally blocking, the exact
+    ``mutation_lease_recovery`` cleanup obligation is registered/retained
+    with the ONE scheduler, and the cancellation is re-raised.
     """
 
     root = gov.get_jobs_root(jobs_root)
@@ -1471,71 +1553,159 @@ async def advance_mutation_recovery_plans_async(
         account = str(plan.get("account_scope_id") or "")
         artifact_path = Path(str(plan.get("artifact_path") or ""))
         entry: dict[str, Any] = {"lease_id": lease_id, "artifact_path": str(artifact_path)}
-        # ── Stage A (admission.mutex): exact-token liveness check (Item A) ──
-        paths = governance_paths(root)
-        async with gov.async_os_lock(paths.admission_mutex, cancel_check=cancel_check):
-            if not artifact_path.exists():
-                # Already exact-token-cleared (a covering refresh's clearing
-                # or a completed advance's cleanup): terminate as healed —
-                # a stale obligation must NOT recreate hard dirt (Item A).
-                entry["outcome"] = "already_healed"
-                outcomes.append(entry)
-                continue
-            try:
-                current = read_mutation_lease_set(artifact_path)
-            except Exception as exc:  # noqa: BLE001 — preserve fail-closed
-                entry["outcome"] = "unclassifiable_preserved"
-                entry["error"] = str(exc)
-                outcomes.append(entry)
-                continue
-            if (
-                current.lease_id != lease_id
-                or current.transaction_id != transaction_id
-                or current.account_scope_id != account
-            ):
-                # A replacement/mismatch artifact is NOT this plan's lease:
-                # preserve it and terminate the stale plan — never delete it
-                # on this plan's historical barrier evidence.
-                entry["outcome"] = "token_mismatch_preserved"
-                outcomes.append(entry)
-                continue
-            if not current.barrier_required:
-                # The exact artifact lost its flag (anomalous — no shipped
-                # path unsets it): re-establish the durable evidence under
-                # this mutex before proceeding (fail-closed; invariant 10).
+        try:
+            # ── Stage A (admission.mutex): exact-token liveness check (Item A) ──
+            paths = governance_paths(root)
+            covered_by_artifact_evidence = False
+            covered_by_completed = False
+            async with gov.async_os_lock(paths.admission_mutex, cancel_check=cancel_check):
+                if not artifact_path.exists():
+                    # Already exact-token-cleared (a covering refresh's clearing
+                    # or a completed advance's cleanup): terminate as healed —
+                    # a stale obligation must NOT recreate hard dirt (Item A).
+                    entry["outcome"] = "already_healed"
+                    outcomes.append(entry)
+                    continue
                 try:
-                    atomic_writer(
-                        artifact_path,
-                        current.with_updates(
-                            barrier_required=True, now=gov.utc_now_iso(now_epoch)
-                        ).to_dict(),
-                    )
-                except Exception as exc:  # noqa: BLE001
+                    current = read_mutation_lease_set(artifact_path)
+                except Exception as exc:  # noqa: BLE001 — preserve fail-closed
                     entry["outcome"] = "unclassifiable_preserved"
                     entry["error"] = str(exc)
                     outcomes.append(entry)
                     continue
-        # ── Stage B (coherence.mutex, ASYNC — Item C): conditional publish ──
-        try:
-            publication = await raise_global_dirty_barrier_async(
-                coherence_paths(account, jobs_root=root),
-                reason_code=LEASE_OWNER_DIED_AFTER_SEND,
-                transaction_id=transaction_id or None,
-                affected_region={"regions": plan.get("regions") or []},
-                detail=(
-                    f"mutation lease owner died at phase {plan.get('phase')!r} "
-                    f"without durable journal evidence (lease {lease_id}, "
-                    f"operation {plan.get('operation_kind')!r})"
-                ),
-                fs_ops=fs_ops,
-                skip_if_lease_token_covered=lease_id or None,
-                lock_timeout_seconds=barrier_lock_timeout_seconds,
-                cancel_check=cancel_check,
-            )
-        except Exception as exc:  # noqa: BLE001 — double-fault retention (§9.5)
-            entry["outcome"] = "barrier_publication_failed"
-            entry["error"] = str(exc)
+                if (
+                    current.lease_id != lease_id
+                    or current.transaction_id != transaction_id
+                    or current.account_scope_id != account
+                ):
+                    # A replacement/mismatch artifact is NOT this plan's lease:
+                    # preserve it and terminate the stale plan — never delete it
+                    # on this plan's historical barrier evidence.
+                    entry["outcome"] = "token_mismatch_preserved"
+                    outcomes.append(entry)
+                    continue
+                if current.covered_by_epoch_id:
+                    # F1 (S05 Remediation Chain 3, Round 2): this exact lease
+                    # carries durable completed-refresh coverage evidence ON
+                    # THE ARTIFACT ITSELF (recorded by the covering full
+                    # refresh's clearing when its deletion failed).  Coverage
+                    # is conclusively proven — the evidence survives
+                    # refresh_publication.json turnover, so NO barrier is
+                    # raised: skip Stage B and exact-token-clean at Stage C.
+                    covered_by_artifact_evidence = True
+                elif not current.barrier_required:
+                    # The exact artifact lost its flag (anomalous — no shipped
+                    # path unsets it): re-establish the durable evidence under
+                    # this mutex before proceeding (fail-closed; invariant 10).
+                    try:
+                        atomic_writer(
+                            artifact_path,
+                            current.with_updates(
+                                barrier_required=True, now=gov.utc_now_iso(now_epoch)
+                            ).to_dict(),
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        entry["outcome"] = "unclassifiable_preserved"
+                        entry["error"] = str(exc)
+                        outcomes.append(entry)
+                        continue
+            # ── Stage B (coherence.mutex, ASYNC — Item C): conditional publish ──
+            if not covered_by_artifact_evidence:
+                try:
+                    publication = await raise_global_dirty_barrier_async(
+                        coherence_paths(account, jobs_root=root),
+                        reason_code=LEASE_OWNER_DIED_AFTER_SEND,
+                        transaction_id=transaction_id or None,
+                        affected_region={"regions": plan.get("regions") or []},
+                        detail=(
+                            f"mutation lease owner died at phase {plan.get('phase')!r} "
+                            f"without durable journal evidence (lease {lease_id}, "
+                            f"operation {plan.get('operation_kind')!r})"
+                        ),
+                        fs_ops=fs_ops,
+                        skip_if_lease_token_covered=lease_id or None,
+                        lock_timeout_seconds=barrier_lock_timeout_seconds,
+                        cancel_check=cancel_check,
+                    )
+                except Exception as exc:  # noqa: BLE001 — double-fault retention (§9.5)
+                    entry["outcome"] = "barrier_publication_failed"
+                    entry["error"] = str(exc)
+                    outcomes.append(entry)
+                    key = f"mutation-lease-recovery:{lease_id}"
+                    gov._schedule_cleanup_obligation(
+                        key,
+                        {
+                            "key": key,
+                            "kind": "mutation_lease_recovery",
+                            "jobs_root": str(root),
+                            "plan": dict(plan),
+                            "artifact_paths": [str(artifact_path)],
+                        },
+                    )
+                    LOGGER.error(
+                        "mutation lease barrier publication failed for %s; artifact retained "
+                        "and globally hard-stopping; automatic retry registered: %s",
+                        lease_id,
+                        exc,
+                    )
+                    continue
+                if publication.disposition == "covered_by_active_refresh":
+                    # An authoritative full refresh IN FLIGHT already captured this
+                    # exact token in its persisted cut: raising now would mint a
+                    # post-cut generation that survives the refresh (the Item A
+                    # race).  Coverage is not yet PROVEN (the refresh may fail), so
+                    # the plan is NOT discharged: no barrier, no deletion — the
+                    # obligation stays pending and re-evaluates after the refresh
+                    # resolves (its own clearing deletes the artifact on success;
+                    # a failed refresh re-plans at the next sweep and the barrier
+                    # is raised then).
+                    entry["outcome"] = "covered_pending_refresh"
+                    outcomes.append(entry)
+                    continue
+                covered_by_completed = (
+                    publication.disposition == "covered_by_completed_refresh"
+                )
+            # ── Stage C (admission.mutex): exact-token cleanup ──
+            async with gov.async_os_lock(paths.admission_mutex, cancel_check=cancel_check):
+                if not artifact_path.exists():
+                    entry["outcome"] = "already_absent"
+                    outcomes.append(entry)
+                    continue
+                try:
+                    current = read_mutation_lease_set(artifact_path)
+                except Exception as exc:  # noqa: BLE001 — preserve fail-closed
+                    entry["outcome"] = "unclassifiable_preserved"
+                    entry["error"] = str(exc)
+                    outcomes.append(entry)
+                    continue
+                if (
+                    current.lease_id != lease_id
+                    or current.transaction_id != transaction_id
+                    or current.account_scope_id != account
+                    or (not current.barrier_required and not current.covered_by_epoch_id)
+                ):
+                    entry["outcome"] = "token_mismatch_preserved"
+                    outcomes.append(entry)
+                    continue
+                try:
+                    (unlink_fn or (lambda path: path.unlink()))(artifact_path)
+                    entry["outcome"] = (
+                        "cleaned_covered"
+                        if (covered_by_completed or current.covered_by_epoch_id)
+                        else "cleaned"
+                    )
+                except Exception as exc:  # noqa: BLE001 — retry next trigger
+                    entry["outcome"] = "cleanup_failed"
+                    entry["error"] = str(exc)
             outcomes.append(entry)
+        except asyncio.CancelledError:
+            # F2 (S05 Remediation Chain 3, Round 2): task cancellation escapes
+            # `except Exception` (asyncio.CancelledError is BaseException).
+            # The flagged lease artifact is already durable and REMAINS
+            # globally blocking (never deleted or unflagged here); register/
+            # retain the exact recovery obligation so the ONE cleanup
+            # scheduler keeps this recovery alive across the cancellation,
+            # then re-raise — uncertain ownership is never abandoned.
             key = f"mutation-lease-recovery:{lease_id}"
             gov._schedule_cleanup_obligation(
                 key,
@@ -1547,56 +1717,13 @@ async def advance_mutation_recovery_plans_async(
                     "artifact_paths": [str(artifact_path)],
                 },
             )
-            LOGGER.error(
-                "mutation lease barrier publication failed for %s; artifact retained "
-                "and globally hard-stopping; automatic retry registered: %s",
+            LOGGER.info(
+                "mutation lease recovery advance cancelled for %s; the flagged "
+                "lease remains blocking and the exact recovery obligation is "
+                "registered for retry",
                 lease_id,
-                exc,
             )
-            continue
-        if publication.disposition == "covered_by_active_refresh":
-            # An authoritative full refresh IN FLIGHT already captured this
-            # exact token in its persisted cut: raising now would mint a
-            # post-cut generation that survives the refresh (the Item A
-            # race).  Coverage is not yet PROVEN (the refresh may fail), so
-            # the plan is NOT discharged: no barrier, no deletion — the
-            # obligation stays pending and re-evaluates after the refresh
-            # resolves (its own clearing deletes the artifact on success;
-            # a failed refresh re-plans at the next sweep and the barrier
-            # is raised then).
-            entry["outcome"] = "covered_pending_refresh"
-            outcomes.append(entry)
-            continue
-        # ── Stage C (admission.mutex): exact-token cleanup ──
-        covered_by_completed = publication.disposition == "covered_by_completed_refresh"
-        async with gov.async_os_lock(paths.admission_mutex, cancel_check=cancel_check):
-            if not artifact_path.exists():
-                entry["outcome"] = "already_absent"
-                outcomes.append(entry)
-                continue
-            try:
-                current = read_mutation_lease_set(artifact_path)
-            except Exception as exc:  # noqa: BLE001 — preserve fail-closed
-                entry["outcome"] = "unclassifiable_preserved"
-                entry["error"] = str(exc)
-                outcomes.append(entry)
-                continue
-            if (
-                current.lease_id != lease_id
-                or current.transaction_id != transaction_id
-                or current.account_scope_id != account
-                or not current.barrier_required
-            ):
-                entry["outcome"] = "token_mismatch_preserved"
-                outcomes.append(entry)
-                continue
-            try:
-                (unlink_fn or (lambda path: path.unlink()))(artifact_path)
-                entry["outcome"] = "cleaned_covered" if covered_by_completed else "cleaned"
-            except Exception as exc:  # noqa: BLE001 — retry next trigger
-                entry["outcome"] = "cleanup_failed"
-                entry["error"] = str(exc)
-        outcomes.append(entry)
+            raise
     return {"plans": outcomes}
 
 
