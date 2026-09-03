@@ -21,9 +21,10 @@ Deterministic forcing (never probability sleeps):
   barrier generation.
 
   TEST 2 (verified kill + claim turnover): the covering refresh publishes
-  with its exact-token clearing forced to fail wholesale (subprocess
-  module patch — the documented CF-S05-H13 seam shape until Stage2-14
-  lands), retaining the flagged artifact with NO artifact-carried
+  with its exact-token clearing forced to fail wholesale via the
+  CF-S05-H13 NAMED fs-ops seam (Stage2-14: the injected DurableFileOps
+  fails the clearing's unlink AND evidence write — no module patching),
+  retaining the flagged artifact with NO artifact-carried
   evidence; a REAL compat-patch subprocess rotates
   ``refresh_publication.json``; the stale advance then cleans as
   ``cleaned_covered`` via the DURABLE MANIFEST RECEIPT alone
@@ -162,14 +163,31 @@ from workflowy_mcp.coherence import run_full_refresh
 
 touch(root / "pid_refresh", str(os.getpid()))
 
-if os.environ.get("STAGE2_NEUTRALIZE_CLEARING"):
-    # SENSITIVITY-ONLY (never set in the shipped test): the post-publication
-    # exact-token clearing fails wholesale, retaining the flagged artifact
-    # with NO artifact-carried evidence — the durable MANIFEST receipt then
-    # has to carry the coverage proof alone across the claim turnover.
-    def _wholesale(*args, **kwargs):
-        raise RuntimeError("simulated wholesale clearing failure")
-    mlg.clear_covered_barrier_required_tokens = _wholesale
+fs_ops = None
+if os.environ.get("STAGE2_SEAM_TOKEN_CLEAR_WHOLESALE"):
+    # CF-S05-H13 named fs-ops seam (Stage2-14): the exact-token clearing's
+    # unlink AND evidence write both fail through the injected
+    # DurableFileOps surface — the wholesale clearing failure with NO
+    # module patching.  The flagged artifact is retained with NO
+    # artifact-carried evidence, so the durable MANIFEST receipt has to
+    # carry the coverage proof alone across the claim turnover.
+    from workflowy_mcp.carto_job_governance import (
+        DurableFileOps,
+        _default_unlink,
+        _default_write_fsync,
+    )
+
+    def _fail_unlink(path):
+        if ".lease.json" in path.name:
+            raise RuntimeError("simulated token-clear unlink failure (named seam)")
+        return _default_unlink(path)
+
+    def _fail_tmp_write(path, text):
+        if ".lease.json" in path.name:
+            raise RuntimeError("simulated evidence-write failure (named seam)")
+        return _default_write_fsync(path, text)
+
+    fs_ops = DurableFileOps(unlink=_fail_unlink, write_fsync=_fail_tmp_write)
 
 async def fetch():
     assert wait_for_file(root / "r1_go", timeout=120)
@@ -179,6 +197,7 @@ outcome = asyncio.run(run_full_refresh(
     paths=__import__("workflowy_mcp.coherence.paths", fromlist=["coherence_paths"]).coherence_paths(ACCOUNT, jobs_root=JOBS),
     fetch=fetch, refresh_kind="recovery", settle_seconds=0.0,
     snapshot_dir=str(root / "snapshots"), poll_seconds=0.05,
+    fs_ops=fs_ops,
 ))
 write_result(root / "refresh_result.json", {
     "status": outcome.status,
@@ -284,7 +303,7 @@ def test_dead_verified_lease_receipt_survives_claim_turnover_exact_cleanup(tmp_p
     lease_id = _kill_owner(tmp_path, "verified")
     plan = _sweep_flags(env, lease_id)
 
-    envvars = {"STAGE2_NEUTRALIZE_CLEARING": "1"}
+    envvars = {"STAGE2_SEAM_TOKEN_CLEAR_WHOLESALE": "1"}
     refresh = launch_actor(_REFRESH_COVERING, str(tmp_path), str(REPO), env=envvars)
     try:
         for _ in range(600):

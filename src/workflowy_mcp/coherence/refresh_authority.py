@@ -775,11 +775,29 @@ async def _own_full_refresh(
         # even when no ordinary barrier generation was minted.  Advisory
         # only: the epoch is already authoritative; a preserved token keeps
         # hard-stop equivalence active until a later trigger cleans it.
+        #
+        # CF-S05-H13 (Waypoint A Stage2-14) — NAMED fs-ops seam between the
+        # durable publish_epoch (step 7) and this exact-token clearing: the
+        # clearing's filesystem effects (lease-artifact unlink + the
+        # covered-by evidence write) ride the SAME injected DurableFileOps
+        # surface as the epoch publication, so a fault/kill test names the
+        # seam (e.g. the harness's lease_unlink / lease_temp_write points)
+        # instead of broadly patching this module or the lease substrate in
+        # a subprocess.  Defaults are preserved byte-for-byte when no
+        # fs_ops is supplied: the clearing's own unlink/writer defaults run.
         barrier_required_cleared: tuple[str, ...] = ()
         barrier_clear_advisories: list[str] = []
         if cut is not None and cut.barrier_required_lease_ids:
             from ..mutation_lease_governance import clear_covered_barrier_required_tokens
 
+            token_clear_unlink = (
+                fs_ops.unlink if (fs_ops is not None and fs_ops.unlink is not None) else None
+            )
+            token_clear_writer = (
+                (lambda p, payload: gov.atomic_write_json(p, payload, fs_ops=fs_ops))
+                if fs_ops is not None
+                else gov.atomic_write_json
+            )
             try:
                 clearing = await clear_covered_barrier_required_tokens(
                     _jobs_root(paths),
@@ -790,6 +808,8 @@ async def _own_full_refresh(
                     # the retained artifact so coverage proof survives
                     # refresh_publication.json turnover.
                     covered_epoch_id=publication.epoch_id,
+                    unlink_fn=token_clear_unlink,
+                    atomic_writer=token_clear_writer,
                 )
                 barrier_required_cleared = tuple(clearing["cleared"])
                 barrier_clear_advisories = list(clearing["advisories"])
