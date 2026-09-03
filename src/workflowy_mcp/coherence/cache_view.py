@@ -23,6 +23,7 @@ never network I/O.
 from __future__ import annotations
 
 import copy
+import os
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -35,7 +36,7 @@ from .errors import CacheViewError
 #   id=coherence@cache-view,
 #   slice_labels=nexus--architecture,ra-workflowy-cache,core-v1-keep,
 #   kind=ast,
-#   comment=S01 Axiom-5 immutable CacheView + COW publisher: deep-owned nodes_export/nodes_by_id sharing identity within one view, one-ID-index build with duplicate/missing-ID failure, atomic swap under the process-local publisher mutex, stale CAS rejection.,
+#   comment=S01 Axiom-5 immutable CacheView + COW publisher: deep-owned nodes_export/nodes_by_id sharing identity within one view, one-ID-index build with duplicate/missing-ID failure, atomic swap under the process-local publisher mutex, stale CAS rejection. CF-A01 (Waypoint A Stage2-15): opt-in TEST-MODE deep-freeze — under WORKFLOWY_MCP_TEST_DEEP_FREEZE=1 (or set_test_deep_freeze(True)), __post_init__ recursively wraps the payload in read-only dict/list subclasses so any cross-function alias mutation raises TypeError at the mutation site; deepcopy/copy yield plain mutable containers so COW flows are unaffected, aliasing between nodes_export and nodes_by_id is preserved via a shared memo, and production (flag off) stays plain JSON-shaped and unwrapped.,
 # ]
 @dataclass(frozen=True)
 class CacheView:
@@ -54,6 +55,22 @@ class CacheView:
     nodes_export: dict[str, Any]
     nodes_by_id: dict[str, dict[str, Any]]
     account_scope_id: str | None = None
+
+    def __post_init__(self) -> None:
+        # CF-A01 test-mode deep-freeze (Waypoint A Stage2-15): when enabled
+        # (env var or set_test_deep_freeze — test sessions only, NEVER
+        # production), recursively wrap the payload in read-only proxies so
+        # an alias mutation fails loudly at the mutation site.  A single
+        # memo preserves node identity across nodes_export/nodes_by_id.
+        if not _TEST_DEEP_FREEZE:
+            return
+        memo: dict[int, Any] = {}
+        object.__setattr__(
+            self, "nodes_export", _deep_freeze(self.nodes_export, memo)
+        )
+        object.__setattr__(
+            self, "nodes_by_id", _deep_freeze(self.nodes_by_id, memo)
+        )
 
     @classmethod
     def build(
@@ -241,3 +258,145 @@ class CacheViewPublisher:
 
         with self._mutex:
             return fn(self._view)
+
+
+# ---------------------------------------------------------------------------
+# CF-A01 test-mode deep freeze (Waypoint A Stage2-15)
+# ---------------------------------------------------------------------------
+#
+# Opt-in recursive read-only proxies for published CacheView payloads during
+# test runs.  The permanent AST alias scanner covers STATIC alias shapes;
+# cross-function aliasing (an alias passed across a call boundary and mutated
+# there) is structurally beyond sound static analysis in Python — this
+# runtime detector closes that residual by making the mutation itself raise
+# at the exact mutation site under the full suite.  PRODUCTION SHAPE IS
+# UNCHANGED: the flag is off unless WORKFLOWY_MCP_TEST_DEEP_FREEZE=1 (or an
+# explicit set_test_deep_freeze(True) call), and payloads stay plain
+# JSON-shaped dicts/lists.
+
+_DEEP_FREEZE_ENV_VAR = "WORKFLOWY_MCP_TEST_DEEP_FREEZE"
+_DEEP_FREEZE_MESSAGE = (
+    "CF-A01 test deep-freeze: a published CacheView payload is immutable — "
+    "alias mutation detected (clone privately and publish a NEW CacheView "
+    "through the COW authority instead)"
+)
+
+_TEST_DEEP_FREEZE = os.environ.get(_DEEP_FREEZE_ENV_VAR) == "1"
+
+
+def set_test_deep_freeze(enabled: bool) -> None:
+    """Explicit runtime toggle for the test session (conftest/autouse).
+
+    The environment variable sets the import-time default AND propagates to
+    subprocess actors (harness launchers merge os.environ); this setter is
+    authoritative for the current process thereafter.
+    """
+
+    global _TEST_DEEP_FREEZE
+    _TEST_DEEP_FREEZE = bool(enabled)
+
+
+def is_test_deep_freeze_active() -> bool:
+    """Whether the CF-A01 deep-freeze is currently active in this process."""
+
+    return _TEST_DEEP_FREEZE
+
+
+class _FrozenDict(dict):
+    """A dict that reads exactly like a dict but refuses every mutation.
+
+    A SUBCLASS (never a Mapping wrapper): isinstance(x, dict) stays True,
+    JSON serialization, equality, iteration, and repr are unchanged, and
+    production shape is therefore untouched when the flag is off.
+    ``copy()``/``copy.copy``/``copy.deepcopy`` deliberately yield PLAIN
+    MUTABLE containers so the COW transform/private-clone flows are
+    unaffected by the freeze.
+    """
+
+    __slots__ = ()
+
+    def _immutable(self, *args: Any, **kwargs: Any) -> Any:
+        raise TypeError(_DEEP_FREEZE_MESSAGE)
+
+    __setitem__ = _immutable
+    __delitem__ = _immutable
+    clear = _immutable
+    pop = _immutable
+    popitem = _immutable
+    setdefault = _immutable
+    update = _immutable
+    __ior__ = _immutable
+
+    def copy(self) -> dict:
+        return dict(self)
+
+    def __copy__(self) -> dict:
+        return dict(self)
+
+    def __deepcopy__(self, memo: dict) -> dict:
+        return copy.deepcopy(dict(self), memo)
+
+
+class _FrozenList(list):
+    """The list twin of _FrozenDict (same contract)."""
+
+    __slots__ = ()
+
+    def _immutable(self, *args: Any, **kwargs: Any) -> Any:
+        raise TypeError(_DEEP_FREEZE_MESSAGE)
+
+    __setitem__ = _immutable
+    __delitem__ = _immutable
+    append = _immutable
+    extend = _immutable
+    insert = _immutable
+    remove = _immutable
+    pop = _immutable
+    clear = _immutable
+    sort = _immutable
+    reverse = _immutable
+    __iadd__ = _immutable
+    __imul__ = _immutable
+
+    def copy(self) -> list:
+        return list(self)
+
+    def __copy__(self) -> list:
+        return list(self)
+
+    def __deepcopy__(self, memo: dict) -> list:
+        return copy.deepcopy(list(self), memo)
+
+
+def _deep_freeze(value: Any, memo: dict[int, Any]) -> Any:
+    """Recursively wrap every dict/list in read-only proxies (memo-shared).
+
+    The memo maps id(source container) → its proxy, so aliasing in the
+    source (nodes_export['nodes'][i] IS nodes_by_id[id]) is preserved as
+    aliasing in the frozen output.  Already-frozen values pass through
+    unchanged (idempotent re-freeze, e.g. dataclasses.replace).
+    """
+
+    if isinstance(value, (_FrozenDict, _FrozenList)):
+        return value
+    if isinstance(value, dict):
+        obj_id = id(value)
+        cached = memo.get(obj_id)
+        if cached is not None:
+            return cached
+        frozen = _FrozenDict()
+        memo[obj_id] = frozen
+        for key, item in value.items():
+            dict.__setitem__(frozen, key, _deep_freeze(item, memo))
+        return frozen
+    if isinstance(value, list):
+        obj_id = id(value)
+        cached = memo.get(obj_id)
+        if cached is not None:
+            return cached
+        frozen_list = _FrozenList()
+        memo[obj_id] = frozen_list
+        for item in value:
+            list.append(frozen_list, _deep_freeze(item, memo))
+        return frozen_list
+    return value

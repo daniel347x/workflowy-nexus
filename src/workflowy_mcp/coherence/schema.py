@@ -1468,7 +1468,10 @@ class RefreshPublicationClaim:
     # Additive S04 field: for a ``checkpoint`` claim, the journal head
     # captured at acquisition (a LOWER bound of the head the checkpoint
     # will incorporate) — the checkpoint↔checkpoint dedupe-coverage input
-    # (§10.1).  Always None for full-refresh and compat-patch claims.
+    # (§10.1).  CROSS-FIELD LEGALITY (Waypoint A Stage2-17, CF-S04-H4):
+    # REQUIRED for ``checkpoint`` claims and FORBIDDEN for every other
+    # claim kind — enforced in ``__post_init__``, so construction AND
+    # deserialization fail closed on the illegal combination.
     basis_head_seq: int | None = None
 
     _KEYS = (
@@ -1559,6 +1562,21 @@ class RefreshPublicationClaim:
         ):
             raise CoherenceSchemaError(
                 "refresh claim: basis_head_seq must be a non-negative integer or null"
+            )
+        # Cross-field legality (Waypoint A Stage2-17, CF-S04-H4): the shipped
+        # lifecycle contract is that a checkpoint claim ALWAYS captures its
+        # due head at acquisition (checkpoint↔checkpoint dedupe coverage),
+        # and no other claim kind ever carries the field.  Enforced here so
+        # both construction and from_dict deserialization fail closed.
+        if self.refresh_kind == "checkpoint" and self.basis_head_seq is None:
+            raise CoherenceSchemaError(
+                "refresh claim: a checkpoint claim must carry basis_head_seq "
+                "(the journal head captured at acquisition)"
+            )
+        if self.refresh_kind != "checkpoint" and self.basis_head_seq is not None:
+            raise CoherenceSchemaError(
+                f"refresh claim: basis_head_seq is forbidden on a "
+                f"{self.refresh_kind!r} claim (checkpoint-only field)"
             )
 
     @property

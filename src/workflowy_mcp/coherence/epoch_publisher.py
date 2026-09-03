@@ -52,9 +52,11 @@ from .schema import (
     write_manifest,
 )
 from .snapshot_store import (
+    CandidateSnapshotProof,
     normalize_snapshot_path,
-    read_snapshot_envelope,
+    read_candidate_snapshot_proof,
     validate_snapshot_lineage,
+    verify_candidate_snapshot_identity,
 )
 
 # Kinds publish_epoch accepts.  ``job_basis`` is NEVER a manifest base and
@@ -114,7 +116,7 @@ def _cleared_external_dirt(state: ExternalDirtState) -> ExternalDirtState:
 #   id=coherence@epoch-publisher,
 #   slice_labels=nexus--architecture,carto-governance,ra-workflowy-cache,core-v1-keep,
 #   kind=ast,
-#   comment=S02 single epoch-publication authority: exact-claim-token + basis-epoch validation, pre-crossing orphan recovery, contiguous-range proof, barrier/external-dirt exact-generation clearing, durable manifest CAS; the sole writer of epoch identity and base lineage. S05 Remediation Chain 4 (Item C): a full-refresh publication also binds the DURABLE exact-token coverage receipt — the manifest CAS names the persisted cut's barrier_required lease ids (covered_barrier_required_lease_ids), so coverage proof survives refresh-claim turnover and any post-publication token-clearing interruption (cancellation, admission-lock timeout, wholesale raise, or process death); failed-before-publication refreshes, checkpoint, and compat patch write/clear nothing and preserve the receipt.,
+#   comment=S02 single epoch-publication authority: exact-claim-token + basis-epoch validation, pre-crossing orphan recovery, contiguous-range proof, barrier/external-dirt exact-generation clearing, durable manifest CAS; the sole writer of epoch identity and base lineage. S05 Remediation Chain 4 (Item C): a full-refresh publication also binds the DURABLE exact-token coverage receipt — the manifest CAS names the persisted cut's barrier_required lease ids (covered_barrier_required_lease_ids), so coverage proof survives refresh-claim turnover and any post-publication token-clearing interruption (cancellation, admission-lock timeout, wholesale raise, or process death); failed-before-publication refreshes, checkpoint, and compat patch write/clear nothing and preserve the receipt. Waypoint A Stage2-16: the full candidate-envelope reparse runs OUTSIDE the coherence mutex (the measured 0.20 s span at ~27 MB); the mutex verifies only the immutable candidate file identity (device/inode/size/mtime_ns TOCTOU proof) before pure in-memory lineage validation — span reduced without weakening validation; error precedence preserved by deferred re-raise at the in-lock site.,
 # ]
 async def publish_epoch(
     *,
@@ -174,6 +176,22 @@ async def publish_epoch(
                 )
 
     candidate = normalize_snapshot_path(candidate_snapshot_path)
+
+    # Stage2-16 (Waypoint A): the full candidate-envelope reparse (~27 MB of
+    # JSON — the measured ~0.20 s under-mutex span, CF-S05-A3) runs OUTSIDE
+    # the coherence mutex.  The candidate is written once by the claim owner
+    # before this call and is never legitimately modified during it, so
+    # reading it here is observationally equivalent to reading it inside
+    # the lock; the in-lock TOCTOU guard below proves byte-identity.  Any
+    # read failure is DEFERRED and re-raised at the in-lock validation
+    # site, preserving the exact error precedence of the prior shape (the
+    # claim/manifest guards at steps 1–4b fire before a candidate error).
+    proof: CandidateSnapshotProof | None = None
+    proof_error: Exception | None = None
+    try:
+        proof = read_candidate_snapshot_proof(candidate)
+    except Exception as exc:  # noqa: BLE001 — deferred to the in-lock site
+        proof_error = exc
 
     async with coherence_lock_async(paths):
         # 1. Exact refresh-publication claim token and account.
@@ -302,7 +320,17 @@ async def publish_epoch(
                 )
 
         # 5. Candidate metadata must match account, target epoch, kind, head.
-        envelope = read_snapshot_envelope(candidate)
+        # The deferred outside-lock read failure (missing/malformed
+        # candidate) re-raises HERE — after the claim/manifest guards —
+        # exactly as when the read lived inside the lock.
+        if proof_error is not None:
+            raise proof_error
+        assert proof is not None
+        # TOCTOU guard: the file published is the exact file incarnation
+        # validated outside the lock (cheap os.stat identity check — the
+        # expensive parse stayed outside).
+        verify_candidate_snapshot_identity(candidate, proof)
+        envelope = proof.envelope
         expected_epoch_number = manifest.epoch_number + 1
         if claim.target_epoch_id is None or claim.target_epoch_number is None:
             raise CoherenceSchemaError(

@@ -320,6 +320,113 @@ def validate_snapshot_lineage(
     return envelope
 
 
+# ---------------------------------------------------------------------------
+# Candidate TOCTOU proof (Waypoint A Stage2-16)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CandidateSnapshotProof:
+    """A parsed candidate envelope plus its durable file-identity token.
+
+    The identity token (device, inode, size, mtime_ns) binds the parsed
+    envelope to exactly one on-disk file incarnation: any atomic replace
+    (new inode), in-place rewrite (new mtime), or content change (new
+    size/mtime) produces a different token.  The token is captured AFTER a
+    stability bracket (stat → full read → stat must agree), so the read
+    itself is proven to have observed one consistent file.
+    """
+
+    envelope: SnapshotEnvelope
+    device: int
+    inode: int
+    size: int
+    mtime_ns: int
+
+    def identity(self) -> tuple[int, int, int, int]:
+        return (self.device, self.inode, self.size, self.mtime_ns)
+
+
+def _stat_identity(target: Path) -> tuple[int, int, int, int]:
+    stat = target.stat()
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+
+
+# @beacon[
+#   id=coherence@snapshot-proof,
+#   slice_labels=nexus--architecture,ra-workflowy-cache,carto-governance,core-v1-keep,
+#   kind=ast,
+#   comment=Stage2-16 candidate TOCTOU proof: full candidate-envelope reparse moved OUT of the coherence mutex (the 0.20 s under-mutex span); the mutex verifies only the immutable file identity (device/inode/size/mtime_ns) before lineage validation on the already-parsed envelope — publication is byte-identical to validation, with fail-closed mismatch/deletion detection and error precedence preserved by deferred re-raise.,
+# ]
+def read_candidate_snapshot_proof(
+    path: str | os.PathLike[str],
+) -> CandidateSnapshotProof:
+    """Read and strictly validate a candidate envelope OUTSIDE the mutex.
+
+    Stability bracket: stat → full strict read → stat.  If the file changes
+    across the bracket, fail closed (the caller restarts from a fresh
+    basis).  Returns the parsed envelope bound to its file-identity token;
+    ``verify_candidate_snapshot_identity`` re-checks that token cheaply
+    under the coherence mutex at publication time.
+    """
+
+    target = Path(path)
+    try:
+        before = _stat_identity(target)
+    except OSError as exc:
+        raise CoherenceStateMissingError(
+            "snapshot file does not exist", path=target
+        ) from exc
+    envelope = read_snapshot_envelope(target)
+    after = _stat_identity(target)
+    if after != before:
+        raise CoherenceSchemaError(
+            "candidate snapshot changed during the validation read; discard "
+            "and restart from a fresh basis",
+            path=target,
+        )
+    return CandidateSnapshotProof(
+        envelope=envelope,
+        device=after[0],
+        inode=after[1],
+        size=after[2],
+        mtime_ns=after[3],
+    )
+
+
+def verify_candidate_snapshot_identity(
+    path: str | os.PathLike[str], proof: CandidateSnapshotProof
+) -> None:
+    """In-lock TOCTOU guard: the file about to be published is the exact
+    file incarnation that was validated outside the lock.
+
+    Within the V1 rubric the only actors who could replace the candidate in
+    the validation→publication window are (a) GC / cleanup races — caught
+    by inode/mtime/size change — and (b) a second writer to the
+    claim-owned, timestamp+pid-unique path — none exists by construction.
+    Deliberate metadata-preserving content forgery is manual governance
+    artifact tampering (Tier 3, unsupported).  A deletion is caught by the
+    stat itself.  Fail closed; never weaken validation to save the span.
+    """
+
+    target = Path(path)
+    try:
+        current = _stat_identity(target)
+    except OSError as exc:
+        raise CoherenceStateMissingError(
+            "candidate snapshot was deleted between validation and "
+            "publication (TOCTOU guard); discard and restart from a fresh basis",
+            path=target,
+        ) from exc
+    if current != proof.identity():
+        raise CoherenceSchemaError(
+            "candidate snapshot identity changed between validation and "
+            "publication (TOCTOU guard): the candidate was replaced or "
+            "deleted mid-publish; discard and restart from a fresh basis",
+            path=target,
+        )
+
+
 def load_manifest_base_envelope(
     paths: CoherencePaths, manifest: CoherenceManifest
 ) -> SnapshotEnvelope:

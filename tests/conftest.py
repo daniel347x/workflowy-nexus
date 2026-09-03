@@ -44,6 +44,12 @@ def pytest_configure(config):  # noqa: ARG001 - pytest hook signature
     """
 
     os.environ["WORKFLOWY_MCP_TEST_RUNTIME_DIR"] = str(_TEST_RUNTIME_DIR)
+    # CF-A01 (Waypoint A Stage2-15): opt-in test-mode deep-freeze of every
+    # published CacheView payload, session-wide.  The env var sets the
+    # import-time default in every subprocess actor (harness launchers
+    # merge os.environ); the session fixture below flips the authoritative
+    # parent-process runtime flag.
+    os.environ["WORKFLOWY_MCP_TEST_DEEP_FREEZE"] = "1"
 
 
 def _real_state_home() -> Path | None:
@@ -97,6 +103,23 @@ def _isolate_test_runtime_dirs():
     import shutil
 
     shutil.rmtree(_TEST_RUNTIME_DIR, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _cf_a01_deep_freeze_cache_views():
+    """CF-A01 (Stage2-15): run the WHOLE suite with deep-frozen published
+    CacheView payloads.  Any cross-function alias mutation — the residual
+    class the static alias scanner cannot see — raises TypeError at the
+    mutation site.  Production is untouched: the flag exists only here and
+    in subprocess actors inheriting the test environment.
+    """
+
+    from workflowy_mcp.coherence.cache_view import set_test_deep_freeze
+
+    set_test_deep_freeze(True)
+    yield
+    set_test_deep_freeze(False)
+    os.environ.pop("WORKFLOWY_MCP_TEST_DEEP_FREEZE", None)
 
 
 @pytest.fixture(autouse=True, scope="session")

@@ -30,15 +30,27 @@ def _calls_named(tree: ast.AST, names: set[str]) -> list[tuple[int, str]]:
     return hits
 
 
-def _offenders_for(names: set[str], *, allowed_modules: set[str]) -> list[str]:
+def _offenders_in(
+    pairs: list[tuple[str, str]], names: set[str], *, allowed_modules: set[str]
+) -> list[str]:
+    """Scanner core over explicit (rel_path, source_text) pairs — the
+    fixture-injectable half used by the Stage2-17 mutation-sensitivity
+    locks."""
     offenders: list[str] = []
-    for path in _production_files():
-        rel = path.relative_to(SRC).as_posix()
-        tree = ast.parse(path.read_text(encoding="utf-8"))
+    for rel, text in pairs:
+        tree = ast.parse(text)
         for lineno, name in _calls_named(tree, names):
             if rel not in allowed_modules:
                 offenders.append(f"{rel}:{lineno} ({name})")
     return offenders
+
+
+def _offenders_for(names: set[str], *, allowed_modules: set[str]) -> list[str]:
+    pairs = [
+        (p.relative_to(SRC).as_posix(), p.read_text(encoding="utf-8"))
+        for p in _production_files()
+    ]
+    return _offenders_in(pairs, names, allowed_modules=allowed_modules)
 
 
 def test_raw_acquire_caller_confinement():
