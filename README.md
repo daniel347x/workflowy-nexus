@@ -31,6 +31,25 @@ the unchanged ordinary read behavior. UUIDs, unique prefixes, and AP-IDs
 use the existing shared handle resolver. No cache/journal writes or
 render-pipeline changes are introduced by this artifact-delivery option.
 
+## SCRY includes the requested root's note
+
+`node(verb="scry", params={"root_handle": "[ap:K7M2QF]"})` returns the
+requested root's full note at `root.note`, plus its descendants. Size limits
+reserve the root even when it occurs after descendants in the flat cache;
+a retained child can no longer silently become the reported root.
+
+With `output_file` pointing to a `.json` file, the existing SCRY exporter
+preserves its children-only `nodes` layout and adds `export_root_note`
+alongside `export_root_id` / `export_root_name`. The companion Markdown
+includes the root note before the children, using the same fenced-note
+format as child notes. Original/backup artifacts retain it too. Root
+content comes from the same subtree snapshot, with no additional live GET.
+Existing Dock guards, coherence advisories, and child numbering are unchanged.
+
+SCRY remains a structured subtree export. For **only one note's Markdown
+string**, without system framing or export metadata, use `node.read` with
+`output_file` as described above.
+
 ## Release notes
 
 **Salvageable subtrees retired (S06, Mutation Coherence Wave A).** The

@@ -593,7 +593,18 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
             parent_path_names = []
             
         markdown_lines = []
-        
+
+        def append_note(note: str | None) -> None:
+            # The SAME note serialization for the exported root and children;
+            # preserve the existing fenced-body presentation and raw content.
+            if note and note.strip():
+                is_markdown = any(line.strip().startswith('#') for line in note.split('\n'))
+                language = 'markdown' if is_markdown else 'text'
+                markdown_lines.append('````````````' + language)
+                markdown_lines.append(note)
+                markdown_lines.append('````````````')
+                markdown_lines.append('')
+
         # Add root metadata at top of file (level 1 only)
         if level == 1 and root_node_info:
             root_uuid = root_node_info.get('id', '')
@@ -611,6 +622,10 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
             markdown_lines.append(f'<!-- EXPORTED_ROOT_PATH_UUIDS: {truncated_path} -->')
             markdown_lines.append(f'<!-- EXPORTED_ROOT_PATH_NAMES: {name_path} -->')
             markdown_lines.append('')
+            # Root notes used to vanish when the exporter peeled the root off
+            # the children array. Emit it here once, even for a childless root;
+            # child heading levels, paths and preview numbering stay unchanged.
+            append_note(root_node_info.get('note'))
         
         for node in nodes:
             node_uuid = node.get('id', '')
@@ -639,19 +654,9 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
             
             markdown_lines.append('')
             
-            # Add note content if present
-            note = node.get('note')
-            if note and note.strip():
-                # Quick detection: check if note looks like markdown
-                is_markdown = any(line.strip().startswith('#') for line in note.split('\n'))
-                language = 'markdown' if is_markdown else 'text'
-                
-                # Wrap in 12-backtick delimiter
-                markdown_lines.append('````````````' + language)
-                markdown_lines.append(note)
-                markdown_lines.append('````````````')
-                markdown_lines.append('')
-            
+            # Add note content through the same root/child body serializer.
+            append_note(node.get('note'))
+
             # Recursively process children
             children = node.get('children', [])
             if children:
@@ -1259,6 +1264,12 @@ async def export_nodes_impl(
     }
 
 
+# @beacon[
+#   id=scry@bulk-export-root-note,
+#   slice_labels=nexus--glimpse-extension,core-v1-keep,
+#   kind=ast,
+#   comment=Existing SCRY file-export authority: preserves the children-only terrain layout and preview identities while carrying the root note as export_root_note and in the companion Markdown. Root content comes from the same exported subtree, never an extra live read; existing advisory and backup handling are unchanged.
+# ]
 async def bulk_export_to_file_impl(
     client: WorkFlowyClientCore,
     node_id: str,
@@ -1361,6 +1372,7 @@ async def bulk_export_to_file_impl(
         root_node_info = {
             'id': root_node.get('id'),
             'name': root_node.get('name'),
+            'note': root_node.get('note'),
             'parent_id': root_node.get('parent_id') or root_node.get('parentId'),
             'full_path_uuids': path_uuids,
             'full_path_names': path_names
@@ -1410,6 +1422,10 @@ async def bulk_export_to_file_impl(
         "__preview_tree__": preview_tree,
         "export_root_id": node_id,
         "export_root_name": root_node_info.get('name') if root_node_info else 'Unknown',
+        # Root identity/content live beside the children-only terrain. Do not
+        # insert a synthetic root into nodes: that would renumber every preview
+        # ID and change the established downstream subtree contract.
+        "export_root_note": root_node_info.get('note') if root_node_info else None,
         "nodes": hierarchical_tree,
         "original_ids_seen": original_ids_seen
     }

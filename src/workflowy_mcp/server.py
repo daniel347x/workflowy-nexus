@@ -23415,7 +23415,10 @@ async def _node_scry_impl(
             Dock with a peek/render teaching error).
 
     Returns:
-        Structured subtree dict with ``_source="api"``.
+        Structured subtree dict with ``_source="api"`` and the requested
+        root's full note at ``root.note`` (retained under size/depth limits).
+        File output preserves the root note as ``export_root_note`` in the
+        terrain JSON and before the children in the companion Markdown.
     """
     client = get_client()
 
@@ -24980,7 +24983,7 @@ def build_node_registry() -> OperationRegistry:
             verb="scry",
             cache_backed=True,
             summary=(
-                "Read a cached subtree independently of live DOM expansion. "
+                "Read a cached subtree, including the root's note, independently of live DOM expansion. "
                 "An in-band scry whose resolved root is an Anchor Dock is "
                 "refused with anchor_dock_root_detected (use anchor.dock.peek "
                 "/ anchor.dock.render, pass allow_anchor_dock=true, or write "
@@ -25010,7 +25013,7 @@ def build_node_registry() -> OperationRegistry:
                 "required": ["root_handle"],
                 "additionalProperties": False,
             },
-            returns={"type": "object", "description": "Structured subtree or artifact-write summary."},
+            returns={"type": "object", "description": "Structured subtree with the requested root's full note at root.note; size/depth limits never omit that note. File output returns an artifact-write summary; terrain JSON carries export_root_note and the companion Markdown includes the root note before its children."},
             examples=({"call": {"verb": "scry", "params": {"root_handle": "[ap:K7M2QF]", "depth": 2}}},),
             related=("node.export", "anchor.dock.peek", "anchor.dock.render"),
             handler=_scry,

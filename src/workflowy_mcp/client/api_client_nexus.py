@@ -10066,6 +10066,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ workflowy_scry(self, node_id: str, use_efficient_traversal: bool, depth, size_limit: int, output_file),
     #   slice_labels=nexus--glimpse-extension,core-v1-keep,
     #   kind=ast,
+    #   comment=SCRY includes the requested root and its note. Size truncation explicitly reserves the root before retaining descendants (flat export order is not traversal order); file output delegates to the existing bulk exporter, which retains the root note alongside root identity. No second root fetch or cache path.
     # ]
     async def workflowy_scry(
         self,
@@ -10075,7 +10076,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         size_limit: int = 1000,
         output_file: str | None = None,
     ) -> dict[str, Any]:
-        """Load node tree via API (Mode 2 - Agent hunts)."""
+        """Load the requested root (including its note) and its subtree.
+
+        In-memory results expose the full root note at ``root.note``;
+        size/depth limits restrict descendants, never omit the root note.
+        File exports keep the existing children-only terrain layout while
+        retaining the root note separately via the shared bulk exporter.
+        """
         logger = _ClientLogger()
 
         # UUID hallucination tolerance (shared with the snippet resolver and the
@@ -10218,10 +10225,17 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
             did_truncate_by_max_nodes = True
 
-            # Keep root + the first (size_limit - 1) nodes (conservative truncation).
-            # Note: flat_nodes is a pre-order-ish list from /nodes-export filtered to subtree.
-            # This truncation is intentionally coarse; downstream logic must treat it as incomplete.
-            flat_nodes = flat_nodes[: max(1, size_limit)]
+            # Reserve the REQUESTED root, then retain the existing coarse
+            # descendant prefix. /nodes-export order is NOT traversal order:
+            # slicing it directly can drop the root and silently promote a
+            # child to result.root (losing the requested root's note).
+            # These are local selections from the SAME pinned export, never
+            # a second live GET and never an in-place cache mutation.
+            target_root = next((n for n in flat_nodes if n.get("id") == node_id), None)
+            if target_root is None:
+                raise NetworkError("SCRY export is missing the requested root")
+            descendants = [n for n in flat_nodes if n.get("id") != node_id]
+            flat_nodes = [target_root] + descendants[: max(1, size_limit) - 1]
 
         # Build hierarchy
         hierarchical_tree = self._build_hierarchy(flat_nodes, True)
