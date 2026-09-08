@@ -9,8 +9,9 @@ from workflowy_mcp.mcp_api_registry import dispatch_operation, validate_params
 def test_each_node_verb_routes_with_exact_parameter_unpack(monkeypatch):
     calls = []
 
-    async def read(handle, as_raw):
+    async def read(handle, as_raw, *, output_file=None):
         calls.append(("read", handle, as_raw))
+        assert output_file is None
         return "RAW DOCUMENT"
 
     async def edit(handle, **kwargs):
@@ -188,7 +189,8 @@ def test_node_scry_aliases_map_only_to_root_handle(monkeypatch):
 
 
 def test_node_raw_returns_and_standardized_edit_ack(monkeypatch):
-    async def read(_handle, _as_raw):
+    async def read(_handle, _as_raw, *, output_file=None):
+        assert output_file is None
         return "RAW NODE"
 
     async def edit_raw(_handle, **_kwargs):

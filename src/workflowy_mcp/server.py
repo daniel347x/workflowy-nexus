@@ -13652,21 +13652,24 @@ async def _tag_rename_legacy_impl(
 )
 # @beacon[
 #   id=server@get_node,
-#   role=⚡ read_node(node_id: str, as_raw_node: bool),
-#   slice_labels=nexus-core-v1,core-v1-keep,
+#   role=⚡ read_node(node_id: str, as_raw_node: bool, output_file),
+#   slice_labels=nexus-core-v1,core-v1-keep,nexus--mcp-api,nexus--note-sessions,
 #   kind=ast,
+#   comment=Single-node live read through the shared handle resolver and canonical note decoder. Optional output_file atomically writes ONLY the Markdown note string as strict UTF-8 (no name/advisory/render framing); the existing operation-boundary finalizer advises the acknowledgement, never the file. No cache or journal writes.
 # ]
 async def _node_read_impl(
     node_id: str,
     as_raw_node: bool = True,
-) -> WorkFlowyNode | str:
-    """Read a single WorkFlowy node by UUID, as a document by default.
+    *,
+    output_file: str | None = None,
+) -> WorkFlowyNode | str | dict[str, Any]:
+    """Read a single WorkFlowy node, optionally saving only its note to disk.
 
     Returns the node's own name/note/metadata only (not its children). Use
     GLIMPSE or SCRY when you need a full subtree.
 
     Args:
-        node_id: The UUID of the node to read.
+        node_id: Exact UUID, unique prefix, or [ap:CORE] handle.
         as_raw_node: When True (the default), return the note as a raw
             plain-text string (first line: '[name: not editable] <name>',
             blank line, then note contents with ONE layer of HTML entities
@@ -13674,11 +13677,33 @@ async def _node_read_impl(
             a full Markdown document and is the form to read when composing
             note_search / note_edits text for workflowy_edit_node. When False,
             return the structured WorkFlowyNode object.
+        output_file: Optional non-blank path. Requires as_raw_node=True.
+            Writes ONLY the note string using the same canonical wire decode
+            as an ordinary read: no name banner, advisory, metadata stripping,
+            Markdown rendering, heading changes, or added/truncated whitespace.
+            Strict UTF-8, no BOM or newline translation. The parent directory
+            must exist. Atomically replaces an existing destination only after
+            encoding and writing succeed; failures leave it untouched.
 
     Returns:
-        The raw note string (default), or the structured WorkFlowyNode object
-        when as_raw_node=False.
+        Raw document text, the structured node when as_raw_node=False, or a
+        small file-write acknowledgement when output_file is supplied. System
+        advisories remain on that acknowledgement through the existing dispatch
+        finalizer; they are NEVER inserted into the exported note.
     """
+    if output_file is not None:
+        from .mcp_api_registry import OperationValidationError
+
+        if not isinstance(output_file, str) or not output_file.strip():
+            raise OperationValidationError(
+                "invalid_parameter_type", "output_file must be a non-blank path string"
+            )
+        if not as_raw_node:
+            raise OperationValidationError(
+                "invalid_parameter_combination",
+                "output_file exports the Markdown note only; it requires as_raw_node=true",
+            )
+
     client = get_client()
 
     # Resolve the handle at the boundary via the narrow generic-node resolver
@@ -13706,6 +13731,38 @@ async def _node_read_impl(
             # text back through ETCH or edit_node (whose encoder expects
             # SEMANTIC input) round-trips cleanly.
             note = _note_wire_to_semantic(note)
+            if output_file is not None:
+                import tempfile
+                from pathlib import Path
+
+                # Encode BEFORE creating/opening any file. Never use replacement
+                # characters, ignored errors, or surrogatepass: invalid Unicode
+                # fails loudly rather than exporting corrupt UTF-8 or losing text.
+                payload = note.encode("utf-8")
+                destination = Path(output_file)
+                temporary = None
+                try:
+                    # Same-directory temp + replace is an artifact delivery only,
+                    # not a Cartographer mutation or a cache/journal publication.
+                    with tempfile.NamedTemporaryFile(
+                        mode="wb", dir=destination.parent,
+                        prefix=f".{destination.name}.", suffix=".tmp", delete=False,
+                    ) as handle:
+                        temporary = Path(handle.name)
+                        handle.write(payload)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.replace(temporary, destination)
+                finally:
+                    if temporary is not None:
+                        temporary.unlink(missing_ok=True)
+                return {
+                    "success": True,
+                    "node_id": node_id,
+                    "output_file": output_file,
+                    "bytes_written": len(payload),
+                    "encoding": "utf-8",
+                }
             return f"[name: not editable] {name}\n\n{note}"
 
         return node
@@ -24220,9 +24277,9 @@ async def _node_etch_async_impl(
 # byte-for-byte compatible while the consolidated family registries call the
 # same internal primitives directly.
 async def read_node(
-    node_id: str, as_raw_node: bool = True
-) -> WorkFlowyNode | str:
-    return await _node_read_impl(node_id, as_raw_node)
+    node_id: str, as_raw_node: bool = True, *, output_file: str | None = None
+) -> WorkFlowyNode | str | dict[str, Any]:
+    return await _node_read_impl(node_id, as_raw_node, output_file=output_file)
 
 
 async def edit_node(
@@ -24424,9 +24481,18 @@ def build_node_registry() -> OperationRegistry:
     )
 
     async def _read(params: dict[str, Any]) -> Any:
-        return await _node_read_impl(
-            params["node_handle"], params.get("as_raw_node", True)
-        )
+        from .mcp_api_registry import OperationValidationError
+
+        try:
+            return await _node_read_impl(
+                params["node_handle"], params.get("as_raw_node", True),
+                output_file=params.get("output_file"),
+            )
+        except OperationValidationError as exc:
+            return make_error(
+                family="node", operation="node.read", code=exc.code,
+                message=exc.message, operation_spec=registry.resolve("read"),
+            )
 
     def _error(
         verb: str,
@@ -24570,30 +24636,50 @@ def build_node_registry() -> OperationRegistry:
             family="node",
             verb="read",
             cache_backed=True,
-            summary="Read one Workflowy node as an exact semantic document.",
-            side_effects=("pure_read",),
+            summary="Read one Workflowy node as an exact document, or write only its Markdown note string to output_file as UTF-8 (no name or advisory framing).",
+            side_effects=("pure_read", "artifact_write"),
             async_mode="never",
             params_schema={
                 "type": "object",
                 "properties": {
                     "node_handle": node_handle_property,
                     "as_raw_node": {"type": "boolean"},
+                    "output_file": {
+                        "type": ["string", "null"],
+                        "description": (
+                            "Optional non-blank path: atomically write ONLY the "
+                            "Markdown note string as strict UTF-8, without BOM, "
+                            "newline translation, name banner, or system advisory. "
+                            "Uses the existing one-layer wire decode; no rendering "
+                            "or reformatting. Parent directory must exist. Replaces "
+                            "an existing file only on success. Requires "
+                            "as_raw_node=true (default). Returns a small "
+                            "acknowledgement, not the document."
+                        ),
+                    },
                 },
                 "required": ["node_handle"],
                 "additionalProperties": False,
             },
             returns={
                 "description": (
-                    "Raw document text by default; structured node when requested. "
+                    "Raw document text by default; structured node when requested; "
+                    "file-write acknowledgement for output_file (success, node_id, "
+                    "output_file, bytes_written, encoding). "
                     "ADVISORY FRAMING (system-state conditions): the top of the "
                     "returned document may carry ONE advisory line per active "
                     "system-state warning/error condition (e.g. a coherence "
                     "failure notice); these lines are framing, NOT part of the "
                     "returned node content — take them seriously and report "
-                    "them to the user whenever they appear."
+                    "them to the user whenever they appear. With output_file, "
+                    "advisories are attached to the acknowledgement only, NEVER "
+                    "inserted into the exported note string."
                 )
             },
-            examples=({"call": {"verb": "read", "params": {"node_handle": "[ap:K7M2QF]"}}},),
+            examples=(
+                {"call": {"verb": "read", "params": {"node_handle": "[ap:K7M2QF]"}}},
+                {"call": {"verb": "read", "params": {"node_handle": "[ap:K7M2QF]", "output_file": "specification.md"}}},
+            ),
             related=("node.edit",),
             handler=_read,
             param_aliases={"node_id": "node_handle"},

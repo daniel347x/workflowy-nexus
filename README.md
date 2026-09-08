@@ -4,6 +4,33 @@ Private staging repo for NEXUS Core v1 (Workflowy MCP server + Cartographer/GLIM
 
 Initial stub; layout and code will be migrated here from existing working trees.
 
+## Export one note as a Markdown file
+
+```json
+{"verb":"read","params":{"node_handle":"[ap:K7M2QF]","output_file":"E:\\notes\\specification.md"}}
+```
+
+Call this through the `node` tool. `output_file` writes **only the node's
+Markdown note string**: no name banner, generated heading, descendants,
+system advisory, or Markdown rendering/reformatting. It uses the same
+canonical one-layer Workflowy wire decoding as an ordinary `node.read`;
+literal Markdown/HTML source, indentation, line endings, and trailing
+whitespace are otherwise preserved. No metadata stripping or extra newline.
+
+The file is strict UTF-8 without a BOM. Its parent directory must already
+exist. An existing destination is replaced atomically only after encoding
+and writing succeed; an encoding/write failure leaves it untouched. No
+lossy replacement of invalid Unicode is performed.
+
+The tool returns a small acknowledgement (`output_file`, `node_id`,
+`bytes_written`, `encoding`, `success`), not the document. Any active system
+advisory remains on that acknowledgement, **never in the exported file**.
+`output_file` requires `as_raw_node=true` (the default); combining it with
+structured-node mode is rejected. Omit `output_file` (or pass `null`) for
+the unchanged ordinary read behavior. UUIDs, unique prefixes, and AP-IDs
+use the existing shared handle resolver. No cache/journal writes or
+render-pipeline changes are introduced by this artifact-delivery option.
+
 ## Release notes
 
 **Salvageable subtrees retired (S06, Mutation Coherence Wave A).** The
