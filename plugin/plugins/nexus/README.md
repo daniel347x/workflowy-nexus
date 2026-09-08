@@ -1,17 +1,13 @@
 # NEXUS plugin (Claude Code)
 
-Workflowy-native context-management skills for coding agents. Each skill is a thin
-wrapper over the NEXUS Workflowy MCP tools; the skill's job is to name the right tool
-and the right flags so you don't have to remember them.
+Workflowy-native context-management skills for coding agents. The plugin bundles the
+NEXUS Workflowy MCP server (via `.mcp.json`) and provides the **Load GLIMPSE** skill —
+the entry point that orients the agent in the Workflowy-backed workspace.
 
 ## Skills
 
-- **anchors** — list, create, and render anchors (durable topic containers) and their
-  points. (First skill; see `skills/anchors/`.)
-- **lightning-rod** — _(planned)_ generate a transitory, task-specific beacon slice for
-  your architect/planner.
-- **beacons** — _(planned)_ beacon curation (add/remove/deprecate/suppress slice labels).
-- **slice-groups** — _(planned)_ manage persistent, disk-backed slice groups.
+- **load-glimpse** — the bootstrap. Reads the shared, read-only Workflowy tree that
+  contains the full skill set, terminology, and guardrails for the NEXUS ecosystem.
 
 ## Requirements
 
@@ -49,7 +45,7 @@ From the `plugin/` directory (the marketplace root):
 Then invoke, e.g.:
 
 ```
-/nexus:anchors
+/nexus:load-glimpse
 ```
 
 Note: this plugin is source only. Nothing here runs until a user installs it; on install
