@@ -29,6 +29,17 @@ import secrets
 BROKER_HOST: str = os.getenv("WORKFLOWY_BROKER_HOST", "127.0.0.1")
 BROKER_PORT: int = int(os.getenv("WORKFLOWY_BROKER_PORT", "8765"))
 
+# Dial host: where CLIENTS connect. BROKER_HOST doubles as the dial host in the
+# common same-machine case, but when the broker binds a WILDCARD address
+# (0.0.0.0 / ::) — e.g. to accept connections from WSL — clients cannot dial
+# the wildcard (WinError 1214 / EADDRNOTAVAIL class). They must dial a concrete
+# address instead: localhost on the broker's own machine, or the broker host's
+# IP from across a network boundary (WSL -> Windows gateway IP).
+BROKER_DIAL_HOST: str = (
+    os.getenv("WORKFLOWY_BROKER_DIAL_HOST")
+    or ("127.0.0.1" if BROKER_HOST in ("0.0.0.0", "::", "") else BROKER_HOST)
+)
+
 
 # @beacon[
 #   id=broker@url,
@@ -37,8 +48,8 @@ BROKER_PORT: int = int(os.getenv("WORKFLOWY_BROKER_PORT", "8765"))
 #   kind=ast,
 # ]
 def broker_url() -> str:
-    """Return the ws:// URL clients should dial."""
-    return f"ws://{BROKER_HOST}:{BROKER_PORT}"
+    """Return the ws:// URL clients should dial (never a wildcard address)."""
+    return f"ws://{BROKER_DIAL_HOST}:{BROKER_PORT}"
 
 
 # ---------------------------------------------------------------------------

@@ -8742,7 +8742,12 @@ async def _ensure_broker_running():
     """
     import socket
 
-    host = os.getenv("WORKFLOWY_BROKER_HOST", "127.0.0.1")
+    from workflowy_mcp.broker_protocol import BROKER_DIAL_HOST
+
+    # Probe the DIAL host (never a wildcard bind address): on the broker's own
+    # machine this is 127.0.0.1 even when the broker binds 0.0.0.0; from WSL it
+    # is the Windows gateway IP via WORKFLOWY_BROKER_DIAL_HOST.
+    host = BROKER_DIAL_HOST
     port = int(os.getenv("WORKFLOWY_BROKER_PORT", "8765"))
 
     # Is something already listening on the broker port?
