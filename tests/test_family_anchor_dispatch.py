@@ -63,6 +63,10 @@ def test_anchor_registry_routes_all_eleven_verbs_and_wraps_mutations(monkeypatch
 
     async def render(handle, **kwargs):
         calls.append(("render", handle, kwargs))
+        # Real impl: as_markdown=True composes preview_markdown; full/UUID
+        # mode (as_markdown=False) produces preview_tree instead.
+        if kwargs.get("as_markdown") is False:
+            return {"success": True, "preview_tree": ["# Dock"], "node_count": 1}
         return {"success": True, "preview_markdown": "# Dock"}
 
     async def capture(parent, **kwargs):
@@ -106,7 +110,11 @@ def test_anchor_registry_routes_all_eleven_verbs_and_wraps_mutations(monkeypatch
     assert asyncio.run(dispatch_operation(registry, "dock.promote", {"node_id": "N"}))["changed"]
     assert asyncio.run(dispatch_operation(registry, "dock.demote", {"dock_handle": "D"}))["changed"]
     assert asyncio.run(dispatch_operation(registry, "dock.peek", {"dock_handle": "D"}))["rows"] == []
-    assert asyncio.run(dispatch_operation(registry, "dock.render", {"dock_handle": "D", "since": "last 2"}))["preview_markdown"] == "# Dock"
+    # dock.render defaults to raw Markdown (the agent-facing GLIMPSE-family shaping);
+    # as_markdown=false preserves the established structured render result.
+    assert asyncio.run(dispatch_operation(registry, "dock.render", {"dock_handle": "D", "since": "last 2"})) == "# Dock"
+    structured = asyncio.run(dispatch_operation(registry, "dock.render", {"dock_handle": "D", "as_markdown": False}))
+    assert structured["success"] is True and structured["preview_tree"] == ["# Dock"]
     assert asyncio.run(dispatch_operation(registry, "point.capture", {"parent_uuid": "P", "content": "B", "name": "N"}))["changed"]
     assert asyncio.run(dispatch_operation(registry, "point.assign_id", {"node_id": "N"}))["changed"]
     removed = asyncio.run(dispatch_operation(registry, "point.remove_id", {"node_id": "N"}))
@@ -116,11 +124,12 @@ def test_anchor_registry_routes_all_eleven_verbs_and_wraps_mutations(monkeypatch
 
     assert [row[0] for row in calls] == [
         "list", "create", "update", "promote", "demote", "peek",
-        "render", "capture", "assign", "remove_id", "resolve",
+        "render", "render", "capture", "assign", "remove_id", "resolve",
     ]
     assert calls[1][3] == "P"
     assert calls[6][2]["tail"] == "last 2"
-    assert calls[7][2]["content"] == "B"
+    assert calls[7][2]["as_markdown"] is False
+    assert calls[8][2]["content"] == "B"
 
 
 def test_anchor_registry_metadata_aliases_domain_codes_and_registration():

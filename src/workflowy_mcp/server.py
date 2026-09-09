@@ -27598,7 +27598,7 @@ def build_anchor_registry() -> OperationRegistry:
 
     async def _render(params: dict[str, Any]) -> Any:
         try:
-            return await _anchor_dock_render_impl(
+            result = await _anchor_dock_render_impl(
                 params["dock_handle"],
                 sort_by=params.get("sort_by"),
                 sort_direction=params.get("sort_direction", "asc"),
@@ -27611,6 +27611,14 @@ def build_anchor_registry() -> OperationRegistry:
             )
         except _AnchorOperationError as exc:
             return _error("dock.render", exc)
+        # Same agent-facing shaping the GLIMPSE family applies: Markdown mode
+        # (the default) returns the rendered string raw; output_file returns
+        # the write summary; as_markdown=False returns the structured dict.
+        return _shape_glimpse_family_return(
+            result,
+            output_file=params.get("output_file"),
+            headings_only=params.get("headings_only", False),
+        )
 
     async def _capture(params: dict[str, Any]) -> dict:
         try:
@@ -27747,10 +27755,10 @@ def build_anchor_registry() -> OperationRegistry:
         OperationSpec(
             family="anchor", verb="dock.render",
             cache_backed=True,
-            summary="Render a Dock fully while stopping at every child Dock.",
+            summary="Render a Dock fully while stopping at every child Dock. Markdown mode (as_markdown, default true) returns the rendered document as a raw Markdown string.",
             side_effects=("render","modal_push","artifact_write"), async_mode="never",
-            params_schema={"type":"object","properties":{"dock_handle":handle,"sort_by":{"type":["string","null"],"enum":["none","created","modified",None]},"sort_direction":{"type":"string","enum":["asc","desc"]},"tail":string_null,"headings_only":{"type":"boolean"},"as_markdown":{"type":"boolean"},"output_file":string_null,"push_to_modal":{"type":"boolean"},"target_tab":string_null},"required":["dock_handle"],"additionalProperties":False},
-            returns={"description":"Established structured GLIMPSE-family render result or modal acknowledgement."},
+            params_schema={"type":"object","properties":{"dock_handle":handle,"sort_by":{"type":["string","null"],"enum":["none","created","modified",None]},"sort_direction":{"type":"string","enum":["asc","desc"]},"tail":string_null,"headings_only":{"type":"boolean"},"as_markdown":{"type":"boolean","description":"true (default): return the rendered document as a raw Markdown string; false: return the established structured render result with preview_tree and metadata."},"output_file":string_null,"push_to_modal":{"type":"boolean"},"target_tab":string_null},"required":["dock_handle"],"additionalProperties":False},
+            returns={"description":"Raw Markdown string (as_markdown=true, the default); the established structured render result when as_markdown=false; a file-write summary when output_file is set; or a modal acknowledgement when push_to_modal is set."},
             examples=({"call":{"verb":"dock.render","params":{"dock_handle":"UUID","headings_only":True}}},),
             related=("anchor.dock.peek","glimpse.run"), handler=_render,
             param_aliases={"since":"tail"},
