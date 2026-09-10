@@ -5046,11 +5046,14 @@ def _find_enclosing_ast_node_for_line(
 #   role=apply_python_beacons,
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
+#   comment=Forward Python beacon attachment consumes the shared AST-owned decorator syntax index, including multiline/parenthesized forms; ordinary-comment, explicit-span, and legacy-snippet attachment policies remain forward-specific.,
 # ]
 def apply_python_beacons(
     file_path: str,
     lines: list[str],
     outline_nodes: list[dict[str, Any]],
+    *,
+    decorator_ranges_by_definition: Optional[dict[int, list[tuple[int, int]]]] = None,
 ) -> None:
     """Apply Python @beacon[...] metadata to an existing AST outline tree.
 
@@ -5083,6 +5086,18 @@ def apply_python_beacons(
 
     # Precompute AST-backed nodes and a helper for line lookups
     ast_nodes = list(_iter_ast_outline_nodes(outline_nodes))
+
+    # The normal outline caller injects its ONE already-built syntax index;
+    # standalone callers use the identical pure authority, never a second
+    # physical-line '@' heuristic. Keep attachment policy local to this pass.
+    if decorator_ranges_by_definition is None:
+        decorator_ranges_by_definition = _python_decorator_ranges_by_definition(lines)
+    decorator_lines = {
+        idx
+        for ranges in decorator_ranges_by_definition.values()
+        for start, end in ranges
+        for idx in range(start, end + 1)
+    }
 
     # Precompute triple-quoted spans so we can treat them as comment-like.
     triple_spans: List[tuple[int, int]] = []
@@ -5181,21 +5196,19 @@ def apply_python_beacons(
     #   kind=ast,
     # ]
     def _next_anchor_line_after(line_no: int) -> Optional[int]:
-        """Return next non-blank, non-comment, non-decorator line after line_no.
+        """Find the next significant line, crossing only owned decorator syntax.
 
-        line_no is 1-based. We skip lines that are:
-        - empty/whitespace
-        - start with '#'
-        - start with '@' (decorators)
+        ``line_no`` is the beacon opener's 1-based line. A beacon embedded
+        inside a decorator expression is not a leading AST beacon. Unlike
+        reverse matching, forward mapping still permits ordinary comments.
         """
+        if line_no - 1 in decorator_lines:
+            return None
         for idx in range(line_no + 1, len(lines) + 1):
-            raw = lines[idx - 1]
-            stripped = raw.lstrip()
-            if not stripped:
+            if idx - 1 in decorator_lines:
                 continue
-            if stripped.startswith("#"):
-                continue
-            if stripped.startswith("@"):
+            stripped = lines[idx - 1].lstrip()
+            if not stripped or stripped.startswith("#"):
                 continue
             return idx
         return None
@@ -5775,6 +5788,7 @@ def parse_file_outline(file_path: str) -> List[Dict[str, Any]]:
 
         tree = ast.parse(content, filename=file_path)
         lines = content.splitlines()
+        decorator_ranges_by_definition = _python_decorator_ranges_by_definition(lines, tree=tree)
 
         # @beacon[
         #   id=auto-beacon@parse_file_outline._extract_ast_comment_context-h4xx,
@@ -5921,20 +5935,14 @@ def parse_file_outline(file_path: str) -> List[Dict[str, Any]]:
         ) -> List[Dict[str, Any]]:
             results: List[Dict[str, Any]] = []
             for item in body_items:
+                # ONE shared physical-start interpretation for classes and
+                # functions, also used by forward attachment and reverse writes.
+                decor_ranges = decorator_ranges_by_definition.get(getattr(item, "lineno", 0) - 1, [])
+                decor_start: Optional[int] = decor_ranges[0][0] + 1 if decor_ranges else None
                 if isinstance(item, ast.ClassDef):
                     qual = item.name if not qual_prefix else f"{qual_prefix}.{item.name}"
                     start = getattr(item, "lineno", None)
                     end = getattr(item, "end_lineno", start)
-                    decorators = getattr(item, "decorator_list", None) or []
-                    decor_start: Optional[int] = None
-                    if decorators and isinstance(start, int):
-                        dec_lines = [
-                            getattr(d, "lineno", None)
-                            for d in decorators
-                            if getattr(d, "lineno", None)
-                        ]
-                        if dec_lines:
-                            decor_start = min(dec_lines)
                     # Build note: AST_QUALNAME header, then optional separator and docstring.
                     doc = get_docstring(item)
                     note_lines: list[str] = [f"AST_QUALNAME: {qual}"]
@@ -5969,16 +5977,6 @@ def parse_file_outline(file_path: str) -> List[Dict[str, Any]]:
                     qual = item.name if not qual_prefix else f"{qual_prefix}.{item.name}"
                     start = getattr(item, "lineno", None)
                     end = getattr(item, "end_lineno", start)
-                    decorators = getattr(item, "decorator_list", None) or []
-                    decor_start: Optional[int] = None
-                    if decorators and isinstance(start, int):
-                        dec_lines = [
-                            getattr(d, "lineno", None)
-                            for d in decorators
-                            if getattr(d, "lineno", None)
-                        ]
-                        if dec_lines:
-                            decor_start = min(dec_lines)
 
                     doc = get_docstring(item)
                     note_lines: list[str] = [f"AST_QUALNAME: {qual}"]
@@ -6065,7 +6063,10 @@ def parse_file_outline(file_path: str) -> List[Dict[str, Any]]:
 
         outline_nodes = walk_body(tree.body)
         _dedupe_python_const_ast_qualnames(outline_nodes)
-        apply_python_beacons(file_path, lines, outline_nodes)
+        apply_python_beacons(
+            file_path, lines, outline_nodes,
+            decorator_ranges_by_definition=decorator_ranges_by_definition,
+        )
         outline_nodes = group_outline_by_carto_markers(
             lines=lines,
             outline_nodes=outline_nodes,
@@ -10755,39 +10756,48 @@ def _beacon_block_extent_for_language(
     return start_idx, end_idx
 
 
-def _python_decorator_line_ranges(
-    lines: list[str], target_idx0: int,
-) -> list[tuple[int, int]]:
-    """Inclusive 0-based syntax ranges of ONLY this definition's decorators.
+# @beacon[
+#   id=carto-python@decorator-ranges-by-definition,
+#   slice_labels=carto-fwd-source,carto-rev-markdown-quick,
+#   kind=ast,
+#   comment=ONE pure Python decorator-syntax authority shared by forward beacon attachment, outline/comment-context starts, and reverse beacon identity matching. AST ownership plus tokenizer logical-line boundaries covers stacked/multiline/parenthesized decorators. Builds a whole-file index once; callers may supply the AST from the same source snapshot to avoid reparsing. No I/O, evaluation, mutation, or attachment policy.,
+# ]
+def _python_decorator_ranges_by_definition(
+    lines: list[str], *, tree: Optional[ast.AST] = None,
+) -> dict[int, list[tuple[int, int]]]:
+    """Map 0-based def/class lines to their owned inclusive decorator ranges.
 
-    Parse the supplied snapshot, never re-read disk. AST identity proves
-    ownership; tokenizer logical-line boundaries include the leading @ and
-    wrapping parentheses that decorator expression linenos can omit. Nothing
-    is evaluated. A parse failure grants no extra gap-crossing permission.
+    This is syntax interpretation, NOT beacon attachment policy. Forward
+    mapping may skip ordinary leading comments; reverse reconciliation keeps
+    its stricter physical-block checks. Both consume these SAME ranges.
+
+    ``tree``, when supplied, must come from the same ``lines`` snapshot.
+    Expression linenos can omit the leading @ and wrapping parentheses, so
+    complete tokenizer logical statements supply the physical boundaries.
+    Parse/tokenization failure returns no extra gap-crossing permission.
     """
     import io
     import tokenize
 
     source = "\n".join(lines)
     try:
-        tree = ast.parse(source)
-        target = next(
-            (
-                node for node in ast.walk(tree)
-                if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
-                and node.lineno == target_idx0 + 1
-            ),
-            None,
-        )
-        if target is None or not target.decorator_list:
-            return []
+        if tree is None:
+            tree = ast.parse(source)
+        targets = [
+            node for node in ast.walk(tree)
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.decorator_list
+        ]
+        if not targets:
+            return {}
 
         # A decorator is a whole logical statement starting with @, not any
         # physical line starting with @ (which could be a continuation).
         candidates: list[tuple[int, int]] = []
+        last_definition_line = max(node.lineno for node in targets)
         first = None
         for token in tokenize.generate_tokens(io.StringIO(source).readline):
-            if token.start[0] >= target_idx0 + 1:
+            if token.start[0] >= last_definition_line:
                 break
             if token.type in (tokenize.NL, tokenize.COMMENT, tokenize.INDENT, tokenize.DEDENT):
                 continue
@@ -10798,19 +10808,31 @@ def _python_decorator_line_ranges(
             elif first is None:
                 first = token
 
-        ranges: list[tuple[int, int]] = []
-        for decorator in target.decorator_list:
-            owned = [
-                (start, end) for start, end in candidates
-                if start <= decorator.lineno - 1
-                and (decorator.end_lineno or decorator.lineno) - 1 <= end
-            ]
-            if len(owned) != 1 or owned[0] in ranges:
-                return []  # Never guess ownership or cross unrelated syntax.
-            ranges.append(owned[0])
-        return ranges
+        by_definition: dict[int, list[tuple[int, int]]] = {}
+        for target in targets:
+            ranges: list[tuple[int, int]] = []
+            for decorator in target.decorator_list:
+                owned = [
+                    (start, end) for start, end in candidates
+                    if start <= decorator.lineno - 1
+                    and (decorator.end_lineno or decorator.lineno) - 1 <= end
+                    and end < target.lineno - 1
+                ]
+                if len(owned) != 1 or owned[0] in ranges:
+                    break  # Never guess ownership or cross unrelated syntax.
+                ranges.append(owned[0])
+            else:
+                by_definition[target.lineno - 1] = ranges
+        return by_definition
     except (SyntaxError, ValueError, tokenize.TokenError):
-        return []
+        return {}
+
+
+def _python_decorator_line_ranges(
+    lines: list[str], target_idx0: int,
+) -> list[tuple[int, int]]:
+    """Single-target adapter over the shared whole-file syntax authority."""
+    return _python_decorator_ranges_by_definition(lines).get(target_idx0, [])
 
 
 # @beacon[
