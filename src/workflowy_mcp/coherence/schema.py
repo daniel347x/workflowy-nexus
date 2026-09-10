@@ -359,6 +359,12 @@ class DirtyBarrierState:
 
 
 @dataclass(frozen=True)
+# @beacon[
+#   id=auto-beacon@ExternalDirtState-3j99,
+#   role=ExternalDirtState,
+#   slice_labels=mci-barrier-dirt,
+#   kind=ast,
+# ]
 class ExternalDirtState:
     """Shared GUI/external-edit dirt: stale-but-uncorrupted (refresh
     recommended).  NEVER conflated with the hard dirty barrier."""
@@ -864,6 +870,12 @@ def initialize_manifest_if_absent(
 # ---------------------------------------------------------------------------
 
 
+# @beacon[
+#   id=auto-beacon@read_external_dirt-zm20,
+#   role=read_external_dirt,
+#   slice_labels=mci-barrier-dirt,
+#   kind=ast,
+# ]
 def read_external_dirt(
     paths: CoherencePaths, *, required: bool = False
 ) -> ExternalDirtState | None:
@@ -898,6 +910,12 @@ def read_external_dirt(
     return state
 
 
+# @beacon[
+#   id=auto-beacon@write_external_dirt-qxzi,
+#   role=write_external_dirt,
+#   slice_labels=mci-barrier-dirt,
+#   kind=ast,
+# ]
 def write_external_dirt(
     paths: CoherencePaths, state: ExternalDirtState, *, fs_ops: Any = None
 ) -> ExternalDirtState:
@@ -1021,6 +1039,12 @@ class JournalProducer:
 
 
 @dataclass(frozen=True)
+# @beacon[
+#   id=auto-beacon@VerificationEvidence-xdr6,
+#   role=VerificationEvidence,
+#   slice_labels=mci-journal-effects,
+#   kind=ast,
+# ]
 class VerificationEvidence:
     """Diagnostic, bounded, JSON-safe metadata.  NEVER the reducer authority;
     effects are."""
@@ -1070,6 +1094,12 @@ class VerificationEvidence:
 
 
 @dataclass(frozen=True)
+# @beacon[
+#   id=auto-beacon@JournalTransaction-advq,
+#   role=JournalTransaction,
+#   slice_labels=mci-journal-effects,
+#   kind=ast,
+# ]
 class JournalTransaction:
     """One committed journal record: verified canonical after-state effects,
     never HTTP intents.  Immutable once fsynced."""

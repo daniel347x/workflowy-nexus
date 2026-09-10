@@ -203,6 +203,12 @@ class CoherenceBarrierActiveError(CoherenceError):
         return extra
 
 
+# @beacon[
+#   id=auto-beacon@DirtyBarrierPublicationError-2jfm,
+#   role=DirtyBarrierPublicationError,
+#   slice_labels=mci-barrier-hard,
+#   kind=ast,
+# ]
 class DirtyBarrierPublicationError(CoherenceError):
     """The durable dirty barrier could NOT be published (S04 §5.3).
 

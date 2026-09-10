@@ -41,6 +41,12 @@ def _resolve_paths(paths: Any) -> CoherencePaths:
 # ---------------------------------------------------------------------------
 
 
+# @beacon[
+#   id=auto-beacon@AdmissionDecision-j53n,
+#   role=AdmissionDecision,
+#   slice_labels=mci-barrier-admission,
+#   kind=ast,
+# ]
 class AdmissionDecision(str, Enum):
     """The closed decision vocabulary of the external-dirt matrix."""
 
@@ -83,6 +89,12 @@ _EXTERNAL_DIRT_ACTIVE_TABLE: dict[str, AdmissionDecision] = {
 }
 
 
+# @beacon[
+#   id=auto-beacon@admission_policy-0gtx,
+#   role=admission_policy,
+#   slice_labels=mci-barrier-admission,
+#   kind=ast,
+# ]
 def admission_policy(
     op_kind: str, dirt_state: ExternalDirtState | None
 ) -> AdmissionDecision:
@@ -181,7 +193,7 @@ CACHE_DEPENDENT_CONFIG_MUTATIONS: frozenset[str] = frozenset()
 
 # @beacon[
 #   id=coherence@mutation-admission-class,
-#   slice_labels=nexus--architecture,ra-coherence,carto-governance,core-v1-keep,
+#   slice_labels=nexus--architecture,ra-coherence,carto-governance,core-v1-keep,mci-barrier-admission,
 #   kind=ast,
 #   comment=S04 A4 operation → hard-dirt admission classification authority mirrored by the admission_classes registry fence: workflowy_mutation refuses; disk_mutation follows the §7.3 provenance table (unregistered refuses); config_mutation refuses only when cache-dependent (none today); the named §7.2 recovery/control fronts (system.cache.refresh / job.status / job.cancel) classify proceed_exception, everything else proceeds — refuse branches always win so runtime refusal behavior is unchanged (Remediation Chain 4: proceed_exception is now a live runtime class recorded in the honest complete boundary map).,
 # ]
@@ -277,7 +289,7 @@ def _raise_barrier_refusal(status: CoherenceBoundaryStatus, operation: str) -> N
 
 # @beacon[
 #   id=coherence@mutation-admission,
-#   slice_labels=nexus--architecture,ra-coherence,carto-governance,core-v1-keep,
+#   slice_labels=nexus--architecture,ra-coherence,carto-governance,core-v1-keep,mci-barrier-admission,
 #   kind=ast,
 #   comment=S04 shared hard-stop admission gates: mutation admission + cache-derived identity proofs refuse under the hard barrier BEFORE any side effect (job creation, governor acquisition, API send, config write, disk mutation, cache mutation), via one fresh LOCKED hard-stop read (§7.6) through the sole predicate hard_stop_state (H1); external dirt never hard-blocks in S04.,
 # ]
@@ -295,6 +307,12 @@ async def require_coherence_mutation_admission(
         _raise_barrier_refusal(status, operation)
 
 
+# @beacon[
+#   id=auto-beacon@require_cache_identity_proof-mug2,
+#   role=require_cache_identity_proof,
+#   slice_labels=mci-barrier-admission,
+#   kind=ast,
+# ]
 async def require_cache_identity_proof(paths: Any, *, operation: str) -> None:
     """Refuse a cache-derived global uniqueness/absence proof under hard
     dirt (§7.4).  Ordinary 0/1/N resolution is a cache-backed READ and is

@@ -105,7 +105,7 @@ def _unique_id_list(value: Any, what: str) -> list[str]:
 
 # @beacon[
 #   id=coherence@semantic-effects,
-#   slice_labels=nexus--architecture,carto-governance,core-v1-keep,
+#   slice_labels=nexus--architecture,carto-governance,core-v1-keep,mci-journal-effects,
 #   kind=ast,
 #   comment=S01 closed semantic-effect union with per-effect field authority (Axiom 7), strict envelope validation, and pure all-or-none reducers in publication_strict / replay_authoritative modes.,
 # ]
@@ -421,6 +421,12 @@ def _transaction_authority(
     return created, content_masks, content_values, tombstoned, reparented
 
 
+# @beacon[
+#   id=auto-beacon@validate_transaction_effects-znku,
+#   role=validate_transaction_effects,
+#   slice_labels=mci-journal-effects,
+#   kind=ast,
+# ]
 def validate_transaction_effects(
     effects: Sequence[SemanticEffect],
     cache_by_id: Mapping[str, Mapping[str, Any]] | None = None,
@@ -674,6 +680,12 @@ def _diagnostic(
         diagnostics.append({"kind": kind, "detail": detail, **context})
 
 
+# @beacon[
+#   id=auto-beacon@apply_semantic_effects-9p6f,
+#   role=apply_semantic_effects,
+#   slice_labels=mci-journal-effects,
+#   kind=ast,
+# ]
 def apply_semantic_effects(
     nodes_export: Mapping[str, Any],
     effects: Sequence[SemanticEffect],
@@ -883,6 +895,12 @@ def apply_semantic_effects(
     return result
 
 
+# @beacon[
+#   id=auto-beacon@apply_journal_transaction-lsld,
+#   role=apply_journal_transaction,
+#   slice_labels=mci-journal-effects,
+#   kind=ast,
+# ]
 def apply_journal_transaction(
     cache_view_or_payload: Any,
     transaction: Any,
