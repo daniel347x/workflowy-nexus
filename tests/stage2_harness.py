@@ -41,6 +41,12 @@ TESTS_DIR = Path(__file__).resolve().parent
 # ---------------------------------------------------------------------------
 
 
+# @beacon[
+#   id=auto-beacon@launch_actor-p1c2,
+#   role=launch_actor,
+#   slice_labels=mci-harness-process,
+#   kind=ast,
+# ]
 def launch_actor(code: str, *args: str, env: Mapping[str, str] | None = None) -> subprocess.Popen[str]:
     """Launch one long-running actor subprocess on the ACTIVE interpreter."""
 
@@ -83,6 +89,12 @@ def read_pid(marker: Path, *, timeout: float = 60.0) -> int:
     return pid
 
 
+# @beacon[
+#   id=auto-beacon@collect_distinct_pids-j87p,
+#   role=collect_distinct_pids,
+#   slice_labels=mci-harness-process,
+#   kind=ast,
+# ]
 def collect_distinct_pids(root: Path, actor_names: list[str], *, timeout: float = 60.0) -> dict[str, int]:
     """Read every actor's PID marker and assert pairwise distinctness.
 
@@ -119,6 +131,12 @@ def read_result(path: Path, *, timeout: float = 60.0) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+# @beacon[
+#   id=auto-beacon@finish_actor-x2zl,
+#   role=finish_actor,
+#   slice_labels=mci-harness-process,
+#   kind=ast,
+# ]
 def finish_actor(process: subprocess.Popen[str], *, timeout: float = 120.0, label: str = "actor") -> str:
     """Collect an actor's exit and assert a clean status; returns stdout."""
 

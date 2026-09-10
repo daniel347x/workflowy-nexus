@@ -304,6 +304,12 @@ async def test_identical_rewrite_before_entry_is_no_false_positive(tmp_path):
 
 
 @async_test
+# @beacon[
+#   id=auto-beacon@test_no_candidate_read_under_coherence_mutex-wsme,
+#   role=test_no_candidate_read_under_coherence_mutex,
+#   slice_labels=mci-harness-tests,
+#   kind=ast,
+# ]
 async def test_no_candidate_read_under_coherence_mutex(tmp_path, monkeypatch):
     """THE regression lock: during publish_epoch, ZERO opens of the
     candidate file occur while the coherence mutex is held, and the

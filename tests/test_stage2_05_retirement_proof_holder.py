@@ -184,6 +184,12 @@ write_result(root / "adopter_result.json", {
 )
 
 
+# @beacon[
+#   id=auto-beacon@test_retirement_preserves_referenced_record_then_clean_reap_then_retires-0wo0,
+#   role=test_retirement_preserves_referenced_record_then_clean_reap_then_retires,
+#   slice_labels=mci-harness-tests,
+#   kind=ast,
+# ]
 def test_retirement_preserves_referenced_record_then_clean_reap_then_retires(tmp_path):
     """TEST 1: the retiree's checkpoint incorporates the record but the A2
     preservation DEFERS its physical retirement while a sent/verified lease

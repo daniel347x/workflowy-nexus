@@ -370,6 +370,12 @@ def test_arm_b_adopter_wins_exact_pid_authority_second_adopter_refused(tmp_path)
 # ---------------------------------------------------------------------------
 
 
+# @beacon[
+#   id=auto-beacon@test_arm_c_canceller_wins_forced_and_no_in_process_owner_kill-kevx,
+#   role=test_arm_c_canceller_wins_forced_and_no_in_process_owner_kill,
+#   slice_labels=mci-harness-tests,
+#   kind=ast,
+# ]
 def test_arm_c_canceller_wins_forced_and_no_in_process_owner_kill(tmp_path):
     """A detached-worker claim owned by a REAL worker is force-cancelled
     (exact PID+creation-time+cmdline verification → terminate/kill →

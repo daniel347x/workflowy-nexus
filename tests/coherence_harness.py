@@ -84,6 +84,12 @@ def make_base_snapshot(directory: Path, nodes: list[dict[str, Any]], *, name: st
 BOUNDARY_DOUBLE_EPOCH_ID = "1" * 32
 
 
+# @beacon[
+#   id=auto-beacon@make_boundary_capable-fcff,
+#   role=make_boundary_capable,
+#   slice_labels=mci-harness-faults,
+#   kind=ast,
+# ]
 def make_boundary_capable(
     client: Any,
     *,
@@ -310,12 +316,24 @@ class _BoundaryOps:
         )
 
 
+# @beacon[
+#   id=auto-beacon@fault_ops-mrqz,
+#   role=fault_ops,
+#   slice_labels=mci-harness-faults,
+#   kind=ast,
+# ]
 def fault_ops(fail_at: str | None) -> DurableFileOps:
     """Durable-writer seams that raise :class:`InjectedFault` at ``fail_at``."""
 
     return _BoundaryOps(fail_at).ops()
 
 
+# @beacon[
+#   id=auto-beacon@exit_ops-ek4t,
+#   role=exit_ops,
+#   slice_labels=mci-harness-faults,
+#   kind=ast,
+# ]
 def exit_ops(fail_at: str, exit_code: int = 42) -> DurableFileOps:
     """Durable-writer seams that ``os._exit`` at ``fail_at`` (kill simulation)."""
 
@@ -674,12 +692,24 @@ class _S02BoundaryOps:
         )
 
 
+# @beacon[
+#   id=auto-beacon@s02_fault_ops-1ypg,
+#   role=s02_fault_ops,
+#   slice_labels=mci-harness-faults,
+#   kind=ast,
+# ]
 def s02_fault_ops(fail_at: str | None, *, times: int = 1) -> DurableFileOps:
     """Artifact-classified raising fault seams for S02 refresh tests."""
 
     return _S02BoundaryOps(fail_at, times=times).ops()
 
 
+# @beacon[
+#   id=auto-beacon@s02_exit_ops-4r8u,
+#   role=s02_exit_ops,
+#   slice_labels=mci-harness-faults,
+#   kind=ast,
+# ]
 def s02_exit_ops(fail_at: str, *, times: int = 1, exit_code: int = 42) -> DurableFileOps:
     """Artifact-classified os._exit seams (subprocess kill simulation)."""
 

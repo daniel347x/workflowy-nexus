@@ -214,6 +214,12 @@ write_result(root / "waiter_result.json", result)
 )
 
 
+# @beacon[
+#   id=auto-beacon@test_a1b_three_process_topology_race_holder_waiter_mover-ay3f,
+#   role=test_a1b_three_process_topology_race_holder_waiter_mover,
+#   slice_labels=mci-harness-tests,
+#   kind=ast,
+# ]
 def test_a1b_three_process_topology_race_holder_waiter_mover(tmp_path):
     """THE T3-01 real-process conversion: waiter adoption before the MOVE,
     acquisition after MOVE journal+release, and the rebase/full-rescan

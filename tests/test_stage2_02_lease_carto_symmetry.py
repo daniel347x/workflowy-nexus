@@ -147,6 +147,12 @@ write_result(root / "contender_result.json", result)
 )
 
 
+# @beacon[
+#   id=auto-beacon@test_carto_holder_blocks_lease_contender_real_processes-ah4o,
+#   role=test_carto_holder_blocks_lease_contender_real_processes,
+#   slice_labels=mci-harness-tests,
+#   kind=ast,
+# ]
 def test_carto_holder_blocks_lease_contender_real_processes(tmp_path):
     """PAIR-023 reverse direction, REAL both sides: while the CARTO claim is
     live the lease contender refuses with retry_after (never a queue); the
@@ -343,6 +349,12 @@ write_result(root / "waiter_result.json", result)
 )
 
 
+# @beacon[
+#   id=auto-beacon@test_holder_waiter_dead_owner_poll_reruns_shared_sweep-n1y3,
+#   role=test_holder_waiter_dead_owner_poll_reruns_shared_sweep,
+#   slice_labels=mci-harness-tests,
+#   kind=ast,
+# ]
 def test_holder_waiter_dead_owner_poll_reruns_shared_sweep(tmp_path):
     """T3-11 arm 2: the bounded-wait adapter reruns the ONE shared sweep on
     every poll — a dead-owner lease planted MID-WAIT is reaped by the

@@ -281,6 +281,12 @@ def _wait_active_claim(paths):
     raise AssertionError("publisher claim never became active with a cut")
 
 
+# @beacon[
+#   id=auto-beacon@test_gc_protects_bases_and_job_basis_across_epoch_publication-5qds,
+#   role=test_gc_protects_bases_and_job_basis_across_epoch_publication,
+#   slice_labels=mci-harness-tests,
+#   kind=ast,
+# ]
 def test_gc_protects_bases_and_job_basis_across_epoch_publication(tmp_path):
     """Protected-set capture on BOTH sides of the epoch publication: B0
     protected pre-publication (deleted only after the swap), B1 protected
@@ -354,6 +360,12 @@ def test_gc_protects_bases_and_job_basis_across_epoch_publication(tmp_path):
         finish_actor(job, label="job owner")
 
 
+# @beacon[
+#   id=auto-beacon@test_mutation_check_claim_edge_disabled_deletes_candidate_and_fails_publish-y5ft,
+#   role=test_mutation_check_claim_edge_disabled_deletes_candidate_and_fails_publish,
+#   slice_labels=mci-harness-tests,
+#   kind=ast,
+# ]
 def test_mutation_check_claim_edge_disabled_deletes_candidate_and_fails_publish(tmp_path):
     """MUTATION-CHECK: with the active-claim candidate edge disabled, the
     GC deletes the durable candidate B1 mid-publication (predicted

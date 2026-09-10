@@ -209,6 +209,12 @@ write_result(root / "refresh_result.json", {
 )
 
 
+# @beacon[
+#   id=auto-beacon@test_dead_sent_lease_sweeper_flags_covering_refresh_clears_exact_token-vlpo,
+#   role=test_dead_sent_lease_sweeper_flags_covering_refresh_clears_exact_token,
+#   slice_labels=mci-harness-tests,
+#   kind=ast,
+# ]
 def test_dead_sent_lease_sweeper_flags_covering_refresh_clears_exact_token(tmp_path):
     """TEST 1 (sent kill): sweep persists barrier_required; the covering
     refresh's cut names the exact token; the mid-flight advance reports
@@ -293,6 +299,12 @@ write_result(root / "compat_result.json", {"status": outcome.status,
 )
 
 
+# @beacon[
+#   id=auto-beacon@test_dead_verified_lease_receipt_survives_claim_turnover_exact_cleanup-g6z2,
+#   role=test_dead_verified_lease_receipt_survives_claim_turnover_exact_cleanup,
+#   slice_labels=mci-harness-tests,
+#   kind=ast,
+# ]
 def test_dead_verified_lease_receipt_survives_claim_turnover_exact_cleanup(tmp_path):
     """TEST 2 (verified kill + turnover): the covering refresh publishes
     with its clearing failed wholesale (CF-S05-H13 seam shape); a REAL
@@ -490,6 +502,12 @@ os._exit(42)
 )
 
 
+# @beacon[
+#   id=auto-beacon@test_successor_refresh_for_uncovered_barrier_required_token-g22e,
+#   role=test_successor_refresh_for_uncovered_barrier_required_token,
+#   slice_labels=mci-harness-tests,
+#   kind=ast,
+# ]
 def test_successor_refresh_for_uncovered_barrier_required_token(tmp_path):
     """TEST 3 (T3-02): a requester whose motivating LIVE barrier_required
     token is NOT in the active refresh's cut never dedupes — it waits, then

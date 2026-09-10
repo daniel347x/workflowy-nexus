@@ -253,6 +253,12 @@ write_result(root / "advancer_result.json", {
 # ---------------------------------------------------------------------------
 
 
+# @beacon[
+#   id=auto-beacon@test_live_owner_phase_ladder_never_reaped_or_flagged-ol8j,
+#   role=test_live_owner_phase_ladder_never_reaped_or_flagged,
+#   slice_labels=mci-harness-tests,
+#   kind=ast,
+# ]
 def test_live_owner_phase_ladder_never_reaped_or_flagged(tmp_path):
     """The owner advances acquired→sent→verified→journaled; the sweeper
     (a real second process) classifies after EVERY boundary — the lease is
@@ -315,6 +321,12 @@ def test_dead_at_acquired_clean_reap(tmp_path):
     assert not mlg.mutation_lease_path_for(lease_id, env.jobs_root).exists()
 
 
+# @beacon[
+#   id=auto-beacon@test_dead_at_sent_flags_barrier_required_never_clean_reap-hdei,
+#   role=test_dead_at_sent_flags_barrier_required_never_clean_reap,
+#   slice_labels=mci-harness-tests,
+#   kind=ast,
+# ]
 def test_dead_at_sent_flags_barrier_required_never_clean_reap(tmp_path):
     """Dead at sent with NO journal proof: the sweep persists
     barrier_required=true and produces a recovery plan — NEVER a clean

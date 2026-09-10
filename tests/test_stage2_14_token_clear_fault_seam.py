@@ -354,6 +354,12 @@ def test_named_seam_unlink_fault_artifact_evidence_carries(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+# @beacon[
+#   id=auto-beacon@test_named_seam_process_death_between_publish_and_clear_successor_recovers-jkzk,
+#   role=test_named_seam_process_death_between_publish_and_clear_successor_recovers,
+#   slice_labels=mci-harness-tests,
+#   kind=ast,
+# ]
 def test_named_seam_process_death_between_publish_and_clear_successor_recovers(tmp_path):
     """The refresh owner dies for real at the named ``lease_unlink`` exit
     point — AFTER the durable publish_epoch, BEFORE the token clearing.

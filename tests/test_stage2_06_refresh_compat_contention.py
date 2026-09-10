@@ -171,6 +171,12 @@ write_result(root / "compat_result.json", {
 )
 
 
+# @beacon[
+#   id=auto-beacon@test_refresh_first_compat_never_dedupes_or_borrows_then_publishes-4l2l,
+#   role=test_refresh_first_compat_never_dedupes_or_borrows_then_publishes,
+#   slice_labels=mci-harness-tests,
+#   kind=ast,
+# ]
 def test_refresh_first_compat_never_dedupes_or_borrows_then_publishes(tmp_path):
     """ORDER A: refresh wins the claim; the compat patch waits through the
     contended path (never dedupes, never borrows), then acquires a FRESH

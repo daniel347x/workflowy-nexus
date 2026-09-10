@@ -340,6 +340,12 @@ def test_epoch_offer_reload_preserves_journal_tail_and_racing_cow(tmp_path):
         finish_actor(publisher, label="epoch-offer publisher")
 
 
+# @beacon[
+#   id=auto-beacon@test_clean_base_recovery_preserves_journal_tail_and_racing_cow-67co,
+#   role=test_clean_base_recovery_preserves_journal_tail_and_racing_cow,
+#   slice_labels=mci-harness-tests,
+#   kind=ast,
+# ]
 def test_clean_base_recovery_preserves_journal_tail_and_racing_cow(tmp_path):
     """TEST 2 (the literal CF-S03CR-10 shape): a second OS process appends
     in the SAME epoch; the adopter's incremental replay is forced to fail,

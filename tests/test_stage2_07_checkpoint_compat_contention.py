@@ -424,6 +424,12 @@ def _run_kind_binding(root, mode: str, env: dict | None = None):
     return paths, result
 
 
+# @beacon[
+#   id=auto-beacon@test_exact_claim_kind_verification_real_processes-rr4c,
+#   role=test_exact_claim_kind_verification_real_processes,
+#   slice_labels=mci-harness-tests,
+#   kind=ast,
+# ]
 def test_exact_claim_kind_verification_real_processes(tmp_path):
     """CF-S04A4-03 discharge: on the single RefreshPublicationClaim
     authority, a checkpoint claim can never be borrowed for a compat-patch

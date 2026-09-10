@@ -171,6 +171,12 @@ async def orchestrator_acquire(client, regions):
 '''
 
 
+# @beacon[
+#   id=auto-beacon@test_raw_acquire_fence_catches_injected_production_bypass-tnid,
+#   role=test_raw_acquire_fence_catches_injected_production_bypass,
+#   slice_labels=mci-harness-tests,
+#   kind=ast,
+# ]
 def test_raw_acquire_fence_catches_injected_production_bypass():
     """Introduce the prohibited production shape → the raw-acquire fence
     flags it; restore (orchestrator-shaped control) → clean."""
@@ -190,6 +196,12 @@ def test_raw_acquire_fence_catches_injected_production_bypass():
     assert clean == [], "raw-acquire fence false-fired on the fenced orchestrator"
 
 
+# @beacon[
+#   id=auto-beacon@test_rebase_seam_fence_catches_injected_production_bypass-ua53,
+#   role=test_rebase_seam_fence_catches_injected_production_bypass,
+#   slice_labels=mci-harness-tests,
+#   kind=ast,
+# ]
 def test_rebase_seam_fence_catches_injected_production_bypass():
     """Introduce the prohibited production shape → the rebase-confinement
     fence flags BOTH seam names; orchestrator-shaped control → clean."""

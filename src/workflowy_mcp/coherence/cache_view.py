@@ -290,6 +290,12 @@ _DEEP_FREEZE_MESSAGE = (
 _TEST_DEEP_FREEZE = os.environ.get(_DEEP_FREEZE_ENV_VAR) == "1"
 
 
+# @beacon[
+#   id=auto-beacon@set_test_deep_freeze-s9c4,
+#   role=set_test_deep_freeze,
+#   slice_labels=mci-harness-freeze,
+#   kind=ast,
+# ]
 def set_test_deep_freeze(enabled: bool) -> None:
     """Explicit runtime toggle for the test session (conftest/autouse).
 

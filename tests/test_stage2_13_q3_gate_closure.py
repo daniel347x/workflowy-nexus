@@ -207,6 +207,12 @@ os._exit(42)
 )
 
 
+# @beacon[
+#   id=auto-beacon@test_q3_vs_q3_real_process_refusal_then_acquire_after_release-qmof,
+#   role=test_q3_vs_q3_real_process_refusal_then_acquire_after_release,
+#   slice_labels=mci-harness-tests,
+#   kind=ast,
+# ]
 def test_q3_vs_q3_real_process_refusal_then_acquire_after_release(tmp_path):
     """PAIR-026: a live Q3 holder blocks a second Q3 acquisition (real
     refusal on real .q3_leases artifacts); the same acquisition succeeds
@@ -256,6 +262,12 @@ def test_q3_holder_blocks_carto_admission_real_process(tmp_path):
         finish_actor(admission, label="carto admission")
 
 
+# @beacon[
+#   id=auto-beacon@test_carto_claim_holder_blocks_q3_acquisition_real_process-bzrs,
+#   role=test_carto_claim_holder_blocks_q3_acquisition_real_process,
+#   slice_labels=mci-harness-tests,
+#   kind=ast,
+# ]
 def test_carto_claim_holder_blocks_q3_acquisition_real_process(tmp_path):
     """PAIR-027 (CARTO → Q3): a live CARTO claim holder blocks a REAL Q3
     acquisition over the overlapping footprint."""

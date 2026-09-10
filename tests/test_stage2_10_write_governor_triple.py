@@ -158,6 +158,12 @@ touch(root / "deferrer_done")
 )
 
 
+# @beacon[
+#   id=auto-beacon@test_stale_ticket_recheck_refuses_one_probe_and_max_merge_never_shortens-lqfc,
+#   role=test_stale_ticket_recheck_refuses_one_probe_and_max_merge_never_shortens,
+#   slice_labels=mci-harness-tests,
+#   kind=ast,
+# ]
 def test_stale_ticket_recheck_refuses_one_probe_and_max_merge_never_shortens(tmp_path):
     """The stale ticket's recheck refuses; exactly one half-open probe
     exists; max-merge never shortens the standing Retry-After defer."""

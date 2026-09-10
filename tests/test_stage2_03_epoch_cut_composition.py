@@ -197,6 +197,12 @@ write_result(root / "refresh_result.json", {
 )
 
 
+# @beacon[
+#   id=auto-beacon@test_refresh_appender_barrier_folded_record_and_surviving_barrier-vs2s,
+#   role=test_refresh_appender_barrier_folded_record_and_surviving_barrier,
+#   slice_labels=mci-harness-tests,
+#   kind=ast,
+# ]
 def test_refresh_appender_barrier_folded_record_and_surviving_barrier(tmp_path):
     """PAIR-003/PAIR-017 (folded): the append lands BEFORE the incorporation
     capture — the record is FOLDED into the new base (never lost); the
@@ -308,6 +314,12 @@ write_result(root / "refresh_result.json", {
 )
 
 
+# @beacon[
+#   id=auto-beacon@test_refresh_appender_barrier_tail_record_preserved_and_barrier_survives-h27f,
+#   role=test_refresh_appender_barrier_tail_record_preserved_and_barrier_survives,
+#   slice_labels=mci-harness-tests,
+#   kind=ast,
+# ]
 def test_refresh_appender_barrier_tail_record_preserved_and_barrier_survives(tmp_path):
     """PAIR-003 (tail): the append lands AFTER the incorporation capture —
     the record is PRESERVED AS TAIL (floor 2, head 2; the record file
@@ -444,6 +456,12 @@ touch(root / "barrier_done")
 )
 
 
+# @beacon[
+#   id=auto-beacon@test_checkpoint_appender_barrier_bounded_catchup_defers_head_advancing-e577,
+#   role=test_checkpoint_appender_barrier_bounded_catchup_defers_head_advancing,
+#   slice_labels=mci-harness-tests,
+#   kind=ast,
+# ]
 def test_checkpoint_appender_barrier_bounded_catchup_defers_head_advancing(tmp_path):
     """PAIR-004 (checkpoint `deferred_head_advancing`): appends at EVERY
     catch-up rendezvous keep the head advancing past the bounded budget —
