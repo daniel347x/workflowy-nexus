@@ -9039,11 +9039,45 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
     _rate_limiter = None
 
 
+# The MCP-spec `instructions` channel: returned ONCE at initialize, outside the
+# per-tool description budget. It carries exactly what no single tool
+# description can -- the ecosystem gestalt, the cross-family handle vocabulary,
+# the describe-first habit (params is an open object, so the JSON Schema can
+# NEVER convey a nested payload's shape), and the one cross-cutting hazard.
+# Deliberately does NOT re-enumerate the eight families: their summaries are
+# already always-loaded, and restating them here would pay twice.
+_SERVER_INSTRUCTIONS = (
+    "NEXUS is a Workflowy-native context-management system for agents and "
+    "humans working together. Workflowy is the single shared canvas -- "
+    "projects, decisions, communications, notes -- and source code is mapped "
+    "live onto it from disk by Cartographer. The agent reads and writes the "
+    "same tree the human sees: no copies, no exports, no drift. Anchor Docks "
+    "hold captures, beacon slices surface code, slice groups render curated "
+    "views.\n\n"
+    "Every tool takes verb + params. Handles are uniform: node_handle / "
+    "parent_handle / root_handle accept an exact UUID, a unique UUID prefix, "
+    "or an [ap:CORE] anchor-point handle; group_handle takes a slice-group "
+    "id, prefix, or name; source_handle takes a mapped source symbol or node "
+    "UUID. Parameter grammars are documented per-operation and are "
+    "deliberately NOT in the JSON Schema -- params is an open object, so the "
+    "schema will never tell you a payload's shape. Call verb='describe' "
+    "(params={'detail':'index'} for a family's operations, or "
+    "{'of':'OPERATION','detail':'full'} for one operation's full mini-skill) "
+    "before guessing, especially for nested payloads: operations, nodes, "
+    "note_edits, lens, symbols, render_spec.\n\n"
+    "Cartographer-mapped source regions are DISK-AUTHORITATIVE: "
+    "beacon.map.refresh reconciles disk onto Workflowy and overwrites "
+    "unpersisted Workflowy-side edits beneath a mapped file, so don't "
+    "freelance edits there. map.refresh is high blast radius -- never loop "
+    "it, never overlap it, and a stale cache is not a failed refresh (poll "
+    "system.job.status)."
+)
+
 # Initialize FastMCP server
 mcp = FastMCP(
-    "WorkFlowy MCP Server",
+    "NEXUS \u2014 Workflowy MCP Server",
     version="1.0.1",
-    instructions="MCP server for managing WorkFlowy outlines and nodes",
+    instructions=_SERVER_INSTRUCTIONS,
     lifespan=lifespan,
 )
 
@@ -24880,7 +24914,13 @@ def build_node_registry() -> OperationRegistry:
             family="node",
             verb="etch",
             cache_backed=True,
-            summary="Create a Workflowy node forest synchronously or asynchronously.",
+            summary=(
+                "Create a node forest under parent_handle. nodes = JSON array "
+                "of {name, note?, children?} (or a JSON string); nodes_file "
+                "reads it from disk. Appends at the bottom of the child list "
+                "-- the API has no mid-list insert. execution='async' returns "
+                "a job record."
+            ),
             side_effects=("workflowy_mutation", "local_state_mutation"),
             async_mode="optional",
             params_schema={
@@ -26037,7 +26077,13 @@ def build_tag_registry() -> OperationRegistry:
             family="tag",
             verb="batch",
             cache_backed=True,
-            summary="Run a batch-gated mixed add/remove/rename tag mutation ledger.",
+            summary=(
+                "Batch add/remove/rename Workflowy #tags in one call. "
+                "operations=[{handle, operation:'add'|'remove', tags:[...]}] "
+                "or {handle, operation:'rename', old_tag, new_tag}; handle = "
+                "UUID, unique prefix, or [ap:CORE]. All-or-none: one "
+                "unresolved handle aborts with zero mutations."
+            ),
             side_effects=("workflowy_mutation",),
             async_mode="never",
             params_schema={
@@ -27771,7 +27817,13 @@ def build_anchor_registry() -> OperationRegistry:
         OperationSpec(
             family="anchor", verb="point.capture",
             cache_backed=True,
-            summary="Capture one Anchor Point under any safe Workflowy parent.",
+            summary=(
+                "Capture an Anchor Point under any safe parent. Exactly one "
+                "payload form: content+name (raw text), note_file (path), or "
+                "nodes (ETCH array). ap_id='auto' allocates a "
+                "collision-checked [ap:CORE] before the create; tags applies "
+                "slice tags to created roots."
+            ),
             side_effects=("workflowy_mutation",), async_mode="never",
             params_schema={"type":"object","properties":{"parent_handle":handle,"nodes":{"type":["array","string","null"]},"note_file":string_null,"content":string_null,"name":string_null,"tags":tags,"ap_id":string_null,"target_tab":string_null},"required":["parent_handle"],"additionalProperties":False},
             returns={"description":"Standardized capture acknowledgement; generated/supplied AP-ID returns AP-ID and UUID."},
@@ -28759,7 +28811,13 @@ def build_slice_group_registry() -> OperationRegistry:
         OperationSpec(
             family="slice_group", verb="render",
             cache_backed=True,
-            summary="Render any recursive LensSpec without mutating Workflowy or configuration.",
+            summary=(
+                "Render any recursive LensSpec without mutating Workflowy or "
+                "config. lens = {kind:'group'|'tags'|'subtree'} atom or "
+                "{kind:'merge', operation:'union'|'intersection'|'difference', "
+                "inputs:[...]}, nestable. A one-atom group lens does NOT "
+                "inherit that group's saved sort."
+            ),
             side_effects=("render","modal_push","artifact_write"), async_mode="never",
             params_schema={"type":"object","properties":dict(common_view_properties),"required":["lens"],"additionalProperties":False},
             returns={"description":"Structured GLIMPSE-family render payload with canonical lens and render_scope echo."},
@@ -28779,7 +28837,12 @@ def build_slice_group_registry() -> OperationRegistry:
         OperationSpec(
             family="slice_group", verb="sift",
             cache_backed=True,
-            summary="Search only inside a fully projected LensSpec result.",
+            summary=(
+                "Search only inside a fully projected LensSpec -- never admits "
+                "a node outside the lens. lens grammar as slice_group.render; "
+                "query is smart (boolean/glob) or regex. Defaults to "
+                "headings_only=true."
+            ),
             side_effects=("render","modal_push","artifact_write"), async_mode="never",
             params_schema={"type":"object","properties":sift_properties,"required":["lens","query"],"additionalProperties":False},
             returns={"description":"Structured compact render; headings_only defaults true and zero matches succeed explicitly."},
@@ -29513,7 +29576,12 @@ def build_beacon_registry() -> OperationRegistry:
             family="beacon",
             verb="tags.ensure",
             cache_backed=True,
-            summary="Ensure disk beacon labels through the batch-gated Q3 mutation pipeline.",
+            summary=(
+                "Burn beacon slice labels into source files. Payload: granular "
+                "operations=[{symbol, tags, comment?}] OR shorthand "
+                "symbols=[...] with tags=[...]; root_handles required. "
+                "Disk-only; visuals follow the next map.refresh."
+            ),
             side_effects=("disk_mutation",),
             async_mode="never",
             params_schema={"type": "object", "properties": ensure_properties, "additionalProperties": False},
@@ -29539,7 +29607,12 @@ def build_beacon_registry() -> OperationRegistry:
             family="beacon",
             verb="tags.remove",
             cache_backed=True,
-            summary="Remove disk beacon labels, deleting an empty beacon when appropriate.",
+            summary=(
+                "Remove beacon slice labels from source files; removing a "
+                "beacon's final label deletes the empty block. Same payload "
+                "grammar as tags.ensure. Disk-only; visuals follow the next "
+                "map.refresh."
+            ),
             side_effects=("disk_mutation",),
             async_mode="never",
             params_schema={"type": "object", "properties": remove_properties, "additionalProperties": False},
@@ -29716,7 +29789,9 @@ def build_glimpse_registry() -> OperationRegistry:
 
     registry = OperationRegistry(
         "glimpse",
-        "Low-level renderer for a live Workflowy view, modal view, known root, or named slice-group scope.",
+        "The NEXUS render entry point -- human and agent share one Workflowy "
+        "tree, with source code mapped live from disk. Low-level renderer for "
+        "a live view, the docked modal, a known root, or a slice-group scope.",
         handle_grammar=(
             "root_handle = exact UUID | unique UUID prefix | [ap:CORE]; "
             + _SLICE_GROUP_HANDLE_GRAMMAR
@@ -29777,10 +29852,13 @@ def build_glimpse_registry() -> OperationRegistry:
             verb="run",
             cache_backed=True,
             summary=(
-                "Render the live DOM, current modal, a known root, or a named "
-                "slice-group scope. A bare root_handle raw dump rooted AT an "
-                "Anchor Dock is refused (use anchor.dock.peek / "
-                "anchor.dock.render, or pass allow_anchor_dock=true)."
+                "Render the live DOM, the docked modal's current view, a known "
+                "root, or a slice-group scope. Truth table: root_handle alone "
+                "= raw subtree dump; group_handle alone = curated slice; both "
+                "= that lens at an override root; neither = live DOM. "
+                "render_spec='modal' re-projects what the dock shows with no "
+                "UUIDs. A raw dump rooted AT an Anchor Dock is refused "
+                "(anchor.dock.peek/render, or allow_anchor_dock=true)."
             ),
             side_effects=("render", "modal_push", "artifact_write"),
             async_mode="never",
@@ -30026,7 +30104,12 @@ def build_lightning_rod_registry() -> OperationRegistry:
             family="lightning_rod",
             verb="render_symbols",
             cache_backed=True,
-            summary="Render a dynamic tag-free selection of mapped symbols and Workflowy handles.",
+            summary=(
+                "Render a dynamic tag-free selection of mapped symbols, UUIDs, "
+                "and [ap:CORE] handles. symbols = mixed list; root_handles "
+                "(required) scopes resolution, its LCA becomes the root. "
+                "Markdown-only."
+            ),
             side_effects=("render", "modal_push", "artifact_write"),
             async_mode="never",
             params_schema={
@@ -30283,25 +30366,29 @@ _SLICE_GROUP_TOOL_DESCRIPTION = (
     SLICE_GROUP_REGISTRY.family_summary
     + "\n"
     + "\n".join(SLICE_GROUP_REGISTRY.index_lines())
-    + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'."
+    + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'"
+    " -- required for the nested lens (LensSpec) payload."
 )
 _NODE_TOOL_DESCRIPTION = (
     NODE_REGISTRY.family_summary
     + "\n"
     + "\n".join(NODE_REGISTRY.index_lines())
-    + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'."
+    + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'"
+    " -- required for nested payloads (nodes, note_edits)."
 )
 _TAG_TOOL_DESCRIPTION = (
     TAG_REGISTRY.family_summary
     + "\n"
     + "\n".join(TAG_REGISTRY.index_lines())
-    + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'."
+    + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'"
+    " -- required for the nested operations payload."
 )
 _BEACON_TOOL_DESCRIPTION = (
     BEACON_REGISTRY.family_summary
     + "\n"
     + "\n".join(BEACON_REGISTRY.index_lines())
-    + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'."
+    + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'"
+    " -- required for nested payloads (operations, symbols)."
 )
 
 
