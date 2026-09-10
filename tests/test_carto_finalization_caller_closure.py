@@ -141,6 +141,18 @@ DELETION_CALLSITE_REGISTRY = {
         "attribute.unlink",
         "path",
     ): ("temporary_file", 1),
+    # node.read(output_file=...) artifact delivery: a same-directory
+    # NamedTemporaryFile this frame created itself, removed in `finally` with
+    # missing_ok=True after os.replace has normally already consumed it (so
+    # this is the failure-path cleanup). Touches NO governance artifact --
+    # no claim, lease, tombstone, sentinel, heartbeat, journal record, or
+    # snapshot -- and publishes nothing to the manifest/journal authority.
+    # Same artifact class as _default_unlink above.
+    (
+        "workflowy_mcp.server:_node_read_impl",
+        "attribute.unlink",
+        "temporary",
+    ): ("temporary_file", 1),
     (
         "workflowy_mcp.carto_job_governance:delete_cancellation_sentinel",
         "attribute.unlink",
