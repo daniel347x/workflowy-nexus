@@ -9500,8 +9500,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         tool must never silently discard one of three payloads):
 
         * ``nodes`` -- forwarded verbatim to ``workflowy_etch`` (the standard
-          ETCH payload: a list of ``{name, note?, children?}`` dicts, or a
-          stringified JSON of same). Capture stays dialect-neutral on purpose
+          ETCH payload: a list of ``{name, note?, children?, layout_mode?,
+          position?}`` dicts, or a stringified JSON of same; any other key in
+          any node is rejected by ETCH's recursive preflight with zero
+          writes). Capture stays dialect-neutral on purpose
           -- the anchor's dialect (todo / note / brainstorm / draft / ...) is
           unknown here, so we impose no shape beyond what ETCH already accepts.
           ``name`` MUST NOT be supplied with ``nodes`` (a forest carries its

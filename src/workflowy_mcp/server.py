@@ -12797,6 +12797,25 @@ async def _node_edit_core(
                     f"note_edits[{i}] must be an object {{'search','replace'}}; "
                     f"got {type(item).__name__}."
                 )
+            # Closed grammar: an unknown key is rejected, never ignored. This
+            # matters because an omitted `replace` is a DELETION by contract
+            # (single-form parity), so a misspelled key such as 'replacement'
+            # or 'new_text' would otherwise silently delete the matched text.
+            unknown = sorted(set(item) - {"search", "replace"})
+            if unknown:
+                hints = []
+                for key in unknown:
+                    if key in ("replacement", "new_text", "newText", "replace_with", "with"):
+                        hints.append(f"  - {key!r}: the replacement text field is 'replace'.")
+                    elif key in ("find", "old_text", "oldText", "pattern", "match"):
+                        hints.append(f"  - {key!r}: the text-to-find field is 'search'.")
+                raise ValueError(
+                    f"note_edits[{i}] has unknown field(s): {unknown}. The grammar "
+                    "is {'search', 'replace'?} per item (omitted replace == "
+                    "deletion), so unknown keys are rejected rather than silently "
+                    "ignored -- NO edit was applied."
+                    + ("\n" + "\n".join(hints) if hints else "")
+                )
             item_search = item.get("search")
             if not isinstance(item_search, str) or item_search == "":
                 raise ValueError(
@@ -24916,10 +24935,13 @@ def build_node_registry() -> OperationRegistry:
             cache_backed=True,
             summary=(
                 "Create a node forest under parent_handle. nodes = JSON array "
-                "of {name, note?, children?} (or a JSON string); nodes_file "
-                "reads it from disk. Appends at the bottom of the child list "
-                "-- the API has no mid-list insert. execution='async' returns "
-                "a job record."
+                "of {name, note?, children?, layout_mode?, position?} (or a "
+                "JSON string); nodes_file reads it from disk. The note body "
+                "field is 'note' (NOT 'content' -- that is point.capture's "
+                "top-level argument); any unknown field in any node is a loud "
+                "error with zero writes. Appends at the bottom of the child "
+                "list -- the API has no mid-list insert. execution='async' "
+                "returns a job record."
             ),
             side_effects=("workflowy_mutation", "local_state_mutation"),
             async_mode="optional",
@@ -24938,8 +24960,11 @@ def build_node_registry() -> OperationRegistry:
                 "additionalProperties": False,
             },
             returns={"description": "Mutation acknowledgement, or normalized job record for execution='async'."},
-            examples=({"call": {"verb": "etch", "params": {"parent_handle": "UUID", "nodes": [{"name": "New node"}]}}},),
-            related=("system.job.status",),
+            examples=(
+                {"call": {"verb": "etch", "params": {"parent_handle": "UUID", "nodes": [{"name": "New node"}]}}},
+                {"call": {"verb": "etch", "params": {"parent_handle": "[ap:K7M2QF]", "nodes": [{"name": "Meeting recap", "note": "# Recap\n\nMarkdown body goes in 'note'.", "children": [{"name": "Action item", "layout_mode": "todo"}]}]}}},
+            ),
+            related=("system.job.status", "anchor.point.capture"),
             handler=_etch,
             param_aliases={
                 "parent_id": "parent_handle",

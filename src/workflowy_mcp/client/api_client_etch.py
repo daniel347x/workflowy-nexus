@@ -78,6 +78,54 @@ def _log_to_file_helper(message: str, log_type: str = "reconcile") -> None:
         pass
 
 
+# ---- ETCH node-object grammar (the ONE authority; consumed by the recursive
+# preflight inside workflowy_etch, which every ETCH ingress reaches) ----------
+# Field set mirrors exactly what create_tree reads off each node_data dict
+# (name / note / layout_mode / position / children). Adding a field means
+# adding it HERE and in create_tree together; a key absent from this set is
+# rejected loudly before any write instead of being silently dropped.
+ETCH_NODE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {"name", "note", "children", "layout_mode", "position"}
+)
+ETCH_LAYOUT_MODES: frozenset[str] = frozenset({"bullets", "todo", "h1", "h2", "h3"})
+ETCH_POSITIONS: frozenset[str] = frozenset({"top", "bottom"})
+ETCH_NODE_GRAMMAR = "{name, note?, children?, layout_mode?, position?}"
+
+# Teaching hints for the unknown keys agents actually reach for. These are
+# MESSAGE TEXT only -- there is no code path that honors any of them.
+_ETCH_UNKNOWN_KEY_HINTS: dict[str, str] = {
+    "content": "'content' is anchor.point.capture's TOP-LEVEL argument for a "
+               "single raw-text capture; inside an ETCH node object the note "
+               "body field is 'note'.",
+    "body": "the note body field is 'note'.",
+    "text": "the node title field is 'name'; the note body field is 'note'.",
+    "title": "the node title field is 'name'.",
+    "description": "the note body field is 'note'.",
+    "layoutMode": "use snake_case 'layout_mode'.",
+    "tags": "tags are never embedded in an ETCH node object; pass them via "
+            "anchor.point.capture's tags= argument or the tag family after "
+            "the create.",
+    "id": "ETCH is append-only creation and never accepts UUIDs; to modify an "
+          "existing node use node.edit / node.move.",
+    "uuid": "ETCH is append-only creation and never accepts UUIDs; to modify "
+            "an existing node use node.edit / node.move.",
+}
+
+
+def _etch_unknown_keys_message(node_path: str, unknown: "list[str]") -> str:
+    """Index-precise unknown-key rejection text for one ETCH node object."""
+    lines = [
+        f"{node_path} has unknown field(s): {unknown}. "
+        f"ETCH node grammar is {ETCH_NODE_GRAMMAR}; unknown fields are "
+        "rejected (never silently dropped) and NO nodes were created."
+    ]
+    for key in unknown:
+        hint = _ETCH_UNKNOWN_KEY_HINTS.get(key)
+        if hint:
+            lines.append(f"  - {key!r}: {hint}")
+    return "\n".join(lines)
+
+
 # @beacon[
 #   id=core-crud@parse_etch_nodes_payload,
 #   slice_labels=nexus-core-v1,
@@ -814,7 +862,15 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
                 "errors": ["Parameter 'nodes' must be a list"]
             }
         
-        # Pure validation pass: confirm NAME/NOTE field shapes are valid.
+        # Pure validation pass over the WHOLE forest, BEFORE any create call.
+        # This is the ONE ETCH-forest grammar authority (the same seam every
+        # ETCH ingress reaches: node.etch sync/async, anchor.point.capture's
+        # `nodes` form, and nodes_file), so unknown-key rejection lives here
+        # and nowhere else -- the same one-normalizer-per-request-kind doctrine
+        # as LightningRodMutationSpec / _normalize_operations / parse_lens_spec.
+        # Because it runs to completion before create_tree starts, a malformed
+        # node ANYWHERE in the forest means ZERO writes.
+        #
         # IMPORTANT: NO encoding here. Encoding happens exactly once inside
         # create_node when each child is created below. ETCH used to also
         # encode here (and create_node encoded again, accidentally producing
@@ -823,21 +879,40 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
         # double-encode inside encode_for_workflowy_api(field='name'), so
         # ETCH must NOT pre-encode.
         def validate_and_escape_nodes_recursive(
-            nodes_list: list[dict[str, Any]], path: str = "root"
+            nodes_list: list[dict[str, Any]], path: str = "nodes"
         ) -> tuple[bool, str | None, list[str]]:
-            """Recursively validate NAME and NOTE fields. No encoding."""
+            """Recursively validate every node's shape and fields. No encoding."""
             warnings: list[str] = []
             for idx, node in enumerate(nodes_list):
-                node_path = f"{path}[{idx}].{node.get('name', 'unnamed')}"
+                node_path = f"{path}[{idx}]"
 
+                if not isinstance(node, dict):
+                    return (
+                        False,
+                        f"{node_path} must be an object "
+                        f"{ETCH_NODE_GRAMMAR}; got {type(node).__name__}.",
+                        warnings,
+                    )
+
+                unknown = sorted(set(node) - ETCH_NODE_ALLOWED_KEYS)
+                if unknown:
+                    return (
+                        False,
+                        _etch_unknown_keys_message(node_path, unknown),
+                        warnings,
+                    )
+
+                if 'name' not in node:
+                    return (
+                        False,
+                        f"{node_path}.name is required (every ETCH node needs a "
+                        f"non-empty string name). Node grammar: {ETCH_NODE_GRAMMAR}.",
+                        warnings,
+                    )
                 name = node.get('name')
                 name_ok, name_err = self._validate_name(name)
                 if not name_ok:
-                    return (
-                        False,
-                        f"Node: {node_path}\n\n{name_err}",
-                        warnings,
-                    )
+                    return (False, f"{node_path}.name: {name_err}", warnings)
 
                 note = node.get('note')
                 if note is not None:
@@ -846,16 +921,39 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
                         skip_newline_check=False,
                     )
                     if not note_ok:
-                        return (
-                            False,
-                            f"Node: {node_path}\n\n{note_err}",
-                            warnings,
-                        )
+                        return (False, f"{node_path}.note: {note_err}", warnings)
 
-                children = node.get('children', [])
+                layout_mode = node.get('layout_mode')
+                if layout_mode is not None and layout_mode not in ETCH_LAYOUT_MODES:
+                    return (
+                        False,
+                        f"{node_path}.layout_mode must be one of "
+                        f"{sorted(ETCH_LAYOUT_MODES)} or omitted; got {layout_mode!r}.",
+                        warnings,
+                    )
+
+                position = node.get('position')
+                if position is not None and position not in ETCH_POSITIONS:
+                    return (
+                        False,
+                        f"{node_path}.position must be one of "
+                        f"{sorted(ETCH_POSITIONS)} or omitted; got {position!r}.",
+                        warnings,
+                    )
+
+                children = node.get('children')
+                if children is not None and not isinstance(children, list):
+                    return (
+                        False,
+                        f"{node_path}.children must be a list of node objects "
+                        f"(or omitted); got {type(children).__name__}.",
+                        warnings,
+                    )
                 if children:
                     success, error_msg, child_warnings = (
-                        validate_and_escape_nodes_recursive(children, node_path)
+                        validate_and_escape_nodes_recursive(
+                            children, f"{node_path}.children"
+                        )
                     )
                     if not success:
                         return (False, error_msg, warnings)
