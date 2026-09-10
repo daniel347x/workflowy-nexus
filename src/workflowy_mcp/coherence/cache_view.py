@@ -135,6 +135,12 @@ class CacheView:
         )
 
 
+# @beacon[
+#   id=auto-beacon@CacheViewPublisher-xesb,
+#   role=CacheViewPublisher,
+#   slice_labels=mci-cache-codec,
+#   kind=ast,
+# ]
 class CacheViewPublisher:
     """Process-local atomic publication holder for the adopted CacheView.
 

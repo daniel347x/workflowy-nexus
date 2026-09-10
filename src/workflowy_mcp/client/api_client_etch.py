@@ -1165,7 +1165,7 @@ async def fetch_nodes_export_uncached(
 
 # @beacon[
 #   id=auto-beacon@export_nodes_impl-bweo,
-#   slice_labels=ra-workflowy-cache,
+#   slice_labels=ra-workflowy-cache,mci-cache-seams,
 #   kind=ast,
 #   comment=S03 §9 alias + one-generation contract: a use_cache hit consumes the pinned task-local OperationCacheSnapshot (welded view+dirty, B1.1); boundary-less + populated publisher is a migration bug — loud CacheViewError (S03 closure, CF-S03CR-01; the pre-S03 property fallback is retired); the refresh branch delegates to the S02 authority under _allow_api_refresh; an unpopulated cache keeps the NetworkError refresh-required dialect.,
 # ]

@@ -179,6 +179,12 @@ MISSING = _Missing()
 # ---------------------------------------------------------------------------
 
 
+# @beacon[
+#   id=auto-beacon@IngestionProfile-c6pn,
+#   role=IngestionProfile,
+#   slice_labels=mci-cache-codec,
+#   kind=ast,
+# ]
 class IngestionProfile(Enum):
     """Closed ingestion-profile vocabulary."""
 
@@ -276,7 +282,7 @@ def _decode_text(value: Any, profile: IngestionProfile, *, field: str) -> Any:
 
 # @beacon[
 #   id=coherence@canonical-codec,
-#   slice_labels=nexus--architecture,ra-workflowy-cache,core-v1-keep,
+#   slice_labels=nexus--architecture,ra-workflowy-cache,core-v1-keep,mci-cache-codec,
 #   kind=ast,
 #   comment=S01 canonical cache-node codec: closed ingestion profiles with per-profile pinned decoders (W1), alias precedence by presence, MISSING-vs-null distinction, unknown-key preservation, never-mutates-input.,
 # ]
@@ -315,6 +321,12 @@ def canonicalize_cache_node(
     return canonical
 
 
+# @beacon[
+#   id=auto-beacon@merge_canonical_cache_node-upab,
+#   role=merge_canonical_cache_node,
+#   slice_labels=mci-cache-codec,
+#   kind=ast,
+# ]
 def merge_canonical_cache_node(
     existing: Mapping[str, Any] | None,
     incoming: Mapping[str, Any],

@@ -409,7 +409,7 @@ def get_client() -> WorkFlowyClient:
 
 # @beacon[
 #   id=coherence@ws-cache-boundary,
-#   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,
+#   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,mci-cache-seams,
 #   kind=ast,
 #   comment=S03 §7.2 WS-front classification decorator: a browser-initiated WS handler carrying @_ws_cache_boundary(label) is a cache-backed operation front — its whole body runs inside ONE journal-adoption operation boundary (one manifest head end-to-end). Cache-free WS actions carry no decorator and are recorded in tests/coherence_s03b_registry.json.,
 # ]
@@ -30179,7 +30179,7 @@ _LIGHTNING_ROD_TOOL_DESCRIPTION = (
 
 # @beacon[
 #   id=coherence@mcp-operation-boundary,
-#   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,
+#   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,mci-cache-seams,
 #   kind=ast,
 #   comment=S03 §7.1 MCP-side boundary factory (twin of _ws_cache_boundary): injected into dispatch_operation by every family front; wraps only the handler invocation of cache_backed specs. Cache-free operations never touch it.,
 # ]

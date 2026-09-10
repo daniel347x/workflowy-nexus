@@ -491,7 +491,7 @@ class WorkFlowyClientCore:
 
     # @beacon[
     #   id=coherence@client-lineage-adoption,
-    #   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,
+    #   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,mci-cache-seams,
     #   kind=ast,
     #   comment=S03 client cache-view integration: _publish_lineage_view = the ONE real-adoption adapter (warm start / S02 refresh + compat-patch / job-basis / worker bootstrap) — builds a CacheView with NEW markers and publishes it regression-guarded with atomic timestamp/dirty bookkeeping; publish_local_cache_view = the §6.2 transition COW bridge for legacy eager patchers; _adopt_coherence_head = the §7.1 operation-boundary adoption adapter. S03-CR-02 (sparse repair, supersedes the 4fb06a1 ID-only overlay): a strict-newer lineage offer rebases through the ONE shared sparse merge authority (merge_offer_with_transition_effects) — per-field reflect/stale-carry/conflict-offer-wins with legacy-dirty evidence on every non-clean resolution, the surviving effect store committing atomically with the swap. WO-S03-CLOSURE-F5-1 threads snapshot publication kind into the merge: only two successive full-refresh absences retire an orphaned CREATE; compat-patch/checkpoint/job-basis offers carry it without advancing evidence.,
     # ]
@@ -631,7 +631,7 @@ class WorkFlowyClientCore:
 
     # @beacon[
     #   id=coherence@client-capture-view-and-dirty,
-    #   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,
+    #   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,mci-cache-seams,
     #   kind=ast,
     #   comment=S03-B B1.1 welded view+dirty READ capture: ONE publisher-synchronized section returns (current view, frozenset(dirty_ids)) so an operation boundary never pins half-transitioned content/bookkeeping; legacy dirt retires in S16.,
     # ]
@@ -662,6 +662,12 @@ class WorkFlowyClientCore:
 
         return not is_unpopulated_view(self._cache_view_publisher.capture())
 
+    # @beacon[
+    #   id=auto-beacon@WorkFlowyClientCore.publish_local_cache_view-uxs3,
+    #   role=WorkFlowyClientCore.publish_local_cache_view,
+    #   slice_labels=mci-cache-seams,
+    #   kind=ast,
+    # ]
     def publish_local_cache_view(
         self,
         transform: Any,
@@ -1911,7 +1917,7 @@ class WorkFlowyClientCore:
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientCore._get_nodes_export_cache_nodes-5uaq,
     #   role=WorkFlowyClientCore._get_nodes_export_cache_nodes,
-    #   slice_labels=ra-workflowy-cache,
+    #   slice_labels=ra-workflowy-cache,mci-cache-seams,
     #   kind=ast,
     # ]
     def _get_nodes_export_cache_nodes(self, *, view: CacheView | None = None) -> list[dict[str, Any]]:

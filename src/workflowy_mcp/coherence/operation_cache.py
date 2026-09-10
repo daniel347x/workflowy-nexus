@@ -50,6 +50,12 @@ from .transition_effects import (
 
 
 @dataclass(frozen=True)
+# @beacon[
+#   id=auto-beacon@OperationCacheSnapshot-o0hg,
+#   role=OperationCacheSnapshot,
+#   slice_labels=mci-cache-boundary,
+#   kind=ast,
+# ]
 class OperationCacheSnapshot:
     """One operation's pinned cache generation (S03 §4).
 
@@ -137,6 +143,12 @@ def _snapshot_for_view(
     )
 
 
+# @beacon[
+#   id=auto-beacon@capture_operation_cache-epxd,
+#   role=capture_operation_cache,
+#   slice_labels=mci-cache-boundary,
+#   kind=ast,
+# ]
 async def capture_operation_cache(
     client: Any, label: str, *, cancel_check: Any = None
 ) -> OperationCacheSnapshot:
@@ -195,6 +207,12 @@ async def capture_operation_cache(
 # ---------------------------------------------------------------------------
 
 
+# @beacon[
+#   id=auto-beacon@establish_admission_snapshot-267o,
+#   role=establish_admission_snapshot,
+#   slice_labels=mci-cache-rebase,
+#   kind=ast,
+# ]
 async def establish_admission_snapshot(
     client: Any, label: str, *, cancel_check: Any = None
 ) -> OperationCacheSnapshot:
@@ -217,6 +235,12 @@ async def establish_admission_snapshot(
     return snapshot
 
 
+# @beacon[
+#   id=auto-beacon@rebase_during_admission-6hhg,
+#   role=rebase_during_admission,
+#   slice_labels=mci-cache-rebase,
+#   kind=ast,
+# ]
 async def rebase_during_admission(
     client: Any, label: str, *, cancel_check: Any = None
 ) -> OperationCacheSnapshot:
@@ -290,6 +314,12 @@ async def cache_operation_boundary(
         _OPERATION_CACHE_SNAPSHOT.reset(token)
 
 
+# @beacon[
+#   id=auto-beacon@create_isolated_context_task-0jn4,
+#   role=create_isolated_context_task,
+#   slice_labels=mci-cache-boundary,
+#   kind=ast,
+# ]
 def create_isolated_context_task(coro: Any, *, name: str | None = None) -> asyncio.Task[Any]:
     """Spawn a NEW-operation task with the cache-operation ContextVar cleared.
 
@@ -311,7 +341,7 @@ def create_isolated_context_task(coro: Any, *, name: str | None = None) -> async
 
 # @beacon[
 #   id=coherence@pin-worker-operation-cache,
-#   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,
+#   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,mci-cache-boundary,
 #   kind=ast,
 #   comment=S03-B Gate (c) worker-scope pin (§7.1 bullet 3): capture + pin the operation snapshot for a process-lifetime worker/job scope (detached CARTO/MARKDOWN workers) where the process IS the operation and no nested reset exists; interactive/async operations use cache_operation_boundary (automatic reset) instead.,
 # ]
@@ -338,9 +368,9 @@ async def pin_worker_operation_cache(
 
 # @beacon[
 #   id=coherence@publish-local-cache-view,
-#   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,
+#   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,mci-cache-boundary,
 #   kind=ast,
-#   comment=S03 transition COW bridge (§6.2): legacy eager patchers run against a private clone (bridge copies containers, transforms clone nodes before mutation), publish atomically with unchanged adopted markers + atomic dirty-ID commit, bounded CAS rebase on race (§12.4), and the §6.3 task-scoped read-your-writes snapshot overlay on success. S03-B audit amendments: A1 — the post-commit dirty sample is captured INSIDE the publisher critical section (commit wrapper -> attempt-local buffer, reset per CAS retry); A2 — the task-snapshot advance requires the publishing authority to match the snapshot owner (B1.2), never borrowing a foreign publisher's equal-marker COW chain. S03-CR-02 (sparse repair, supersedes the 4fb06a1 ID-only overlay + forward advance): the winning attempt's SPARSE transition effects (before/after field mask, canonical create record, tombstones) are derived per attempt and passed to the effect-aware commit INSIDE the critical section (the client's TransitionEffectPolicy accumulator); the task-snapshot advance now applies ONLY the operation's own sparse effect onto its PINNED view — markers NEVER move (Contracts A/B), never importing an unrelated newer generation.
+#   comment=S03 transition COW bridge (§6.2): legacy eager patchers run against a private clone (bridge copies containers, transforms clone nodes before mutation), publish atomically with unchanged adopted markers + atomic dirty-ID commit, bounded CAS rebase on race (§12.4), and the §6.3 task-scoped read-your-writes snapshot overlay on success. S03-B audit amendments: A1 — the post-commit dirty sample is captured INSIDE the publisher critical section (commit wrapper -> attempt-local buffer, reset per CAS retry); A2 — the task-snapshot advance requires the publishing authority to match the snapshot owner (B1.2), never borrowing a foreign publisher's equal-marker COW chain. S03-CR-02 (sparse repair, supersedes the 4fb06a1 ID-only overlay + forward advance): the winning attempt's SPARSE transition effects (before/after field mask, canonical create record, tombstones) are derived per attempt and passed to the effect-aware commit INSIDE the critical section (the client's TransitionEffectPolicy accumulator); the task-snapshot advance now applies ONLY the operation's own sparse effect onto its PINNED view — markers NEVER move (Contracts A/B), never importing an unrelated newer generation.,
 # ]
 def publish_local_cache_view(
     publisher: CacheViewPublisher,
