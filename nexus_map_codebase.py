@@ -10755,12 +10755,70 @@ def _beacon_block_extent_for_language(
     return start_idx, end_idx
 
 
+def _python_decorator_line_ranges(
+    lines: list[str], target_idx0: int,
+) -> list[tuple[int, int]]:
+    """Inclusive 0-based syntax ranges of ONLY this definition's decorators.
+
+    Parse the supplied snapshot, never re-read disk. AST identity proves
+    ownership; tokenizer logical-line boundaries include the leading @ and
+    wrapping parentheses that decorator expression linenos can omit. Nothing
+    is evaluated. A parse failure grants no extra gap-crossing permission.
+    """
+    import io
+    import tokenize
+
+    source = "\n".join(lines)
+    try:
+        tree = ast.parse(source)
+        target = next(
+            (
+                node for node in ast.walk(tree)
+                if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.lineno == target_idx0 + 1
+            ),
+            None,
+        )
+        if target is None or not target.decorator_list:
+            return []
+
+        # A decorator is a whole logical statement starting with @, not any
+        # physical line starting with @ (which could be a continuation).
+        candidates: list[tuple[int, int]] = []
+        first = None
+        for token in tokenize.generate_tokens(io.StringIO(source).readline):
+            if token.start[0] >= target_idx0 + 1:
+                break
+            if token.type in (tokenize.NL, tokenize.COMMENT, tokenize.INDENT, tokenize.DEDENT):
+                continue
+            if token.type == tokenize.NEWLINE:
+                if first is not None and first.type == tokenize.OP and first.string == "@":
+                    candidates.append((first.start[0] - 1, token.end[0] - 1))
+                first = None
+            elif first is None:
+                first = token
+
+        ranges: list[tuple[int, int]] = []
+        for decorator in target.decorator_list:
+            owned = [
+                (start, end) for start, end in candidates
+                if start <= decorator.lineno - 1
+                and (decorator.end_lineno or decorator.lineno) - 1 <= end
+            ]
+            if len(owned) != 1 or owned[0] in ranges:
+                return []  # Never guess ownership or cross unrelated syntax.
+            ranges.append(owned[0])
+        return ranges
+    except (SyntaxError, ValueError, tokenize.TokenError):
+        return []
+
+
 # @beacon[
 #   id=auto-beacon@_find_anchor_matched_beacons-anch,
 #   role=_find_anchor_matched_beacons(language, lines, beacons, target_idx0),
 #   slice_labels=carto-rev-markdown-quick,
 #   kind=ast,
-#   comment=Every beacon whose block ENDS just above target_idx0 -- the MD idempotency-guard rule, generalized to all line-comment languages for the §5 independent ID/anchor reconciliation: only blank lines or another beacon's comment-delimiter lines may sit between the block end and the target line, so the CLOSEST block above the target wins. Cardinality-aware: >1 match is an ambiguous anchor and fails closed.,
+#   comment=Shared physical-block anchor matcher for preflight/JIT identity reconciliation and legacy writer idempotency. Python gaps may cross only AST-owned decorator syntax ranges (including stacked/multiline/parenthesized decorators); beacons before, between, or after decorators retain their identity. All other gap rules and cardinality checks stay unchanged: unrelated code is never crossed, and a block embedded inside a decorator expression is not a leading beacon.,
 # ]
 def _find_anchor_matched_beacons(
     language: str,
@@ -10768,8 +10826,20 @@ def _find_anchor_matched_beacons(
     beacons: list[dict],
     target_idx0: int,
 ) -> list[tuple[dict, int, int]]:
-    """Return ``[(beacon, start_idx, end_idx), ...]`` for every beacon whose
-    block ends just above ``target_idx0`` (the MD idempotency-guard rule)."""
+    """Return ``[(beacon, start_idx, end_idx), ...]`` anchored to the target.
+
+    Keep the physical def/class line as the target (also used for creates).
+    Only Python gains decorator-aware reachability, from this SAME source
+    snapshot. Do not just move the target to the first decorator: existing
+    writers also place valid beacon blocks after/between decorators.
+    """
+    decorator_ranges = (
+        _python_decorator_line_ranges(lines, target_idx0)
+        if language == "python" and beacons else []
+    )
+    decorator_lines = {
+        idx for start, end in decorator_ranges for idx in range(start, end + 1)
+    }
     matches: list[tuple[dict, int, int]] = []
     for b in beacons or []:
         extent = _beacon_block_extent_for_language(language, lines, b)
@@ -10778,8 +10848,12 @@ def _find_anchor_matched_beacons(
         start_idx, end_idx = extent
         if end_idx >= target_idx0:
             continue
+        if any(start_idx <= end and end_idx >= start for start, end in decorator_ranges):
+            continue  # A comment INSIDE a decorator is not a leading beacon.
         anchors = True
         for k in range(end_idx + 1, target_idx0):
+            if k in decorator_lines:
+                continue
             line_text = lines[k] if k < len(lines) else ""
             if not line_text.strip():
                 continue
