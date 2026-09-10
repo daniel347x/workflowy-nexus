@@ -13726,13 +13726,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   kind=ast,
     # ]
     async def preflight_beacon_write_from_node(self, node_id: str, operation: Any, mode: str) -> dict:
-        """Phase-C PREFLIGHT (SPEC v5 §5): the side-effect-free batch gate.
+        """Phase-C PREFLIGHT: side-effect-free per-item plan classification.
 
         Takes the WHOLE ``BeaconMutationOperation`` (requested label delta +
         comment intent) because the planned operation cannot be determined
         without it. Returns ONE of THREE outcome classes: ``actionable``
-        (create|update|delete), ``noop``, or ``failure``. ONLY failures abort
-        the batch; a noop row skips Phase D. ZERO disk writes.
+        (create|update|delete), ``noop``, or ``failure``. The shared batch
+        orchestrator skips ordinary failure/noop rows; batch-global safety
+        gates remain its responsibility. Raised infrastructure errors are
+        distinct from returned domain failures. ZERO disk writes.
         """
         raw = await export_nodes_impl(self, node_id=None, use_cache=True, force_refresh=False)
         nodes_by_id = {str(n.get("id")): n for n in (raw.get("nodes") or []) if n.get("id")}

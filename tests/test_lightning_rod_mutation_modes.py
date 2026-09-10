@@ -724,6 +724,279 @@ def _run(client, spec):
     return asyncio.run(srv._lightning_rod_mutate_beacons(spec=spec))
 
 
+def _partial_batch_fixture(path, monkeypatch, names=("foo", "bar")):
+    """Real temporary disk targets plus one resolvable-but-missing AST item."""
+    from uuid import NAMESPACE_URL, uuid5
+
+    path.write_text(
+        "\n".join(
+            f"# @beacon[\n#   id=b-{name},\n#   slice_labels=old,keep,\n#   kind=ast,\n# ]\n"
+            f"def {name}():\n    return 1\n"
+            for name in names
+        ),
+        encoding="utf-8",
+    )
+    identities = {name: str(uuid5(NAMESPACE_URL, f"{path}/{name}")) for name in (*names, "ghost")}
+    nodes = _pipeline_nodes(path, [(uid, name, f"AST_QUALNAME: {name}\n") for name, uid in identities.items()])
+    client = _PipelineClient(nodes=nodes, candidates=identities)
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    return client, identities
+
+
+def _observe_batch_lease_boundary(monkeypatch):
+    """Observe caller sequencing only; the governor itself is not reimplemented."""
+    state = SimpleNamespace(acquisitions=[], releases=[], held=False, refusal=None)
+    tokens = [{"lease_id": "test-only-token"}]
+
+    async def acquire(targets, **kwargs):
+        assert not state.held
+        state.acquisitions.append(list(targets))
+        if state.refusal is not None:
+            raise state.refusal
+        state.held = True
+        return tokens
+
+    async def release(leases, *, primary_error=None):
+        assert state.held and leases is tokens
+        state.releases.append(primary_error)
+        state.held = False
+
+    monkeypatch.setattr(srv, "acquire_q3_leases_async", acquire)
+    monkeypatch.setattr(srv, "_release_q3_leases_preserving_primary", release)
+    return state
+
+
+@pytest.mark.parametrize("mode,tags,operation", [
+    ("ensure_beacons", ["new"], "updated_beacon"),
+    ("remove_beacon_tags", ["old"], "updated_beacon"),
+    ("remove_beacon_tags", ["old", "keep"], "deleted_beacon"),
+])
+@pytest.mark.parametrize("order", [("ghost", "foo", "bar"), ("foo", "ghost", "bar"), ("foo", "bar", "ghost")])
+def test_partial_batch_keeps_order_same_file_jit_and_one_lease_call(tmp_path, monkeypatch, mode, tags, operation, order):
+    path = tmp_path / "m.py"
+    client, identities = _partial_batch_fixture(path, monkeypatch)
+    leases = _observe_batch_lease_boundary(monkeypatch)
+    commit = client.commit_beacon_write_plan
+
+    async def guarded_commit(**kwargs):
+        assert leases.held  # No writer escapes the existing lease lifetime.
+        return await commit(**kwargs)
+
+    monkeypatch.setattr(client, "commit_beacon_write_plan", guarded_commit)
+    res = _run(client, _spec_for(mode, operations=[{"symbol": name, "tags": tags} for name in order]))
+    assert res["success"] is False and res["partial_success"] is True
+    assert [row["symbol"] for row in res["results"]] == list(order)
+    assert [row["status"] for row in res["results"]] == ["error" if name == "ghost" else "committed" for name in order]
+    assert all(row["operation"] == operation for row in res["results"] if row["status"] == "committed")
+    assert client.plan_calls == client.commit_calls == [identities[name] for name in order if name != "ghost"]
+    assert res["summary"] == {"requested": 3, "committed": 2, "noop": 0, "preflight_failures": 1, "commit_failures": 0}
+    assert res["files_changed"] == [str(path)]
+    assert len(leases.acquisitions) == 1 and len(leases.acquisitions[0]) == 1
+    assert leases.releases == [None] and not leases.held
+
+
+@pytest.mark.parametrize("mode", ["ensure_beacons", "remove_beacon_tags"])
+def test_partial_batch_all_failures_and_noop_failure_need_no_lease(tmp_path, monkeypatch, mode):
+    path = tmp_path / "m.py"
+    client, _ = _partial_batch_fixture(path, monkeypatch, names=("foo",))
+    before = path.read_bytes()
+    leases = _observe_batch_lease_boundary(monkeypatch)
+    tags = ["old"] if mode == "ensure_beacons" else ["absent"]
+    for names, partial, statuses in [
+        (["ghost", "missing"], False, ["error", "unresolved"]),
+        (["foo", "ghost"], True, ["noop", "error"]),
+    ]:
+        res = _run(client, _spec_for(mode, operations=[{"symbol": name, "tags": tags} for name in names]))
+        assert res["success"] is False and res["partial_success"] is partial
+        assert [row["status"] for row in res["results"]] == statuses
+        assert res["summary"]["committed"] == 0 and res["files_changed"] == []
+    assert leases.acquisitions == leases.releases == []
+    assert client.plan_calls == client.commit_calls == []
+    assert path.read_bytes() == before
+
+
+def test_partial_batch_50_items_one_bad_49_updates(tmp_path, monkeypatch):
+    path = tmp_path / "m.py"
+    names = tuple(f"fn_{i}" for i in range(49))
+    client, identities = _partial_batch_fixture(path, monkeypatch, names=names)
+    leases = _observe_batch_lease_boundary(monkeypatch)
+    order = [*names[:25], "ghost", *names[25:]]
+    res = _run(client, _spec_for("ensure_beacons", symbols=order, tags=["new"]))
+    assert res["summary"] == {"requested": 50, "committed": 49, "noop": 0, "preflight_failures": 1, "commit_failures": 0}
+    assert res["partial_success"] is True
+    assert len(res["results"]) == 50 and res["results"][25]["status"] == "error"
+    assert identities["ghost"] not in client.plan_calls
+    assert len(leases.acquisitions) == 1 and len(leases.acquisitions[0]) == 1
+    assert leases.releases == [None]
+    beacons = nmc.parse_python_beacon_blocks(path.read_text(encoding="utf-8").splitlines())
+    assert len(beacons) == 49
+    assert all("new" in beacon["slice_labels"].split(",") for beacon in beacons)
+
+
+@pytest.mark.parametrize("status", ["ambiguous", "out_of_scope"])
+def test_partial_batch_nonunique_or_out_of_scope_item_is_not_written(tmp_path, monkeypatch, status):
+    path = tmp_path / "m.py"
+    client, identities = _partial_batch_fixture(path, monkeypatch, names=("foo",))
+    leases = _observe_batch_lease_boundary(monkeypatch)
+
+    async def resolve(**kwargs):
+        return {"ok": True, "records": [
+            {"item": "foo", "status": "resolved", "uuid": identities["foo"]},
+            {"item": "problem", "status": status, "candidates": [{"uuid": "not-a-write-target"}]},
+        ], "resolution_report": {status: ["problem"]}}
+
+    monkeypatch.setattr(srv, "_resolve_lightning_rod_symbol_items_from_cache", resolve)
+    res = _run(client, _spec_for("ensure_beacons", symbols=["foo", "problem"], tags=["new"]))
+    assert [row["status"] for row in res["results"]] == ["committed", status]
+    assert res["results"][1]["candidates"] == [{"uuid": "not-a-write-target"}]
+    assert client.commit_calls == [identities["foo"]]
+    assert res["partial_success"] is True and leases.releases == [None]
+
+
+def test_partial_batch_unexpected_preflight_exception_still_aborts(tmp_path, monkeypatch):
+    path = tmp_path / "m.py"
+    client, identities = _partial_batch_fixture(path, monkeypatch)
+    before = path.read_bytes()
+    leases = _observe_batch_lease_boundary(monkeypatch)
+    preflight = client.preflight_beacon_write_from_node
+
+    async def failing_preflight(node_id, operation, mode):
+        if node_id == identities["ghost"]:
+            raise RuntimeError("infrastructure failure, not a returned domain rejection")
+        return await preflight(node_id, operation, mode)
+
+    monkeypatch.setattr(client, "preflight_beacon_write_from_node", failing_preflight)
+    res = _run(client, _spec_for("ensure_beacons", symbols=["foo", "ghost", "bar"], tags=["new"]))
+    assert [row["status"] for row in res["results"]] == ["not_run_due_to_batch_preflight_failure", "error", "not_run_due_to_batch_preflight_failure"]
+    assert res["results"][1]["error_kind"] == "preflight_error"
+    assert res["partial_success"] is False and res["files_changed"] == []
+    assert leases.acquisitions == leases.releases == []
+    assert client.plan_calls == client.commit_calls == []
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("refuse", [False, True])
+def test_partial_batch_lease_admission_remains_one_atomic_multi_file_call(tmp_path, monkeypatch, refuse):
+    path = tmp_path / "m.py"
+    client, identities = _partial_batch_fixture(path, monkeypatch)
+    # Move bar to a second file so admission really is one multi-file call.
+    second = tmp_path / "second.py"
+    second.write_text("def bar():\n    return 2\n", encoding="utf-8")
+    second_id = "55555555-5555-5555-5555-555555555555"
+    client.nodes.append({"id": second_id, "name": second.name, "note": f"Path: {second}", "parent_id": _ROOT})
+    client.cache_by_id[second_id] = client.nodes[-1]
+    client.cache_by_id[identities["bar"]]["parent_id"] = second_id
+    before = (path.read_bytes(), second.read_bytes())
+    leases = _observe_batch_lease_boundary(monkeypatch)
+    if refuse:
+        leases.refusal = RuntimeError("one target is busy; atomic batch admission refuses")
+    res = _run(client, _spec_for("ensure_beacons", symbols=["foo", "ghost", "bar"], tags=["new"]))
+    assert len(leases.acquisitions) == 1 and len(leases.acquisitions[0]) == 2
+    assert not leases.held
+    if refuse:
+        assert leases.releases == []
+        assert res["partial_success"] is False and res["files_changed"] == []
+        assert [row.get("error_kind") for row in res["results"]] == ["overlap_conflict", "no_beacon_anchor_for_node", "overlap_conflict"]
+        assert client.plan_calls == client.commit_calls == []
+        assert (path.read_bytes(), second.read_bytes()) == before
+    else:
+        assert leases.releases == [None]
+        assert res["partial_success"] is True and res["summary"]["committed"] == 2
+        assert set(res["files_changed"]) == {str(path), str(second)}
+        assert client.commit_calls == [identities["foo"], identities["bar"]]
+
+
+def test_partial_batch_cancel_after_acquisition_releases_with_primary_error(tmp_path, monkeypatch):
+    path = tmp_path / "m.py"
+    client, _ = _partial_batch_fixture(path, monkeypatch)
+    before = path.read_bytes()
+    leases = _observe_batch_lease_boundary(monkeypatch)
+
+    async def cancel_plan(*args):
+        assert leases.held
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(client, "plan_beacon_write_from_node", cancel_plan)
+    with pytest.raises(asyncio.CancelledError):
+        _run(client, _spec_for("ensure_beacons", symbols=["foo", "ghost"], tags=["new"]))
+    assert len(leases.acquisitions) == len(leases.releases) == 1
+    assert isinstance(leases.releases[0], asyncio.CancelledError)
+    assert not leases.held and client.commit_calls == []
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("verb,tags", [("tags.ensure", ["new"]), ("tags.remove", ["old"])])
+def test_partial_batch_public_ack_preserves_changed_and_failure_ledger(tmp_path, monkeypatch, verb, tags):
+    from workflowy_mcp.mcp_api_registry import dispatch_operation
+
+    path = tmp_path / "m.py"
+    _partial_batch_fixture(path, monkeypatch, names=("foo",))
+    leases = _observe_batch_lease_boundary(monkeypatch)
+    ack = asyncio.run(dispatch_operation(srv.build_beacon_registry(), verb, {
+        "symbols": ["foo", "ghost"], "tags": tags, "root_handles": [_ROOT],
+    }))
+    assert ack["success"] is False and ack["changed"] is True
+    assert ack["detail"]["partial_success"] is True
+    assert ack["detail"]["summary"]["committed"] == 1
+    assert [row["status"] for row in ack["detail"]["results"]] == ["committed", "error"]
+    assert leases.releases == [None]
+
+
+@pytest.mark.parametrize("kind", ["identity", "comment"])
+def test_partial_batch_real_domain_conflict_leaves_other_symbol_eligible(tmp_path, monkeypatch, kind):
+    path = tmp_path / "m.py"
+    client, identities = _partial_batch_fixture(path, monkeypatch)
+    leases = _observe_batch_lease_boundary(monkeypatch)
+    operations = [{"symbol": "foo", "tags": ["new"]}, {"symbol": "bar", "tags": ["new"]}]
+    if kind == "identity":
+        client.cache_by_id[identities["foo"]]["note"] += "BEACON (AST)\nid: b-bar\nkind: ast\n"
+        expected_error = "beacon_identity_conflict"
+    else:
+        path.write_text(path.read_text(encoding="utf-8").replace("id=b-foo,\n", "id=b-foo,\n#   comment=Existing documentation,\n"), encoding="utf-8")
+        operations[0]["comment"] = "Do not overwrite existing documentation"
+        expected_error = "conflict_existing"
+    res = _run(client, _spec_for("ensure_beacons", operations=operations))
+    assert [row["status"] for row in res["results"]] == ["error", "committed"]
+    assert res["results"][0]["error_kind"] == expected_error
+    assert res["partial_success"] is True
+    assert client.commit_calls == [identities["bar"]] and leases.releases == [None]
+    beacons = {b["id"]: b for b in nmc.parse_python_beacon_blocks(path.read_text(encoding="utf-8").splitlines())}
+    assert "new" not in beacons["b-foo"]["slice_labels"]
+    assert "new" in beacons["b-bar"]["slice_labels"]
+
+
+@pytest.mark.parametrize("failure", ["cache", "resolver", "scope", "duplicate", "disk_collision"])
+def test_partial_batch_global_gates_still_block_innocent_items(tmp_path, monkeypatch, failure):
+    path = tmp_path / "m.py"
+    client, identities = _partial_batch_fixture(path, monkeypatch)
+    before = path.read_bytes()
+    leases = _observe_batch_lease_boundary(monkeypatch)
+    symbols = ["foo", "ghost", "bar"]
+    roots = None
+    if failure == "cache":
+        def broken_cache():
+            raise RuntimeError("cache unavailable")
+        monkeypatch.setattr(client, "_get_nodes_export_cache_nodes", broken_cache)
+    elif failure == "resolver":
+        async def broken_resolver(**kwargs):
+            return {"ok": False, "error": "resolver unavailable"}
+        monkeypatch.setattr(srv, "_resolve_lightning_rod_symbol_items_from_cache", broken_resolver)
+    elif failure == "scope":
+        roots = ["missing-root"]
+    elif failure == "duplicate":
+        client.candidates["alias"] = identities["foo"]
+        symbols = ["foo", "alias", "bar"]
+    else:
+        client.cache_by_id[identities["ghost"]]["note"] = "AST_QUALNAME: foo\n"
+    res = _run(client, _spec_for("ensure_beacons", symbols=symbols, tags=["new"], roots=roots))
+    assert res["success"] is False and res["partial_success"] is False
+    assert res["files_changed"] == [] and res["summary"]["committed"] == 0
+    assert leases.acquisitions == leases.releases == []
+    assert client.plan_calls == client.commit_calls == []
+    assert res["results"][-1]["status"] == "not_run_due_to_batch_preflight_failure"
+    assert path.read_bytes() == before
+
+
 def test_pipeline_ensure_create_commits_real_disk_write(tmp_path, monkeypatch):
     p = tmp_path / "m.py"
     p.write_text("def foo():\n    return 1\n", encoding="utf-8")
@@ -772,7 +1045,7 @@ def test_pipeline_same_file_multi_item_both_commit_no_false_cas(tmp_path, monkey
     assert res["files_changed"] == [str(p)]  # listed ONCE
 
 
-def test_pipeline_preflight_failure_aborts_batch_zero_writes(tmp_path, monkeypatch):
+def test_pipeline_preflight_failure_skips_item_valid_item_commits(tmp_path, monkeypatch):
     p = tmp_path / "m.py"
     p.write_text("def foo():\n    return 1\n", encoding="utf-8")
     before = p.read_bytes()
@@ -796,18 +1069,18 @@ def test_pipeline_preflight_failure_aborts_batch_zero_writes(tmp_path, monkeypat
         ),
     )
     assert res["success"] is False
-    assert res["partial_success"] is False
-    assert [r["status"] for r in res["results"]] == [
-        "not_run_due_to_batch_preflight_failure",
-        "error",
-    ]
+    assert res["partial_success"] is True
+    assert [r["status"] for r in res["results"]] == ["committed", "error"]
     assert res["results"][1]["error_kind"] == "no_beacon_anchor_for_node"
-    assert p.read_bytes() == before  # ZERO mutations
-    assert res["files_changed"] == []
+    assert p.read_bytes() != before
+    assert "slice_labels=a," in p.read_text(encoding="utf-8")
+    assert res["files_changed"] == [str(p)]
     assert res["summary"]["preflight_failures"] == 1
+    assert res["summary"]["committed"] == 1
+    assert client.plan_calls == client.commit_calls == [_NODE]
 
 
-def test_pipeline_resolution_failure_aborts_with_complete_ledger(tmp_path, monkeypatch):
+def test_pipeline_resolution_failure_skips_item_with_complete_ledger(tmp_path, monkeypatch):
     p = tmp_path / "m.py"
     p.write_text("def foo():\n    return 1\n", encoding="utf-8")
     before = p.read_bytes()
@@ -825,12 +1098,12 @@ def test_pipeline_resolution_failure_aborts_with_complete_ledger(tmp_path, monke
         ),
     )
     assert res["success"] is False
-    assert res["partial_success"] is False
-    assert [r["status"] for r in res["results"]] == [
-        "not_run_due_to_batch_preflight_failure",
-        "unresolved",
-    ]
-    assert p.read_bytes() == before
+    assert res["partial_success"] is True
+    assert [r["status"] for r in res["results"]] == ["committed", "unresolved"]
+    assert p.read_bytes() != before
+    assert res["summary"]["committed"] == 1
+    assert res["summary"]["preflight_failures"] == 1
+    assert client.plan_calls == client.commit_calls == [_NODE]
 
 
 def test_pipeline_preflight_noop_never_aborts(tmp_path, monkeypatch):

@@ -83,6 +83,12 @@ def test_beacon_registry_inventory_effects_errors_examples_and_registration():
     assert "overlap_conflict" in ensure_description
     remove_description = registry.describe_full("tags.remove")["returns"]["description"]
     assert "transient Q3 file-region leases" in remove_description
+    for description in (ensure_description, remove_description):
+        assert "failures skip only that item" in description
+        assert "ONE atomic all-eligible-files call" in description
+        assert "unexpected preflight exceptions" in description
+        assert "detail.partial_success=true" in description
+        assert "retry failed/not-run items" in description
     sync_description = registry.describe_full("sync_node")["returns"]["description"]
     assert "live structured Workflowy read" in sync_description
     assert "disk-only writer" in sync_description

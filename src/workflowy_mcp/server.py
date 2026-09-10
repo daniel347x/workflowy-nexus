@@ -16423,18 +16423,24 @@ def _check_disk_target_uniqueness(preflighted: "list[dict[str, Any]]") -> "list[
 #   role=async _lightning_rod_mutate_beacons(*, spec),
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--tags,carto-rev-markdown-quick,core-v1-keep,
 #   kind=ast,
-#   comment=Preflight-all-then-JIT-commit beacon mutation orchestrator for Lightning Rod modes ensure_beacons and remove_beacon_tags (SPEC v5 §4). DISK-ONLY: performs ZERO Workflowy API calls and never patches the cache. Phase A roots -> Phase B shared one-pass resolver -> Phase C preflight (batch-gating, outcome classes actionable/noop/failure + disk-target uniqueness) -> Phase D JIT re-plan + ONE atomic commit per actionable item (JIT failure/noop rows with batch continuation). Complete ledger incl. early failures; files_changed for the user's standing F12+1 pass.
+#   comment=Shared Q3 beacon batch orchestrator for ensure/remove. Ordinary per-item resolution and returned preflight failures are ledger rows, not batch vetoes; valid items continue through the existing JIT/CAS writer. Scope/cache/infrastructure failures and duplicate/disk-target collisions still abort. The ONE all-target lease acquisition, ownership, cancellation, and cleanup paths are unchanged; any lease refusal still blocks all eligible writes. Disk-only with complete partial-success ledger. Policy addendum: docs/BEACON-BATCH-PARTIAL-SUCCESS.md.,
 # ]
 async def _lightning_rod_mutate_beacons(*, spec) -> dict:
-    """Preflight-all-then-JIT-commit beacon mutation orchestrator (SPEC v5 §4).
+    """Preflight-all-then-JIT-commit, with item-local domain failures.
 
     DISK-ONLY (invariant 9): performs ZERO Workflowy API calls and never
     patches the /nodes-export cache. Phase A roots -> Phase B resolve ->
-    Phase C preflight (batch-gating ONLY) -> Phase D JIT-plan + ONE atomic
-    commit per actionable item. The complete ledger carries exactly one row
-    per normalized operation, in input order, under EVERY outcome
-    (invariant 8). The result lists ``files_changed`` for the user's
-    standing F12+1 pass.
+    Phase C item preflight + batch-global safety gates -> Phase D JIT-plan
+    + ONE atomic commit per eligible item. The complete ledger carries one
+    row per normalized operation in input order, including partial success.
+
+    Ordinary resolution and returned planner failures skip ONLY that item.
+    Unexpected preflight exceptions, invalid scope/cache, duplicate targets,
+    and lease admission failures keep their existing batch-wide refusal.
+    Lease acquisition/lifetime/cleanup and JIT/CAS behavior are UNCHANGED.
+    This narrowly supersedes SPEC v5's ordinary-item preflight veto; see
+    docs/BEACON-BATCH-PARTIAL-SUCCESS.md. ``files_changed`` still drives the
+    user's separate F12+1 pass; this function never auto-refreshes.
     """
     from .client.api_client_nexus import (
         _resolve_beacon_target_from_cache,
@@ -16619,7 +16625,7 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
             top_error="multiple mutation inputs resolve to the same Workflowy node; split or merge them explicitly before retrying.",
         )
 
-    # ---- Phase C PREFLIGHT (side-effect-free, batch-gating ONLY) -----------
+    # ---- Phase C PREFLIGHT (item outcomes; global safety gates retained) --
     row_by_handle: dict[str, dict[str, Any]] = {}
     actionable: list[dict[str, Any]] = []
     uniqueness_rows: list[dict[str, Any]] = []
@@ -16636,12 +16642,15 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
                 candidates=rec.get("candidates") or [],
             )
             preflight_failures += 1
-            batch_aborted = True
-            continue
+            continue  # This item cannot be targeted; other items remain eligible.
         uid = str(rec.get("uuid") or "")
         try:
             pf = await client.preflight_beacon_write_from_node(uid, op, mode)
         except Exception as e:  # noqa: BLE001
+            # A raised exception is NOT a normal returned planner rejection:
+            # it can be cache/infrastructure failure. Preserve the previous
+            # batch-wide refusal; do not reinterpret coherence or governance.
+            batch_aborted = True
             pf = {
                 "outcome": "failure",
                 "error": f"preflight failed: {e}",
@@ -16657,7 +16666,7 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
                 error_kind=pf.get("error_kind"),
             )
             preflight_failures += 1
-            batch_aborted = True
+            # Structured domain failure: report it, but do not veto valid items.
         elif outcome == "noop":
             row_by_handle[item] = _row(op, uuid=uid, status="noop", operation="noop")
             if pf.get("target_key"):
@@ -29605,6 +29614,7 @@ def build_beacon_registry() -> OperationRegistry:
                 "Burn beacon slice labels into source files. Payload: granular "
                 "operations=[{symbol, tags, comment?}] OR shorthand "
                 "symbols=[...] with tags=[...]; root_handles required. "
+                "Ordinary item failures do not block valid items; batch safety gates remain. "
                 "Disk-only; visuals follow the next map.refresh."
             ),
             side_effects=("disk_mutation",),
@@ -29613,6 +29623,10 @@ def build_beacon_registry() -> OperationRegistry:
             returns={
                 "description": (
                     "Standardized disk-only acknowledgement preserving the complete Q3 ledger, files_changed, and resolution report. "
+                    "Ordinary per-item resolution or returned preflight failures skip only that item; valid items continue. "
+                    "Invalid request/scope/cache, unexpected preflight exceptions, duplicate targets, and lease admission failures still refuse the batch. "
+                    "Lease acquisition remains ONE atomic all-eligible-files call, never per-file best effort. "
+                    "Mixed outcomes can return success=false with changed=true and detail.partial_success=true: inspect detail.summary/results and retry failed/not-run items only after addressing their errors. "
                     "Performs zero Workflowy API mutations and no cache patch. Workflowy/cache visibility requires the orthogonal beacon.map.refresh/F12+1 path over files_changed. "
                     "Workflowy-side tag state is invisible here; run F12+2 first when GUI-side tags must be merged to disk. "
                     "Capability matrix: update/delete supports python, js_ts, markdown, vue-script, sql, shell, and yaml except Vue template/style spans; create supports python, js_ts, markdown, and vue-script only. "
@@ -29635,8 +29649,8 @@ def build_beacon_registry() -> OperationRegistry:
             summary=(
                 "Remove beacon slice labels from source files; removing a "
                 "beacon's final label deletes the empty block. Same payload "
-                "grammar as tags.ensure. Disk-only; visuals follow the next "
-                "map.refresh."
+                "grammar as tags.ensure, including item-local failures and "
+                "batch safety gates. Disk-only; visuals follow the next map.refresh."
             ),
             side_effects=("disk_mutation",),
             async_mode="never",
@@ -29644,6 +29658,10 @@ def build_beacon_registry() -> OperationRegistry:
             returns={
                 "description": (
                     "Standardized disk-only acknowledgement preserving the complete Q3 ledger, files_changed, and resolution report. "
+                    "Ordinary per-item resolution or returned preflight failures skip only that item; valid items continue. "
+                    "Invalid request/scope/cache, unexpected preflight exceptions, duplicate targets, and lease admission failures still refuse the batch. "
+                    "Lease acquisition remains ONE atomic all-eligible-files call, never per-file best effort. "
+                    "Mixed outcomes can return success=false with changed=true and detail.partial_success=true: inspect detail.summary/results and retry failed/not-run items only after addressing their errors. "
                     "Performs zero Workflowy API mutations and no cache patch. Workflowy/cache visibility requires the orthogonal beacon.map.refresh/F12+1 path over files_changed. "
                     "Workflowy-side tag state is invisible here; run F12+2 first when GUI-side tags must be merged to disk. "
                     "Capability matrix: update/delete supports python, js_ts, markdown, vue-script, sql, shell, and yaml except Vue template/style spans; create supports python, js_ts, markdown, and vue-script only; removing the final label deletes the empty beacon. "
