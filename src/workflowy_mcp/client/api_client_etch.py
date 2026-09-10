@@ -902,14 +902,21 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
                         warnings,
                     )
 
-                if 'name' not in node:
+                # `name` must be PRESENT and non-null here. _validate_name(None)
+                # deliberately returns OK for other callers (it means 'no name
+                # change'), but an ETCH node with name=null would pass preflight
+                # and then fail per-node in create_tree AFTER earlier siblings
+                # were created -- exactly the partial-write this preflight exists
+                # to prevent.
+                name = node.get('name')
+                if name is None:
                     return (
                         False,
                         f"{node_path}.name is required (every ETCH node needs a "
-                        f"non-empty string name). Node grammar: {ETCH_NODE_GRAMMAR}.",
+                        f"non-empty string name; null is not allowed). "
+                        f"Node grammar: {ETCH_NODE_GRAMMAR}.",
                         warnings,
                     )
-                name = node.get('name')
                 name_ok, name_err = self._validate_name(name)
                 if not name_ok:
                     return (False, f"{node_path}.name: {name_err}", warnings)
@@ -923,8 +930,13 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
                     if not note_ok:
                         return (False, f"{node_path}.note: {note_err}", warnings)
 
+                # Enum fields: type-check BEFORE set membership (an unhashable
+                # list/dict value would otherwise raise TypeError out of the
+                # preflight instead of producing a path-bearing error).
                 layout_mode = node.get('layout_mode')
-                if layout_mode is not None and layout_mode not in ETCH_LAYOUT_MODES:
+                if layout_mode is not None and (
+                    not isinstance(layout_mode, str) or layout_mode not in ETCH_LAYOUT_MODES
+                ):
                     return (
                         False,
                         f"{node_path}.layout_mode must be one of "
@@ -933,7 +945,9 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
                     )
 
                 position = node.get('position')
-                if position is not None and position not in ETCH_POSITIONS:
+                if position is not None and (
+                    not isinstance(position, str) or position not in ETCH_POSITIONS
+                ):
                     return (
                         False,
                         f"{node_path}.position must be one of "

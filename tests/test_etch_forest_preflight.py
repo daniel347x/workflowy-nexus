@@ -37,6 +37,7 @@ from workflowy_mcp.client.api_client_etch import (  # noqa: E402
     WorkFlowyClientEtch,
 )
 from workflowy_mcp.models.node import WorkFlowyNode  # noqa: E402
+from workflowy_mcp.models.requests import NodeCreateRequest  # noqa: E402
 
 _PARENT = "11111111-2222-3333-4444-555555555555"
 
@@ -66,12 +67,32 @@ def _make_client():
 # Grammar constants are the single authority and match create_tree's reads
 # ---------------------------------------------------------------------------
 
+def _literal_values(annotation) -> frozenset:
+    """Unwrap `Literal[...] | None` (or bare Literal) into its value set."""
+    import typing
+
+    args = typing.get_args(annotation)
+    for arg in args:
+        if typing.get_origin(arg) is typing.Literal:
+            return frozenset(typing.get_args(arg))
+    if typing.get_origin(annotation) is typing.Literal:
+        return frozenset(args)
+    raise AssertionError(f"no Literal found in {annotation!r}")
+
+
 def test_allowed_keys_match_create_tree_consumption():
     assert ETCH_NODE_ALLOWED_KEYS == frozenset(
         {"name", "note", "children", "layout_mode", "position"}
     )
-    assert ETCH_LAYOUT_MODES == frozenset({"bullets", "todo", "h1", "h2", "h3"})
-    assert ETCH_POSITIONS == frozenset({"top", "bottom"})
+
+
+def test_enum_constants_are_derived_from_the_creation_model_not_hardcoded_twice():
+    """REAL drift detector: the preflight enums must equal the Literal types on
+    NodeCreateRequest (the authority create_tree hands each node to). If someone
+    adds 'h4' to the model, this fails until ETCH_LAYOUT_MODES follows."""
+    fields = NodeCreateRequest.model_fields
+    assert ETCH_LAYOUT_MODES == _literal_values(fields["layoutMode"].annotation)
+    assert ETCH_POSITIONS == _literal_values(fields["position"].annotation)
 
 
 # ---------------------------------------------------------------------------
@@ -153,6 +174,31 @@ def test_missing_name_is_rejected_at_preflight():
     assert "nodes[1].name is required" in result["errors"][0]
 
 
+def test_explicit_null_name_after_valid_sibling_means_zero_writes():
+    """Audit finding (Astra): `name: null` is PRESENT so the key check passed,
+    _validate_name(None) returned OK, and the first sibling was created before
+    NodeCreateRequest rejected the null. Must be caught at preflight."""
+    c, calls = _make_client()
+    result = _run(c.workflowy_etch(
+        _PARENT, [{"name": "Valid first node"}, {"name": None, "note": "Body"}]
+    ))
+    assert result["success"] is False
+    assert result["nodes_created"] == 0
+    assert calls == []
+    assert "nodes[1].name is required" in result["errors"][0]
+    assert "null is not allowed" in result["errors"][0]
+
+
+def test_explicit_null_name_in_descendant_means_zero_writes():
+    c, calls = _make_client()
+    result = _run(c.workflowy_etch(
+        _PARENT, [{"name": "Valid parent", "children": [{"name": None}]}]
+    ))
+    assert result["success"] is False
+    assert calls == []
+    assert "nodes[0].children[0].name is required" in result["errors"][0]
+
+
 def test_blank_name_is_rejected():
     c, calls = _make_client()
     result = _run(c.workflowy_etch(_PARENT, [{"name": "   "}]))
@@ -181,6 +227,20 @@ def test_invalid_position_rejected_at_preflight(bad):
     result = _run(c.workflowy_etch(_PARENT, [{"name": "x", "position": bad}]))
     assert calls == []
     assert "nodes[0].position must be one of" in result["errors"][0]
+
+
+@pytest.mark.parametrize("field", ["layout_mode", "position"])
+@pytest.mark.parametrize("unhashable", [[], {}, ["todo"], {"v": "top"}])
+def test_unhashable_enum_values_yield_path_error_not_typeerror(field, unhashable):
+    """Audit finding (Astra): a list/dict enum value hit `x not in frozenset` and
+    raised TypeError out of the preflight (zero writes, but no usable error)."""
+    c, calls = _make_client()
+    result = _run(c.workflowy_etch(
+        _PARENT, [{"name": "valid first"}, {"name": "bad", field: unhashable}]
+    ))
+    assert result["success"] is False
+    assert calls == []
+    assert f"nodes[1].{field} must be one of" in result["errors"][0]
 
 
 def test_children_must_be_a_list():
