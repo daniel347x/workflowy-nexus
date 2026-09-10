@@ -3,125 +3,32 @@
   "baseline_commit": "06cd024",
   "consumer_idiom_sites": {
     "_get_nodes_export_cache_nodes(": {
-      "src/workflowy_mcp/markdown_generate_pipeline.py": [
-        509
-      ],
-      "src/workflowy_mcp/server.py": [
-        2435,
-        2735,
-        3472,
-        3837,
-        3985,
-        4077,
-        4858,
-        5128,
-        5129,
-        6095,
-        7486,
-        7667,
-        11376,
-        15393,
-        16065,
-        16530,
-        17230,
-        17638,
-        18218,
-        18703,
-        19192,
-        19930,
-        20028,
-        21335,
-        21928
-      ],
-      "src/workflowy_mcp/weave_worker.py": [
-        253
-      ],
-      "src/workflowy_mcp/client/api_client_core.py": [
-        1917
-      ],
-      "src/workflowy_mcp/client/api_client_nexus.py": [
-        1559,
-        1573,
-        1594,
-        6954
-      ]
+      "src/workflowy_mcp/markdown_generate_pipeline.py": 1,
+      "src/workflowy_mcp/server.py": 25,
+      "src/workflowy_mcp/weave_worker.py": 1,
+      "src/workflowy_mcp/client/api_client_core.py": 1,
+      "src/workflowy_mcp/client/api_client_nexus.py": 4
     },
     "load_nodes_by_id_from_cache(": {
-      "src/workflowy_mcp/server.py": [
-        25193,
-        26195,
-        28030
-      ],
-      "src/workflowy_mcp/client/api_client_nexus.py": [
-        1561,
-        1664,
-        2349,
-        2450,
-        12293,
-        12359
-      ]
+      "src/workflowy_mcp/server.py": 3,
+      "src/workflowy_mcp/client/api_client_nexus.py": 6
     },
     "_publish_lineage_view(": {
-      "src/workflowy_mcp/server.py": [
-        9746
-      ],
-      "src/workflowy_mcp/client/api_client_core.py": [
-        498,
-        858,
-        2220,
-        2429
-      ]
+      "src/workflowy_mcp/server.py": 1,
+      "src/workflowy_mcp/client/api_client_core.py": 4
     },
     "export_nodes_impl(": {
-      "src/workflowy_mcp/client/api_client_core.py": [
-        1932,
-        2249
-      ],
-      "src/workflowy_mcp/client/api_client_etch.py": [
-        231,
-        1172,
-        1434
-      ],
-      "src/workflowy_mcp/client/api_client_nexus.py": [
-        1559,
-        10193,
-        10496,
-        11315,
-        12600,
-        12654,
-        13355,
-        13590,
-        13737,
-        13779,
-        13804,
-        13960,
-        13972
-      ]
+      "src/workflowy_mcp/client/api_client_core.py": 2,
+      "src/workflowy_mcp/client/api_client_etch.py": 3,
+      "src/workflowy_mcp/client/api_client_nexus.py": 13
     },
     "._nodes_export_cache": {
-      "src/workflowy_mcp/client/api_client_core.py": [
-        409,
-        659,
-        660
-      ],
-      "src/workflowy_mcp/client/api_client_etch.py": [
-        1223,
-        1232
-      ]
+      "src/workflowy_mcp/client/api_client_core.py": 3,
+      "src/workflowy_mcp/client/api_client_etch.py": 2
     },
     "publish_local_cache_view(": {
-      "src/workflowy_mcp/client/api_client_core.py": [
-        665,
-        2005,
-        2063,
-        2279,
-        2315,
-        2363,
-        2389
-      ],
-      "src/workflowy_mcp/coherence/operation_cache.py": [
-        345
-      ]
+      "src/workflowy_mcp/client/api_client_core.py": 7,
+      "src/workflowy_mcp/coherence/operation_cache.py": 1
     }
   },
   "deleted_consumers_absent": {

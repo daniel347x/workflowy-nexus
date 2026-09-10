@@ -65,16 +65,24 @@ SURVIVING_CONSUMERS = [
 def _build_inventory() -> dict:
     files = [p for p in SRC.rglob("*.py") if p.is_file()]
     files.extend(p for p in ROOT_MODULES if p.is_file())
-    idiom_hits: dict[str, dict[str, list[int]]] = {}
+    idiom_hits: dict[str, dict[str, int]] = {}
     symbol_presence: dict[str, list[str]] = {}
     for path in files:
         rel = str(path.relative_to(REPO)).replace("\\", "/")
         text = path.read_text(encoding="utf-8", errors="replace")
         lines = text.splitlines()
         for idiom in CONSUMER_IDIOMS:
-            for i, line in enumerate(lines, 1):
+            # COUNT per file, NOT line positions (was {idiom: {rel: [lineno, ...]}}).
+            # Same reasoning as the S03-B machine inventory: this artifact is a
+            # currency lock whose question is "did the consumer population change?",
+            # and a line-number list answers "where", so it churned on every
+            # unrelated edit that shifted a file. A per-file count still detects an
+            # added or removed idiom occurrence in that file -- the real signal --
+            # while ignoring pure repositioning.
+            for line in lines:
                 if idiom in line:
-                    idiom_hits.setdefault(idiom, {}).setdefault(rel, []).append(i)
+                    counts = idiom_hits.setdefault(idiom, {})
+                    counts[rel] = counts.get(rel, 0) + 1
         for sym in DELETED_CONSUMERS + SURVIVING_CONSUMERS:
             if sym in text:
                 symbol_presence.setdefault(sym, []).append(rel)

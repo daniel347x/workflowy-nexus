@@ -1342,9 +1342,21 @@ def _build_machine_inventory() -> dict:
                 func.attr if isinstance(func, _ast.Attribute) else ""
             )
             if name == "_get_nodes_export_cache_nodes":
-                accessor_sites.append(f"{rel}:{node.lineno}::{fn_map.get(node.lineno, '<module>')}")
+                # LINE-NUMBER-FREE key (was f"{rel}:{node.lineno}::{fn}").
+                # This artifact is a CURRENCY lock: its question is "has the
+                # SET of callsites changed?", not "where are they?".  Keying on
+                # line numbers made it churn on ANY unrelated edit that shifted
+                # the file -- a 39-line insertion in server.py tripped it exactly
+                # like a real bypass would, which trains alarm fatigue and hides
+                # the signal.  The entry stays a LIST (not a set) so a second
+                # callsite inside the same function still appears as a repeated
+                # element: count sensitivity is preserved, position is not.
+                accessor_sites.append(f"{rel}::{fn_map.get(node.lineno, '<module>')}")
         for line, fn, form in collect_spawn_sites(rel, text):
-            spawn_sites.append(f"{rel}:{line}::{fn} [{form}]")
+            # LINE-NUMBER-FREE key (was f"{rel}:{line}::{fn} [{form}]"); same
+            # reasoning as accessor_sites above.  `line` is still consumed by
+            # collect_spawn_sites internally -- only the emitted key drops it.
+            spawn_sites.append(f"{rel}::{fn} [{form}]")
     return {
         "manifest": "S03-B machine inventory (§11) — boundary owners, H2 allowlist, consumer dispositions, accessor/spawn sites",
         "baseline_commit": "06cd024",
