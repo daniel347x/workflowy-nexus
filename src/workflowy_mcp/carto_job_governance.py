@@ -1058,7 +1058,7 @@ def validate_q3_lease(value: Mapping[str, Any]) -> dict[str, Any]:
 
 # @beacon[
 #   id=carto-governance@durable-writer,
-#   slice_labels=ra-carto-jobs,nexus-core-v1,carto-governance,core-v1-keep,
+#   slice_labels=ra-carto-jobs,nexus-core-v1,carto-governance,core-v1-keep,mci-epoch-paths,
 #   kind=ast,
 #   comment=THE one durable JSON writer: same-dir temp + flush + fsync + atomic replace with bounded Windows PermissionError retry, own-temp cleanup, never in-place. W2-extended in place with injectable DurableFileOps seams (the coherence fault harness's named fault points) and an opt-in best-effort parent-directory durability sync; all defaults preserve the historical two-argument contract byte-for-byte.,
 # ]

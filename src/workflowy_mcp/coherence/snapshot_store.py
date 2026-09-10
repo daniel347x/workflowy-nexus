@@ -89,6 +89,12 @@ def new_snapshot_candidate_path(snapshot_dir: str | os.PathLike[str]) -> str:
 
 
 @dataclass(frozen=True)
+# @beacon[
+#   id=auto-beacon@SnapshotEnvelope-d72n,
+#   role=SnapshotEnvelope,
+#   slice_labels=mci-epoch-snapshot,
+#   kind=ast,
+# ]
 class SnapshotEnvelope:
     """One parsed snapshot wrapper with explicit lineage metadata."""
 
@@ -126,7 +132,7 @@ def _fail(message: str, *, path: Any = None) -> None:
 
 # @beacon[
 #   id=coherence@snapshot-store,
-#   slice_labels=nexus--architecture,ra-workflowy-cache,carto-governance,core-v1-keep,
+#   slice_labels=nexus--architecture,ra-workflowy-cache,carto-governance,core-v1-keep,mci-epoch-snapshot,
 #   kind=ast,
 #   comment=S02 snapshot envelope authority: durable candidate writes, strict v1 lineage validation (legacy accepted bootstrap-only), manifest-base materialization with journal replay, GC protected-set computation, CARTO job lineage dictionaries.,
 # ]
@@ -326,6 +332,12 @@ def validate_snapshot_lineage(
 
 
 @dataclass(frozen=True)
+# @beacon[
+#   id=auto-beacon@CandidateSnapshotProof-8z2n,
+#   role=CandidateSnapshotProof,
+#   slice_labels=mci-epoch-snapshot,
+#   kind=ast,
+# ]
 class CandidateSnapshotProof:
     """A parsed candidate envelope plus its durable file-identity token.
 
@@ -354,7 +366,7 @@ def _stat_identity(target: Path) -> tuple[int, int, int, int]:
 
 # @beacon[
 #   id=coherence@snapshot-proof,
-#   slice_labels=nexus--architecture,ra-workflowy-cache,carto-governance,core-v1-keep,
+#   slice_labels=nexus--architecture,ra-workflowy-cache,carto-governance,core-v1-keep,mci-epoch-snapshot,
 #   kind=ast,
 #   comment=Stage2-16 candidate TOCTOU proof: full candidate-envelope reparse moved OUT of the coherence mutex (the 0.20 s under-mutex span); the mutex verifies only the immutable file identity (device/inode/size/mtime_ns) before lineage validation on the already-parsed envelope — publication is byte-identical to validation, with fail-closed mismatch/deletion detection and error precedence preserved by deferred re-raise.,
 # ]
@@ -394,6 +406,12 @@ def read_candidate_snapshot_proof(
     )
 
 
+# @beacon[
+#   id=auto-beacon@verify_candidate_snapshot_identity-2wlo,
+#   role=verify_candidate_snapshot_identity,
+#   slice_labels=mci-epoch-snapshot,
+#   kind=ast,
+# ]
 def verify_candidate_snapshot_identity(
     path: str | os.PathLike[str], proof: CandidateSnapshotProof
 ) -> None:
@@ -511,6 +529,12 @@ class MaterializedView:
     incorporated_through_seq: int
 
 
+# @beacon[
+#   id=auto-beacon@materialize_current_payload-eu0e,
+#   role=materialize_current_payload,
+#   slice_labels=mci-epoch-snapshot,
+#   kind=ast,
+# ]
 def materialize_current_payload(
     paths: CoherencePaths,
     manifest: CoherenceManifest,
@@ -612,6 +636,12 @@ def _is_terminal_job_status(status: Any) -> bool:
         }
 
 
+# @beacon[
+#   id=auto-beacon@collect_protected_snapshot_paths-40iu,
+#   role=collect_protected_snapshot_paths,
+#   slice_labels=mci-epoch-snapshot,
+#   kind=ast,
+# ]
 def collect_protected_snapshot_paths(
     jobs_root: str | os.PathLike[str],
 ) -> tuple[set[str], dict[str, Any]]:

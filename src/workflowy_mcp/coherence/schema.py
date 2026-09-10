@@ -470,7 +470,7 @@ class ExternalDirtState:
 
 # @beacon[
 #   id=coherence@schema-models,
-#   slice_labels=nexus--architecture,carto-governance,core-v1-keep,
+#   slice_labels=nexus--architecture,carto-governance,core-v1-keep,mci-epoch-schema,
 #   kind=ast,
 #   comment=S01 durable manifest authority model: account/epoch identity (with durable previous_epoch_id for post-cut lineage), base incorporation watermark, journal floor/head, coherence mode, nested hard dirty barrier; strict v1 validation with every lineage invariant fail-closed. S05 Remediation Chain 4 (Item C): the additive-optional covered_barrier_required_lease_ids field is the DURABLE exact-token coverage receipt — written only by a full-refresh publication's manifest CAS (naming the persisted cut's barrier_required lease ids), preserved by every other epoch publisher, and the claim-turnover-resistant proof a later recovery advance consults before it may raise a new barrier for a covered token.,
 # ]
@@ -693,7 +693,7 @@ class CoherenceManifest:
 
 # @beacon[
 #   id=coherence@manifest-constructors,
-#   slice_labels=nexus--architecture,carto-governance,core-v1-keep,
+#   slice_labels=nexus--architecture,carto-governance,core-v1-keep,mci-epoch-schema,
 #   kind=ast,
 #   comment=S01 manifest constructors and CAS-guarded IO: bootstrap factory, validated pure updater, strict read, compare-and-swap write, O_EXCL first-writer initialization.,
 # ]
@@ -965,7 +965,7 @@ def _account_from_paths(paths: CoherencePaths) -> str:
 
 # @beacon[
 #   id=coherence@journal-models,
-#   slice_labels=nexus--architecture,carto-governance,core-v1-keep,
+#   slice_labels=nexus--architecture,carto-governance,core-v1-keep,mci-journal-effects,
 #   kind=ast,
 #   comment=S01 journal envelope models: JournalProducer (secret-free ownership/governance provenance), bounded VerificationEvidence (diagnostic, never reducer authority), immutable JournalTransaction with construction-time JSON-safety.,
 # ]
@@ -1346,6 +1346,12 @@ def _validate_lease_id_tuple(
 
 
 @dataclass(frozen=True)
+# @beacon[
+#   id=auto-beacon@RefreshCutToken-sxy0,
+#   role=RefreshCutToken,
+#   slice_labels=mci-epoch-schema,
+#   kind=ast,
+# ]
 class RefreshCutToken:
     """The refresh cut (S02 §5.2, S05 §10.1 v2): the shared-state generations
     captured atomically at refresh INITIATION, before the settle delay and
@@ -1461,7 +1467,7 @@ class RefreshCutToken:
 
 # @beacon[
 #   id=coherence@refresh-claim-models,
-#   slice_labels=nexus--architecture,carto-governance,ra-workflowy-cache,core-v1-keep,
+#   slice_labels=nexus--architecture,carto-governance,ra-workflowy-cache,core-v1-keep,mci-epoch-schema,
 #   kind=ast,
 #   comment=S02 refresh cut token + refresh-publication claim models: exact-token ownership, PID/create-time lifecycle authority, no cooldown, dead-owner recoverable via target-epoch identity; compat_patch never dedupes with a full refresh.,
 # ]

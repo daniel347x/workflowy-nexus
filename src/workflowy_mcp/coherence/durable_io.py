@@ -27,7 +27,7 @@ __all__ = ["DurableFileOps", "atomic_write_json_durable", "read_json_artifact"]
 
 # @beacon[
 #   id=coherence@durable-io,
-#   slice_labels=nexus--architecture,carto-governance,core-v1-keep,
+#   slice_labels=nexus--architecture,carto-governance,core-v1-keep,mci-epoch-paths,
 #   kind=ast,
 #   comment=S01 coherence durable-publication facade: thin JournalPublicationError-typed wrapper over the ONE audited durable writer (carto_job_governance.atomic_write_json, W2-extended), parent-dir sync enabled; DurableFileOps re-exported as the fault-harness injection surface.,
 # ]

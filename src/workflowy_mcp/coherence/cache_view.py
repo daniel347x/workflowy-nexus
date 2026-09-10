@@ -34,7 +34,7 @@ from .errors import CacheViewError
 
 # @beacon[
 #   id=coherence@cache-view,
-#   slice_labels=nexus--architecture,ra-workflowy-cache,core-v1-keep,
+#   slice_labels=nexus--architecture,ra-workflowy-cache,core-v1-keep,mci-cache-codec,
 #   kind=ast,
 #   comment=S01 Axiom-5 immutable CacheView + COW publisher: deep-owned nodes_export/nodes_by_id sharing identity within one view, one-ID-index build with duplicate/missing-ID failure, atomic swap under the process-local publisher mutex, stale CAS rejection. CF-A01 (Waypoint A Stage2-15): opt-in TEST-MODE deep-freeze — under WORKFLOWY_MCP_TEST_DEEP_FREEZE=1 (or set_test_deep_freeze(True)), __post_init__ recursively wraps the payload in read-only dict/list subclasses so any cross-function alias mutation raises TypeError at the mutation site; deepcopy/copy yield plain mutable containers so COW flows are unaffected, aliasing between nodes_export and nodes_by_id is preserved via a shared memo, and production (flag off) stays plain JSON-shaped and unwrapped.,
 # ]

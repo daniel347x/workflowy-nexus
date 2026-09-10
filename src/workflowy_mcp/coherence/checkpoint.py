@@ -115,6 +115,12 @@ class CheckpointResult:
     warnings: tuple[str, ...] = ()
 
 
+# @beacon[
+#   id=auto-beacon@checkpoint_is_due-8zdq,
+#   role=checkpoint_is_due,
+#   slice_labels=mci-epoch-compaction,
+#   kind=ast,
+# ]
 def checkpoint_is_due(stats: JournalTailStats, config: Any) -> bool:
     """§9.3: due when the record COUNT or the journal BYTES threshold trips."""
 
@@ -261,7 +267,7 @@ async def _terminalize_checkpoint_quiet(
 
 # @beacon[
 #   id=coherence@checkpoint-rotation,
-#   slice_labels=nexus--architecture,ra-coherence,ra-coherence-journal,carto-governance,core-v1-keep,
+#   slice_labels=nexus--architecture,ra-coherence,ra-coherence-journal,carto-governance,core-v1-keep,mci-epoch-compaction,
 #   kind=ast,
 #   comment=S04 checkpoint-and-rotate compaction: count/byte trigger; ONE publication-claim lifecycle (checkpoint/checkpoint dedupe by captured-head coverage, defer-not-queue on other publishers); due state revalidated AFTER claim acquisition before materialization (no empty checkpoints — Remediation Chain 1 item 3); basis capture under the mutex, private replay outside it, bounded head catch-up, epoch-identity revalidation, sole publish_epoch authority with publication-time dirt carry-forward (A3); post-publish journal retirement; expected races defer, never hard-dirty; no Workflowy I/O.,
 # ]
@@ -606,7 +612,7 @@ async def _scheduled_checkpoint(
 
 # @beacon[
 #   id=coherence@checkpoint-trigger,
-#   slice_labels=nexus--architecture,ra-coherence,ra-coherence-journal,carto-governance,core-v1-keep,
+#   slice_labels=nexus--architecture,ra-coherence,ra-coherence-journal,carto-governance,core-v1-keep,mci-epoch-compaction,
 #   kind=ast,
 #   comment=S04 §9.3 process-local one-flight checkpoint trigger: due evaluation runs OUTSIDE every filesystem mutex after a successful seal, but the manifest observation AND the record file facts are captured under ONE coherence-mutex hold (Remediation Chain 1 item 2 — the manifest→record-stat TOCTOU that could fail a durably sealed mutation is closed); the mutating caller never waits for compaction and scheduling failure never propagates out of the sealer.,
 # ]

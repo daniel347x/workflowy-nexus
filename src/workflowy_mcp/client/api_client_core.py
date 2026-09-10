@@ -821,7 +821,7 @@ class WorkFlowyClientCore:
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientCore._load_nodes_export_cache_from_disk-qd8q,
     #   role=WorkFlowyClientCore._load_nodes_export_cache_from_disk,
-    #   slice_labels=ra-workflowy-cache,
+    #   slice_labels=ra-workflowy-cache,mci-epoch-seams,
     #   kind=ast,
     # ]
     def _load_nodes_export_cache_from_disk(self) -> bool:
@@ -900,6 +900,12 @@ class WorkFlowyClientCore:
         except Exception as exc:  # noqa: BLE001 - best-effort, never raised
             self._log_debug(f"_gc_nodes_export_snapshots failed: {exc}")
 
+    # @beacon[
+    #   id=auto-beacon@WorkFlowyClientCore._gc_nodes_export_snapshots_diagnostic-0akl,
+    #   role=WorkFlowyClientCore._gc_nodes_export_snapshots_diagnostic,
+    #   slice_labels=mci-epoch-seams,
+    #   kind=ast,
+    # ]
     def _gc_nodes_export_snapshots_diagnostic(
         self,
         max_keep: int = 3,
@@ -2178,7 +2184,7 @@ class WorkFlowyClientCore:
     # @beacon[
     #   id=carto-rev-mat@patch_nodes_export_snapshot_on_disk,
     #   role=⚡ patch_nodes_export_snapshot_on_disk(self, patches),
-    #   slice_labels=ra-workflowy-cache,nexus--broker,f9-f12-handlers,carto-rev-markdown-materialize,core-v1-keep,
+    #   slice_labels=ra-workflowy-cache,nexus--broker,f9-f12-handlers,carto-rev-markdown-materialize,core-v1-keep,mci-epoch-seams,
     #   kind=ast,
     #   comment=TRANSITIONAL mini epoch publication for narrow name/note patches (S02 §12). Acquires the same epoch-publication claim as a full refresh (compat_patch kind, never deduped), materializes the active manifest base PLUS journal through the captured head, applies validated patches all-or-none through the S01 effect reducer, and publishes the result as epoch E+1 — clearing NO barrier or external-dirt generations. Fail-closed: any failure returns a structured refresh_required result so the transition terminal-refresh healer repairs lineage. S16 retires it once these updates become ordinary journaled effects.,
     # ]
@@ -2401,7 +2407,7 @@ class WorkFlowyClientCore:
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientCore.refresh_nodes_export_cache-kejn,
     #   role=WorkFlowyClientCore.refresh_nodes_export_cache,
-    #   slice_labels=ra-workflowy-cache,
+    #   slice_labels=ra-workflowy-cache,mci-epoch-seams,
     #   kind=ast,
     # ]
     async def refresh_nodes_export_cache(

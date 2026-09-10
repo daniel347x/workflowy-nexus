@@ -1081,7 +1081,7 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
 
 # @beacon[
 #   id=coherence@fetch-nodes-export-uncached,
-#   slice_labels=ra-workflowy-cache,carto-governance,f9-f12-handlers,core-v1-keep,
+#   slice_labels=ra-workflowy-cache,carto-governance,f9-f12-handlers,core-v1-keep,mci-epoch-seams,
 #   kind=ast,
 #   comment=S02 H3(a) single fetch path: the ONLY production code that issues/retries/validates an explicit /nodes-export network fetch; returns the RAW wire payload — no cache assignment, no dirty-ID clearing, no legacy snapshot write, no dewhitening (the coherence authority canonicalizes exactly once through FULL_EXPORT_REPLACE).,
 # ]

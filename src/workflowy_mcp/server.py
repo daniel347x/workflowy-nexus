@@ -9768,6 +9768,12 @@ def _select_manifest_linked_snapshot(client, *, freshness_disposition: str) -> d
     }
 
 
+# @beacon[
+#   id=auto-beacon@_carto_select_snapshot-6qt2,
+#   role=_carto_select_snapshot,
+#   slice_labels=mci-epoch-seams,
+#   kind=ast,
+# ]
 async def _carto_select_snapshot(
     *,
     reason: str,

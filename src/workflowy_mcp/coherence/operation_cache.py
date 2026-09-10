@@ -282,7 +282,7 @@ async def rebase_during_admission(
 
 # @beacon[
 #   id=coherence@operation-boundary,
-#   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,
+#   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,mci-cache-boundary,
 #   kind=ast,
 #   comment=S03 operation-boundary authority (§7): one adoption per cache-backed operation via a ContextVar snapshot; nested reuse; cancellation-safe set/reset; create_isolated_context_task clears the snapshot for NEW-operation spawns (asyncio.create_task copies context by default); publish_local_cache_view COW bridge with task-scoped read-your-writes overlay (§6.3/W1). S05 §12.4 admission-phase seams (establish_admission_snapshot / rebase_during_admission) are fenced to the mutation-lease revalidated orchestrator.,
 # ]

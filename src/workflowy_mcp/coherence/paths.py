@@ -44,7 +44,7 @@ _REFRESH_PUBLICATION_NAME = "refresh_publication.json"
 
 # @beacon[
 #   id=coherence@paths,
-#   slice_labels=nexus--architecture,carto-governance,core-v1-keep,
+#   slice_labels=nexus--architecture,carto-governance,core-v1-keep,mci-epoch-paths,
 #   kind=ast,
 #   comment=S01 account-scoped coherence path authority: validated 32-hex account scope, containment-checked layout beneath <jobs_root>/.coherence/<account>/, zero directory creation in pure path computation.,
 # ]
@@ -200,7 +200,7 @@ from .errors import CoherenceLockError  # noqa: E402
 
 # @beacon[
 #   id=coherence@lock-facades,
-#   slice_labels=nexus--architecture,carto-governance,core-v1-keep,
+#   slice_labels=nexus--architecture,carto-governance,core-v1-keep,mci-epoch-paths,
 #   kind=ast,
 #   comment=S01 sync/async cross-process coherence mutex facades over the audited os_lock authority; busy-vs-broken taxonomy preserved through CoherenceLockError; fixed lock order documented (coherence mutex -> CacheView publisher mutex; no network I/O under a filesystem mutex).,
 # ]
@@ -250,6 +250,12 @@ def coherence_lock(
 
 
 @asynccontextmanager
+# @beacon[
+#   id=auto-beacon@coherence_lock_async-ospw,
+#   role=coherence_lock_async,
+#   slice_labels=mci-epoch-paths,
+#   kind=ast,
+# ]
 async def coherence_lock_async(
     paths: CoherencePaths,
     *,

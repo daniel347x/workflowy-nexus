@@ -114,7 +114,7 @@ def _cleared_external_dirt(state: ExternalDirtState) -> ExternalDirtState:
 
 # @beacon[
 #   id=coherence@epoch-publisher,
-#   slice_labels=nexus--architecture,carto-governance,ra-workflowy-cache,core-v1-keep,
+#   slice_labels=nexus--architecture,carto-governance,ra-workflowy-cache,core-v1-keep,mci-epoch-authority,
 #   kind=ast,
 #   comment=S02 single epoch-publication authority: exact-claim-token + basis-epoch validation, pre-crossing orphan recovery, contiguous-range proof, barrier/external-dirt exact-generation clearing, durable manifest CAS; the sole writer of epoch identity and base lineage. S05 Remediation Chain 4 (Item C): a full-refresh publication also binds the DURABLE exact-token coverage receipt — the manifest CAS names the persisted cut's barrier_required lease ids (covered_barrier_required_lease_ids), so coverage proof survives refresh-claim turnover and any post-publication token-clearing interruption (cancellation, admission-lock timeout, wholesale raise, or process death); failed-before-publication refreshes, checkpoint, and compat patch write/clear nothing and preserve the receipt. Waypoint A Stage2-16: the full candidate-envelope reparse runs OUTSIDE the coherence mutex (the measured 0.20 s span at ~27 MB); the mutex verifies only the immutable candidate file identity (device/inode/size/mtime_ns TOCTOU proof) before pure in-memory lineage validation — span reduced without weakening validation; error precedence preserved by deferred re-raise at the in-lock site.,
 # ]
