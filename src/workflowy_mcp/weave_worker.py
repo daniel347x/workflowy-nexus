@@ -287,7 +287,7 @@ def _resolve_carto_file_relpath_for_progress(client, file_uuid: str) -> str | No
 # @beacon[
 #   id=worker@main,
 #   role=main,
-#   slice_labels=nexus-core-v1,
+#   slice_labels=nexus-core-v1,mci-lease-seams,
 #   kind=ast,
 # ]
 async def main():

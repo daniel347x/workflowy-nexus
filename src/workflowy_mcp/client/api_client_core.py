@@ -2477,7 +2477,7 @@ class WorkFlowyClientCore:
     # @beacon[
     #   id=core-crud@create_node,
     #   role=WorkFlowyClientCore.create_node,
-    #   slice_labels=nexus-core-v1,ra-workflowy-cache,
+    #   slice_labels=nexus-core-v1,ra-workflowy-cache,mci-lease-seams,
     #   kind=ast,
     # ]
     async def create_node(

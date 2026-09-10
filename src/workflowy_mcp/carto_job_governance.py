@@ -1741,7 +1741,7 @@ def _legacy_job_age(job: Mapping[str, Any], now_epoch: float) -> float | None:
 
 # @beacon[
 #   id=carto-governance@shared-sweep,
-#   slice_labels=ra-carto-jobs,nexus-core-v1,f9-f12-handlers,core-v1-keep,
+#   slice_labels=ra-carto-jobs,nexus-core-v1,f9-f12-handlers,core-v1-keep,mci-lease-carto,
 #   kind=ast,
 #   comment=Single locked sweep implementation for all future admission/watcher/startup triggers: claims, Q3 leases, tombstones, spawn grace, terminal preservation, claimless fallback, and deny-by-default malformed-artifact preservation.,
 # ]
@@ -2546,7 +2546,7 @@ def acquire_q3_leases_locked(
 
 # @beacon[
 #   id=carto-governance@q3-async-acquire,
-#   slice_labels=carto-governance,ra-carto-jobs,nexus-core-v1,f9-f12-handlers,core-v1-keep,
+#   slice_labels=carto-governance,ra-carto-jobs,nexus-core-v1,f9-f12-handlers,core-v1-keep,mci-lease-carto,
 #   kind=ast,
 #   comment=Async Q3 admission boundary: acquires admission.mutex with cancel-aware asyncio polling, then runs only the small synchronous locked lease transaction.,
 # ]
@@ -2973,7 +2973,7 @@ async def release_q3_leases_async(
 
 # @beacon[
 #   id=carto-governance@claim-finalize-recovery,
-#   slice_labels=carto-governance,ra-carto-jobs,nexus-core-v1,f9-f12-handlers,core-v1-keep,
+#   slice_labels=carto-governance,ra-carto-jobs,nexus-core-v1,f9-f12-handlers,core-v1-keep,mci-lease-carto,
 #   kind=ast,
 #   comment=Live-owner CARTO claim finalization authority with explicit released/already-absent/token-mismatch/blocked outcomes, async lock acquisition, tombstone-before-delete, bounded immediate retry, and persistent fail-closed cleanup supervision.,
 # ]
@@ -3400,6 +3400,12 @@ def _validated_continuation_parent(
     return parent if parent.get("root_uuid") == footprint.get("root_uuid") else None
 
 
+# @beacon[
+#   id=auto-beacon@admit_carto_job_locked-5te7,
+#   role=admit_carto_job_locked,
+#   slice_labels=mci-lease-carto,
+#   kind=ast,
+# ]
 def admit_carto_job_locked(
     *,
     job_file: str | os.PathLike[str],
@@ -3629,6 +3635,12 @@ def admit_carto_job_locked(
     }
 
 
+# @beacon[
+#   id=auto-beacon@admit_carto_job-2yqp,
+#   role=admit_carto_job,
+#   slice_labels=mci-lease-carto,
+#   kind=ast,
+# ]
 async def admit_carto_job(**kwargs: Any) -> dict[str, Any]:
     paths = governance_paths(kwargs.get("jobs_root"))
     mutex_wait = float(kwargs.pop("mutex_wait_seconds", DEFAULT_MUTEX_WAIT_SECONDS))
@@ -4573,7 +4585,7 @@ async def launch_carto_refresh_job(
 
 # @beacon[
 #   id=carto-governance@worker-claim-adoption,
-#   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,f9-f12-handlers,core-v1-keep,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,f9-f12-handlers,core-v1-keep,mci-lease-carto,
 #   kind=ast,
 #   comment=Detached-worker first-action claim adoption by job-id suffix plus claim-id verification, serialized against sweep/reap before client construction or cache bootstrap.,
 # ]
