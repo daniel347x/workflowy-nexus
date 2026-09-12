@@ -275,6 +275,22 @@ def test_search_registry_contract_and_exact_unpack(monkeypatch):
         validate_params(spec, dict(example["call"]["params"]))
 
 
+def test_top_level_tools_and_describe_disclose_node_as_file_without_extra_call():
+    tools = {tool.name: tool for tool in asyncio.run(server.mcp.list_tools())}
+    for family in ("node", "anchor"):
+        text = tools[family].description
+        assert "Anchor Point" in text
+        assert "offset" in text and "limit" in text and "with_line_numbers" in text
+        assert "grep" in text and "node.edit" in text
+    assert "search —" in tools["node"].description
+    registry = server.build_node_registry()
+    read = registry.describe_full("read")
+    search = registry.describe_full("search")
+    assert {"offset", "limit", "with_line_numbers"} <= read["params_schema"]["properties"].keys()
+    assert {"query", "is_regex", "case_sensitive", "context_lines", "max_matches"} <= search["params_schema"]["properties"].keys()
+    assert "line windows" in registry.describe_index()["summary"]
+
+
 def test_empty_and_trailing_terminator_line_authority():
     assert split_note_lines("") == []
     assert split_note_lines("a\n") == ["a"]

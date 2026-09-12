@@ -24673,7 +24673,13 @@ def build_node_registry() -> OperationRegistry:
 
     registry = OperationRegistry(
         "node",
-        "Ordinary Workflowy node and document lifecycle operations.",
+        (
+            "Ordinary Workflowy node and document lifecycle operations. A node or Anchor "
+            "Point note can be a full Markdown document: use read(offset, limit, "
+            "with_line_numbers=true) for file-like line windows and search for "
+            "literal/regex grep with numbered hits and context. Read live note text "
+            "before node.edit; GLIMPSE/Dock renders are views, not exact edit sources."
+        ),
         handle_grammar=(
             "node_handle = exact UUID | unique UUID prefix | [ap:CORE]; "
             "parent_handle = node_handle used as a destination (special move keys and "
@@ -27750,7 +27756,12 @@ def build_anchor_registry() -> OperationRegistry:
 
     registry = OperationRegistry(
         "anchor",
-        "Anchor Dock containers and Anchor Point capture/citation operations.",
+        (
+            "Anchor Dock containers and Anchor Point capture/citation operations. "
+            "Anchor Points are ordinary Workflowy nodes: use node.read for exact "
+            "notes or numbered line windows (offset/limit/with_line_numbers), "
+            "node.search for line-numbered grep, and node.edit for note edits."
+        ),
         handle_grammar=(
             "dock_handle/node_handle/parent_handle = exact UUID | unique UUID prefix | "
             "[ap:CORE]; AP-ID resolution is exact whole-core and source symbols are not accepted"
