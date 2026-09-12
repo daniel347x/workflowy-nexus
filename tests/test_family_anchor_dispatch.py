@@ -137,7 +137,7 @@ def test_anchor_registry_metadata_aliases_domain_codes_and_registration():
     assert [spec.verb for spec in registry.operations()] == [
         "dock.list", "dock.create", "dock.update", "dock.promote",
         "dock.demote", "dock.peek", "dock.render", "point.capture",
-        "point.assign_id", "point.remove_id", "point.resolve",
+        "point.extract", "point.assign_id", "point.remove_id", "point.resolve",
     ]
     assert registry.resolve("dock.create").param_aliases == {"parent_uuid": "parent_handle"}
     assert registry.resolve("dock.update").param_aliases == {"node_id": "dock_handle"}

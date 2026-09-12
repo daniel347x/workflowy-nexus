@@ -27610,6 +27610,146 @@ async def _anchor_point_capture_impl(
 
 
 # @beacon[
+#   id=mcp-api@anchor-point-extract,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   kind=ast,
+#   comment=MOVE-only single/batch note-range extraction. ONE live source snapshot and the shared note_lines planner; captures run in document order through _anchor_point_capture_impl, EVERY success/root-id acknowledgement is checked before ONE whole-note _node_edit_core call with the original snapshot injected. No direct cache edits or parallel mutation transport. Failure ledger distinguishes source-not-written from an uncertain update outcome and preserves typed coherence refusals.
+# ]
+async def _anchor_point_extract_impl(
+    node_handle: str, parent_handle: str, *,
+    start_line: int | None = None, end_line: int | None = None,
+    name: str | None = None, ranges: list[dict] | None = None,
+    ap_id: str | None = "auto", tags: list[str] | str | None = None,
+    target_tab: str | None = None,
+) -> dict[str, Any]:
+    """Compose existing capture/edit authorities, never a new write channel.
+
+    Range identities are 1-based inclusive against ONE fresh source note.
+    Capture verification is the capture authority's explicit success flag plus
+    one created root ID, not truthiness of a result dict. HTTP verification,
+    pacing, encoding, cache publication and AP-ID reservations stay downstream.
+    This is not a transaction: concurrent GUI edits are not CAS-protected.
+    """
+    from .note_lines import normalize_extract_ranges, plan_note_extraction
+
+    batch, normalized = normalize_extract_ranges(
+        start_line=start_line, end_line=end_line, name=name, ranges=ranges, ap_id=ap_id,
+    )
+    # This already uses the generic UUID/prefix/AP-ID resolver and ONE live GET.
+    current = await _node_read_impl(node_handle, as_raw_node=False)
+    source_id = str(current.id)
+    planned, replacement, counts = plan_note_extraction(
+        _note_wire_to_semantic(current.note or ""), normalized,
+    )
+    rows = [
+        {
+            "name": item["name"], "start_line": item["start_line"], "end_line": item["end_line"],
+            "line_count": item["line_count"], "char_count": item["char_count"],
+            "requested_ap_id": item["ap_id"], "uuid": None, "ap_id": None,
+            "status": "not_attempted",
+        }
+        for item in planned
+    ]
+    warnings: list[Any] = []
+    verified_ids: set[str] = set()
+
+    def failure(phase: str, cause: Any, *, exception: Exception | None = None) -> dict:
+        # A failed POST/readback is NOT proof that the POST didn't commit.
+        # Never tell an agent to blindly replay the original line deletion.
+        untouched = phase == "capture"
+        recovery = (
+            "The source note was not written by extraction. Inspect the destination "
+            "parent and the per-range ledger before retrying: captures may already "
+            "exist (including a failed capture whose transport outcome is unknown). "
+            "Keep them and re-read before removing source text with node.edit, or "
+            "complete unwanted new points. Do not blindly repeat the batch."
+            if untouched else
+            "All captures were acknowledged before the source update, but its outcome "
+            "is unknown (an update can commit before readback fails). Use node.read "
+            "on the source and inspect the created points before any retry or cleanup. "
+            "Never repeat the original line deletion without re-reading."
+        )
+        source = {
+            "uuid": source_id, "lines_before": counts["lines_before"],
+            "lines_after": counts["lines_before"] if untouched else None,
+            "deleted_line_count": 0 if untouched else None,
+            "note_state": "not_written_by_extract" if untouched else "unknown",
+            "planned_deleted_line_count": counts["deleted_line_count"],
+        }
+        ledger = {
+            "source": source, "parent_handle": parent_handle,
+            "extracted": rows if batch else rows[0], "warnings": warnings,
+            "partial_failure": {"phase": phase, "ranges": rows, "cause": cause, "recovery": recovery},
+        }
+        spec = ANCHOR_REGISTRY.resolve("point.extract")
+        # Reuse the ONE mapper: a mid-operation hard-barrier refusal retains
+        # its universal code/recovery metadata, with the partial ledger added.
+        mapped = _mcp_exception_mapper(spec, exception) if exception is not None else None
+        if mapped is not None:
+            mapped["error"].setdefault("extra", {})["extraction"] = ledger
+            return mapped
+        return make_error(
+            family="anchor", operation="anchor.point.extract",
+            code="partial_failure_source_unchanged" if untouched else "partial_failure_source_unknown",
+            message=recovery, extra=ledger, operation_spec=spec,
+        )
+
+    for item, row in zip(planned, rows):
+        try:
+            result = await _anchor_point_capture_impl(
+                parent_handle, content=item["content"], name=item["name"],
+                ap_id=item["ap_id"], tags=tags, target_tab=target_tab,
+            )
+        except Exception as exc:
+            row["status"] = "capture_outcome_unknown"
+            cause = {"exception_type": type(exc).__name__, "message": str(exc)}
+            if isinstance(exc, _AnchorOperationError):
+                cause.update(code=exc.code, extra=exc.extra)
+            row["capture_error"] = cause
+            return failure("capture", cause, exception=exc)
+        # Retain the capture authority's full result (including warnings/tags)
+        # even on failure; never launder success:false through a mutation ack.
+        row["capture_result"] = result
+        roots = result.get("root_node_ids") if isinstance(result, dict) else None
+        root_id = roots[0] if isinstance(roots, (list, tuple)) and len(roots) == 1 else None
+        if isinstance(result, dict):
+            row["ap_id"] = result.get("ap_id")
+            warnings.extend(_anchor_result_warnings(result))
+        if isinstance(root_id, str) and root_id.strip():
+            row["uuid"] = root_id
+        valid = (
+            isinstance(result, dict) and result.get("success") is True
+            and isinstance(root_id, str) and bool(root_id.strip())
+            and root_id != source_id and root_id not in verified_ids
+            and (result.get("uuid") is None or result.get("uuid") == root_id)
+        )
+        if not valid:
+            row["status"] = "capture_unverified"
+            return failure("capture", result)
+        row["status"] = "created_verified"
+        verified_ids.add(root_id)
+
+    # The sole deletion gate: EVERY capture above was acknowledged. Exact
+    # whole-note replacement through the existing core; no direct client/cache
+    # write and no second source-read path. The core owns all encoding/redaction.
+    try:
+        edited = await _node_edit_core(source_id, note=replacement, _current_node=current)
+        if not isinstance(edited, WorkFlowyNode) or str(edited.id) != source_id:
+            raise RuntimeError("Source edit did not return the expected node acknowledgement")
+    except Exception as exc:
+        return failure(
+            "source_update", {"exception_type": type(exc).__name__, "message": str(exc)},
+            exception=exc,
+        )
+    return {
+        "success": True, "operation": "anchor.point.extract", "changed": True,
+        "extracted": rows if batch else rows[0],
+        "source": {"uuid": source_id, **counts},
+        "partial_failure": None, "warnings": warnings,
+    }
+
+
+# @beacon[
 #   id=mcp-api@anchor-point-assign-id,
 #   role=⚡ _anchor_point_assign_id_impl(node_handle, ap_id),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
@@ -27749,10 +27889,10 @@ async def _anchor_point_resolve_impl(ap_id: str) -> dict:
 #   role=ƒ build_anchor_registry(),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
 #   kind=ast,
-#   comment=Assembly point for the eleven-operation public Anchor family. Re-fronts Anchor Dock/Point primitives, adds idempotent promote/demote and AP-ID removal, bounded peek/render presets, and collision-checked AP-ID allocation while the registry remains the sole dispatch/describe/schema/effects authority.
+#   comment=Assembly point for the public Anchor family. Re-fronts Dock/Point primitives, verified-before-delete range extraction, bounded peek/render presets, and collision-checked AP-ID allocation while the registry remains the sole dispatch/describe/schema/effects authority.
 # ]
 def build_anchor_registry() -> OperationRegistry:
-    """Build the eleven-operation public Anchor Dock / Anchor Point registry."""
+    """Build the public Anchor Dock / Anchor Point registry."""
 
     registry = OperationRegistry(
         "anchor",
@@ -27760,7 +27900,9 @@ def build_anchor_registry() -> OperationRegistry:
             "Anchor Dock containers and Anchor Point capture/citation operations. "
             "Anchor Points are ordinary Workflowy nodes: use node.read for exact "
             "notes or numbered line windows (offset/limit/with_line_numbers), "
-            "node.search for line-numbered grep, and node.edit for note edits."
+            "node.search for line-numbered grep, and node.edit for note edits. "
+            "Use point.extract to move one or several note-line ranges into new "
+            "citable points, with all captures acknowledged before source deletion."
         ),
         handle_grammar=(
             "dock_handle/node_handle/parent_handle = exact UUID | unique UUID prefix | "
@@ -27940,6 +28082,22 @@ def build_anchor_registry() -> OperationRegistry:
             warnings=_anchor_result_warnings(result),
         )
 
+    async def _extract(params: dict[str, Any]) -> dict:
+        from .mcp_api_registry import OperationValidationError
+
+        try:
+            return await _anchor_point_extract_impl(
+                params["node_handle"], params["parent_handle"],
+                start_line=params.get("start_line"), end_line=params.get("end_line"),
+                name=params.get("name"), ranges=params.get("ranges"),
+                ap_id=params.get("ap_id", "auto"), tags=params.get("tags"),
+                target_tab=params.get("target_tab"),
+            )
+        except OperationValidationError as exc:
+            return _error("point.extract", _AnchorOperationError(exc.code, exc.message))
+        except _AnchorOperationError as exc:
+            return _error("point.extract", exc)
+
     async def _assign(params: dict[str, Any]) -> dict:
         try:
             result = await _anchor_point_assign_id_impl(
@@ -28076,6 +28234,66 @@ def build_anchor_registry() -> OperationRegistry:
             related=("anchor.point.assign_id",), handler=_capture,
             param_aliases={"parent_uuid":"parent_handle"},
             domain_error_codes=("ap_id_collision","ap_id_allocation_exhausted"),
+        ),
+        OperationSpec(
+            family="anchor", verb="point.extract",
+            cache_backed=True,
+            summary=(
+                "MOVE one or multiple 1-based inclusive note-line ranges into new Anchor Points. "
+                "Use node.search/read to find lines; supply start_line/end_line/name or ranges. "
+                "All captures must be acknowledged before ONE source deletion; failures carry a "
+                "recovery ledger. Read live source before retrying uncertain updates."
+            ),
+            side_effects=("workflowy_mutation", "local_state_mutation"), async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {
+                    "node_handle": {**handle, "description": "SOURCE note: UUID, unique/bracketed UUID prefix, or [ap:CORE]. One live read; completed/suppressed nodes remain reachable."},
+                    "parent_handle": {**handle, "description": "DESTINATION parent for every new point; same guarded placement as point.capture."},
+                    "start_line": {"type": "integer", "minimum": 1, "description": "Single form: 1-based inclusive start, matching node.search/read displayed numbers (NOT read.offset)."},
+                    "end_line": {"type": "integer", "minimum": 1, "description": "Single form: 1-based inclusive end; must be >= start and within the live note."},
+                    "name": {"type": "string", "description": "Single form: new point's title; required. Use ap_id/tags for identity and slice tags."},
+                    "ranges": {
+                        "type": "array", "minItems": 1,
+                        "description": "Batch alternative; cannot mix with start_line/end_line/name. All ranges use the SAME live source snapshot. Non-overlapping; adjacent allowed; creates sorted in document order. One new point per range, no concatenation or append-to-existing.",
+                        "items": {"type": "object", "properties": {
+                            "start_line": {"type": "integer", "minimum": 1},
+                            "end_line": {"type": "integer", "minimum": 1},
+                            "name": {"type": "string"},
+                            "ap_id": {**string_null, "description": "Override the top-level AP policy; omitted inherits it."},
+                        }, "required": ["start_line", "end_line", "name"], "additionalProperties": False},
+                    },
+                    "ap_id": {**string_null, "default": "auto", "description": "Capture parity: auto (default) allocates an AP-ID, explicit [ap:CORE] requests it, null skips allocation. Batch items inherit unless overridden; collisions remain capture-owned."},
+                    "tags": {**tags, "description": "Passed unchanged to point.capture for every range. Inherits its current root-tag/postfix policy; extraction never rewrites tags itself."},
+                    "target_tab": string_null,
+                },
+                "required": ["node_handle", "parent_handle"], "additionalProperties": False,
+            },
+            returns={"description": (
+                "Success: {success, operation, changed, extracted, source, partial_failure:null, warnings}. "
+                "extracted is one row (single) or an array (batch): uuid/ap_id/name, inclusive bounds, "
+                "line_count/char_count, capture status and original capture_result. source reports "
+                "uuid/lines_before/lines_after/deleted_line_count. Range/shape/overlap/empty-text "
+                "preflight rejects before writes. Capture result must have success=true and ONE "
+                "nonblank ID in root_node_ids; any unverified capture vetoes the entire source deletion. "
+                "Capture failure: error.extra carries source-not-written and the full per-range "
+                "ledger/cause (including already-created IDs and not-attempted rows). Update failure: "
+                "source outcome UNKNOWN, not guaranteed unchanged; error.extra preserves every created "
+                "point and read-before-retry guidance. Typed coherence refusals retain the universal "
+                "code and put this ledger under error.extra.extraction. No rollback or automatic retry. "
+                "Lines use the shared CRLF/CR->LF + splitlines authority; deletion rejoins with LF, "
+                "no seam cleanup or added terminal newline. Counts describe that actual result. "
+                "Prompt live read -> extract is recommended: no CAS against concurrent GUI edits; "
+                "do not edit the source while extraction runs. Leading mapped-note metadata is not "
+                "protected from deliberate extraction; persist mapped Markdown via F12+3."
+            )},
+            examples=(
+                {"call": {"verb": "point.extract", "params": {"node_handle": "[ap:SOURCE]", "parent_handle": "[ap:DOCK]", "start_line": 120, "end_line": 180, "name": "Extracted section"}}},
+                {"call": {"verb": "point.extract", "params": {"node_handle": "[ap:SOURCE]", "parent_handle": "[ap:DOCK]", "ranges": [{"start_line": 120, "end_line": 180, "name": "Section A"}, {"start_line": 900, "end_line": 940, "name": "Section B"}], "tags": ["topic-x"]}}},
+            ),
+            related=("node.search", "node.read", "node.edit", "anchor.point.capture"),
+            handler=_extract,
+            domain_error_codes=("invalid_parameter_value", "line_range_out_of_bounds", "partial_failure_source_unchanged", "partial_failure_source_unknown"),
         ),
         OperationSpec(
             family="anchor", verb="point.assign_id",
@@ -30614,7 +30832,8 @@ _ANCHOR_TOOL_DESCRIPTION = (
     ANCHOR_REGISTRY.family_summary
     + "\n"
     + "\n".join(ANCHOR_REGISTRY.index_lines())
-    + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'."
+    + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'"
+    " -- required for nested payloads (point.capture nodes, point.extract ranges)."
 )
 _SLICE_GROUP_TOOL_DESCRIPTION = (
     SLICE_GROUP_REGISTRY.family_summary

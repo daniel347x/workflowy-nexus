@@ -469,6 +469,13 @@
       "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
       "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
     },
+    "mcp:anchor.point.extract": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'anchor' (dispatch_operation)",
+      "first_side_effect": "_anchor_point_capture_impl per range, then one _node_edit_core whole-note update after every capture is acknowledged; no new direct cache or HTTP writer",
+      "recheck": "synchronous composition; existing capture AP-ID identity-proof gate and per-write governor rechecks remain downstream; no independent job or new admission authority"
+    },
     "mcp:anchor.point.assign_id": {
       "class": "refuse_under_hard_dirt",
       "gate": "_mcp_mutation_admission (dispatch_operation hook)",

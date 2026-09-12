@@ -93,9 +93,76 @@ are display-only: do not paste them into `node.edit` replacement text.
 - `node.search` is line-level diagnostic grep, not a tree render.
   `lightning_rod.render_search` finds matching **nodes**;
   `slice_group.sift` searches within a projected **lens**.
-- `anchor.point.extract` (Node-as-a-File Part 3) is **not implemented yet**.
-  Its future range arithmetic must reuse the same line authority, and all
-  writes must delegate to the existing capture/edit coherence paths.
+- `anchor.point.extract` (Node-as-a-File Part 3) moves ranges into new points
+  through the existing capture/edit paths; see below.
+
+## Extract note ranges into new Anchor Points
+
+Call the `anchor` family, **after a live `node.read`/`node.search`**:
+
+```json
+{"verb":"point.extract","params":{"node_handle":"[ap:SOURCE]","parent_handle":"[ap:DEST]","start_line":120,"end_line":180,"name":"Standalone section"}}
+```
+
+This is **MOVE-only**: one new point receives lines 120–180 (61 lines), then
+those lines are removed from the source. Bounds are **1-based inclusive**,
+matching displayed numbers without translating to `read.offset`. AP-ID policy
+defaults to `auto`; explicit IDs or `null` (skip allocation), `tags`, and
+`target_tab` are delegated unchanged to `point.capture`. Inherits capture's
+existing placement and tag policy: currently leaf captures get plain tags;
+`--expand` is added only to captured roots that have children.
+
+Batch form creates **one point per range** under the same parent:
+
+```json
+{"verb":"point.extract","params":{"node_handle":"[ap:SOURCE]","parent_handle":"[ap:DEST]","ranges":[{"start_line":120,"end_line":180,"name":"Section A"},{"start_line":900,"end_line":940,"name":"Section B"}],"tags":["topic-x"]}}
+```
+
+Every range uses the **same single live source snapshot**. All range shapes,
+bounds, overlaps, and empty extracted text are checked before any capture.
+Ranges cannot overlap (adjacent is legal); creates run in ascending document
+order regardless of input order. Batch items inherit the top-level AP-ID
+policy unless overridden. No per-range parents/tags, concatenation into one
+point, append-to-existing, or mixed single/batch form.
+
+### Ordering, evidence, and recovery
+
+1. Resolve/read the source through the existing single-node read authority.
+2. Plan all ranges via the **same `note_lines.split_note_lines`** used by reads
+   and grep; no alternative line domain.
+3. Delegate every create to `_anchor_point_capture_impl`. Require its explicit
+   `success=true` plus one nonblank created root ID for **every** range.
+4. Only then call `_node_edit_core` **once**, injecting the original source
+   snapshot. Remove all ranges in one sorted splice; no blank-line cleanup.
+   Replacement text is LF-joined without adding a terminal newline; reported
+   `lines_after` is the actual logical line count after that join.
+
+Success returns an `extracted` row (single) or array (batch), source counts,
+and capture results/warnings. On a capture failure, **no source update runs**;
+`error.extra` retains all attempted/not-attempted rows, known created IDs,
+and the original capture result/error. A failed capture can itself have an
+uncertain transport outcome: inspect the parent before retrying, even if
+no ID was returned. Already-created content is never automatically rolled back.
+
+On a source-update failure, **the source outcome is unknown**, not necessarily
+unchanged: the API may have accepted the update before its readback failed.
+The ledger retains all created points and explicitly requires `node.read`
+before any retry or cleanup. Error codes distinguish
+`partial_failure_source_unchanged` (source note not written by extraction)
+from `partial_failure_source_unknown` (update attempted). A mid-operation
+coherence refusal retains its universal `coherence_barrier_active` envelope
+and adds the extraction ledger under `error.extra.extraction`.
+
+**Not a transaction or concurrent-edit CAS.** Extract promptly after a live
+read and do not edit the source while it runs. Existing capture/CRUD may
+perform tag writes, readbacks, or their own retries; the one-read/one-source-
+update promise describes this orchestrator, not total HTTP traffic. No new
+retry, rollback, claim, cache writer, manifest publisher, or transport path
+is introduced. All mutations inherit existing family admission, AP identity
+proofs, paced CRUD, and transition copy-on-write cache publication. Completion
+and suppression do not block explicit extraction. Leading mapped-note
+metadata is a deliberate sharp edge, as with `node.edit`; persist mapped
+Markdown changes with F12+3.
 
 ## SCRY includes the requested root's note
 

@@ -152,3 +152,89 @@ def search_note_documents(
     if truncated:
         sections.append(f"Truncated at max_matches={max_matches}; additional matching lines exist. Narrow the scope/query or raise max_matches (maximum 200).")
     return "\n\n".join(sections)
+
+
+# @beacon[
+#   id=note-lines@extract-ranges,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   kind=ast,
+#   comment=ONE closed extract-range normalizer: single form is a one-element batch, 1-based inclusive bounds, copied input rows, no per-item destination overrides. Shape/bounds/overlap errors precede all writes; capture retains ownership of name/AP-ID/tag semantics.
+# ]
+def normalize_extract_ranges(
+    *, start_line: int | None = None, end_line: int | None = None,
+    name: str | None = None, ranges: list[dict] | None = None,
+    ap_id: str | None = "auto",
+) -> tuple[bool, list[dict]]:
+    """Normalize single/batch syntax without reading notes or reserving IDs."""
+    batch = ranges is not None
+    if batch and any(value is not None for value in (start_line, end_line, name)):
+        raise OperationValidationError(
+            "invalid_parameter_combination", "ranges cannot be combined with start_line, end_line, or name",
+        )
+    if batch and (not isinstance(ranges, list) or not ranges):
+        raise OperationValidationError("invalid_parameter_combination", "ranges must be a non-empty array")
+    if ap_id is not None and not isinstance(ap_id, str):
+        raise OperationValidationError("invalid_parameter_type", "ap_id must be a string or null")
+    items = ranges if batch else [{"start_line": start_line, "end_line": end_line, "name": name}]
+    normalized = []
+    for index, item in enumerate(items):
+        label = f"ranges[{index}]"
+        if not isinstance(item, dict):
+            raise OperationValidationError("invalid_parameter_type", f"{label} must be an object")
+        unknown = sorted(set(item) - {"start_line", "end_line", "name", "ap_id"})
+        if unknown:
+            raise OperationValidationError("forbidden_parameter", f"{label}: unknown fields {unknown}")
+        start, end = item.get("start_line"), item.get("end_line")
+        validate_line_integer(start, f"{label}.start_line", 1)
+        validate_line_integer(end, f"{label}.end_line", 1)
+        if end < start:
+            raise OperationValidationError("line_range_out_of_bounds", f"{label}: end_line must be >= start_line")
+        title = item.get("name")
+        if not isinstance(title, str) or not title.strip():
+            raise OperationValidationError("invalid_parameter_type", f"{label}.name must be a non-blank string")
+        policy = item.get("ap_id", ap_id)
+        if policy is not None and not isinstance(policy, str):
+            raise OperationValidationError("invalid_parameter_type", f"{label}.ap_id must be a string or null")
+        normalized.append({"start_line": start, "end_line": end, "name": title.strip(), "ap_id": policy})
+    normalized.sort(key=lambda row: row["start_line"])
+    for previous, following in zip(normalized, normalized[1:]):
+        if following["start_line"] <= previous["end_line"]:
+            raise OperationValidationError("invalid_parameter_combination", "Extraction ranges must not overlap; adjacent ranges are allowed")
+    return batch, normalized
+
+
+# @beacon[
+#   id=note-lines@extract-plan,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   kind=ast,
+#   comment=Pure extraction plan from ONE semantic source snapshot through split_note_lines: validate ALL ranges before capture, compute one new point per range and one sorted deletion splice. No seam cleanup, alternate splitter, cache, or mutation. Report actual post-join logical line count, including terminal-empty-line normalization.
+# ]
+def plan_note_extraction(note: str, ranges: Sequence[dict]) -> tuple[list[dict], str, dict]:
+    """Return capture rows, replacement note, and source counts; zero I/O.
+
+    ``ranges`` is the sorted, non-overlapping output of normalize_extract_ranges.
+    Empty extracted text is refused; non-empty whitespace is preserved.
+    Deletion rejoins with LF as specified, without adding a final terminator.
+    """
+    lines = split_note_lines(note)
+    planned, retained = [], []
+    cursor = 0
+    for row in ranges:
+        start, end = row["start_line"], row["end_line"]
+        if end > len(lines):
+            raise OperationValidationError(
+                "line_range_out_of_bounds", f"Range {start}..{end} exceeds the live note's {len(lines)} lines",
+            )
+        content = "\n".join(lines[start - 1:end])
+        if not content:
+            raise OperationValidationError("line_range_out_of_bounds", f"Range {start}..{end} contains empty text")
+        planned.append({**row, "content": content, "line_count": end - start + 1, "char_count": len(content)})
+        retained.extend(lines[cursor:start - 1])
+        cursor = end
+    retained.extend(lines[cursor:])
+    replacement = "\n".join(retained)
+    return planned, replacement, {
+        "lines_before": len(lines),
+        "lines_after": len(split_note_lines(replacement)),
+        "deleted_line_count": sum(row["line_count"] for row in planned),
+    }
