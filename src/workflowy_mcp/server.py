@@ -15522,7 +15522,7 @@ _RENDER_SYMBOLS_AP_ID_ITEM_RE = re.compile(
 #   role=async _resolve_lightning_rod_symbol_items_from_cache(cache_by_id, symbols, resolved_roots, suppress_tags, favor, allow_anchor_points),
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus-path-resolution-logic,core-v1-keep,nexus--architecture,
 #   kind=ast,
-#   comment=Shared per-input symbol resolution core for Lightning Rod. Resolves every requested UUID/symbol exactly once, preserves the original input item beside its resolved UUID, applies root scoping and optional suppression filtering, and returns ordered per-item records plus the classic render_symbols buckets. AP-ID ITEMS (ap:APSYMB): an '[ap:CORE]' / 'ap:CORE' item (any case; a BARE core is NOT accepted -- grammar guard _RENDER_SYMBOLS_AP_ID_ITEM_RE) resolves via the shared resolve_uuid_or_anchor_point_handle BEFORE the UUID-shaped / symbol classification -- but ONLY when allow_anchor_points=True, which is passed ONLY by the render wrapper (_project_render_symbols_from_cache); the beacon-mutation modes call with the default False and are categorically unaffected (anchor points are ephemeral-read-only). Used by render_symbols and the beacon-mutation modes so mutation never re-resolves UUIDs or guesses which operation belongs to which resolved node.
+#   comment=Shared per-input symbol resolution core for Lightning Rod. Resolves every requested UUID/symbol exactly once, preserves the original input item beside its resolved UUID, applies root scoping and optional suppression filtering, and returns ordered per-item records plus the classic render_symbols buckets. AP-ID ITEMS (ap:APSYMB): an '[ap:CORE]' / 'ap:CORE' item (any case; a BARE core is NOT accepted -- grammar guard _RENDER_SYMBOLS_AP_ID_ITEM_RE) resolves via the shared resolve_uuid_or_anchor_point_handle BEFORE the UUID-shaped / symbol classification -- but ONLY when allow_anchor_points=True, which is passed ONLY by the render wrapper (_project_render_symbols_from_cache); the beacon-mutation modes call with the default False and are categorically unaffected (anchor points are ephemeral-read-only). Used by render_symbols and the beacon-mutation modes so mutation never re-resolves UUIDs or guesses which operation belongs to which resolved node. BRACKETED-UUID ITEMS (Dan, 2026): an item whose AP-ID-style brackets wrap a pure-hex >=8-char body ('[a2e552e3]' / '[full-uuid]') is unwrapped via the SAME pure normalizer the Layer-1 primitive consumes (unwrap_bracketed_uuid_handle) BEFORE the _uuid_shaped routing classification, so it ROUTES to the UUID leg instead of falling to the symbol leg; '[ap:CORE]' items (colon => non-hex) and bracketed non-hex cores ('[K7M2QF]') are never unwrapped and route exactly as before.
 # ]
 async def _resolve_lightning_rod_symbol_items_from_cache(
     *,
@@ -15556,10 +15556,21 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
     exactly as for any UUID item. The beacon-mutation modes call with the
     default False, so they are categorically unaffected (anchor points are
     created once and READ in bulk; batch mutation is meaningless for them).
+
+    BRACKETED-UUID ITEMS (Dan, 2026): an item whose AP-ID-style brackets wrap
+    a pure-hex UUID / first-segment prefix (``'[a2e552e3]'``) is unwrapped via
+    the SAME pure normalizer the Layer-1 primitive consumes
+    (:func:`unwrap_bracketed_uuid_handle`) BEFORE the ``_uuid_shaped`` routing
+    classification -- so the item ROUTES to the UUID leg (which would resolve
+    it anyway once reached; the classifier was the only gate that kept it out).
+    ``[ap:CORE]`` items (colon => non-hex, owned by the gated AP branch above)
+    and bracketed non-hex cores (``[K7M2QF]``) are never unwrapped and route
+    exactly as before.
     """
     from .client.api_client_nexus import (
         resolve_uuid_like_node_handle,
         resolve_uuid_or_anchor_point_handle,
+        unwrap_bracketed_uuid_handle,
     )
 
     client = get_client()
@@ -15589,7 +15600,15 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
 
     for item in _symbols:
         raw_candidate_ids: list[str] = []
-        looks_uuid = _uuid_shaped(item)
+        # BRACKETED-UUID ITEM LENIENCY (Dan, 2026): unwrap an AP-ID-style
+        # bracket wrapper around a pure-hex UUID / first-segment prefix via the
+        # SAME pure normalizer the Layer-1 primitive consumes, BEFORE the
+        # routing classification -- so '[a2e552e3]' ROUTES to the UUID leg
+        # instead of falling to the symbol leg. Pure pass-through for every
+        # other shape: '[ap:CORE]' (colon => non-hex) is untouched and the
+        # gated AP branch above still owns it; '[K7M2QF]' stays symbol-routed.
+        uuid_item = unwrap_bracketed_uuid_handle(item)
+        looks_uuid = _uuid_shaped(uuid_item)
         try_uuid_first = (_favor == "uuid")
 
         async def _try_symbol() -> list[str]:
@@ -15607,7 +15626,7 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
             return ids
 
         def _try_uuid() -> list[str]:
-            h = resolve_uuid_like_node_handle(item, cache_by_id)
+            h = resolve_uuid_like_node_handle(uuid_item, cache_by_id)
             if h.get("resolved_uuid"):
                 uid = str(h["resolved_uuid"])
                 _remember({"uuid": uid, "name": (cache_by_id.get(uid) or {}).get("name")})

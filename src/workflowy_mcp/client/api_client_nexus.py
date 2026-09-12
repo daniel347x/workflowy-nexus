@@ -1596,12 +1596,74 @@ def load_nodes_by_id_from_cache(source: Any) -> dict[str, dict[str, Any]]:
     }
 
 
+# Grammar for the bracketed-UUID handle leniency (Dan, 2026): the WHOLE
+# candidate must be '[...]'-wrapped and the interior must be pure hex with
+# optional hyphens, starting and ending on a hex char. Defined HERE, adjacent
+# to the Layer-1 resolver that consumes it, so handle grammar lives in one
+# physical location and cannot drift (the same rule the AP-ID syntax block
+# above follows for its domain).
+_BRACKETED_UUID_HANDLE_RE = re.compile(
+    r"^\[([0-9a-fA-F](?:[0-9a-fA-F-]*[0-9a-fA-F])?)\]$"
+)
+
+
+# @beacon[
+#   id=note-sessions@unwrap_bracketed_uuid_handle,
+#   slice_labels=nexus--note-sessions,nexus-path-resolution-logic,core-v1-keep,
+#   kind=ast,
+#   comment=BRACKETED-UUID HANDLE UNWRAPPER (Dan, 2026) -- the ONE pure edge normalizer for an AP-ID-style square-bracket wrapper around a UUID or its first-segment prefix ('[a2e552e3]' / '[a2e552e3-eb42-...]'), the form an agent produces when it conflates the two bracketed handle grammars. Unwraps ONLY when the whole (whitespace-stripped) candidate is [...] -wrapped AND the interior is pure hex (+ optional hyphens) with >= 8 normalized chars -- the full first segment, matching the prefix kernel's min_prefix_len floor -- so short bracketed hex cores (<8) and bracketed NON-hex AP cores ('[K7M2QF]') stay AP-ID-domain exclusive, and '[ap:CORE]' (colon => non-hex) is never touched. Returns any non-matching or non-string candidate VERBATIM (no str-coercion, no strip side effect): a pure pass-through for every other input shape. Consumed by exactly TWO originators -- the Layer-1 wrapper (resolve_uuid_like_node_handle, so EVERY funnel inherits: anchor dock verbs via _resolve_generic_node_handle / resolve_uuid_or_anchor_point_handle, Layer-3 resolve_node_handle, glimpse roots, scry, grace-resolve) and the render_symbols per-item ROUTER (_resolve_lightning_rod_symbol_items_from_cache, whose _uuid_shaped classification runs BEFORE Layer-1) -- so the bracket leniency is ONE grammar with no per-site drift.,
+# ]
+def unwrap_bracketed_uuid_handle(candidate: Any) -> Any:
+    """Strip one AP-ID-style ``[...]`` wrapper from around a UUID-like handle.
+
+    Agents occasionally wrap a UUID -- or its first-segment prefix -- in
+    square brackets (``'[a2e552e3]'``), conflating the ``[ap:CORE]`` handle
+    grammar with the UUID grammar. This is the ONE pure normalizer for that
+    leniency; see the beacon above for the two originators that consume it.
+
+    UNWRAP rule (deliberately narrow so NO handle is stolen from the AP-ID
+    domain): the whitespace-stripped candidate must be wholly ``[...]``-wrapped
+    AND the interior must be pure hex (optional hyphens, hex at both ends)
+    with >= 8 chars after hyphen removal (the full first segment -- parity
+    with :func:`_resolve_uuid_with_prefix_fallback`'s ``min_prefix_len``
+    floor, so anything shorter is useless to the UUID kernel anyway and
+    remains AP-domain exclusive). The interior is returned WITH its original
+    hyphens (a dashed full UUID then hits the Layer-1 exact-key check).
+
+    NEVER unwrapped (returned verbatim): ``[ap:CORE]`` / ``ap:CORE`` (the
+    colon is non-hex; the AP leg owns them), bracketed non-hex cores
+    (``[K7M2QF]`` -- already accepted by :func:`_normalize_ap_id_input`),
+    bracketed hex shorter than 8 normalized chars, interior whitespace, and
+    anything not wholly bracket-wrapped. Non-string candidates are returned
+    verbatim (no ``str()`` coercion), keeping this a pure pass-through.
+
+    Precedence note: on a pure-hex bracketed core that matches NO UUID (exact
+    or prefix), the UUID leg simply stays unresolved and
+    :func:`resolve_uuid_or_anchor_point_handle` falls through to the AP leg
+    exactly as documented -- so a genuine mnemonic AP core like
+    ``[A1B2C3D4]`` still resolves against a node named ``[ap:A1B2C3D4] ...``.
+    Pure / deterministic; no I/O.
+    """
+    if not isinstance(candidate, str):
+        return candidate
+    text = candidate.strip()
+    if not text.startswith("["):
+        return candidate
+    m = _BRACKETED_UUID_HANDLE_RE.match(text)
+    if not m:
+        return candidate
+    inner = m.group(1)
+    if len(inner.replace("-", "")) < 8:
+        return candidate
+    return inner
+
+
 # @beacon[
 #   id=note-sessions@resolve_uuid_like_node_handle,
 #   role=resolve_uuid_like_node_handle(supplied_uuid: str, nodes_by_id),
 #   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,f8-expand,
 #   kind=ast,
-#   comment=LAYER-1 UUID PRIMITIVE -- the single confluence point for ALL UUID-like node-handle resolution. Folds the EXACT-hit check and the shared prefix kernel (_resolve_uuid_with_prefix_fallback) into ONE pure function used by beacon_get_code_snippet / workflowy_scry / add_to_anchor / update_note_session / root_uuid GLIMPSE / the tag path. HYBRID CACHE LOAD (Commit 1.5, per Opus+GPT-5.5+Dan): nodes_by_id is OPTIONAL. If a caller already holds the cache map (because it needs it AFTER resolution -- ancestor walk, node classification, subtree projection), it PASSES the map and there is NO double read. If a caller only needs resolution (the tag path), it passes client= and nodes_by_id=None, and the primitive self-loads via the shared load_nodes_by_id_from_cache helper. EITHER WAY the primitive RETURNS the nodes_by_id it used, so a self-loading caller can reuse the exact same map downstream. Exactly one of {nodes_by_id, client} must be provided. Still does NOT render error strings (callers keep their own miss-policy: beacon SWALLOWS ambiguous into a generic not-found; anchors SURFACE _anchor_uuid_cache_miss_error; scry SURFACES on ambiguous, FALLS THROUGH on no-match). Tri-state return + nodes_by_id: {success:True, resolved_uuid, input_kind:'exact_uuid'|'uuid_prefix', nodes_by_id} on hit; {success:False, candidates, matched_prefix_len, truncated, input_kind:None, nodes_by_id} on ambiguous; {success:False, input_kind:None, nodes_by_id} on unresolved. key_prefix passes to the kernel (slice-group 'grp-' parity); the slice-group resolver stays OUT of this wrapper by design (matches the config map, not the nodes cache).,
+#   comment=LAYER-1 UUID PRIMITIVE -- the single confluence point for ALL UUID-like node-handle resolution. Folds the EXACT-hit check and the shared prefix kernel (_resolve_uuid_with_prefix_fallback) into ONE pure function used by beacon_get_code_snippet / workflowy_scry / add_to_anchor / update_note_session / root_uuid GLIMPSE / the tag path. HYBRID CACHE LOAD (Commit 1.5, per Opus+GPT-5.5+Dan): nodes_by_id is OPTIONAL. If a caller already holds the cache map (because it needs it AFTER resolution -- ancestor walk, node classification, subtree projection), it PASSES the map and there is NO double read. If a caller only needs resolution (the tag path), it passes client= and nodes_by_id=None, and the primitive self-loads via the shared load_nodes_by_id_from_cache helper. EITHER WAY the primitive RETURNS the nodes_by_id it used, so a self-loading caller can reuse the exact same map downstream. Exactly one of {nodes_by_id, client} must be provided. Still does NOT render error strings (callers keep their own miss-policy: beacon SWALLOWS ambiguous into a generic not-found; anchors SURFACE _anchor_uuid_cache_miss_error; scry SURFACES on ambiguous, FALLS THROUGH on no-match). Tri-state return + nodes_by_id: {success:True, resolved_uuid, input_kind:'exact_uuid'|'uuid_prefix', nodes_by_id} on hit; {success:False, candidates, matched_prefix_len, truncated, input_kind:None, nodes_by_id} on ambiguous; {success:False, input_kind:None, nodes_by_id} on unresolved. key_prefix passes to the kernel (slice-group 'grp-' parity); the slice-group resolver stays OUT of this wrapper by design (matches the config map, not the nodes cache). BRACKETED-UUID LENIENCY (Dan, 2026): the candidate passes through unwrap_bracketed_uuid_handle FIRST -- an AP-ID-style bracket wrapper around a pure-hex >=8-char body ('[a2e552e3]' / '[full-uuid]') is stripped ONCE here so EVERY funnel surface inherits the leniency with no per-site branching; '[ap:CORE]' and bracketed non-hex cores are never unwrapped and stay AP-leg territory.,
 # ]
 def resolve_uuid_like_node_handle(
     supplied_uuid: str,
@@ -1630,6 +1692,12 @@ def resolve_uuid_like_node_handle(
     It is an error to pass NEITHER (or BOTH) -- ``ValueError``.
 
     Decision order:
+      0. BRACKET UNWRAP -- an AP-ID-style ``[...]`` wrapper around a pure-hex
+         body of >= 8 normalized chars is removed FIRST
+         (:func:`unwrap_bracketed_uuid_handle`), so ``'[a2e552e3]'`` is
+         treated as the UUID prefix ``a2e552e3`` and ``'[<full-uuid>]'`` as
+         that exact UUID. ``[ap:CORE]`` and bracketed non-hex/short cores are
+         never unwrapped (AP-ID domain -- untouched here by design).
       1. EXACT hit -- ``supplied_uuid`` is a key of ``nodes_by_id`` verbatim
          (``input_kind='exact_uuid'``). Checked BEFORE prefix backtracking, so
          a full id sharing a first segment with a sibling is never re-read as
@@ -1662,6 +1730,20 @@ def resolve_uuid_like_node_handle(
         )
     if nodes_by_id is None:
         nodes_by_id = load_nodes_by_id_from_cache(client)
+
+    # BRACKETED-UUID LENIENCY (Dan, 2026): strip an AP-ID-style bracket
+    # wrapper around a pure-hex UUID / first-segment prefix ONCE, here at the
+    # Layer-1 confluence point, BEFORE both the exact-hit check and the prefix
+    # kernel -- so every surface (anchor dock verbs, scry, glimpse roots, the
+    # tag path, render_symbols, grace-resolve) inherits the leniency with no
+    # per-site branching. The grammar is hex-only with a >=8 normalized-char
+    # floor, so '[ap:CORE]' and bracketed non-hex/short AP cores are NEVER
+    # unwrapped and remain AP-leg territory; a pure-hex bracketed core that
+    # matches no UUID simply stays unresolved on this leg and falls through to
+    # the AP leg in resolve_uuid_or_anchor_point_handle, exactly per the
+    # documented precedence (UUID first; ambiguous STOPS; only fully-unresolved
+    # falls through). Pure pass-through for every other input shape.
+    supplied_uuid = unwrap_bracketed_uuid_handle(supplied_uuid)
 
     if supplied_uuid and nodes_by_id and supplied_uuid in nodes_by_id:
         return {

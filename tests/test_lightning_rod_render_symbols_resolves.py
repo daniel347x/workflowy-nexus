@@ -197,3 +197,34 @@ def test_render_symbols_focus_applied_report_with_unresolved_appends(monkeypatch
     assert "does_not_exist_fn" in md, res
     rep = res.get("resolution_report") or {}
     assert len(rep.get("unresolved") or []) == 1, res
+
+
+# ---------------------------------------------------------------------------
+# BRACKETED-UUID ITEM LENIENCY (Dan, 2026) -- the routing regression locks.
+# The shared classifier unwrap (unwrap_bracketed_uuid_handle, the SAME pure
+# normalizer Layer-1 consumes) must let an AP-ID-style bracketed UUID ROUTE
+# to the UUID leg instead of falling to the symbol leg; every non-UUID-hex
+# bracketed shape must route EXACTLY as before.
+# ---------------------------------------------------------------------------
+def test_bracketed_full_uuid_symbol_resolves(monkeypatch):
+    # '[_F]' -- the full UUID wrapped in AP-ID-style brackets -- unwraps to
+    # an exact UUID hit and renders foo. (The fixture ids share the bbbbbbbb
+    # first segment and differ only in the final char, so the full-UUID form
+    # is the unambiguous bracketed case here.)
+    res = _run(monkeypatch, symbols=[f"[{_F}]"], root_uuids=[_ROOT])
+    assert res["success"] is True, res
+    rep = res.get("resolution_report") or {}
+    assert rep.get("resolved_count") == 1, res
+    assert "foo" in res["preview_markdown"], res
+
+
+def test_bracketed_non_hex_item_still_symbol_routes(monkeypatch):
+    # '[K7M2QF]' is NOT bracketed hex => never unwrapped, and it does not
+    # match the render_symbols AP-ID grammar guard ('[ap:CORE]'/'ap:CORE'
+    # only) => it routes to the symbol leg exactly as before and lands in
+    # the unresolved bucket non-fatally.
+    res = _run(monkeypatch, symbols=["[K7M2QF]"], root_uuids=[_ROOT])
+    assert res["success"] is True, res
+    rep = res.get("resolution_report") or {}
+    assert rep.get("resolved_count") == 0, res
+    assert len(rep.get("unresolved") or []) == 1, res
