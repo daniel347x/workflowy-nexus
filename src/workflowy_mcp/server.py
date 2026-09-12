@@ -13719,13 +13719,16 @@ async def _tag_rename_legacy_impl(
 #   role=⚡ read_node(node_id: str, as_raw_node: bool, output_file),
 #   slice_labels=nexus-core-v1,core-v1-keep,nexus--mcp-api,nexus--note-sessions,
 #   kind=ast,
-#   comment=Single-node live read through the shared handle resolver and canonical note decoder. Optional output_file atomically writes ONLY the Markdown note string as strict UTF-8 (no name/advisory/render framing); the existing operation-boundary finalizer advises the acknowledgement, never the file. No cache or journal writes.
+#   comment=Single-node live read through the shared handle resolver and canonical note decoder. Optional offset/limit and with_line_numbers use the ONE semantic line-domain helper, never the cache note. Optional output_file atomically writes ONLY the exact Markdown note string as strict UTF-8 (no name/advisory/render framing); the existing operation-boundary finalizer advises the return, never the file. No cache or journal writes.
 # ]
 async def _node_read_impl(
     node_id: str,
     as_raw_node: bool = True,
     *,
     output_file: str | None = None,
+    offset: int | None = None,
+    limit: int | None = None,
+    with_line_numbers: bool = False,
 ) -> WorkFlowyNode | str | dict[str, Any]:
     """Read a single WorkFlowy node, optionally saving only its note to disk.
 
@@ -13749,15 +13752,41 @@ async def _node_read_impl(
             must exist. Atomically replaces an existing destination only after
             encoding and writing succeed; failures leave it untouched.
 
+        offset: Nonnegative count of note-body lines to skip (0-based).
+        limit: Positive maximum line count, or None to read through EOF.
+        with_line_numbers: Display 1-based, right-aligned note line numbers.
+            A window (offset > 0 or limit not None) omits the name banner.
+            Numbering alone keeps the banner outside the numbered note body.
+            Line mode normalizes terminators via split_note_lines; ordinary
+            reads and output_file keep their exact pre-existing byte contract.
+
     Returns:
         Raw document text, the structured node when as_raw_node=False, or a
         small file-write acknowledgement when output_file is supplied. System
         advisories remain on that acknowledgement through the existing dispatch
         finalizer; they are NEVER inserted into the exported note.
     """
-    if output_file is not None:
-        from .mcp_api_registry import OperationValidationError
+    from .mcp_api_registry import OperationValidationError
+    from .note_lines import format_note_lines, split_note_lines, validate_line_integer
 
+    # None is the internal omitted-offset sentinel (effective skip is zero).
+    # Keeping presence here gives the family and legacy front ONE validation
+    # authority, including explicit offset=0 with structured/file output.
+    line_requested = offset is not None or limit is not None or with_line_numbers
+    if offset is None:
+        offset = 0
+    validate_line_integer(offset, "offset", 0)
+    if limit is not None:
+        validate_line_integer(limit, "limit", 1)
+    if not isinstance(with_line_numbers, bool):
+        raise OperationValidationError("invalid_parameter_type", "with_line_numbers must be a boolean")
+    windowed = offset > 0 or limit is not None
+    if line_requested and (not as_raw_node or output_file is not None):
+        raise OperationValidationError(
+            "invalid_parameter_combination",
+            "Line options require as_raw_node=true and cannot be combined with output_file",
+        )
+    if output_file is not None:
         if not isinstance(output_file, str) or not output_file.strip():
             raise OperationValidationError(
                 "invalid_parameter_type", "output_file must be a non-blank path string"
@@ -13827,6 +13856,15 @@ async def _node_read_impl(
                     "bytes_written": len(payload),
                     "encoding": "utf-8",
                 }
+            if windowed or with_line_numbers:
+                lines = split_note_lines(note)
+                selected = lines[offset:] if limit is None else lines[offset:offset + limit]
+                note = (
+                    format_note_lines(selected, start_line=offset + 1)
+                    if with_line_numbers else "\n".join(selected)
+                )
+                if windowed:
+                    return note
             return f"[name: not editable] {name}\n\n{note}"
 
         return node
@@ -24372,9 +24410,13 @@ async def _node_etch_async_impl(
 # byte-for-byte compatible while the consolidated family registries call the
 # same internal primitives directly.
 async def read_node(
-    node_id: str, as_raw_node: bool = True, *, output_file: str | None = None
+    node_id: str, as_raw_node: bool = True, *, output_file: str | None = None,
+    offset: int | None = None, limit: int | None = None, with_line_numbers: bool = False,
 ) -> WorkFlowyNode | str | dict[str, Any]:
-    return await _node_read_impl(node_id, as_raw_node, output_file=output_file)
+    return await _node_read_impl(
+        node_id, as_raw_node, output_file=output_file,
+        offset=offset, limit=limit, with_line_numbers=with_line_numbers,
+    )
 
 
 async def edit_node(
@@ -24555,14 +24597,79 @@ def _result_warnings(result: Any) -> tuple[Any, ...]:
 
 
 # @beacon[
+#   id=mcp-api@node-search,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   kind=ast,
+#   comment=Node-as-a-file grep front: single-node search delegates to the existing ONE live read and decoder; subtree search consumes the operation-pinned canonical map and established ordered scope walker, never live publisher state or per-descendant GETs. Pure line matching/formatting lives in note_lines; standard family boundary/finalizer own adoption and advisory framing. No cache writes, transport fork, or renderer.
+# ]
+async def _node_search_impl(
+    query: str, *, node_handle: str | None = None, root_handle: str | None = None,
+    name_filter: str | None = None, is_regex: bool = False,
+    case_sensitive: bool = False, context_lines: int = 2, max_matches: int = 50,
+) -> str:
+    """Search note lines only, including the root and hidden historical nodes.
+
+    Literal/regex matching is line-local (not smart/Boolean). The match cap
+    applies globally to matched LINES, not occurrences or context rows.
+    """
+    from .mcp_api_registry import OperationValidationError
+    from .note_lines import (
+        compile_note_name_filter, compile_note_query, search_note_documents,
+        validate_line_integer,
+    )
+
+    if (node_handle is None) == (root_handle is None):
+        raise OperationValidationError(
+            "invalid_parameter_combination", "Supply exactly one of node_handle or root_handle",
+        )
+    if name_filter is not None and root_handle is None:
+        raise OperationValidationError(
+            "invalid_parameter_combination", "name_filter requires root_handle",
+        )
+    for name, value in (("node_handle", node_handle), ("root_handle", root_handle)):
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise OperationValidationError("invalid_parameter_type", f"{name} must be a non-blank string")
+    for name, value in (("is_regex", is_regex), ("case_sensitive", case_sensitive)):
+        if not isinstance(value, bool):
+            raise OperationValidationError("invalid_parameter_type", f"{name} must be a boolean")
+    validate_line_integer(context_lines, "context_lines", 0, 10)
+    validate_line_integer(max_matches, "max_matches", 1, 200)
+    matches = compile_note_query(query, is_regex=is_regex, case_sensitive=case_sensitive)
+    accepts_name = compile_note_name_filter(name_filter)
+
+    if node_handle is not None:
+        # Reuse live resolution/GET/rate-limiter/error handling verbatim.
+        node = await _node_read_impl(node_handle, as_raw_node=False)
+        documents = [(str(node.id), node.name or "", _note_wire_to_semantic(node.note or ""))]
+        source = "Source: live node note."
+    else:
+        from .coherence.operation_cache import current_operation_cache
+        from .tag_purge_policy import _walk_scope_ids
+
+        root_id = await _resolve_generic_node_handle(root_handle, label="node.search")
+        # Both resolution and traversal are pinned to the SAME operation.
+        # Cache notes are already semantic: NEVER decode this map again.
+        nodes = current_operation_cache().view.nodes_by_id
+        documents = (
+            (node_id, nodes[node_id].get("name") or "", nodes[node_id].get("note") or "")
+            for node_id in _walk_scope_ids(nodes, [root_id])
+            if accepts_name(nodes[node_id].get("name") or "")
+        )
+        source = "Source: pinned operation cache (root and all descendants, including completed/suppressed nodes and child Docks)."
+    return source + "\n\n" + search_note_documents(
+        documents, matches, context_lines=context_lines, max_matches=max_matches,
+    )
+
+
+# @beacon[
 #   id=mcp-api@build-node-registry,
 #   role=ƒ build_node_registry(),
 #   slice_labels=nexus--mcp-api,nexus--architecture,
 #   kind=ast,
-#   comment=Assembly point for the consolidated public Node family. Twelve thin handlers re-front the existing lifecycle primitives plus the AP-aware leading-emoji convenience mutations while the registry remains the sole authority for canonical verbs, role-named handles, transition aliases, schemas, effects, async metadata, and describe output.
+#   comment=Assembly point for the consolidated public Node family. Thin handlers re-front lifecycle primitives, node-as-a-file read/search, and AP-aware leading-emoji mutations while the registry remains the sole authority for canonical verbs, role-named handles, transition aliases, schemas, effects, async metadata, and describe output.
 # ]
 def build_node_registry() -> OperationRegistry:
-    """Build the twelve-operation public ``node`` family registry."""
+    """Build the public ``node`` family registry."""
 
     registry = OperationRegistry(
         "node",
@@ -24582,11 +24689,31 @@ def build_node_registry() -> OperationRegistry:
             return await _node_read_impl(
                 params["node_handle"], params.get("as_raw_node", True),
                 output_file=params.get("output_file"),
+                offset=params.get("offset"), limit=params.get("limit"),
+                with_line_numbers=params.get("with_line_numbers", False),
             )
         except OperationValidationError as exc:
             return make_error(
                 family="node", operation="node.read", code=exc.code,
                 message=exc.message, operation_spec=registry.resolve("read"),
+            )
+
+    async def _search(params: dict[str, Any]) -> Any:
+        from .mcp_api_registry import OperationValidationError
+
+        try:
+            return await _node_search_impl(
+                params["query"], node_handle=params.get("node_handle"),
+                root_handle=params.get("root_handle"), name_filter=params.get("name_filter"),
+                is_regex=params.get("is_regex", False),
+                case_sensitive=params.get("case_sensitive", False),
+                context_lines=params.get("context_lines", 2),
+                max_matches=params.get("max_matches", 50),
+            )
+        except OperationValidationError as exc:
+            return make_error(
+                family="node", operation="node.search", code=exc.code,
+                message=exc.message, operation_spec=registry.resolve("search"),
             )
 
     def _error(
@@ -24731,7 +24858,7 @@ def build_node_registry() -> OperationRegistry:
             family="node",
             verb="read",
             cache_backed=True,
-            summary="Read one Workflowy node as an exact document, or write only its Markdown note string to output_file as UTF-8 (no name or advisory framing).",
+            summary="Read one live Workflowy note: exact document by default, optional offset/limit window and with_line_numbers, or exact note-only UTF-8 output_file (no line options with file output).",
             side_effects=("pure_read", "artifact_write"),
             async_mode="never",
             params_schema={
@@ -24739,6 +24866,9 @@ def build_node_registry() -> OperationRegistry:
                 "properties": {
                     "node_handle": node_handle_property,
                     "as_raw_node": {"type": "boolean"},
+                    "offset": {"type": "integer", "minimum": 0, "default": 0, "description": "0-based count of semantic note lines to skip. Explicit offset or non-null limit requires as_raw_node=true and no output_file."},
+                    "limit": {"type": ["integer", "null"], "minimum": 1, "description": "Maximum note lines; omit/null for EOF. offset>0 or non-null limit omits the name banner."},
+                    "with_line_numbers": {"type": "boolean", "default": False, "description": "1-based, right-aligned N | text rows. Numbering alone retains the unnumbered name banner. Display only, not node.edit input."},
                     "output_file": {
                         "type": ["string", "null"],
                         "description": (
@@ -24759,6 +24889,8 @@ def build_node_registry() -> OperationRegistry:
             returns={
                 "description": (
                     "Raw document text by default; structured node when requested; "
+                    "windowed semantic note lines (CRLF/CR normalized, splitlines authority; "
+                    "empty/past-EOF returns empty text), optionally numbered; "
                     "file-write acknowledgement for output_file (success, node_id, "
                     "output_file, bytes_written, encoding). "
                     "ADVISORY FRAMING (system-state conditions): the top of the "
@@ -24774,11 +24906,54 @@ def build_node_registry() -> OperationRegistry:
             examples=(
                 {"call": {"verb": "read", "params": {"node_handle": "[ap:K7M2QF]"}}},
                 {"call": {"verb": "read", "params": {"node_handle": "[ap:K7M2QF]", "output_file": "specification.md"}}},
+                {"call": {"verb": "read", "params": {"node_handle": "[ap:K7M2QF]", "offset": 119, "limit": 61, "with_line_numbers": True}}},
             ),
-            related=("node.edit",),
+            related=("node.edit", "node.search"),
             handler=_read,
             param_aliases={"node_id": "node_handle"},
             aliases=("read.node",),
+            domain_error_codes=("invalid_parameter_value",),
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="node",
+            verb="search",
+            cache_backed=True,
+            summary="Grep semantic note lines: one live node or a pinned-cache subtree; grouped UUID/title, 1-based line numbers, marked hits and context. Not a rendered outline or smart/Boolean search.",
+            side_effects=("pure_read",),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {
+                    "node_handle": node_handle_property,
+                    "root_handle": node_handle_property,
+                    "name_filter": {"type": "string", "description": "Subtree only: case-insensitive title substring or whole-title * / ? glob. Brackets are literal; no pruning of nonmatching parents."},
+                    "query": {"type": "string", "description": "Non-empty literal substring or Python regex, evaluated per logical note line (not across newlines). Whitespace is valid literal text; no smart-query grammar."},
+                    "is_regex": {"type": "boolean", "default": False},
+                    "case_sensitive": {"type": "boolean", "default": False},
+                    "context_lines": {"type": "integer", "minimum": 0, "maximum": 10, "default": 2},
+                    "max_matches": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "Global matched-line cap, not occurrence/context count; an extra hit produces an explicit truncation footer."},
+                },
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+            returns={"description": (
+                "Plain grep report, grouped by full UUID and title; overlapping context windows "
+                "merge, > marks selected hit lines, N | text uses 1-based note-body numbers. "
+                "Exactly one of node_handle (ONE live GET) or root_handle (pinned operation "
+                "CacheView, no per-node GETs) is required. The root, completed/suppressed nodes "
+                "and child Docks are included; name_filter selects documents, never prunes branches. "
+                "ADVISORY FRAMING: the standard boundary finalizer may prepend system-state "
+                "advisories; these are NOT note lines and do not change displayed line numbers."
+            )},
+            examples=(
+                {"call": {"verb": "search", "params": {"node_handle": "[ap:K7M2QF]", "query": "architecture"}}},
+                {"call": {"verb": "search", "params": {"root_handle": "[ap:K7M2QF]", "name_filter": "*Spec*", "query": "^## ", "is_regex": True, "context_lines": 1}}},
+            ),
+            related=("node.read", "node.edit", "lightning_rod.render_search", "slice_group.sift"),
+            handler=_search,
+            domain_error_codes=("invalid_parameter_value", "invalid_query"),
         )
     )
     registry.register(

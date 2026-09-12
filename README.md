@@ -31,6 +31,72 @@ the unchanged ordinary read behavior. UUIDs, unique prefixes, and AP-IDs
 use the existing shared handle resolver. No cache/journal writes or
 render-pipeline changes are introduced by this artifact-delivery option.
 
+## Node-as-a-file: line windows and note grep
+
+Use the `node` family to inspect long Anchor Point notes without exporting
+or ingesting the whole document:
+
+```json
+{"verb":"search","params":{"node_handle":"[ap:K7M2QF]","query":"architecture","context_lines":2}}
+{"verb":"read","params":{"node_handle":"[ap:K7M2QF]","offset":119,"limit":61,"with_line_numbers":true}}
+```
+
+`read.offset` is a **0-based skip count** (default zero); `limit` is a positive
+line count (omitted/null means through EOF). A window (`offset > 0` or a
+non-null `limit`) omits the name banner. `with_line_numbers` adds right-aligned,
+**1-based** note-body numbers (`120 | text`), sized to the largest displayed
+number. Numbering alone keeps the name banner, unnumbered and outside the note.
+Empty or past-EOF windows return empty text. Explicit `offset`, non-null
+`limit`, or enabled numbering requires `as_raw_node=true` and cannot be
+combined with `output_file`. Ordinary reads/exports keep their exact existing
+text contract, including original line endings and trailing whitespace.
+
+`search` accepts **exactly one** of `node_handle` (one live note) or
+`root_handle` (a pinned-cache subtree, including the root). Only note bodies
+are searched. Optional subtree-only `name_filter` is a case-insensitive title
+substring or whole-title glob with `*`/`?`; brackets are literal, so `[ap:*`
+works naturally. Filtering titles does not prune children of nonmatching
+parents. Completed/suppressed nodes and child Docks remain searchable.
+
+```json
+{"verb":"search","params":{"root_handle":"[ap:K7M2QF]","name_filter":"*Spec*","query":"^## ","is_regex":true,"max_matches":50}}
+```
+
+Matching is a literal substring by default, or Python regex with
+`is_regex=true`; `case_sensitive=false` by default. Each logical line is
+searched independently: no cross-line matches and **no Boolean/smart grammar**.
+A line with multiple hits counts once. `context_lines` defaults to 2 (0–10);
+`max_matches` defaults to 50 (1–200) and caps matched lines globally, not per
+node. Results group by full UUID/title, mark hits with `>`, merge overlapping
+context windows, and explicitly report truncation when another hit exists.
+An empty query or invalid regex is an error; whitespace is valid literal text.
+
+The ONE pure line authority (`note_lines.split_note_lines`) normalizes
+CRLF/CR to LF, then uses Python `splitlines()`. Empty text has zero lines; a
+final terminator does not create a phantom line. Indentation, NBSP, emoji,
+entities, and markup within each semantic line are preserved. Number prefixes
+are display-only: do not paste them into `node.edit` replacement text.
+
+### Coherence and scope boundaries
+
+- Single-node windowing/grep uses the existing live read and canonical decoder
+  exactly once; it does **not** take note contents from the cache.
+- Subtree grep uses `current_operation_cache().view`, after the standard
+  `cache_operation_boundary` adoption. Canonical cache notes are already
+  semantic and are **not decoded again**. There is no per-descendant API read,
+  implicit refresh, cache mutation, journal publication, or new claim path.
+  Existing ingestion-profile differences (including the documented nested-
+  entity edge) are preserved, not repaired inside search. Use a live read
+  before edits/extraction rather than treating cached line numbers as fresh.
+- The standard finalizer preserves coherence advisories. Advisory lines are
+  framing, not note-body lines, and never shift displayed line numbers.
+- `node.search` is line-level diagnostic grep, not a tree render.
+  `lightning_rod.render_search` finds matching **nodes**;
+  `slice_group.sift` searches within a projected **lens**.
+- `anchor.point.extract` (Node-as-a-File Part 3) is **not implemented yet**.
+  Its future range arithmetic must reuse the same line authority, and all
+  writes must delegate to the existing capture/edit coherence paths.
+
 ## SCRY includes the requested root's note
 
 `node(verb="scry", params={"root_handle": "[ap:K7M2QF]"})` returns the

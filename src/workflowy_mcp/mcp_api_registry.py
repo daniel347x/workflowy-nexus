@@ -49,6 +49,7 @@ READ_SAFE_FINAL_SEGMENTS = frozenset(
         "list",
         "get",
         "read",
+        "search",
         "resolve",
         "snippet",
         "peek",
