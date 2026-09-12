@@ -11850,51 +11850,43 @@ async def _start_carto_bulk_visible_apply_job(
 # @beacon[
 #   id=auto-beacon@mcp_job_status-lu5h,
 #   role=⚡ mcp_job_status(job_id),
-#   slice_labels=f9-f12-handlers,ra-reconcile,ra-logging,ra-carto-jobs,core-v1-keep,
+#   slice_labels=f9-f12-handlers,ra-reconcile,ra-logging,ra-carto-jobs,core-v1-keep,nexus--mcp-api,
 #   kind=ast,
+#   comment=MCP job status front. Default list is bounded compact active jobs plus whole-inventory inactive counts, with status/kind/limit filters. Shared scan/liveness authority is unchanged; single job_id preserves full detail and typed refusal metadata. No cache/claim/history mutation.
 # ]
-async def _system_job_status_impl(job_id: str | None = None) -> dict:
-    """Get status for background jobs (in-memory + detached CARTO_REFRESH workers).
+async def _system_job_status_impl(
+    job_id: str | None = None, *, status: str | None = None,
+    kind: str | None = None, limit: int | None = None,
+) -> dict:
+    """Read a compact job inventory, or one existing full-detail job record.
 
-    Scans:
-    - In-memory asyncio jobs (_jobs registry)
-    - CARTO_REFRESH jobs via:
-      • JSON job files under MCP_Servers/workflowy_mcp/temp/cartographer_jobs/
-
-    This allows status/error inspection even after the CARTO_REFRESH worker
-    process has finished.
+    No-args means active rows only plus counts of inactive jobs. List filters
+    are status (active/inactive/all/exact), kind (exact, case-insensitive),
+    and limit (default 50, maximum 200). The pure view also bounds UTF-8 size.
+    These are MCP presentation choices, NOT scanner/widget/lifecycle changes.
+    Unknown statuses remain active via the shared classification authority.
     """
-    # CARTO_REFRESH job directory (server-managed)
+    from .job_status_view import normalize_job_status_options, summarize_job_inventory
+
+    status, kind, limit = normalize_job_status_options(job_id, status=status, kind=kind, limit=limit)
+    # Validation precedes directory acquisition/scanning.
     carto_jobs_base = _get_carto_jobs_base_dir()
 
     def _scan_carto_jobs(base_dir_str: str) -> list[dict[str, Any]]:
         """Scan detached CARTO job JSON files via the shared contract helper."""
         return _scan_carto_job_files(base_dir_str)
 
-    # Return status for one job (if job_id given) or all jobs
+    # Default list is active-only; the shared scanner still supplies the same
+    # authoritative records used by detail/widget paths. Never rewrite history.
     if job_id is None:
-        # List ALL jobs (in-memory + detached)
-        in_memory_jobs: list[dict[str, Any]] = []
-        for job in _jobs.values():
-            in_memory_jobs.append(
-                {
-                    "job_id": job.get("job_id"),
-                    "kind": job.get("kind"),
-                    "status": job.get("status"),
-                    "started_at": job.get("started_at"),
-                    "finished_at": job.get("finished_at"),
-                    "detached": False,
-                }
-            )
-
-        carto_jobs = _scan_carto_jobs(carto_jobs_base)
-
-        return {
-            "success": True,
-            "in_memory_jobs": in_memory_jobs,
-            "detached_jobs": carto_jobs,
-            "total": len(in_memory_jobs) + len(carto_jobs),
-        }
+        in_memory_jobs = [
+            {**job, "job_id": job.get("job_id") or key, "detached": False}
+            for key, job in _jobs.items()
+        ]
+        return summarize_job_inventory(
+            in_memory_jobs, _scan_carto_jobs(carto_jobs_base),
+            status=status, kind=kind, limit=limit,
+        )
 
     # Check in-memory first
     job = _jobs.get(job_id)
@@ -14432,7 +14424,18 @@ def build_system_registry() -> OperationRegistry:
         return await _system_config_get_impl(params.get("target_tab"))
 
     async def _job_status(params: dict[str, Any]) -> dict:
-        return await _system_job_status_impl(params.get("job_id"))
+        from .mcp_api_registry import OperationValidationError
+
+        try:
+            return await _system_job_status_impl(
+                params.get("job_id"),
+                **{key: params[key] for key in ("status", "kind", "limit") if key in params},
+            )
+        except OperationValidationError as exc:
+            return make_error(
+                family="system", operation="system.job.status", code=exc.code,
+                message=exc.message, operation_spec=registry.resolve("job.status"),
+            )
 
     async def _job_cancel(params: dict[str, Any]) -> dict:
         return await _system_job_cancel_impl(params["job_id"])
@@ -14511,18 +14514,29 @@ def build_system_registry() -> OperationRegistry:
             family="system",
             verb="job.status",
             cache_backed=False,
-            summary="List all jobs or read one asynchronous job's status.",
+            summary="List compact ACTIVE jobs by default, plus counts of inactive jobs (no history dump). Filter by status/kind/limit; pass job_id for the existing full detail. Lists are capped at 50 rows by default (max 200) and 32 KiB.",
             side_effects=("pure_read",),
             async_mode="never",
             params_schema={
                 "type": "object",
-                "properties": {"job_id": {"type": "string"}},
+                "properties": {
+                    "job_id": {"type": "string", "description": "One full-detail job record, including errors/refusal metadata. Cannot combine with list filters."},
+                    "status": {"type": "string", "default": "active", "description": "active (default), inactive, all, or an exact status such as failed/completed_with_warnings/running. Case-insensitive. Unknown/blank recorded statuses remain active."},
+                    "kind": {"type": "string", "description": "Exact case-insensitive kind, e.g. CARTO_REFRESH or etch. Filters returned rows, not whole-inventory counts."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "Maximum rows across both lists; the 32-KiB UTF-8 output budget may return fewer. truncated/omitted disclose incomplete lists."},
+                },
                 "additionalProperties": False,
             },
             returns={
                 "type": "object",
                 "description": (
-                    "All-job inventory or one job record. CARTO status vocabulary: "
+                    "Compact in_memory_jobs/detached_jobs arrays; active-only unless explicitly filtered. "
+                    "total, active_count, inactive_count and inactive_by_status describe ALL known records, "
+                    "independent of filters/limit. matched counts filter matches; returned/omitted/truncated "
+                    "describe list delivery. Newest-created/started first. Scalar rows only: no nested "
+                    "progress, result, warning or log payloads. job_id returns the original detailed record. "
+                    "No archival/deletion or cache/claim mutation. Terminal status does NOT prove claim/lease "
+                    "release. CARTO status vocabulary: "
                     "preparing/spawning/running (+ waiting for in-process bulk work), "
                     "cancelling (presentation only -- the region claim/PID remains the stop truth), "
                     "and the terminals completed, completed_with_warnings (terminal; still triggers "
@@ -14531,11 +14545,14 @@ def build_system_registry() -> OperationRegistry:
                 ),
             },
             examples=(
-                {"call": {"verb": "job.status", "params": {}}, "note": "List in-memory and detached jobs."},
+                {"call": {"verb": "job.status", "params": {}}, "note": "Compact active jobs and counts of inactive jobs; never the full history."},
+                {"call": {"verb": "job.status", "params": {"status": "failed", "limit": 10}}, "note": "Ten newest failed jobs, compact."},
+                {"call": {"verb": "job.status", "params": {"kind": "CARTO_REFRESH"}}, "note": "Active Cartographer refreshes only."},
                 {"call": {"verb": "job.status", "params": {"job_id": "JOB"}}, "note": "Read one job."},
             ),
             related=("system.job.cancel",),
             handler=_job_status,
+            domain_error_codes=("invalid_parameter_value",),
         )
     )
     registry.register(
@@ -14605,10 +14622,13 @@ async def workflowy_refresh_nodes_export_cache() -> dict:
 
 @_legacy_tool(
     name="mcp_job_status",
-    description="Get status/result for long-running MCP jobs.",
+    description="Compact active jobs plus inactive counts by default; filter by status/kind/limit (50 rows default, max 200; 32-KiB list ceiling). Pass job_id alone for full status/result detail.",
 )
-async def mcp_job_status(job_id: str | None = None) -> dict:
-    return await _system_job_status_impl(job_id)
+async def mcp_job_status(
+    job_id: str | None = None, *, status: str | None = None,
+    kind: str | None = None, limit: int | None = None,
+) -> dict:
+    return await _system_job_status_impl(job_id, status=status, kind=kind, limit=limit)
 
 
 @_legacy_tool(

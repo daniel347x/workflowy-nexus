@@ -183,6 +183,36 @@ SCRY remains a structured subtree export. For **only one note's Markdown
 string**, without system framing or export metadata, use `node.read` with
 `output_file` as described above.
 
+## Compact job status
+
+`system(verb="job.status")` now returns **active jobs only**, plus
+`active_count`, `inactive_count`, and inactive counts by terminal status.
+It never dumps historical job bodies by default. Unknown/blank statuses are
+conservatively active, using the existing lifecycle classifier.
+
+Simple list filters:
+
+```json
+{"verb":"job.status","params":{"status":"failed","limit":10}}
+{"verb":"job.status","params":{"kind":"CARTO_REFRESH"}}
+{"verb":"job.status","params":{"status":"inactive","limit":20}}
+```
+
+`status` accepts `active` (default), `inactive`, `all`, or an exact status;
+`kind` is an exact case-insensitive match. Lists are newest-created/started
+first, limited to **50 rows by default, maximum 200**, and **32 KiB of UTF-8
+JSON**. `matched`, `returned`, `omitted`, and `truncated` expose incomplete
+results; total/active/inactive counts always describe the whole inventory,
+not just the filtered rows. Rows contain only compact scalar identifiers and
+status/timestamps—no nested progress, results, warning bodies or log paths.
+
+Pass `job_id` alone for the existing full-detail response, including paths,
+progress, warnings and typed failure/recovery metadata. List filters cannot
+be combined with `job_id`. The legacy `mcp_job_status` front shares this
+behavior. No scanner/widget changes, archival/deletion, cache refreshes,
+claim edits or lifecycle changes. **Terminal status does not prove claim or
+lease release**; existing ownership/governance remains authoritative.
+
 ## Release notes
 
 **Salvageable subtrees retired (S06, Mutation Coherence Wave A).** The
