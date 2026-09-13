@@ -283,13 +283,15 @@ def test_breadcrumb_sentinel_reset_in_headings_only():
     out = _render(_mirrored_sentinel_tree(), headings_only=True)
     lines = _heading_lines(out)
 
-    idx = lines.index("## [st1a] Subtest 1a")
+    # No full source-cache operand in this pure renderer fixture: ▸? is
+    # deliberate, and must not affect any heading-depth assertion.
+    idx = lines.index("## [st1a] Subtest 1a ▸?")
     assert lines[idx - 5 : idx] == [
-        "# [home] Home",
-        "## [root] Workflowy Root",
-        "### [scratch] SCRATCH",
-        "# [sent-outer] MARKDOWN",  # reset, was #### [sent-outer] MARKDOWN
-        "# [nested-md] Nested Markdown",  # reset, was ##### [nested-md] Nested Markdown
+        "# [home] Home ▸?",
+        "## [root] Workflowy Root ▸?",
+        "### [scratch] SCRATCH ▸?",
+        "# [sent-outer] MARKDOWN ▸?",
+        "# [nested-md] Nested Markdown ▸?",
     ]
-    assert "#### [sent-outer] MARKDOWN" not in lines
-    assert "##### [nested-md] Nested Markdown" not in lines
+    assert "#### [sent-outer] MARKDOWN ▸?" not in lines
+    assert "##### [nested-md] Nested Markdown ▸?" not in lines

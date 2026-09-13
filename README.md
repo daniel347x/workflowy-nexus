@@ -183,6 +183,47 @@ SCRY remains a structured subtree export. For **only one note's Markdown
 string**, without system framing or export metadata, use `node.read` with
 `output_file` as described above.
 
+## Child-aware headings and completion acknowledgements
+
+`headings_only=true` adds a source-child marker to each real node heading,
+in both Markdown and full/UUID mode:
+
+```text
+# [uuid] Parent ▸12
+## [uuid] Known leaf ▸0
+## [uuid] Uncached node ▸?
+```
+
+**N means ALL direct children in the operation's cache snapshot**, including
+completed, suppressed and out-of-slice children—not just those visible in
+the render. It is not a recursive descendant count. `▸?` means unknown, never
+silently zero. Synthetic UUID-less headings have no source-child count.
+
+This applies through the existing shared render paths: GLIMPSE DOM/cache/
+frozen-modal views, Dock renders, Lightning Rod node selections, and slice/
+lens renders and sift. Plain tag-vocabulary `gather` is not a node-heading
+render. The same counted composer output reaches agent, modal and file.
+Counts remain source-graph facts when focus, sort or filtering prunes/repeats
+a node. Ordinary full-body renders and row identity are unchanged.
+
+`node.complete` and `node.uncomplete` now return compact scalar metadata:
+`id`, `name`, `completed`, `completedAt`, `modifiedAt`, `child_count`, and
+`child_count_source="operation_cache"` (under the normal acknowledgement's
+`detail`). Notes, nested children, raw data and legacy body aliases are
+omitted. Counts are captured before mutation; null means unknown. Existing
+mutation/encoding/governor/COW paths are untouched and no extra live GET is
+added. Dock peek uses the same count authority and retains its existing format.
+
+Implementation: one pure `build_direct_child_counts` index from the caller's
+full pinned map, carried as result-side `RenderPolicy.direct_child_counts`.
+It is computed once per render context and shared across pre-rendered rows;
+never stored on cache nodes and never inferred from the projected forest.
+No new request flag, wire field, traversal policy or mutation safety rule.
+
+**Counts are snapshot metadata, not live verification or permission to
+complete/delete a subtree.** Inspect relevant descendants before structural
+changes, especially when the cache may be stale or the marker is unknown.
+
 ## Compact job status
 
 `system(verb="job.status")` now returns **active jobs only**, plus

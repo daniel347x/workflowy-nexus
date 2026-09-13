@@ -333,6 +333,11 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
     ) -> list[str]:
         """Assign preview_id to each node and build a human-readable tree.
 
+        Headings-only rows add ▸N total direct children from the source-count
+        index on RenderPolicy (completed/hidden children included). ▸? means
+        unknown; never use the projected children list as a source count.
+        Normal full-body output is unchanged.
+
         ``abs_path_by_uuid`` (optional): a precomputed {uuid: absolute_path}
         map for Cartographer FILE/FOLDER/ROOT nodes. When supplied, a node
         whose UUID is in the map gets a `` →abs: <path>`` suffix on its
@@ -435,7 +440,13 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
             name = node.get("name") or "Untitled"
             name = WorkFlowyClientEtch._strip_workflowy_dom_markup_for_tree_preview(str(name))
             note = node.get("note") or ""
-            node_uuid = node.get("id") or ""
+            node_uuid = node.get("id") or node.get("uuid") or ""
+            if headings_only:
+                from ..node_child_counts import format_child_count_suffix
+
+                name += format_child_count_suffix(
+                    str(node_uuid), getattr(render_policy, "direct_child_counts", None)
+                )
             # BODY-SUPPRESSION POLICY (Phase 0.5 Step 7): consult the render-
             # forest OCCURRENCE-keyed breadcrumb policy. include_deprecated=
             # False keeps DEPBOD Markdown-only (v3.1 ② / v3.2(a)). When the

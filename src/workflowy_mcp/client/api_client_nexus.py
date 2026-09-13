@@ -4540,6 +4540,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         *,
         focus: dict[str, Any] | None = None,
         deprecated_ids: set[str] | list[str] | None = None,
+        direct_child_counts: dict[str, int] | None = None,
     ) -> Any:
         """Build a ``MaterializedRenderDocument`` from a document forest + focus.
 
@@ -4589,6 +4590,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             ``plan['body_suppressed_ids']``; every non-slice caller passes
             None). The full/UUID serializer will consult ONLY the breadcrumb
             cause (v3.1 #2 / v3.2(a)); the Markdown composer consults BOTH.
+
+        ``direct_child_counts`` is an optional, already-computed index from
+        the caller's FULL pinned cache snapshot. The materializer carries it
+        unchanged on RenderPolicy; focus/selection never recounts children.
+        Originators share one index across all snapshot rows. Missing facts
+        remain unknown (▸?), never inferred from this pruned document forest.
 
         ``deprecated_ids`` (optional): the DEPBOD surviving-``--deprecated``
         uuid set. None/empty => no deprecated-body suppression (the common
@@ -4828,6 +4835,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             breadcrumb_emit_body_false=frozenset(breadcrumb_keys),
             deprecated_emit_body_false=deprecated_keys,
             file_boundary_mode=file_boundary_mode,
+            direct_child_counts=direct_child_counts,
         )
 
         # (5) FOCUSED STATS over render_forest.
@@ -5127,6 +5135,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         render_policy: Any | None = None,
     ) -> str:
         """Render a Workflowy tree as minimal Markdown for GLIMPSE preview.
+
+        In headings-only mode the result-side RenderPolicy supplies total
+        source child counts (▸N, including completed/hidden children; ▸? if
+        unknown). These decorate emission text only, never classification
+        names, source nodes, membership, row identity or heading-level math.
 
         ``render_policy`` (Phase 0.5 Step 4, ap:EXECLDG): an optional
         :class:`~workflowy_mcp.cache_render_spec.RenderPolicy` (duck-typed here
@@ -5907,7 +5920,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 if headings_only:
                     _ho_uuid = str(node.get("id") or node.get("uuid") or "")
                     if _ho_uuid:
-                        name = f"[{_ho_uuid}] {name}"
+                        from ..node_child_counts import format_child_count_suffix
+
+                        name = f"[{_ho_uuid}] {name}" + format_child_count_suffix(
+                            _ho_uuid, getattr(render_policy, "direct_child_counts", None)
+                        )
                 raw_note = str(node.get("note") or "")
                 # OPTION-Y BREADCRUMB SUPPRESSION -- POLICY-DRIVEN ONLY (3b).
                 # `above_leaf` means 'this node is a focus breadcrumb ancestor
@@ -6818,8 +6835,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         root_in_non_md_file: bool = False,
         headings_only: bool = False,
         body_suppressed_ids: set[str] | None = None,
+        direct_child_counts: dict[str, int] | None = None,
     ) -> str:
         """Render one slice tree-view row's option-Y Markdown view.
+
+        ``direct_child_counts`` is the caller's once-per-request source
+        index, shared by full-document and all per-row renders. Never derive
+        it from render_tree, whose child set has already been projected.
 
         ``body_suppressed_ids`` (ap:DEPBOD): the Phase-2 surviving-
         ``--deprecated`` header-only set for THIS slice projection, forwarded
@@ -6904,6 +6926,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             [render_tree],
             focus=_mat_focus,
             deprecated_ids=(set(body_suppressed_ids) if body_suppressed_ids else None),
+            direct_child_counts=direct_child_counts,
         )
         markdown = cls._build_markdown_preview_from_tree(
             _mrd.render_forest,
@@ -7631,6 +7654,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         except Exception:
             pass
 
+        from ..node_child_counts import build_direct_child_counts
+
         return {
             "root": root,
             "ordered": ordered,
@@ -7639,6 +7664,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             "root_uuid": root_uuid,
             "root_matched": root_matched,
             "cache_by_id": cache_by_id,
+            # Derived once per context, reused by every modal snapshot row;
+            # never computed from the filtered/pruned render tree.
+            "direct_child_counts": build_direct_child_counts(cache_by_id),
             "abs_overrides": abs_overrides,
             "cache_stale": cache_stale,
             "stale_nodes": stale_nodes,
@@ -7999,6 +8027,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             [render_root],
             focus=_mat_focus,
             deprecated_ids=None,  # DOM modal has no Phase-2 DEPBOD set
+            direct_child_counts=ctx.get("direct_child_counts"),
         )
         markdown = self._build_markdown_preview_from_tree(
             _mrd.render_forest,
@@ -8459,6 +8488,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                         self._strip_cartographer_metadata_from_tree_for_preview(child)
                             preview_nodes = children
 
+                        _ho_policy = None
+                        if headings_only:
+                            from ..cache_render_spec import RenderPolicy
+                            from ..node_child_counts import build_direct_child_counts
+
+                            _ho_policy = RenderPolicy(direct_child_counts=build_direct_child_counts(
+                                self._modal_cache_nodes_by_id()
+                            ))
                         if as_markdown:
                             # ROOT REGIME SEED (zoom-inside-source-file fix),
                             # shared with the docked modal so GLIMPSE==modal
@@ -8543,6 +8580,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                 suppress_metadata=suppress_metadata,
                                 root_in_non_md_file=_glimpse_root_seed,
                                 headings_only=headings_only,
+                                render_policy=_ho_policy,
                             )
                         else:
                             # FULL (UUID/JSON) mode — Task C: surface the
@@ -8561,6 +8599,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             preview_tree = self._annotate_preview_ids_and_build_tree(
                                 preview_nodes, "WG", abs_path_by_uuid=abs_path_by_uuid,
                                 headings_only=headings_only,
+                                render_policy=_ho_policy,
                             )
                     except Exception:
                         pass
@@ -8654,11 +8693,17 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                         _of_sorted_nodes = (
                                             _of_pruned2 if _of_pruned2 is not None else []
                                         )
+                                from ..cache_render_spec import RenderPolicy
+                                from ..node_child_counts import build_direct_child_counts
+
                                 preview_md = self._build_markdown_preview_from_tree(
                                     _of_sorted_nodes,
                                     suppress_metadata=suppress_metadata,
                                     root_in_non_md_file=_of_root_seed,
                                     headings_only=headings_only,
+                                    render_policy=(RenderPolicy(direct_child_counts=build_direct_child_counts(
+                                        _of_since_cache
+                                    )) if headings_only else None),
                                 )
 
                             # S04 Remediation Chain 5 (work-order item 4):

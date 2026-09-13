@@ -6936,6 +6936,11 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             await _reply({"success": False, "error": _since_err})
             return
         render_tree = preview_nodes[0] if preview_nodes else final_subtree
+        from .node_child_counts import build_direct_child_counts
+
+        # One source-graph index per request, shared by full/row/snapshot paths.
+        # Never infer structural safety from the slice's visible children.
+        _direct_child_counts = build_direct_child_counts(cache_by_id) if headings_only else None
 
         # FULL-DOCUMENT render (the primary Apply-slice value: the whole slice
         # as one complete, scroll-free Markdown string). When `since` pruned
@@ -6956,6 +6961,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 _mrd_multi = client.materialize_from_document_forest(
                     preview_nodes,
                     focus=_multi_focus,
+                    direct_child_counts=_direct_child_counts,
                     deprecated_ids=(
                         set(_body_suppressed_ids) if _body_suppressed_ids else None
                     ),
@@ -6986,11 +6992,14 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 render_policy=_mrd_multi.policy_by_occurrence,
             )
         else:
+            from .cache_render_spec import RenderPolicy
+
             markdown = client._build_markdown_preview_from_tree(
                 preview_nodes,
                 suppress_metadata=True,
                 root_in_non_md_file=root_seed,
                 headings_only=headings_only,
+                render_policy=RenderPolicy(direct_child_counts=_direct_child_counts),
                 # DEPRECATED-BODY SUPPRESSION (ap:DEPBOD): full-document render.
                 body_suppressed_ids=_body_suppressed_ids,
             )
@@ -7126,6 +7135,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 occurrence=r_occ,
                 root_in_non_md_file=root_seed,
                 headings_only=headings_only,
+                direct_child_counts=_direct_child_counts,
                 # DEPRECATED-BODY SUPPRESSION (ap:DEPBOD): single on-demand
                 # per-row render -- MUST match the full-document render.
                 body_suppressed_ids=_body_suppressed_ids,
@@ -7204,6 +7214,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     occurrence=r.get("occurrence"),
                     root_in_non_md_file=root_seed,
                     headings_only=headings_only,
+                    direct_child_counts=_direct_child_counts,
                     # DEPRECATED-BODY SUPPRESSION (ap:DEPBOD): snapshot per-row
                     # pre-render -- MUST match the full-document render.
                     body_suppressed_ids=_body_suppressed_ids,
@@ -13992,6 +14003,45 @@ async def _node_delete_impl(node_id: str) -> dict:
         raise
 
 
+# @beacon[
+#   id=node-children@set-completion,
+#   slice_labels=nexus--mcp-api,nexus--note-sessions,nexus-core-v1,core-v1-keep,
+#   kind=ast,
+#   comment=Shared complete/uncomplete front: existing resolver, limiter and client mutation authority unchanged; source child count comes from the current operation snapshot BEFORE mutation. Returns compact scalar metadata, never a note or nested child payload. No extra live GET, cache publication or new write channel.
+# ]
+async def _node_set_completion_impl(node_id: str, *, completed: bool) -> dict[str, Any]:
+    """Change completion through the existing client and report source children.
+
+    child_count includes ALL direct children in the pinned operation cache;
+    null means the node was absent, not zero. This acknowledgement is not a
+    guard/transaction and does not change the existing completion semantics.
+    """
+    from .coherence.operation_cache import current_operation_cache
+    from .node_child_counts import build_direct_child_counts
+
+    client = get_client()
+    label = "workflowy_complete_node" if completed else "workflowy_uncomplete_node"
+    node_id = await _resolve_mutator_node_id(node_id, label=label)
+    child_count = build_direct_child_counts(current_operation_cache().view.nodes_by_id).get(node_id)
+    if _rate_limiter:
+        await _rate_limiter.acquire()
+    try:
+        node = await (client.complete_node(node_id) if completed else client.uncomplete_node(node_id))
+        if _rate_limiter:
+            _rate_limiter.on_success()
+        # Closed acknowledgement shape: even nested `data`, `children` or
+        # legacy aliases cannot smuggle a giant note back into the response.
+        return {
+            "id": node.id, "name": node.name, "completed": node.cp,
+            "completedAt": node.completedAt, "modifiedAt": node.modifiedAt,
+            "child_count": child_count, "child_count_source": "operation_cache",
+        }
+    except Exception as e:
+        if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
+            _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
+        raise
+
+
 # Tool: Complete Node
 @_legacy_tool(
     name="workflowy_complete_node",
@@ -14000,40 +14050,13 @@ async def _node_delete_impl(node_id: str) -> dict:
         "or a unique prefix), an [ap:CORE] anchor-point handle, OR a source-code "
         "SYMBOL (function / class / AST_QUALNAME / beacon id); it is resolved to a "
         "single node before completing. An ambiguous or unresolved handle makes NO "
-        "change and fails loudly (with candidates on ambiguity)."
+        "change and fails loudly (with candidates on ambiguity). Returns compact "
+        "metadata plus total direct child_count from the pinned cache, not the note body."
     ),
 )
-# @beacon[
-#   id=server@complete_node,
-#   role=⚡ complete_node(node_id: str),
-#   slice_labels=nexus-core-v1,core-v1-keep,
-#   kind=ast,
-# ]
-async def _node_complete_impl(node_id: str) -> WorkFlowyNode:
-    """Mark a WorkFlowy node as completed.
-
-    Args:
-        node_id: The ID of the node to complete
-
-    Returns:
-        The updated WorkFlowy node
-    """
-    client = get_client()
-
-    node_id = await _resolve_mutator_node_id(node_id, label="workflowy_complete_node")
-
-    if _rate_limiter:
-        await _rate_limiter.acquire()
-
-    try:
-        node = await client.complete_node(node_id)
-        if _rate_limiter:
-            _rate_limiter.on_success()
-        return node
-    except Exception as e:
-        if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
-            _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
-        raise
+async def _node_complete_impl(node_id: str) -> dict[str, Any]:
+    """Complete via the shared mutation front; compact child-aware acknowledgement."""
+    return await _node_set_completion_impl(node_id, completed=True)
 
 
 # Tool: Uncomplete Node
@@ -14044,40 +14067,14 @@ async def _node_complete_impl(node_id: str) -> WorkFlowyNode:
         "(exact or a unique prefix), an [ap:CORE] anchor-point handle, OR a "
         "source-code SYMBOL (function / class / AST_QUALNAME / beacon id); it is "
         "resolved to a single node before uncompleting. An ambiguous or unresolved "
-        "handle makes NO change and fails loudly (with candidates on ambiguity)."
+        "handle makes NO change and fails loudly (with candidates on ambiguity). "
+        "Returns compact metadata and total direct child_count from the pinned cache, "
+        "without note/child bodies."
     ),
 )
-# @beacon[
-#   id=server@uncomplete_node,
-#   role=⚡ uncomplete_node(node_id: str),
-#   slice_labels=nexus-core-v1,core-v1-keep,
-#   kind=ast,
-# ]
-async def _node_uncomplete_impl(node_id: str) -> WorkFlowyNode:
-    """Mark a WorkFlowy node as not completed.
-
-    Args:
-        node_id: The ID of the node to uncomplete
-
-    Returns:
-        The updated WorkFlowy node
-    """
-    client = get_client()
-
-    node_id = await _resolve_mutator_node_id(node_id, label="workflowy_uncomplete_node")
-
-    if _rate_limiter:
-        await _rate_limiter.acquire()
-
-    try:
-        node = await client.uncomplete_node(node_id)
-        if _rate_limiter:
-            _rate_limiter.on_success()
-        return node
-    except Exception as e:
-        if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
-            _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
-        raise
+async def _node_uncomplete_impl(node_id: str) -> dict[str, Any]:
+    """Uncomplete via the shared mutation front; compact child-aware acknowledgement."""
+    return await _node_set_completion_impl(node_id, completed=False)
 
 
 # Tool: Move Node
@@ -15017,6 +15014,9 @@ def render_stage2_filter_sort(
     as_markdown = bool(spec.as_markdown)
     suppress_metadata = bool(spec.as_markdown)
     headings_only = bool(spec.headings_only)
+    from .node_child_counts import build_direct_child_counts
+
+    direct_child_counts = build_direct_child_counts(cache_by_id) if headings_only else None
     since = spec.since or None
     root_uuid = spec.root_uuid or ""
     # sort_by_internal() translates the wire 'none' <-> internal None.
@@ -15260,6 +15260,7 @@ def render_stage2_filter_sort(
         # suppression is policy-driven, not passed as loose params.
         _mrd = client.materialize_from_document_forest(
             _sorted_nodes,
+            direct_child_counts=direct_child_counts,
             # A rows-focus (pre-validated above) wins; else the single-row
             # _mat_focus; else None (whole document).
             focus=(_mat_focus_multi if _mat_focus_multi is not None else _mat_focus),
@@ -15291,6 +15292,7 @@ def render_stage2_filter_sort(
         # suppression is markdown-only, so deprecated_ids is None here.
         _mrd_full = client.materialize_from_document_forest(
             _sorted_nodes,
+            direct_child_counts=direct_child_counts,
             focus=(_mat_focus_multi if _mat_focus_multi is not None else _mat_focus),
             deprecated_ids=None,
         )
@@ -20901,6 +20903,9 @@ async def _glimpse_dispatch_dom_capture(
     except Exception:
         cache_by_id = {}
 
+    from .node_child_counts import build_direct_child_counts
+
+    direct_child_counts = build_direct_child_counts(cache_by_id) if headings_only else None
     forest: list[dict] = [root]
 
     _sort_by = sort_by if sort_by in ("created", "modified") else None
@@ -21033,6 +21038,7 @@ async def _glimpse_dispatch_dom_capture(
     # forest and the whole-scope node_count/depth stand unchanged.
     _mrd_dc = client.materialize_from_document_forest(
         _sorted_nodes,
+        direct_child_counts=direct_child_counts,
         # rows-focus (pre-validated) wins, else the single-row _mat_focus_dc,
         # else None (whole captured tree).
         focus=(_mat_focus_multi_dc if _mat_focus_multi_dc is not None else _mat_focus_dc),
@@ -24483,11 +24489,11 @@ async def move_node(
     return await _node_move_impl(node_id, parent_id, position)
 
 
-async def complete_node(node_id: str) -> WorkFlowyNode:
+async def complete_node(node_id: str) -> dict[str, Any]:
     return await _node_complete_impl(node_id)
 
 
-async def uncomplete_node(node_id: str) -> WorkFlowyNode:
+async def uncomplete_node(node_id: str) -> dict[str, Any]:
     return await _node_uncomplete_impl(node_id)
 
 
@@ -25237,8 +25243,8 @@ def build_node_registry() -> OperationRegistry:
         )
     )
     for verb, summary, handler in (
-        ("complete", "Mark one Workflowy node completed without deleting history.", _complete),
-        ("uncomplete", "Restore one completed Workflowy node.", _uncomplete),
+        ("complete", "Mark one Workflowy node completed without deleting history. Returns compact metadata and total direct child_count (including completed children); note/child bodies are omitted.", _complete),
+        ("uncomplete", "Restore one completed Workflowy node. Returns compact metadata and total direct child_count from the operation cache; note/child bodies are omitted.", _uncomplete),
         ("delete", "Destructively delete one Workflowy node and its subtree.", _delete),
     ):
         registry.register(
@@ -25255,7 +25261,14 @@ def build_node_registry() -> OperationRegistry:
                     "required": ["node_handle"],
                     "additionalProperties": False,
                 },
-                returns={"description": "Standardized mutation acknowledgement."},
+                returns={"description": (
+                    "Standardized mutation acknowledgement; detail contains id, name, completed, "
+                    "completedAt, modifiedAt, child_count and child_count_source='operation_cache'. "
+                    "Count is ALL direct children in the pre-mutation pinned snapshot, including "
+                    "completed/suppressed nodes; null means unknown. No note, data or child payload. "
+                    "No extra live GET or change to completion/governance behavior."
+                    if verb in ("complete", "uncomplete") else "Standardized mutation acknowledgement."
+                )},
                 examples=({"call": {"verb": verb, "params": {"node_handle": "UUID"}}},),
                 related=("node.read",),
                 handler=handler,
@@ -27369,6 +27382,9 @@ async def _anchor_dock_peek_impl(
         value = node.get("priority")
         return (0, float(value)) if isinstance(value, (int, float)) else (1, 0.0)
 
+    from .node_child_counts import build_direct_child_counts
+
+    direct_child_counts = build_direct_child_counts(nodes_by_id)
     rows: list[dict[str, Any]] = []
     for child in sorted(children_by_parent.get(resolved, []), key=_priority):
         child_id = str(child.get("id") or "")
@@ -27377,7 +27393,7 @@ async def _anchor_dock_peek_impl(
         child_verdict = classify_anchor_tags(
             child_tags, base_tags, local_postfixes=local_postfixes
         )
-        child_count = len(children_by_parent.get(child_id, []))
+        child_count = direct_child_counts[child_id]
         rows.append(
             {
                 "uuid": child_id,
@@ -28231,7 +28247,7 @@ def build_anchor_registry() -> OperationRegistry:
             cache_backed=True,
             summary="Render a Dock fully while stopping at every child Dock. Markdown mode (as_markdown, default true) returns the rendered document as a raw Markdown string.",
             side_effects=("render","modal_push","artifact_write"), async_mode="never",
-            params_schema={"type":"object","properties":{"dock_handle":handle,"sort_by":{"type":["string","null"],"enum":["none","created","modified",None]},"sort_direction":{"type":"string","enum":["asc","desc"]},"tail":string_null,"headings_only":{"type":"boolean"},"as_markdown":{"type":"boolean","description":"true (default): return the rendered document as a raw Markdown string; false: return the established structured render result with preview_tree and metadata."},"output_file":string_null,"push_to_modal":{"type":"boolean"},"target_tab":string_null},"required":["dock_handle"],"additionalProperties":False},
+            params_schema={"type":"object","properties":{"dock_handle":handle,"sort_by":{"type":["string","null"],"enum":["none","created","modified",None]},"sort_direction":{"type":"string","enum":["asc","desc"]},"tail":string_null,"headings_only":{"type":"boolean","description":_HEADINGS_ONLY_DESCRIPTION},"as_markdown":{"type":"boolean","description":"true (default): return the rendered document as a raw Markdown string; false: return the established structured render result with preview_tree and metadata."},"output_file":string_null,"push_to_modal":{"type":"boolean"},"target_tab":string_null},"required":["dock_handle"],"additionalProperties":False},
             returns={"description":"Raw Markdown string (as_markdown=true, the default); the established structured render result when as_markdown=false; a file-write summary when output_file is set; or a modal acknowledgement when push_to_modal is set."},
             examples=({"call":{"verb":"dock.render","params":{"dock_handle":"UUID","headings_only":True}}},),
             related=("anchor.dock.peek","glimpse.run"), handler=_render,
@@ -29284,7 +29300,7 @@ def build_slice_group_registry() -> OperationRegistry:
         "sort_by": sort_by,
         "sort_direction": {"type":"string", "enum":["asc","desc"]},
         "tail": string_null,
-        "headings_only": {"type":"boolean"},
+        "headings_only": {"type":"boolean", "description": _HEADINGS_ONLY_DESCRIPTION},
         "as_markdown": {"type":"boolean"},
         "output_file": string_null,
         "push_to_modal": {"type":"boolean"},
@@ -30232,12 +30248,20 @@ def _render_family_result_or_error(
     )
 
 
+_HEADINGS_ONLY_DESCRIPTION = (
+    "Titles/UUIDs plus ▸N total direct children from the operation cache, including "
+    "completed/suppressed/out-of-slice children (not the visible child count). "
+    "▸0 = known leaf; ▸? = node/count unavailable. Counts are snapshot metadata, "
+    "not live verification or permission to complete/delete a subtree."
+)
+
+
 def _render_view_properties() -> dict[str, Any]:
     """Return a fresh canonical low-level render-view schema fragment."""
 
     return {
         "as_markdown": {"type": "boolean"},
-        "headings_only": {"type": "boolean"},
+        "headings_only": {"type": "boolean", "description": _HEADINGS_ONLY_DESCRIPTION},
         "sort_by": {"type": "string", "enum": ["none", "created", "modified"]},
         "sort_direction": {"type": "string", "enum": ["asc", "desc"]},
         "tail": {
@@ -30632,12 +30656,14 @@ GLIMPSE_REGISTRY = build_glimpse_registry()
 LIGHTNING_ROD_REGISTRY = build_lightning_rod_registry()
 _GLIMPSE_TOOL_DESCRIPTION = (
     GLIMPSE_REGISTRY.family_summary
+    + "\nheadings_only renders: " + _HEADINGS_ONLY_DESCRIPTION
     + "\n"
     + "\n".join(GLIMPSE_REGISTRY.index_lines())
     + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'."
 )
 _LIGHTNING_ROD_TOOL_DESCRIPTION = (
     LIGHTNING_ROD_REGISTRY.family_summary
+    + "\nheadings_only node renders: " + _HEADINGS_ONLY_DESCRIPTION
     + "\n"
     + "\n".join(LIGHTNING_ROD_REGISTRY.index_lines())
     + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'."
@@ -30850,6 +30876,7 @@ SLICE_GROUP_REGISTRY = build_slice_group_registry()
 BEACON_REGISTRY = build_beacon_registry()
 _ANCHOR_TOOL_DESCRIPTION = (
     ANCHOR_REGISTRY.family_summary
+    + "\nheadings_only renders: " + _HEADINGS_ONLY_DESCRIPTION
     + "\n"
     + "\n".join(ANCHOR_REGISTRY.index_lines())
     + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'"
@@ -30857,6 +30884,7 @@ _ANCHOR_TOOL_DESCRIPTION = (
 )
 _SLICE_GROUP_TOOL_DESCRIPTION = (
     SLICE_GROUP_REGISTRY.family_summary
+    + "\nheadings_only renders: " + _HEADINGS_ONLY_DESCRIPTION
     + "\n"
     + "\n".join(SLICE_GROUP_REGISTRY.index_lines())
     + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'"

@@ -89,14 +89,14 @@ def test_headings_only_sentinel_resets_to_h1():
     lines = out.splitlines()
 
     # The sentinel renders at H1 (the bug rendered it at its natural H4).
-    assert "# [sent-1] MARKDOWN" in lines
-    assert "#### [sent-1] MARKDOWN" not in lines
+    assert "# [sent-1] MARKDOWN ▸?" in lines
+    assert "#### [sent-1] MARKDOWN ▸?" not in lines
 
     # Its descendants re-anchor: direct child H1, grandchild H2.
-    assert "# [child-1] Child Alpha" in lines
-    assert "## [grand-1] Grandchild Beta" in lines
-    assert "##### [child-1] Child Alpha" not in lines
-    assert "###### [grand-1] Grandchild Beta" not in lines
+    assert "# [child-1] Child Alpha ▸?" in lines
+    assert "## [grand-1] Grandchild Beta ▸?" in lines
+    assert "##### [child-1] Child Alpha ▸?" not in lines
+    assert "###### [grand-1] Grandchild Beta ▸?" not in lines
 
 
 def test_headings_only_uuid_prefixes_intact_everywhere():
@@ -105,12 +105,12 @@ def test_headings_only_uuid_prefixes_intact_everywhere():
     # Every heading still carries its [uuid] prefix (the prefix feature the
     # fix must preserve), including the reset sentinel block.
     for needle in (
-        "# [root-1] Root",
-        "## [lvl-1] Level One",
-        "### [lvl-2] Level Two",
-        "# [sent-1] MARKDOWN",
-        "# [child-1] Child Alpha",
-        "## [grand-1] Grandchild Beta",
+        "# [root-1] Root ▸?",
+        "## [lvl-1] Level One ▸?",
+        "### [lvl-2] Level Two ▸?",
+        "# [sent-1] MARKDOWN ▸?",
+        "# [child-1] Child Alpha ▸?",
+        "## [grand-1] Grandchild Beta ▸?",
     ):
         assert needle in out.splitlines(), needle
 
@@ -139,9 +139,9 @@ def test_headings_only_file_node_still_resets_to_h1():
     out = _render(tree, headings_only=True)
     lines = out.splitlines()
 
-    assert "# [outer-1] Outer" in lines
-    assert "# [file-1] foo.md" in lines
-    assert "# [fchild-1] Inside File" in lines
+    assert "# [outer-1] Outer ▸?" in lines
+    assert "# [file-1] foo.md ▸?" in lines
+    assert "# [fchild-1] Inside File ▸?" in lines
 
 
 def test_non_headings_only_sentinel_unchanged():

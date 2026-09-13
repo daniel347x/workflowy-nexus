@@ -239,10 +239,11 @@ def test_r2_full_focus_a1_headings_only():
     forest = _plain_forest()
     focus = {"mode": "row", "uuid": "a1", "ancestor_path": ["root", "a"], "occurrence": 0}
     lines = _full_mode_lines(forest, focus=focus, headings_only=True)
+    # No cache count operand in this pure fixture; unknown is not zero.
     assert lines == [
-        "[root] [P-1    ] \u29bf Root",
-        "[a] [P-1.1  ]     \u29bf Alpha",
-        "[a1] [P-1.1.1]         \u2022 Alpha-1",
+        "[root] [P-1    ] \u29bf Root ▸?",
+        "[a] [P-1.1  ]     \u29bf Alpha ▸?",
+        "[a1] [P-1.1.1]         \u2022 Alpha-1 ▸?",
     ]
 
 

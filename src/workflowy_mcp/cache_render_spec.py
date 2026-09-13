@@ -229,8 +229,15 @@ class RenderPolicy:
     ``MaterializedRenderDocument.policy_by_occurrence`` (Step 5) and is
     introduced UNWIRED in Step 3: nothing populates or reads it yet.
 
-    FOUR fields, THREE concerns (a rebase baseline, body suppression, and a
-    document-wide file-boundary presentation mode):
+    SOURCE CHILD COUNTS
+      * ``direct_child_counts`` — total direct children per known cache UUID,
+        including completed/suppressed/out-of-slice children. Originators
+        compute it once from their pinned source snapshot, never from the
+        projected/focused tree. Both headings-only serializers consume it;
+        absent metadata prints an explicit unknown marker rather than zero.
+
+    The fields carry rebase, body-suppression, file-boundary and source-count
+    presentation facts; none changes request identity or Stage-1 membership.
 
     REBASE BASELINE
       * ``rebase_by_render_key`` — ``{RenderKey: base_depth}``. The per-file /
@@ -303,6 +310,11 @@ class RenderPolicy:
     # The materializer sets it to 'connected_subtree' exactly when the
     # canonical focus mode == 'rows'; every other path keeps the default.
     file_boundary_mode: str = "standalone_blocks"
+    # Source-graph facts, UUID-keyed (not occurrence-local). Computed once
+    # from the originator's pinned cache map and shared across row renders.
+    # None / missing UUID means UNKNOWN, never zero inferred from projection.
+    # Presentation only: not a RenderProjectionSpec flag or wire field.
+    direct_child_counts: dict[str, int] | None = None
 
     def rebase_base_for(self, render_key: RenderKey) -> int | None:
         """The H1 rebase baseline for a file/heading root at ``render_key``.
