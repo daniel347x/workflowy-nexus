@@ -4,6 +4,38 @@ Private staging repo for NEXUS Core v1 (Workflowy MCP server + Cartographer/GLIM
 
 Initial stub; layout and code will be migrated here from existing working trees.
 
+## Failed family calls include the full operation documentation
+
+An immediate family response with explicit top-level `success: false` now
+includes **`operation_doc`**, when the requested verb resolves. This is exactly
+the object returned by that family's `describe` with `of` set to the operation:
+summary, full parameter schema, returns, examples, related operations and error
+codes. It calls the existing `OperationRegistry.describe_full` serializer;
+there is no reduced template or second documentation source.
+
+This applies to validation errors **and other explicitly unsuccessful
+outcomes**, including nested ETCH validation ledgers, exceptions converted by
+the dispatcher, partial mutation acknowledgements and typed admission
+refusals. The original `error`, `describe_hint`, `detail`, `changed`, warnings
+and recovery instructions remain intact. **Documentation is not permission
+to retry:** a failed response can still report completed or uncertain writes.
+Always inspect its original ledger and recovery instructions.
+
+The shared dispatcher delegates to its unchanged execution core and attaches
+documentation only after that call returns, on a fresh top-level envelope.
+No cache view, registry metadata or original result is edited. Admission,
+coherence boundaries, exception mapping, advisory ordering and transport are
+unchanged. If documentation generation itself fails, `operation_doc_error`
+reports that secondary problem without hiding the original outcome.
+
+Successful responses (including raw text and accepted async-job acknowledgements)
+are unchanged. Unknown/missing verbs keep their existing teaching response;
+there is no guessed operation document. The wrapper does not parse error text,
+inspect nested job records, or retrospectively enrich background-job failures.
+The policy applies to calls through the family dispatcher, not standalone
+older-profile tool implementations. Exposed MCP input schemas, operation
+schemas and the explicit `describe` output are unchanged.
+
 ## Export one note as a Markdown file
 
 ```json

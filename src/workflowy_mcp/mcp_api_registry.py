@@ -733,9 +733,54 @@ def _apply_param_aliases(
 #   role=⚡ dispatch_operation(registry, verb, params, error_logger, operation_boundary),
 #   slice_labels=nexus--mcp-api,nexus--architecture,ra-coherence,
 #   kind=ast,
-#   comment=The one public family-dispatch funnel: verb checks, generic params normalization with JSON-string grace, intrinsic describe state machine, alias resolution, subset validation, verbatim handler passthrough, and standardized unexpected-exception wrapping. Logger is injected so this kernel stays pure and client/server independent. S03 §7.1/§7.2: the injected operation_boundary hook wraps ONLY the handler invocation of cache_backed specs in the one journal-adoption operation boundary (describe/unknown/validation-failure paths never adopt).
+#   comment=One public family-dispatch and immediate failure-documentation funnel. The unchanged _dispatch_operation_core owns validation, admission, cache boundaries, handlers and advisory/exception hooks. After it returns, explicit success=false outcomes for known verbs receive the existing describe_full document on a new top-level envelope; successes and unknown verbs pass through. No new cache, transport, mutation, job or validation-classification path.
 # ]
 async def dispatch_operation(
+    registry: OperationRegistry,
+    verb: Any,
+    params: Any,
+    error_logger: Callable[[str], Any] | None = None,
+    operation_boundary: Callable[[str], Any] | None = None,
+    mutation_admission: Callable[[OperationSpec], Any] | None = None,
+    exception_mapper: Callable[[OperationSpec, BaseException], Any] | None = None,
+    result_finalizer: Callable[[OperationSpec, Any], Any] | None = None,
+) -> Any:
+    """Dispatch once, then attach exact operation documentation to failures.
+
+    Only an explicit top-level ``success is False`` qualifies. No error-text
+    parsing or reinterpretation of partial mutations, raw strings, or job
+    status records. The core retains ALL execution and coherence ordering;
+    this response-only step runs after that invocation has finished.
+
+    ``operation_doc`` is the ordinary describe_full result, not a second
+    serializer. It is newly owned metadata; the returned envelope is a shallow
+    copy and no original error/ledger/advisory or nested payload is modified.
+    A documentation failure must never mask the original operation outcome:
+    expose operation_doc_error instead, without fabricating fallback docs.
+    """
+    result = await _dispatch_operation_core(
+        registry, verb, params,
+        error_logger=error_logger,
+        operation_boundary=operation_boundary,
+        mutation_admission=mutation_admission,
+        exception_mapper=exception_mapper,
+        result_finalizer=result_finalizer,
+    )
+    if not isinstance(result, dict) or result.get("success") is not False:
+        return result
+    if not isinstance(verb, str):
+        return result
+    spec = registry._resolve_describable(verb)
+    if spec is None:
+        return result
+    try:
+        document = registry.describe_full(spec.verb)
+    except Exception as exc:  # preserve the original failure, including partial writes
+        return {**result, "operation_doc_error": f"{type(exc).__name__}: {exc}"}
+    return {**result, "operation_doc": document}
+
+
+async def _dispatch_operation_core(
     registry: OperationRegistry,
     verb: Any,
     params: Any,

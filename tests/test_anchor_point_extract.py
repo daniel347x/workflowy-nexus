@@ -283,7 +283,14 @@ def test_extract_registry_unpack_and_result_passthrough(monkeypatch):
     monkeypatch.setattr(server, "_anchor_point_extract_impl", impl)
     params = {"node_handle": SOURCE, "parent_handle": PARENT, "start_line": 1, "end_line": 2, "name": "X"}
     returned = asyncio.run(dispatch_operation(server.build_anchor_registry(), "point.extract", params))
-    assert returned == result  # no truthy mutation acknowledgement wrapper
+    assert returned == {
+        **result,
+        "operation_doc": server.build_anchor_registry().describe_full("point.extract"),
+    }
+    # Only response documentation is added: no truthy mutation wrapper,
+    # no changed/detail fabrication, and the original failure stays untouched.
+    assert returned["success"] is False and returned["error"] is result["error"]
+    assert "operation_doc" not in result
     impl.assert_awaited_once_with(SOURCE, PARENT, start_line=1, end_line=2, name="X", ranges=None, ap_id="auto", tags=None, target_tab=None)
 
 
