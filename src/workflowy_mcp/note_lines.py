@@ -94,18 +94,21 @@ def compile_note_name_filter(name_filter: str | None) -> Callable[[str], bool]:
 #   id=note-lines@grep,
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
 #   kind=ast,
-#   comment=Pure bounded grep report over semantic (uuid, title, note) documents. One global matched-line cap with one-hit lookahead for truthful truncation; context windows merge so each displayed line occurs once per node. Uses the shared split/number formatter, no tree composer and no I/O.
+#   comment=Pure paged grep report over semantic (uuid, title, note) documents. Global matched-line offset and per-page cap with one-hit lookahead for has_more/next_offset; context windows merge within each page. Stateless, uses the shared split/number formatter, no tree composer and no I/O.
 # ]
 def search_note_documents(
     documents: Iterable[tuple[str, str, str]], matches: Callable[[str], bool], *,
-    context_lines: int, max_matches: int,
+    context_lines: int, max_matches: int, offset: int = 0,
 ) -> str:
-    """Group matches by full UUID/title in document order; never return a tree.
+    """Group a matched-line page by full UUID/title in supplied document order.
 
-    Stop after the first extra matching line, rather than scanning all notes
-    merely to compute a total. A truncation footer makes that limit explicit.
+    Skip ``offset`` matching lines globally, then select at most max_matches.
+    Stop after the first extra matching line: has_more is exact without a
+    full scan for a total. Context can overlap other pages, but only this
+    page's selected hits are marked/counted. No snapshot or cursor is retained.
     """
     groups: list[tuple[str, str, list[str], list[int]]] = []
+    skipped = 0
     total = 0
     truncated = False
     for node_id, name, note in documents:
@@ -113,6 +116,9 @@ def search_note_documents(
         hits: list[int] = []
         for number, line in enumerate(lines, 1):
             if not matches(line):
+                continue
+            if skipped < offset:
+                skipped += 1
                 continue
             if total == max_matches:
                 truncated = True
@@ -124,9 +130,12 @@ def search_note_documents(
         if truncated:
             break
 
-    if not groups:
-        return "No matching note lines."
     sections = []
+    if not groups:
+        sections.append(
+            f"No matching note lines at or after offset={offset}."
+            if offset else "No matching note lines."
+        )
     for node_id, name, lines, hits in groups:
         windows: list[tuple[int, int]] = []
         for number in hits:
@@ -149,8 +158,16 @@ def search_note_documents(
             f"Matched {len(hits)} lines in {node_id} {json.dumps(name, ensure_ascii=False)}:\n\n"
             + "\n\n...\n\n".join(blocks)
         )
+    next_offset = str(offset + total) if truncated else "null"
+    sections.append(
+        f"Pagination: offset={offset}; returned_matches={total}; "
+        f"has_more={'true' if truncated else 'false'}; next_offset={next_offset}."
+    )
     if truncated:
-        sections.append(f"Truncated at max_matches={max_matches}; additional matching lines exist. Narrow the scope/query or raise max_matches (maximum 200).")
+        sections.append(
+            f"Truncated at max_matches={max_matches}; additional matching lines exist. "
+            f"Repeat the same search with offset={next_offset} to continue."
+        )
     return "\n\n".join(sections)
 
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import html
+import re
 from unittest.mock import AsyncMock
 
 import pytest
@@ -19,7 +20,7 @@ from workflowy_mcp.coherence.errors import CacheViewError
 from workflowy_mcp.coherence.operation_cache import current_operation_cache
 from workflowy_mcp.mcp_api_registry import dispatch_operation, validate_params
 from workflowy_mcp.models.node import WorkFlowyNode
-from workflowy_mcp.note_lines import split_note_lines
+from workflowy_mcp.note_lines import search_note_documents, split_note_lines
 
 ROOT = "7b97b6a9-467c-43eb-9bab-90f736cedfe6"
 A = "11111111-1111-4111-8111-111111111111"
@@ -129,6 +130,7 @@ def test_search_single_live_decoding_and_merged_context(monkeypatch, handle):
     assert result == (
         f'Source: live node note.\n\nMatched 2 lines in {ROOT} "{NAME}":\n\n'
         "Lines 2, 3:\n  1 | start\n> 2 | HIT &lt;\n> 3 | hit hit\n  4 | \t\u00a0end 📊"
+        "\n\nPagination: offset=0; returned_matches=2; has_more=false; next_offset=null."
     )
     client.get_node.assert_awaited_once_with(ROOT)
     client._adopt_coherence_head.assert_awaited_once()
@@ -191,6 +193,7 @@ def test_global_matched_line_cap_and_truthful_truncation(monkeypatch, cap, trunc
     result = dispatch("search", {"root_handle": ROOT, "query": "hit", "max_matches": cap, "context_lines": 0})
     assert sum(row.startswith("> ") for row in result.splitlines()) == count
     assert ("Truncated at" in result) is truncated
+    assert page_metadata(result) == (0, count, truncated, count if truncated else None)
 
 
 @pytest.mark.parametrize("changes,code", [
@@ -205,6 +208,11 @@ def test_global_matched_line_cap_and_truthful_truncation(monkeypatch, cap, trunc
     ({"max_matches": 0}, "invalid_parameter_value"),
     ({"max_matches": 201}, "invalid_parameter_value"),
     ({"max_matches": True}, "invalid_parameter_type"),
+    ({"offset": -1}, "invalid_parameter_value"),
+    ({"offset": True}, "invalid_parameter_type"),
+    ({"offset": 1.5}, "invalid_parameter_type"),
+    ({"offset": "1"}, "invalid_parameter_type"),
+    ({"offset": None}, "invalid_parameter_type"),
     ({"is_regex": "yes"}, "invalid_parameter_type"),
     ({"case_sensitive": None}, "invalid_parameter_type"),
 ])
@@ -225,6 +233,8 @@ def test_missing_scope_and_query_are_loud(monkeypatch):
     ("read", {"node_handle": ROOT, "limit": 2, "with_line_numbers": True}),
     ("search", {"node_handle": ROOT, "query": "two"}),
     ("search", {"root_handle": ROOT, "query": "STALE"}),
+    ("search", {"node_handle": ROOT, "query": "o", "offset": 1, "max_matches": 1}),
+    ("search", {"root_handle": ROOT, "query": "STALE", "offset": 1}),
 ])
 def test_existing_coherence_advisory_is_preserved_once(monkeypatch, verb, params):
     client_for(monkeypatch, status=s04_boundary_status(hard_dirty=True, hard_generation=7))
@@ -235,13 +245,15 @@ def test_existing_coherence_advisory_is_preserved_once(monkeypatch, verb, params
         assert result.endswith("1 | one\n2 | two")
 
 
-def test_search_without_boundary_fails_closed(monkeypatch):
+@pytest.mark.parametrize("offset", [0, 1, 200])
+def test_search_without_boundary_fails_closed(monkeypatch, offset):
     client_for(monkeypatch)
     with pytest.raises(CacheViewError):
-        asyncio.run(server._node_search_impl("x", root_handle=ROOT))
+        asyncio.run(server._node_search_impl("x", root_handle=ROOT, offset=offset))
 
 
-def test_cache_publication_during_resolution_cannot_change_search_generation(monkeypatch):
+@pytest.mark.parametrize("offset", [0, 1])
+def test_cache_publication_during_resolution_cannot_change_search_generation(monkeypatch, offset):
     from workflowy_mcp.coherence.cache_view import CacheView
     client = client_for(monkeypatch, nodes=subtree())
     original = client._cache_view_publisher.capture()
@@ -256,8 +268,9 @@ def test_cache_publication_during_resolution_cannot_change_search_generation(mon
         monkeypatch.setattr(client._cache_view_publisher, "capture", lambda: next_view)
         return resolved
     monkeypatch.setattr(server, "_resolve_generic_node_handle", resolving)
-    result = dispatch("search", {"root_handle": ROOT, "query": "hit", "context_lines": 0})
-    assert "hit ROOT" in result and "hit C" in result
+    result = dispatch("search", {"root_handle": ROOT, "query": "hit", "context_lines": 0, "offset": offset})
+    assert ("hit ROOT" in result) is (offset == 0)
+    assert "hit C" in result
     assert "NEW GENERATION" not in result
     client._adopt_coherence_head.assert_awaited_once()
 
@@ -265,9 +278,9 @@ def test_cache_publication_during_resolution_cannot_change_search_generation(mon
 def test_search_registry_contract_and_exact_unpack(monkeypatch):
     impl = AsyncMock(return_value="grep report")
     monkeypatch.setattr(server, "_node_search_impl", impl)
-    params = {"root_handle": ROOT, "name_filter": "*Spec*", "query": "^test", "is_regex": True, "case_sensitive": True, "context_lines": 10, "max_matches": 200}
+    params = {"root_handle": ROOT, "name_filter": "*Spec*", "query": "^test", "is_regex": True, "case_sensitive": True, "context_lines": 10, "max_matches": 200, "offset": 400}
     assert asyncio.run(dispatch_operation(server.build_node_registry(), "search", params)) == "grep report"
-    impl.assert_awaited_once_with("^test", node_handle=None, root_handle=ROOT, name_filter="*Spec*", is_regex=True, case_sensitive=True, context_lines=10, max_matches=200)
+    impl.assert_awaited_once_with("^test", node_handle=None, root_handle=ROOT, name_filter="*Spec*", is_regex=True, case_sensitive=True, context_lines=10, max_matches=200, offset=400)
     spec = server.build_node_registry().resolve("search")
     assert spec.cache_backed and spec.side_effects == ("pure_read",) and spec.async_mode == "never"
     assert mutation_admission_class(spec.canonical_name, spec.side_effects, spec.cache_backed) == "proceed"
@@ -287,7 +300,12 @@ def test_top_level_tools_and_describe_disclose_node_as_file_without_extra_call()
     read = registry.describe_full("read")
     search = registry.describe_full("search")
     assert {"offset", "limit", "with_line_numbers"} <= read["params_schema"]["properties"].keys()
-    assert {"query", "is_regex", "case_sensitive", "context_lines", "max_matches"} <= search["params_schema"]["properties"].keys()
+    assert {"query", "is_regex", "case_sensitive", "context_lines", "max_matches", "offset"} <= search["params_schema"]["properties"].keys()
+    offset = search["params_schema"]["properties"]["offset"]
+    assert offset["type"] == "integer" and offset["minimum"] == 0 and offset["default"] == 0
+    assert "maximum" not in offset
+    assert "next_offset" in search["returns"]["description"]
+    assert "has_more" in tools["node"].description
     assert "line windows" in registry.describe_index()["summary"]
 
 
@@ -295,3 +313,172 @@ def test_empty_and_trailing_terminator_line_authority():
     assert split_note_lines("") == []
     assert split_note_lines("a\n") == ["a"]
     assert split_note_lines("a\n\n") == ["a", ""]
+
+
+def page_metadata(report):
+    match = re.search(
+        r"^Pagination: offset=(\d+); returned_matches=(\d+); "
+        r"has_more=(true|false); next_offset=(\d+|null)\.$", report, re.MULTILINE,
+    )
+    assert match, report
+    offset, count, more, next_offset = match.groups()
+    return int(offset), int(count), more == "true", None if next_offset == "null" else int(next_offset)
+
+
+def marked_numbers(report):
+    return [int(row.split("|")[0][2:]) for row in report.splitlines() if row.startswith("> ")]
+
+
+@pytest.mark.parametrize("query,extra", [("hit", {}), (r"^hit .*hit$", {"is_regex": True})])
+def test_page_through_more_than_200_live_matches(monkeypatch, query, extra):
+    # Repeated occurrences, context and CRLF do not consume match offsets.
+    note = "\r\n".join(f"gap {n}\r\nhit {n} 📊 &lt; hit" for n in range(451)) + "\r\n"
+    client = client_for(monkeypatch, note)
+    view = client._cache_view_publisher.capture()
+    offset, numbers, sizes = 0, [], []
+    while offset is not None:
+        result = dispatch("search", {
+            "node_handle": "[ap:LINES01]", "query": query,
+            "max_matches": 200, "offset": offset, "context_lines": 1, **extra,
+        })
+        actual_offset, count, more, next_offset = page_metadata(result)
+        assert actual_offset == offset
+        page_numbers = marked_numbers(result)
+        assert len(page_numbers) == count
+        assert more is (next_offset is not None)
+        if more:
+            assert next_offset == offset + count
+            assert f"Repeat the same search with offset={next_offset}" in result
+        numbers.extend(page_numbers)
+        sizes.append(count)
+        assert len(sizes) <= 3  # Fail loudly rather than loop on a broken cursor.
+        offset = next_offset
+    assert sizes == [200, 200, 51]
+    assert numbers == list(range(2, 903, 2))
+    assert client.get_node.await_count == client._adopt_coherence_head.await_count == 3
+    assert client._cache_view_publisher.capture() is view
+    client.update_node.assert_not_awaited()
+    client.create_node.assert_not_awaited()
+    assert current_operation_cache(required=False) is None
+
+
+def test_default_page_size_and_explicit_zero_parity(monkeypatch):
+    client_for(monkeypatch, "\n".join("hit" for _ in range(51)))
+    params = {"node_handle": ROOT, "query": "hit", "context_lines": 0}
+    implicit = dispatch("search", params)
+    assert implicit == dispatch("search", {**params, "offset": 0})
+    assert page_metadata(implicit) == (0, 50, True, 50)
+    last = dispatch("search", {**params, "offset": 50})
+    assert marked_numbers(last) == [51]
+    assert page_metadata(last) == (50, 1, False, None)
+
+
+@pytest.mark.parametrize("offset,expected,more,next_offset", [
+    (0, [ROOT, A], True, 2),
+    (1, [A, C], True, 3),
+    (2, [C, B], False, None),
+    (3, [B], False, None),
+    (4, [], False, None),
+    (2**70, [], False, None),
+])
+def test_subtree_page_global_order_end_and_no_publication(monkeypatch, offset, expected, more, next_offset):
+    client = client_for(monkeypatch, nodes=subtree())
+    view = client._cache_view_publisher.capture()
+    before = copy.deepcopy(view.nodes_export)
+    result = dispatch("search", {
+        "root_handle": ROOT, "query": "hit", "offset": offset,
+        "max_matches": 2, "context_lines": 0,
+    })
+    ids = re.findall(r"^Matched \d+ lines in ([\w-]+) ", result, re.MULTILINE)
+    assert ids == expected
+    assert page_metadata(result) == (offset, len(expected), more, next_offset)
+    if not expected:
+        assert f"No matching note lines at or after offset={offset}." in result
+    assert client._cache_view_publisher.capture() is view
+    assert view.nodes_export == before
+    client.get_node.assert_not_awaited()
+    client.update_node.assert_not_awaited()
+    client.create_node.assert_not_awaited()
+    client._adopt_coherence_head.assert_awaited_once()
+
+
+def test_offset_applies_after_name_filter_without_pruning_children(monkeypatch):
+    client_for(monkeypatch, nodes=subtree())
+    result = dispatch("search", {
+        "root_handle": ROOT, "query": "hit", "name_filter": "*Spec*",
+        "offset": 1, "max_matches": 1, "context_lines": 0,
+    })
+    assert re.findall(r"^Matched \d+ lines in ([\w-]+) ", result, re.MULTILINE) == [C]
+    assert page_metadata(result) == (1, 1, True, 2)
+
+
+def test_context_across_page_boundaries_marks_only_current_hits(monkeypatch):
+    client_for(monkeypatch, "hit one\nhit two\nhit three\nhit four\n")
+    result = dispatch("search", {
+        "node_handle": ROOT, "query": "hit", "offset": 1,
+        "max_matches": 2, "context_lines": 1,
+    })
+    assert "Lines 2, 3:\n  1 | hit one\n> 2 | hit two\n> 3 | hit three\n  4 | hit four" in result
+    assert marked_numbers(result) == [2, 3]
+    assert page_metadata(result) == (1, 2, True, 3)
+
+
+@pytest.mark.parametrize("offset", [0, 5])
+def test_empty_search_page_has_explicit_terminal_metadata(monkeypatch, offset):
+    client_for(monkeypatch, "")
+    result = dispatch("search", {"node_handle": ROOT, "query": "hit", "offset": offset})
+    assert "No matching note lines" in result
+    assert page_metadata(result) == (offset, 0, False, None)
+
+
+def test_pure_pager_stops_at_one_extra_hit_without_consuming_remaining_documents():
+    visited = []
+    def documents():
+        yield ROOT, NAME, "hit skipped\nno\nhit selected"
+        yield A, "next document", "gap\nhit lookahead\nnot scanned"
+        raise AssertionError("must stop without consuming another document")
+    def matches(line):
+        visited.append(line)
+        return "hit" in line
+    result = search_note_documents(documents(), matches, offset=1, max_matches=1, context_lines=0)
+    assert visited == ["hit skipped", "no", "hit selected", "gap", "hit lookahead"]
+    assert page_metadata(result) == (1, 1, True, 2)
+    assert marked_numbers(result) == [3]
+    assert f"lines in {A}" not in result
+
+
+def test_each_page_reads_live_source_again_without_retaining_snapshot(monkeypatch):
+    client = client_for(monkeypatch, "hit A\nhit B")
+    params = {"node_handle": ROOT, "query": "hit", "max_matches": 1, "context_lines": 0}
+    first = dispatch("search", params)
+    assert page_metadata(first) == (0, 1, True, 1)
+    # Inserting a hit before the previous page shifts positions by design.
+    client.get_node.return_value = WorkFlowyNode(id=ROOT, name=NAME, note="hit NEW\nhit A\nhit B")
+    second = dispatch("search", {**params, "offset": 1})
+    assert "> 2 | hit A" in second
+    assert page_metadata(second) == (1, 1, True, 2)
+    assert client.get_node.await_count == client._adopt_coherence_head.await_count == 2
+    assert current_operation_cache(required=False) is None
+
+
+def test_each_subtree_page_adopts_current_view_without_retaining_prior_view(monkeypatch):
+    from workflowy_mcp.coherence.cache_view import CacheView
+    client = client_for(monkeypatch, nodes=subtree())
+    params = {"root_handle": ROOT, "query": "hit", "max_matches": 1, "context_lines": 0}
+    assert page_metadata(dispatch("search", params)) == (0, 1, True, 1)
+    original = client._cache_view_publisher.capture()
+    changed = subtree()
+    changed[2]["note"] = "hit NEW A"
+    next_view = CacheView.build(
+        epoch_number=original.epoch_number, epoch_id=original.epoch_id,
+        adopted_sequence=1, nodes_export={"nodes": changed},
+    )
+    # Simulate another operation's publication, never mutate the pinned map.
+    monkeypatch.setattr(client._cache_view_publisher, "capture", lambda: next_view)
+    second = dispatch("search", {**params, "offset": 1})
+    assert "> 1 | hit NEW A" in second
+    assert page_metadata(second) == (1, 1, True, 2)
+    assert client._adopt_coherence_head.await_count == 2
+    client.get_node.assert_not_awaited()
+    client.update_node.assert_not_awaited()
+    assert current_operation_cache(required=False) is None

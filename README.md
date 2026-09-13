@@ -66,10 +66,37 @@ Matching is a literal substring by default, or Python regex with
 `is_regex=true`; `case_sensitive=false` by default. Each logical line is
 searched independently: no cross-line matches and **no Boolean/smart grammar**.
 A line with multiple hits counts once. `context_lines` defaults to 2 (0–10);
-`max_matches` defaults to 50 (1–200) and caps matched lines globally, not per
-node. Results group by full UUID/title, mark hits with `>`, merge overlapping
-context windows, and explicitly report truncation when another hit exists.
+`max_matches` defaults to 50 (1–200) and caps matched lines **per page**, globally
+across selected documents, not per node. `search.offset` is a **0-based count
+of matching lines to skip** (default 0, no upper bound), applied after
+`name_filter`. Unlike `read.offset`, it does **not** count all note lines.
+Results follow the existing scope traversal order, then ascending line order
+inside each note. They group by full UUID/title, mark selected page hits with
+`>`, and merge overlapping context windows. Context may overlap adjacent
+pages; skipped or lookahead hits shown as context are not marked/counted.
 An empty query or invalid regex is an error; whitespace is valid literal text.
+
+Every report ends with pagination metadata, including empty/past-end pages:
+
+```text
+Pagination: offset=0; returned_matches=200; has_more=true; next_offset=200.
+```
+
+Repeat the same search with the returned `next_offset` to continue past 200:
+
+```json
+{"verb":"search","params":{"node_handle":"[ap:K7M2QF]","query":"architecture","max_matches":200,"offset":200}}
+```
+
+`next_offset` is `offset + returned_matches` when another hit exists, otherwise
+`null` with `has_more=false`. The existing truncation notice now teaches that
+continuation. One extra matching line determines `has_more`; there is no full
+scan merely to count a total. Deep offsets rescan the preceding matches.
+Paging is **stateless**, not a frozen multi-call snapshot: each call performs
+the ordinary live read or operation-cache adoption. Changes to note text,
+titles or tree order between pages can cause repeats or omissions. Keep the
+scope/query/filter stable and restart from offset 0 if the source changes;
+no cursor, snapshot lease or cross-request cache alias is retained.
 
 The ONE pure line authority (`note_lines.split_note_lines`) normalizes
 CRLF/CR to LF, then uses Python `splitlines()`. Empty text has zero lines; a

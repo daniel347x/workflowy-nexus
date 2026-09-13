@@ -24626,17 +24626,20 @@ def _result_warnings(result: Any) -> tuple[Any, ...]:
 #   id=mcp-api@node-search,
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
 #   kind=ast,
-#   comment=Node-as-a-file grep front: single-node search delegates to the existing ONE live read and decoder; subtree search consumes the operation-pinned canonical map and established ordered scope walker, never live publisher state or per-descendant GETs. Pure line matching/formatting lives in note_lines; standard family boundary/finalizer own adoption and advisory framing. No cache writes, transport fork, or renderer.
+#   comment=Node-as-a-file paged grep front: single-node search delegates to the existing ONE live read and decoder; subtree search consumes the operation-pinned canonical map and established ordered scope walker, never live publisher state or per-descendant GETs. Pure matched-line offset/paging/formatting lives in note_lines; each call uses the standard family boundary/finalizer for adoption and advisories. No retained snapshot, cache writes, transport fork, or renderer.
 # ]
 async def _node_search_impl(
     query: str, *, node_handle: str | None = None, root_handle: str | None = None,
     name_filter: str | None = None, is_regex: bool = False,
     case_sensitive: bool = False, context_lines: int = 2, max_matches: int = 50,
+    offset: int = 0,
 ) -> str:
     """Search note lines only, including the root and hidden historical nodes.
 
-    Literal/regex matching is line-local (not smart/Boolean). The match cap
-    applies globally to matched LINES, not occurrences or context rows.
+    Literal/regex matching is line-local (not smart/Boolean). Offset skips
+    matched LINES globally; max_matches caps each page, not occurrences or
+    context rows. Every page is a new ordinary read; source edits can shift
+    results between calls. No cross-request cache view or cursor is retained.
     """
     from .mcp_api_registry import OperationValidationError
     from .note_lines import (
@@ -24660,6 +24663,7 @@ async def _node_search_impl(
             raise OperationValidationError("invalid_parameter_type", f"{name} must be a boolean")
     validate_line_integer(context_lines, "context_lines", 0, 10)
     validate_line_integer(max_matches, "max_matches", 1, 200)
+    validate_line_integer(offset, "offset", 0)
     matches = compile_note_query(query, is_regex=is_regex, case_sensitive=case_sensitive)
     accepts_name = compile_note_name_filter(name_filter)
 
@@ -24684,6 +24688,7 @@ async def _node_search_impl(
         source = "Source: pinned operation cache (root and all descendants, including completed/suppressed nodes and child Docks)."
     return source + "\n\n" + search_note_documents(
         documents, matches, context_lines=context_lines, max_matches=max_matches,
+        offset=offset,
     )
 
 
@@ -24741,6 +24746,7 @@ def build_node_registry() -> OperationRegistry:
                 case_sensitive=params.get("case_sensitive", False),
                 context_lines=params.get("context_lines", 2),
                 max_matches=params.get("max_matches", 50),
+                offset=params.get("offset", 0),
             )
         except OperationValidationError as exc:
             return make_error(
@@ -24952,7 +24958,7 @@ def build_node_registry() -> OperationRegistry:
             family="node",
             verb="search",
             cache_backed=True,
-            summary="Grep semantic note lines: one live node or a pinned-cache subtree; grouped UUID/title, 1-based line numbers, marked hits and context. Not a rendered outline or smart/Boolean search.",
+            summary="Grep semantic note lines: one live node or a pinned-cache subtree; grouped UUID/title, 1-based line numbers, marked hits and context. Page with matched-line offset/max_matches; returns has_more/next_offset. Not a rendered outline or smart/Boolean search.",
             side_effects=("pure_read",),
             async_mode="never",
             params_schema={
@@ -24965,14 +24971,20 @@ def build_node_registry() -> OperationRegistry:
                     "is_regex": {"type": "boolean", "default": False},
                     "case_sensitive": {"type": "boolean", "default": False},
                     "context_lines": {"type": "integer", "minimum": 0, "maximum": 10, "default": 2},
-                    "max_matches": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "Global matched-line cap, not occurrence/context count; an extra hit produces an explicit truncation footer."},
+                    "max_matches": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "Per-page matched-line cap across all selected documents, not occurrence/context count. One extra hit determines has_more; use next_offset to continue beyond 200."},
+                    "offset": {"type": "integer", "minimum": 0, "default": 0, "description": "0-based count of matching note lines to skip globally after name_filter, NOT a note-line offset. Stateless: repeat the same scope/query/options with next_offset; edits between calls can shift results."},
                 },
                 "required": ["query"],
                 "additionalProperties": False,
             },
             returns={"description": (
                 "Plain grep report, grouped by full UUID and title; overlapping context windows "
-                "merge, > marks selected hit lines, N | text uses 1-based note-body numbers. "
+                "merge within each page, > marks only selected page hits, N | text uses 1-based note-body numbers. "
+                "Pagination footer always reports offset, returned_matches, has_more and next_offset "
+                "(null at end, including empty/past-end pages); no total-count scan. Context may "
+                "overlap adjacent pages without counting those lines twice. Matching lines follow "
+                "existing scope traversal order, then ascending note-line order. Pages are independent "
+                "reads, not a frozen multi-call snapshot: source changes can shift results. "
                 "Exactly one of node_handle (ONE live GET) or root_handle (pinned operation "
                 "CacheView, no per-node GETs) is required. The root, completed/suppressed nodes "
                 "and child Docks are included; name_filter selects documents, never prunes branches. "
@@ -24981,6 +24993,7 @@ def build_node_registry() -> OperationRegistry:
             )},
             examples=(
                 {"call": {"verb": "search", "params": {"node_handle": "[ap:K7M2QF]", "query": "architecture"}}},
+                {"call": {"verb": "search", "params": {"node_handle": "[ap:K7M2QF]", "query": "architecture", "max_matches": 200, "offset": 200}}},
                 {"call": {"verb": "search", "params": {"root_handle": "[ap:K7M2QF]", "name_filter": "*Spec*", "query": "^## ", "is_regex": True, "context_lines": 1}}},
             ),
             related=("node.read", "node.edit", "lightning_rod.render_search", "slice_group.sift"),
