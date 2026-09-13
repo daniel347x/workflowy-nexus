@@ -24771,11 +24771,35 @@ def build_node_registry() -> OperationRegistry:
         )
 
     async def _edit(params: dict[str, Any]) -> Any:
+        # File input is only an alternate source for the existing whole-note
+        # edit. Standard dispatch admission/boundaries have already run; no
+        # new writer, identity resolver, cache publication or capture path.
+        note = params.get("note")
+        note_file = params.get("note_file")
+        if note_file is not None:
+            conflicts = [
+                key for key in ("note", "note_search", "note_replace", "note_edits")
+                if params.get(key) is not None
+            ]
+            if conflicts:
+                return make_error(
+                    family="node", operation="node.edit",
+                    code="invalid_parameter_combination",
+                    message=(
+                        "note_file replaces the whole note and cannot be combined with "
+                        + ", ".join(conflicts)
+                        + ". Supply either a file, inline note, or note search/replace."
+                    ),
+                    operation_spec=registry.resolve("edit"),
+                )
+            from .client.api_client_nexus import _read_note_file_text
+
+            _path, note = _read_note_file_text(note_file, context="node.edit")
         try:
             result = await _node_edit_impl(
                 params["node_handle"],
                 name=params.get("name"),
-                note=params.get("note"),
+                note=note,
                 note_search=params.get("note_search"),
                 note_replace=params.get("note_replace"),
                 note_edits=params.get("note_edits"),
@@ -25006,7 +25030,7 @@ def build_node_registry() -> OperationRegistry:
             family="node",
             verb="edit",
             cache_backed=True,
-            summary="Edit one Workflowy node or its note document. A name update replaces only ordinary title text: supplying trailing #tags or a new/changed leading [ap:] handle is a loud error; the node's existing tags and AP-ID are preserved automatically.",
+            summary="Edit one Workflowy node or Anchor Point note; note_file replaces the whole note from an absolute-path UTF-8 file (exclusive with inline note/search-replace). A name update replaces only ordinary title text: supplied trailing #tags or a new/changed [ap:] handle error loudly; existing tags and AP-ID are preserved.",
             side_effects=("workflowy_mutation",),
             async_mode="never",
             params_schema={
@@ -25029,6 +25053,21 @@ def build_node_registry() -> OperationRegistry:
                         ),
                     },
                     "note": string_or_null,
+                    "note_file": {
+                        "type": ["string", "null"],
+                        "description": (
+                            "Replace this existing node's ENTIRE note from a non-blank absolute "
+                            "path on the MCP server host. Same strict UTF-8 and CRLF/CR-to-LF "
+                            "reader as point.capture(note_file=...). File contents are semantic "
+                            "text, not an ETCH payload; no Markdown parsing or entity decoding. "
+                            "An empty file clears the note. Filename never changes the title, "
+                            "AP-ID or tags; UUID, children and position are preserved. Optional "
+                            "name/layout_mode still use ordinary edit rules. Mutually exclusive "
+                            "with non-null note, note_search, note_replace or note_edits. File "
+                            "errors fail before the edit; no write occurs. Same overwrite semantics "
+                            "as note=, including mapped-note metadata: read live before replacing."
+                        ),
+                    },
                     "layout_mode": {
                         "type": ["string", "null"],
                         "enum": ["bullets", "todo", "h1", "h2", "h3", None],
@@ -25058,8 +25097,11 @@ def build_node_registry() -> OperationRegistry:
                 "required": ["node_handle"],
                 "additionalProperties": False,
             },
-            returns={"description": "Raw diff report for note edits; otherwise standardized mutation acknowledgement."},
-            examples=({"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "name": "Updated title"}}},),
+            returns={"description": "Raw diff report for search/replace; otherwise standardized metadata-only mutation acknowledgement, including note_file replacement. File content is not echoed; same existing edit path, no capture or subtree replacement."},
+            examples=(
+                {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "name": "Updated title"}}},
+                {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "note_file": "C:/notes/replacement.md"}}},
+            ),
             related=("node.read", "tag.add", "tag.remove", "tag.rename", "anchor.point.assign_id", "anchor.point.remove_id"),
             handler=_edit,
             param_aliases={"node_id": "node_handle"},

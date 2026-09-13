@@ -63,6 +63,40 @@ the unchanged ordinary read behavior. UUIDs, unique prefixes, and AP-IDs
 use the existing shared handle resolver. No cache/journal writes or
 render-pipeline changes are introduced by this artifact-delivery option.
 
+## Replace an existing node or Anchor Point note from a file
+
+Call the `node` family using the existing node's UUID, prefix or AP-ID:
+
+```json
+{"verb":"edit","params":{"node_handle":"[ap:K7M2QF]","note_file":"C:/notes/replacement.md"}}
+```
+
+This **replaces the entire note**, not the node or its subtree. The filename
+is ignored for naming: the UUID, AP-ID, title, tags, children and position are
+preserved unless you also explicitly request an ordinary `name` or
+`layout_mode` edit. Nothing is captured as a new node or parsed into headings.
+
+`note_file` must be a non-blank **absolute path on the MCP server host** to an
+existing UTF-8 text file. Capture and replacement share one strict reader:
+CRLF/CR become LF, while whitespace, Markdown, literal entities and any UTF-8
+BOM are retained. **An empty file clears the note.** Missing, unreadable,
+directory, relative-path and invalid-UTF-8 inputs fail before the edit; there
+is no replacement-character fallback or partial file import.
+
+A non-null `note_file` cannot combine with non-null `note`, `note_search`,
+`note_replace` or `note_edits`. Omitted/null `note_file` leaves the existing
+inline edit behavior unchanged. The ordinary metadata-only acknowledgement
+is returned, without echoing the imported document.
+
+Read the existing note before replacing it. This has exactly the same
+whole-note overwrite semantics as `note=`: it does not merge concurrent edits
+or automatically preserve a mapped note's metadata header. If that header
+must remain, include it in the replacement content.
+
+The file is loaded at the family edge after normal admission, then the
+existing `_node_edit_impl` / `_node_edit_core` path owns the update. No new
+mutation transport, claim path, cache write, AP-ID allocation or UI change.
+
 ## Node-as-a-file: line windows and note grep
 
 Use the `node` family to inspect long Anchor Point notes without exporting

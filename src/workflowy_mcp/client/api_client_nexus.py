@@ -2652,6 +2652,49 @@ def _anchor_uuid_cache_miss_error(
     )
 
 
+def _read_note_file_text(note_file: str, *, context: str) -> tuple[str, str]:
+    """Shared capture/edit file reader: absolute path, strict UTF-8, LF newlines.
+
+    Returns the normalized path and semantic note text, including empty text.
+    Does not derive a title, parse Markdown, decode entities, or touch Workflowy.
+    ``context`` supplies the calling operation's teaching-error prefix only.
+    """
+    raw = str(note_file or "").strip()
+    if not raw:
+        raise NetworkError(
+            f"{context} note_file: empty path. Pass an ABSOLUTE path to a "
+            "UTF-8 text file on the MCP server host."
+        )
+    if not _looks_absolute_path(raw):
+        raise NetworkError(
+            f"{context} note_file must be an ABSOLUTE path (got {raw!r}). "
+            "The MCP server's working directory is host-dependent, so a "
+            "relative path would resolve unpredictably."
+        )
+    if not os.path.isfile(raw):
+        raise NetworkError(
+            f"{context} note_file {raw!r} is not an existing file on the "
+            "MCP server host (missing, or a directory)."
+        )
+    try:
+        # Preserve the established capture contract: strict UTF-8 and
+        # universal-newlines conversion, no replacement decode or Markdown parsing.
+        with open(raw, "r", encoding="utf-8", newline=None) as f:
+            text = f.read()
+    except UnicodeDecodeError as e:
+        raise NetworkError(
+            f"{context} note_file {raw!r} is not valid UTF-8 text ({e}). "
+            "Convert the file to UTF-8 and retry -- the note is ingested "
+            "verbatim, so a binary / replacement-char fallback is never "
+            "silently substituted."
+        ) from e
+    except OSError as e:
+        raise NetworkError(
+            f"{context} note_file {raw!r} could not be read: {e}"
+        ) from e
+    return raw, text
+
+
 # @beacon[
 #   id=note-sessions@_node_payload_from_note_file,
 #   role=_node_payload_from_note_file(note_file, name_override=None),
@@ -2664,6 +2707,9 @@ def _node_payload_from_note_file(
     name_override: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Normalize a ``note_file`` path into the standard single-node ETCH payload.
+
+    Uses the same ``_read_note_file_text`` reader as node.edit(note_file=...).
+    Title derivation and capture metadata remain owned by this adapter.
 
     The file becomes exactly ONE node: the file's STEM (basename WITHOUT its
     extension -- deliberately extension-free so the captured node is never
@@ -2704,39 +2750,7 @@ def _node_payload_from_note_file(
     node name. A stem that does not match is just a filename (pass-through).
     This transform is SKIPPED when ``name_override`` is supplied.
     """
-    raw = str(note_file or "").strip()
-    if not raw:
-        raise NetworkError(
-            "add_to_anchor note_file: empty path. Pass an ABSOLUTE path to a "
-            "UTF-8 text file on the MCP server host."
-        )
-    if not _looks_absolute_path(raw):
-        raise NetworkError(
-            f"add_to_anchor note_file must be an ABSOLUTE path (got {raw!r}). "
-            "The MCP server's working directory is host-dependent, so a "
-            "relative path would resolve unpredictably."
-        )
-    if not os.path.isfile(raw):
-        raise NetworkError(
-            f"add_to_anchor note_file {raw!r} is not an existing file on the "
-            "MCP server host (missing, or a directory)."
-        )
-    try:
-        # newline=None (universal newlines) => CRLF/CR translated to LF on
-        # read, matching the system's 'final note is always pure LF' convention.
-        with open(raw, "r", encoding="utf-8", newline=None) as f:
-            text = f.read()
-    except UnicodeDecodeError as e:
-        raise NetworkError(
-            f"add_to_anchor note_file {raw!r} is not valid UTF-8 text ({e}). "
-            "Convert the file to UTF-8 and retry -- the note is ingested "
-            "verbatim, so a binary / replacement-char fallback is never "
-            "silently substituted."
-        ) from e
-    except OSError as e:
-        raise NetworkError(
-            f"add_to_anchor note_file {raw!r} could not be read: {e}"
-        ) from e
+    raw, text = _read_note_file_text(note_file, context="add_to_anchor")
 
     # ---- name_override branch (Dan, 2026) ----
     # When name_override is supplied, the name comes from the caller -- not
