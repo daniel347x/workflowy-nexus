@@ -12462,7 +12462,7 @@ def _apply_note_search_replace(
 def _render_note_unified_diff(before: str, after: str, *, context_lines: int = 3) -> str:
     """Render a unified diff of two semantic (GUI-visible) note bodies.
 
-    THE single diff primitive for edit_node's search-and-replace report. Stdlib
+    THE single diff primitive for search/replace and opt-in whole-note reports. Stdlib
     difflib only -- zero new dependency. Line-oriented (natural for Markdown).
     ONE aggregate before->after diff for the whole batch. splitlines(keepends=True)
     keeps real line endings, and any chunk lacking a trailing newline (a final
@@ -12488,7 +12488,7 @@ def _render_note_unified_diff(before: str, after: str, *, context_lines: int = 3
 #   kind=ast,
 # ]
 def _render_note_edit_report(metadata: dict, diff: str) -> str:
-    """Render the agent/human-facing search-and-replace result as ONE document.
+    """Render any note-edit diff result as ONE agent/human-facing document.
 
     Metadata is a small pretty-printed JSON object at the top. That object then
     ENDS; after a blank line, the unified diff is appended as literal raw text
@@ -12576,7 +12576,16 @@ def _render_note_edit_report(metadata: dict, diff: str) -> str:
         "re-wrapped by Workflowy on write). Newline handling is automatic (CRLF, "
         "LF, CR all normalized to LF for matching, and the final submitted note "
         "is always pure LF, including the replacement text).\n\n"
-        "RESPONSE NOTE-OMISSION: the returned node preserves id/name/timestamps/"
+        "WHOLE-NOTE DIFF: return_diff=true applies note= normally, then returns "
+        "the same raw metadata-plus-diff format (not a dry run). Default false "
+        "keeps the metadata-only acknowledgement. It requires a note operation; "
+        "name/layout-only requests are rejected. Empty note clears it. One live "
+        "snapshot is shared with name composition; inline text is not normalized. "
+        "Identical replacements still invoke update (no_op=false, note_changed=false). "
+        "Search/replace reports are unaffected by either flag value. Raw diff output "
+        "has no size cap or truncation; request cautiously for large documents.\n\n"
+        "RESPONSE NOTE-OMISSION (default whole-note/name/layout mode): "
+        "the returned node preserves id/name/timestamps/"
         "layout metadata, but the note BODY is intentionally omitted (note=null) "
         "from the agent-facing result -- returning an entire long Markdown note "
         "after a tiny edit is wasteful (we do not return a whole file just "
@@ -12616,6 +12625,7 @@ async def _node_edit_impl(
     _completed: bool | None = None,
     *,
     replace_all: bool = False,
+    return_diff: bool = False,
 ) -> WorkFlowyNode | str:
     """Update an existing WorkFlowy node.
 
@@ -12631,7 +12641,15 @@ async def _node_edit_impl(
             The node's existing trailing tags and existing AP-ID are
             preserved automatically -- pass only the new title text. An
             identical existing AP-ID may be repeated unchanged.
-        note: New note/description (optional)
+        note: New note/description (optional); empty string clears it.
+        return_diff: Boolean, false by default. Whole-note input opts into the
+            existing raw metadata-plus-diff report after the normal update;
+            not a dry run. The old note is decoded from the ONE memoized live
+            snapshot shared with name composition. Incoming semantic text is
+            not decoded or normalized. Search/replace reports are unchanged
+            for either flag value. True requires a note operation, not only
+            name/layout. Identical replacement still invokes update and reports
+            no_op=false, note_changed=false. No output-size cap or truncation.
         note_search: Text to search for in the current note. When provided, the
             tool fetches the node, decodes one layer of HTML entities (wire →
             semantic, the GUI-visible form), replaces the first occurrence by
@@ -12699,9 +12717,13 @@ async def _node_edit_impl(
         _completed: New completion status (not used - use complete_node/uncomplete_node)
 
     Returns:
-        Plain-update mode (name / layout_mode / wholesale note=): the updated
-            WorkFlowy node with the note body omitted (note=None) -- a
-            metadata-only confirmation.
+        Plain-update mode (name / layout_mode / wholesale note= without
+            return_diff=true): the updated WorkFlowy node with the note body
+            omitted (note=None) -- a metadata-only confirmation.
+        Whole-note return_diff=true: the same raw report format below, with
+            success/no_op/note_changed/node_id only (no search ledger). Before
+            is live decoded text; after is the submitted semantic note, not a
+            new readback. Identical text still invokes update, so no_op=false.
         Search-and-replace modes (note_search/note_replace single edit, OR
             note_edits multi-edit): ONE raw text document. A small pretty-
             printed JSON metadata object appears at the top and ENDS; after a
@@ -12736,6 +12758,7 @@ async def _node_edit_impl(
         layout_mode=layout_mode,
         _completed=_completed,
         replace_all=replace_all,
+        return_diff=return_diff,
     )
 
 
@@ -12743,7 +12766,7 @@ async def _node_edit_impl(
 #   id=server@_node_edit_core,
 #   slice_labels=nexus-core-v1,core-v1-keep,nexus--tags,nexus--note-sessions,
 #   kind=ast,
-#   comment=Shared async core behind workflowy_edit_node / node.edit AND the narrow internal protected-region channels. Every name write is composed from ONE live GET snapshot (memoized _fetch_current_node; the note search-and-replace path reuses the SAME node, so a name+note combo costs one read + one write) via the pure _compose_protected_name policy -- supplied trailing #tags or a new/changed leading [ap:] handle raise ProtectedNameViolation (loud, zero mutation); existing tags/AP-ID auto-preserve. Internal callers get exactly ONE narrow channel, never a generic infrastructure bypass: anchor.dock.update passes _tag_transform; anchor.point.assign_id passes _assign_ap_core; anchor.point.remove_id passes _remove_ap_id; the node emoji verbs (update_emoji / prepend_emoji / append_emoji) pass _leading_emoji_mutation; all may inject _current_node to reuse their own live read.
+#   comment=Shared async core behind workflowy_edit_node / node.edit AND the narrow internal protected-region channels. Every name write is composed from ONE live GET snapshot (memoized _fetch_current_node; note search/replace and opt-in whole-note return_diff reuse the SAME node, so a name+note combo costs one read + one write) via the pure _compose_protected_name policy -- supplied trailing #tags or a new/changed leading [ap:] handle raise ProtectedNameViolation (loud, zero mutation); existing tags/AP-ID auto-preserve. Internal callers get exactly ONE narrow channel, never a generic infrastructure bypass: anchor.dock.update passes _tag_transform; anchor.point.assign_id passes _assign_ap_core; anchor.point.remove_id passes _remove_ap_id; the node emoji verbs (update_emoji / prepend_emoji / append_emoji) pass _leading_emoji_mutation; all may inject _current_node to reuse their own live read.
 # ]
 async def _node_edit_core(
     node_id: str,
@@ -12756,6 +12779,7 @@ async def _node_edit_core(
     _completed: bool | None = None,
     *,
     replace_all: bool = False,
+    return_diff: bool = False,
     _tag_transform=None,
     _assign_ap_core: str | None = None,
     _remove_ap_id: bool = False,
@@ -12768,6 +12792,11 @@ async def _node_edit_core(
     entry may explicitly override it, including false. All flags are checked
     before live reads, and only the pure per-entry text transform changes:
     existing identity, snapshot, mutation and reporting rails are retained.
+    return_diff opts whole-note replacements into the SAME report format;
+    their before text comes from the memoized live snapshot, canonically
+    decoded without newline normalization. The after text is the submitted
+    semantic note, not an additional readback. Identical input still reaches
+    update_node. Raw reports have no output-size cap (existing limitation).
 
     The public wrapper (:func:`_node_edit_impl`, exposed as
     ``workflowy_edit_node`` / ``node.edit``) passes no internal channels.
@@ -12789,6 +12818,10 @@ async def _node_edit_core(
     # _completed (deprecated here -- use complete_node/uncomplete_node).
     # note_replace requires note_search, and every search string must be
     # non-empty (an empty string would silently match at index 0 of the note).
+    if not isinstance(return_diff, bool):
+        raise ValueError("return_diff must be a boolean")
+    if return_diff and note is None and note_search is None and note_edits is None:
+        raise ValueError("return_diff=true requires note or note search/replace; it is inapplicable to name/layout-only requests.")
     if not isinstance(replace_all, bool):
         raise ValueError("replace_all must be a boolean")
     if replace_all and note_search is None and note_edits is None:
@@ -12923,9 +12956,10 @@ async def _node_edit_core(
 
     client = get_client()
 
-    # ONE live snapshot per write (protected-name policy): the note
-    # search-and-replace path AND the name composition below BOTH draw from
-    # this single memoized fetch -- a combined name+note edit costs ONE read
+    # ONE live snapshot per write (protected-name policy): note operations
+    # needing old text (search/replace or return_diff) AND name composition
+    # below BOTH draw from this single memoized fetch -- a combined name+note
+    # edit costs ONE read
     # + ONE write, never two reads. An internal caller that already holds a
     # fresh live node injects it via _current_node (anchor.dock.update /
     # anchor.point.assign_id), in which case no GET is issued here at all.
@@ -12952,14 +12986,21 @@ async def _node_edit_core(
     # endpoint.
     node_id = await _resolve_mutator_node_id(node_id, label="workflowy_edit_node")
 
-    # Search-and-replace report state (single + multi). note_before snapshots
-    # the pre-edit semantic note for the diff; edit_results is the compact
-    # per-edit ledger; edits_applied counts matched edits. Initialized here so
-    # the post-write return can reference them regardless of which mode ran.
+    # Note report state: search/replace always reports; whole-note replacement
+    # reports only with return_diff. note_before is live semantic text; the
+    # compact per-entry ledger remains exclusive to search/replace.
     search_replace_used = note_search is not None or normalized_edits is not None
     note_before: str | None = None
     edit_results: list[dict] = []
     edits_applied = 0
+
+    if return_diff and not search_replace_used:
+        # Whole-note input is already semantic (file input was loaded at the
+        # family edge). Decode ONLY the old wire note, sharing this snapshot
+        # with protected-name composition. Do not normalize either string for
+        # display: inline newlines and the file reader's LF behavior stay intact.
+        current_node = await _fetch_current_node()
+        note_before = _note_wire_to_semantic(current_node.note or "")
 
     # --- NOTE SEARCH-AND-REPLACE modes (single + multi) ---
     # When a search-and-replace form is provided, fetch the node's current
@@ -13127,25 +13168,25 @@ async def _node_edit_core(
         node = await client.update_node(node_id, request)
         if _rate_limiter:
             _rate_limiter.on_success()
-        if search_replace_used:
-            # SEARCH-AND-REPLACE report (single + multi): compact metadata at
-            # top, then the unified diff. The note body is NOT echoed (only the
-            # change), the full search/replace strings are NOT echoed, and the
-            # node object is NOT dumped (node_id suffices) -- "metadata at top,
-            # then just the diff." note_changed is honest: a matched edit that
-            # produced identical text (replace-with-same) reports no change and
-            # an empty diff, even though a write occurred.
+        if search_replace_used or return_diff:
+            # The existing report contract also serves opt-in whole-note
+            # replacements, without inventing search/replace ledger rows.
+            # Identical replacement still invoked update_node: no_op is false,
+            # independently of note_changed and the (possibly empty) diff.
             note_changed = note is not None and note != note_before
             metadata = {
                 "success": True,
                 "no_op": False,
                 "note_changed": note_changed,
                 "node_id": node_id,
-                "edits_requested": len(edit_results),
-                "edits_applied": edits_applied,
-                "edits_noop": len(edit_results) - edits_applied,
-                "edit_results": edit_results,
             }
+            if search_replace_used:
+                metadata.update({
+                    "edits_requested": len(edit_results),
+                    "edits_applied": edits_applied,
+                    "edits_noop": len(edit_results) - edits_applied,
+                    "edit_results": edit_results,
+                })
             diff = _render_note_unified_diff(note_before, note) if note_changed else ""
             return _render_note_edit_report(metadata, diff)
         return _redacted_response_node(node)
@@ -24837,6 +24878,7 @@ def build_node_registry() -> OperationRegistry:
                 note_edits=params.get("note_edits"),
                 layout_mode=params.get("layout_mode"),
                 replace_all=params.get("replace_all", False),
+                return_diff=params.get("return_diff", False),
             )
         except ProtectedNameViolation as exc:
             return _error("edit", exc)
@@ -25063,7 +25105,7 @@ def build_node_registry() -> OperationRegistry:
             family="node",
             verb="edit",
             cache_backed=True,
-            summary="Edit one Workflowy node or Anchor Point note. Search/replace supports replace_all globally or per note_edits entry (default false). note_file replaces the whole note from an absolute UTF-8 file. Name updates preserve existing tags/AP-ID; supplied tags or new/changed AP-ID error loudly.",
+            summary="Edit one Workflowy node or Anchor Point note. Search/replace supports replace_all globally or per note_edits entry (default false). note_file replaces the whole note from an absolute UTF-8 file; return_diff=true optionally returns its diff (also with note). Name updates preserve existing tags/AP-ID; supplied tags or new/changed AP-ID error loudly.",
             side_effects=("workflowy_mutation",),
             async_mode="never",
             params_schema={
@@ -25086,6 +25128,21 @@ def build_node_registry() -> OperationRegistry:
                         ),
                     },
                     "note": string_or_null,
+                    "return_diff": {
+                        "type": "boolean", "default": False,
+                        "description": (
+                            "Opt into the existing raw JSON-metadata-plus-unified-diff report for "
+                            "whole-note note/note_file replacements AFTER applying the update (not a dry run). "
+                            "Omitted/false retains the metadata-only acknowledgement. Search/replace "
+                            "always returns its existing report regardless of this flag. True requires "
+                            "a note operation; name/layout-only requests are rejected. Empty note/file "
+                            "clears the note. One memoized live snapshot shared with name composition; "
+                            "no extra verification read. Identical replacements still invoke update: "
+                            "no_op=false, note_changed=false, empty diff. Inline text is not normalized; "
+                            "note_file retains its existing UTF-8/LF reader. Raw diff output has no "
+                            "size cap or truncation; use cautiously for large documents."
+                        ),
+                    },
                     "note_file": {
                         "type": ["string", "null"],
                         "description": (
@@ -25145,10 +25202,12 @@ def build_node_registry() -> OperationRegistry:
                 "required": ["node_handle"],
                 "additionalProperties": False,
             },
-            returns={"description": "Raw diff report for search/replace; replace-all entries add replace_all=true and replacement_count (zero on miss); index remains the first match's pre-entry index. edits_applied/edits_noop count entries, not occurrences. Default first-match report unchanged. Otherwise standardized metadata-only mutation acknowledgement, including note_file replacement; no file-content echo or subtree replacement."},
+            returns={"description": "Raw diff report for search/replace; replace-all entries add replace_all=true and replacement_count (zero on miss); index remains the first match's pre-entry index. edits_applied/edits_noop count entries, not occurrences. Default first-match report unchanged. Whole-note note/note_file with return_diff=true uses the same raw report: JSON metadata (success, no_op, note_changed, node_id) followed by a blank line and the unified diff, not a JSON diff field; no search ledger. Diff compares the live canonically decoded old note to the submitted semantic replacement, not a new readback. no_op=false even for identical replacements (update still invoked). Otherwise standardized metadata-only mutation acknowledgement; no file-content echo or subtree replacement. Existing raw report path has no output-size cap; nothing is silently truncated."},
             examples=(
                 {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "name": "Updated title"}}},
                 {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "note_file": "C:/notes/replacement.md"}}},
+                {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "note_file": "C:/notes/replacement.md", "return_diff": True}}},
+                {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "note": "# Updated\n\nNew body.", "return_diff": True}}},
                 {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "note_search": "old", "note_replace": "new", "replace_all": True}}},
                 {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "replace_all": True, "note_edits": [{"search": "old", "replace": "new"}, {"search": "first", "replace": "one", "replace_all": False}]}}},
             ),
