@@ -339,6 +339,11 @@ def test_peek_priority_shape_and_child_dock_signpost(monkeypatch):
         "is_local_dock": True,
         "has_children": True,
         "child_count": 1,
+        "descendant_count": 1,
+        "self_bytes": len("[ap:ABC123] Child #wfy-ns--local".encode("utf-8")),
+        "subtree_bytes": len("[ap:ABC123] Child #wfy-ns--localGrandchild".encode("utf-8")),
+        "depth": 0,
+        "completed": False,
     }
 
 

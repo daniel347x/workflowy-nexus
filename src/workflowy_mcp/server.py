@@ -26831,7 +26831,7 @@ def _normalize_inventory_view(
 #   role=ƒ _render_dock_peek_raw_text(dock_name, root_note, rows, show_ids, show_counts, show_description, max_chars),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
 #   kind=ast,
-#   comment=Pure compact serializer for anchor.dock.peek: one raw-text outline of a Dock's direct children. The header carries the Dock name + child count + the id-mode teaching note and always ends detail='full' for JSON; an optional one-line description excerpt below the header is metadata-stripped via the established preview helper, whitespace-collapsed, and middle-ellipsised. The ID column holds [ap:CORE] when present (default) or the bare 8-char UUID prefix (show_ids=true); its width is computed from the widest displayed id string (AP cores are VARIABLE-length base36 -- no fixed-width assumptions), and the whole column + separator is omitted when no row carries an AP-ID. In AP mode the leading AP token is removed from the displayed name via the ONE _split_leading_ap_handle (decoration/title rejoined with ONE display space) so the handle appears exactly once; in UUID mode the name keeps its AP-ID. Suffixes: ' ▸N' child count (show_counts), ' ⚓' child Dock, ' Ⓛ' local child Dock. Pure; no I/O.,
+#   comment=Pure compact Dock-peek serializer. AP-ID with UUID-prefix fallback on every row, recursive indentation, four source metrics shared with the Dock header, and explicit Dock/local/completed flags with a legend. Truncates display text only; metadata includes unstripped source content. Does not acquire data, mutate rows, render documents or decide traversal boundaries.
 # ]
 def _render_dock_peek_raw_text(
     *,
@@ -26842,17 +26842,22 @@ def _render_dock_peek_raw_text(
     show_counts: bool = True,
     show_description: bool = True,
     max_chars: int = 256,
+    root_metrics: dict[str, int] | None = None,
+    recursive: bool = False,
 ) -> str:
-    """Serialize one Dock's direct-child rows as the compact peek outline."""
+    """Serialize Dock inventory rows; source metrics never depend on row depth."""
+    from .dock_peek_metrics import format_dock_peek_metrics
+
     count = len(rows)
-    child_noun = "child" if count == 1 else "children"
+    child_noun = "rows (recursive; stops at nested Docks)" if recursive else ("child" if count == 1 else "children")
     id_note = (
         "8-char UUID prefixes · AP-IDs stay in the name"
         if show_ids
-        else "AP-IDs shown when present · show_ids=true for UUIDs"
+        else "AP-ID or 8-char UUID prefix · show_ids=true for UUIDs"
     )
+    root_suffix = format_dock_peek_metrics(root_metrics) if show_counts and root_metrics is not None else ""
     header = (
-        f"{_middle_ellipsis(dock_name, max_chars)} — {count} {child_noun} · "
+        f"{_middle_ellipsis(dock_name, max_chars)}{root_suffix} — {count} {child_noun} · "
         f"{id_note} · detail='full' for JSON"
     )
     lines: list[str] = [header]
@@ -26863,9 +26868,16 @@ def _render_dock_peek_raw_text(
         one_line = " ".join(str(excerpt).split())
         if one_line:
             lines.append(f"> {_middle_ellipsis(one_line, max_chars)}")
+    lines.append("Key: ⚓ Dock (recursion stops here) · Ⓛ local Dock · ✓ completed")
+    if show_counts:
+        lines.append(
+            "Metrics: ▸ direct children · desc all descendants · self title+note UTF-8 size "
+            "· tree self+all descendants; includes completed/suppressed content and content "
+            "behind Dock signposts. Snapshot facts, not live verification."
+        )
     lines.append("")
     if not rows:
-        lines.append("(no direct children)")
+        lines.append("(no descendants)" if recursive else "(no direct children)")
         return "\n".join(lines)
 
     id_strings: list[str] = []
@@ -26879,7 +26891,7 @@ def _render_dock_peek_raw_text(
             id_strings.append(_short_handle_prefix(row.get("uuid")))
         else:
             ap_id = str(row.get("ap_id") or "")
-            id_strings.append(ap_id)
+            id_strings.append(ap_id or _short_handle_prefix(row.get("uuid")) or "?")
             if ap_id:
                 # The ID column shows the AP-ID; remove the leading AP token
                 # from the displayed name so the handle appears EXACTLY ONCE.
@@ -26898,23 +26910,17 @@ def _render_dock_peek_raw_text(
                     name = " ".join(regions)
         names.append(name)
     width = max(len(value) for value in id_strings)
-    # Default mode with zero AP-IDs: omit the entirely-empty column AND its
-    # separator rather than emitting a page of ' | ' prefixes.
-    omit_column = not show_ids and width == 0
     for row, id_str, name in zip(rows, id_strings, names):
-        suffix = ""
-        child_count = int(row.get("child_count") or 0)
-        if show_counts and child_count > 0:
-            suffix += f" ▸{child_count}"
+        suffix = format_dock_peek_metrics(row) if show_counts else ""
         if row.get("is_dock"):
             suffix += " ⚓"
         if row.get("is_local_dock"):
             suffix += " Ⓛ"
+        if row.get("completed"):
+            suffix += " ✓"
         name = _middle_ellipsis(name, max_chars)
-        if omit_column:
-            lines.append(f"{name}{suffix}")
-        else:
-            lines.append(f"{id_str.ljust(width)} | {name}{suffix}")
+        indent = "    " * int(row.get("depth") or 0) if recursive else ""
+        lines.append(f"{id_str.ljust(width)} | {indent}{name}{suffix}")
     return "\n".join(lines)
 
 
@@ -27382,7 +27388,7 @@ async def _anchor_dock_demote_impl(
 #   role=⚡ _anchor_dock_peek_impl(dock_handle, target_tab, detail, show_ids, show_counts, show_description, max_chars),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
 #   kind=ast,
-#   comment=Anchor Dock direct-child inventory front. Builds the priority-ordered row set ONCE (one config read + one cache map -- exactly the established acquisition path); detail='compact' (THE default everywhere) passes the semantic rows + the already-loaded root to the pure _render_dock_peek_raw_text serializer (AP-ID separation via the ONE _split_leading_ap_handle, never a new regex); detail='full' is the explicit escape hatch returning the established structured payload byte-for-byte.,
+#   comment=Dock-peek read-only inventory front: existing one config read/resolver/pinned map, plus an owned source-metrics index. Direct children remain default; recursive=true walks ordinary descendants in document order but emits nested Docks as marked non-descending signposts. All four totals still cover the full source subtree. No new live reads, mutation claims, cache publication, renderer or broker path.
 # ]
 async def _anchor_dock_peek_impl(
     dock_handle: str,
@@ -27393,14 +27399,16 @@ async def _anchor_dock_peek_impl(
     show_counts: bool = True,
     show_description: bool = True,
     max_chars: int | None = None,
+    recursive: bool = False,
 ) -> Any:
-    """Return the direct-child inventory of one Dock; child Docks are signposts.
+    """Peek direct children by default; recurse only through non-Dock rows.
 
-    ``detail='compact'`` (the default everywhere) returns one raw-text
-    outline from the SAME single config read + cache map + row build as the
-    full path. ``detail='full'`` is the explicit escape hatch returning the
-    established structured payload byte-for-byte.
+    Source metrics cover the full underlying subtree, including descendants
+    behind Dock signposts. The existing one config read, resolver and pinned
+    cache map remain the sole acquisition path; all extra work is read-only.
     """
+    if not isinstance(recursive, bool):
+        raise _AnchorOperationError("invalid_parameter_combination", "recursive must be a boolean")
     detail, max_chars, view_error = _normalize_inventory_view(detail, max_chars)
     if view_error:
         code, message = view_error
@@ -27428,27 +27436,22 @@ async def _anchor_dock_peek_impl(
     if not root_verdict.get("is_anchor"):
         raise RuntimeError(f"Node {resolved} is not an Anchor Dock.")
 
-    children_by_parent: dict[str | None, list[dict[str, Any]]] = {}
-    for node in nodes_by_id.values():
-        pid = node.get("parent_id") or node.get("parentId")
-        children_by_parent.setdefault(pid, []).append(node)
+    from .dock_peek_metrics import build_dock_peek_index
+    from .f8_slice_policy import _node_is_completed
 
-    def _priority(node: dict[str, Any]) -> tuple[int, float]:
-        value = node.get("priority")
-        return (0, float(value)) if isinstance(value, (int, float)) else (1, 0.0)
-
-    from .node_child_counts import build_direct_child_counts
-
-    direct_child_counts = build_direct_child_counts(nodes_by_id)
+    # Owned ID lists/scalars only; never annotate or sort source nodes.
+    children_by_parent, metrics = build_dock_peek_index(nodes_by_id, resolved)
     rows: list[dict[str, Any]] = []
-    for child in sorted(children_by_parent.get(resolved, []), key=_priority):
-        child_id = str(child.get("id") or "")
+    pending = [(child_id, 0) for child_id in reversed(children_by_parent.get(resolved, ()))]
+    while pending:
+        child_id, depth = pending.pop()
+        child = nodes_by_id[child_id]
         raw_name = str(child.get("name") or child.get("nm") or "")
         plain_name, child_tags = split_name_and_tags(raw_name)
         child_verdict = classify_anchor_tags(
             child_tags, base_tags, local_postfixes=local_postfixes
         )
-        child_count = direct_child_counts[child_id]
+        child_metrics = metrics[child_id]
         rows.append(
             {
                 "uuid": child_id,
@@ -27460,16 +27463,25 @@ async def _anchor_dock_peek_impl(
                 "name": plain_name,
                 "is_dock": bool(child_verdict.get("is_anchor")),
                 "is_local_dock": bool(child_verdict.get("is_local")),
-                "has_children": child_count > 0,
-                "child_count": child_count,
+                "has_children": child_metrics["child_count"] > 0,
+                **child_metrics,
+                "depth": depth,
+                "completed": _node_is_completed(child),
             }
         )
+        if recursive and not child_verdict.get("is_anchor"):
+            pending.extend(
+                (descendant, depth + 1)
+                for descendant in reversed(children_by_parent.get(child_id, ()))
+            )
     if detail == "full":
         return {
             "success": True,
             "dock_handle": resolved,
             "count": len(rows),
             "rows": rows,
+            "recursive": recursive,
+            "root_metrics": dict(metrics[resolved]),
         }
     return _render_dock_peek_raw_text(
         dock_name=_root_base,
@@ -27479,6 +27491,8 @@ async def _anchor_dock_peek_impl(
         show_counts=bool(show_counts),
         show_description=bool(show_description),
         max_chars=max_chars,
+        root_metrics=metrics[resolved],
+        recursive=recursive,
     )
 
 
@@ -28121,6 +28135,7 @@ def build_anchor_registry() -> OperationRegistry:
                 show_counts=params.get("show_counts", True),
                 show_description=params.get("show_description", True),
                 max_chars=params.get("max_chars"),
+                recursive=params.get("recursive", False),
             )
         except _AnchorOperationError as exc:
             return _error("dock.peek", exc)
@@ -28283,18 +28298,44 @@ def build_anchor_registry() -> OperationRegistry:
             family="anchor", verb="dock.peek",
             cache_backed=True,
             summary=(
-                "Inspect direct Dock children as a compact inventory; child "
-                "Docks are ⚓ leaf signposts. detail='compact' (default) "
-                "returns one raw-text outline: an [ap:CORE] ID column when "
-                "present (show_ids=true switches it to bare 8-char UUID "
-                "prefixes and keeps AP-IDs inside the names), ▸N child "
-                "counts, and the Dock's one-line description excerpt. "
-                "detail='full' returns the established structured rows."
+                "Inspect direct Dock children (default), or recursive=true for an indented "
+                "inventory that stops at nested Docks. ⚓ = Dock signpost; Ⓛ = local Dock; "
+                "✓ = completed. Compact rows/header show children, all descendants, own "
+                "title+note size and full-subtree size. AP-ID or UUID-prefix handle on every "
+                "row; detail='full' returns structured rows and raw-byte metrics."
             ),
             side_effects=("pure_read",), async_mode="never",
-            params_schema={"type":"object","properties":{"dock_handle":handle,"detail":{"type":["string","null"],"enum":["compact","full",None],"description":"compact (default): one raw-text inventory string; full: the established structured payload."},"show_ids":{"type":"boolean","description":"Compact-mode: the ID column carries bare 8-char UUID prefixes instead of [ap:CORE] handles (AP-IDs stay inside the names)."},"show_counts":{"type":"boolean","description":"Compact-mode: append ▸N direct-child counts (default true)."},"show_description":{"type":"boolean","description":"Compact-mode: show the Dock's one-line description excerpt (default true)."},"max_chars":{"type":["integer","null"],"description":"Compact-mode middle-ellipsis budget per displayed name/description (default 256; 0 disables). Compact-only: rejected with detail='full'."},"target_tab":string_null},"required":["dock_handle"],"additionalProperties":False},
-            returns={"description":"Raw-text inventory outline (detail='compact', the default) or the established priority-ordered direct-child payload (detail='full')."},
-            examples=({"call":{"verb":"dock.peek","params":{"dock_handle":"UUID"}}},{"call":{"verb":"dock.peek","params":{"dock_handle":"UUID","detail":"full"}}},),
+            params_schema={
+                "type": "object",
+                "properties": {
+                    "dock_handle": handle,
+                    "recursive": {"type": "boolean", "default": False, "description": "List descendants in document order, but emit nested Docks as marked leaf signposts without entering them. Default false lists direct children only. Both compact/full; no boundary-override flag or pagination."},
+                    "detail": {"type": ["string", "null"], "enum": ["compact", "full", None], "description": "compact (default): raw-text inventory; full: structured rows, recursion flag and root_metrics."},
+                    "show_ids": {"type": "boolean", "description": "Compact-mode: use UUID prefixes on all rows, retaining AP-IDs in names. Default uses AP-ID when available, UUID prefix otherwise."},
+                    "show_counts": {"type": "boolean", "default": True, "description": "Compact-mode: show all four source metrics on rows and the Dock header (children, descendants, self size, subtree size)."},
+                    "show_description": {"type": "boolean", "description": "Compact-mode: show the Dock's one-line description excerpt (default true)."},
+                    "max_chars": {"type": ["integer", "null"], "description": "Compact-mode middle-ellipsis budget per displayed name/description (default 256; 0 disables). Compact-only: rejected with detail='full'. Does not limit rows or alter metric values."},
+                    "target_tab": string_null,
+                },
+                "required": ["dock_handle"], "additionalProperties": False,
+            },
+            returns={"description": (
+                "Compact text with symbol/metric legend, or full {success,dock_handle,count,rows,recursive,root_metrics}. "
+                "Rows retain uuid/ap_id/name/is_dock/is_local_dock/has_children/child_count and add depth "
+                "(direct children=0), completed, descendant_count, self_bytes and subtree_bytes. root_metrics "
+                "has the same four numeric fields. Sizes sum complete semantic title+note UTF-8 bytes, "
+                "including AP-IDs, tags and AST/beacon metadata, with no stripping or JSON/generated-render "
+                "overhead. subtree_bytes includes self. Compact sizes use B/KiB/MiB/etc. Source totals include "
+                "ALL descendants, including completed/suppressed and content behind nested Dock signposts; "
+                "they are not displayed-row counts or live verification. Completed nodes remain listed and "
+                "marked; recursive output never enters a nested Dock. One pinned snapshot/config acquisition, "
+                "no per-node live reads, mutation/cache publication, or headings/render changes."
+            )},
+            examples=(
+                {"call": {"verb": "dock.peek", "params": {"dock_handle": "UUID"}}},
+                {"call": {"verb": "dock.peek", "params": {"dock_handle": "UUID", "recursive": True}}},
+                {"call": {"verb": "dock.peek", "params": {"dock_handle": "UUID", "detail": "full", "recursive": True}}},
+            ),
             related=("anchor.dock.render",), handler=_peek,
         ),
         OperationSpec(

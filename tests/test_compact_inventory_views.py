@@ -203,7 +203,7 @@ def test_anchor_tree_compact_geometry_local_markers_and_header_counts():
 # ---------------------------------------------------------------------------
 
 
-def test_peek_compact_variable_ap_padding_blank_rows_and_suffixes():
+def test_peek_compact_variable_ap_padding_uuid_fallback_and_suffixes():
     out = srv._render_dock_peek_raw_text(
         dock_name="TODO",
         root_note="",
@@ -236,18 +236,18 @@ def test_peek_compact_variable_ap_padding_blank_rows_and_suffixes():
     )
     lines = out.splitlines()
     assert lines[0] == (
-        "TODO — 3 children · AP-IDs shown when present · show_ids=true for "
+        "TODO — 3 children · AP-ID or 8-char UUID prefix · show_ids=true for "
         "UUIDs · detail='full' for JSON"
     )
-    body = lines[2:]
+    body = out.split("\n\n", 1)[1].splitlines()
     # Variable-length AP cores pad to the widest displayed id string.
-    assert body[0] == "[ap:LONGERCORE9] | Decorated task"
-    assert body[1] == "[ap:S]           | Sub Dock ▸4 ⚓"
-    # A blank AP row keeps the column aligned (no separator loss).
-    assert body[2] == "                 | Local child Dock ⚓ Ⓛ"
+    # These serializer-only fixtures omit new metrics: unknown is explicit.
+    assert body[0] == "[ap:LONGERCORE9] | Decorated task ▸0 · desc:? · self:? · tree:?"
+    assert body[1] == "[ap:S]           | Sub Dock ▸4 · desc:? · self:? · tree:? ⚓"
+    assert body[2] == "33333333         | Local child Dock ▸0 · desc:? · self:? · tree:? ⚓ Ⓛ"
 
 
-def test_peek_compact_omits_an_entirely_blank_ap_column():
+def test_peek_compact_uses_uuid_column_when_no_points_have_ap_ids():
     out = srv._render_dock_peek_raw_text(
         dock_name="Empty Dock",
         root_note="",
@@ -262,10 +262,9 @@ def test_peek_compact_omits_an_entirely_blank_ap_column():
             }
         ],
     )
-    body = out.splitlines()[2:]
-    # No row carried an AP-ID: the column AND its ' | ' separator vanish.
-    assert body == ["Plain child ▸1"]
-    assert all("|" not in line for line in body)
+    body = out.split("\n\n", 1)[1].splitlines()
+    # Every ordinary node is now addressable without a second show_ids call.
+    assert body == ["44444444 | Plain child ▸1 · desc:? · self:? · tree:?"]
 
 
 def test_peek_compact_ap_shows_once_and_emoji_before_ap_survives():
@@ -286,7 +285,7 @@ def test_peek_compact_ap_shows_once_and_emoji_before_ap_survives():
             }
         ],
     )
-    assert out.splitlines()[2] == "[ap:ABC123] | 🔱 Decorated task"
+    assert out.split("\n\n", 1)[1] == "[ap:ABC123] | 🔱 Decorated task ▸0 · desc:? · self:? · tree:?"
     assert out.count("[ap:ABC123]") == 1
 
 
@@ -311,7 +310,7 @@ def test_peek_compact_uuid_mode_keeps_ap_inside_the_name():
     )
     # Both handles visible with no second column: bare 8-char UUID prefix in
     # the ID column, the AP-ID preserved inside the displayed name.
-    assert out.splitlines()[2] == "66666666 | [ap:ABC123] Named point"
+    assert out.split("\n\n", 1)[1] == "66666666 | [ap:ABC123] Named point ▸0 · desc:? · self:? · tree:?"
 
 
 def test_peek_compact_description_excerpt_and_knobs():

@@ -4,6 +4,60 @@ Private staging repo for NEXUS Core v1 (Workflowy MCP server + Cartographer/GLIM
 
 Initial stub; layout and code will be migrated here from existing working trees.
 
+## Dock peek: source metrics and optional recursive inventory
+
+Use the `anchor` family:
+
+```json
+{"verb":"dock.peek","params":{"dock_handle":"[ap:ROOT]"}}
+{"verb":"dock.peek","params":{"dock_handle":"[ap:ROOT]","recursive":true}}
+```
+
+**Direct children remain the default.** `recursive=true` lists ordinary
+descendants in indented document order, but includes every nested Dock as a
+**marked leaf signpost and does not enter it**. There is no cross-Dock override
+flag and no pagination: every row selected by that traversal is returned.
+Completed nodes remain included, as in the original peek.
+
+The header explains the symbols: **⚓ Dock (recursion stops here)**, **Ⓛ local
+Dock**, **✓ completed**. Every row has a usable handle: its AP-ID when present,
+otherwise an 8-character UUID prefix. `show_ids=true` uses UUID prefixes on all
+rows and keeps AP-IDs inside the names. Prefix collisions retain the existing
+resolver's loud disambiguation behavior.
+
+Rows and the Dock header share four compact fields:
+
+```text
+▸3 · desc:27 · self:1.4KiB · tree:86.0KiB
+```
+
+- `▸`: all direct children.
+- `desc`: all descendants, excluding the node itself.
+- `self`: complete semantic **title + note** UTF-8 size.
+- `tree`: that node's own size plus all descendant title/note sizes.
+
+Totals describe the **full underlying operation snapshot**, including
+completed/suppressed nodes and content behind nested Dock signposts. They are
+not a count/size of the displayed rows and are not live verification. AP-IDs,
+tags, Markdown and AST/beacon metadata count; nothing is stripped for these
+sizes. JSON overhead, generated Markdown headings and invented field
+separators do not count. Small sizes use bytes (a tiny nonempty node never
+rounds to zero); larger sizes use KiB/MiB/etc., with 1 KiB = 1024 bytes.
+
+`show_counts=false` hides all four metrics in compact mode. Description
+excerpts and title ellipsis remain presentation-only; truncating a title does
+not reduce its measured size. `detail='full'` returns the existing row fields
+plus `depth` (direct children = 0), `completed`, `descendant_count`, `self_bytes`
+and `subtree_bytes`, with top-level `recursive` and four-field `root_metrics`.
+
+The existing one config read, handle resolver and pinned operation-cache
+boundary are unchanged. A pure helper creates owned ID lists and numeric
+records, reuses the existing direct-child count authority, and aggregates the
+requested source subtree in iterative postorder. No per-row subtree recount,
+per-node live GET, source-node mutation, cache publication, persistent metrics
+cache, governor/claim change, or browser transport change. Headings-only and
+Dock rendering are intentionally untouched.
+
 ## Failed family calls include the full operation documentation
 
 An immediate family response with explicit top-level `success: false` now
