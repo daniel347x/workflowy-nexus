@@ -173,7 +173,7 @@ def test_real_boundary_one_index_no_live_reads_and_nested_dock_gates(monkeypatch
     assert current_operation_cache(required=False) is None
 
 
-def test_compact_flags_legend_fallback_indentation_and_root_summary(monkeypatch):
+def test_compact_flags_legend_ap_column_indentation_and_root_summary(monkeypatch):
     setup(monkeypatch)
     result = dispatch(recursive=True)
     assert "Key: ⚓ Dock (recursion stops here) · Ⓛ local Dock · ✓ completed" in result
@@ -181,7 +181,8 @@ def test_compact_flags_legend_fallback_indentation_and_root_summary(monkeypatch)
     body = result.split("\n\n", 1)[1].splitlines()
     assert len(body) == 6
     assert body[0].startswith("[ap:ALPHA]")
-    assert body[1].startswith("33333333") and "|     Local Dock" in body[1]
+    assert body[1].startswith(" " * (len("[ap:ALPHA]") + 1 + 4) + "Local Dock")
+    assert "33333333" not in body[1]
     assert body[1].endswith(" ⚓ Ⓛ")
     assert body[3].endswith(" ⚓") and body[4].endswith(" ✓")
     assert "LOCAL HIDDEN BODY" not in result and "GLOBAL HIDDEN BODY" not in result
@@ -206,12 +207,12 @@ def test_root_dock_is_not_itself_a_recursion_barrier_and_empty_header_has_metric
     assert "(no descendants)" in result
 
 
-@pytest.mark.parametrize("params", [{"recursive": "true"}, {"recursive": 1}, {"recursive": None}, {"descend_policy": "all"}, {"offset": 1}, {"limit": 50}])
+@pytest.mark.parametrize("params", [{"recursive": "true"}, {"recursive": 1}, {"recursive": None}, {"descend_policy": "wrong"}, {"descend_policy": True}, {"descend_policy": None}, {"offset": 1}, {"limit": 50}])
 def test_closed_flag_contract_before_any_cache_or_config_work(monkeypatch, params):
     client, config = setup(monkeypatch)
     result = dispatch(**params)
     assert result["success"] is False
-    assert result["error"]["code"] in ("invalid_parameter_type", "forbidden_parameter")
+    assert result["error"]["code"] in ("invalid_parameter_type", "invalid_enum_value", "forbidden_parameter")
     client._adopt_coherence_head.assert_not_awaited()
     config.assert_not_awaited()
 
@@ -250,7 +251,9 @@ def test_public_schema_and_examples_disclose_boundaries_metrics_and_no_paging():
     full = registry.describe_full("dock.peek")
     props = full["params_schema"]["properties"]
     assert props["recursive"] == {"type": "boolean", "default": False, "description": props["recursive"]["description"]}
-    assert not {"offset", "limit", "descend_policy"} & props.keys()
+    assert not {"offset", "limit"} & props.keys()
+    assert props["descend_policy"]["enum"] == ["all", "stop_at_child_anchors"]
+    assert props["descend_policy"]["default"] == "stop_at_child_anchors"
     assert "behind nested Dock signposts" in full["returns"]["description"]
     assert "UTF-8" in full["returns"]["description"]
     for example in full["examples"]:

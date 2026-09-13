@@ -11,19 +11,33 @@ Use the `anchor` family:
 ```json
 {"verb":"dock.peek","params":{"dock_handle":"[ap:ROOT]"}}
 {"verb":"dock.peek","params":{"dock_handle":"[ap:ROOT]","recursive":true}}
+{"verb":"dock.peek","params":{"dock_handle":"[ap:ROOT]","recursive":true,"descend_policy":"all"}}
 ```
 
-**Direct children remain the default.** `recursive=true` lists ordinary
-descendants in indented document order, but includes every nested Dock as a
-**marked leaf signpost and does not enter it**. There is no cross-Dock override
-flag and no pagination: every row selected by that traversal is returned.
-Completed nodes remain included, as in the original peek.
+**Direct children remain the default.** `recursive=true` lists descendants in
+actual node hierarchy/document order. It is not the compressed Dock-only
+ancestry used by `dock.list`: ordinary nodes remain visible and contribute
+to depth. By default, nested Docks are **marked leaf signposts, not entered**.
+With recursion enabled, `descend_policy="all"` explicitly enters nested Docks,
+global and local alike. The default is `"stop_at_child_anchors"`, using the
+same vocabulary as GLIMPSE. This is a local gate on the existing peek walk,
+not a new traversal or transport path. `descend_policy` never turns recursion
+on by itself. There is still no pagination; completed nodes remain included.
 
-The header explains the symbols: **⚓ Dock (recursion stops here)**, **Ⓛ local
-Dock**, **✓ completed**. Every row has a usable handle: its AP-ID when present,
-otherwise an 8-character UUID prefix. `show_ids=true` uses UUID prefixes on all
-rows and keeps AP-IDs inside the names. Prefix collisions retain the existing
-resolver's loud disambiguation behavior.
+The header explains **⚓ Dock**, **Ⓛ local Dock**, and **✓ completed**, and says
+whether recursion stops at or enters nested Docks.
+
+**One AP-only column at the far left:** find the maximum AP-ID length across
+all displayed rows, regardless of depth or group. Keep each AP-ID intact,
+right-pad AFTER its closing bracket to that width, add one space, then indent
+the trimmed body by four spaces per node level. Missing AP-IDs get whitespace,
+never a UUID substitute. If no displayed rows have AP-IDs, column width is
+zero and there is no separator or phantom leading padding. Hidden descendants'
+AP-IDs do not affect the width.
+
+`show_ids=true` adds a bracketed 8-character UUID prefix to the **indented
+body**, while AP-IDs stay in the left column and are removed from the body.
+Prefix collisions retain the existing resolver's loud disambiguation behavior.
 
 Rows and the Dock header share four compact fields:
 
@@ -48,7 +62,8 @@ rounds to zero); larger sizes use KiB/MiB/etc., with 1 KiB = 1024 bytes.
 excerpts and title ellipsis remain presentation-only; truncating a title does
 not reduce its measured size. `detail='full'` returns the existing row fields
 plus `depth` (direct children = 0), `completed`, `descendant_count`, `self_bytes`
-and `subtree_bytes`, with top-level `recursive` and four-field `root_metrics`.
+and `subtree_bytes`, with top-level `recursive`, `descend_policy` and four-field
+`root_metrics`.
 
 The existing one config read, handle resolver and pinned operation-cache
 boundary are unchanged. A pure helper creates owned ID lists and numeric
