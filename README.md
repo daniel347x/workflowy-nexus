@@ -132,6 +132,47 @@ the unchanged ordinary read behavior. UUIDs, unique prefixes, and AP-IDs
 use the existing shared handle resolver. No cache/journal writes or
 render-pipeline changes are introduced by this artifact-delivery option.
 
+## Replace all matching text in an existing note
+
+`node.edit` supports a **Boolean `replace_all`** at the call level and on each
+`note_edits` entry. The default is **false** (first occurrence, unchanged).
+
+```json
+{"verb":"edit","params":{"node_handle":"[ap:K7M2QF]","note_search":"old","note_replace":"new","replace_all":true}}
+{"verb":"edit","params":{"node_handle":"[ap:K7M2QF]","replace_all":true,"note_edits":[{"search":"old","replace":"new"},{"search":"first","replace":"one","replace_all":false}]}}
+```
+
+Each entry inherits the top-level default unless it explicitly supplies true
+or false. Thus a single entry can opt into replace-all without a global flag,
+or opt out of a global true. Explicit null/numbers/strings are rejected;
+unknown entry keys still fail loudly. Every entry validates before the live
+note read, so a malformed later entry cannot cause earlier edits to be sent.
+
+For each entry, the existing matching tier is chosen **once** over its input
+text: if any exact, case-sensitive literal matches exist, only those are used;
+otherwise the 1:1 Unicode-space fallback applies. Folded matches preserve each
+original span's unchanged context (including NBSP indentation). No regex,
+case-folding, whitespace-run collapsing or fuzzy replacement is introduced.
+
+Replace-all selects **non-overlapping matches from the pre-entry text**.
+Inserted replacement text is never searched again during that entry, including
+when the replacement contains the search string. Later entries still see the
+results of earlier entries. Empty searches remain errors; omitted/null
+replacement still means deletion.
+
+The ordinary JSON-metadata-plus-diff report is retained. Entries using
+replace-all add `replace_all: true` and `replacement_count` (zero on a miss).
+`index` remains the first match's index in that entry's input text;
+`edits_applied` and `edits_noop` still count entries, not occurrences. Default
+first-match reports are unchanged. A miss remains a note no-op, and an
+explicit accompanying name/layout change still behaves as before.
+
+This remains **one live read and at most one update through the existing
+edit core**, not one write per occurrence. No cache, claim, governor, broker,
+encoding or protected-name path is bypassed. Top-level `replace_all=true`
+requires search/replace mode; it is not valid with whole-note `note` or
+`note_file` replacement. Read live before composing edits as usual.
+
 ## Replace an existing node or Anchor Point note from a file
 
 Call the `node` family using the existing node's UUID, prefix or AP-ID:

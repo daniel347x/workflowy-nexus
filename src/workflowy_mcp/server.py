@@ -12385,76 +12385,72 @@ def _splice_space_fold_match_preserving_context(
 
 # @beacon[
 #   id=server@_apply_note_search_replace_once,
-#   role=ƒ _apply_note_search_replace_once(semantic_note_lf, search, replace),
+#   role=ƒ _apply_note_search_replace(semantic_note_lf, search, replace, replace_all=False),
 #   slice_labels=nexus-core-v1,core-v1-keep,nexus--glimpse-extension,
 #   kind=ast,
-#   comment=THE one per-edit note search authority for node.edit single + multi modes. Tier 1 exact literal find always wins. Only after an exact miss, Tier 2 folds display-equivalent Unicode SPACE SEPARATOR codepoints to ASCII space 1:1 in note + search (no tabs, zero-width, run collapse, or case fold), then infers edit intent from exact SEARCH-vs-REPLACEMENT common prefix/suffix: unchanged context is retained from the ORIGINAL note, preserving load-bearing NBSP indentation; only the differing middle comes from replacement. Tier 1 remains verbatim, so an exact Unicode search can intentionally change whitespace. Tier 3 is diagnostic-only via _build_note_search_near_miss. Returns (new_note,index,match_info); exact info empty, folded reports tier=space_fold, misses may carry actionable near_miss.
+#   comment=ONE per-entry note search authority for node.edit single/multi modes. First match by default; replace_all chooses all non-overlapping matches from the pre-entry text without reprocessing replacements. Exact matches anywhere win globally; only an exact miss permits 1:1 Unicode SPACE SEPARATOR folding. Folded matches reuse the original source-context-preserving splicer so unchanged NBSP indentation survives. Returns first index and optional tier/near_miss; replace-all adds a replacement_count. Pure text transformation, no I/O or cache mutation.
 # ]
-def _apply_note_search_replace_once(
-    semantic_note_lf: str, search: str, replace: str
+def _apply_note_search_replace(
+    semantic_note_lf: str, search: str, replace: str, *, replace_all: bool = False,
 ) -> "tuple[str, int, dict[str, Any]]":
-    """Apply ONE exact-first, Unicode-space-aware note search-and-replace.
+    """Apply one entry: first match by default, all non-overlapping matches on opt-in.
 
-    THE shared per-edit primitive for both ``note_search`` and ``note_edits``.
+    Choose the matching tier ONCE over the whole pre-entry text: exact wins
+    globally; only an exact miss permits 1:1 Unicode-space folding. Match
+    positions come from that immutable text, never from inserted replacement
+    text. Entries themselves are still applied sequentially by the edit core.
+    Folded replacements reuse the existing source-context-preserving splicer.
 
-    Match tiers:
-      1. EXACT: case-sensitive literal ``str.find``; first occurrence. Every
-         historically successful match is unchanged and wins globally.
-      2. SPACE FOLD (only after exact miss): map NBSP and the Unicode SPACE
-         SEPARATOR family to U+0020 in note + search, one codepoint to one
-         codepoint, then first-occurrence ``find``. Because length is
-         preserved, the folded index maps exactly onto the original note.
-         Edit intent is then inferred by exact SEARCH-vs-REPLACEMENT common
-         prefix/suffix: unchanged context is retained from the original source
-         span (so NBSP indentation survives), and only the differing middle is
-         inserted from replacement. Tier 1 remains verbatim, so an exact
-         Unicode search can intentionally alter whitespace. No tabs, zero-width
-         chars, run collapsing, regex, glob, or case folding.
-      3. DIAGNOSTIC ONLY: zero-width / unique-anchor near-miss analysis returns
-         copyable exact retry data but performs no mutation.
-
-    Newlines in search/replace are normalized CRLF/CR -> LF as before.
-    Returns ``(new_note, idx, match_info)``. ``match_info`` is empty for exact,
-    ``{"tier":"space_fold"}`` for Tier 2, or may contain ``near_miss`` on a
-    miss. A later exact occurrence intentionally outranks an earlier folded
-    occurrence because Tier 1 completes over the whole note before Tier 2.
+    Returns (new_note, first_index, match_info). Default first-match reports
+    stay unchanged. Replace-all adds replace_all=True and replacement_count
+    (including zero on a miss); near-miss analysis remains diagnostic only.
     """
+    if not isinstance(replace_all, bool):
+        raise ValueError("replace_all must be a boolean")
     normalized_search = search.replace("\r\n", "\n").replace("\r", "\n")
     normalized_replace = replace.replace("\r\n", "\n").replace("\r", "\n")
+    if not normalized_search:
+        raise ValueError("search must not be empty")
 
-    # Tier 1: exact literal behavior, unchanged.
-    idx = semantic_note_lf.find(normalized_search)
-    if idx != -1:
-        return (
-            semantic_note_lf[:idx]
-            + normalized_replace
-            + semantic_note_lf[idx + len(normalized_search):],
-            idx,
-            {},
+    searchable, needle = semantic_note_lf, normalized_search
+    idx = searchable.find(needle)
+    folded = False
+    if idx == -1:
+        searchable = _fold_note_space_separators(semantic_note_lf)
+        needle = _fold_note_space_separators(normalized_search)
+        idx = searchable.find(needle)
+        folded = idx != -1
+    info: dict[str, Any] = {"replace_all": True, "replacement_count": 0} if replace_all else {}
+    if idx == -1:
+        near_miss = _build_note_search_near_miss(
+            semantic_note_lf, normalized_search, normalized_replace,
         )
+        if near_miss:
+            info["near_miss"] = near_miss
+        return semantic_note_lf, -1, info
 
-    # Tier 2: 1:1 Unicode space-separator equivalence. Index and length remain
-    # valid against the ORIGINAL strings by construction.
-    folded_note = _fold_note_space_separators(semantic_note_lf)
-    folded_search = _fold_note_space_separators(normalized_search)
-    folded_idx = folded_note.find(folded_search)
-    if folded_idx != -1:
-        return (
+    if folded:
+        info["tier"] = "space_fold"
+    first_idx = idx
+    parts: list[str] = []
+    end = 0
+    count = 0
+    while idx != -1:
+        parts.append(semantic_note_lf[end:idx])
+        end = idx + len(normalized_search)
+        parts.append(
             _splice_space_fold_match_preserving_context(
-                semantic_note_lf,
-                normalized_search,
-                normalized_replace,
-                folded_idx,
-            ),
-            folded_idx,
-            {"tier": "space_fold"},
+                semantic_note_lf[idx:end], normalized_search, normalized_replace, 0,
+            ) if folded else normalized_replace
         )
-
-    # Tier 3: actionable diagnosis only; never a fuzzy mutation.
-    near_miss = _build_note_search_near_miss(
-        semantic_note_lf, normalized_search, normalized_replace
-    )
-    return semantic_note_lf, -1, ({"near_miss": near_miss} if near_miss else {})
+        count += 1
+        if not replace_all:
+            break
+        idx = searchable.find(needle, end)
+    parts.append(semantic_note_lf[end:])
+    if replace_all:
+        info["replacement_count"] = count
+    return "".join(parts), first_idx, info
 
 
 # @beacon[
@@ -12618,6 +12614,8 @@ async def _node_edit_impl(
     note_edits: list[dict] | str | None = None,
     layout_mode: Literal["bullets", "todo", "h1", "h2", "h3"] | None = None,
     _completed: bool | None = None,
+    *,
+    replace_all: bool = False,
 ) -> WorkFlowyNode | str:
     """Update an existing WorkFlowy node.
 
@@ -12636,8 +12634,9 @@ async def _node_edit_impl(
         note: New note/description (optional)
         note_search: Text to search for in the current note. When provided, the
             tool fetches the node, decodes one layer of HTML entities (wire →
-            semantic, the GUI-visible form), replaces the first occurrence of
-            this text, and updates. Must be non-empty. Newlines are normalized
+            semantic, the GUI-visible form), replaces the first occurrence by
+            default (all non-overlapping occurrences with replace_all=true),
+            and updates. Must be non-empty. Newlines are normalized
             (CRLF/LF/CR → LF) before matching. Exact matching runs first;
             only on an exact miss, display-equivalent Unicode SPACE SEPARATOR
             codepoints (including NBSP) are folded 1:1 to ordinary spaces.
@@ -12668,12 +12667,15 @@ async def _node_edit_impl(
             is always pure LF.
         note_edits: Multi-edit search-and-replace (EXCLUSIVE alternative to
             note_search/note_replace). A list of {"search", "replace"} objects
+            with optional per-entry Boolean "replace_all" overrides
             (a JSON string of the same list is accepted). Edits apply
             SEQUENTIALLY, in list order, each over the text left by the
             previous edits (a later edit CAN match text an earlier edit just
             inserted). The note is fetched and written back ONCE total (one
             read + one write, not one per edit). Each edit is an independent
-            first-occurrence exact-first replace; after an exact miss, Unicode
+            first-occurrence exact-first replace by default; replace_all chooses
+            all matches in that entry's pre-edit text without rescanning inserted
+            replacements. After an exact miss, Unicode
             SPACE SEPARATOR codepoints (including Workflowy NBSP indentation)
             are matched 1:1 as ordinary spaces. Exact common context repeated
             in search + replacement is retained from the original note; only
@@ -12685,6 +12687,14 @@ async def _node_edit_impl(
             Each item's search must be non-empty; an omitted/null replace means
             deletion. Cannot be combined with note_search/note_replace, note,
             or _completed; MAY be combined with name and/or layout_mode.
+        replace_all: Boolean call-level default for single/multi search-replace,
+            false by default. Each note_edits item may override with true OR
+            false. Matching tier is chosen once per entry: all exact matches
+            if any exist, otherwise Unicode-space matches. Non-overlapping,
+            original-position scan; later entries see earlier entries' results.
+            Enabled entries report replace_all=true and replacement_count;
+            edits_applied still counts entries, not occurrences. True requires
+            note_search or note_edits and cannot be used for whole-note input.
         layout_mode: New layout mode for the node (bullets, todo, h1, h2, h3) (optional)
         _completed: New completion status (not used - use complete_node/uncomplete_node)
 
@@ -12698,8 +12708,9 @@ async def _node_edit_impl(
             blank line, the unified diff (note (before) -> note (after)) is
             appended as literal raw text -- never JSON-escaped and never stored
             as a 'diff' field. The metadata contains success/no-op counts plus
-            a compact edit_results ledger ({ordinal, matched, index}); exact
-            rows have no extra fields, Unicode-space matches add
+            a compact edit_results ledger ({ordinal, matched, index}); default
+            first-match exact rows have no extra fields, while replace-all rows
+            add replace_all=true and replacement_count. Unicode-space matches add
             tier=space_fold, and misses may add near_miss.suggested_edit with
             JSON-escaped invisible Unicode for an exact retry. Full search /
             replace strings are not otherwise echoed. When the note did not
@@ -12724,6 +12735,7 @@ async def _node_edit_impl(
         note_edits=note_edits,
         layout_mode=layout_mode,
         _completed=_completed,
+        replace_all=replace_all,
     )
 
 
@@ -12743,6 +12755,7 @@ async def _node_edit_core(
     layout_mode: Literal["bullets", "todo", "h1", "h2", "h3"] | None = None,
     _completed: bool | None = None,
     *,
+    replace_all: bool = False,
     _tag_transform=None,
     _assign_ap_core: str | None = None,
     _remove_ap_id: bool = False,
@@ -12750,6 +12763,11 @@ async def _node_edit_core(
     _current_node=None,
 ) -> WorkFlowyNode | str:
     """Shared edit core: protected-name composition + the note edit machinery.
+
+    replace_all is a call-level Boolean default; each validated note_edits
+    entry may explicitly override it, including false. All flags are checked
+    before live reads, and only the pure per-entry text transform changes:
+    existing identity, snapshot, mutation and reporting rails are retained.
 
     The public wrapper (:func:`_node_edit_impl`, exposed as
     ``workflowy_edit_node`` / ``node.edit``) passes no internal channels.
@@ -12771,6 +12789,10 @@ async def _node_edit_core(
     # _completed (deprecated here -- use complete_node/uncomplete_node).
     # note_replace requires note_search, and every search string must be
     # non-empty (an empty string would silently match at index 0 of the note).
+    if not isinstance(replace_all, bool):
+        raise ValueError("replace_all must be a boolean")
+    if replace_all and note_search is None and note_edits is None:
+        raise ValueError("replace_all=true requires note_search or note_edits; it is not a whole-note replacement option.")
     if note_edits is not None and (note_search is not None or note_replace is not None):
         raise ValueError(
             "note_edits cannot be combined with note_search/note_replace. Use "
@@ -12790,27 +12812,27 @@ async def _node_edit_core(
                 raw_edits = json.loads(raw_edits)
             except Exception as e:
                 raise ValueError(
-                    "note_edits must be a list of {'search','replace'} objects "
+                    "note_edits must be a list of {'search', 'replace'?, 'replace_all'?} objects "
                     "(or a JSON string of such a list); the supplied string did "
                     f"not parse as JSON: {e}"
                 )
         if not isinstance(raw_edits, list) or not raw_edits:
             raise ValueError(
-                "note_edits must be a non-empty list of {'search','replace'} "
+                "note_edits must be a non-empty list of {'search', 'replace'?, 'replace_all'?} "
                 "objects. For a single edit, use note_search + note_replace."
             )
         normalized_edits = []
         for i, item in enumerate(raw_edits):
             if not isinstance(item, dict):
                 raise ValueError(
-                    f"note_edits[{i}] must be an object {{'search','replace'}}; "
+                    f"note_edits[{i}] must be an object {{'search', 'replace'?, 'replace_all'?}}; "
                     f"got {type(item).__name__}."
                 )
             # Closed grammar: an unknown key is rejected, never ignored. This
             # matters because an omitted `replace` is a DELETION by contract
             # (single-form parity), so a misspelled key such as 'replacement'
             # or 'new_text' would otherwise silently delete the matched text.
-            unknown = sorted(set(item) - {"search", "replace"})
+            unknown = sorted(set(item) - {"search", "replace", "replace_all"})
             if unknown:
                 hints = []
                 for key in unknown:
@@ -12820,7 +12842,7 @@ async def _node_edit_core(
                         hints.append(f"  - {key!r}: the text-to-find field is 'search'.")
                 raise ValueError(
                     f"note_edits[{i}] has unknown field(s): {unknown}. The grammar "
-                    "is {'search', 'replace'?} per item (omitted replace == "
+                    "is {'search', 'replace'?, 'replace_all'?} per item (omitted replace == "
                     "deletion), so unknown keys are rejected rather than silently "
                     "ignored -- NO edit was applied."
                     + ("\n" + "\n".join(hints) if hints else "")
@@ -12840,7 +12862,12 @@ async def _node_edit_core(
                     f"note_edits[{i}].replace must be a string, or omitted/null "
                     "for deletion."
                 )
-            normalized_edits.append({"search": item_search, "replace": item_replace})
+            item_replace_all = item.get("replace_all", replace_all)
+            if not isinstance(item_replace_all, bool):
+                raise ValueError(f"note_edits[{i}].replace_all must be a boolean when supplied.")
+            normalized_edits.append({
+                "search": item_search, "replace": item_replace, "replace_all": item_replace_all,
+            })
         # Disjoint fields name + layout_mode ARE allowed: they ride the same
         # single NodeUpdateRequest the note edits produce, with no conflict.
         # Only note (wholesale replace vs computed note content) and
@@ -12968,7 +12995,7 @@ async def _node_edit_core(
         # (e.g. '&nbsp;' -> U+00A0) and a bare '&amp;' may become '&'. That
         # wire-byte normalization is intentional and pre-existing. The evolving
         # text STAYS pure LF across a multi-edit loop because
-        # _apply_note_search_replace_once normalizes every spliced replacement
+        # _apply_note_search_replace normalizes every spliced replacement
         # before splicing.
         working_note = _note_wire_to_semantic(current_node.note or "")
         working_note = working_note.replace("\r\n", "\n").replace("\r", "\n")
@@ -12984,6 +13011,9 @@ async def _node_edit_core(
                 "matched": idx != -1,
                 "index": idx,
             }
+            if match_info.get("replace_all"):
+                row["replace_all"] = True
+                row["replacement_count"] = match_info["replacement_count"]
             if match_info.get("tier"):
                 row["tier"] = match_info["tier"]
             if match_info.get("near_miss"):
@@ -13001,8 +13031,8 @@ async def _node_edit_core(
             # actionable near_miss with the exact suggested retry text.
             edit_results = []
             for i, item in enumerate(normalized_edits):
-                working_note, idx, match_info = _apply_note_search_replace_once(
-                    working_note, item["search"], item["replace"]
+                working_note, idx, match_info = _apply_note_search_replace(
+                    working_note, item["search"], item["replace"], replace_all=item["replace_all"],
                 )
                 edit_results.append(_edit_result_row(i, idx, match_info))
             edits_applied = sum(1 for row in edit_results if row["matched"])
@@ -13030,8 +13060,8 @@ async def _node_edit_core(
             # single edit rides the SAME compact report + diff shape as the
             # multi-edit mode (a one-row ledger) so the two search-and-replace
             # modes share ONE response contract.
-            new_note, idx, match_info = _apply_note_search_replace_once(
-                working_note, note_search, note_replace
+            new_note, idx, match_info = _apply_note_search_replace(
+                working_note, note_search, note_replace, replace_all=replace_all,
             )
             edit_results = [_edit_result_row(0, idx, match_info)]
             edits_applied = 1 if idx != -1 else 0
@@ -24781,6 +24811,8 @@ def build_node_registry() -> OperationRegistry:
                 key for key in ("note", "note_search", "note_replace", "note_edits")
                 if params.get(key) is not None
             ]
+            if params.get("replace_all", False):
+                conflicts.append("replace_all=true")
             if conflicts:
                 return make_error(
                     family="node", operation="node.edit",
@@ -24804,6 +24836,7 @@ def build_node_registry() -> OperationRegistry:
                 note_replace=params.get("note_replace"),
                 note_edits=params.get("note_edits"),
                 layout_mode=params.get("layout_mode"),
+                replace_all=params.get("replace_all", False),
             )
         except ProtectedNameViolation as exc:
             return _error("edit", exc)
@@ -25030,7 +25063,7 @@ def build_node_registry() -> OperationRegistry:
             family="node",
             verb="edit",
             cache_backed=True,
-            summary="Edit one Workflowy node or Anchor Point note; note_file replaces the whole note from an absolute-path UTF-8 file (exclusive with inline note/search-replace). A name update replaces only ordinary title text: supplied trailing #tags or a new/changed [ap:] handle error loudly; existing tags and AP-ID are preserved.",
+            summary="Edit one Workflowy node or Anchor Point note. Search/replace supports replace_all globally or per note_edits entry (default false). note_file replaces the whole note from an absolute UTF-8 file. Name updates preserve existing tags/AP-ID; supplied tags or new/changed AP-ID error loudly.",
             side_effects=("workflowy_mutation",),
             async_mode="never",
             params_schema={
@@ -25063,7 +25096,7 @@ def build_node_registry() -> OperationRegistry:
                             "An empty file clears the note. Filename never changes the title, "
                             "AP-ID or tags; UUID, children and position are preserved. Optional "
                             "name/layout_mode still use ordinary edit rules. Mutually exclusive "
-                            "with non-null note, note_search, note_replace or note_edits. File "
+                            "with non-null note, note_search, note_replace or note_edits, or replace_all=true. File "
                             "errors fail before the edit; no write occurs. Same overwrite semantics "
                             "as note=, including mapped-note metadata: read live before replacing."
                         ),
@@ -25085,22 +25118,39 @@ def build_node_registry() -> OperationRegistry:
                         ),
                     },
                     "note_replace": string_or_null,
+                    "replace_all": {
+                        "type": "boolean", "default": False,
+                        "description": (
+                            "Call-level default for note_search/note_edits: false replaces the first match; "
+                            "true replaces all non-overlapping matches in each entry's pre-edit text. "
+                            "An item's Boolean replace_all overrides this default, including false. "
+                            "Choose the tier once per entry: all exact matches if any exist, otherwise "
+                            "Unicode-space matches with original context preserved. Inserted replacement "
+                            "text is not rescanned within that entry. True requires search/replace mode; "
+                            "not valid with whole-note note/note_file. No extra API reads/writes."
+                        ),
+                    },
                     "note_edits": {
                         "type": ["array", "string", "null"],
                         "description": (
-                            "Sequential {search,replace} note edits using the same "
-                            "exact-first / Unicode-space-fold-with-source-context-"
-                            "preservation / near-miss authority."
+                            "Sequential {search, replace?, replace_all?} note edits; omitted/null replace "
+                            "means deletion. Optional replace_all must be Boolean (null is invalid), "
+                            "overrides the top-level default per entry, and may explicitly be false. "
+                            "Same exact-first / Unicode-space-fold-with-source-context-preservation / "
+                            "near-miss authority; all entries validate before live read/write. "
+                            "One live note read and at most one update; later entries see earlier results."
                         ),
                     },
                 },
                 "required": ["node_handle"],
                 "additionalProperties": False,
             },
-            returns={"description": "Raw diff report for search/replace; otherwise standardized metadata-only mutation acknowledgement, including note_file replacement. File content is not echoed; same existing edit path, no capture or subtree replacement."},
+            returns={"description": "Raw diff report for search/replace; replace-all entries add replace_all=true and replacement_count (zero on miss); index remains the first match's pre-entry index. edits_applied/edits_noop count entries, not occurrences. Default first-match report unchanged. Otherwise standardized metadata-only mutation acknowledgement, including note_file replacement; no file-content echo or subtree replacement."},
             examples=(
                 {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "name": "Updated title"}}},
                 {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "note_file": "C:/notes/replacement.md"}}},
+                {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "note_search": "old", "note_replace": "new", "replace_all": True}}},
+                {"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "replace_all": True, "note_edits": [{"search": "old", "replace": "new"}, {"search": "first", "replace": "one", "replace_all": False}]}}},
             ),
             related=("node.read", "tag.add", "tag.remove", "tag.rename", "anchor.point.assign_id", "anchor.point.remove_id"),
             handler=_edit,

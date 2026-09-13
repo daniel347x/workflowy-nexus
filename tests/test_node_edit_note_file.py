@@ -185,7 +185,7 @@ def test_null_file_preserves_inline_edit_and_no_param_mutation(monkeypatch):
     before = copy.deepcopy(params)
     result = asyncio.run(dispatch_operation(server.build_node_registry(), "edit", params))
     assert result["success"] is True and params == before
-    impl.assert_awaited_once_with(ROOT, name=None, note="inline", note_search=None, note_replace=None, note_edits=None, layout_mode=None)
+    impl.assert_awaited_once_with(ROOT, name=None, note="inline", note_search=None, note_replace=None, note_edits=None, layout_mode=None, replace_all=False)
     reader.assert_not_called()
 
 
@@ -208,7 +208,7 @@ def test_registry_and_top_level_descriptions_disclose_file_replacement():
     full = registry.describe_full("edit")
     assert full["params_schema"]["properties"]["note_file"]["type"] == ["string", "null"]
     assert "empty file clears" in full["params_schema"]["properties"]["note_file"]["description"]
-    for example in spec.examples:
-        validate_params(spec, dict(example["call"]["params"]))
+    for example in full["examples"]:
+        validate_params(spec, example["call"]["params"])
     tool = next(t for t in asyncio.run(server.mcp.list_tools()) if t.name == "node")
     assert "note_file replaces the whole note" in tool.description

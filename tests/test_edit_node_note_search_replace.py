@@ -796,7 +796,7 @@ def test_edit_node_diff_empty_on_identical_replace(monkeypatch):
     ],
 )
 def test_note_space_fold_family_is_one_to_one(space):
-    new_note, idx, info = server._apply_note_search_replace_once(
+    new_note, idx, info = server._apply_note_search_replace(
         f"A{space}B", "A B", "matched"
     )
     assert new_note == "matched"
@@ -806,7 +806,7 @@ def test_note_space_fold_family_is_one_to_one(space):
 
 def test_exact_match_anywhere_beats_earlier_space_fold_candidate():
     note = "\u00a0target| target"
-    new_note, idx, info = server._apply_note_search_replace_once(
+    new_note, idx, info = server._apply_note_search_replace(
         note, " target", " exact"
     )
     assert idx == len("\u00a0target|")
@@ -816,7 +816,7 @@ def test_exact_match_anywhere_beats_earlier_space_fold_candidate():
 
 def test_space_fold_splice_uses_original_index_and_preserves_surroundings():
     note = "P\u00a0\u2009target\u00a0S"
-    new_note, idx, info = server._apply_note_search_replace_once(
+    new_note, idx, info = server._apply_note_search_replace(
         note, "  target", "done"
     )
     assert idx == 1
@@ -828,7 +828,7 @@ def test_space_fold_preserves_common_prefix_and_suffix_from_source():
     note = "\u00a0 old text\u2009\u00a0"
     search = "  old text  "
     replace = "  new text  "
-    new_note, idx, info = server._apply_note_search_replace_once(
+    new_note, idx, info = server._apply_note_search_replace(
         note, search, replace
     )
     assert idx == 0
@@ -840,7 +840,7 @@ def test_space_fold_exact_tier_can_deliberately_convert_nbsp_to_ascii():
     # Supplying the actual NBSP in search makes this Tier 1 exact. Tier 1 always
     # splices replacement verbatim, so explicit whitespace conversion remains
     # available despite Tier-2's conservative preservation default.
-    new_note, idx, info = server._apply_note_search_replace_once(
+    new_note, idx, info = server._apply_note_search_replace(
         "\u00a0 old", "\u00a0 old", "  old"
     )
     assert (new_note, idx, info) == ("  old", 0, {})
@@ -849,7 +849,7 @@ def test_space_fold_exact_tier_can_deliberately_convert_nbsp_to_ascii():
 def test_space_fold_changed_indentation_is_honored():
     # Q and R differ at indentation, so it belongs to the edited middle. The
     # exact common suffix 'old' is retained from source; the new tab is inserted.
-    new_note, idx, info = server._apply_note_search_replace_once(
+    new_note, idx, info = server._apply_note_search_replace(
         "\u00a0 old", "  old", "\told"
     )
     assert (new_note, idx, info) == ("\told", 0, {"tier": "space_fold"})
@@ -858,22 +858,22 @@ def test_space_fold_changed_indentation_is_honored():
 def test_space_fold_short_replacement_caps_prefix_suffix_overlap():
     # Replacement is entirely a common prefix; suffix must stay zero rather
     # than overlapping the prefix. Original NBSP prefix remains load-bearing.
-    new_note, idx, info = server._apply_note_search_replace_once(
+    new_note, idx, info = server._apply_note_search_replace(
         "\u00a0 aaa", "  aaa", "  a"
     )
     assert (new_note, idx, info) == ("\u00a0 a", 0, {"tier": "space_fold"})
 
 
 def test_space_fold_deletion_remains_full_span_deletion():
-    new_note, idx, info = server._apply_note_search_replace_once(
+    new_note, idx, info = server._apply_note_search_replace(
         "X\u00a0 oldY", "  old", ""
     )
     assert (new_note, idx, info) == ("XY", 1, {"tier": "space_fold"})
 
 
 def test_space_fold_does_not_fold_tabs_or_collapse_runs():
-    assert server._apply_note_search_replace_once("A\tB", "A B", "x")[1] == -1
-    assert server._apply_note_search_replace_once("A  B", "A B", "x")[1] == -1
+    assert server._apply_note_search_replace("A\tB", "A B", "x")[1] == -1
+    assert server._apply_note_search_replace("A  B", "A B", "x")[1] == -1
 
 
 def test_nbsp_entity_incident_succeeds_first_call_and_reports_tier(monkeypatch):
@@ -952,7 +952,7 @@ def test_zero_width_miss_returns_copyable_exact_retry(monkeypatch):
     assert diff == ""
 
     # The returned suggested edit is sufficient for an exact retry.
-    new_note, idx, info = server._apply_note_search_replace_once(
+    new_note, idx, info = server._apply_note_search_replace(
         current.note, near["suggested_edit"]["search"], near["suggested_edit"]["replace"]
     )
     assert (new_note, idx, info) == ("gamma", 0, {})
@@ -961,7 +961,7 @@ def test_zero_width_miss_returns_copyable_exact_retry(monkeypatch):
 def test_unique_visible_anchor_returns_actionable_same_length_retry():
     note = "prefix uniqueAnchor actual tail"
     search = "prefix uniqueAnchor expect tail"  # same length; one differing word
-    new_note, idx, info = server._apply_note_search_replace_once(note, search, "replacement")
+    new_note, idx, info = server._apply_note_search_replace(note, search, "replacement")
     assert new_note == note and idx == -1
     near = info["near_miss"]
     assert near["kind"] == "anchored_text_mismatch"

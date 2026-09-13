@@ -152,6 +152,7 @@ def test_each_node_verb_routes_with_exact_parameter_unpack(monkeypatch):
                 "note_replace": "new",
                 "note_edits": None,
                 "layout_mode": None,
+                "replace_all": False,
             },
         ),
         ("update_emoji", "N", "✅"),
