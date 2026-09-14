@@ -6117,7 +6117,7 @@
     //   id=saved-tabs@uuid-widget-ui,
     //   slice_labels=nexus--glimpse-extension,nexus--explorer,
     //   kind=span,
-    //   comment=Saved Tabs (tab render-state export/import) section UI in the UUID Explorer widget: header row (Export/Import buttons) + persistent status line,
+    //   comment=Saved Tabs (tab render-state export/import) section UI in the UUID Explorer widget: header row (Export/Import/Pick dock buttons — Import Shift+click = file picker) + persistent status line,
     // ]
     const savedTabsHeaderRow = document.createElement('div');
     savedTabsHeaderRow.style.display = 'flex';
@@ -6132,7 +6132,7 @@
 
     const exportSavedTabsBtn = document.createElement('button');
     exportSavedTabsBtn.textContent = 'Export';
-    exportSavedTabsBtn.title = 'Export the render state of every Workflowy tab: multi-select list (Select All/None), then copy the canonical JSON array of { alias, title, url, spec } to the clipboard. Tabs that cannot export (unfrozen live-DOM, nothing applied, frozen DOM capture) are listed and named, never silently dropped.';
+    exportSavedTabsBtn.title = 'Export the render state of every Workflowy tab: multi-select list (Select All/None), then copy the canonical JSON array of { alias, title, url, spec } to the clipboard — Shift+click that button downloads the SAME bytes as a timestamped .json file. Tabs that cannot export (unfrozen live-DOM, nothing applied, frozen DOM capture) are listed and named, never silently dropped.';
     exportSavedTabsBtn.style.background = 'transparent';
     exportSavedTabsBtn.style.border = 'none';
     exportSavedTabsBtn.style.color = '#9cf';
@@ -6153,7 +6153,7 @@
 
     const importSavedTabsBtn = document.createElement('button');
     importSavedTabsBtn.textContent = 'Import';
-    importSavedTabsBtn.title = 'Import saved tabs from a pasted JSON payload ([{ alias, title, url, spec }, …]): lists the entries with human-friendly labels; click one to apply it to THIS tab\u2019s modal (full document — the saved row-focus is deliberately dropped; the saved url is not applied). Slice entries are pre-validated against this browser\u2019s slice-group definitions.';
+    importSavedTabsBtn.title = 'Import saved tabs from a JSON payload ([{ alias, title, url, spec }, …]): lists the entries with human-friendly labels; click one to apply it to THIS tab\u2019s modal (full document — the saved row-focus is deliberately dropped; the saved url is not applied). Slice entries are pre-validated against this browser\u2019s slice-group definitions. Click = paste dialog (which also offers From-file and Latest-from-dock); Shift+click = pick a .json file directly.';
     importSavedTabsBtn.style.background = 'transparent';
     importSavedTabsBtn.style.border = 'none';
     importSavedTabsBtn.style.color = '#9cf';
@@ -6161,12 +6161,47 @@
     importSavedTabsBtn.style.fontSize = '10px';
     importSavedTabsBtn.style.padding = '0';
     importSavedTabsBtn.style.margin = '0';
-    importSavedTabsBtn.addEventListener('click', () => {
+    importSavedTabsBtn.addEventListener('click', (evt) => {
+      // House idiom (slice-groups Import): plain click = the dialog route;
+      // Shift+click = pick a .json file feeding the SAME tolerant parse.
+      if (evt && evt.shiftKey) {
+        try { openSavedTabsFileImport(); }
+        catch (e) {
+          console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] saved-tabs file import failed:`, e);
+          setSavedTabsStatus('File import failed: ' + ((e && e.message) ? e.message : String(e)), false);
+        }
+        return;
+      }
       try { openSavedTabsImportDialog(); }
       catch (e) {
         console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] saved-tabs import dialog failed:`, e);
         setSavedTabsStatus('Import dialog failed: ' + ((e && e.message) ? e.message : String(e)), false);
       }
+    });
+
+    // PICK DOCK (Tier-1, 3b): choose the last-used Anchor Dock remembered in
+    // localStorage — the scan target of the import dialog's "Latest from
+    // dock" route (and the save target once dock-save ships). Read-only:
+    // the inventory rides the Anchors button's OWN server machinery.
+    const pickDockSavedTabsBtn = document.createElement('button');
+    pickDockSavedTabsBtn.textContent = 'Pick dock';
+    pickDockSavedTabsBtn.title = 'Choose the last-used Anchor Dock for the Saved-Tabs dock routes (same nested inventory the Anchors button shows). "Latest from dock" import scans that dock\u2019s children for the newest "' + 'Saved Tabs Export' + '" Anchor Point. Remembered in this browser\u2019s localStorage only — ephemeral, NOT an extension setting.';
+    pickDockSavedTabsBtn.style.background = 'transparent';
+    pickDockSavedTabsBtn.style.border = 'none';
+    pickDockSavedTabsBtn.style.color = '#9cf';
+    pickDockSavedTabsBtn.style.cursor = 'pointer';
+    pickDockSavedTabsBtn.style.fontSize = '10px';
+    pickDockSavedTabsBtn.style.padding = '0';
+    pickDockSavedTabsBtn.style.margin = '0';
+    pickDockSavedTabsBtn.addEventListener('click', () => {
+      const old = pickDockSavedTabsBtn.textContent;
+      pickDockSavedTabsBtn.textContent = '...';
+      Promise.resolve(openSavedTabsDockPicker()).catch((e) => {
+        console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] saved-tabs dock picker failed:`, e);
+        setSavedTabsStatus('Dock picker failed: ' + ((e && e.message) ? e.message : String(e)), false);
+      }).finally(() => {
+        setTimeout(() => { try { pickDockSavedTabsBtn.textContent = old; } catch (e) { /* ignore */ } }, 250);
+      });
     });
 
     const savedTabsHeaderBtns = document.createElement('span');
@@ -6175,6 +6210,7 @@
     savedTabsHeaderBtns.style.gap = '10px';
     savedTabsHeaderBtns.appendChild(exportSavedTabsBtn);
     savedTabsHeaderBtns.appendChild(importSavedTabsBtn);
+    savedTabsHeaderBtns.appendChild(pickDockSavedTabsBtn);
 
     savedTabsHeaderRow.appendChild(savedTabsHeader);
     savedTabsHeaderRow.appendChild(savedTabsHeaderBtns);
@@ -10270,7 +10306,7 @@
   //   role=async function openSavedTabsExportPopup(),
   //   slice_labels=nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
-  //   comment=Saved-Tabs EXPORT entry point: requestSavedTabsCollection (widget -> SW -> chrome.tabs.query + per-tab page-world builder round-trip) -> status line naming every could-NOT-export tab -> multi-select popup (Select All/None, rows keyed by endpoint_id) -> clipboard JSON array of {alias,title,url,spec} with each spec VERBATIM,
+  //   comment=Saved-Tabs EXPORT entry point: requestSavedTabsCollection (widget -> SW -> chrome.tabs.query + per-tab page-world builder round-trip) -> status line naming every could-NOT-export tab -> multi-select popup (Select All/None, rows keyed by endpoint_id) -> clipboard JSON array of {alias,title,url,spec} with each spec VERBATIM; Shift+click on Copy JSON downloads the SAME built bytes as a timestamped .json file (savedTabsExportFilename + downloadTextFile — the Tier-1 file route, one serializer everywhere),
   // ]
   async function openSavedTabsExportPopup() {
     setSavedTabsStatus('Collecting render specs from every Workflowy tab\u2026', true);
@@ -10367,7 +10403,8 @@
     pop.appendChild(header);
 
     const hint = document.createElement('div');
-    hint.textContent = 'Select the tabs to include, then Copy JSON. The payload is a '
+    hint.textContent = 'Select the tabs to include, then Copy JSON (Shift+click = download '
+      + 'the SAME bytes as a timestamped .json file). The payload is a '
       + 'JSON array of { alias, title, url, spec } — each spec is the tab\u2019s stored '
       + 'render spec VERBATIM (the \u26A1 button\u2019s own blob). Tabs that cannot export '
       + 'are listed and marked, never silently dropped.';
@@ -10424,7 +10461,7 @@
       b.style.padding = '2px 8px';
       return b;
     };
-    const copyBtn = mkBtn('Copy JSON', 'Copy the selected tabs to the clipboard as the canonical saved-tabs JSON array.');
+    const copyBtn = mkBtn('Copy JSON', 'Copy the selected tabs to the clipboard as the canonical saved-tabs JSON array. Shift+click = download the SAME bytes as a timestamped .json file (the house click/Shift+click idiom).');
     const allBtn = mkBtn('Select All', 'Check every exportable tab.');
     const noneBtn = mkBtn('Select None', 'Uncheck every tab.');
     const spacer = document.createElement('span');
@@ -10517,7 +10554,7 @@
       });
       refreshCopyLabel();
     });
-    copyBtn.addEventListener('click', () => {
+    copyBtn.addEventListener('click', (evt) => {
       if (!selected.size) {
         status.textContent = 'Nothing selected — check at least one exportable tab.';
         status.style.color = '#e0a060';
@@ -10532,6 +10569,25 @@
       if (!json) {
         status.textContent = 'Export build failed (see console).';
         status.style.color = '#e08a8a';
+        return;
+      }
+      if (evt && evt.shiftKey) {
+        // FILE route (Tier-1, 3a): the SAME built bytes as the clipboard —
+        // downloadTextFile + the timestamped filename (the slice-group
+        // Export Shift+click precedent). One serializer, identical bytes.
+        try {
+          const fname = savedTabsExportFilename();
+          downloadTextFile(json, fname);
+          status.textContent = '\u2713 Downloaded ' + selected.size + ' saved-tab entr'
+            + (selected.size === 1 ? 'y' : 'ies') + ' to ' + fname + '.';
+          status.style.color = '#7ec87e';
+          setSavedTabsStatus('Exported ' + selected.size + ' saved-tab entr'
+            + (selected.size === 1 ? 'y' : 'ies') + ' to file ' + fname + '.', true);
+        } catch (e) {
+          console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] saved-tabs file export failed:`, e);
+          status.textContent = 'File download failed (see console).';
+          status.style.color = '#e08a8a';
+        }
         return;
       }
       const done = (ok) => {
@@ -10699,15 +10755,23 @@
   // tried); on admission it closes the dialog, minimizes the widget (the
   // anchor-popup Render idiom) and routes apply status to the widget's
   // Saved-Tabs status line.
+  // TIER-1 ROUTES (additive; the paste path is untouched): opts.prefillText
+  // (+prefillSource/autoList) opens the dialog pre-filled from a file; the
+  // "From file…" button reads a .json inline through openSavedTabsFileImport;
+  // "Latest from dock" scans the last-used Anchor Dock through the server's
+  // nodes cache (requestSavedTabsRecentDockRuns), lists its newest runs, and
+  // loads the picked run's ```json payload into the SAME frozen listing path
+  // (listBtn.click() — one parse, one entry list, one apply route).
   // @beacon[
   //   id=saved-tabs@open-import-dialog,
-  //   role=function openSavedTabsImportDialog(),
+  //   role=function openSavedTabsImportDialog(opts),
   //   slice_labels=nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
-  //   comment=Saved-Tabs IMPORT entry point: paste dialog -> parseSavedTabsImport (tolerant; actionable throws) -> labeled entry list (savedTabsEntryLabel; url shown, never applied) -> click -> savedTabsValidateEntrySpec pre-validation (exact group_id, refusal keeps the dialog open) -> close/minimize -> applySavedTabsEntry into THIS tab's modal,
+  //   comment=Saved-Tabs IMPORT entry point: paste dialog -> parseSavedTabsImport (tolerant; actionable throws) -> labeled entry list (savedTabsEntryLabel; url shown, never applied) -> click -> savedTabsValidateEntrySpec pre-validation (exact group_id, refusal keeps the dialog open) -> close/minimize -> applySavedTabsEntry into THIS tab's modal. Tier-1 additions: opts prefill/auto-list (file route), the From-file button (openSavedTabsFileImport inline), and Latest-from-dock (cache-render scan of the last-used dock's newest 'Saved Tabs Export' runs -> payload -> the SAME listing path),
   // ]
-  function openSavedTabsImportDialog() {
+  function openSavedTabsImportDialog(opts) {
     closeSavedTabsPopup();
+    const dlgOpts = (opts && typeof opts === 'object') ? opts : {};
 
     const backdrop = document.createElement('div');
     backdrop.id = 'glimpse-saved-tabs-backdrop';
@@ -10766,10 +10830,12 @@
     pop.appendChild(header);
 
     const help = document.createElement('div');
-    help.textContent = 'Paste the saved-tabs JSON (the array the Export button copied), '
-      + 'then click an entry to apply it to THIS tab\u2019s modal. Applying renders the '
-      + 'FULL document — any saved row-focus is deliberately dropped. The saved url is '
-      + 'NOT applied (navigate manually if needed); slice entries are pre-validated '
+    help.textContent = 'Paste the saved-tabs JSON (the array the Export button copied), load it '
+      + 'From file\u2026, or pull the Latest from dock (the last-used Anchor Dock\u2019s newest '
+      + '"' + SAVED_TABS_DOCK_RUN_PREFIX + '" runs \u2014 pick the dock via the widget\u2019s '
+      + 'Pick dock button). Then click an entry to apply it to THIS tab\u2019s modal. Applying '
+      + 'renders the FULL document \u2014 any saved row-focus is deliberately dropped. The saved '
+      + 'url is NOT applied (navigate manually if needed); slice entries are pre-validated '
       + 'against this browser\u2019s slice-group definitions.';
     help.style.color = '#aaa';
     help.style.fontSize = '11px';
@@ -10822,8 +10888,12 @@
       return b;
     };
     const pasteBtn = mkBtn('Paste', 'Read the clipboard into the box (or just Ctrl+V).');
+    const fileBtn = mkBtn('From file\u2026', 'Pick a saved-tabs .json file (the Export popup\u2019s Shift+click output) — its bytes load into the box and list automatically through the SAME tolerant parse.');
+    const recentBtn = mkBtn('Latest from dock', 'Scan the last-used Anchor Dock (widget \u2192 Saved tabs \u2192 Pick dock) through the server\u2019s nodes cache and list its newest "' + SAVED_TABS_DOCK_RUN_PREFIX + '" runs, newest-first by Workflowy created date; click one to load its payload entries.');
     const listBtn = mkBtn('List entries', 'Parse the pasted JSON and list the saved tabs.');
     btnRow.appendChild(pasteBtn);
+    btnRow.appendChild(fileBtn);
+    btnRow.appendChild(recentBtn);
     btnRow.appendChild(listBtn);
     pop.appendChild(btnRow);
 
@@ -10852,6 +10922,93 @@
       } else {
         dialogStatus('Clipboard read is unavailable here — paste into the box with Ctrl+V.', false);
       }
+    });
+
+    fileBtn.addEventListener('click', () => {
+      // Tier-1 file route (3a): the SAME picker+reader as the widget's
+      // Shift+click (openSavedTabsFileImport), reading inline — the file's
+      // bytes land in the box and auto-list through the SAME frozen path.
+      openSavedTabsFileImport({
+        onText: (text, fname) => {
+          ta.value = text;
+          dialogStatus('Loaded file "' + fname + '" \u2014 listing entries\u2026');
+          listBtn.click();
+        },
+        onError: (msg) => dialogStatus('\u26A0 ' + msg, false),
+      });
+    });
+
+    recentBtn.addEventListener('click', async () => {
+      // Tier-1 dock route (3c): scan the last-used Anchor Dock's children
+      // through the server's nodes cache (read-only; nothing painted), list
+      // the newest runs, and load the picked run's payload into the SAME
+      // frozen listing path.
+      dialogStatus('Scanning the last-used Anchor Dock\u2026');
+      const scan = await requestSavedTabsRecentDockRuns();
+      if (!scan.ok) {
+        dialogStatus('\u26A0 ' + scan.error, false);
+        return;
+      }
+      const dockLabel = scan.dock.name || scan.dock.uuid.slice(0, 8);
+      body.textContent = '';
+      if (!scan.runs.length) {
+        body.style.display = 'block';
+        const empty = document.createElement('div');
+        empty.textContent = 'No "' + SAVED_TABS_DOCK_RUN_PREFIX + '" Anchor Points '
+          + 'under dock "' + dockLabel + '".';
+        empty.style.color = '#888';
+        empty.style.fontSize = '11px';
+        empty.style.padding = '4px 0';
+        body.appendChild(empty);
+        dialogStatus('\u26A0 No matching runs under dock "' + dockLabel + '" \u2014 nothing '
+          + 'was applied. (Widget dock-save ships after the 3d ruling; until then an '
+          + 'agent can capture a run in the canonical format: name starting "'
+          + SAVED_TABS_DOCK_RUN_PREFIX + '", payload in a ```json fence.)', false);
+        return;
+      }
+      scan.runs.forEach((run) => {
+        const el = document.createElement('div');
+        el.style.padding = '4px 2px';
+        el.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
+        el.style.cursor = 'pointer';
+        const labelLine = document.createElement('div');
+        labelLine.textContent = '\uD83D\uDDD3 ' + run.name;
+        labelLine.style.fontSize = '12px';
+        labelLine.style.color = '#eee';
+        const detailLine = document.createElement('div');
+        const when = (run.created != null)
+          ? new Date(run.created * 1000).toLocaleString()
+          : ((run.modified != null)
+            ? 'no created date \u00B7 modified ' + new Date(run.modified * 1000).toLocaleString()
+            : 'no timestamp');
+        detailLine.textContent = 'created: ' + when + '  \u00B7  ' + run.uuid.slice(0, 8)
+          + '  \u00B7  click to load its entries';
+        detailLine.style.fontSize = '10px';
+        detailLine.style.color = '#889';
+        el.appendChild(labelLine);
+        el.appendChild(detailLine);
+        el.title = 'Load this dock run\u2019s saved-tabs payload and list its entries.';
+        el.addEventListener('mouseenter', () => { el.style.background = 'rgba(158,203,255,0.10)'; });
+        el.addEventListener('mouseleave', () => { el.style.background = 'transparent'; });
+        el.addEventListener('click', async () => {
+          dialogStatus('Loading "' + run.name + '"\u2026');
+          const got = await requestSavedTabsDockRunPayload(run.uuid);
+          if (!got.ok) {
+            dialogStatus('\u26A0 ' + got.error, false);
+            return;
+          }
+          ta.value = got.text;
+          // The FROZEN Tier-0 listing path takes over: same parse, same entry
+          // rows, same click-to-apply; its own status line ("Parsed N
+          // entries…" / the parse error) is the final word.
+          listBtn.click();
+        });
+        body.appendChild(el);
+      });
+      body.style.display = 'block';
+      dialogStatus('Found ' + scan.runs.length + ' saved-tab run'
+        + (scan.runs.length === 1 ? '' : 's') + ' under dock "' + dockLabel
+        + '" \u2014 newest first (Workflowy created date). Click one to load its entries.', true);
     });
 
     listBtn.addEventListener('click', () => {
@@ -10940,6 +11097,547 @@
       if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeSavedTabsPopup(); }
     };
     document.addEventListener('keydown', savedTabsPopupEscHandler, true);
+
+    // Tier-1 prefill (the file route): bytes loaded from a file ride the SAME
+    // textarea + parse + listing as a paste. autoList runs the frozen List
+    // entries handler once; its status line ("Parsed N entries…" / the parse
+    // error) is the final word either way.
+    if (typeof dlgOpts.prefillText === 'string' && dlgOpts.prefillText) {
+      ta.value = dlgOpts.prefillText;
+      dialogStatus('Loaded from ' + (dlgOpts.prefillSource || 'file')
+        + (dlgOpts.autoList ? ' \u2014 listing entries\u2026' : '.'));
+      if (dlgOpts.autoList) listBtn.click();
+    }
+  }
+
+  // ── Saved Tabs TIER-1 (file + Anchor-Dock routes, Dan 2026-09) ──────────
+  // ONE payload format everywhere: the file and dock routes carry the EXACT
+  // bytes buildSavedTabsExportJson produces (the ONE serializer — never a
+  // second one), and every import route (paste / file / dock) feeds the SAME
+  // tolerant parseSavedTabsImport. Retrieval for the dock routes goes through
+  // the SERVER + the /nodes-export cache (the existing render_slice_modal
+  // wire action via requestSliceModalRender — read-only, nothing painted),
+  // never by scraping the DOM.
+  //
+  // DOCK-SAVE (the mutation) IS DELIBERATELY NOT WIRED: discovery found NO
+  // existing client→server action that creates a Workflowy node (the wire's
+  // mutation actions are mutate_node_tags / merge_slice_groups — tags+config
+  // on EXISTING nodes — and the CARTO job family, which edits EXISTING mapped
+  // nodes beside disk writes; the central capture impl
+  // _anchor_point_capture_impl is reachable only through the MCP boundary).
+  // A dock save would need a NEW server wire action riding that impl →
+  // stop-and-wait per the program's standing rules. The CANONICAL DOCK-RUN
+  // FORMAT below is what it will write once ruled (and what agents/Dan can
+  // capture by hand today so the read side is testable):
+  //   name:  "Saved Tabs Export — YYYY-MM-DD HH:MM — N tabs" (a leading
+  //          [ap:…] bracket and/or emojis are allowed before the prefix;
+  //          free text is allowed after it — the prefix match is startsWith)
+  //   note:  a short saved-tabs message, then the canonical payload inside a
+  //          ```json fence. The fence keeps the bytes intact through the
+  //          render composer (fence-aware hazard-fencing passes it verbatim)
+  //          and makes extraction deterministic.
+  // RECENCY: Workflowy `created` (preferred over `modified` — Dan's ruling),
+  // joined onto the render rows server-side from the /nodes-export cache.
+  // LAST-USED DOCK: page-world localStorage (beside the anchor-popup /
+  // slice-apply opts precedent keys) — ephemeral by design, deliberately NOT
+  // the extension settings blob.
+
+  const SAVED_TABS_DOCK_RUN_PREFIX = 'Saved Tabs Export';
+  const SAVED_TABS_RECENT_RUN_LIMIT = 10;
+
+  // @beacon[
+  //   id=saved-tabs@last-dock-storage,
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   kind=span,
+  //   comment=Last-used Anchor Dock memory for the Saved-Tabs dock routes: ONE localStorage key (glimpse_saved_tabs_last_dock — page-world localStorage beside the anchor-popup/slice-apply opts precedent; deliberately NOT the extension settings blob) + tolerant read/write helpers storing {uuid, name, saved_at}. Ephemeral by design (Dan: fine if lost); the storage object is injected for unit tests and defaults to localStorage.,
+  // ]
+  const SAVED_TABS_LAST_DOCK_KEY = 'glimpse_saved_tabs_last_dock';
+
+  // Read the remembered last-used dock. Tolerant: absent / corrupt JSON /
+  // a record without a usable uuid all return null — the caller turns that
+  // into the actionable "pick a dock first" message, never a throw.
+  function savedTabsReadLastDock(storage) {
+    try {
+      const raw = (storage || localStorage).getItem(SAVED_TABS_LAST_DOCK_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return null;
+      const uuid = (typeof parsed.uuid === 'string') ? parsed.uuid.trim() : '';
+      if (!uuid) return null;
+      return {
+        uuid: uuid,
+        name: (typeof parsed.name === 'string') ? parsed.name : '',
+        saved_at: (typeof parsed.saved_at === 'string') ? parsed.saved_at : '',
+      };
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // Remember `dock` ({uuid, name}) as the last-used dock. Best-effort like
+  // the precedent keys (a storage failure returns false; the UI says so).
+  function savedTabsWriteLastDock(storage, dock) {
+    const uuid = (dock && typeof dock.uuid === 'string') ? dock.uuid.trim() : '';
+    if (!uuid) return false;
+    const value = {
+      uuid: uuid,
+      name: (dock && typeof dock.name === 'string') ? dock.name : '',
+      saved_at: new Date().toISOString(),
+    };
+    try {
+      (storage || localStorage).setItem(SAVED_TABS_LAST_DOCK_KEY, JSON.stringify(value));
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+  // @beacon-close[
+  //   id=saved-tabs@last-dock-storage,
+  // ]
+
+  // Timestamped export filename (the sliceGroupsExportFilename idiom):
+  // glimpse-saved-tabs-YYYYMMDD-HHMMSS.json — local time, zero-padded. The
+  // FILE route downloads exactly the clipboard route's bytes under this name.
+  function savedTabsExportFilename() {
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, '0');
+    return 'glimpse-saved-tabs-'
+      + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-'
+      + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + '.json';
+  }
+
+  // Strip the leading decoration a dock-run AP name may carry before the
+  // identification prefix is matched: an optional [ap:CORE] bracket and the
+  // leading emoji/pictograph run (Dan: "strip leading emojis before
+  // matching"), in EITHER order (loop both strippers to a fixed point), then
+  // trim. PURE; text after the prefix is deliberately preserved (Dan: "let
+  // me append text after the prefix").
+  function savedTabsStripNameDecoration(name) {
+    let s = String(name == null ? '' : name);
+    const apBracket = /^\s*\[ap:[0-9A-Za-z_-]+\]\s*/;
+    // Extended_Pictographic + skin-tone modifiers + VS16/ZWJ + whitespace.
+    // Deliberately NOT \p{Emoji_Component}: that class includes digits and
+    // would eat a leading timestamp ("2026-09-14 …").
+    const emojiRun = /^[\p{Extended_Pictographic}\p{Emoji_Modifier}\uFE0F\u200D\s]+/u;
+    let prev = null;
+    while (prev !== s) {
+      prev = s;
+      s = s.replace(apBracket, '');
+      s = s.replace(emojiRun, '');
+    }
+    return s.trim();
+  }
+
+  // @beacon[
+  //   id=saved-tabs@pick-recent-dock-runs,
+  //   role=function savedTabsPickRecentDockRuns(rows, limit),
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   kind=ast,
+  //   comment=Saved-Tabs dock-scan kernel (PURE): render_slice_modal rows of the remembered dock -> its DIRECT children (depth===1) whose name matches the 'Saved Tabs Export' prefix after savedTabsStripNameDecoration, newest-first by Workflowy `created` (preferred over `modified`; undated rows sort last, stable in document order), capped at ~10. Works at the DOCK level — never remembers an AP.,
+  // ]
+  function savedTabsPickRecentDockRuns(rows, limit) {
+    const list = Array.isArray(rows) ? rows : [];
+    const max = (typeof limit === 'number' && limit > 0)
+      ? limit : SAVED_TABS_RECENT_RUN_LIMIT;
+    const matches = [];
+    for (const r of list) {
+      if (!r || typeof r !== 'object') continue;
+      if (r.depth !== 1) continue;  // DIRECT children of the dock only
+      const uuid = (typeof r.uuid === 'string') ? r.uuid.trim() : '';
+      if (!uuid) continue;
+      const stripped = savedTabsStripNameDecoration(r.name);
+      if (!stripped.startsWith(SAVED_TABS_DOCK_RUN_PREFIX)) continue;
+      matches.push({
+        uuid: uuid,
+        name: String(r.name == null ? '' : r.name),
+        created: (typeof r.created === 'number' && Number.isFinite(r.created))
+          ? r.created : null,
+        modified: (typeof r.modified === 'number' && Number.isFinite(r.modified))
+          ? r.modified : null,
+      });
+    }
+    // Recency: prefer `created` (Dan's ruling); fall back to `modified` when
+    // created is absent; neither sorts LAST. Array.prototype.sort is stable,
+    // so equal/undated runs keep document order.
+    const ts = (m) => (m.created != null
+      ? m.created
+      : ((m.modified != null) ? m.modified : -Infinity));
+    matches.sort((a, b) => ts(b) - ts(a));
+    return matches.slice(0, max);
+  }
+
+  // @beacon[
+  //   id=saved-tabs@extract-payload-from-markdown,
+  //   role=function savedTabsExtractPayloadFromMarkdown(markdown),
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   kind=ast,
+  //   comment=Extract the canonical saved-tabs payload from a dock-run AP's COMPOSED markdown (the raw_root render the cache path returns): the FIRST ```json fenced block, inner bytes verbatim (fence-aware CommonMark-ish scan mirroring the server's hazard-fencer: closing fence = same char, length >= opening). null when no well-formed block exists — the caller surfaces an actionable message and applies NOTHING. The composer passes existing fences through verbatim (hazard-fencing is fence-aware; heading-rewrite only touches #-lines outside fences), so the payload bytes survive the round trip.,
+  // ]
+  function savedTabsExtractPayloadFromMarkdown(markdown) {
+    if (typeof markdown !== 'string' || !markdown) return null;
+    const lines = markdown.split('\n');
+    const openRe = /^ {0,3}(`{3,}|~{3,})[ \t]*json[ \t]*$/i;
+    const closeRe = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
+    for (let i = 0; i < lines.length; i++) {
+      const m = openRe.exec(lines[i]);
+      if (!m) continue;
+      const fenceChar = m[1][0];
+      const fenceLen = m[1].length;
+      const inner = [];
+      for (let j = i + 1; j < lines.length; j++) {
+        const cm = closeRe.exec(lines[j]);
+        if (cm && cm[1][0] === fenceChar && cm[1].length >= fenceLen) {
+          return inner.join('\n');
+        }
+        inner.push(lines[j]);
+      }
+      return null;  // unterminated fence — not a well-formed payload block
+    }
+    return null;
+  }
+
+  // @beacon[
+  //   id=saved-tabs@recent-dock-scan,
+  //   role=async function requestSavedTabsRecentDockRuns(),
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   kind=ast,
+  //   comment=Saved-Tabs "most recent from the last-used Anchor Dock" SCAN (read-only): savedTabsReadLastDock -> requestSliceModalRender(makeRawRootRenderSpec(dock, headings_only)) — the EXISTING cache-render wire action through the client's ONE spec factory, nothing painted, no DOM scraping — -> savedTabsPickRecentDockRuns over the reply's rows (which carry the server-joined created/modified stamps). Actionable {ok:false,error} on no remembered dock / transport failure / unresolvable dock; {ok:true,dock,runs} otherwise (runs may be empty — the caller says so).,
+  // ]
+  async function requestSavedTabsRecentDockRuns() {
+    const dock = savedTabsReadLastDock(localStorage);
+    if (!dock) {
+      return {
+        ok: false,
+        error: 'no last-used Anchor Dock remembered \u2014 pick one first '
+          + '(widget \u2192 Saved tabs \u2192 Pick dock).',
+      };
+    }
+    let res = null;
+    try {
+      res = await requestSliceModalRender(
+        makeRawRootRenderSpec(dock.uuid, { headings_only: true, sort_by: 'none' }),
+        { renderTimeoutMs: CACHE_RENDER_LONG_TIMEOUT_MS }
+      );
+    } catch (e) {
+      return {
+        ok: false,
+        error: 'dock scan failed: ' + ((e && e.message) ? e.message : String(e)),
+      };
+    }
+    if (!res || res.success !== true || !Array.isArray(res.rows)) {
+      const detail = (res && res.error)
+        ? String(res.error)
+        : 'server unavailable, timed out, or the dock UUID no longer resolves '
+          + 'in the nodes cache (pick the dock again)';
+      return {
+        ok: false,
+        error: 'dock scan failed: ' + detail
+          + ' \u2014 dock "' + (dock.name || dock.uuid) + '".',
+      };
+    }
+    return {
+      ok: true,
+      dock: dock,
+      runs: savedTabsPickRecentDockRuns(res.rows, SAVED_TABS_RECENT_RUN_LIMIT),
+    };
+  }
+
+  // Fetch ONE dock run's payload bytes: a raw_root cache render of the AP
+  // (full document — the note carries the ```json payload block), then
+  // savedTabsExtractPayloadFromMarkdown. Read-only; nothing painted.
+  async function requestSavedTabsDockRunPayload(runUuid) {
+    let res = null;
+    try {
+      res = await requestSliceModalRender(
+        makeRawRootRenderSpec(runUuid, {}),
+        { renderTimeoutMs: CACHE_RENDER_LONG_TIMEOUT_MS }
+      );
+    } catch (e) {
+      return {
+        ok: false,
+        error: 'loading the run failed: ' + ((e && e.message) ? e.message : String(e)),
+      };
+    }
+    if (!res || res.success !== true || typeof res.markdown !== 'string') {
+      const detail = (res && res.error)
+        ? String(res.error)
+        : 'server unavailable, timed out, or the run UUID no longer resolves '
+          + 'in the nodes cache';
+      return { ok: false, error: 'loading the run failed: ' + detail + '.' };
+    }
+    const text = savedTabsExtractPayloadFromMarkdown(res.markdown);
+    if (text == null) {
+      return {
+        ok: false,
+        error: 'that Anchor Point carries no ```json saved-tabs payload block '
+          + '(expected the canonical dock-run format) \u2014 nothing was applied.',
+      };
+    }
+    return { ok: true, text: text };
+  }
+
+  // @beacon[
+  //   id=saved-tabs@open-dock-picker,
+  //   role=async function openSavedTabsDockPicker(opts),
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   kind=ast,
+  //   comment=Saved-Tabs Anchor-Dock PICKER (read-only, 3b): requestAnchorListForWidget — the widget Anchors button's OWN server-computed nested inventory (list_anchors_for_widget; NO parallel inventory, NO new server surface) — rendered in the SAME nested DFS order/indent as the Anchors popup; click a Dock to remember it as the last-used dock (savedTabsWriteLastDock → localStorage), the scan target of the "Latest from dock" import route and the save target once dock-save ships. Show/hide-local toggle mirrors the Anchors-popup precedent.,
+  // ]
+  async function openSavedTabsDockPicker(opts) {
+    const o = opts || {};
+    closeSavedTabsPopup();
+    setSavedTabsStatus('Loading Anchor Docks\u2026', true);
+    const res = await requestAnchorListForWidget({
+      showLocalAnchors: !!o.showLocalAnchors,
+      treeView: true,
+      includeRawText: false,
+    });
+    if (!res || res.success !== true) {
+      const msg = (res && res.error) ? res.error : 'server unavailable or timed out';
+      setSavedTabsStatus('Dock picker failed: ' + msg, false);
+      return;
+    }
+    showSavedTabsDockPickerPopup(res, !!o.showLocalAnchors);
+  }
+
+  // The dock-picker popup (showSavedTabsExportPopup chrome; rows in the
+  // server's nested DFS order with the _renderAnchorTreeInto indent idiom).
+  // Click a row = remember that dock. Display: name + first 8 chars of the
+  // UUID (optional per the contract, included for disambiguation).
+  function showSavedTabsDockPickerPopup(res, showLocalAnchors) {
+    closeSavedTabsPopup();
+
+    const backdrop = document.createElement('div');
+    backdrop.id = 'glimpse-saved-tabs-backdrop';
+    backdrop.style.position = 'fixed';
+    backdrop.style.left = '0';
+    backdrop.style.top = '0';
+    backdrop.style.right = '0';
+    backdrop.style.bottom = '0';
+    backdrop.style.zIndex = '100000';
+    backdrop.style.background = 'rgba(0,0,0,0.18)';
+    backdrop.addEventListener('click', closeSavedTabsPopup);
+
+    const pop = document.createElement('div');
+    pop.id = 'glimpse-saved-tabs-popup';
+    pop.style.position = 'fixed';
+    pop.style.zIndex = '100001';
+    pop.style.left = '50%';
+    pop.style.top = '50%';
+    pop.style.transform = 'translate(-50%, -50%)';
+    pop.style.width = '780px';
+    pop.style.maxWidth = '94vw';
+    pop.style.maxHeight = '82vh';
+    pop.style.display = 'flex';
+    pop.style.flexDirection = 'column';
+    pop.style.background = 'rgba(18,18,18,0.98)';
+    pop.style.border = '1px solid #666';
+    pop.style.borderRadius = '8px';
+    pop.style.boxShadow = '0 8px 28px rgba(0,0,0,0.75)';
+    pop.style.padding = '10px';
+    pop.style.color = '#eee';
+    pop.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    pop.addEventListener('click', (ev) => ev.stopPropagation());
+
+    const header = document.createElement('div');
+    header.style.display = 'flex';
+    header.style.alignItems = 'center';
+    header.style.justifyContent = 'space-between';
+    header.style.marginBottom = '6px';
+    header.style.flex = '0 0 auto';
+    const title = document.createElement('div');
+    title.textContent = 'Saved tabs \u2014 pick the last-used Anchor Dock';
+    title.style.fontSize = '13px';
+    title.style.fontWeight = '600';
+    title.style.color = '#9ecbff';
+    const headerControls = document.createElement('span');
+    headerControls.style.display = 'inline-flex';
+    headerControls.style.alignItems = 'center';
+    headerControls.style.gap = '8px';
+    const showLocalActive = !!showLocalAnchors;
+    const showLocalBtn = document.createElement('button');
+    showLocalBtn.textContent = showLocalActive ? 'Hide local' : 'Show local';
+    showLocalBtn.title = 'Toggle inclusion of local (hidden) anchors — the Anchors-popup precedent.';
+    showLocalBtn.style.background = 'transparent';
+    showLocalBtn.style.border = '1px solid #555';
+    showLocalBtn.style.borderRadius = '3px';
+    showLocalBtn.style.color = showLocalActive ? '#fc9' : '#aaa';
+    showLocalBtn.style.borderColor = showLocalActive ? '#fc9' : '#555';
+    showLocalBtn.style.cursor = 'pointer';
+    showLocalBtn.style.fontSize = '10px';
+    showLocalBtn.style.padding = '1px 6px';
+    showLocalBtn.addEventListener('click', () => {
+      closeSavedTabsPopup();
+      openSavedTabsDockPicker({ showLocalAnchors: !showLocalActive });
+    });
+    const closeBtn = document.createElement('button');
+    closeBtn.textContent = '\u2715';
+    closeBtn.title = 'Close (Esc)';
+    closeBtn.style.background = 'transparent';
+    closeBtn.style.border = 'none';
+    closeBtn.style.color = '#ccc';
+    closeBtn.style.cursor = 'pointer';
+    closeBtn.style.fontSize = '14px';
+    closeBtn.addEventListener('click', closeSavedTabsPopup);
+    headerControls.appendChild(showLocalBtn);
+    headerControls.appendChild(closeBtn);
+    header.appendChild(title);
+    header.appendChild(headerControls);
+    pop.appendChild(header);
+
+    const remembered = savedTabsReadLastDock(localStorage);
+    const hint = document.createElement('div');
+    hint.textContent = 'Click a Dock to remember it as the last-used dock '
+      + '(this browser\u2019s localStorage \u2014 ephemeral, not an extension setting). '
+      + 'The import dialog\u2019s "Latest from dock" scans its children for the newest '
+      + '"' + SAVED_TABS_DOCK_RUN_PREFIX + '" AP.'
+      + (remembered
+        ? '  Currently remembered: ' + (remembered.name || remembered.uuid)
+          + ' (' + remembered.uuid.slice(0, 8) + ').'
+        : '');
+    hint.style.color = '#aaa';
+    hint.style.fontSize = '11px';
+    hint.style.marginBottom = '6px';
+    hint.style.flex = '0 0 auto';
+    pop.appendChild(hint);
+
+    const body = document.createElement('div');
+    body.style.flex = '1 1 auto';
+    body.style.overflowY = 'auto';
+    body.style.maxHeight = '56vh';
+    body.style.padding = '4px';
+    body.style.background = 'rgba(255,255,255,0.03)';
+    body.style.border = '1px solid rgba(255,255,255,0.12)';
+    body.style.borderRadius = '4px';
+    pop.appendChild(body);
+
+    // The SAME nested view/order the widget's Anchors button gives: the
+    // server-computed anchor_tree, walked DFS with the 16px-per-depth indent
+    // (the _renderAnchorTreeInto idiom), rows clickable to SELECT (not Render).
+    const addRows = (children, depth) => {
+      if (!Array.isArray(children)) return;
+      children.forEach((node) => {
+        const id = String((node && node.id) || '');
+        const nameStr = String((node && node.name) || '(unnamed)')
+          + ((node && node.is_local) ? '  [local]' : '');
+        const row = document.createElement('div');
+        row.style.display = 'flex';
+        row.style.alignItems = 'center';
+        row.style.padding = '2px 2px';
+        row.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
+        row.style.cursor = id ? 'pointer' : 'default';
+        row.style.paddingLeft = (2 + (depth * 16)) + 'px';
+        const nameEl = document.createElement('span');
+        nameEl.textContent = nameStr;
+        nameEl.style.fontSize = '11px';
+        nameEl.style.color = (node && node.is_local) ? '#8ac' : '#e8c87e';
+        nameEl.style.flex = '1 1 auto';
+        nameEl.style.minWidth = '80px';
+        nameEl.style.overflow = 'hidden';
+        nameEl.style.textOverflow = 'ellipsis';
+        nameEl.style.whiteSpace = 'nowrap';
+        nameEl.title = id ? ('Click to make this your last-used Saved-Tabs dock: ' + nameStr) : nameStr;
+        row.appendChild(nameEl);
+        const uuidEl = document.createElement('span');
+        uuidEl.textContent = id.slice(0, 8);
+        uuidEl.style.fontFamily = 'Consolas, "SFMono-Regular", Menlo, Monaco, monospace';
+        uuidEl.style.fontSize = '10px';
+        uuidEl.style.color = '#9cf';
+        uuidEl.style.flex = '0 0 auto';
+        uuidEl.style.marginLeft = '8px';
+        row.appendChild(uuidEl);
+        if (id) {
+          row.addEventListener('mouseenter', () => { row.style.background = 'rgba(158,203,255,0.10)'; });
+          row.addEventListener('mouseleave', () => { row.style.background = 'transparent'; });
+          row.addEventListener('click', () => {
+            const ok = savedTabsWriteLastDock(localStorage, { uuid: id, name: String((node && node.name) || '') });
+            closeSavedTabsPopup();
+            setSavedTabsStatus(ok
+              ? 'Last-used dock: ' + nameStr + ' (' + id.slice(0, 8) + ') \u2014 '
+                + '"Latest from dock" import will scan it.'
+              : 'Could not remember the dock (localStorage write failed).', ok);
+          });
+        } else {
+          row.style.opacity = '0.6';
+        }
+        body.appendChild(row);
+        if (node && node.children && node.children.length) addRows(node.children, depth + 1);
+      });
+    };
+    if (res && res.anchor_tree && Array.isArray(res.anchor_tree.children)) {
+      addRows(res.anchor_tree.children, 0);
+    } else if (res && Array.isArray(res.sessions)) {
+      // Flat fallback shape (the showAnchorListPopup precedent tolerates it).
+      (res.sessions || []).forEach((s) => {
+        addRows([{ id: (s && (s.id || s.uuid || s.node_id)) || '', name: (s && s.name) || '', is_local: !!(s && s.is_local) }], 0);
+      });
+    }
+    if (!body.children.length) {
+      const empty = document.createElement('div');
+      empty.textContent = '(no Anchor Docks returned by the server)';
+      empty.style.color = '#888';
+      empty.style.fontSize = '11px';
+      empty.style.padding = '4px 0';
+      body.appendChild(empty);
+    }
+
+    document.body.appendChild(backdrop);
+    document.body.appendChild(pop);
+    savedTabsPopupEscHandler = (ev) => {
+      if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeSavedTabsPopup(); }
+    };
+    document.addEventListener('keydown', savedTabsPopupEscHandler, true);
+  }
+
+  // @beacon[
+  //   id=saved-tabs@file-import,
+  //   role=function openSavedTabsFileImport(opts),
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   kind=ast,
+  //   comment=Saved-Tabs FILE-import route (3a): the slice-groups Import Shift+click file-picker idiom (transient input[type=file] + FileReader) feeding the SAME dialog and the SAME tolerant parseSavedTabsImport as the paste route — by default the file's bytes prefill the textarea and auto-list; an opts.onText/onError callback pair lets the already-open dialog read a file inline instead. One payload format everywhere: a file exported by the Export popup's Shift+click (the ONE serializer's bytes) re-imports here verbatim.,
+  // ]
+  function openSavedTabsFileImport(opts) {
+    const o = (opts && typeof opts === 'object') ? opts : {};
+    const fail = (msg) => {
+      if (typeof o.onError === 'function') { try { o.onError(msg); return; } catch (e) { /* ignore */ } }
+      setSavedTabsStatus(msg, false);
+    };
+    try {
+      const inp = document.createElement('input');
+      inp.type = 'file';
+      inp.accept = '.json,application/json';
+      inp.style.display = 'none';
+      inp.addEventListener('change', () => {
+        const file = inp.files && inp.files[0];
+        if (!file) {
+          try { document.body.removeChild(inp); } catch (e) { /* ignore */ }
+          return;
+        }
+        const reader = new FileReader();
+        reader.onload = () => {
+          const text = String(reader.result || '');
+          try { document.body.removeChild(inp); } catch (e) { /* ignore */ }
+          if (typeof o.onText === 'function') {
+            try { o.onText(text, file.name); } catch (e) { /* ignore */ }
+            return;
+          }
+          openSavedTabsImportDialog({
+            prefillText: text,
+            prefillSource: 'file "' + file.name + '"',
+            autoList: true,
+          });
+        };
+        reader.onerror = () => {
+          try { document.body.removeChild(inp); } catch (e) { /* ignore */ }
+          fail('File import failed: could not read "' + file.name + '".');
+        };
+        reader.readAsText(file);
+      });
+      document.body.appendChild(inp);
+      inp.click();
+    } catch (e) {
+      fail('File import failed: ' + ((e && e.message) ? e.message : String(e)));
+    }
   }
   // ── END SAVED TABS ───────────────────────────────────────────────────────
 
