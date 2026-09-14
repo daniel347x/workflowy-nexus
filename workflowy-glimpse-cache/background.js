@@ -659,6 +659,104 @@ function emitUnknownEndpointToBroker(msg, errorText) {
 }
 
 // ---------------------------------------------------------------------------
+// Saved Tabs (Tier-0) — cross-tab render-spec collection for the widget's
+// Export button. EXTENSION-INTERNAL plumbing only: one in-flight collection
+// per Export click, keyed by a fresh request_id; each entry maps tabId -> the
+// partially-filled row and holds the originating widget's sendResponse.
+// These rows NEVER ride the broker WebSocket and never touch the protected
+// render_slice_modal / apply_slice_in_dock server wire — the survey is
+// chrome.tabs.query + chrome.tabs.sendMessage (host_permissions already grant
+// url/title for workflowy.com; no new manifest permissions) and each tab
+// answers from its own page-world stored render_spec blob.
+// ---------------------------------------------------------------------------
+const SAVED_TABS_COLLECT_TIMEOUT_MS = 6000; // generous: tabs answer in ms
+const pendingSavedTabsCollections = new Map(); // request_id -> { state, finish }
+
+// @beacon[
+//   id=saved-tabs@collect-orchestrator,
+//   role=collectSavedTabsSpecs(sendResponse): survey every Workflowy tab for its stored modal render spec,
+//   slice_labels=nexus--glimpse-extension,nexus--broker,
+//   kind=ast,
+//   comment=Saved-Tabs EXPORT orchestrator (SW half): chrome.tabs.query the workflowy.com tabs (url/title LIVE from chrome.tabs — the broker roster's urls are register-time and go stale), send each tab a saved_tabs_spec_request over the existing sw-to-page relay, collect the page-world saved_tabs_spec_response replies (endpoint_id/alias/stored render_spec blob VERBATIM) into rows keyed per tab, and answer the originating widget when every tab responded or the collection window elapsed; read-only survey — never purges broker routing state, never touches the server wire,
+// ]
+async function collectSavedTabsSpecs(sendResponse) {
+  const requestId = 'stc-' + Date.now().toString(36) + '-'
+    + Math.random().toString(36).slice(2, 8);
+  let tabs = [];
+  try {
+    tabs = await chrome.tabs.query({
+      url: ['https://workflowy.com/*', 'https://*.workflowy.com/*'],
+    });
+  } catch (e) {
+    logSw('saved-tabs collect: chrome.tabs.query failed:', e);
+    try {
+      sendResponse({
+        __glimpse_bridge__: true,
+        ok: false,
+        error: 'chrome.tabs.query failed: ' + String(e),
+      });
+    } catch (e2) { /* widget timeout will surface it */ }
+    return;
+  }
+  // One row per tab, in query order. endpoint_id is PROVISIONAL from the SW
+  // routing map (the tab's own response — its sessionStorage identity —
+  // overwrites it); url/title are LIVE from chrome.tabs.
+  const byTab = new Map();
+  for (const t of tabs) {
+    byTab.set(t.id, {
+      tab_id: t.id,
+      endpoint_id: tabToEndpoint.get(t.id) || ('tab-' + t.id),
+      alias: '',
+      url: t.url || '',
+      title: t.title || '',
+      responded: false,
+      result: null,
+    });
+  }
+  const state = { done: false, byTab, timer: null };
+  const finish = () => {
+    if (state.done) return;
+    state.done = true;
+    if (state.timer) {
+      try { clearTimeout(state.timer); } catch (e) { /* ignore */ }
+      state.timer = null;
+    }
+    pendingSavedTabsCollections.delete(requestId);
+    const rows = [];
+    byTab.forEach((row) => rows.push(row));
+    try {
+      sendResponse({ __glimpse_bridge__: true, ok: true, request_id: requestId, rows });
+    } catch (e) { /* widget already gone; nothing to do */ }
+  };
+  pendingSavedTabsCollections.set(requestId, { state, finish });
+  state.timer = setTimeout(() => {
+    logSw('saved-tabs collect: window elapsed; finishing with partial rows.');
+    finish();
+  }, SAVED_TABS_COLLECT_TIMEOUT_MS);
+  if (tabs.length === 0) {
+    finish();
+    return;
+  }
+  for (const t of tabs) {
+    try {
+      await chrome.tabs.sendMessage(t.id, {
+        __glimpse_bridge__: true,
+        direction: 'sw-to-page',
+        payload: { type: 'saved_tabs_spec_request', request_id: requestId },
+      });
+      // Resolved == the content-script relay exists; the page-world answer
+      // arrives separately as a 'saved_tabs_spec_response' message.
+    } catch (e) {
+      // No content-script listener in this tab (closed, or loaded before the
+      // extension was installed). Leave responded:false — the widget lists it
+      // as not-exportable. Deliberately does NOT purge workflowyTabs /
+      // endpointToTab: this is a read-only survey and must not interfere with
+      // broker routing state (sendToTab's purge is for broker-frame delivery).
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Outbound queue — cold-service-worker / not-yet-OPEN-socket race fix.
 //
 // MV3 evicts this service worker after ~30s idle; the only real WebSocket to
@@ -1147,6 +1245,55 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         });
       });
       return true; // async response
+    }
+    if (message.kind === 'collect_saved_tabs') {
+      // Saved Tabs (Tier-0) EXPORT: survey every Workflowy tab for its stored
+      // modal render spec (see collectSavedTabsSpecs). Async: the widget's
+      // sendResponse fires when every tab answered or the collection window
+      // elapsed; the guarded respond() makes a double-sendResponse impossible.
+      let responded = false;
+      const respond = (obj) => {
+        if (responded) return;
+        responded = true;
+        try { sendResponse(obj); } catch (e) { /* widget already gone */ }
+      };
+      collectSavedTabsSpecs(respond).catch((e) => {
+        logSw('saved-tabs collect failed:', e);
+        respond({
+          __glimpse_bridge__: true,
+          ok: false,
+          error: 'collect failed: ' + String(e),
+        });
+      });
+      return true; // async response
+    }
+    if (message.kind === 'saved_tabs_spec_response') {
+      // One tab's page-world answer to the saved_tabs_spec_request survey
+      // (endpoint_id + alias + the stored render_spec blob, VERBATIM). Matched
+      // to its collection by request_id; the row is located by sender.tab.id.
+      // When every surveyed tab has answered, the collection finishes early.
+      try {
+        const p = (message.payload && typeof message.payload === 'object') ? message.payload : {};
+        const tabId = (sender && sender.tab && sender.tab.id != null) ? sender.tab.id : null;
+        const coll = pendingSavedTabsCollections.get(p.request_id);
+        if (coll && tabId != null) {
+          const row = coll.state.byTab.get(tabId);
+          if (row && !row.responded) {
+            row.responded = true;
+            row.result = (p.result && typeof p.result === 'object') ? p.result : null;
+            // The tab's OWN endpoint identity overwrites the provisional map value.
+            if (typeof p.endpoint_id === 'string' && p.endpoint_id) row.endpoint_id = p.endpoint_id;
+            if (typeof p.alias === 'string') row.alias = p.alias;
+          }
+          let allDone = true;
+          coll.state.byTab.forEach((r) => { if (!r.responded) allDone = false; });
+          if (allDone) coll.finish();
+        }
+        sendResponse({ __glimpse_bridge__: true, ok: true });
+      } catch (e) {
+        sendResponse({ __glimpse_bridge__: true, ok: false, error: String(e) });
+      }
+      return true;
     }
   }
   return false;

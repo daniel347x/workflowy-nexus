@@ -457,6 +457,14 @@
       adoptHotkeyConfig(p.config);
     } else if (p.type === 'extension_settings') {
       adoptExtensionSettings(p.settings);
+    } else if (p.type === 'saved_tabs_spec_request') {
+      // Saved Tabs (Tier-0) cross-tab export survey: the SW asks EVERY
+      // Workflowy tab for its stored modal render spec. Answer from the ONE
+      // shared builder the ⚡/⌖ button and the render_spec='modal' leaf query
+      // use — extension-internal plumbing, never the server wire.
+      try { handleSavedTabsSpecRequest(p); } catch (e) {
+        console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] saved_tabs_spec_request failed:`, e);
+      }
     }
   });
   
@@ -6092,6 +6100,101 @@
     aliasRow.appendChild(aliasSetBtn);
     aliasRow.appendChild(defaultTabBtn);
 
+    // ---------------------------------------------------------------------
+    // SAVED TABS SECTION (Tier-0, Dan 2026-09) — tab RENDER-STATE export /
+    // import. One always-visible compact row (the CARTO-jobs row idiom):
+    // label + Export + Import, with a persistent status line beneath (the
+    // setSliceGroupStatus ribbon idiom). EXPORT surveys every Workflowy tab
+    // through the SW (cross-tab collect — each tab answers from its own
+    // stored render_spec blob), lists them multi-select keyed by endpoint_id,
+    // NAMES the could-not-export tabs, and copies the canonical JSON array of
+    // {alias,title,url,spec}. IMPORT takes a paste of that same payload,
+    // lists it with human-friendly labels, and applies one entry to THIS
+    // tab's modal in-page (shared apply funnel; group_id pre-validated;
+    // saved focus deliberately dropped). Machinery lives in the SAVED TABS
+    // helper block beside the slice-group export/import precedent.
+    // @beacon[
+    //   id=saved-tabs@uuid-widget-ui,
+    //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+    //   kind=span,
+    //   comment=Saved Tabs (tab render-state export/import) section UI in the UUID Explorer widget: header row (Export/Import buttons) + persistent status line,
+    // ]
+    const savedTabsHeaderRow = document.createElement('div');
+    savedTabsHeaderRow.style.display = 'flex';
+    savedTabsHeaderRow.style.alignItems = 'center';
+    savedTabsHeaderRow.style.justifyContent = 'space-between';
+    savedTabsHeaderRow.style.marginTop = '4px';
+
+    const savedTabsHeader = document.createElement('div');
+    savedTabsHeader.style.fontSize = '10px';
+    savedTabsHeader.style.color = '#aaa';
+    savedTabsHeader.textContent = 'Saved tabs (render state)';
+
+    const exportSavedTabsBtn = document.createElement('button');
+    exportSavedTabsBtn.textContent = 'Export';
+    exportSavedTabsBtn.title = 'Export the render state of every Workflowy tab: multi-select list (Select All/None), then copy the canonical JSON array of { alias, title, url, spec } to the clipboard. Tabs that cannot export (unfrozen live-DOM, nothing applied, frozen DOM capture) are listed and named, never silently dropped.';
+    exportSavedTabsBtn.style.background = 'transparent';
+    exportSavedTabsBtn.style.border = 'none';
+    exportSavedTabsBtn.style.color = '#9cf';
+    exportSavedTabsBtn.style.cursor = 'pointer';
+    exportSavedTabsBtn.style.fontSize = '10px';
+    exportSavedTabsBtn.style.padding = '0';
+    exportSavedTabsBtn.style.margin = '0';
+    exportSavedTabsBtn.addEventListener('click', () => {
+      const old = exportSavedTabsBtn.textContent;
+      exportSavedTabsBtn.textContent = '...';
+      Promise.resolve(openSavedTabsExportPopup()).catch((e) => {
+        console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] saved-tabs export failed:`, e);
+        setSavedTabsStatus('Export failed: ' + ((e && e.message) ? e.message : String(e)), false);
+      }).finally(() => {
+        setTimeout(() => { try { exportSavedTabsBtn.textContent = old; } catch (e) { /* ignore */ } }, 250);
+      });
+    });
+
+    const importSavedTabsBtn = document.createElement('button');
+    importSavedTabsBtn.textContent = 'Import';
+    importSavedTabsBtn.title = 'Import saved tabs from a pasted JSON payload ([{ alias, title, url, spec }, …]): lists the entries with human-friendly labels; click one to apply it to THIS tab\u2019s modal (full document — the saved row-focus is deliberately dropped; the saved url is not applied). Slice entries are pre-validated against this browser\u2019s slice-group definitions.';
+    importSavedTabsBtn.style.background = 'transparent';
+    importSavedTabsBtn.style.border = 'none';
+    importSavedTabsBtn.style.color = '#9cf';
+    importSavedTabsBtn.style.cursor = 'pointer';
+    importSavedTabsBtn.style.fontSize = '10px';
+    importSavedTabsBtn.style.padding = '0';
+    importSavedTabsBtn.style.margin = '0';
+    importSavedTabsBtn.addEventListener('click', () => {
+      try { openSavedTabsImportDialog(); }
+      catch (e) {
+        console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] saved-tabs import dialog failed:`, e);
+        setSavedTabsStatus('Import dialog failed: ' + ((e && e.message) ? e.message : String(e)), false);
+      }
+    });
+
+    const savedTabsHeaderBtns = document.createElement('span');
+    savedTabsHeaderBtns.style.display = 'inline-flex';
+    savedTabsHeaderBtns.style.alignItems = 'center';
+    savedTabsHeaderBtns.style.gap = '10px';
+    savedTabsHeaderBtns.appendChild(exportSavedTabsBtn);
+    savedTabsHeaderBtns.appendChild(importSavedTabsBtn);
+
+    savedTabsHeaderRow.appendChild(savedTabsHeader);
+    savedTabsHeaderRow.appendChild(savedTabsHeaderBtns);
+
+    // Persistent status line for the Saved-Tabs section (the groupsSaveStatus
+    // idiom): created hidden; setSavedTabsStatus() fills + reveals it. It
+    // "sits until the next write" on purpose — including the NAMED list of
+    // tabs that could not export, and import-apply outcomes after the dialog
+    // has closed.
+    const savedTabsStatus = document.createElement('div');
+    savedTabsStatusEl = savedTabsStatus;
+    savedTabsStatus.style.fontSize = '10px';
+    savedTabsStatus.style.lineHeight = '1.35';
+    savedTabsStatus.style.margin = '2px 0';
+    savedTabsStatus.style.whiteSpace = 'normal';
+    savedTabsStatus.style.display = 'none';
+    // @beacon-close[
+    //   id=saved-tabs@uuid-widget-ui,
+    // ]
+
     const refreshBtn = document.createElement('button');
     refreshBtn.textContent = 'Refresh cache';
     refreshBtn.style.background = 'transparent';
@@ -6851,6 +6954,8 @@
     container.appendChild(header);
     container.appendChild(row);
     container.appendChild(aliasRow);
+    container.appendChild(savedTabsHeaderRow);
+    container.appendChild(savedTabsStatus);
     container.appendChild(groupsHeaderRow);
     container.appendChild(groupsSaveStatus);
     container.appendChild(groupsTable);
@@ -9123,6 +9228,12 @@
   let anchorViewsSectionVisible = false;
   let anchorViewsSaveStatusEl = null;
   let anchorListPopupEscHandler = null;
+  // ── Saved Tabs (Tier-0, Dan 2026-09) ─────────────────────────────────
+  // Widget section status line (the setSavedTabsStatus single writer) + the
+  // shared export-popup / import-dialog Esc handler (the two share ONE popup
+  // slot: 'glimpse-saved-tabs-popup' / 'glimpse-saved-tabs-backdrop').
+  let savedTabsStatusEl = null;
+  let savedTabsPopupEscHandler = null;
   // Independent expand/collapse state for the anchor-views nested display (do
   // NOT reuse the slice-group sets).
   const anchorViewExpandedPaths = new Set();
@@ -9713,6 +9824,1124 @@
       + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-'
       + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + '.json';
   }
+
+  // ── SAVED TABS (Tier-0, Dan 2026-09): tab RENDER-STATE export/import ────
+  // The slice-group helpers above save GROUP DEFINITIONS; this section saves
+  // the RENDER STATE of every Workflowy tab (each modal's RenderProjectionSpec
+  // blob) so the ~15-tab estate survives a browser exit. ONE payload format
+  // everywhere (clipboard tonight; file and Anchor-Dock routes in later tiers
+  // MUST reuse buildSavedTabsExportPayload/buildSavedTabsExportJson so the
+  // bytes are identical): a JSON array of { alias, title, url, spec }.
+  //   • spec is the tab's STORED render_spec blob VERBATIM — the exact object
+  //     currentDockRenderSpecWithSelectedFocus() returns (the ⚡/⌖ button's
+  //     own builder), never re-minted, re-prefixed or normalized (all three
+  //     group_id flavors round-trip byte-exact).
+  //   • url/title are LIVE from chrome.tabs (SW side) — the broker roster's
+  //     urls are register-time and go stale under SPA navigation.
+  //   • Import applies IN-PAGE through the shared apply funnel
+  //     (normalizeRenderScopeToSpec → applySliceGroupIntoDock) — no MCP, no
+  //     broker, no command frame — and DROPS the saved `focus` deliberately
+  //     (import paints the FULL document).
+  // Cross-tab collection is extension-INTERNAL plumbing (widget → SW →
+  // chrome.tabs.sendMessage → each tab's page-world responder); it never
+  // touches the protected server wire (render_slice_modal / apply_slice_in_dock
+  // frames) and adds no flat fields to any server-bound frame.
+
+  // Derive the RenderProjectionSpec kind for LABELING/validation triage.
+  // Mirrors normalizeRenderScopeToSpec's truth table exactly (explicit kind
+  // wins; else lightning|group_id+root_uuid|group_id|raw_root presence).
+  // Display/triage only — the APPLY path uses normalizeRenderScopeToSpec as
+  // the authoritative kind source.
+  // @beacon[
+  //   id=saved-tabs@spec-kind,
+  //   role=function savedTabsSpecKind(spec),
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   kind=ast,
+  //   comment=Derive a saved-tabs entry's spec kind for labeling/triage, mirroring normalizeRenderScopeToSpec's (lightning|group_id+root_uuid|group_id|raw_root) presence truth table; display-only — apply normalizes authoritatively,
+  // ]
+  function savedTabsSpecKind(spec) {
+    const s = (spec && typeof spec === 'object') ? spec : {};
+    const kind = String(s.kind || '').trim().toLowerCase();
+    if (['raw_root', 'slice', 'slice_override', 'lightning_rod'].indexOf(kind) !== -1) {
+      return kind;
+    }
+    if (s.lightning || s.selection) return 'lightning_rod';
+    if (s.group_id && s.root_uuid) return 'slice_override';
+    if (s.group_id) return 'slice';
+    return 'raw_root';
+  }
+
+  // Classify ONE collected tab row (as assembled by the SW's collect_saved_tabs
+  // orchestrator): exportable, or not-exportable WITH a short human reason.
+  // The not-exportable cases are exactly the builder outcomes plus transport
+  // silence: the two builder refusals (unfrozen live-DOM / nothing applied),
+  // a frozen-DOM capture (an EPHEMERAL captured tree — no reproducible
+  // render_spec blob exists, so it cannot ride the {alias,title,url,spec}
+  // payload), and a tab that never answered (no content script / unresponsive).
+  // PURE — no DOM, no module state; unit-tested against the harvest fixtures.
+  // @beacon[
+  //   id=saved-tabs@classify-row,
+  //   role=function savedTabsClassifyRow(row),
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   kind=ast,
+  //   comment=Classify one collected saved-tabs row: exportable (cache_render_spec blob present) or not, with a short human reason for the four not-exportable cases (unfrozen live-DOM refusal, nothing-applied refusal, frozen-DOM ephemeral capture, non-responding tab); pure — the not-exportable list is NAMED in the export UI per Ask 1, never silently dropped,
+  // ]
+  function savedTabsClassifyRow(row) {
+    if (!row || typeof row !== 'object') {
+      return { exportable: false, reason: 'malformed collection row' };
+    }
+    const result = (row.result && typeof row.result === 'object') ? row.result : null;
+    if (!row.responded || !result) {
+      return {
+        exportable: false,
+        reason: 'no response from this tab (content script missing or page unresponsive)',
+      };
+    }
+    if (result.ok !== true) {
+      const err = (typeof result.error === 'string' && result.error)
+        ? result.error : 'render-spec builder returned no result';
+      let short = err;
+      if (err.indexOf('NOT frozen') !== -1) {
+        short = 'unfrozen live-DOM view — freeze it (\uD83D\uDD12) or apply a slice to make it exportable';
+      } else if (err.indexOf('not currently showing') !== -1) {
+        short = 'nothing applied to the modal — apply a slice or freeze a view first';
+      } else if (short.length > 160) {
+        short = short.slice(0, 157) + '\u2026';
+      }
+      return { exportable: false, reason: short };
+    }
+    if (result.modal_payload_kind === 'cache_render_spec'
+        && result.render_spec && typeof result.render_spec === 'object') {
+      return { exportable: true, reason: '' };
+    }
+    if (result.modal_payload_kind === 'dom_captured_tree') {
+      return {
+        exportable: false,
+        reason: 'frozen DOM capture — an ephemeral tree with no reproducible render spec (re-apply its scope by hand)',
+      };
+    }
+    return {
+      exportable: false,
+      reason: 'unrecognized builder response (modal_payload_kind='
+        + String(result.modal_payload_kind || '?') + ')',
+    };
+  }
+
+  // The import pre-validation KERNEL ([ap:HIH414] ruling 5): does `groupId`
+  // exist in the stored slice-group definitions? EXACT string match — and
+  // deliberately NOTHING else. The server render handler (_handle_render_slice_
+  // modal) resolves group ids by exact match against the stored defs and then
+  // SILENTLY falls back to the active/first group; a prefix-tolerant check
+  // here would admit ids the render handler will NOT exact-match, letting a
+  // stale/foreign group paint the WRONG slice "successfully". The three stored
+  // id flavors (grp-dashed · grp-hex-nodash · bare 32-hex) are distinct strings
+  // and must never cross-match. PURE (groups injected) for testability; the
+  // caller sources `groups` from currentExpandGroupsCopy() — the in-memory
+  // mirror of chrome.storage.local that the server's own get_slice_group_config
+  // query reads.
+  // @beacon[
+  //   id=saved-tabs@group-id-exists,
+  //   role=function savedTabsGroupIdExists(groupId, groups),
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   kind=ast,
+  //   comment=Import pre-validation kernel: EXACT-string membership of a spec's group_id in the stored slice-group defs — deliberately no prefix/hyphen tolerance, mirroring _handle_render_slice_modal's exact match so a stale/foreign id is refused in the UI instead of riding the server's silent active/first-group fallback,
+  // ]
+  function savedTabsGroupIdExists(groupId, groups) {
+    if (typeof groupId !== 'string' || !groupId) return false;
+    if (!Array.isArray(groups)) return false;
+    for (const g of groups) {
+      if (g && typeof g === 'object' && g.id === groupId) return true;
+    }
+    return false;
+  }
+
+  // Build the canonical Saved-Tabs EXPORT payload: a JSON-ready array of
+  // { alias, title, url, spec } rows — ONE format everywhere (the clipboard
+  // tonight; Tier-1 file/Anchor-Dock routes MUST reuse this so the bytes are
+  // identical). `rows` are the SW collection's rows; only EXPORTABLE rows
+  // (savedTabsClassifyRow) contribute, and when `selectedIds` is given
+  // (array/Set of endpoint_id strings — rows are keyed by endpoint_id) only
+  // selected rows contribute; null/undefined selects every exportable row.
+  // The `spec` field is the stored render_spec blob VERBATIM — passed through
+  // by object identity, never copied field-by-field, re-minted or normalized.
+  // PURE — unit-tested byte-exact against the 10 harvested tab specs.
+  // @beacon[
+  //   id=saved-tabs@build-export-payload,
+  //   role=function buildSavedTabsExportPayload(rows, selectedIds),
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   kind=ast,
+  //   comment=THE Saved-Tabs payload assembly (pure, Tier-1-reusable): collected SW rows + endpoint_id selection -> the canonical [{alias,title,url,spec}] array with the stored render_spec blob VERBATIM (all three group_id flavors round-trip byte-exact; never re-minted/re-prefixed); not-exportable rows never contribute,
+  // ]
+  function buildSavedTabsExportPayload(rows, selectedIds) {
+    const list = Array.isArray(rows) ? rows : [];
+    let selected = null;
+    if (selectedIds != null) {
+      selected = new Set();
+      if (Array.isArray(selectedIds)) {
+        selectedIds.forEach((id) => { if (typeof id === 'string' && id) selected.add(id); });
+      } else if (typeof selectedIds.forEach === 'function') {
+        selectedIds.forEach((id) => { if (typeof id === 'string' && id) selected.add(id); });
+      }
+    }
+    const out = [];
+    for (const row of list) {
+      if (!savedTabsClassifyRow(row).exportable) continue;
+      // Row key = endpoint_id (the contract's row key); the 'tab-<id>'
+      // fallback mirrors showSavedTabsExportPopup's key derivation so the
+      // checkbox selection and this filter can never disagree.
+      const key = (typeof row.endpoint_id === 'string' && row.endpoint_id)
+        ? row.endpoint_id
+        : ((row.tab_id != null) ? ('tab-' + String(row.tab_id)) : null);
+      if (selected && !(key != null && selected.has(key))) continue;
+      out.push({
+        alias: (typeof row.alias === 'string') ? row.alias : '',
+        title: (typeof row.title === 'string') ? row.title : '',
+        url: (typeof row.url === 'string') ? row.url : '',
+        spec: row.result.render_spec,  // VERBATIM — the stored blob, unmodified
+      });
+    }
+    return out;
+  }
+
+  // THE ONE serializer for the Saved-Tabs payload (clipboard tonight; the
+  // later file / Anchor-Dock routes call THIS so every medium carries the
+  // same bytes). Pretty-printed like buildSliceGroupsExportJson.
+  // @beacon[
+  //   id=saved-tabs@build-export-json,
+  //   role=function buildSavedTabsExportJson(rows, selectedIds),
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   kind=ast,
+  //   comment=THE ONE Saved-Tabs payload serializer — JSON.stringify(buildSavedTabsExportPayload(...), null, 2); every export medium (clipboard now, file/dock in Tier 1) calls this so the bytes are identical everywhere,
+  // ]
+  function buildSavedTabsExportJson(rows, selectedIds) {
+    return JSON.stringify(buildSavedTabsExportPayload(rows, selectedIds), null, 2);
+  }
+
+  // Tolerant parse of an imported Saved-Tabs payload (the parseSliceGroupsImport
+  // "wrapper OR bare" precedent). Accepts:
+  //   1. the canonical JSON array of {alias,title,url,spec} entries;
+  //   2. a SINGLE {alias,title,url,spec} object (convenience);
+  //   3. a BARE render_spec blob (the ⚡ focus button's single-tab export) —
+  //      wrapped as one anonymous entry.
+  // Returns { entries: [{alias,title,url,spec,valid,invalid_reason}] }; an
+  // entry whose `spec` is not an object is kept but flagged invalid (listed,
+  // never applicable). THROWS with an actionable message on bad JSON or a
+  // wrong top-level shape — including a targeted redirect when the paste is a
+  // slice-groups or anchor-views export (wrong Import button). On any throw
+  // the caller surfaces the message and applies NOTHING.
+  // @beacon[
+  //   id=saved-tabs@parse-import,
+  //   role=function parseSavedTabsImport(text),
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   kind=ast,
+  //   comment=Tolerant Saved-Tabs import parse (wrapper-OR-bare precedent): canonical [{alias,title,url,spec}] array, a single wrapper object, or a bare render_spec blob; per-entry validity flags; actionable throws on bad JSON / wrong shape / a slice-groups or anchor-views export pasted into the wrong Import,
+  // ]
+  function parseSavedTabsImport(text) {
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch (e) {
+      throw new Error('invalid JSON (' + ((e && e.message) ? e.message : String(e)) + ')');
+    }
+    const coerceEntry = (raw) => {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return {
+          alias: '', title: '', url: '', spec: null,
+          valid: false, invalid_reason: 'entry is not an object',
+        };
+      }
+      const spec = (raw.spec && typeof raw.spec === 'object' && !Array.isArray(raw.spec))
+        ? raw.spec : null;
+      return {
+        alias: (typeof raw.alias === 'string') ? raw.alias : '',
+        title: (typeof raw.title === 'string') ? raw.title : '',
+        url: (typeof raw.url === 'string') ? raw.url : '',
+        spec: spec,
+        valid: !!spec,
+        invalid_reason: spec ? '' : 'no "spec" object on this entry',
+      };
+    };
+    if (Array.isArray(data)) {
+      return { entries: data.map(coerceEntry) };
+    }
+    if (data && typeof data === 'object') {
+      // Wrong-file guard: the sibling export formats are NOT saved-tabs
+      // payloads — say which Import button they belong to.
+      const kindTag = (typeof data.kind === 'string') ? data.kind : '';
+      if (kindTag === 'glimpse-slice-groups-export' || Array.isArray(data.expand_groups)) {
+        throw new Error('this is a SLICE-GROUPS export, not a saved-tabs payload '
+          + '— import it via the widget\u2019s slice-groups Import button');
+      }
+      if (kindTag === 'glimpse_anchor_views_export' || Array.isArray(data.anchor_views)) {
+        throw new Error('this is an ANCHOR-VIEWS export, not a saved-tabs payload');
+      }
+      if (data.spec && typeof data.spec === 'object') {
+        return { entries: [coerceEntry(data)] };
+      }
+      // BARE render_spec blob (the ⚡ focus button's single-tab export):
+      // recognizable by an explicit spec kind or any scope field.
+      const kindStr = String(data.kind || '').trim().toLowerCase();
+      const looksLikeSpec =
+        ['raw_root', 'slice', 'slice_override', 'lightning_rod'].indexOf(kindStr) !== -1
+        || data.group_id != null || data.root_uuid != null
+        || data.lightning != null || data.selection != null;
+      if (looksLikeSpec) {
+        return { entries: [coerceEntry({ alias: '', title: '', url: '', spec: data })] };
+      }
+    }
+    throw new Error('expected a JSON array of { alias, title, url, spec } entries '
+      + '(or a single such entry, or one bare render_spec blob)');
+  }
+
+  // Human-friendly SHORT label for one parsed import entry (Dan: "group name,
+  // or the root node's title"). Derivation per kind:
+  //   slice / slice_override → the spec's group_name (else group_id); a
+  //     slice_override appends its shortened override root for disambiguation.
+  //   raw_root → the wrapper's alias, else its title, else kind + shortened
+  //     root_uuid. (The contract's first choice — the ROOT NODE'S TITLE via an
+  //     existing cheap client-side lookup — has no such lookup in this client:
+  //     there is no uuid→title cache page-side, and inventing a retrieval path
+  //     or hitting the server is forbidden, so the wrapper fields are the
+  //     honest fallback.)
+  //   lightning_rod → a short selection label (mode-specific).
+  // PURE — display only; unit-tested.
+  // @beacon[
+  //   id=saved-tabs@entry-label,
+  //   role=function savedTabsEntryLabel(entry),
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   kind=ast,
+  //   comment=Human-friendly short label for one imported saved-tabs entry: slice kinds -> group_name (else group_id, slice_override appends the short root); raw_root -> wrapper alias/title else kind+short root_uuid (no cheap client-side node-title lookup exists, so the wrapper fields are the honest fallback); lightning -> mode-specific selection label,
+  // ]
+  function savedTabsEntryLabel(entry) {
+    const spec = (entry && entry.spec && typeof entry.spec === 'object') ? entry.spec : null;
+    if (!spec) return '(invalid entry — no spec object)';
+    const kind = savedTabsSpecKind(spec);
+    if (kind === 'slice' || kind === 'slice_override') {
+      let label = (typeof spec.group_name === 'string' && spec.group_name.trim())
+        ? spec.group_name.trim()
+        : ((typeof spec.group_id === 'string' && spec.group_id) ? spec.group_id : '(unnamed group)');
+      if (kind === 'slice_override') {
+        const r = (typeof spec.root_uuid === 'string') ? spec.root_uuid.trim() : '';
+        if (r) label += ' \u00B7 root ' + r.slice(0, 8);
+      }
+      return label;
+    }
+    if (kind === 'lightning_rod') {
+      const sel = (spec.lightning && typeof spec.lightning === 'object') ? spec.lightning
+        : ((spec.selection && typeof spec.selection === 'object') ? spec.selection : null);
+      const mode = String((sel && sel.mode) || '');
+      if (!sel) return '\u26A1 lightning (no selection)';
+      if (mode === 'render_tags' || mode === 'tags') {
+        const tags = Array.isArray(sel.tags) ? sel.tags : [];
+        const shown = tags.slice(0, 4)
+          .map((t) => (String(t).startsWith('#') ? String(t) : '#' + String(t))).join(' ');
+        return '\u26A1 tags: ' + (shown || '(none)')
+          + (tags.length > 4 ? ' +' + (tags.length - 4) : '');
+      }
+      if (mode === 'render_search' || mode === 'search') {
+        const q = String(sel.query || '');
+        return '\u26A1 search: "' + (q.length > 40 ? q.slice(0, 40) + '\u2026' : q) + '"';
+      }
+      if (mode === 'render_symbols' || mode === 'symbols') {
+        const n = Array.isArray(sel.symbols) ? sel.symbols.length : 0;
+        return '\u26A1 symbols \u00D7' + n;
+      }
+      if (mode === 'render_lens' || mode === 'lens') {
+        const q = (typeof sel.query === 'string' && sel.query)
+          ? ': "' + (sel.query.length > 30 ? sel.query.slice(0, 30) + '\u2026' : sel.query) + '"'
+          : '';
+        return '\u26A1 lens' + q;
+      }
+      if (mode === 'gather') return '\u26A1 gather';
+      return '\u26A1 ' + (mode || 'lightning');
+    }
+    // raw_root
+    const alias = (typeof entry.alias === 'string') ? entry.alias.trim() : '';
+    const title = (typeof entry.title === 'string') ? entry.title.trim() : '';
+    const rootUuid = (typeof spec.root_uuid === 'string') ? spec.root_uuid.trim() : '';
+    if (alias) return alias;
+    if (title) return title;
+    if (rootUuid) return 'raw_root ' + rootUuid.slice(0, 8);
+    return 'raw_root (no root)';
+  }
+
+  // Display name for a collected export row (alias wins; the contract says
+  // "display whatever is easiest (alias or title)"; unnamed tabs fall through
+  // to url / tab id so EVERY row is distinguishable).
+  function savedTabsRowDisplayName(row) {
+    if (!row || typeof row !== 'object') return '(unknown tab)';
+    const alias = (typeof row.alias === 'string') ? row.alias.trim() : '';
+    if (alias) return alias;
+    const title = (typeof row.title === 'string') ? row.title.trim() : '';
+    if (title) return title;
+    const url = (typeof row.url === 'string') ? row.url.trim() : '';
+    if (url) return url;
+    return 'tab ' + String(row.tab_id != null ? row.tab_id : '?');
+  }
+
+  // The ONE writer of the Saved-Tabs section status line (mirrors
+  // setSliceGroupStatus): green success / red error, ribbon-style (sits until
+  // the next write). Also the status surface for import-apply progress once
+  // the dialog has closed.
+  // @beacon[
+  //   id=saved-tabs@set-status,
+  //   role=function setSavedTabsStatus(message, ok),
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   kind=ast,
+  //   comment=Single writer of the Saved-Tabs section status line (green/red, ribbon-style); collect progress, the NAMED could-not-export list, and import-apply outcomes all route through it,
+  // ]
+  function setSavedTabsStatus(message, ok) {
+    if (!savedTabsStatusEl) return;
+    savedTabsStatusEl.style.color = ok ? '#7ec87e' : '#e08a8a';
+    savedTabsStatusEl.textContent = message || '';
+    savedTabsStatusEl.style.display = message ? 'block' : 'none';
+  }
+
+  // Ask the SW to survey EVERY Workflowy tab for its stored modal render spec
+  // (kind 'collect_saved_tabs' — extension-INTERNAL; never touches the broker
+  // WebSocket). Promise wrapper over the persistExpandGroups bridge idiom:
+  // postMessage with a correlationId + a transient sw-to-page listener + a
+  // widget-side timeout that outlasts the SW's own collection window.
+  // Resolves the bridge response payload { ok, rows?, error? } — never throws.
+  function requestSavedTabsCollection() {
+    return new Promise((resolve) => {
+      const corr = 'svtabs-' + Date.now().toString(36) + '-'
+        + Math.random().toString(36).slice(2, 8);
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { window.removeEventListener('message', onResp); } catch (e) { /* ignore */ }
+        resolve({ ok: false, error: 'no response from the extension (timed out)' });
+      }, 12000);  // > the SW's 6s collection window + query/bridge overhead
+      function onResp(ev) {
+        if (ev.source !== window) return;
+        const m = ev.data;
+        if (!m || m[BRIDGE_SENTINEL] !== true || m.direction !== 'sw-to-page') return;
+        if (m.correlationId !== corr) return;
+        const p = m.payload || {};
+        if (p.type !== 'bridge_response') return;
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try { window.removeEventListener('message', onResp); } catch (e) { /* ignore */ }
+        resolve(p);
+      }
+      try {
+        window.addEventListener('message', onResp);
+        window.postMessage({
+          [BRIDGE_SENTINEL]: true,
+          direction: 'page-to-sw',
+          kind: 'collect_saved_tabs',
+          correlationId: corr,
+          payload: {},
+        }, '*');
+      } catch (e) {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          try { window.removeEventListener('message', onResp); } catch (e2) { /* ignore */ }
+          resolve({ ok: false, error: String(e) });
+        }
+      }
+    });
+  }
+
+  // ── Saved Tabs EXPORT popup ──────────────────────────────────────────────
+
+  function closeSavedTabsPopup() {
+    ['glimpse-saved-tabs-popup', 'glimpse-saved-tabs-backdrop'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el && el.parentNode) {
+        try { el.parentNode.removeChild(el); } catch (e) { /* ignore */ }
+      }
+    });
+    if (savedTabsPopupEscHandler) {
+      try { document.removeEventListener('keydown', savedTabsPopupEscHandler, true); } catch (e) { /* ignore */ }
+      savedTabsPopupEscHandler = null;
+    }
+  }
+
+  // EXPORT button handler: collect every Workflowy tab's render spec through
+  // the SW, NAME the could-not-export tabs in the section status (Ask 1 —
+  // collected, never stop at the first), then open the multi-select popup.
+  // @beacon[
+  //   id=saved-tabs@open-export-popup,
+  //   role=async function openSavedTabsExportPopup(),
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   kind=ast,
+  //   comment=Saved-Tabs EXPORT entry point: requestSavedTabsCollection (widget -> SW -> chrome.tabs.query + per-tab page-world builder round-trip) -> status line naming every could-NOT-export tab -> multi-select popup (Select All/None, rows keyed by endpoint_id) -> clipboard JSON array of {alias,title,url,spec} with each spec VERBATIM,
+  // ]
+  async function openSavedTabsExportPopup() {
+    setSavedTabsStatus('Collecting render specs from every Workflowy tab\u2026', true);
+    let resp = null;
+    try {
+      resp = await requestSavedTabsCollection();
+    } catch (e) {
+      resp = { ok: false, error: (e && e.message) ? e.message : String(e) };
+    }
+    if (!resp || resp.ok !== true || !Array.isArray(resp.rows)) {
+      setSavedTabsStatus('Saved-tabs collect failed: '
+        + ((resp && resp.error) ? resp.error : 'no rows returned'), false);
+      return;
+    }
+    const rows = resp.rows;
+    const classified = rows.map((r) => ({ row: r, cls: savedTabsClassifyRow(r) }));
+    const exportable = classified.filter((c) => c.cls.exportable);
+    const refused = classified.filter((c) => !c.cls.exportable);
+    let msg = 'Collected ' + rows.length + ' tab' + (rows.length === 1 ? '' : 's')
+      + ' \u00B7 ' + exportable.length + ' exportable';
+    if (refused.length) {
+      msg += ' \u00B7 could NOT export: '
+        + refused.map((c) => savedTabsRowDisplayName(c.row) + ' (' + c.cls.reason + ')').join('; ');
+    }
+    setSavedTabsStatus(msg, refused.length === 0);
+    showSavedTabsExportPopup(rows);
+  }
+
+  // The multi-select export popup (showAnchorListPopup chrome idiom): one row
+  // per collected tab KEYED BY endpoint_id (duplicates share selection state —
+  // harmless per the contract), exportable rows checkable and checked by
+  // default, not-exportable rows LISTED and clearly marked with their reason
+  // but never selectable. Copy JSON assembles the ONE payload format via
+  // buildSavedTabsExportJson and rides the shared navigator.clipboard →
+  // fallbackCopy idiom.
+  function showSavedTabsExportPopup(rows) {
+    closeSavedTabsPopup();
+    const list = Array.isArray(rows) ? rows : [];
+
+    const backdrop = document.createElement('div');
+    backdrop.id = 'glimpse-saved-tabs-backdrop';
+    backdrop.style.position = 'fixed';
+    backdrop.style.left = '0';
+    backdrop.style.top = '0';
+    backdrop.style.right = '0';
+    backdrop.style.bottom = '0';
+    backdrop.style.zIndex = '100000';
+    backdrop.style.background = 'rgba(0,0,0,0.18)';
+    backdrop.addEventListener('click', closeSavedTabsPopup);
+
+    const pop = document.createElement('div');
+    pop.id = 'glimpse-saved-tabs-popup';
+    pop.style.position = 'fixed';
+    pop.style.zIndex = '100001';
+    pop.style.left = '50%';
+    pop.style.top = '50%';
+    pop.style.transform = 'translate(-50%, -50%)';
+    pop.style.width = '780px';
+    pop.style.maxWidth = '94vw';
+    pop.style.maxHeight = '82vh';
+    pop.style.display = 'flex';
+    pop.style.flexDirection = 'column';
+    pop.style.background = 'rgba(18,18,18,0.98)';
+    pop.style.border = '1px solid #666';
+    pop.style.borderRadius = '8px';
+    pop.style.boxShadow = '0 8px 28px rgba(0,0,0,0.75)';
+    pop.style.padding = '10px';
+    pop.style.color = '#eee';
+    pop.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    pop.addEventListener('click', (ev) => ev.stopPropagation());
+
+    const header = document.createElement('div');
+    header.style.display = 'flex';
+    header.style.alignItems = 'center';
+    header.style.justifyContent = 'space-between';
+    header.style.marginBottom = '6px';
+    header.style.flex = '0 0 auto';
+    const title = document.createElement('div');
+    title.textContent = 'Saved tabs \u2014 export';
+    title.style.fontSize = '13px';
+    title.style.fontWeight = '600';
+    title.style.color = '#9ecbff';
+    const closeBtn = document.createElement('button');
+    closeBtn.textContent = '\u2715';
+    closeBtn.title = 'Close (Esc)';
+    closeBtn.style.background = 'transparent';
+    closeBtn.style.border = 'none';
+    closeBtn.style.color = '#ccc';
+    closeBtn.style.cursor = 'pointer';
+    closeBtn.style.fontSize = '14px';
+    closeBtn.addEventListener('click', closeSavedTabsPopup);
+    header.appendChild(title);
+    header.appendChild(closeBtn);
+    pop.appendChild(header);
+
+    const hint = document.createElement('div');
+    hint.textContent = 'Select the tabs to include, then Copy JSON. The payload is a '
+      + 'JSON array of { alias, title, url, spec } — each spec is the tab\u2019s stored '
+      + 'render spec VERBATIM (the \u26A1 button\u2019s own blob). Tabs that cannot export '
+      + 'are listed and marked, never silently dropped.';
+    hint.style.color = '#aaa';
+    hint.style.fontSize = '11px';
+    hint.style.marginBottom = '6px';
+    hint.style.flex = '0 0 auto';
+    pop.appendChild(hint);
+
+    const status = document.createElement('div');
+    status.style.fontSize = '11px';
+    status.style.marginBottom = '6px';
+    status.style.flex = '0 0 auto';
+    pop.appendChild(status);
+
+    const body = document.createElement('div');
+    body.style.flex = '1 1 auto';
+    body.style.overflowY = 'auto';
+    body.style.maxHeight = '56vh';
+    body.style.padding = '4px';
+    body.style.background = 'rgba(255,255,255,0.03)';
+    body.style.border = '1px solid rgba(255,255,255,0.12)';
+    body.style.borderRadius = '4px';
+    pop.appendChild(body);
+
+    // Selection state keyed by endpoint_id (the contract's row key). Every
+    // exportable row starts CHECKED so the common flow is Export → Copy.
+    const selected = new Set();
+    const classified = list.map((row) => ({ row, cls: savedTabsClassifyRow(row) }));
+    classified.forEach((c) => {
+      if (c.cls.exportable && typeof c.row.endpoint_id === 'string' && c.row.endpoint_id) {
+        selected.add(c.row.endpoint_id);
+      }
+    });
+
+    const footer = document.createElement('div');
+    footer.style.display = 'flex';
+    footer.style.alignItems = 'center';
+    footer.style.gap = '10px';
+    footer.style.marginTop = '8px';
+    footer.style.flex = '0 0 auto';
+    pop.appendChild(footer);
+
+    const mkBtn = (label, tip) => {
+      const b = document.createElement('button');
+      b.textContent = label;
+      b.title = tip;
+      b.style.background = 'transparent';
+      b.style.border = '1px solid #555';
+      b.style.borderRadius = '3px';
+      b.style.color = '#9ecbff';
+      b.style.cursor = 'pointer';
+      b.style.fontSize = '11px';
+      b.style.padding = '2px 8px';
+      return b;
+    };
+    const copyBtn = mkBtn('Copy JSON', 'Copy the selected tabs to the clipboard as the canonical saved-tabs JSON array.');
+    const allBtn = mkBtn('Select All', 'Check every exportable tab.');
+    const noneBtn = mkBtn('Select None', 'Uncheck every tab.');
+    const spacer = document.createElement('span');
+    spacer.style.flex = '1 1 auto';
+    footer.appendChild(allBtn);
+    footer.appendChild(noneBtn);
+    footer.appendChild(spacer);
+    footer.appendChild(copyBtn);
+
+    function refreshCopyLabel() {
+      copyBtn.textContent = 'Copy JSON (' + selected.size + ')';
+      copyBtn.style.opacity = selected.size ? '1' : '0.5';
+    }
+
+    const rowEls = [];
+    classified.forEach((c) => {
+      const key = (typeof c.row.endpoint_id === 'string' && c.row.endpoint_id)
+        ? c.row.endpoint_id : ('tab-' + String(c.row.tab_id));
+      const el = document.createElement('div');
+      el.setAttribute('data-endpoint-id', key);
+      el.style.display = 'flex';
+      el.style.alignItems = 'flex-start';
+      el.style.gap = '6px';
+      el.style.padding = '3px 2px';
+      el.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
+      if (!c.cls.exportable) el.style.opacity = '0.62';
+
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.style.marginTop = '2px';
+      cb.disabled = !c.cls.exportable;
+      cb.checked = c.cls.exportable && selected.has(key);
+      cb.addEventListener('change', () => {
+        if (cb.checked) selected.add(key);
+        else selected.delete(key);
+        refreshCopyLabel();
+      });
+
+      const textCol = document.createElement('div');
+      textCol.style.flex = '1 1 auto';
+      textCol.style.minWidth = '0';
+      const nameLine = document.createElement('div');
+      nameLine.textContent = savedTabsRowDisplayName(c.row);
+      nameLine.style.fontSize = '12px';
+      nameLine.style.color = '#eee';
+      nameLine.style.whiteSpace = 'nowrap';
+      nameLine.style.overflow = 'hidden';
+      nameLine.style.textOverflow = 'ellipsis';
+      const detailLine = document.createElement('div');
+      const specKind = (c.cls.exportable && c.row.result && c.row.result.render_spec)
+        ? savedTabsSpecKind(c.row.result.render_spec) : '';
+      detailLine.textContent = (c.cls.exportable
+        ? ('\u2713 exportable' + (specKind ? ' \u00B7 ' + specKind : ''))
+        : ('\u26A0 NOT exportable \u2014 ' + c.cls.reason))
+        + (c.row.url ? '  \u00B7  ' + c.row.url : '');
+      detailLine.style.fontSize = '10px';
+      detailLine.style.color = c.cls.exportable ? '#8a9' : '#e0a060';
+      detailLine.style.whiteSpace = 'nowrap';
+      detailLine.style.overflow = 'hidden';
+      detailLine.style.textOverflow = 'ellipsis';
+      textCol.appendChild(nameLine);
+      textCol.appendChild(detailLine);
+
+      el.appendChild(cb);
+      el.appendChild(textCol);
+      body.appendChild(el);
+      rowEls.push({ el, cb, key, exportable: c.cls.exportable });
+    });
+    if (!rowEls.length) {
+      const empty = document.createElement('div');
+      empty.textContent = '(no Workflowy tabs found)';
+      empty.style.color = '#888';
+      empty.style.fontSize = '11px';
+      empty.style.padding = '4px 0';
+      body.appendChild(empty);
+    }
+
+    allBtn.addEventListener('click', () => {
+      rowEls.forEach((r) => {
+        if (!r.exportable) return;
+        selected.add(r.key);
+        r.cb.checked = true;
+      });
+      refreshCopyLabel();
+    });
+    noneBtn.addEventListener('click', () => {
+      rowEls.forEach((r) => {
+        selected.delete(r.key);
+        r.cb.checked = false;
+      });
+      refreshCopyLabel();
+    });
+    copyBtn.addEventListener('click', () => {
+      if (!selected.size) {
+        status.textContent = 'Nothing selected — check at least one exportable tab.';
+        status.style.color = '#e0a060';
+        return;
+      }
+      let json = '';
+      try {
+        json = buildSavedTabsExportJson(list, Array.from(selected));
+      } catch (e) {
+        console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] saved-tabs export build failed:`, e);
+      }
+      if (!json) {
+        status.textContent = 'Export build failed (see console).';
+        status.style.color = '#e08a8a';
+        return;
+      }
+      const done = (ok) => {
+        status.textContent = ok
+          ? '\u2713 Copied ' + selected.size + ' saved-tab entr'
+            + (selected.size === 1 ? 'y' : 'ies') + ' to the clipboard.'
+          : 'Clipboard copy failed.';
+        status.style.color = ok ? '#7ec87e' : '#e08a8a';
+        if (ok) {
+          setSavedTabsStatus('Exported ' + selected.size + ' saved-tab entr'
+            + (selected.size === 1 ? 'y' : 'ies') + ' to the clipboard.', true);
+        }
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(json).then(() => done(true), () => fallbackCopy(json, done));
+      } else {
+        fallbackCopy(json, done);
+      }
+    });
+
+    refreshCopyLabel();
+    status.textContent = classified.filter((c) => c.cls.exportable).length + ' exportable, '
+      + classified.filter((c) => !c.cls.exportable).length + ' not exportable (listed below).';
+    status.style.color = '#aaa';
+
+    document.body.appendChild(backdrop);
+    document.body.appendChild(pop);
+    savedTabsPopupEscHandler = (ev) => {
+      if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeSavedTabsPopup(); }
+    };
+    document.addEventListener('keydown', savedTabsPopupEscHandler, true);
+  }
+
+  // ── Saved Tabs IMPORT ────────────────────────────────────────────────────
+
+  // Shared ADMISSION kernel for one imported entry: normalize the spec via
+  // the client's ONE fan-in (normalizeRenderScopeToSpec — the JS twin of the
+  // server normalizers) and run the MANDATORY group pre-validation
+  // ([ap:HIH414] ruling 5): a slice/slice_override spec's group_id must exist
+  // EXACTLY in the stored slice-group defs (chrome.storage.local mirror — the
+  // same source the server's get_slice_group_config query reads) BEFORE
+  // anything is applied, so a stale/foreign id can never reach the server's
+  // silent active/first-group fallback. raw_root needs no group check (the
+  // server resolves the root against the nodes cache; misses fail loudly);
+  // lightning is group-less. Returns { ok, spec, gid, rid, lightning } or
+  // { ok:false, error } with an actionable message.
+  function savedTabsValidateEntrySpec(entry) {
+    if (!entry || !entry.spec || typeof entry.spec !== 'object') {
+      return { ok: false, error: 'entry has no spec object — nothing to apply' };
+    }
+    let spec;
+    try {
+      spec = normalizeRenderScopeToSpec(entry.spec);
+    } catch (e) {
+      return {
+        ok: false,
+        error: 'spec normalization failed: ' + ((e && e.message) ? e.message : String(e)),
+      };
+    }
+    const gid = (typeof spec.group_id === 'string' && spec.group_id) ? spec.group_id : null;
+    const rid = (typeof spec.root_uuid === 'string' && spec.root_uuid.trim())
+      ? spec.root_uuid.trim() : '';
+    const lightning = (spec.lightning && typeof spec.lightning === 'object' && spec.lightning.mode)
+      ? spec.lightning : null;
+    if (spec.kind === 'slice' || spec.kind === 'slice_override') {
+      if (!gid) {
+        return { ok: false, error: 'slice spec carries no group_id — nothing to apply' };
+      }
+      let groups = [];
+      try { groups = currentExpandGroupsCopy(); } catch (e) { groups = []; }
+      if (!savedTabsGroupIdExists(gid, groups)) {
+        return {
+          ok: false,
+          error: 'group \'' + gid + '\' not found on this browser — import your '
+            + 'slice-group definitions first (widget \u2192 slice groups \u2192 Import)',
+        };
+      }
+    }
+    if (!gid && !rid && !lightning) {
+      return {
+        ok: false,
+        error: 'spec carries no scope (group_id / root_uuid / lightning) — nothing to apply',
+      };
+    }
+    return { ok: true, spec, gid, rid, lightning };
+  }
+
+  // Apply ONE imported entry to THIS tab's docked modal, IN-PAGE: the same
+  // two functions the push receiver rides (normalizeRenderScopeToSpec →
+  // applySliceGroupIntoDock — the ONE shared apply funnel the human APPLY
+  // button and the server push also use). No MCP, no broker, no command
+  // frame; the render round-trip rides the page's live BridgeSocket, and a
+  // cold socket / server failure stays LOUD (surfaceRenderFailure toast
+  // inside applySliceGroupIntoDock + the status hook here).
+  //   • `focus` is DELIBERATELY DROPPED ([ap:HIH414] ruling 6): the normalizer
+  //     does not carry it and applySliceGroupIntoDock has no focus arg —
+  //     import paints the FULL document, not a focused-row view.
+  //   • renderGeneration is OMITTED: a synchronous click gesture —
+  //     displaySliceInDock claims a fresh generation at paint time.
+  //   • renderTimeoutMs mirrors the push receiver (CACHE_RENDER_LONG_TIMEOUT_MS)
+  //     because a restored estate render can be a ~1000-row beacon slice —
+  //     far past the interactive default.
+  //   • the saved `url` is NOT applied (tab navigation is Tier 2; the modal
+  //     never reads it) — the dialog displays it for manual navigation.
+  // @beacon[
+  //   id=saved-tabs@apply-entry,
+  //   role=async function applySavedTabsEntry(entry, hooks),
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   kind=ast,
+  //   comment=Saved-Tabs IMPORT apply: validate (savedTabsValidateEntrySpec — exact group_id pre-validation) then drive the ONE shared apply funnel in-page (normalizeRenderScopeToSpec -> applySliceGroupIntoDock, push-receiver opts minus renderGeneration); focus deliberately dropped (full-document paint), url never applied, failures loud via surfaceRenderFailure + the status hook,
+  // ]
+  async function applySavedTabsEntry(entry, hooks) {
+    const o = (hooks && typeof hooks === 'object') ? hooks : {};
+    const status = (msg, ok) => {
+      try { if (typeof o.onStatus === 'function') o.onStatus(msg, ok); } catch (e) { /* ignore */ }
+    };
+    const check = savedTabsValidateEntrySpec(entry);
+    if (!check.ok) {
+      status('\u26A0 ' + check.error, false);
+      return null;
+    }
+    const spec = check.spec;
+    status('Applying\u2026', true);
+    try {
+      const res = await applySliceGroupIntoDock(check.gid, {
+        // View knobs come from the imported spec itself (receiver-identical
+        // mapping) — never from this tab's dock state.
+        sortBy: (spec.sort_by === null || spec.sort_by === undefined)
+          ? null
+          : ((typeof spec.sort_by === 'string' && spec.sort_by) ? spec.sort_by : 'none'),
+        sortDir: (typeof spec.sort_direction === 'string' && spec.sort_direction)
+          ? spec.sort_direction : 'asc',
+        since: (spec.since != null ? sinceFromWire(spec.since) : null),
+        headingsOnly: !!spec.headings_only,
+        descendPolicy: (String(spec.descend_policy || '').trim().toLowerCase() === 'stop_at_child_anchors')
+          ? 'stop_at_child_anchors' : 'all',
+        rootUuid: check.rid,
+        matchScope: (typeof spec.match_scope === 'string') ? spec.match_scope : 'name_and_note',
+        lightning: check.lightning,
+        // Generous timeout: a restored estate render can be a ~1000-row slice.
+        renderTimeoutMs: CACHE_RENDER_LONG_TIMEOUT_MS,
+        // renderGeneration deliberately OMITTED — synchronous click gesture;
+        // displaySliceInDock claims at paint time ([ap:HIH414] ruling 6).
+        fallbackMessage: 'Saved-tabs import apply failed (server unavailable or error).',
+      });
+      if (!res || res.success !== true) {
+        const detail = (res && res.error)
+          ? String(res.error)
+          : 'render timed out or returned no result (try Refresh, or check the MCP server log).';
+        status('\u26A0 Apply failed: ' + detail, false);
+        return res || null;
+      }
+      status('\u2713 Applied — the modal now shows the FULL document '
+        + '(any saved row-focus is deliberately dropped).', true);
+      return res;
+    } catch (e) {
+      status('\u26A0 Apply failed: ' + ((e && e.message) ? e.message : String(e)), false);
+      return null;
+    }
+  }
+
+  // IMPORT button handler: paste dialog (textarea) → tolerant parse → labeled
+  // entry list → click one → pre-validate → apply in-page. The entry click
+  // validates FIRST (refusals keep the dialog open so another entry can be
+  // tried); on admission it closes the dialog, minimizes the widget (the
+  // anchor-popup Render idiom) and routes apply status to the widget's
+  // Saved-Tabs status line.
+  // @beacon[
+  //   id=saved-tabs@open-import-dialog,
+  //   role=function openSavedTabsImportDialog(),
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   kind=ast,
+  //   comment=Saved-Tabs IMPORT entry point: paste dialog -> parseSavedTabsImport (tolerant; actionable throws) -> labeled entry list (savedTabsEntryLabel; url shown, never applied) -> click -> savedTabsValidateEntrySpec pre-validation (exact group_id, refusal keeps the dialog open) -> close/minimize -> applySavedTabsEntry into THIS tab's modal,
+  // ]
+  function openSavedTabsImportDialog() {
+    closeSavedTabsPopup();
+
+    const backdrop = document.createElement('div');
+    backdrop.id = 'glimpse-saved-tabs-backdrop';
+    backdrop.style.position = 'fixed';
+    backdrop.style.left = '0';
+    backdrop.style.top = '0';
+    backdrop.style.right = '0';
+    backdrop.style.bottom = '0';
+    backdrop.style.zIndex = '100000';
+    backdrop.style.background = 'rgba(0,0,0,0.18)';
+    backdrop.addEventListener('click', closeSavedTabsPopup);
+
+    const pop = document.createElement('div');
+    pop.id = 'glimpse-saved-tabs-popup';
+    pop.style.position = 'fixed';
+    pop.style.zIndex = '100001';
+    pop.style.left = '50%';
+    pop.style.top = '50%';
+    pop.style.transform = 'translate(-50%, -50%)';
+    pop.style.width = '780px';
+    pop.style.maxWidth = '94vw';
+    pop.style.maxHeight = '82vh';
+    pop.style.display = 'flex';
+    pop.style.flexDirection = 'column';
+    pop.style.background = 'rgba(18,18,18,0.98)';
+    pop.style.border = '1px solid #666';
+    pop.style.borderRadius = '8px';
+    pop.style.boxShadow = '0 8px 28px rgba(0,0,0,0.75)';
+    pop.style.padding = '10px';
+    pop.style.color = '#eee';
+    pop.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    pop.addEventListener('click', (ev) => ev.stopPropagation());
+
+    const header = document.createElement('div');
+    header.style.display = 'flex';
+    header.style.alignItems = 'center';
+    header.style.justifyContent = 'space-between';
+    header.style.marginBottom = '6px';
+    header.style.flex = '0 0 auto';
+    const title = document.createElement('div');
+    title.textContent = 'Saved tabs \u2014 import';
+    title.style.fontSize = '13px';
+    title.style.fontWeight = '600';
+    title.style.color = '#9ecbff';
+    const closeBtn = document.createElement('button');
+    closeBtn.textContent = '\u2715';
+    closeBtn.title = 'Close (Esc)';
+    closeBtn.style.background = 'transparent';
+    closeBtn.style.border = 'none';
+    closeBtn.style.color = '#ccc';
+    closeBtn.style.cursor = 'pointer';
+    closeBtn.style.fontSize = '14px';
+    closeBtn.addEventListener('click', closeSavedTabsPopup);
+    header.appendChild(title);
+    header.appendChild(closeBtn);
+    pop.appendChild(header);
+
+    const help = document.createElement('div');
+    help.textContent = 'Paste the saved-tabs JSON (the array the Export button copied), '
+      + 'then click an entry to apply it to THIS tab\u2019s modal. Applying renders the '
+      + 'FULL document — any saved row-focus is deliberately dropped. The saved url is '
+      + 'NOT applied (navigate manually if needed); slice entries are pre-validated '
+      + 'against this browser\u2019s slice-group definitions.';
+    help.style.color = '#aaa';
+    help.style.fontSize = '11px';
+    help.style.marginBottom = '6px';
+    help.style.flex = '0 0 auto';
+    pop.appendChild(help);
+
+    const ta = document.createElement('textarea');
+    ta.rows = 6;
+    ta.placeholder = 'Paste the saved-tabs JSON here — a [{ alias, title, url, spec }, …] array, '
+      + 'a single { alias, title, url, spec } entry, or one bare render_spec blob…';
+    ta.style.width = '100%';
+    ta.style.boxSizing = 'border-box';
+    ta.style.fontSize = '11px';
+    ta.style.fontFamily = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+    ta.style.padding = '4px';
+    // Explicit dark-on-white (the popup's color:#eee would make typed text
+    // invisible otherwise — same pin as the widget's alias/UUID inputs).
+    ta.style.color = '#000';
+    ta.style.background = '#fff';
+    ta.style.flex = '0 0 auto';
+    pop.appendChild(ta);
+
+    const status = document.createElement('div');
+    status.style.fontSize = '11px';
+    status.style.margin = '6px 0';
+    status.style.flex = '0 0 auto';
+    const dialogStatus = (msg, ok) => {
+      status.textContent = msg || '';
+      status.style.color = (ok === undefined) ? '#aaa' : (ok ? '#7ec87e' : '#e08a8a');
+    };
+    pop.appendChild(status);
+
+    const btnRow = document.createElement('div');
+    btnRow.style.display = 'flex';
+    btnRow.style.gap = '10px';
+    btnRow.style.marginTop = '6px';
+    btnRow.style.flex = '0 0 auto';
+    const mkBtn = (label, tip) => {
+      const b = document.createElement('button');
+      b.textContent = label;
+      b.title = tip;
+      b.style.background = 'transparent';
+      b.style.border = '1px solid #555';
+      b.style.borderRadius = '3px';
+      b.style.color = '#9ecbff';
+      b.style.cursor = 'pointer';
+      b.style.fontSize = '11px';
+      b.style.padding = '2px 8px';
+      return b;
+    };
+    const pasteBtn = mkBtn('Paste', 'Read the clipboard into the box (or just Ctrl+V).');
+    const listBtn = mkBtn('List entries', 'Parse the pasted JSON and list the saved tabs.');
+    btnRow.appendChild(pasteBtn);
+    btnRow.appendChild(listBtn);
+    pop.appendChild(btnRow);
+
+    const body = document.createElement('div');
+    body.style.flex = '1 1 auto';
+    body.style.overflowY = 'auto';
+    body.style.maxHeight = '34vh';
+    body.style.marginTop = '8px';
+    body.style.padding = '4px';
+    body.style.background = 'rgba(255,255,255,0.03)';
+    body.style.border = '1px solid rgba(255,255,255,0.12)';
+    body.style.borderRadius = '4px';
+    body.style.display = 'none';
+    pop.appendChild(body);
+
+    pasteBtn.addEventListener('click', () => {
+      if (navigator.clipboard && navigator.clipboard.readText) {
+        navigator.clipboard.readText().then(
+          (text) => { ta.value = text; dialogStatus('Clipboard pasted — now click List entries.'); },
+          (err) => {
+            dialogStatus('Could not read the clipboard'
+              + ((err && err.message) ? ' (' + err.message + ')' : '')
+              + ' — paste into the box with Ctrl+V instead.', false);
+          }
+        );
+      } else {
+        dialogStatus('Clipboard read is unavailable here — paste into the box with Ctrl+V.', false);
+      }
+    });
+
+    listBtn.addEventListener('click', () => {
+      let parsed;
+      try {
+        parsed = parseSavedTabsImport(ta.value);
+      } catch (e) {
+        body.style.display = 'none';
+        body.textContent = '';
+        dialogStatus('Import parse failed: '
+          + ((e && e.message) ? e.message : 'invalid JSON') + '. Nothing was applied.', false);
+        return;
+      }
+      const entries = parsed.entries;
+      body.textContent = '';
+      if (!entries.length) {
+        body.style.display = 'block';
+        const empty = document.createElement('div');
+        empty.textContent = 'Parsed 0 entries — nothing to apply.';
+        empty.style.color = '#888';
+        empty.style.fontSize = '11px';
+        empty.style.padding = '4px 0';
+        body.appendChild(empty);
+        dialogStatus('Parsed 0 entries.', false);
+        return;
+      }
+      entries.forEach((entry) => {
+        const el = document.createElement('div');
+        el.style.padding = '4px 2px';
+        el.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
+        const labelLine = document.createElement('div');
+        labelLine.textContent = (entry.valid ? '\u25B8 ' : '\u2715 ') + savedTabsEntryLabel(entry);
+        labelLine.style.fontSize = '12px';
+        labelLine.style.color = entry.valid ? '#eee' : '#e0a060';
+        const detailBits = [];
+        if (entry.valid && entry.spec) detailBits.push(savedTabsSpecKind(entry.spec));
+        if (!entry.valid) detailBits.push(entry.invalid_reason);
+        if (entry.alias) detailBits.push('alias: ' + entry.alias);
+        else if (entry.title) detailBits.push('title: ' + entry.title);
+        if (entry.url) detailBits.push(entry.url);
+        const detailLine = document.createElement('div');
+        detailLine.textContent = detailBits.join('  \u00B7  ');
+        detailLine.style.fontSize = '10px';
+        detailLine.style.color = '#889';
+        detailLine.style.whiteSpace = 'nowrap';
+        detailLine.style.overflow = 'hidden';
+        detailLine.style.textOverflow = 'ellipsis';
+        el.appendChild(labelLine);
+        el.appendChild(detailLine);
+        if (entry.valid) {
+          el.style.cursor = 'pointer';
+          el.title = 'Click to apply this saved tab to THIS tab\u2019s modal (full document; saved focus dropped).';
+          el.addEventListener('mouseenter', () => { el.style.background = 'rgba(158,203,255,0.10)'; });
+          el.addEventListener('mouseleave', () => { el.style.background = 'transparent'; });
+          el.addEventListener('click', () => {
+            // Admission FIRST (pre-validation refusal keeps the dialog open so
+            // another entry can be tried); on admission, close + minimize (the
+            // anchor-popup Render idiom) and apply with status on the widget line.
+            const check = savedTabsValidateEntrySpec(entry);
+            if (!check.ok) {
+              dialogStatus('\u26A0 ' + check.error, false);
+              return;
+            }
+            const label = savedTabsEntryLabel(entry);
+            closeSavedTabsPopup();
+            try { _minimizeUuidNavigatorWidget(); } catch (e) { /* ignore */ }
+            setSavedTabsStatus('Applying "' + label + '"\u2026', true);
+            applySavedTabsEntry(entry, {
+              onStatus: (msg, ok) => setSavedTabsStatus(msg, ok),
+            });
+          });
+        } else {
+          el.style.opacity = '0.62';
+        }
+        body.appendChild(el);
+      });
+      body.style.display = 'block';
+      const validCount = entries.filter((e) => e.valid).length;
+      dialogStatus('Parsed ' + entries.length + ' entr' + (entries.length === 1 ? 'y' : 'ies')
+        + ' (' + validCount + ' applicable) — click one to apply it to THIS tab.', true);
+    });
+
+    document.body.appendChild(backdrop);
+    document.body.appendChild(pop);
+    savedTabsPopupEscHandler = (ev) => {
+      if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeSavedTabsPopup(); }
+    };
+    document.addEventListener('keydown', savedTabsPopupEscHandler, true);
+  }
+  // ── END SAVED TABS ───────────────────────────────────────────────────────
 
   // ── Anchor views: persist / copy / export / import / status ──────────────
   // Parallel to the slice-group helpers above but for anchor views. Stored
@@ -16462,6 +17691,73 @@
       };
     } catch (e) {
       return { success: false, error: (e && e.message) ? e.message : String(e) };
+    }
+  }
+
+  // Saved Tabs (Tier-0) EXPORT — the page-world half of the cross-tab collect.
+  // The SW surveys every Workflowy tab (chrome.tabs.query + chrome.tabs.
+  // sendMessage) and asks each one for its stored modal render spec; this
+  // responder answers from the ONE shared builder the ⚡/⌖ focus button and
+  // the render_spec='modal' WS leaf query use (currentDockRenderSpecWith-
+  // SelectedFocus) — so the exported blob is BYTE-IDENTICAL to the ⚡ button's
+  // clipboard output and cannot drift from it. Only the cache_render_spec
+  // payload kind carries an exportable spec: the stored render_spec blob is
+  // forwarded VERBATIM (never re-minted, re-prefixed or normalized — all three
+  // group_id flavors round-trip byte-exact). A dom_captured_tree (frozen DOM)
+  // or a refusal is reported AS-IS so the widget can LIST the tab as not-
+  // exportable with its reason ([ap:2JBVUY] Ask 1 — never silently dropped).
+  // The reply also carries this tab's endpoint identity (endpoint_id keys the
+  // export rows; alias may be empty — the row rides anyway). Extension-
+  // INTERNAL plumbing: this never touches the broker WebSocket nor the
+  // protected render_slice_modal / apply_slice_in_dock server wire.
+  // @beacon[
+  //   id=saved-tabs@spec-request-responder,
+  //   role=function handleSavedTabsSpecRequest(payload),
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=Page-world responder for the SW's cross-tab Saved-Tabs export survey: answer with currentDockRenderSpecWithSelectedFocus()'s stored render_spec blob VERBATIM (cache_render_spec only; frozen-DOM/refusals reported as-is for the not-exportable list) plus this tab's endpoint_id/alias, over the page-to-sw bridge — never the server wire,
+  // ]
+  function handleSavedTabsSpecRequest(payload) {
+    const requestId = (payload && payload.request_id) ? String(payload.request_id) : '';
+    if (!requestId) return;
+    let result;
+    try {
+      const built = currentDockRenderSpecWithSelectedFocus();
+      if (built && built.success === true
+          && built.modal_payload_kind === 'cache_render_spec'
+          && built.render_spec && typeof built.render_spec === 'object') {
+        result = {
+          ok: true,
+          modal_payload_kind: 'cache_render_spec',
+          render_spec: built.render_spec,  // VERBATIM — the stored blob
+        };
+      } else if (built && built.success === true) {
+        // Frozen-DOM capture (ephemeral tree): report the kind, NOT the tree —
+        // the payload format has no slot for it and the SW does not need it.
+        result = { ok: true, modal_payload_kind: String(built.modal_payload_kind || '') };
+      } else {
+        result = {
+          ok: false,
+          error: (built && built.error) ? String(built.error) : 'render-spec builder returned no result',
+        };
+      }
+    } catch (e) {
+      result = { ok: false, error: (e && e.message) ? e.message : String(e) };
+    }
+    try {
+      window.postMessage({
+        [BRIDGE_SENTINEL]: true,
+        direction: 'page-to-sw',
+        kind: 'saved_tabs_spec_response',
+        payload: {
+          request_id: requestId,
+          endpoint_id: getEndpointId(),
+          alias: getEndpointAlias() || '',
+          result,
+        },
+      }, '*');
+    } catch (e) {
+      console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] saved-tabs spec response failed:`, e);
     }
   }
 
