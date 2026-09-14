@@ -106,6 +106,8 @@ QUARANTINE_PREFIX=".workflowy-nexus-quarantine-"
 PYPROJECT_NAME="workflowy-nexus-mcp-tools"
 BROKER_PORT="${WORKFLOWY_BROKER_PORT:-8765}"
 WIN_HOST="${WORKFLOWY_BROKER_DIAL_HOST:-$(ip route show default 2>/dev/null | awk '{print $3; exit}')}"
+# Overridable: OPENCODE_RESTART_SCRIPT=/some/path bash Clear-WorkflowyNexusCache-wsl.sh
+RESTART_SCRIPT="${OPENCODE_RESTART_SCRIPT:-/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/restart_oc_server.sh}"
 
 SELF_PID=$$
 SELF_PPID=$PPID
@@ -224,7 +226,15 @@ if [[ -d $ENV_ROOT ]]; then
     [[ -L $link ]] || continue
     target=$(readlink -f "$link" 2>/dev/null)
     if [[ -z $target || ! -e $target ]]; then
-      ENV_DANGLING+=("$link")
+      # Dangling. Claim it ONLY if its target string names one of OUR archives --
+      # an unrelated package's broken link is not ours to remove. (This mirrors
+      # the .ps1 rule; the two scripts must not disagree on reach.)
+      raw=$(readlink "$link" 2>/dev/null | tr 'A-Z' 'a-z')
+      for d in "${ARCHIVE_CANDIDATES[@]:-}"; do
+        [[ -n $d ]] || continue
+        leaf=$(basename "$d" | tr 'A-Z' 'a-z')
+        case "$raw" in *"$leaf"*) ENV_DANGLING+=("$link"); break ;; esac
+      done
     else
       for d in "${ARCHIVE_CANDIDATES[@]:-}"; do
         [[ -n $d ]] || continue
@@ -305,6 +315,13 @@ report_pids "workflowy-mcp"         "${MCP_PIDS[@]:-}"
 report_pids "uvx (workflowy git)"   "${UVX_PIDS[@]:-}"
 report_pids "glimpse broker (WSL)"  "${BROKER_PIDS[@]:-}"
 report_pids "exact-path cache users" "${USER_PIDS[@]:-}"
+
+# Snapshot the BEFORE counts here, while the arrays are still pure Phase-2 results.
+# (Phase 3 can append a placeholder to BROKER_PIDS, which would skew the count.)
+PRE_OC=${#OC_PIDS[@]}
+PRE_MCP=${#MCP_PIDS[@]}
+PRE_UVX=${#UVX_PIDS[@]}
+PRE_BROKER=${#BROKER_PIDS[@]}
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Phase 3 — broker reachability (WSL-side AND Windows-side)
@@ -533,18 +550,82 @@ if [[ -d $ARCHIVE_ROOT ]]; then
 fi
 (( LEFT == 0 )) && good "  re-scan clean: no workflowy archive entries remain."
 
+# Re-scan processes and re-probe the broker so the summary reports what ACTUALLY
+# happened, not what we intended. "Assume the kill worked" is how a zombie MCP
+# server survives to respawn a stale broker.
+POST_OC=0; POST_MCP=0; POST_UVX=0; POST_BROKER=0
+for pid in $(ls -1 /proc 2>/dev/null | grep -E '^[0-9]+$'); do
+  (( pid == SELF_PID || pid == SELF_PPID )) && continue
+  cmd=$(proc_cmd "$pid")
+  [[ $cmd == *"opencode serve"* ]] && POST_OC=$((POST_OC+1))
+  [[ $cmd == *"workflowy-mcp"* && $cmd != *"opencode serve"* ]] && POST_MCP=$((POST_MCP+1))
+  [[ $cmd == *"uvx"* && $cmd == *"workflowy-nexus-mcp-tools"* ]] && POST_UVX=$((POST_UVX+1))
+  [[ $cmd == *"workflowy-glimpse-broker"* ]] && POST_BROKER=$((POST_BROKER+1))
+done
+POST_LISTEN=0; ss -tln 2>/dev/null | grep -q ":${BROKER_PORT}\b" && POST_LISTEN=1
+POST_WIN=0; [[ -n $WIN_HOST ]] && probe_tcp "$WIN_HOST" "$BROKER_PORT" && POST_WIN=1
+
+was_win="not reachable"; (( WIN_BROKER_UP )) && was_win="REACHABLE at ${WIN_HOST}:${BROKER_PORT}"
+now_win="not reachable"; (( POST_WIN ))     && now_win="REACHABLE at ${WIN_HOST}:${BROKER_PORT}"
+listen_now="no";         (( POST_LISTEN ))  && listen_now="YES"
+
+print_restart_hint() {
+  say ""
+  say "  ── RESTART OpenCode — paste this straight into PowerShell ────────────────"
+  say '  ```'
+  say "  wsl bash -lc \"setsid bash $RESTART_SCRIPT > /tmp/restart_oc.log 2>&1 < /dev/null &\""
+  say '  ```'
+  say "    Detached ON PURPOSE: your prompt returns immediately and the server"
+  say "    survives closing the window. There is NO console to Ctrl+C."
+  say "    To stop it later, kill by PID (never pkill -f 'opencode serve'):"
+  say '      wsl bash -lc "ss -tlnp | grep 4096"     # find the PID'
+  say '      wsl bash -lc "kill <PID>"'
+  say "    Then re-attach your own TUI:  opencode attach http://127.0.0.1:4096"
+  say "    Verify it came up:"
+  say '      wsl bash -lc "curl -s -o /dev/null -w '"'"'%{http_code}'"'"' http://127.0.0.1:4096/session"'
+}
+
 head_ "SUMMARY"
 say "  archives deleted / quarantined / rename-failed : $A_DEL / $A_QUAR / $A_FAIL"
 say "  environments-v2 links removed                  : $E_DEL"
 say "  git checkouts deleted / quarantined / failed   : $G_DEL / $G_QUAR / $G_FAIL"
 say "  cache root size now                            : $(du -sh "$CACHE_ROOT" 2>/dev/null | cut -f1)"
 say ""
+say "  ── processes & broker, before → after (verified, not assumed) ──"
+say "  opencode serve         : $PRE_OC → $POST_OC"
+say "  workflowy-mcp matches  : $PRE_MCP → $POST_MCP   (uvx wrappers among them: $PRE_UVX → $POST_UVX)"
+if (( PRE_MCP + PRE_UVX > 0 && POST_MCP + POST_UVX == 0 )); then
+  good "                           all WSL-side MCP processes stopped — verified gone."
+elif (( PRE_MCP + PRE_UVX > 0 )); then
+  bad  "                           ⚠ SURVIVORS: MCP processes are still alive."
+else
+  say "                           (none were running)"
+fi
+say "  broker, WSL side       : $PRE_BROKER → $POST_BROKER process(es); listener on :$BROKER_PORT now $listen_now"
+if (( PRE_BROKER > 0 && POST_BROKER == 0 && ! POST_LISTEN )); then
+  good "                           WSL-side broker stopped — verified gone."
+elif (( PRE_BROKER > 0 )); then
+  bad  "                           ⚠ a WSL-side broker is STILL alive."
+else
+  say "                           (no WSL-side broker was running)"
+fi
+say "  broker, Windows side   : was $was_win → now $now_win"
+if (( POST_WIN && ! KILL_WINDOWS_BROKER )); then
+  say "                           untouched BY DESIGN — it runs from the WINDOWS uv cache,"
+  say "                           which this script never modifies. Close its PowerShell"
+  say "                           window yourself, or re-run with --kill-windows-broker."
+elif (( POST_WIN && KILL_WINDOWS_BROKER )); then
+  bad "                           ⚠ still reachable after --kill-windows-broker."
+else
+  say "                           (no Windows-side broker reachable)"
+fi
+
+print_restart_hint
+say ""
 if (( A_FAIL + A_QUAR + G_FAIL + G_QUAR > 0 )); then
   warn "Some entries are quarantined but not gone. uv still cannot reuse them."
-  say  "  NEXT: restart OpenCode detached (see header step 4). uvx re-fetches from git."
   exit 4
 fi
 good "Cache keys cleared safely. The next uvx invocation will re-fetch and rebuild."
-say  "  NEXT: restart OpenCode detached (see header step 4), then confirm the"
-say  "        installed commit moved: check direct_url.json in the new archive-v0 entry."
+say  "  Confirm the commit moved afterwards: direct_url.json in the new archive-v0 entry."
 exit 0
