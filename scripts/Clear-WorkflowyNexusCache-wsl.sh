@@ -152,18 +152,35 @@ print_quick_status() {
 
 print_restart_hint() {
   say ""
-  say "  ── RESTART OpenCode — paste this straight into PowerShell ────────────────"
+  say "  ── RESTART OpenCode ────────────────────────────────────────────"
+  say "  HUMAN at a PowerShell prompt (PREFERRED -- you see the health check live):"
   say '  ```'
-  say "  wsl bash -lc \"setsid bash $RESTART_SCRIPT > /tmp/restart_oc.log 2>&1 < /dev/null &\""
+  say "  wsl bash -lc \"bash $RESTART_SCRIPT\""
   say '  ```'
-  say "    Detached ON PURPOSE: your prompt returns immediately, you may close the"
-  say "    window, and the server survives it. There is NO console to Ctrl+C."
-  say "    To stop it later, kill by PID (never pkill -f 'opencode serve'):"
-  say '      wsl bash -lc "ss -tlnp | grep 4096"     # find the PID'
+  say "    Takes ~40s (launch + health-check loop) then returns. The server is"
+  say "    nohup'd INSIDE the script, so it survives closing that window."
+  say "    🔴 NEVER pipe this (… | tail): the backgrounded child holds the pipe"
+  say "       open and the call hangs long after the restart already succeeded."
+  say ""
+  say "  UNATTENDED / agent form (detached). The trailing 'sleep 45' is REQUIRED:"
+  say '  ```'
+  say "  wsl bash -lc \"setsid bash $RESTART_SCRIPT > /tmp/restart_oc.log 2>&1 < /dev/null & sleep 45\""
+  say '  ```'
+  say "    Without the sleep, wsl.exe returns at once and the detached child may"
+  say "    never execute. Observed 2026-09-14: a '&'-only invocation from PowerShell"
+  say "    left a 0-byte log, never synced AGENTS.md, and started no server."
+  say "    To stop it later, kill by PID. NEVER pkill -f 'opencode serve', and"
+  say "    NEVER verify with a bare 'grep 4096' -- ss prints 4096 in its BACKLOG"
+  say "    column for every listener, so that grep matches even with no server up"
+  say "    (this exact false positive was shipped once already). Always grep ':4096'."
+  say '      wsl bash -lc "ss -tlnp | grep '"'"':4096'"'"'"     # find the PID'
   say '      wsl bash -lc "kill <PID>"'
   say "    Then re-attach your own TUI:  opencode attach http://127.0.0.1:4096"
   say "    Verify it came up (allow ~20s for lazy bootstrap; output went to the log):"
-  say '      wsl bash -lc "ss -tln | grep 4096; tail -20 /tmp/restart_oc.log"'
+  say '      wsl bash -lc "ss -tln | grep '"'"':4096'"'"'; tail -20 /tmp/restart_oc.log"'
+  say "    If that shows nothing, the detached launch did not survive. Run it in the"
+  say "    FOREGROUND instead and watch the health check (takes up to ~40s):"
+  say '      wsl bash -lc "bash '"$RESTART_SCRIPT"'"'
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
