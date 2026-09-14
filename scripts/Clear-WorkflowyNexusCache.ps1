@@ -17,6 +17,13 @@
 #        deletion. Rename is the atomic eligibility gate: if Windows refuses it,
 #        the original cache key remains unchanged. If later deletion fails, uv
 #        still cannot reuse the quarantined entry.
+#     4. Also sweeps environments-v2 (uvx tool environments) LAYOUT-AGNOSTICALLY.
+#        On Linux/WSL those entries are symlinks into archive-v0; on Windows the
+#        same directory was observed holding plain non-reparse hash directories.
+#        Rather than assume a shape, it flags (a) reparse points whose target
+#        names a candidate archive and (b) directories carrying a workflowy
+#        marker. Reparse points are removed LINK-ONLY, never recursively --
+#        recursing through a junction can destroy the TARGET's contents.
 #
 # Usage:
 #   1. Fully stop every MCP host and detached Workflowy/CARTO worker.
@@ -34,6 +41,7 @@ $ErrorActionPreference = 'Stop'
 $cacheRoot = Join-Path $env:LOCALAPPDATA 'uv\cache'
 $archiveRoot = Join-Path $cacheRoot 'archive-v0'
 $gitCheckoutsRoot = Join-Path $cacheRoot 'git-v0\checkouts'
+$envRoot = Join-Path $cacheRoot 'environments-v2'
 $quarantinePrefix = '.workflowy-nexus-quarantine-'
 
 if (-not (Test-Path $cacheRoot)) {
@@ -214,14 +222,102 @@ if (Test-Path $gitCheckoutsRoot) {
     Write-Host "(no git-v0\checkouts\ directory present)" -ForegroundColor DarkGray
 }
 
+# --- environments-v2 (uvx tool environments) --------------------------------
+#
+# Layout is NOT stable across uv versions or platforms, so nothing here assumes
+# one. Two levels are walked and exactly two things are flagged:
+#   (a) a reparse point whose TARGET names a candidate archive (matched on the
+#       full path or on the archive's leaf name, so both absolute and relative
+#       targets work). Matching on the target string -- not on Test-Path -- means
+#       links left dangling by the quarantine renames above are still caught.
+#   (b) a plain directory that itself carries a workflowy marker.
+# Arbitrary dangling links belonging to OTHER packages are deliberately NOT
+# touched: over-reach here would damage unrelated tool environments.
+
+$envRemoved = 0
+$envQuarantined = 0
+$envFlagged = 0
+
+if (Test-Path $envRoot) {
+    Write-Host "Scanning environments-v2\ for workflowy entries (layout-agnostic, depth 2)..."
+
+    $candidatePaths = @($archiveCandidates | ForEach-Object { $_.FullName.ToLowerInvariant().TrimEnd('\') })
+    $candidateLeafs = @($archiveCandidates | ForEach-Object { $_.Name.ToLowerInvariant() })
+
+    $items = @(Get-ChildItem $envRoot -Force -Recurse -Depth 2 -ErrorAction SilentlyContinue)
+    Write-Host "  ($($items.Count) entries examined)"
+
+    foreach ($item in $items) {
+        if ($item.Name.StartsWith($quarantinePrefix)) { continue }
+
+        $isReparse = ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0
+        $flag = $null
+
+        if ($isReparse) {
+            $targetText = ''
+            try {
+                $t = (Get-Item $item.FullName -Force -ErrorAction Stop).Target
+                if ($t) { $targetText = (@($t) -join ' ').ToLowerInvariant() }
+            } catch { }
+
+            if ($targetText) {
+                foreach ($c in $candidatePaths) {
+                    if ($targetText.Contains($c)) { $flag = 'reparse-into-candidate'; break }
+                }
+                if (-not $flag) {
+                    $leaf = Split-Path $targetText.TrimEnd('/\') -Leaf
+                    foreach ($l in $candidateLeafs) {
+                        if ($leaf -eq $l) { $flag = 'reparse-into-candidate'; break }
+                    }
+                }
+            }
+        }
+        elseif ($item.PSIsContainer -and (Test-WorkflowyArchive -Path $item.FullName)) {
+            $flag = 'marked-directory'
+        }
+
+        if (-not $flag) { continue }
+        $envFlagged++
+        Write-Host "  [$flag] $($item.FullName)" -ForegroundColor Yellow
+
+        if ($isReparse) {
+            # LINK-ONLY removal. Non-recursive BY DESIGN -- a recursive delete
+            # through a junction can destroy the target's contents.
+            try {
+                if ($item.PSIsContainer) { [System.IO.Directory]::Delete($item.FullName, $false) }
+                else { [System.IO.File]::Delete($item.FullName) }
+                $envRemoved++
+            } catch {
+                Write-Host "    COULD NOT REMOVE LINK: $($_.Exception.Message)" -ForegroundColor Red
+            }
+        } else {
+            try {
+                $result = Move-ToQuarantine -Path $item.FullName -Parent $item.Parent.FullName -Label 'environments-v2 entry'
+                if ($result.Deleted) { $envRemoved++ }
+                if ($result.Quarantined) { $envQuarantined++ }
+            } catch {
+                Write-Host "    FAILED before quarantine rename completed: $($_.Exception.Message)" -ForegroundColor Red
+            }
+        }
+    }
+
+    if ($envFlagged -eq 0) {
+        Write-Host "  (no workflowy entries in environments-v2 -- area examined, clean)" -ForegroundColor DarkGray
+    }
+} else {
+    Write-Host "(no environments-v2\ directory present)" -ForegroundColor DarkGray
+}
+
 Write-Host ""
 Write-Host "=== Summary ===" -ForegroundColor Cyan
 Write-Host "  Archive entries deleted:     $archiveDeleted"
 Write-Host "  Archive entries quarantined: $archiveQuarantined"
 Write-Host "  Git checkouts deleted:       $gitDeleted"
 Write-Host "  Git checkouts quarantined:   $gitQuarantined"
+Write-Host "  environments-v2 removed:     $envRemoved"
+Write-Host "  environments-v2 quarantined: $envQuarantined"
 
-if (($archiveDeleted + $archiveQuarantined + $gitDeleted + $gitQuarantined) -eq 0) {
+if (($archiveDeleted + $archiveQuarantined + $gitDeleted + $gitQuarantined + $envRemoved + $envQuarantined) -eq 0) {
     Write-Host ""
     Write-Host "Nothing was deleted. The Workflowy uv cache may already be empty." -ForegroundColor Yellow
 } else {
