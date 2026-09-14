@@ -120,6 +120,53 @@ bad()  { printf '%s\n' "${c_red}$*${c_off}"; }
 good() { printf '%s\n' "${c_grn}$*${c_off}"; }
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Helpers defined EARLY because the "nothing to do" exits in Phases 0 and 1 use
+# them. The whole point: when there is nothing left to clear is precisely when
+# the human wants to (re)start the server, so those paths must still print the
+# live status and the restart command instead of going terse and exiting.
+# ─────────────────────────────────────────────────────────────────────────────
+probe_tcp() { timeout 2 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
+
+print_quick_status() {
+  local n_oc=0 n_mcp=0 n_br=0 pid cmd win="not reachable"
+  for pid in $(ls -1 /proc 2>/dev/null | grep -E '^[0-9]+$'); do
+    (( pid == SELF_PID || pid == SELF_PPID )) && continue
+    cmd=$({ tr '\0' ' ' < "/proc/$pid/cmdline" || true; } 2>/dev/null)
+    [[ $cmd == *"opencode serve"* ]] && n_oc=$((n_oc+1))
+    [[ $cmd == *"workflowy-mcp"* && $cmd != *"opencode serve"* ]] && n_mcp=$((n_mcp+1))
+    [[ $cmd == *"workflowy-glimpse-broker"* ]] && n_br=$((n_br+1))
+  done
+  if [[ -n $WIN_HOST ]] && probe_tcp "$WIN_HOST" "$BROKER_PORT"; then
+    win="REACHABLE at ${WIN_HOST}:${BROKER_PORT}"
+  fi
+  say ""
+  say "  ── live status (nothing needed clearing) ──"
+  say "  opencode serve        : $n_oc running"
+  say "  workflowy-mcp matches : $n_mcp running"
+  say "  broker, WSL side      : $n_br process(es)"
+  say "  broker, Windows side  : $win"
+  if (( n_oc == 0 )); then
+    say "  ${c_yel}note: no OpenCode server is running -- the restart command below starts one.${c_off}"
+  fi
+}
+
+print_restart_hint() {
+  say ""
+  say "  ── RESTART OpenCode — paste this straight into PowerShell ────────────────"
+  say '  ```'
+  say "  wsl bash -lc \"setsid bash $RESTART_SCRIPT > /tmp/restart_oc.log 2>&1 < /dev/null &\""
+  say '  ```'
+  say "    Detached ON PURPOSE: your prompt returns immediately, you may close the"
+  say "    window, and the server survives it. There is NO console to Ctrl+C."
+  say "    To stop it later, kill by PID (never pkill -f 'opencode serve'):"
+  say '      wsl bash -lc "ss -tlnp | grep 4096"     # find the PID'
+  say '      wsl bash -lc "kill <PID>"'
+  say "    Then re-attach your own TUI:  opencode attach http://127.0.0.1:4096"
+  say "    Verify it came up (allow ~20s for lazy bootstrap; output went to the log):"
+  say '      wsl bash -lc "ss -tln | grep 4096; tail -20 /tmp/restart_oc.log"'
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
 # DRY-RUN HARD GUARD — must run BEFORE anything that can stop or kill a process.
 # Without this, `--dry-run --kill-mcp` (or --stop-opencode) would take the
 # production OpenCode server down while claiming to be a read-only preview.
@@ -149,6 +196,8 @@ fi
 say "  uv cache root : $CACHE_ROOT"
 if [[ ! -d $CACHE_ROOT ]]; then
   warn "cache root does not exist -- nothing to do."
+  print_quick_status
+  print_restart_hint
   exit 0
 fi
 say "  Windows host  : ${WIN_HOST:-<unknown>}   broker port: $BROKER_PORT"
@@ -263,7 +312,11 @@ done
 
 TOTAL=$(( ${#ARCHIVE_CANDIDATES[@]} + ${#ENV_LINKS[@]} + ${#ENV_DANGLING[@]} + ${#GIT_CANDIDATES[@]} ))
 if (( TOTAL == 0 )); then
-  warn "no workflowy-nexus-mcp-tools cache entries found. Nothing to do."
+  warn "no workflowy-nexus-mcp-tools cache entries found -- the cache is already clean."
+  warn "Nothing to clear. Since the usual reason to be here is activating a fresh"
+  warn "install, the live status and the restart command follow anyway."
+  print_quick_status
+  print_restart_hint
   exit 0
 fi
 
@@ -327,7 +380,6 @@ PRE_BROKER=${#BROKER_PIDS[@]}
 # Phase 3 — broker reachability (WSL-side AND Windows-side)
 # ─────────────────────────────────────────────────────────────────────────────
 head_ "PHASE 3 — broker"
-probe_tcp() { timeout 2 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
 
 if (( ${#BROKER_PIDS[@]} > 0 )); then
   bad "  A WSL-side broker is RUNNING. It executes from this cache -- it MUST be stopped."
@@ -568,22 +620,6 @@ POST_WIN=0; [[ -n $WIN_HOST ]] && probe_tcp "$WIN_HOST" "$BROKER_PORT" && POST_W
 was_win="not reachable"; (( WIN_BROKER_UP )) && was_win="REACHABLE at ${WIN_HOST}:${BROKER_PORT}"
 now_win="not reachable"; (( POST_WIN ))     && now_win="REACHABLE at ${WIN_HOST}:${BROKER_PORT}"
 listen_now="no";         (( POST_LISTEN ))  && listen_now="YES"
-
-print_restart_hint() {
-  say ""
-  say "  ── RESTART OpenCode — paste this straight into PowerShell ────────────────"
-  say '  ```'
-  say "  wsl bash -lc \"setsid bash $RESTART_SCRIPT > /tmp/restart_oc.log 2>&1 < /dev/null &\""
-  say '  ```'
-  say "    Detached ON PURPOSE: your prompt returns immediately and the server"
-  say "    survives closing the window. There is NO console to Ctrl+C."
-  say "    To stop it later, kill by PID (never pkill -f 'opencode serve'):"
-  say '      wsl bash -lc "ss -tlnp | grep 4096"     # find the PID'
-  say '      wsl bash -lc "kill <PID>"'
-  say "    Then re-attach your own TUI:  opencode attach http://127.0.0.1:4096"
-  say "    Verify it came up:"
-  say '      wsl bash -lc "curl -s -o /dev/null -w '"'"'%{http_code}'"'"' http://127.0.0.1:4096/session"'
-}
 
 head_ "SUMMARY"
 say "  archives deleted / quarantined / rename-failed : $A_DEL / $A_QUAR / $A_FAIL"
