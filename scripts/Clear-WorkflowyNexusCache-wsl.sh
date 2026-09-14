@@ -42,6 +42,21 @@
 #        [--stop-opencode] [--kill-mcp] [--kill-windows-broker]
 #        [--keep-git-checkouts] [--cache-root PATH]
 #
+# FLAG SEMANTICS -- what each kill flag owns:
+#   --stop-opencode        stops `opencode serve` (its `attach` TUI clients drop).
+#   --kill-mcp             stops EVERY WSL-side process that executes from this
+#                          cache: the workflowy-mcp server, its `uv tool uvx`
+#                          wrapper, AND a WSL-side glimpse broker. Killing the
+#                          broker is not local -- it is the ONE shared hub, so
+#                          the Windows MCP and every Chrome tab lose it too until
+#                          some MCP server respawns it. That is intended here:
+#                          after a cache clear the respawning side picks up the
+#                          NEW code, which is the whole point of activating.
+#   --kill-windows-broker  opt-in, crosses into Windows via WSL interop.
+#
+# Deliberately NOT killed by any flag: detached CARTOGRAPHER background jobs.
+# They are detected as blockers and the run REFUSES (exit 3). Let them finish.
+#
 # Typical sequence before activating new commits:
 #   1. Confirm in OpenCode that no conductor/worker is running.
 #   2. bash Clear-WorkflowyNexusCache-wsl.sh --stop-opencode --yes
@@ -101,6 +116,23 @@ head_(){ printf '\n%s=== %s ===%s\n' "$c_cyn" "$*" "$c_off"; }
 warn() { printf '%s\n' "${c_yel}WARN:${c_off} $*"; }
 bad()  { printf '%s\n' "${c_red}$*${c_off}"; }
 good() { printf '%s\n' "${c_grn}$*${c_off}"; }
+
+# ─────────────────────────────────────────────────────────────────────────────
+# DRY-RUN HARD GUARD — must run BEFORE anything that can stop or kill a process.
+# Without this, `--dry-run --kill-mcp` (or --stop-opencode) would take the
+# production OpenCode server down while claiming to be a read-only preview.
+# Phase 2 already lists every live PID with its command line, so a dry run still
+# shows exactly what a real run would stop.
+# ─────────────────────────────────────────────────────────────────────────────
+if (( DRY_RUN )); then
+  if (( STOP_OPENCODE || KILL_MCP || KILL_WINDOWS_BROKER )); then
+    warn "--dry-run: IGNORING --stop-opencode / --kill-mcp / --kill-windows-broker."
+    warn "           Nothing will be stopped or killed. See PHASE 2 for what a real run would stop."
+  fi
+  STOP_OPENCODE=0
+  KILL_MCP=0
+  KILL_WINDOWS_BROKER=0
+fi
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Phase 0 — environment sanity
@@ -282,6 +314,8 @@ probe_tcp() { timeout 2 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
 
 if (( ${#BROKER_PIDS[@]} > 0 )); then
   bad "  A WSL-side broker is RUNNING. It executes from this cache -- it MUST be stopped."
+  say "    --kill-mcp will stop it (and with it every client's tab connections,"
+  say "    including the Windows side, until an MCP server respawns it)."
 elif ss -tln 2>/dev/null | grep -q ":${BROKER_PORT}\b"; then
   bad "  Something is listening on :$BROKER_PORT inside WSL (broker-shaped). Treat as live."
   BROKER_PIDS+=(unknown)
@@ -352,27 +386,42 @@ fi
 # shutdown normally reaps it; a SIGKILL or a crash ORPHANS it and it SURVIVES
 # (the known zombie-MCP class). So never assume -- verify.
 if (( STOP_OPENCODE || KILL_MCP )); then
-  MCP_LEFT=(); UVX_LEFT=()
+  MCP_LEFT=(); UVX_LEFT=(); BROKER_LEFT=()
   for pid in $(ls -1 /proc 2>/dev/null | grep -E '^[0-9]+$'); do
     (( pid == SELF_PID || pid == SELF_PPID )) && continue
     cmd=$(proc_cmd "$pid")
     [[ $cmd == *"workflowy-mcp"* ]] && MCP_LEFT+=("$pid")
     [[ $cmd == *"uvx"* && $cmd == *"workflowy-nexus-mcp-tools"* ]] && UVX_LEFT+=("$pid")
+    [[ $cmd == *"workflowy-glimpse-broker"* ]] && BROKER_LEFT+=("$pid")
   done
 
-  if (( ${#MCP_LEFT[@]} || ${#UVX_LEFT[@]} )); then
-    head_ "PHASE 4b — post-shutdown zombie check"
-    report_pids "workflowy-mcp still alive" "${MCP_LEFT[@]}"
-    report_pids "uvx wrapper still alive"   "${UVX_LEFT[@]}"
+  # A broker may not carry its name in cmdline (e.g. launched via python -m), so
+  # also claim whatever PID owns the listening socket on the broker port.
+  while IFS= read -r p; do
+    [[ $p =~ ^[0-9]+$ ]] || continue
+    case " ${BROKER_LEFT[*]:-} " in *" $p "*) ;; *) BROKER_LEFT+=("$p") ;; esac
+  done < <(ss -tlnp 2>/dev/null | grep ":${BROKER_PORT}\b" | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u)
+
+  if (( ${#MCP_LEFT[@]} || ${#UVX_LEFT[@]} || ${#BROKER_LEFT[@]} )); then
+    head_ "PHASE 4b — post-shutdown survivor check (zombies + broker)"
+    report_pids "workflowy-mcp still alive"   "${MCP_LEFT[@]}"
+    report_pids "uvx wrapper still alive"     "${UVX_LEFT[@]}"
+    report_pids "WSL-side broker still alive" "${BROKER_LEFT[@]}"
     if (( KILL_MCP )); then
-      warn "--kill-mcp: stopping them by PID"
-      kill_pids "workflowy-mcp" "${MCP_LEFT[@]:-}"
-      kill_pids "uvx wrapper"   "${UVX_LEFT[@]:-}"
+      if (( ${#BROKER_LEFT[@]} )); then
+        warn "--kill-mcp: stopping the WSL-side broker. This is the SHARED hub --"
+        warn "  the Windows MCP and every Chrome tab lose it until an MCP server"
+        warn "  respawns it. After a cache clear that respawn runs the NEW code."
+      fi
+      warn "--kill-mcp: stopping survivors by PID"
+      kill_pids "workflowy-mcp"      "${MCP_LEFT[@]:-}"
+      kill_pids "uvx wrapper"        "${UVX_LEFT[@]:-}"
+      kill_pids "glimpse broker"     "${BROKER_LEFT[@]:-}"
     else
       bad "Survivors of the shutdown. Re-run with --kill-mcp (or stop them yourself)."
     fi
   else
-    good "  shutdown reaped everything; no zombie MCP server."
+    good "  shutdown reaped everything; no zombie MCP server and no WSL-side broker."
   fi
 fi
 
