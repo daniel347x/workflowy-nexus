@@ -17,8 +17,13 @@
 //     COMPOSED markdown of a dock-run AP (first ```json fence, inner bytes
 //     verbatim; fence-aware closing rules).
 //   • ONE-SERIALIZER property — the file route and the dock route carry the
-//     EXACT bytes buildSavedTabsExportJson produces (fixture round-trip
-//     through the canonical note format + content locks on the wiring).
+//     EXACT bytes buildSavedTabsExportJson produces (COMPACT single-line
+//     since R4; fixture round-trip through the canonical note format +
+//     content locks on the wiring).
+//   • LEGACY PRETTY dock-run regression (R4, [ap:K6IJS0] §3) — the two
+//     existing pretty runs in dock 0d53381d (their exact note bytes are
+//     embedded) must still extract + parse via parseSavedTabsImport now
+//     that the serializer emits compact JSON.
 //   • Static locks — the dock routes are READ-ONLY through the existing
 //     cache-render wire (requestSliceModalRender + makeRawRootRenderSpec,
 //     never applySliceGroupIntoDock / displaySliceInDock), the picker rides
@@ -91,7 +96,8 @@ function extractConstLine(name) {
 
 // The Tier-1 kernels are PURE (storage injected; no DOM, no module state),
 // so a plain concatenated eval is enough — plus the Tier-0 serializer chain
-// for the one-serializer round-trip property.
+// and the tolerant parser for the one-serializer round-trip property and the
+// legacy-pretty dock-run regression.
 const body = [
   extractConstLine('SAVED_TABS_DOCK_RUN_PREFIX'),
   extractConstLine('SAVED_TABS_RECENT_RUN_LIMIT'),
@@ -105,6 +111,7 @@ const body = [
   extractFunction('savedTabsClassifyRow'),
   extractFunction('buildSavedTabsExportPayload'),
   extractFunction('buildSavedTabsExportJson'),
+  extractFunction('parseSavedTabsImport'),
 ].join('\n');
 
 const api = new Function(`
@@ -122,6 +129,7 @@ const api = new Function(`
     savedTabsClassifyRow,
     buildSavedTabsExportPayload,
     buildSavedTabsExportJson,
+    parseSavedTabsImport,
   };
 `)();
 
@@ -321,19 +329,133 @@ check('const: localStorage key', api.SAVED_TABS_LAST_DOCK_KEY === 'glimpse_saved
   const recovered = api.savedTabsExtractPayloadFromMarkdown(composed);
   check('round-trip: dock-run note → extracted bytes == serializer bytes',
     recovered === clipboardBytes);
+  check('round-trip: serializer bytes are COMPACT — no newline (R4 paste-safety: a multi-line dock payload is exactly what the UI editor NBSP-mangles)',
+    clipboardBytes.indexOf('\n') === -1 && clipboardBytes.indexOf('\r') === -1);
   check('round-trip: extracted bytes re-parse to the same entries',
     JSON.stringify(JSON.parse(recovered)) === JSON.stringify(JSON.parse(clipboardBytes)));
-  check('round-trip: both group_id flavors survive verbatim',
-    recovered.indexOf('"group_id": "grp-210a3249-589c-4f20-8312-847ea1315169"') !== -1
-      && recovered.indexOf('"group_id": "47967a42c31241589a64e321668a1691"') !== -1);
-  // The specs inside the pretty-printed payload re-compact to the EXACT
-  // fixture bytes (the R2 byte-verbatim property, re-proven through the
-  // dock-note round trip).
+  check('round-trip: both group_id flavors survive verbatim (compact byte form)',
+    recovered.indexOf('"group_id":"grp-210a3249-589c-4f20-8312-847ea1315169"') !== -1
+      && recovered.indexOf('"group_id":"47967a42c31241589a64e321668a1691"') !== -1);
+  // The specs inside the COMPACT payload re-compact to the EXACT fixture
+  // bytes (the R2 byte-verbatim property, re-proven through the dock-note
+  // round trip).
   const reparsed = JSON.parse(recovered);
   check('round-trip: spec fixture bytes embedded exactly (grp-dashed)',
     JSON.stringify(reparsed[0].spec) === FIXTURE_GRP_DASHED);
   check('round-trip: spec fixture bytes embedded exactly (bare-hex)',
     JSON.stringify(reparsed[1].spec) === FIXTURE_BARE_HEX);
+}
+
+// ---------------------------------------------------------------------------
+// 6b · LEGACY PRETTY dock-run regression (R4 · contract [ap:K6IJS0] §3).
+// The two existing dock runs in dock 0d53381d — d93b2672 ("Saved Tabs
+// Export - Monday, September 14, 2026 7:09 PM"; Dan's live-test paste,
+// NBSP-repaired per Ledger ST-007) and f801f520 ("Saved Tabs Export —
+// 2026-09-14 23:25 — 2 tabs (conductor repro — Dan's manual-entry note
+// shape)") — carry IDENTICAL pretty-printed (pre-R4 serializer) payload
+// bytes: 2 entries, Load GLIMPSE slice + SCRATCH raw_root. Their exact note
+// is embedded below. They MUST keep loading now that the serializer emits
+// compact JSON: name-prefix identification → extraction → tolerant parse.
+// ---------------------------------------------------------------------------
+{
+  const PRETTY_RUN_PAYLOAD = [
+    '[',
+    '  {',
+    '    "alias": "Load GLIMPSE",',
+    '    "title": "WFY - Load GLIMPSE",',
+    '    "url": "https://workflowy.com/#?q=%23nexus--overview%20-%23nexus--overview--deprecated%20OR%20%23nexus--skills%20-%23nexus--skills--deprecated",',
+    '    "spec": {',
+    '      "kind": "slice",',
+    '      "root_uuid": "b49affa1-3930-95e3-b2fe-ad9b881285e2",',
+    '      "group_id": "grp-2577886f-b303-4cf1-a53e-87088b40112b",',
+    '      "group_name": "Load GLIMPSE|Load GLIMPSE - SIMPLE[-10]",',
+    '      "lightning": null,',
+    '      "match_scope": "name",',
+    '      "descend_policy": "all",',
+    '      "sort_by": "none",',
+    '      "sort_direction": "asc",',
+    '      "since": null,',
+    '      "headings_only": false,',
+    '      "as_markdown": true,',
+    '      "content_format": "markdown",',
+    '      "tree_mode": "render_tree",',
+    '      "focus": {',
+    '        "mode": "row",',
+    '        "uuid": "b49affa1-3930-95e3-b2fe-ad9b881285e2",',
+    '        "ancestor_path": [],',
+    '        "occurrence": 0',
+    '      }',
+    '    }',
+    '  },',
+    '  {',
+    '    "alias": "SCRATCH",',
+    '    "title": "WFY - SCRATCH",',
+    '    "url": "https://workflowy.com/",',
+    '    "spec": {',
+    '      "kind": "raw_root",',
+    '      "root_uuid": "f9882ac6-9883-4295-a304-391db426172a",',
+    '      "group_id": null,',
+    '      "group_name": null,',
+    '      "lightning": null,',
+    '      "match_scope": "name_and_note",',
+    '      "descend_policy": "all",',
+    '      "sort_by": "none",',
+    '      "sort_direction": "asc",',
+    '      "since": null,',
+    '      "headings_only": false,',
+    '      "as_markdown": true,',
+    '      "content_format": "markdown",',
+    '      "tree_mode": "render_tree",',
+    '      "focus": {',
+    '        "mode": "row",',
+    '        "uuid": "f9882ac6-9883-4295-a304-391db426172a",',
+    '        "ancestor_path": [],',
+    '        "occurrence": 0',
+    '      }',
+    '    }',
+    '  }',
+    ']',
+  ].join('\n');
+  const PRETTY_RUN_NOTE = '```json\n' + PRETTY_RUN_PAYLOAD + '\n```';
+  // Both live runs are fence-only notes (no message line — Dan's
+  // manual-entry shape); the composed-markdown simulation matches the §6
+  // round-trip shape (name heading + the note verbatim + trailing newline).
+  const composed = '# Saved Tabs Export - Monday, September 14, 2026 7:09 PM\n\n'
+    + PRETTY_RUN_NOTE + '\n';
+
+  const extracted = api.savedTabsExtractPayloadFromMarkdown(composed);
+  check('legacy pretty dock run: extraction recovers the fenced payload bytes verbatim',
+    extracted === PRETTY_RUN_PAYLOAD);
+
+  const parsed = api.parseSavedTabsImport(extracted);
+  check('legacy pretty dock run: parses to 2 valid entries',
+    parsed.entries.length === 2
+      && parsed.entries[0].valid === true && parsed.entries[1].valid === true);
+  check('legacy pretty dock run: slice entry keeps alias + group_id + group_name',
+    parsed.entries[0].alias === 'Load GLIMPSE'
+      && parsed.entries[0].spec.group_id === 'grp-2577886f-b303-4cf1-a53e-87088b40112b'
+      && parsed.entries[0].spec.group_name === 'Load GLIMPSE|Load GLIMPSE - SIMPLE[-10]');
+  check('legacy pretty dock run: raw_root entry keeps kind + root_uuid + url',
+    parsed.entries[1].spec.kind === 'raw_root'
+      && parsed.entries[1].spec.root_uuid === 'f9882ac6-9883-4295-a304-391db426172a'
+      && parsed.entries[1].url === 'https://workflowy.com/');
+  // The fixture IS the pre-R4 serializer's output shape — pretty-printing
+  // the re-parsed canonical entries reproduces it byte-for-byte (so the
+  // regression pins JSON.stringify(payload, null, 2), not arbitrary
+  // whitespace).
+  check('legacy pretty dock run: fixture == the old serializer form of its own re-parse',
+    JSON.stringify(parsed.entries.map((e) => ({
+      alias: e.alias, title: e.title, url: e.url, spec: e.spec,
+    })), null, 2) === PRETTY_RUN_PAYLOAD);
+  // Name-prefix identification still picks up BOTH live run names.
+  const liveNames = api.savedTabsPickRecentDockRuns([
+    { uuid: 'd93b2672-c314-414d-92e9-92eeeba8cb5f', depth: 1, name: 'Saved Tabs Export - Monday, September 14, 2026 7:09 PM', created: 1000, modified: 1000, ancestor_path: [], occurrence: 0 },
+    { uuid: 'f801f520-8110-42f8-868c-e3a63ccea304', depth: 1, name: 'Saved Tabs Export — 2026-09-14 23:25 — 2 tabs (conductor repro — Dan\'s manual-entry note shape)', created: 2000, modified: 2000, ancestor_path: [], occurrence: 0 },
+  ]);
+  check('legacy pretty dock runs: both live names are prefix-identified (newest first)',
+    liveNames.length === 2
+      && liveNames[0].uuid === 'f801f520-8110-42f8-868c-e3a63ccea304'
+      && liveNames[1].uuid === 'd93b2672-c314-414d-92e9-92eeeba8cb5f');
 }
 
 // ---------------------------------------------------------------------------
@@ -417,8 +539,8 @@ function blockBetween(startMarker, endMarker, label) {
   // the @beacon comment lines — which quote both shapes — don't double-count.)
   check('lock: exactly one buildSavedTabsExportJson definition',
     (src.match(/\n {2}function buildSavedTabsExportJson\(/g) || []).length === 1);
-  check('lock: exactly one payload stringify site (the serializer itself)',
-    (src.match(/return JSON\.stringify\(buildSavedTabsExportPayload/g) || []).length === 1);
+  check('lock: exactly one payload stringify site (the serializer itself, COMPACT — no pretty argument)',
+    (src.match(/return JSON\.stringify\(buildSavedTabsExportPayload\(rows, selectedIds\)\);/g) || []).length === 1);
   check('lock: Tier-1 block builds NO payload JSON of its own',
     !/JSON\.stringify\([^)]*alias/.test(tier1));
 

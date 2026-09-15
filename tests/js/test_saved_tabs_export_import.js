@@ -5,12 +5,17 @@
 // export/import feature (glimpse-cache-client.js):
 //   • buildSavedTabsExportPayload / buildSavedTabsExportJson — the ONE
 //     payload-format assembly ({alias,title,url,spec}; spec VERBATIM),
-//     byte-diffed against the 10 real tab specs harvested 2026-09-14
-//     (the fixtures below are copied from the harvest record [ap:O5V39E]).
+//     COMPACT single-line JSON since R4 (paste-safe: the Workflowy UI note
+//     editor NBSP-mangles the leading indent spaces of multi-line pastes —
+//     Ledger ST-007 / ruling [ap:K6IJS0]), byte-diffed against the 10 real
+//     tab specs harvested 2026-09-14 (the fixtures below are copied from
+//     the harvest record [ap:O5V39E]).
 //   • savedTabsClassifyRow — exportable vs the not-exportable reasons
 //     (builder refusals, frozen-DOM captures, non-responding tabs).
 //   • parseSavedTabsImport — tolerant parse (canonical array / single
-//     wrapper object / bare render_spec blob), actionable throws.
+//     wrapper object / bare render_spec blob), actionable throws;
+//     whitespace-agnostic — legacy PRETTY payloads (pre-R4 exports and the
+//     two existing pretty dock runs) keep parsing on every tolerated shape.
 //   • savedTabsSpecKind / savedTabsEntryLabel — human-friendly label
 //     derivation (group name, wrapper title/alias fallback, lightning
 //     selection labels).
@@ -188,10 +193,15 @@ check('grp-hex-nodash group_id survives verbatim (byte-equal)',
   JSON.stringify(flavorPayload[2].spec) === GRP_HEX_NODASH);
 
 // buildSavedTabsExportJson is the ONE serializer (Tier-1 file/dock routes
-// must produce the same bytes).
+// must produce the same bytes). R4: its output is COMPACT single-line JSON —
+// the Workflowy UI note editor converts every leading indent space of a
+// pasted multi-line payload to U+00A0 NBSP and JSON.parse rejects NBSP
+// (Ledger ST-007); a compact payload has no leading whitespace to mangle.
 const json = api.buildSavedTabsExportJson(rows, null);
-check('export JSON = JSON.stringify(payload, null, 2) — the one format',
-  json === JSON.stringify(payload, null, 2));
+check('export JSON = JSON.stringify(payload) — COMPACT, the one format',
+  json === JSON.stringify(payload));
+check('export JSON contains NO newline character (single-line, paste-safe)',
+  json.indexOf('\n') === -1 && json.indexOf('\r') === -1);
 check('export JSON parses back to byte-equal specs',
   JSON.stringify(JSON.parse(json)[0].spec) === FIXTURES[0]);
 
@@ -249,10 +259,23 @@ check('cache_render_spec without a render_spec object -> not exportable',
   !malformed.exportable && malformed.reason.length > 0);
 
 // --------------------------- tolerant parse --------------------------------
-const canonical = JSON.stringify(payload, null, 2);
-let parsed = api.parseSavedTabsImport(canonical);
-check('canonical array parses to the same entry count', parsed.entries.length === payload.length);
-check('canonical entries are valid and carry wrapper fields',
+// The canonical import shape is the serializer's own COMPACT bytes; PRETTY is
+// the LEGACY form (pre-R4 exports + the two existing pretty dock runs in dock
+// 0d53381d) and must keep parsing on every tolerated shape — the parser is
+// whitespace-agnostic, ZERO behavior changes (contract [ap:K6IJS0] §3).
+let parsed = api.parseSavedTabsImport(json);
+check('canonical COMPACT array parses to the same entry count',
+  parsed.entries.length === payload.length);
+check('canonical COMPACT entries are valid and carry wrapper fields',
+  parsed.entries[0].valid === true && parsed.entries[0].alias === 'TAB0'
+  && parsed.entries[0].url === 'https://workflowy.com/#/fixture0'
+  && JSON.stringify(parsed.entries[0].spec) === FIXTURES[0]);
+
+const legacyPretty = JSON.stringify(payload, null, 2);
+parsed = api.parseSavedTabsImport(legacyPretty);
+check('legacy PRETTY array parses to the same entry count',
+  parsed.entries.length === payload.length);
+check('legacy PRETTY entries are valid and re-compact byte-equal',
   parsed.entries[0].valid === true && parsed.entries[0].alias === 'TAB0'
   && parsed.entries[0].url === 'https://workflowy.com/#/fixture0'
   && JSON.stringify(parsed.entries[0].spec) === FIXTURES[0]);
@@ -261,8 +284,19 @@ parsed = api.parseSavedTabsImport(JSON.stringify(payload[0]));
 check('single {alias,title,url,spec} object parses as one entry',
   parsed.entries.length === 1 && parsed.entries[0].valid === true);
 
+parsed = api.parseSavedTabsImport(JSON.stringify(payload[0], null, 2));
+check('legacy PRETTY single wrapper object parses as one entry',
+  parsed.entries.length === 1 && parsed.entries[0].valid === true
+  && JSON.stringify(parsed.entries[0].spec) === FIXTURES[0]);
+
 parsed = api.parseSavedTabsImport(FIXTURES[7]);
 check('bare render_spec blob (the ⚡ button output) parses as one entry',
+  parsed.entries.length === 1 && parsed.entries[0].valid === true
+  && parsed.entries[0].spec.kind === 'raw_root'
+  && parsed.entries[0].alias === '');
+
+parsed = api.parseSavedTabsImport(JSON.stringify(JSON.parse(FIXTURES[7]), null, 2));
+check('legacy PRETTY bare render_spec blob parses as one entry',
   parsed.entries.length === 1 && parsed.entries[0].valid === true
   && parsed.entries[0].spec.kind === 'raw_root'
   && parsed.entries[0].alias === '');

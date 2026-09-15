@@ -10039,18 +10039,23 @@
     return out;
   }
 
-  // THE ONE serializer for the Saved-Tabs payload (clipboard tonight; the
-  // later file / Anchor-Dock routes call THIS so every medium carries the
-  // same bytes). Pretty-printed like buildSliceGroupsExportJson.
+  // THE ONE serializer for the Saved-Tabs payload (every export medium —
+  // clipboard, file, dock-run notes — calls THIS so the bytes are identical
+  // everywhere). COMPACT single-line JSON, deliberately NOT pretty-printed:
+  // the Workflowy UI note editor converts every LEADING indent space of a
+  // pasted multi-line payload to U+00A0 NBSP, which JSON.parse rejects —
+  // a compact payload has no leading whitespace, so hand-pasted dock runs
+  // stay parse-safe (Ledger ST-007; ruling [ap:K6IJS0]). The import parser
+  // is whitespace-agnostic, so legacy PRETTY payloads still parse.
   // @beacon[
   //   id=saved-tabs@build-export-json,
   //   role=function buildSavedTabsExportJson(rows, selectedIds),
   //   slice_labels=nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
-  //   comment=THE ONE Saved-Tabs payload serializer — JSON.stringify(buildSavedTabsExportPayload(...), null, 2); every export medium (clipboard now, file/dock in Tier 1) calls this so the bytes are identical everywhere,
+  //   comment=THE ONE Saved-Tabs payload serializer — JSON.stringify(buildSavedTabsExportPayload(...)) COMPACT single-line (paste-safe: the Workflowy UI note editor NBSP-mangles the leading indent spaces of multi-line pastes and JSON.parse rejects NBSP); every export medium (clipboard, file, dock-run notes) calls this so the bytes are identical everywhere; legacy pretty payloads still import (the parser is whitespace-agnostic),
   // ]
   function buildSavedTabsExportJson(rows, selectedIds) {
-    return JSON.stringify(buildSavedTabsExportPayload(rows, selectedIds), null, 2);
+    return JSON.stringify(buildSavedTabsExportPayload(rows, selectedIds));
   }
 
   // Tolerant parse of an imported Saved-Tabs payload (the parseSliceGroupsImport
