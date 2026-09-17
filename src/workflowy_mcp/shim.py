@@ -63,6 +63,14 @@ def main() -> None:
     timeout = float(os.getenv(TIMEOUT_ENV_VAR) or DEFAULT_CALL_TIMEOUT_S)
 
     def _client_factory() -> ProxyClient:
+        # Self-healing: re-check the daemon on EVERY call (a ~1 ms TCP probe when
+        # it is up). If the daemon died or was closed for a redeploy, the next
+        # tool call respawns it with this shim's inherited env -- the human never
+        # has to start it by hand while a shim host is running.
+        if not _daemon.ensure_daemon_running():
+            raise RuntimeError(
+                f"Workflowy MCP daemon unreachable at {url} and could not be restarted"
+            )
         # A string `auth` is treated as a bearer token by the FastMCP client.
         return ProxyClient(url, auth=token, timeout=timeout)
 
