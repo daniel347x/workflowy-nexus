@@ -59,7 +59,9 @@ def test_compact_is_the_default_at_every_surface():
 
 
 def test_normalize_inventory_view_detail_enum_and_budget_rules():
-    assert srv._normalize_inventory_view("compact", None) == ("compact", 256, None)
+    # WG3QTR (Dan, 2026-09-16): the default budget is UNLIMITED (0); the
+    # middle-ellipsis is an explicit opt-in, never on by default.
+    assert srv._normalize_inventory_view("compact", None) == ("compact", 0, None)
     assert srv._normalize_inventory_view("full", 0) == ("full", 0, None)
     assert srv._normalize_inventory_view("COMPACT", None)[2] is not None
     assert srv._normalize_inventory_view(None, None)[2] is not None

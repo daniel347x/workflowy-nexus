@@ -33,7 +33,8 @@ def test_glimpse_registry_inventory_describe_and_schema_examples():
     assert spec.param_aliases == {
         "root_uuid": "root_handle",
         "slice_group": "group_handle",
-        "since": "tail",
+        "since": "recent",
+        "tail": "recent",
     }
     assert spec.domain_error_codes == ("glimpse_request_failed",)
 
@@ -72,7 +73,7 @@ def test_glimpse_wrapper_zero_arg_and_translation_contract(monkeypatch):
                 params={
                     "root_handle": "R",
                     "group_handle": "G",
-                    "tail": "last 3",
+                    "recent": "last 3",
                     "render_spec": "modal",
                     "as_markdown": False,
                     "headings_only": True,

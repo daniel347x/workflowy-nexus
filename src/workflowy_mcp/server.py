@@ -27026,7 +27026,10 @@ def _normalize_inventory_view(
     Validates the two knobs every compact inventory operation carries:
     ``detail`` (exact, case-sensitive ``'compact'``|``'full'`` -- the family
     ``describe(detail=...)`` idiom) and ``max_chars`` (an integer ``>= 0``;
-    ``0`` disables truncation; ``None`` maps to the public default 256).
+    ``0`` disables truncation; ``None`` maps to the public default, which is
+    UNLIMITED -- Dan's ruling [ap:WG3QTR], 2026-09-16: an inventory never
+    truncates a node name by default; middle-elision is an explicit opt-in
+    via the public ``max_name_chars`` knob).
     Returns ``(detail, max_chars, error)`` where ``error`` is ``None`` or a
     ``(code, message)`` pair the caller wraps in its own family error type.
     Deliberately NOT an orchestrator: each inventory operation keeps its own
@@ -27038,7 +27041,7 @@ def _normalize_inventory_view(
             "detail must be 'compact' or 'full' (exact, case-sensitive).",
         )
     if max_chars is None:
-        return detail, 256, None
+        return detail, 0, None
     if isinstance(max_chars, bool) or (
         not isinstance(max_chars, int)
         and not (isinstance(max_chars, float) and max_chars.is_integer())
@@ -27058,10 +27061,10 @@ def _normalize_inventory_view(
 
 # @beacon[
 #   id=mcp-api@render-dock-peek-raw-text,
-#   role=ƒ _render_dock_peek_raw_text(dock_name, root_note, rows, show_ids, show_counts, show_description, max_chars),
+#   role=ƒ _render_dock_peek_raw_text(dock_name, root_note, rows, show_ids, show_counts, show_description, max_chars, root_metrics, recursive, descend_policy, selection, sort),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
 #   kind=ast,
-#   comment=Pure compact Dock-peek serializer. One globally padded AP-only column over visible rows; blank for missing APs, no column if none. Only the trimmed body indents (four spaces per real node depth); optional UUID prefixes live in the body, not the AP column. Four source metrics and Dock/local/completed flags with a policy-aware legend. No acquisition, source mutation, document rendering or traversal decisions.
+#   comment=Pure compact Dock-peek serializer. One globally padded AP-only column over visible rows; blank for missing APs, no column if none. Names are shown in full (trailing #tags included) -- max_chars is an opt-in middle-ellipsis budget, 0/None = unlimited. Only the trimmed body indents (four spaces per real node depth) and only while the rows are the plain document-order walk: a recent-N selection or a timestamp sort renders FLAT (a timestamp order is not a tree order; depth stays in the JSON). The header names the selection/order. Optional UUID prefixes live in the body, not the AP column. Four source metrics and Dock/local/completed flags with a policy-aware legend. No acquisition, source mutation, document rendering or traversal decisions.
 # ]
 def _render_dock_peek_raw_text(
     *,
@@ -27071,18 +27074,42 @@ def _render_dock_peek_raw_text(
     show_ids: bool = False,
     show_counts: bool = True,
     show_description: bool = True,
-    max_chars: int = 256,
+    max_chars: int | None = 0,
     root_metrics: dict[str, int] | None = None,
     recursive: bool = False,
     descend_policy: str = "stop_at_child_anchors",
+    selection: dict[str, Any] | None = None,
+    sort: dict[str, Any] | None = None,
 ) -> str:
     """Keep one AP-only column left; indent only the trimmed body by node depth."""
-    from .dock_peek_metrics import format_dock_peek_metrics
+    from .dock_peek_metrics import (
+        DOCK_PEEK_RECENCY_BASES,
+        describe_dock_peek_selection,
+        format_dock_peek_metrics,
+    )
 
     count = len(rows)
     crosses_docks = descend_policy == "all"
     recursive_note = "includes nested Docks" if crosses_docks else "stops at nested Docks"
-    child_noun = f"rows (recursive; {recursive_note})" if recursive else ("child" if count == 1 else "children")
+    selection = selection or {}
+    sort = sort or {}
+    recent_active = selection.get("recent") is not None
+    timestamp_order = sort.get("by") in DOCK_PEEK_RECENCY_BASES
+    # A recent-N selection or a timestamp order is not a tree order: flat rows.
+    flat = recent_active or timestamp_order
+    selection_phrase = describe_dock_peek_selection(selection, sort, recursive=recursive)
+    if recent_active:
+        child_noun = selection_phrase
+        if recursive:
+            child_noun += f" (recursive; {recursive_note}; flat, depth in JSON)"
+        count_prefix = ""
+    else:
+        child_noun = f"rows (recursive; {recursive_note})" if recursive else ("child" if count == 1 else "children")
+        if timestamp_order:
+            child_noun += f" · {selection_phrase}"
+            if recursive:
+                child_noun += " · flat, depth in JSON"
+        count_prefix = f"{count} "
     id_note = (
         "AP-IDs aligned left · [xxxxxxxx] UUID prefixes in body"
         if show_ids
@@ -27090,7 +27117,7 @@ def _render_dock_peek_raw_text(
     )
     root_suffix = format_dock_peek_metrics(root_metrics) if show_counts and root_metrics is not None else ""
     header = (
-        f"{_middle_ellipsis(dock_name, max_chars)}{root_suffix} — {count} {child_noun} · "
+        f"{_middle_ellipsis(dock_name, max_chars)}{root_suffix} — {count_prefix}{child_noun} · "
         f"{id_note} · detail='full' for JSON"
     )
     lines: list[str] = [header]
@@ -27147,7 +27174,7 @@ def _render_dock_peek_raw_text(
         if row.get("completed"):
             suffix += " ✓"
         name = _middle_ellipsis(name, max_chars)
-        indent = "    " * int(row.get("depth") or 0) if recursive else ""
+        indent = "    " * int(row.get("depth") or 0) if (recursive and not flat) else ""
         ap_column = id_str.ljust(width) + " " if width else ""
         uuid_prefix = f"[{_short_handle_prefix(row.get('uuid'))}] " if show_ids else ""
         lines.append(f"{ap_column}{indent}{uuid_prefix}{name}{suffix}")
@@ -27615,10 +27642,10 @@ async def _anchor_dock_demote_impl(
 
 # @beacon[
 #   id=mcp-api@anchor-dock-peek,
-#   role=⚡ _anchor_dock_peek_impl(dock_handle, target_tab, detail, show_ids, show_counts, show_description, max_chars),
+#   role=⚡ _anchor_dock_peek_impl(dock_handle, target_tab, detail, show_ids, show_counts, show_description, max_chars, recursive, descend_policy, recent, recent_by, sort_by, sort_direction),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
 #   kind=ast,
-#   comment=Dock-peek read-only inventory front: existing one config read/resolver/pinned map and owned source-metrics index. Direct children remain default; recursive=true uses real node depth and stops at nested Docks unless descend_policy='all' explicitly opens them (global and local alike). The new policy only gates the existing walk; totals always cover the full subtree. No new live reads, mutation claims, cache publication, renderer or broker path.
+#   comment=Dock-peek read-only inventory front: existing one config read/resolver/pinned map and owned source-metrics index. Direct children remain default; recursive=true uses real node depth and stops at nested Docks unless descend_policy='all' explicitly opens them (global and local alike). Rows carry the FULL node name verbatim (trailing #tags included; title/tags split alongside) plus the item's own created_at/modified_at. recent=N selects the N newest walked rows on recent_by (default modified) and sort_by/sort_direction order the whole inventory -- one pure policy (apply_dock_peek_recency) applied between the walk and BOTH renderers so compact and detail='full' select identical items; neither knob given = document order, unchanged. Totals always cover the full subtree. No new live reads, mutation claims, cache publication, renderer or broker path.
 # ]
 async def _anchor_dock_peek_impl(
     dock_handle: str,
@@ -27631,12 +27658,25 @@ async def _anchor_dock_peek_impl(
     max_chars: int | None = None,
     recursive: bool = False,
     descend_policy: str = "stop_at_child_anchors",
+    recent: int | None = None,
+    recent_by: str | None = None,
+    sort_by: str | None = None,
+    sort_direction: str | None = None,
 ) -> Any:
     """Peek real node depth; nested Docks stop recursion unless policy is all.
 
     Direct children remain the default. Source metrics cover the full
     underlying subtree regardless of display policy. The existing one config
     read, resolver and pinned map remain the sole acquisition path.
+
+    ``recent=N`` keeps the N newest rows by ``recent_by`` (``created`` |
+    ``modified``, default ``modified`` -- the item's OWN timestamp) and
+    implies ``sort_by=recent_by, sort_direction='desc'`` unless overridden;
+    ``sort_by`` alone reorders the whole inventory (``sort_direction`` default
+    ``asc``); neither given = document order. With ``recursive=true`` the
+    selection is taken from every walked row (``descend_policy`` respected)
+    and the output is flat in timestamp order -- ``depth`` stays as data,
+    ancestors are never injected or counted.
     """
     if not isinstance(recursive, bool):
         raise _AnchorOperationError("invalid_parameter_combination", "recursive must be a boolean")
@@ -27648,6 +27688,46 @@ async def _anchor_dock_peek_impl(
     if view_error:
         code, message = view_error
         raise _AnchorOperationError(code, message)
+    from .dock_peek_metrics import (
+        DOCK_PEEK_RECENCY_BASES,
+        DOCK_PEEK_SORT_DIRECTIONS,
+        DOCK_PEEK_SORT_KEYS,
+        apply_dock_peek_recency,
+        node_timestamp,
+    )
+
+    if recent is not None:
+        if isinstance(recent, bool) or not (
+            isinstance(recent, int)
+            or (isinstance(recent, float) and recent.is_integer())
+        ):
+            raise _AnchorOperationError(
+                "invalid_parameter_type", "recent must be a positive integer (the N most recent items).",
+            )
+        recent = int(recent)
+        if recent < 1:
+            raise _AnchorOperationError(
+                "invalid_parameter_combination", "recent must be >= 1 (the N most recent items).",
+            )
+    if recent_by is not None:
+        if recent_by not in DOCK_PEEK_RECENCY_BASES:
+            raise _AnchorOperationError(
+                "invalid_enum_value", "recent_by must be 'created' or 'modified'.",
+            )
+        if recent is None:
+            raise _AnchorOperationError(
+                "invalid_parameter_combination",
+                "recent_by only applies together with recent=N; to order the whole "
+                "inventory use sort_by='created'|'modified' instead.",
+            )
+    if sort_by is not None and sort_by not in DOCK_PEEK_SORT_KEYS:
+        raise _AnchorOperationError(
+            "invalid_enum_value", "sort_by must be 'none', 'created' or 'modified'.",
+        )
+    if sort_direction is not None and sort_direction not in DOCK_PEEK_SORT_DIRECTIONS:
+        raise _AnchorOperationError(
+            "invalid_enum_value", "sort_direction must be 'asc' or 'desc'.",
+        )
 
     from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
 
@@ -27695,13 +27775,19 @@ async def _anchor_dock_peek_impl(
                     if _anchor_leading_ap_core(raw_name)
                     else None
                 ),
-                "name": plain_name,
+                # WG3QTR: the FULL name verbatim, trailing #tags included.
+                # title/tags are the split for callers that want it.
+                "name": raw_name,
+                "title": plain_name,
+                "tags": [str(tag) for tag in child_tags],
                 "is_dock": bool(child_verdict.get("is_anchor")),
                 "is_local_dock": bool(child_verdict.get("is_local")),
                 "has_children": child_metrics["child_count"] > 0,
                 **child_metrics,
                 "depth": depth,
                 "completed": _node_is_completed(child),
+                "created_at": node_timestamp(child, "created"),
+                "modified_at": node_timestamp(child, "modified"),
             }
         )
         if recursive and (descend_policy == "all" or not child_verdict.get("is_anchor")):
@@ -27709,6 +27795,15 @@ async def _anchor_dock_peek_impl(
                 (descendant, depth + 1)
                 for descendant in reversed(children_by_parent.get(child_id, ()))
             )
+    # SKWSXO: ONE recency policy between the walk and BOTH renderers, so the
+    # compact text and the full JSON select exactly the same items.
+    rows, selection, sort = apply_dock_peek_recency(
+        rows,
+        recent=recent,
+        recent_by=recent_by,
+        sort_by=sort_by,
+        sort_direction=sort_direction,
+    )
     if detail == "full":
         return {
             "success": True,
@@ -27718,9 +27813,11 @@ async def _anchor_dock_peek_impl(
             "recursive": recursive,
             "descend_policy": descend_policy,
             "root_metrics": dict(metrics[resolved]),
+            "selection": selection,
+            "sort": sort,
         }
     return _render_dock_peek_raw_text(
-        dock_name=_root_base,
+        dock_name=str(root.get("name") or root.get("nm") or ""),
         root_note=str(root.get("note") or root.get("no") or ""),
         rows=rows,
         show_ids=bool(show_ids),
@@ -27730,22 +27827,24 @@ async def _anchor_dock_peek_impl(
         root_metrics=metrics[resolved],
         recursive=recursive,
         descend_policy=descend_policy,
+        selection=selection,
+        sort=sort,
     )
 
 
 # @beacon[
 #   id=mcp-api@anchor-dock-render,
-#   role=⚡ _anchor_dock_render_impl(dock_handle, sort_by, sort_direction, tail, headings_only, as_markdown, output_file, push_to_modal, target_tab),
+#   role=⚡ _anchor_dock_render_impl(dock_handle, sort_by, sort_direction, recent, headings_only, as_markdown, output_file, push_to_modal, target_tab),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,nexus--md-preview,
 #   kind=ast,
-#   comment=Named raw-root GLIMPSE preset for an Anchor Dock. Reuses the existing root projection/modal-push paths while hard-wiring the child-Dock traversal boundary and mapping public tail to the existing SinceSpec edge.
+#   comment=Named raw-root GLIMPSE preset for an Anchor Dock. Reuses the existing root projection/modal-push paths while hard-wiring the child-Dock traversal boundary and mapping the public most-recent token `recent` (legacy `tail`/`since` accepted as silent aliases at the registry) to the existing SinceSpec edge.
 # ]
 async def _anchor_dock_render_impl(
     dock_handle: str,
     *,
     sort_by: str | None = None,
     sort_direction: str = "asc",
-    tail: str | None = None,
+    recent: str | None = None,
     headings_only: bool = False,
     as_markdown: bool = True,
     output_file: str | None = None,
@@ -27778,7 +27877,7 @@ async def _anchor_dock_render_impl(
         anchor_tags,
         local_postfixes=_local_anchor_postfixes_from_reply(reply),
     )
-    since_obj, since_error = _since_from_edge_result(tail)
+    since_obj, since_error = _since_from_edge_result(recent)
     if since_error:
         raise ValueError(since_error)
     if push_to_modal and output_file is not None:
@@ -28244,7 +28343,13 @@ def build_anchor_registry() -> OperationRegistry:
             "notes or numbered line windows (offset/limit/with_line_numbers), "
             "node.search for line-numbered grep, and node.edit for note edits. "
             "Use point.extract to move one or several note-line ranges into new "
-            "citable points, with all captures acknowledged before source deletion."
+            "citable points, with all captures acknowledged before source deletion. "
+            "A Dock doubles as an ad-hoc to-do list: dock.peek recent=N, "
+            "recent_by='created' shows arrivals; recent_by='modified' (default) "
+            "shows current attention -- what was worked on or touched most "
+            "recently (anchor.point.touch, coming, will bump chosen items into "
+            "that view without moving bullets). Names are shown in full, tags "
+            "included."
         ),
         handle_grammar=(
             "dock_handle/node_handle/parent_handle = exact UUID | unique UUID prefix | "
@@ -28267,12 +28372,12 @@ def build_anchor_registry() -> OperationRegistry:
         # Compact-inventory default flip: the consolidated surface defaults
         # detail to 'compact'; 'full' is the explicit escape hatch.
         detail = params.get("detail") or "compact"
-        if detail == "full" and params.get("max_chars") is not None:
+        if detail == "full" and params.get("max_name_chars") is not None:
             return _error(
                 "dock.list",
                 _AnchorOperationError(
                     "invalid_parameter_combination",
-                    "max_chars is a compact-mode knob; omit it or pass detail='compact'.",
+                    "max_name_chars is a compact-mode knob; omit it or pass detail='compact'.",
                 ),
             )
         try:
@@ -28280,7 +28385,7 @@ def build_anchor_registry() -> OperationRegistry:
                 params.get("include_local", False),
                 params.get("target_tab"),
                 detail=detail,
-                max_chars=params.get("max_chars"),
+                max_chars=params.get("max_name_chars"),
             )
         except _AnchorOperationError as exc:
             return _error("dock.list", exc)
@@ -28353,8 +28458,8 @@ def build_anchor_registry() -> OperationRegistry:
             for key in ("show_ids", "show_counts", "show_description")
             if key in params
         ]
-        if params.get("max_chars") is not None:
-            compact_only.append("max_chars")
+        if params.get("max_name_chars") is not None:
+            compact_only.append("max_name_chars")
         if detail == "full" and compact_only:
             return _error(
                 "dock.peek",
@@ -28371,9 +28476,13 @@ def build_anchor_registry() -> OperationRegistry:
                 show_ids=params.get("show_ids", False),
                 show_counts=params.get("show_counts", True),
                 show_description=params.get("show_description", True),
-                max_chars=params.get("max_chars"),
+                max_chars=params.get("max_name_chars"),
                 recursive=params.get("recursive", False),
                 descend_policy=params.get("descend_policy", "stop_at_child_anchors"),
+                recent=params.get("recent"),
+                recent_by=params.get("recent_by"),
+                sort_by=params.get("sort_by"),
+                sort_direction=params.get("sort_direction"),
             )
         except _AnchorOperationError as exc:
             return _error("dock.peek", exc)
@@ -28384,7 +28493,7 @@ def build_anchor_registry() -> OperationRegistry:
                 params["dock_handle"],
                 sort_by=params.get("sort_by"),
                 sort_direction=params.get("sort_direction", "asc"),
-                tail=params.get("tail"),
+                recent=params.get("recent"),
                 headings_only=params.get("headings_only", False),
                 as_markdown=params.get("as_markdown", True),
                 output_file=params.get("output_file"),
@@ -28483,10 +28592,11 @@ def build_anchor_registry() -> OperationRegistry:
                 "detail='full' returns the established structured dictionary."
             ),
             side_effects=("pure_read",), async_mode="never",
-            params_schema={"type":"object","properties":{"include_local":{"type":"boolean"},"detail":{"type":["string","null"],"enum":["compact","full",None],"description":"compact (default): one raw-text inventory string; full: the established structured dictionary."},"max_chars":{"type":["integer","null"],"description":"Compact-mode middle-ellipsis budget per displayed name (default 256; 0 disables truncation). Compact-only: rejected with detail='full'."},"target_tab":string_null},"additionalProperties":False},
+            params_schema={"type":"object","properties":{"include_local":{"type":"boolean"},"detail":{"type":["string","null"],"enum":["compact","full",None],"description":"compact (default): one raw-text inventory string; full: the established structured dictionary."},"max_name_chars":{"type":["integer","null"],"description":"Opt-in compact-mode middle-ellipsis budget per displayed name. Default null/0 = unlimited (names are never truncated unless asked). Compact-only: rejected with detail='full'."},"target_tab":string_null},"additionalProperties":False},
             returns={"description":"Raw-text inventory string (detail='compact', the default) or the established structured Anchor Dock inventory dictionary (detail='full')."},
             examples=({"call":{"verb":"dock.list","params":{}}},{"call":{"verb":"dock.list","params":{"detail":"full","include_local":True}}},),
             related=("anchor.dock.peek",), handler=_list,
+            param_aliases={"max_chars":"max_name_chars"},
         ),
         OperationSpec(
             family="anchor", verb="dock.create",
@@ -28537,61 +28647,76 @@ def build_anchor_registry() -> OperationRegistry:
             cache_backed=True,
             summary=(
                 "Inspect direct Dock children (default), or recursive=true for an indented "
-                "node inventory. Nested Docks stop recursion by default; descend_policy='all' "
-                "enters global/local Docks too. ⚓ Dock; Ⓛ local; ✓ completed. Four source metrics "
-                "on rows/header. AP-IDs form one padded left column (blank if absent); "
-                "show_ids=true adds UUID prefixes to the indented body. detail='full' returns JSON."
+                "node inventory. recent=N shows the N most recent items by recent_by "
+                "('modified' default = current attention; 'created' = arrivals); "
+                "sort_by/sort_direction order the whole inventory by timestamp; neither = "
+                "document order. Full names with #tags. Nested Docks stop recursion by default; "
+                "descend_policy='all' enters global/local Docks too. ⚓ Dock; Ⓛ local; ✓ completed. "
+                "Four source metrics on rows/header. AP-IDs form one padded left column; "
+                "show_ids=true adds UUID prefixes. detail='full' returns JSON."
             ),
             side_effects=("pure_read",), async_mode="never",
             params_schema={
                 "type": "object",
                 "properties": {
                     "dock_handle": handle,
-                    "recursive": {"type": "boolean", "default": False, "description": "List descendants in actual node hierarchy/document order (four spaces per level), not compressed Dock-only ancestry. Default false lists direct children only, regardless of descend_policy. Both compact/full; no pagination."},
+                    "recursive": {"type": "boolean", "default": False, "description": "List descendants in actual node hierarchy/document order (four spaces per level), not compressed Dock-only ancestry. Default false lists direct children only, regardless of descend_policy. Both compact/full; no pagination. Combined with recent/sort_by the output is FLAT in timestamp order (depth kept as JSON data; ancestors never injected or counted)."},
                     "descend_policy": {"type": "string", "enum": ["all", "stop_at_child_anchors"], "default": "stop_at_child_anchors", "description": "With recursive=true: default stop_at_child_anchors emits nested Docks as marked leaf signposts; all explicitly enters them, global and local alike. Same traversal vocabulary as glimpse; local condition on the existing peek walk, not a separate renderer."},
-                    "detail": {"type": ["string", "null"], "enum": ["compact", "full", None], "description": "compact (default): raw-text inventory; full: structured rows, recursion flag and root_metrics."},
+                    "recent": {"type": ["integer", "null"], "description": "Most-recent N: keep only the N newest walked rows by recent_by. Implies sort_by=recent_by, sort_direction='desc' (newest first) unless overridden. Same items in compact and full. Ad-hoc to-do use: recent=20 (attention) or recent=20, recent_by='created' (arrivals)."},
+                    "recent_by": {"type": ["string", "null"], "enum": ["created", "modified", None], "description": "Recency basis for recent=N: the item's OWN created_at or modified_at (int epoch seconds). Default 'modified'. Requires recent."},
+                    "sort_by": {"type": ["string", "null"], "enum": ["none", "created", "modified", None], "description": "Order the WHOLE inventory by the item's own timestamp; 'none' (default without recent) = document order. Pass sort_by='none' with recent=N to keep the N newest in document order."},
+                    "sort_direction": {"type": ["string", "null"], "enum": ["asc", "desc", None], "description": "asc = oldest first (default for a bare sort_by); desc = newest first (default when recent is given). The header always states which."},
+                    "detail": {"type": ["string", "null"], "enum": ["compact", "full", None], "description": "compact (default): raw-text inventory; full: structured rows, recursion flag, root_metrics, selection and sort."},
                     "show_ids": {"type": "boolean", "description": "Compact-mode: add bracketed 8-char UUID prefixes to the indented body. The globally aligned left column ALWAYS contains only intact AP-IDs, blank when absent; if no displayed row has an AP-ID the column disappears. Default false: no UUID fallback."},
                     "show_counts": {"type": "boolean", "default": True, "description": "Compact-mode: show all four source metrics on rows and the Dock header (children, descendants, self size, subtree size)."},
                     "show_description": {"type": "boolean", "description": "Compact-mode: show the Dock's one-line description excerpt (default true)."},
-                    "max_chars": {"type": ["integer", "null"], "description": "Compact-mode middle-ellipsis budget per displayed name/description (default 256; 0 disables). Compact-only: rejected with detail='full'. Does not limit rows or alter metric values."},
+                    "max_name_chars": {"type": ["integer", "null"], "description": "Opt-in compact-mode middle-ellipsis budget per displayed name/description. Default null/0 = unlimited: names are shown in full, trailing #tags included, however long. Compact-only: rejected with detail='full'. Does not limit rows or alter metric values."},
                     "target_tab": string_null,
                 },
                 "required": ["dock_handle"], "additionalProperties": False,
             },
             returns={"description": (
-                "Compact text with symbol/metric legend, or full {success,dock_handle,count,rows,recursive,descend_policy,root_metrics}. "
+                "Compact text with symbol/metric legend, or full {success,dock_handle,count,rows,recursive,descend_policy,root_metrics,selection,sort}. "
                 "Compact layout: max AP-ID width over displayed rows only, right padding outside the closing bracket, "
-                "one separator space (none if width zero), then four spaces per node depth and the trimmed body. "
+                "one separator space (none if width zero), then four spaces per node depth and the trimmed body "
+                "(flat -- no indentation -- under recent or a timestamp sort_by; the header names the selection/order). "
                 "Optional UUIDs are body content, never AP-column substitutes. "
-                "Rows retain uuid/ap_id/name/is_dock/is_local_dock/has_children/child_count and add depth "
-                "(direct children=0), completed, descendant_count, self_bytes and subtree_bytes. root_metrics "
-                "has the same four numeric fields. Sizes sum complete semantic title+note UTF-8 bytes, "
+                "Rows carry uuid/ap_id/name (the FULL name verbatim, trailing #tags included)/title (tag-stripped)/tags/"
+                "is_dock/is_local_dock/has_children/child_count, depth (direct children=0), completed, descendant_count, "
+                "self_bytes, subtree_bytes, created_at and modified_at (the item's own int epoch seconds, null if absent). "
+                "selection = {recent, recent_by, candidates (rows before trimming), selected}; sort = {by, direction}. "
+                "root_metrics has the same four numeric fields. Sizes sum complete semantic title+note UTF-8 bytes, "
                 "including AP-IDs, tags and AST/beacon metadata, with no stripping or JSON/generated-render "
                 "overhead. subtree_bytes includes self. Compact sizes use B/KiB/MiB/etc. Source totals include "
                 "ALL descendants, including completed/suppressed and content behind nested Dock signposts; "
                 "they are not displayed-row counts or live verification. Completed nodes remain listed and "
-                "marked. With recursive=true, nested Docks are emitted but not entered unless descend_policy='all'. "
+                "marked. With recursive=true, nested Docks are emitted but not entered unless descend_policy='all'; "
+                "recent=N then selects from every walked row (ancestors are never injected or counted). "
                 "One pinned snapshot/config acquisition, "
                 "no per-node live reads, mutation/cache publication, or headings/render changes."
             )},
             examples=(
                 {"call": {"verb": "dock.peek", "params": {"dock_handle": "UUID"}}},
+                {"call": {"verb": "dock.peek", "params": {"dock_handle": "UUID", "recent": 20}}},
+                {"call": {"verb": "dock.peek", "params": {"dock_handle": "UUID", "recent": 20, "recent_by": "created"}}},
+                {"call": {"verb": "dock.peek", "params": {"dock_handle": "UUID", "sort_by": "modified", "sort_direction": "desc"}}},
                 {"call": {"verb": "dock.peek", "params": {"dock_handle": "UUID", "recursive": True}}},
                 {"call": {"verb": "dock.peek", "params": {"dock_handle": "UUID", "recursive": True, "descend_policy": "all", "show_ids": True}}},
-                {"call": {"verb": "dock.peek", "params": {"dock_handle": "UUID", "detail": "full", "recursive": True}}},
+                {"call": {"verb": "dock.peek", "params": {"dock_handle": "UUID", "detail": "full", "recursive": True, "recent": 10}}},
             ),
             related=("anchor.dock.render",), handler=_peek,
+            param_aliases={"max_chars":"max_name_chars"},
         ),
         OperationSpec(
             family="anchor", verb="dock.render",
             cache_backed=True,
-            summary="Render a Dock fully while stopping at every child Dock. Markdown mode (as_markdown, default true) returns the rendered document as a raw Markdown string.",
+            summary="Render a Dock fully while stopping at every child Dock. Markdown mode (as_markdown, default true) returns the rendered document as a raw Markdown string. recent='last N' | 'newest N' | '1w' | 'curated' keeps only the most recent part.",
             side_effects=("render","modal_push","artifact_write"), async_mode="never",
-            params_schema={"type":"object","properties":{"dock_handle":handle,"sort_by":{"type":["string","null"],"enum":["none","created","modified",None]},"sort_direction":{"type":"string","enum":["asc","desc"]},"tail":string_null,"headings_only":{"type":"boolean","description":_HEADINGS_ONLY_DESCRIPTION},"as_markdown":{"type":"boolean","description":"true (default): return the rendered document as a raw Markdown string; false: return the established structured render result with preview_tree and metadata."},"output_file":string_null,"push_to_modal":{"type":"boolean"},"target_tab":string_null},"required":["dock_handle"],"additionalProperties":False},
+            params_schema={"type":"object","properties":{"dock_handle":handle,"sort_by":{"type":["string","null"],"enum":["none","created","modified",None]},"sort_direction":{"type":"string","enum":["asc","desc"]},"recent":{"type":["string","null"],"description":_RECENT_TOKEN_DESCRIPTION},"headings_only":{"type":"boolean","description":_HEADINGS_ONLY_DESCRIPTION},"as_markdown":{"type":"boolean","description":"true (default): return the rendered document as a raw Markdown string; false: return the established structured render result with preview_tree and metadata."},"output_file":string_null,"push_to_modal":{"type":"boolean"},"target_tab":string_null},"required":["dock_handle"],"additionalProperties":False},
             returns={"description":"Raw Markdown string (as_markdown=true, the default); the established structured render result when as_markdown=false; a file-write summary when output_file is set; or a modal acknowledgement when push_to_modal is set."},
-            examples=({"call":{"verb":"dock.render","params":{"dock_handle":"UUID","headings_only":True}}},),
+            examples=({"call":{"verb":"dock.render","params":{"dock_handle":"UUID","headings_only":True}}},{"call":{"verb":"dock.render","params":{"dock_handle":"UUID","recent":"newest 10","headings_only":True}}},),
             related=("anchor.dock.peek","glimpse.run"), handler=_render,
-            param_aliases={"since":"tail"},
+            param_aliases={"since":"recent","tail":"recent"},
         ),
         OperationSpec(
             family="anchor", verb="point.capture",
@@ -29197,8 +29322,8 @@ async def _lightning_rod_render_lens(
         if spec.since is not None and spec.since.form == "curated":
             raise LensSpecError(
                 "invalid_lens_shape",
-                "tail='curated' is undefined for a recursive LensSpec; use a time window or item count.",
-                "$.tail",
+                "recent='curated' is undefined for a recursive LensSpec; use a time window or item count.",
+                "$.recent",
             )
         snapshot = await _build_lens_stage0_snapshot(
             target_tab,
@@ -29375,7 +29500,7 @@ def build_slice_group_registry() -> OperationRegistry:
                     ),
                     operation_spec=operation_spec,
                 )
-        since_obj, since_error = _since_from_edge_result(params.get("tail"))
+        since_obj, since_error = _since_from_edge_result(params.get("recent"))
         if since_error:
             return make_error(
                 family="slice_group",
@@ -29560,7 +29685,7 @@ def build_slice_group_registry() -> OperationRegistry:
                 "returns the established structured payload."
             ),
             side_effects=("pure_read",), async_mode="never",
-            params_schema={"type":"object","properties":{"detail":{"type":["string","null"],"enum":["compact","full",None],"description":"compact (default): one raw-text nested outline; full: the established structured payload."},"show_tags":{"type":"boolean","description":"Compact-mode: show the group's tag prefixes on leaf rows (default true)."},"max_chars":{"type":["integer","null"],"description":"Compact-mode middle-ellipsis budget per displayed name (default 256; 0 disables). Compact-only: rejected with detail='full'."},"target_tab":string_null},"additionalProperties":False},
+            params_schema={"type":"object","properties":{"detail":{"type":["string","null"],"enum":["compact","full",None],"description":"compact (default): one raw-text nested outline; full: the established structured payload."},"show_tags":{"type":"boolean","description":"Compact-mode: show the group's tag prefixes on leaf rows (default true)."},"max_chars":{"type":["integer","null"],"description":"Opt-in compact-mode middle-ellipsis budget per displayed group name (default null/0 = unlimited). Compact-only: rejected with detail='full'."},"target_tab":string_null},"additionalProperties":False},
             returns={"description":"Raw-text nested outline (detail='compact', the default) or the established slice-group inventory payload (detail='full')."},
             examples=({"call":{"verb":"list","params":{}}},{"call":{"verb":"list","params":{"detail":"full"}}},),
             related=("slice_group.get",), handler=_list,
@@ -29639,7 +29764,7 @@ def build_slice_group_registry() -> OperationRegistry:
         "lens": {"type":["object","string"], "description":"Recursive LensSpec object or JSON object string. Merge operations are union, intersection, and ordered difference (first input minus every later input; the result is always a subset of the first input). For a true symmetric difference (all non-overlapping elements of BOTH sides, e.g. overlapping A and B, neither a subset of the other), compose: difference(union(A,B), intersection(A,B))."},
         "sort_by": sort_by,
         "sort_direction": {"type":"string", "enum":["asc","desc"]},
-        "tail": string_null,
+        "recent": {"type":["string","null"], "description": _RECENT_TOKEN_DESCRIPTION},
         "headings_only": {"type":"boolean", "description": _HEADINGS_ONLY_DESCRIPTION},
         "as_markdown": {"type":"boolean"},
         "output_file": string_null,
@@ -29662,7 +29787,7 @@ def build_slice_group_registry() -> OperationRegistry:
             returns={"description":"Structured GLIMPSE-family render payload with canonical lens and render_scope echo."},
             examples=({"call":{"verb":"render","params":{"lens":{"kind":"group","group_handle":"Architecture"}}}},),
             related=("slice_group.sift","glimpse.run"), handler=_render,
-            param_aliases={"since":"tail"},
+            param_aliases={"since":"recent","tail":"recent"},
             domain_error_codes=lens_domain_codes,
         )
     )
@@ -29687,7 +29812,7 @@ def build_slice_group_registry() -> OperationRegistry:
             returns={"description":"Structured compact render; headings_only defaults true and zero matches succeed explicitly."},
             examples=({"call":{"verb":"sift","params":{"lens":{"kind":"group","group_handle":"Architecture"},"query":"resolver OR normalization"}}},),
             related=("slice_group.render","lightning_rod.render_search"), handler=_sift,
-            param_aliases={"since":"tail"},
+            param_aliases={"since":"recent","tail":"recent"},
             domain_error_codes=lens_domain_codes,
         )
     )
@@ -29701,7 +29826,7 @@ def build_slice_group_registry() -> OperationRegistry:
             returns={"description":"The same canonical render_lens result and modal lifecycle as slice_group.render."},
             examples=({"call":{"verb":"merge.render","params":{"lens":{"kind":"merge","operation":"union","inputs":[{"kind":"group","group_handle":"A"},{"kind":"group","group_handle":"B"}]}}}},),
             related=("slice_group.merge.persist","slice_group.render"), handler=_merge_render,
-            param_aliases={"since":"tail"},
+            param_aliases={"since":"recent","tail":"recent"},
             domain_error_codes=lens_domain_codes,
         )
     )
@@ -30595,6 +30720,18 @@ _HEADINGS_ONLY_DESCRIPTION = (
     "not live verification or permission to complete/delete a subtree."
 )
 
+# COORGU: the ONE public description of the recency token (formerly `tail`;
+# `tail` and `since` remain silent aliases). Selection only -- presentation
+# order stays with sort_by/sort_direction.
+_RECENT_TOKEN_DESCRIPTION = (
+    "Most-recent selection token. Count: 'last N' or 'newest N' (the N most "
+    "recent leaves of the final render order; needs no sort). Time window: "
+    "'1w', '3d', '12h' (measured back from the newest item in scope, not the "
+    "clock). 'curated' (slice-group scope only): everything newer than the "
+    "most recently CREATED already-tagged node -- the untagged material awaiting "
+    "curation."
+)
+
 
 def _render_view_properties() -> dict[str, Any]:
     """Return a fresh canonical low-level render-view schema fragment."""
@@ -30604,9 +30741,9 @@ def _render_view_properties() -> dict[str, Any]:
         "headings_only": {"type": "boolean", "description": _HEADINGS_ONLY_DESCRIPTION},
         "sort_by": {"type": "string", "enum": ["none", "created", "modified"]},
         "sort_direction": {"type": "string", "enum": ["asc", "desc"]},
-        "tail": {
+        "recent": {
             "type": "string",
-            "description": "Recent-tail token: time window such as 1w, curated, or last N.",
+            "description": _RECENT_TOKEN_DESCRIPTION,
         },
         "output_file": {"type": "string"},
         "push_to_modal": {"type": "boolean"},
@@ -30664,7 +30801,7 @@ def build_glimpse_registry() -> OperationRegistry:
             slice_group=params.get("group_handle"),
             root_uuid=params.get("root_handle"),
             headings_only=params.get("headings_only"),
-            since=params.get("tail"),
+            since=params.get("recent"),
             push_to_modal=params.get("push_to_modal", False),
             match_scope=params.get("match_scope", "name_and_note"),
             descend_policy=params.get("descend_policy", "all"),
@@ -30728,7 +30865,7 @@ def build_glimpse_registry() -> OperationRegistry:
                     "Successful results preserve the established GLIMPSE-family contract: raw Markdown/text strings, structured full/UUID results, modal acknowledgements, or artifact summaries. "
                     "Scope truth table: neither group_handle nor root_handle = live DOM; root_handle only = raw dump; group_handle only = persisted slice group at its saved root; both = the group lens at an override root. "
                     "render_spec='modal' reads and exactly re-projects the dock, including frozen DOM captures; a render-spec object is the paste fallback. push_to_modal writes a server-side scope into the dock, the dual of modal readback: honored for explicit scopes AND for a render_spec blob (routed through the same push funnel; the blob's focus is dropped), invalid for a bare live-DOM call, and refused with an actionable error for render_spec='modal' (cross-tab read-then-push copy is a pending feature). "
-                    "tail accepts a window, 'curated', or 'last N'; curated requires group_handle. match_scope='name' applies only to a slice-group scope. Omitted sort_by inherits a slice group's saved default; 'none' forces document order. headings_only=true in Markdown mode is the compact UUID harvest. "
+                    "recent (most-recent selection; legacy tail/since accepted) takes 'last N' | 'newest N', a window like '1w', or 'curated'; curated requires group_handle and pivots on creation time. match_scope='name' applies only to a slice-group scope. Omitted sort_by inherits a slice group's saved default; 'none' forces document order. headings_only=true in Markdown mode is the compact UUID harvest. "
                     "Low-level descend_policy='stop_at_child_anchors' means stop at child Anchor Docks."
                 )
             },
@@ -30745,7 +30882,8 @@ def build_glimpse_registry() -> OperationRegistry:
             param_aliases={
                 "root_uuid": "root_handle",
                 "slice_group": "group_handle",
-                "since": "tail",
+                "since": "recent",
+                "tail": "recent",
             },
             domain_error_codes=("glimpse_request_failed",),
         )
@@ -30807,7 +30945,7 @@ def build_lightning_rod_registry() -> OperationRegistry:
                 headings_only=params.get("headings_only", False),
                 sort_by=params.get("sort_by"),
                 sort_direction=params.get("sort_direction", "asc"),
-                since=params.get("tail"),
+                since=params.get("recent"),
                 output_file=params.get("output_file"),
             )
         result = await _lightning_rod_legacy_impl(**kwargs)
@@ -30832,7 +30970,7 @@ def build_lightning_rod_registry() -> OperationRegistry:
     common_selection = _render_selection_properties()
     common_view = _render_view_properties()
     legacy_root_aliases = {"root_uuid": "root_handle"}
-    legacy_view_alias = {"since": "tail"}
+    legacy_view_alias = {"since": "recent", "tail": "recent"}
     render_returns = {
         "description": (
             "Established GLIMPSE-family return contract: raw Markdown/text for ordinary renders, structured full/UUID results, or modal/artifact acknowledgements. Expected mature renderer failures are losslessly standardized under error.extra.legacy_result."

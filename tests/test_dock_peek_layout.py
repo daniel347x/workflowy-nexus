@@ -122,8 +122,9 @@ def test_hidden_ap_does_not_widen_column_until_its_dock_is_opened(monkeypatch):
     open_view = dispatch(recursive=True, descend_policy="all", show_counts=False)
     closed_rows = closed.split("\n\n", 1)[1].splitlines()
     open_rows = open_view.split("\n\n", 1)[1].splitlines()
-    assert closed_rows[0] == "[ap:ALPHA] Alpha 📊"
-    assert open_rows[0] == "[ap:ALPHA]".ljust(len("[ap:LONGHIDDENANCHORPOINT]")) + " Alpha 📊"
+    # WG3QTR: the full name, trailing #tags included, is what peek shows.
+    assert closed_rows[0] == "[ap:ALPHA] Alpha 📊 #keep"
+    assert open_rows[0] == "[ap:ALPHA]".ljust(len("[ap:LONGHIDDENANCHORPOINT]")) + " Alpha 📊 #keep"
     assert "[ap:LONGHIDDENANCHORPOINT]" not in closed
 
 

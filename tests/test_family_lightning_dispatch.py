@@ -106,7 +106,7 @@ def test_lightning_four_verbs_translate_to_one_legacy_authority(monkeypatch):
         "headings_only": True,
         "sort_by": "created",
         "sort_direction": "desc",
-        "tail": "last 4",
+        "recent": "last 4",
         "output_file": "out.md",
         "push_to_modal": True,
         "target_tab": "spine",
@@ -143,7 +143,7 @@ def test_lightning_four_verbs_translate_to_one_legacy_authority(monkeypatch):
         "symbols": ["handler", {"uuid": "[ap:K7M2QF]", "expand": True}],
         "root_handles": "ROOT",
         "favor": "symbol",
-        "tail": "1w",
+        "recent": "1w",
         "push_to_modal": True,
         "target_tab": "spine",
     }

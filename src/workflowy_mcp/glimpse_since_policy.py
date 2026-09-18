@@ -323,14 +323,20 @@ def parse_since_window(token: Any) -> int | None:
 #   id=since-policy@parse-since-item-count,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
 #   kind=ast,
-#   comment=Parse a Form-C `since` ITEM-COUNT token: 'last N' (optionally 'last N item[s]'), N a positive integer. Case-insensitive, whitespace-tolerant. Returns the integer N, or None when the token is not an item-count token at all (so the caller can fall through to the Form-A window grammar) OR is a malformed 'last ...' (N missing / non-integer / <= 0) -- the caller distinguishes 'not mine' from 'mine but bad' by first checking the 'last' prefix. THE single item-count grammar for every GLIMPSE `since` path; the readable 'last 10' spelling was chosen over a '10i' pseudo-unit so it never collides with the bare-number=days Form-A rule.
+#   comment=Parse a Form-C `since` ITEM-COUNT token: 'last N' or its synonym 'newest N' (optionally '... N item[s]'), N a positive integer. Case-insensitive, whitespace-tolerant. Returns the integer N, or None when the token is not an item-count token at all (so the caller can fall through to the Form-A window grammar) OR is a malformed 'last ...' (N missing / non-integer / <= 0) -- the caller distinguishes 'not mine' from 'mine but bad' by first checking the 'last' prefix. THE single item-count grammar for every GLIMPSE `since` path; the readable 'last 10' spelling was chosen over a '10i' pseudo-unit so it never collides with the bare-number=days Form-A rule.
 # ]
-def parse_since_item_count(token: Any) -> int | None:
-    """Parse a Form-C `since` item-count token (``last N``) into an int.
+_ITEM_COUNT_KEYWORDS = ("last", "newest")
 
-    Grammar: ``last <N>`` with an optional trailing ``item`` / ``items``
-    (e.g. ``"last 10"``, ``"last 10 items"``). ``N`` must be a positive
-    integer. Case-insensitive, whitespace-tolerant.
+
+def parse_since_item_count(token: Any) -> int | None:
+    """Parse a Form-C `since` item-count token (``last N`` | ``newest N``) into an int.
+
+    Grammar: ``last <N>`` or its synonym ``newest <N>`` with an optional
+    trailing ``item`` / ``items`` (e.g. ``"last 10"``, ``"newest 10"``,
+    ``"last 10 items"``). ``N`` must be a positive integer. Case-insensitive,
+    whitespace-tolerant. ``newest`` reads naturally under the public
+    ``recent`` property ("recent='newest 20'"); both spellings are the same
+    selection.
 
     Returns the integer ``N`` on a well-formed token, else ``None``. NOTE the
     ``None`` return is INTENTIONALLY ambiguous between 'this is not a `last N`
@@ -352,8 +358,8 @@ def parse_since_item_count(token: Any) -> int | None:
     if not s:
         return None
     parts = s.split()
-    # Shape: 'last' <N> ['item'|'items'].
-    if len(parts) < 2 or parts[0] != "last":
+    # Shape: ('last' | 'newest') <N> ['item'|'items'].
+    if len(parts) < 2 or parts[0] not in _ITEM_COUNT_KEYWORDS:
         return None
     if len(parts) == 3 and parts[2] not in ("item", "items"):
         return None
@@ -372,15 +378,15 @@ def parse_since_item_count(token: Any) -> int | None:
 #   id=since-policy@is-item-count-token,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=Cheap prefix classifier: does this `since` token START the item-count family ('last ...')? Lets callers ROUTE a token to the item-count grammar (parse_since_item_count) vs the window grammar (parse_since_window) BEFORE parsing, so a malformed 'last banana' is reported as a bad item-count rather than silently falling through to the window parser. Pure; no I/O.
+#   comment=Cheap prefix classifier: does this `since` token START the item-count family ('last ...' | 'newest ...')? Lets callers ROUTE a token to the item-count grammar (parse_since_item_count) vs the window grammar (parse_since_window) BEFORE parsing, so a malformed 'last banana' is reported as a bad item-count rather than silently falling through to the window parser. Pure; no I/O.
 # ]
 def is_item_count_token(token: Any) -> bool:
-    """True iff ``token`` is (syntactically) an item-count token (``last ...``).
+    """True iff ``token`` is (syntactically) an item-count token (``last ...`` | ``newest ...``).
 
     A cheap prefix check used to ROUTE a `since` token to the item-count
     grammar rather than the window grammar. It matches the ``last`` keyword
-    followed by whitespace (so ``"last"`` alone, ``"lastly"``, ``"7"`` do NOT
-    match). It does NOT validate ``N`` -- that is :func:`parse_since_item_count`
+    (or its synonym ``newest``) followed by whitespace (so ``"last"`` alone,
+    ``"lastly"``, ``"7"`` do NOT match). It does NOT validate ``N`` -- that is :func:`parse_since_item_count`
     -- so ``"last banana"`` returns True here and then parses to ``None``,
     which the caller treats as a MALFORMED item-count (loud error) instead of
     silently trying the window grammar.
@@ -388,7 +394,7 @@ def is_item_count_token(token: Any) -> bool:
     if token is None:
         return False
     s = str(token).strip().lower()
-    return s == "last" or s.startswith("last ")
+    return any(s == word or s.startswith(word + " ") for word in _ITEM_COUNT_KEYWORDS)
 
 
 def _id_of(node: dict[str, Any]) -> str:
@@ -991,9 +997,9 @@ def classify_since_token(token: Any) -> dict[str, Any]:
             "requires_slice_group": False,
             "error": (
                 None if n is not None else (
-                    f"Could not parse since={tok!r} as an item count. Use "
-                    "'last N' (a positive integer), e.g. 'last 10' or "
-                    "'last 10 items'."
+                    f"Could not parse recent={tok!r} as an item count. Use "
+                    "'last N' or 'newest N' (a positive integer), e.g. "
+                    "'last 10', 'newest 10' or 'last 10 items'."
                 )
             ),
         }
@@ -1015,9 +1021,9 @@ def classify_since_token(token: Any) -> dict[str, Any]:
         "requires_slice_group": False,
         "error": (
             None if window is not None else (
-                f"Could not parse since={tok!r}. Use a duration like '1w', "
+                f"Could not parse recent={tok!r}. Use a duration like '1w', "
                 "'3d', '12h', '90m', '45s' (a bare number means days), an item "
-                "count 'last N', or 'curated'."
+                "count 'last N' / 'newest N', or 'curated'."
             )
         ),
     }

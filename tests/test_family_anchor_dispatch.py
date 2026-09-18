@@ -127,7 +127,8 @@ def test_anchor_registry_routes_all_eleven_verbs_and_wraps_mutations(monkeypatch
         "render", "render", "capture", "assign", "remove_id", "resolve",
     ]
     assert calls[1][3] == "P"
-    assert calls[6][2]["tail"] == "last 2"
+    # COORGU: legacy `since` reaches the impl as the canonical `recent`.
+    assert calls[6][2]["recent"] == "last 2"
     assert calls[7][2]["as_markdown"] is False
     assert calls[8][2]["content"] == "B"
 
@@ -141,7 +142,9 @@ def test_anchor_registry_metadata_aliases_domain_codes_and_registration():
     ]
     assert registry.resolve("dock.create").param_aliases == {"parent_uuid": "parent_handle"}
     assert registry.resolve("dock.update").param_aliases == {"node_id": "dock_handle"}
-    assert registry.resolve("dock.render").param_aliases == {"since": "tail"}
+    assert registry.resolve("dock.render").param_aliases == {"since": "recent", "tail": "recent"}
+    assert registry.resolve("dock.peek").param_aliases == {"max_chars": "max_name_chars"}
+    assert registry.resolve("dock.list").param_aliases == {"max_chars": "max_name_chars"}
     assert registry.resolve("point.remove_id").param_aliases == {"node_id": "node_handle"}
     assert "ap_id_exists" in registry.resolve("point.assign_id").domain_error_codes
     assert "ap_id_collision" in registry.resolve("point.capture").domain_error_codes
@@ -334,7 +337,11 @@ def test_peek_priority_shape_and_child_dock_signpost(monkeypatch):
     assert first == {
         "uuid": "A",
         "ap_id": "[ap:ABC123]",
-        "name": "[ap:ABC123] Child",
+        # WG3QTR: `name` is the FULL name verbatim, trailing #tags included;
+        # `title`/`tags` carry the split for callers that want it.
+        "name": "[ap:ABC123] Child #wfy-ns--local",
+        "title": "[ap:ABC123] Child",
+        "tags": ["#wfy-ns--local"],
         "is_dock": True,
         "is_local_dock": True,
         "has_children": True,
@@ -344,10 +351,15 @@ def test_peek_priority_shape_and_child_dock_signpost(monkeypatch):
         "subtree_bytes": len("[ap:ABC123] Child #wfy-ns--localGrandchild".encode("utf-8")),
         "depth": 0,
         "completed": False,
+        "created_at": None,
+        "modified_at": None,
     }
+    # No recency knobs: document order, and the JSON says so.
+    assert result["selection"] == {"recent": None, "recent_by": None, "candidates": 2, "selected": 2}
+    assert result["sort"] == {"by": "none", "direction": "asc"}
 
 
-def test_render_is_bounded_preset_and_since_alias_reaches_tail(monkeypatch):
+def test_render_is_bounded_preset_and_recent_token_reaches_since_edge(monkeypatch):
     config = (["wfy-ns"], [], None, {"note_session_local_postfixes": ["local"]})
     monkeypatch.setattr(server, "_resolve_note_session_config", lambda _tab: _async_value(config))
     monkeypatch.setattr(server, "_resolve_generic_node_handle", lambda value, **_kw: _async_value("D"))
@@ -359,7 +371,7 @@ def test_render_is_bounded_preset_and_since_alias_reaches_tail(monkeypatch):
         return {"success": True, "preview_markdown": "# Dock"}
 
     monkeypatch.setattr(server, "_glimpse_root_uuid_from_cache", raw)
-    result = asyncio.run(server._anchor_dock_render_impl("D", tail="last 2", headings_only=True))
+    result = asyncio.run(server._anchor_dock_render_impl("D", recent="last 2", headings_only=True))
     assert result["success"] is True
     assert seen[0]["root_uuid"] == "D"
     assert seen[0]["headings_only"] is True

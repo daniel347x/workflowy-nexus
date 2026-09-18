@@ -70,6 +70,130 @@ def build_dock_peek_index(
     return ordered, metrics
 
 
+DOCK_PEEK_RECENCY_BASES = ("created", "modified")
+DOCK_PEEK_SORT_KEYS = ("none",) + DOCK_PEEK_RECENCY_BASES
+DOCK_PEEK_SORT_DIRECTIONS = ("asc", "desc")
+
+
+def node_timestamp(node: Mapping[str, Any], basis: str) -> int | None:
+    """Return the node's OWN ``createdAt`` / ``modifiedAt`` as int seconds, else None.
+
+    The peek recency basis is the ITEM's own timestamp (a task was created /
+    a task was touched), deliberately NOT GLIMPSE's branch-max ``modified``
+    rule: peek is a flat inventory of items, and ``anchor.point.touch`` (a
+    later unit) advances exactly this field. Cache aliases (``created`` /
+    ``modified``) are honoured; a missing or non-integer value is None so the
+    caller can sink it last exactly like ``branch_timestamp_key`` does.
+    """
+    if basis == "created":
+        keys = ("createdAt", "created")
+    elif basis == "modified":
+        keys = ("modifiedAt", "modified")
+    else:
+        raise ValueError(f"unknown timestamp basis {basis!r}")
+    for key in keys:
+        value = node.get(key)
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+    return None
+
+
+# @beacon[
+#   id=dock-peek@recency-selection,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   kind=ast,
+#   comment=Pure Dock-peek recency policy shared by compact AND detail='full' so both select identical items: recent=N keeps the N newest walked rows on the ITEM's own created_at/modified_at (recent_by, default modified; ancestors are never injected or counted), then the whole result is ordered by sort_by/sort_direction (recent implies sort_by=recent_by desc unless overridden; 'none' keeps document order). Missing timestamps sink last under either direction; ties keep document order. Returns owned row copies plus a selection/sort description for the header and JSON.
+# ]
+def apply_dock_peek_recency(
+    rows: list[dict[str, Any]],
+    *,
+    recent: int | None,
+    recent_by: str | None,
+    sort_by: str | None,
+    sort_direction: str | None,
+) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
+    """Select the most-recent N rows and/or order the inventory by timestamp.
+
+    ``rows`` are the walked peek rows in document order, each carrying
+    ``created_at`` / ``modified_at`` (int seconds or None). Neither ``recent``
+    nor a timestamp ``sort_by`` given -> the rows come back unchanged, in
+    document order. Validation of the raw knobs is the caller's; this helper
+    trusts already-normalized values.
+
+    Returns ``(rows, selection, sort)`` where ``selection`` is
+    ``{recent, recent_by, candidates, selected}`` and ``sort`` is
+    ``{by, direction}`` (``by='none'`` = document order).
+    """
+    candidates = len(rows)
+    basis = recent_by or "modified"
+    effective_sort = sort_by
+    effective_direction = sort_direction
+    if recent is not None and effective_sort is None:
+        effective_sort = basis
+    if effective_sort is None:
+        effective_sort = "none"
+    if effective_direction is None:
+        # recent implies newest-first; a bare sort_by keeps GLIMPSE's asc
+        # default; document order ('none') reports asc for consistency.
+        effective_direction = (
+            "desc" if (recent is not None and effective_sort in DOCK_PEEK_RECENCY_BASES) else "asc"
+        )
+
+    def _key(field: str, direction: str):
+        def key(item: tuple[int, dict[str, Any]]) -> tuple[int, int, int]:
+            index, row = item
+            value = row.get(field)
+            if not isinstance(value, int):
+                # Unknown timestamps are never 'newest' or 'oldest': sink last.
+                return (1, 0, index)
+            return (0, -value if direction == "desc" else value, index)
+        return key
+
+    indexed = list(enumerate(rows))
+    if recent is not None:
+        newest_first = sorted(indexed, key=_key(f"{basis}_at", "desc"))
+        keep = {index for index, _row in newest_first[: int(recent)]}
+        indexed = [item for item in indexed if item[0] in keep]
+    if effective_sort in DOCK_PEEK_RECENCY_BASES:
+        indexed = sorted(indexed, key=_key(f"{effective_sort}_at", effective_direction))
+    selected = [dict(row) for _index, row in indexed]
+    selection = {
+        "recent": int(recent) if recent is not None else None,
+        "recent_by": basis if recent is not None else None,
+        "candidates": candidates,
+        "selected": len(selected),
+    }
+    sort = {"by": effective_sort, "direction": effective_direction}
+    return selected, selection, sort
+
+
+def describe_dock_peek_selection(
+    selection: Mapping[str, Any], sort: Mapping[str, Any], *, recursive: bool,
+) -> str:
+    """One header phrase naming the selection and order (compact text)."""
+    direction_word = "newest first" if sort.get("direction") == "desc" else "oldest first"
+    if selection.get("recent") is not None:
+        pool = "descendants" if recursive else "children"
+        phrase = (
+            f"{selection.get('selected')} most recent by {selection.get('recent_by')} "
+            f"of {selection.get('candidates')} {pool}"
+        )
+        if sort.get("by") == "none":
+            phrase += ", in document order"
+        elif sort.get("by") != selection.get("recent_by"):
+            phrase += f", sorted by {sort.get('by')} ({direction_word})"
+        else:
+            phrase += f" ({direction_word})"
+        return phrase
+    if sort.get("by") in DOCK_PEEK_RECENCY_BASES:
+        return f"sorted by {sort.get('by')} ({direction_word})"
+    return ""
+
+
 def _content_size(value: int | None) -> str:
     if value is None:
         return "?"
