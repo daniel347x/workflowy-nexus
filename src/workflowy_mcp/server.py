@@ -12766,7 +12766,7 @@ async def _node_edit_impl(
 #   id=server@_node_edit_core,
 #   slice_labels=nexus-core-v1,core-v1-keep,nexus--tags,nexus--note-sessions,
 #   kind=ast,
-#   comment=Shared async core behind workflowy_edit_node / node.edit AND the narrow internal protected-region channels. Every name write is composed from ONE live GET snapshot (memoized _fetch_current_node; note search/replace and opt-in whole-note return_diff reuse the SAME node, so a name+note combo costs one read + one write) via the pure _compose_protected_name policy -- supplied trailing #tags or a new/changed leading [ap:] handle raise ProtectedNameViolation (loud, zero mutation); existing tags/AP-ID auto-preserve. Internal callers get exactly ONE narrow channel, never a generic infrastructure bypass: anchor.dock.update passes _tag_transform; anchor.point.assign_id passes _assign_ap_core; anchor.point.remove_id passes _remove_ap_id; the node emoji verbs (update_emoji / prepend_emoji / append_emoji) pass _leading_emoji_mutation; all may inject _current_node to reuse their own live read.
+#   comment=Shared async core behind workflowy_edit_node / node.edit AND the narrow internal protected-region channels. Every name write is composed from ONE live GET snapshot (memoized _fetch_current_node; note search/replace and opt-in whole-note return_diff reuse the SAME node, so a name+note combo costs one read + one write) via the pure _compose_protected_name policy -- supplied trailing #tags or a new/changed leading [ap:] handle raise ProtectedNameViolation (loud, zero mutation); existing tags/AP-ID auto-preserve. Internal callers get exactly ONE narrow channel, never a generic infrastructure bypass: anchor.dock.update passes _tag_transform; anchor.point.assign_id passes _assign_ap_core; anchor.point.remove_id passes _remove_ap_id; the node emoji verbs (update_emoji / prepend_emoji / append_emoji) pass _leading_emoji_mutation; anchor.point.touch passes _touch (a content-preserving modifiedAt advance: echo the live layoutMode with zero text bytes on the wire, or fall back to an identity name recomposition when no echoable layoutMode exists; never composes text itself; returns the UNREDACTED post-write node so the caller can verify preservation); all may inject _current_node to reuse their own live read.
 # ]
 async def _node_edit_core(
     node_id: str,
@@ -12784,6 +12784,7 @@ async def _node_edit_core(
     _assign_ap_core: str | None = None,
     _remove_ap_id: bool = False,
     _leading_emoji_mutation: LeadingEmojiMutation | None = None,
+    _touch: bool = False,
     _current_node=None,
 ) -> WorkFlowyNode | str:
     """Shared edit core: protected-name composition + the note edit machinery.
@@ -12807,6 +12808,19 @@ async def _node_edit_core(
     leading emoji run) are narrow channels for internal callers that own one
     protected region; ``_current_node`` optionally injects an already-fresh live node so
     the caller's snapshot and this write share one read.
+
+    ``_touch`` is the dedicated ``anchor.point.touch`` channel: ONE
+    content-preserving write whose only purpose is to advance the server's
+    ``modifiedAt`` (RECON proved any ``POST /nodes/{id}`` does). It never
+    combines with a content field or another channel, composes NO text of its
+    own, and picks the mechanism from the live node via
+    :func:`_touch_mechanism_for`: echo the node's own ``layoutMode`` (zero
+    name/note bytes on the wire) when it is one of the request-echoable modes,
+    else recompose the identical semantic name through the protected-name
+    composer (tags / AP-ID / decoration preserved; display-identical, entity
+    spelling may canonicalize). Unlike every other path here the ``_touch``
+    return value is the UNREDACTED post-write node (note included) so the
+    caller can verify byte preservation against its pre-write snapshot.
     """
     # --- Search-and-replace argument validation (fail fast, BEFORE any
     # resolution or API work). TWO mutually-exclusive forms:
@@ -12818,6 +12832,29 @@ async def _node_edit_core(
     # _completed (deprecated here -- use complete_node/uncomplete_node).
     # note_replace requires note_search, and every search string must be
     # non-empty (an empty string would silently match at index 0 of the note).
+    if not isinstance(_touch, bool):
+        raise ValueError("_touch must be a boolean")
+    if _touch and (
+        name is not None
+        or note is not None
+        or note_search is not None
+        or note_replace is not None
+        or note_edits is not None
+        or layout_mode is not None
+        or _completed is not None
+        or replace_all
+        or return_diff
+        or _tag_transform is not None
+        or _assign_ap_core is not None
+        or _remove_ap_id
+        or _leading_emoji_mutation is not None
+    ):
+        raise ValueError(
+            "_touch is the dedicated anchor.point.touch channel (a content-"
+            "preserving modifiedAt advance) and never combines with name, note, "
+            "note search/replace, layout_mode, _completed, return_diff, "
+            "replace_all, or another protected-region channel."
+        )
     if not isinstance(return_diff, bool):
         raise ValueError("return_diff must be a boolean")
     if return_diff and note is None and note_search is None and note_edits is None:
@@ -12985,6 +13022,19 @@ async def _node_edit_core(
     # ambiguous/unresolved rather than posting a raw id to a zero-tolerance
     # endpoint.
     node_id = await _resolve_mutator_node_id(node_id, label="workflowy_edit_node")
+
+    # --- TOUCH channel (anchor.point.touch): choose the content-preserving
+    # mechanism from the live node and route it through the EXISTING fields
+    # below -- either a layoutMode echo (zero text bytes on the wire) or an
+    # identity _tag_transform (the protected-name composer recomposes the
+    # same semantic name). Nothing else in this function changes for a touch;
+    # the request still goes through the ONE update funnel + write governor.
+    if _touch:
+        touch_node = await _fetch_current_node()
+        if _touch_mechanism_for(touch_node) == "layout_mode_echo":
+            layout_mode = touch_node.layoutMode
+        else:
+            _tag_transform = _touch_identity_tag_transform
 
     # Note report state: search/replace always reports; whole-note replacement
     # reports only with return_diff. note_before is live semantic text; the
@@ -13189,11 +13239,45 @@ async def _node_edit_core(
                 })
             diff = _render_note_unified_diff(note_before, note) if note_changed else ""
             return _render_note_edit_report(metadata, diff)
+        if _touch:
+            # The touch caller verifies byte preservation (name, note, position,
+            # completion) against its pre-write snapshot: hand back the server's
+            # post-write GET node unredacted. This is an internal channel, never
+            # an agent-facing node.edit response.
+            return node
         return _redacted_response_node(node)
     except Exception as e:
         if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
             _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
         raise
+
+
+# Layout modes NodeUpdateRequest.layoutMode accepts (its Literal), i.e. the
+# modes a touch may echo back verbatim. A live node carrying any other/absent
+# layoutMode falls back to the identity-name mechanism instead of inventing
+# a mode. A test locks this tuple against the request model's Literal.
+_TOUCH_ECHO_LAYOUT_MODES: tuple[str, ...] = ("bullets", "todo", "h1", "h2", "h3")
+
+
+def _touch_mechanism_for(node: Any) -> str:
+    """Pure: which content-preserving touch mechanism a live node admits.
+
+    ``'layout_mode_echo'`` when ``node.data.layoutMode`` is one of
+    :data:`_TOUCH_ECHO_LAYOUT_MODES` (POST ``{layoutMode: <same>}``, zero text
+    bytes); otherwise ``'name_identity'`` (POST ``{name: <same semantic
+    name>}`` via the protected-name composer's identity tag transform).
+    Shared by the ``_node_edit_core`` ``_touch`` channel and the
+    ``anchor.point.touch`` ledger so the reported mechanism can never drift
+    from the executed one.
+    """
+    data = getattr(node, "data", None)
+    mode = data.get("layoutMode") if isinstance(data, dict) else None
+    return "layout_mode_echo" if mode in _TOUCH_ECHO_LAYOUT_MODES else "name_identity"
+
+
+def _touch_identity_tag_transform(tags: list[str]) -> list[str]:
+    """Identity ``list -> list`` transform: recompose the same tags (touch fallback)."""
+    return list(tags)
 
 
 # @beacon[
@@ -28325,6 +28409,385 @@ async def _anchor_point_resolve_impl(ap_id: str) -> dict:
     return resolve_uuid_from_anchor_point(ap_id, _anchor_cache_by_id())
 
 
+# Seconds to wait before the ONE re-touch when a touch does not land in a
+# strictly later server second than the previous one (timestamps are whole
+# seconds; the write governor spaces POSTs ~1 s apart, so ties are rare).
+# Module attribute so tests can shorten it; the sleeper is likewise a module
+# attribute so tests can observe it without real waiting.
+_ANCHOR_TOUCH_TIE_SLEEP_SECONDS = 1.1
+_anchor_touch_sleep = asyncio.sleep
+
+
+def _touch_content_fingerprint(node: Any) -> dict[str, Any]:
+    """Pure: the fields a touch must leave byte-identical, from one live node.
+
+    The name is compared in its protected-name-normalized semantic form (so the
+    identity-name fallback, which may canonicalize entity spelling / joining
+    whitespace display-identically, compares equal to itself); the note is
+    compared as raw wire bytes; position (``parent_id`` / ``priority``),
+    completion and ``layoutMode`` must not move.
+    """
+    raw_name = str(getattr(node, "name", "") or "")
+    try:
+        normalized_name = _compose_protected_name(
+            current_semantic_name=_semantic_name_for_tag_merge(raw_name)
+        )["name"]
+    except Exception:  # noqa: BLE001 -- never let a grammar corner mask a real diff
+        normalized_name = raw_name
+    data = getattr(node, "data", None)
+    return {
+        "name": normalized_name,
+        "note": getattr(node, "note", None) or "",
+        "parent_id": getattr(node, "parent_id", None),
+        "priority": getattr(node, "priority", None),
+        "completedAt": getattr(node, "completedAt", None),
+        "layoutMode": data.get("layoutMode") if isinstance(data, dict) else None,
+    }
+
+
+def _touch_order_ok(
+    before_ts: int | None, after_ts: int | None, last_after: int | None
+) -> bool:
+    """Pure: did this touch land strictly later than both its own pre-write
+    timestamp and the previously touched item (the one that must display
+    BELOW it in a newest-modified-first view)?"""
+    if not isinstance(after_ts, int):
+        return False
+    if isinstance(before_ts, int) and after_ts <= before_ts:
+        return False
+    if isinstance(last_after, int) and after_ts <= last_after:
+        return False
+    return True
+
+
+# @beacon[
+#   id=mcp-api@anchor-point-touch,
+#   role=⚡ _anchor_point_touch_impl(handles, allow_docks, target_tab),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   kind=ast,
+#   comment=anchor.point.touch: ordered batch, content-preserving modifiedAt advance so a chosen working set surfaces FIRST in dock.peek recent_by='modified'. handles[0] = highest priority = newest afterwards, achieved by touching in REVERSE input order, one governed write per item (~1 s each) through _node_edit_core's narrow _touch channel (layoutMode echo, name-identity fallback; never composes text). Preflight: duplicate handles (literal or same resolved UUID) = batch REFUSE, zero writes; unresolvable / not-in-cache / mapped (non-'unmapped' _classify_node_map_state -- disk is truth) / Anchor Dock (unless allow_docks) = per-item SKIP, batch continues. Execution: live GET before, write, verify content fingerprint unchanged and modifiedAt strictly increasing (one re-touch after a short sleep on a tie); an unknown write outcome, a content change or a non-advancing timestamp STOPS the batch (remaining rows not_run, never re-sent). Complete ledger in INPUT order + summary with order_established; success only when every row touched; partial_success on mixed outcomes.
+# ]
+async def _anchor_point_touch_impl(
+    handles: list[str],
+    *,
+    allow_docks: bool = False,
+    target_tab: str | None = None,
+) -> dict[str, Any]:
+    """Touch an ordered working set so it leads a newest-modified peek.
+
+    Returns the complete ledger (one row per input handle, input order) or,
+    for a mid-batch typed coherence refusal, the universal error envelope
+    with the partial ledger under ``error.extra.touch``. Batch-level input
+    refusals raise :class:`_AnchorOperationError` (zero writes).
+    """
+    import time as _time
+
+    from .coherence.errors import CoherenceBarrierActiveError
+
+    # ---- Input validation (batch REFUSE: zero writes) -----------------------
+    if not isinstance(allow_docks, bool):
+        raise _AnchorOperationError("invalid_parameter_type", "allow_docks must be a boolean.")
+    if not isinstance(handles, list):
+        raise _AnchorOperationError(
+            "invalid_parameter_type",
+            "handles must be an ordered list of node handles (UUID / unique prefix / [ap:CORE]).",
+        )
+    if not handles:
+        raise _AnchorOperationError(
+            "invalid_parameter_value",
+            "handles must contain at least one handle; the first handle is the highest priority "
+            "(newest modified afterwards).",
+        )
+    cleaned: list[str] = []
+    for index, raw in enumerate(handles):
+        if not isinstance(raw, str) or not raw.strip():
+            raise _AnchorOperationError(
+                "invalid_parameter_type",
+                f"handles[{index}] must be a non-empty string handle; got {raw!r}.",
+            )
+        cleaned.append(raw.strip())
+    seen_literal: dict[str, int] = {}
+    literal_duplicates: list[str] = []
+    for value in cleaned:
+        key = value.lower()
+        seen_literal[key] = seen_literal.get(key, 0) + 1
+        if seen_literal[key] == 2:
+            literal_duplicates.append(value)
+    if literal_duplicates:
+        raise _AnchorOperationError(
+            "duplicate_handles",
+            "handles must not repeat: a node can hold only one position in the order. "
+            f"Duplicated: {literal_duplicates}. No write was made.",
+            extra={"duplicates": literal_duplicates},
+        )
+
+    # ---- Ledger scaffolding (one row per input handle, INPUT order) --------
+    rows: list[dict[str, Any]] = [
+        {
+            "handle": handle,
+            "uuid": None,
+            "ap_id": None,
+            "name": None,
+            "status": "not_run",
+            "modified_before": None,
+            "modified_after": None,
+            "reason": None,
+        }
+        for handle in cleaned
+    ]
+    warnings: list[str] = []
+
+    # ---- Preflight A: resolve every handle (per-item SKIP on failure) -------
+    nodes_by_id = _anchor_cache_by_id()
+    uuid_owner: dict[str, int] = {}
+    for index, row in enumerate(rows):
+        try:
+            resolved = await _resolve_generic_node_handle(
+                row["handle"], label=f"anchor.point.touch (handles[{index}])"
+            )
+        except RuntimeError as exc:
+            row["status"] = "skipped"
+            row["reason"] = "unresolvable_handle"
+            row["detail"] = str(exc)
+            continue
+        row["uuid"] = str(resolved)
+        if row["uuid"] in uuid_owner:
+            first = uuid_owner[row["uuid"]]
+            raise _AnchorOperationError(
+                "duplicate_handles",
+                f"handles[{first}] ({rows[first]['handle']!r}) and handles[{index}] "
+                f"({row['handle']!r}) resolve to the same node {row['uuid']}; a node can hold "
+                "only one position in the order. No write was made.",
+                extra={"uuid": row["uuid"], "handles": [rows[first]["handle"], row["handle"]]},
+            )
+        uuid_owner[row["uuid"]] = index
+
+    # ---- Preflight B: safe scope from the pinned cache (per-item SKIP) ------
+    from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
+
+    anchor_vocabulary: tuple[list[str], list[str]] | None = None
+    for row in rows:
+        if row["uuid"] is None:
+            continue
+        cached = nodes_by_id.get(row["uuid"])
+        if cached is None:
+            row["status"] = "skipped"
+            row["reason"] = "not_in_cache"
+            row["detail"] = (
+                "absent from the local /nodes-export snapshot, so its map state and Dock "
+                "status cannot be classified; system.cache.refresh once and retry."
+            )
+            continue
+        cached_name = str(cached.get("name") or cached.get("nm") or "")
+        row["name"] = _semantic_name_for_tag_merge(cached_name)
+        core = _anchor_leading_ap_core(cached_name)
+        row["ap_id"] = f"[ap:{core}]" if core else None
+        verdict = _classify_node_map_state(row["uuid"], nodes_by_id)
+        if verdict.get("state") != "unmapped":
+            row["status"] = "skipped"
+            row["reason"] = "mapped_node_refused"
+            row["detail"] = (
+                f"Cartographer-mapped material (state={verdict.get('state')}, "
+                f"path={verdict.get('path_value')!r}); disk is truth and mapped "
+                "modifiedAt has other consumers -- touch is refused there."
+            )
+            continue
+        if not allow_docks:
+            if anchor_vocabulary is None:
+                anchor_vocabulary = await _read_anchor_dock_vocabulary(target_tab)
+            base_tags, local_postfixes = anchor_vocabulary
+            _plain, name_tags = split_name_and_tags(cached_name)
+            dock_verdict = classify_anchor_tags(
+                name_tags, base_tags, local_postfixes=local_postfixes
+            )
+            if dock_verdict.get("is_anchor"):
+                row["status"] = "skipped"
+                row["reason"] = "anchor_dock_refused"
+                row["detail"] = (
+                    "the node is an Anchor Dock root (matched "
+                    f"#{dock_verdict.get('matched_tag')}); touch its Points instead, or pass "
+                    "allow_docks=true to touch the Dock itself."
+                )
+                continue
+        row["status"] = "eligible"
+
+    # ---- Execution: REVERSE input order, one governed write per item -------
+    started = _time.monotonic()
+    last_after: int | None = None
+    stopped = False
+    stop_reason: str | None = None
+    mapped_refusal: dict[str, Any] | None = None
+
+    def _finish() -> dict[str, Any]:
+        for row in rows:
+            if row["status"] == "eligible":
+                row["status"] = "not_run"
+                row["reason"] = row.get("reason") or "batch_stopped"
+        touched = [r for r in rows if r["status"] == "touched"]
+        counts = {
+            "requested": len(rows),
+            "touched": len(touched),
+            "skipped": sum(1 for r in rows if r["status"] == "skipped"),
+            "failed": sum(1 for r in rows if r["status"] == "failed"),
+            "not_run": sum(1 for r in rows if r["status"] == "not_run"),
+        }
+        order_established = bool(touched) and all(
+            r.get("order_verified") is True for r in touched
+        )
+        success = counts["touched"] == counts["requested"] and counts["requested"] > 0
+        any_fail = counts["skipped"] + counts["failed"] + counts["not_run"] > 0
+        if touched and not order_established:
+            warnings.append(
+                "The stored timestamps could not establish a strict order for every touched "
+                "item (see rows with order_verified=false); all touched items are at the top, "
+                "but their relative order among tied rows is not guaranteed."
+            )
+        if stopped:
+            warnings.append(
+                f"Batch STOPPED ({stop_reason}); rows marked not_run were never written. "
+                "Because touches run in reverse input order, the not_run rows are the "
+                "HIGHER-priority handles -- re-read live state before re-running."
+            )
+        return {
+            "success": success,
+            "operation": "anchor.point.touch",
+            "changed": bool(touched),
+            "partial_success": bool(touched) and any_fail and success is False,
+            "order_convention": "handles[0] = highest priority = newest modified afterwards",
+            "established_order": [r["uuid"] for r in touched],
+            "results": rows,
+            "summary": {
+                **counts,
+                "order_established": order_established,
+                "stopped": stopped,
+                "stop_reason": stop_reason,
+                "elapsed_seconds": round(_time.monotonic() - started, 3),
+                "writes": sum(int(r.get("writes") or 0) for r in rows),
+            },
+            "warnings": warnings,
+        }
+
+    async def _one_touch(row: dict[str, Any], current: Any) -> Any:
+        row["writes"] = int(row.get("writes") or 0) + 1
+        return await _node_edit_core(row["uuid"], _touch=True, _current_node=current)
+
+    for row in reversed(rows):
+        if row["status"] != "eligible":
+            continue
+        # Live GET: authoritative pre-write snapshot (timestamp + mechanism +
+        # the preservation fingerprint). Injected into the write so the touch
+        # costs ONE governed POST (+ update_node's own post-write GET).
+        try:
+            before = await _node_read_impl(row["uuid"], as_raw_node=False)
+        except Exception as exc:  # noqa: BLE001 -- no write was attempted
+            row["status"] = "failed"
+            row["reason"] = "pre_read_failed"
+            row["detail"] = f"{type(exc).__name__}: {exc}"
+            continue
+        before_ts = getattr(before, "modifiedAt", None)
+        row["modified_before"] = before_ts
+        row["mechanism"] = _touch_mechanism_for(before)
+        fingerprint_before = _touch_content_fingerprint(before)
+
+        try:
+            after = await _one_touch(row, before)
+        except CoherenceBarrierActiveError as exc:
+            row["status"] = "failed"
+            row["reason"] = "coherence_barrier_active"
+            row["detail"] = str(exc)
+            stopped, stop_reason = True, "coherence_barrier_active"
+            spec = ANCHOR_REGISTRY.resolve("point.touch")
+            mapped_refusal = _mcp_exception_mapper(spec, exc)
+            break
+        except Exception as exc:  # noqa: BLE001 -- outcome UNKNOWN: never re-send
+            row["status"] = "failed"
+            row["reason"] = "write_outcome_unknown"
+            row["detail"] = (
+                f"{type(exc).__name__}: {exc}. The POST may or may not have committed; "
+                "the batch stopped and nothing was re-sent."
+            )
+            stopped, stop_reason = True, "write_outcome_unknown"
+            break
+
+        retried = False
+        after_ts = getattr(after, "modifiedAt", None)
+        if not _touch_order_ok(before_ts, after_ts, last_after):
+            # Tie / same-second landing: wait for the next wall-clock second
+            # and re-touch this item exactly once.
+            retried = True
+            await _anchor_touch_sleep(_ANCHOR_TOUCH_TIE_SLEEP_SECONDS)
+            try:
+                after = await _one_touch(row, after)
+            except CoherenceBarrierActiveError as exc:
+                row["status"] = "failed"
+                row["reason"] = "coherence_barrier_active"
+                row["detail"] = str(exc)
+                row["modified_after"] = after_ts
+                stopped, stop_reason = True, "coherence_barrier_active"
+                spec = ANCHOR_REGISTRY.resolve("point.touch")
+                mapped_refusal = _mcp_exception_mapper(spec, exc)
+                break
+            except Exception as exc:  # noqa: BLE001
+                row["status"] = "failed"
+                row["reason"] = "write_outcome_unknown"
+                row["modified_after"] = after_ts
+                row["detail"] = (
+                    f"re-touch: {type(exc).__name__}: {exc}. The first touch committed "
+                    f"(modifiedAt {after_ts}); the re-touch outcome is unknown. Stopped."
+                )
+                stopped, stop_reason = True, "write_outcome_unknown"
+                break
+            after_ts = getattr(after, "modifiedAt", None)
+
+        row["modified_after"] = after_ts
+        row["retried"] = retried
+
+        fingerprint_after = _touch_content_fingerprint(after)
+        changed_fields = sorted(
+            key for key in fingerprint_before if fingerprint_before[key] != fingerprint_after[key]
+        )
+        if changed_fields:
+            row["status"] = "failed"
+            row["reason"] = "content_changed"
+            row["detail"] = (
+                f"fields differ after the touch: {changed_fields}. Either the write altered "
+                "content (a defect -- report it) or the node was edited concurrently. Stopped."
+            )
+            row["changed_fields"] = changed_fields
+            stopped, stop_reason = True, "content_changed"
+            break
+
+        if _touch_order_ok(before_ts, after_ts, last_after):
+            row["status"] = "touched"
+            row["order_verified"] = True
+            row["reason"] = None
+            last_after = after_ts
+            continue
+        if not isinstance(after_ts, int) or (isinstance(before_ts, int) and after_ts <= before_ts):
+            # The server did not advance modifiedAt even after a spaced
+            # re-touch: the mechanism is not working -- stop, do not hammer.
+            row["status"] = "failed"
+            row["reason"] = "timestamp_not_advanced"
+            row["detail"] = (
+                f"modifiedAt {before_ts} -> {after_ts} after two spaced writes; the API "
+                "did not advance the timestamp. Stopped rather than retrying further."
+            )
+            stopped, stop_reason = True, "timestamp_not_advanced"
+            break
+        # Advanced past its own pre-write value but tied with the previous
+        # item: the item IS at the top; only the intra-batch order is unproven.
+        row["status"] = "touched"
+        row["order_verified"] = False
+        row["reason"] = "tie_unresolved"
+        last_after = after_ts
+
+    ledger = _finish()
+    if mapped_refusal is not None:
+        mapped_refusal["error"].setdefault("extra", {})["touch"] = ledger
+        return mapped_refusal
+    return ledger
+
+
 # @beacon[
 #   id=mcp-api@build-anchor-registry,
 #   role=ƒ build_anchor_registry(),
@@ -28347,9 +28810,10 @@ def build_anchor_registry() -> OperationRegistry:
             "A Dock doubles as an ad-hoc to-do list: dock.peek recent=N, "
             "recent_by='created' shows arrivals; recent_by='modified' (default) "
             "shows current attention -- what was worked on or touched most "
-            "recently (anchor.point.touch, coming, will bump chosen items into "
-            "that view without moving bullets). Names are shown in full, tags "
-            "included."
+            "recently. To choose that view, anchor.point.touch an ordered working set "
+            "(first handle = highest priority = newest afterwards; ~1 s per "
+            "item) and dock.peek recent=N brings it back in that order without "
+            "moving bullets. Names are shown in full, tags included."
         ),
         handle_grammar=(
             "dock_handle/node_handle/parent_handle = exact UUID | unique UUID prefix | "
@@ -28573,6 +29037,28 @@ def build_anchor_registry() -> OperationRegistry:
 
     async def _resolve(params: dict[str, Any]) -> Any:
         return await _anchor_point_resolve_impl(params["ap_id"])
+
+    async def _touch(params: dict[str, Any]) -> dict:
+        try:
+            ledger = await _anchor_point_touch_impl(
+                params["handles"],
+                allow_docks=params.get("allow_docks", False),
+                target_tab=params.get("target_tab"),
+            )
+        except _AnchorOperationError as exc:
+            return _error("point.touch", exc)
+        if isinstance(ledger, dict) and "error" in ledger and ledger.get("success") is False:
+            # Mid-batch typed coherence refusal: universal envelope, ledger
+            # under error.extra.touch (extract parity).
+            return ledger
+        ack = make_mutation_ack(
+            operation="anchor.point.touch",
+            result=ledger,
+            changed=bool(ledger.get("changed")),
+            warnings=ledger.get("warnings") or (),
+        )
+        ack["partial_success"] = bool(ledger.get("partial_success"))
+        return ack
 
     string_null = {"type": ["string", "null"]}
     handle = {
@@ -28828,6 +29314,66 @@ def build_anchor_registry() -> OperationRegistry:
             returns={"description":"Established AP-ID 0/1/N candidate result."},
             examples=({"call":{"verb":"point.resolve","params":{"ap_id":"[ap:K7M2QF]"}}},),
             related=("anchor.point.assign_id","anchor.point.remove_id"), handler=_resolve,
+        ),
+        OperationSpec(
+            family="anchor", verb="point.touch",
+            cache_backed=True,
+            summary=(
+                "Touch an ORDERED working set so it leads dock.peek recent_by='modified': "
+                "handles[0] = highest priority = newest modified afterwards. Content-preserving "
+                "(title, note, AP-ID, tags, children, position untouched); one governed write per "
+                "item (~1 s each). Per-item skips (unresolvable, mapped source/Markdown, Anchor "
+                "Dock unless allow_docks) continue; duplicates refuse the batch; an uncertain "
+                "write stops it. Complete ledger + summary.order_established."
+            ),
+            side_effects=("workflowy_mutation",), async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {
+                    "handles": {
+                        "type": "array", "minItems": 1, "items": {"type": "string"},
+                        "description": (
+                            "ORDERED list of node handles (exact UUID | unique UUID prefix | [ap:CORE]). "
+                            "FIRST = highest priority = will show FIRST in a newest-modified-first view; "
+                            "the batch touches last-to-first to establish exactly that order. No repeats "
+                            "(literal or same resolved node)."
+                        ),
+                    },
+                    "allow_docks": {
+                        "type": "boolean",
+                        "description": "Default false: an Anchor Dock root is skipped (touch its Points). True permits touching Docks themselves.",
+                    },
+                    "target_tab": string_null,
+                },
+                "required": ["handles"], "additionalProperties": False,
+            },
+            returns={"description": (
+                "Mutation ack {success, operation, changed, partial_success, warnings, detail}. "
+                "detail.results = one row per input handle IN INPUT ORDER: {handle, uuid, ap_id, name, "
+                "status: touched|skipped|failed|not_run, modified_before, modified_after (server epoch "
+                "seconds), reason, mechanism: layout_mode_echo|name_identity, retried, order_verified}. "
+                "detail.summary = {requested, touched, skipped, failed, not_run, order_established, "
+                "stopped, stop_reason, elapsed_seconds, writes}; detail.established_order = touched UUIDs "
+                "newest-first. success only when EVERY row is touched; partial_success on mixed outcomes; "
+                "changed when >= 1 touch committed. SKIP reasons (batch continues): unresolvable_handle, "
+                "not_in_cache, mapped_node_refused (Cartographer-mapped source/Markdown -- disk is truth), "
+                "anchor_dock_refused. Batch REFUSE (zero writes): duplicate_handles, malformed input. STOP "
+                "(remaining rows not_run, nothing re-sent): write_outcome_unknown, content_changed, "
+                "timestamp_not_advanced, coherence_barrier_active. Because touches run last-to-first, a "
+                "STOP leaves the HIGHER-priority handles not_run. Timestamps are whole seconds; a same-"
+                "second landing is re-touched once after a short wait; an unresolvable tie is reported "
+                "(order_verified=false, order_established=false), never claimed. Cost ~1-2 s per item "
+                "(governed write + 2 GETs); no cap -- keep batches to the working set. Not applied to "
+                "mapped material; sealed program evidence has NO structural marker today -- the caller "
+                "is responsible for not touching evidence whose modifiedAt other checks consume."
+            )},
+            examples=(
+                {"call": {"verb": "point.touch", "params": {"handles": ["[ap:K7M2QF]", "[ap:A1B2C3]", "0f3a9c1e"]}}},
+                {"call": {"verb": "point.touch", "params": {"handles": ["[ap:K7M2QF]"], "allow_docks": True}}},
+            ),
+            related=("anchor.dock.peek", "anchor.point.resolve", "node.edit"),
+            handler=_touch,
+            domain_error_codes=("duplicate_handles", "invalid_parameter_value"),
         ),
     )
     for spec in specs:

@@ -490,6 +490,13 @@
       "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
       "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
     },
+    "mcp:anchor.point.touch": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'anchor' (dispatch_operation)",
+      "first_side_effect": "one _node_edit_core(_touch=True) governed update per eligible handle, in reverse input order, after a live GET; no new direct cache or HTTP writer",
+      "recheck": "synchronous batch; per-write governor rechecks remain downstream; a mid-batch coherence refusal stops the batch and returns the universal envelope with the partial ledger under error.extra.touch"
+    },
     "mcp:slice_group.merge.persist": {
       "class": "refuse_under_hard_dirt",
       "gate": "_mcp_mutation_admission (dispatch_operation hook)",
