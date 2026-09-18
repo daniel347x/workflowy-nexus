@@ -497,6 +497,13 @@
       "first_side_effect": "one _node_edit_core(_touch=True) governed update per eligible handle, in reverse input order, after a live GET; no new direct cache or HTTP writer",
       "recheck": "synchronous batch; per-write governor rechecks remain downstream; a mid-batch coherence refusal stops the batch and returns the universal envelope with the partial ledger under error.extra.touch"
     },
+    "mcp:anchor.point.promote": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'anchor' (dispatch_operation)",
+      "first_side_effect": "per eligible item in input order: mode=move -> _node_move_impl(bottom) then ONE _node_edit_core(note=trail+old, _tag_transform) with the live node injected; mode=derivative -> AP-core reservations then ONE _node_etch_sync_impl subtree create (optionally complete_node per copied completed node); no new direct cache or HTTP writer",
+      "recheck": "synchronous batch; per-write governor rechecks and the AP-ID identity-proof gate remain downstream; a mid-batch coherence refusal stops the batch and returns the universal envelope with the partial ledger under error.extra.promote"
+    },
     "mcp:slice_group.merge.persist": {
       "class": "refuse_under_hard_dirt",
       "gate": "_mcp_mutation_admission (dispatch_operation hook)",

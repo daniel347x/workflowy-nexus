@@ -34,7 +34,7 @@ def _stub_identity_proof(monkeypatch):
     )
 
 
-def test_anchor_registry_routes_all_eleven_verbs_and_wraps_mutations(monkeypatch):
+def test_anchor_registry_routes_all_verbs_and_wraps_mutations(monkeypatch):
     calls = []
 
     async def dock_list(include_local=False, target_tab=None, **_kwargs):
@@ -109,7 +109,16 @@ def test_anchor_registry_routes_all_eleven_verbs_and_wraps_mutations(monkeypatch
     monkeypatch.setattr(server, "_anchor_point_assign_id_impl", assign)
     monkeypatch.setattr(server, "_anchor_point_remove_id_impl", remove_id)
     monkeypatch.setattr(server, "_anchor_point_resolve_impl", resolve)
+    async def promote_points(**kwargs):
+        calls.append(("promote_points", kwargs))
+        return {
+            "success": True, "changed": True, "partial_success": False,
+            "results": [], "summary": {"promoted": len(kwargs.get("items") or kwargs.get("handles") or [])},
+            "warnings": [],
+        }
+
     monkeypatch.setattr(server, "_anchor_point_touch_impl", touch)
+    monkeypatch.setattr(server, "_anchor_point_promote_impl", promote_points)
     registry = server.build_anchor_registry()
 
     assert asyncio.run(dispatch_operation(registry, "dock.list", {"include_local": True}))["success"]
@@ -132,12 +141,20 @@ def test_anchor_registry_routes_all_eleven_verbs_and_wraps_mutations(monkeypatch
     touched = asyncio.run(dispatch_operation(registry, "point.touch", {"handles": ["[ap:A]", "B"], "allow_docks": True}))
     assert touched["operation"] == "anchor.point.touch" and touched["changed"] is True
     assert touched["partial_success"] is False and touched["detail"]["summary"]["touched"] == 2
+    promoted = asyncio.run(dispatch_operation(registry, "point.promote", {
+        "items": [{"handle": "[ap:A]", "destination": "[ap:D]", "tags": ["t"]}],
+    }))
+    assert promoted["operation"] == "anchor.point.promote" and promoted["changed"] is True
+    assert promoted["partial_success"] is False and promoted["detail"]["summary"]["promoted"] == 1
 
     assert [row[0] for row in calls] == [
         "list", "create", "update", "promote", "demote", "peek",
         "render", "render", "capture", "assign", "remove_id", "resolve", "touch",
+        "promote_points",
     ]
     assert calls[12][1:] == (["[ap:A]", "B"], True, None)
+    assert calls[13][1]["items"] == [{"handle": "[ap:A]", "destination": "[ap:D]", "tags": ["t"]}]
+    assert calls[13][1]["include_completed"] is False and calls[13][1]["mode"] is None
     assert calls[1][3] == "P"
     # COORGU: legacy `since` reaches the impl as the canonical `recent`.
     assert calls[6][2]["recent"] == "last 2"
@@ -151,7 +168,7 @@ def test_anchor_registry_metadata_aliases_domain_codes_and_registration():
         "dock.list", "dock.create", "dock.update", "dock.promote",
         "dock.demote", "dock.peek", "dock.render", "point.capture",
         "point.extract", "point.assign_id", "point.remove_id", "point.resolve",
-        "point.touch",
+        "point.touch", "point.promote",
     ]
     assert registry.resolve("dock.create").param_aliases == {"parent_uuid": "parent_handle"}
     assert registry.resolve("dock.update").param_aliases == {"node_id": "dock_handle"}
@@ -162,6 +179,7 @@ def test_anchor_registry_metadata_aliases_domain_codes_and_registration():
     assert "ap_id_exists" in registry.resolve("point.assign_id").domain_error_codes
     assert "ap_id_collision" in registry.resolve("point.capture").domain_error_codes
     assert "duplicate_handles" in registry.resolve("point.touch").domain_error_codes
+    assert "promote_cycle_refused" in registry.resolve("point.promote").domain_error_codes
     for spec in registry.operations():
         for example in registry.describe_full(spec.verb)["examples"]:
             validate_params(spec, example["call"].get("params") or {})

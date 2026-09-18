@@ -25329,7 +25329,11 @@ def build_node_registry() -> OperationRegistry:
                             "anchor.point.remove_id to remove, or remove then assign "
                             "to replace). The node's existing trailing tags and "
                             "existing AP-ID are preserved automatically; repeating "
-                            "the identical existing AP-ID unchanged is allowed."
+                            "the identical existing AP-ID unchanged is allowed. Omit "
+                            "tags even though read surfaces (dock.peek, dock.list, "
+                            "GLIMPSE headings) now show them as part of the name: the "
+                            "read shows Workflowy's full name, the write takes the "
+                            "title only."
                         ),
                     },
                     "note": string_or_null,
@@ -28788,6 +28792,897 @@ async def _anchor_point_touch_impl(
     return ledger
 
 
+# ---------------------------------------------------------------------------
+# anchor.point.promote -- batch move-with-provenance (mode: move) and
+# promote-as-COPY with fresh AP-IDs (mode: derivative). Contract [ap:ZZEFM2].
+# ---------------------------------------------------------------------------
+
+# Orphaned Cartographer metadata on line 1 of a note (F12+4 residue whose
+# mapped ancestor is gone). The ancestor walk (_classify_node_map_state) is
+# the real test; this regex is belt-and-suspenders and becomes dead code once
+# the F12+4 cleanup lands.
+_PROMOTE_MAPPED_METADATA_RE = re.compile(r"^(AST_QUALNAME:|MD_PATH:|BEACON \()")
+_PROMOTE_MODES: tuple[str, ...] = ("move", "derivative")
+# Fixed prefixes on purpose: provenance stays grep-able (node.search /
+# lightning_rod.render_search for '↩ moved from' lists every promoted item;
+# '↩ derived from' distinguishes copies).
+_PROMOTE_MOVE_TRAIL_PREFIX = "↩ moved from"
+_PROMOTE_DERIVATIVE_TRAIL_PREFIX = "↩ derived from"
+_PROMOTE_MAPPED_REFUSAL_TEXT = (
+    "mapped source/Markdown node -- disk is truth; move it in the file and refresh."
+)
+
+
+def _promote_today() -> str:
+    """The trail-line date (UTC, YYYY-MM-DD). Module attribute so tests pin it."""
+    from datetime import timezone as _timezone
+
+    return datetime.now(_timezone.utc).date().isoformat()
+
+
+def _promote_normalize_tags(tags: Any, *, where: str) -> list[str]:
+    """Pure: normalize a tags argument to a de-duplicated '#tag' list.
+
+    Accepts a string, a list of strings, or None. Leading '#' is optional on
+    input; the output always carries it (the protected-name composer's tag
+    vocabulary). Raises :class:`_AnchorOperationError` on a malformed value.
+    """
+    if tags is None:
+        return []
+    if isinstance(tags, str):
+        tags = [tags]
+    if not isinstance(tags, list):
+        raise _AnchorOperationError(
+            "invalid_parameter_type", f"{where}: tags must be a string or a list of strings."
+        )
+    out: list[str] = []
+    for index, raw in enumerate(tags):
+        if not isinstance(raw, str) or not raw.strip():
+            raise _AnchorOperationError(
+                "invalid_parameter_type",
+                f"{where}: tags[{index}] must be a non-empty string; got {raw!r}.",
+            )
+        cleaned = raw.strip()
+        if any(ch.isspace() for ch in cleaned):
+            raise _AnchorOperationError(
+                "invalid_parameter_value",
+                f"{where}: tags[{index}] {raw!r} contains whitespace; pass one tag per item.",
+            )
+        tag = cleaned if cleaned.startswith("#") else f"#{cleaned}"
+        if tag == "#":
+            raise _AnchorOperationError(
+                "invalid_parameter_value", f"{where}: tags[{index}] is an empty tag."
+            )
+        if tag not in out:
+            out.append(tag)
+    return out
+
+
+def normalize_promote_items(
+    *,
+    items: Any = None,
+    handles: Any = None,
+    destination: Any = None,
+    tags: Any = None,
+    mode: Any = None,
+    children: Any = None,
+) -> list[dict[str, Any]]:
+    """Pure: normalize the two ``anchor.point.promote`` grammars to one item list.
+
+    Granular: ``items=[{handle, destination, tags?, mode?, children?}]``.
+    Shorthand: ``handles=[...]`` + ``destination`` (+ ``tags?``, ``mode?``,
+    ``children?`` applied to every handle). Exactly one grammar per call.
+    ``validate_params`` does not inspect nested item objects, so every shape
+    error is raised HERE (before any resolution or write) as an
+    :class:`_AnchorOperationError` with a kernel/declared code. Returns
+    ``[{handle, destination, tags: ['#x', ...], mode, children}]`` with
+    ``mode`` defaulted to ``'move'`` and ``children`` to ``True``.
+    """
+    if items is not None and handles is not None:
+        raise _AnchorOperationError(
+            "invalid_parameter_combination",
+            "Pass EITHER items=[{handle, destination, ...}] OR handles=[...] + destination, not both.",
+        )
+    if items is None and handles is None:
+        raise _AnchorOperationError(
+            "invalid_parameter_combination",
+            "point.promote requires items=[{handle, destination, tags?, mode?, children?}] "
+            "or the shorthand handles=[...] + destination (+ tags?, mode?, children?).",
+        )
+
+    def _mode(value: Any, where: str) -> str:
+        if value is None:
+            return "move"
+        if not isinstance(value, str) or value.strip().lower() not in _PROMOTE_MODES:
+            raise _AnchorOperationError(
+                "invalid_parameter_value",
+                f"{where}: mode must be one of {list(_PROMOTE_MODES)}; got {value!r}.",
+            )
+        return value.strip().lower()
+
+    def _children(value: Any, where: str) -> bool:
+        if value is None:
+            return True
+        if not isinstance(value, bool):
+            raise _AnchorOperationError(
+                "invalid_parameter_type", f"{where}: children must be a boolean."
+            )
+        return value
+
+    def _handle(value: Any, where: str) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise _AnchorOperationError(
+                "invalid_parameter_type",
+                f"{where}: handle must be a non-empty string (UUID / unique prefix / [ap:CORE]); got {value!r}.",
+            )
+        return value.strip()
+
+    def _destination(value: Any, where: str) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise _AnchorOperationError(
+                "invalid_parameter_type",
+                f"{where}: destination must be a non-empty string handle (a Dock or any safe node); got {value!r}.",
+            )
+        return value.strip()
+
+    normalized: list[dict[str, Any]] = []
+    if handles is not None:
+        if not isinstance(handles, list) or not handles:
+            raise _AnchorOperationError(
+                "invalid_parameter_value",
+                "handles must be a non-empty list of node handles.",
+            )
+        dest = _destination(destination, "shorthand")
+        shared_tags = _promote_normalize_tags(tags, where="shorthand")
+        shared_mode = _mode(mode, "shorthand")
+        shared_children = _children(children, "shorthand")
+        for index, raw in enumerate(handles):
+            normalized.append({
+                "handle": _handle(raw, f"handles[{index}]"),
+                "destination": dest,
+                "tags": list(shared_tags),
+                "mode": shared_mode,
+                "children": shared_children,
+            })
+        return normalized
+
+    # Granular grammar: the top-level shorthand fields must not leak in.
+    leaked = [
+        key for key, value in (
+            ("destination", destination), ("tags", tags), ("mode", mode), ("children", children)
+        ) if value is not None
+    ]
+    if leaked:
+        raise _AnchorOperationError(
+            "invalid_parameter_combination",
+            f"{leaked} belong to the shorthand grammar (handles=[...]); with items=[...] "
+            "put destination/tags/mode/children on each item.",
+        )
+    if not isinstance(items, list) or not items:
+        raise _AnchorOperationError(
+            "invalid_parameter_value",
+            "items must be a non-empty list of {handle, destination, tags?, mode?, children?} objects.",
+        )
+    allowed = {"handle", "destination", "tags", "mode", "children"}
+    for index, item in enumerate(items):
+        where = f"items[{index}]"
+        if not isinstance(item, dict):
+            raise _AnchorOperationError(
+                "invalid_parameter_type",
+                f"{where} must be an object {{handle, destination, tags?, mode?, children?}}; got {type(item).__name__}.",
+            )
+        unknown = sorted(set(item) - allowed)
+        if unknown:
+            raise _AnchorOperationError(
+                "invalid_parameter_value",
+                f"{where} has unknown key(s) {unknown}; allowed: {sorted(allowed)}.",
+            )
+        if "handle" not in item or "destination" not in item:
+            raise _AnchorOperationError(
+                "invalid_parameter_value", f"{where} requires both handle and destination."
+            )
+        normalized.append({
+            "handle": _handle(item.get("handle"), where),
+            "destination": _destination(item.get("destination"), where),
+            "tags": _promote_normalize_tags(item.get("tags"), where=where),
+            "mode": _mode(item.get("mode"), where),
+            "children": _children(item.get("children"), where),
+        })
+    return normalized
+
+
+def _promote_node_parent(node: Mapping[str, Any] | None) -> str | None:
+    if not isinstance(node, Mapping):
+        return None
+    parent = node.get("parent_id") if "parent_id" in node else node.get("parentId")
+    return str(parent) if parent else None
+
+
+def _promote_title(nodes_by_id: Mapping[str, Any], node_id: str | None) -> str:
+    """Pure: a node's tag-stripped semantic title from the pinned cache."""
+    from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
+
+    if node_id is None:
+        return "(root)"
+    node = nodes_by_id.get(node_id)
+    if not isinstance(node, Mapping):
+        return "(unknown)"
+    raw = str(node.get("name") or node.get("nm") or "")
+    base, _tags = split_name_and_tags(_semantic_name_for_tag_merge(raw))
+    parts = _split_leading_ap_handle(base)
+    title = f"{parts['decoration']}{parts['title']}".strip()
+    return title or "(untitled)"
+
+
+def nearest_anchor_dock_ancestor(
+    nodes_by_id: Mapping[str, Any],
+    node_id: str,
+    base_tags: "Iterable[str]",
+    local_postfixes: "Iterable[str]",
+) -> dict[str, Any]:
+    """Pure: the promote ORIGIN of ``node_id`` from the pinned cache.
+
+    Walks ``parent_id`` upward from the node's PARENT (the node's own
+    Dock-hood is irrelevant) and returns the first ancestor whose NAME tags
+    classify as an Anchor Dock (global OR local, via the ONE
+    :func:`classify_anchor_tags` authority). When no ancestor is a Dock the
+    immediate parent is the origin. Cycle-guarded and hop-capped like
+    :func:`_classify_node_map_state`. Returns
+    ``{"uuid", "title", "is_dock", "is_local"}``; ``uuid`` is None for a
+    root-level node (title ``'(root)'``).
+    """
+    from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
+
+    bases = list(base_tags or [])
+    postfixes = list(local_postfixes or [])
+    parent = _promote_node_parent(nodes_by_id.get(node_id))
+    cur = parent
+    visited: set[str] = set()
+    hops = 0
+    while cur and cur not in visited and hops < 512:
+        visited.add(cur)
+        node = nodes_by_id.get(cur)
+        if not isinstance(node, Mapping):
+            break
+        raw = str(node.get("name") or node.get("nm") or "")
+        _base, name_tags = split_name_and_tags(raw)
+        verdict = classify_anchor_tags(name_tags, bases, local_postfixes=postfixes)
+        if verdict.get("is_anchor"):
+            return {
+                "uuid": cur,
+                "title": _promote_title(nodes_by_id, cur),
+                "is_dock": True,
+                "is_local": bool(verdict.get("is_local")),
+            }
+        cur = _promote_node_parent(node)
+        hops += 1
+    return {
+        "uuid": parent,
+        "title": _promote_title(nodes_by_id, parent),
+        "is_dock": False,
+        "is_local": False,
+    }
+
+
+def _promote_origin_label(origin: Mapping[str, Any]) -> str:
+    """``title (uuid8)`` -- the inert, human-readable origin record."""
+    uuid = origin.get("uuid")
+    short = _short_handle_prefix(uuid) if uuid else "root"
+    return f"{origin.get('title') or '(untitled)'} ({short})"
+
+
+def _promote_trail_line(
+    origin: Mapping[str, Any], *, mode: str, date: str,
+    source_uuid: str | None = None, source_ap_id: str | None = None,
+) -> str:
+    """Pure: the one fixed-prefix provenance line for a move or a derivative."""
+    if mode == "derivative":
+        source = f"{source_ap_id} {_short_handle_prefix(source_uuid)}" if source_ap_id else _short_handle_prefix(source_uuid)
+        return (
+            f"{_PROMOTE_DERIVATIVE_TRAIL_PREFIX} {_promote_origin_label(origin)} · {date} · source {source}"
+        )
+    return f"{_PROMOTE_MOVE_TRAIL_PREFIX} {_promote_origin_label(origin)} · {date}"
+
+
+def _promote_prepend_trail(trail_line: str, old_note: str) -> str:
+    """Pure: trail line on top, one blank line, then the existing note (newest
+    on top; a node moved three times shows three lines). An empty note gets
+    the trail line alone -- no dangling blank lines."""
+    old = old_note or ""
+    return f"{trail_line}\n\n{old}" if old.strip() else trail_line
+
+
+def _promote_mapped_metadata_reason(note_wire: Any) -> str | None:
+    """Pure: the content check -- does the decoded note's first line carry
+    orphaned Cartographer metadata? Returns the offending prefix or None."""
+    from .note_lines import split_note_lines
+
+    lines = split_note_lines(_note_wire_to_semantic(str(note_wire or "")))
+    first = lines[0] if lines else ""
+    match = _PROMOTE_MAPPED_METADATA_RE.match(first)
+    return match.group(1) if match else None
+
+
+def _promote_is_within(nodes_by_id: Mapping[str, Any], node_id: str, ancestor_id: str) -> bool:
+    """Pure: is ``node_id`` equal to or beneath ``ancestor_id`` (cycle check)?"""
+    cur: str | None = node_id
+    visited: set[str] = set()
+    hops = 0
+    while cur and cur not in visited and hops < 512:
+        if cur == ancestor_id:
+            return True
+        visited.add(cur)
+        cur = _promote_node_parent(nodes_by_id.get(cur))
+        hops += 1
+    return False
+
+
+def _promote_enumerate_subtree(
+    nodes_by_id: Mapping[str, Any], root_id: str, *, children: bool, include_completed: bool,
+) -> list[dict[str, Any]]:
+    """Pure: the derivative copy's source node list in document order.
+
+    Uses :func:`build_dock_peek_index` (the ONE priority-ordered child
+    topology; raises on a cycle). ``children=False`` yields the root alone.
+    Completed descendants are skipped (with their subtrees) unless
+    ``include_completed``; the root is always included. Each entry is
+    ``{"uuid", "parent", "depth", "completed"}``.
+    """
+    from .dock_peek_metrics import build_dock_peek_index
+    from .f8_slice_policy import _node_is_completed
+
+    ordered, _metrics = build_dock_peek_index(nodes_by_id, root_id)
+    out: list[dict[str, Any]] = [{
+        "uuid": root_id, "parent": None, "depth": 0,
+        "completed": _node_is_completed(nodes_by_id.get(root_id) or {}),
+    }]
+    if not children:
+        return out
+    stack = [(child, root_id, 1) for child in reversed(ordered.get(root_id, ()))]
+    while stack:
+        node_id, parent, depth = stack.pop()
+        node = nodes_by_id.get(node_id)
+        if node is None:
+            continue
+        completed = _node_is_completed(node)
+        if completed and not include_completed:
+            continue
+        out.append({"uuid": node_id, "parent": parent, "depth": depth, "completed": completed})
+        stack.extend((child, node_id, depth + 1) for child in reversed(ordered.get(node_id, ())))
+    return out
+
+
+def _promote_layout_mode(node: Mapping[str, Any]) -> str | None:
+    data = node.get("data")
+    mode = data.get("layoutMode") if isinstance(data, Mapping) else None
+    return mode if isinstance(mode, str) and mode in _TOUCH_ECHO_LAYOUT_MODES else None
+
+
+# @beacon[
+#   id=mcp-api@anchor-point-promote,
+#   role=⚡ _anchor_point_promote_impl(items, handles, destination, tags, mode, children, include_completed, target_tab),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,nexus--capture-curation,
+#   kind=ast,
+#   comment=anchor.point.promote: the curation pass made atomic -- batch move-with-provenance (mode: move, default) and promote-as-COPY (mode: derivative). Two grammars (items=[{handle, destination, tags?, mode?, children?}] | handles=[...] + destination + tags? + mode? + children?) normalized by the pure normalize_promote_items before any I/O. Per item: resolve handle + destination through the generic resolver against ONE pinned cache map; origin = nearest ancestor Anchor Dock (global or local; else the immediate parent) via nearest_anchor_dock_ancestor; STRUCTURAL mapped-node refusal on source AND destination (_classify_node_map_state != 'unmapped' -- stricter than capture's guard, Markdown included) plus the first-line ^(AST_QUALNAME:|MD_PATH:|BEACON \() content check. Batch grammar modelled on beacon.tags.ensure: per-item SKIP (unresolvable, not in cache, mapped) continues; batch REFUSE with zero writes (malformed, duplicate handles literal or same resolved UUID, destination inside the source's own subtree); STOP on any ambiguous post-send outcome (remaining rows not_run, nothing re-sent). MOVE = _node_move_impl(src, dest, 'bottom') + ONE _node_edit_core(note=trail+old, _tag_transform=add, _current_node=live) = 2 governed writes; the trail line '↩ moved from <origin> (<uuid8>) · <date>' is plain text, newest on top. DERIVATIVE = ONE subtree ETCH (_node_etch_sync_impl) built from the pinned cache with a fresh AP core reserved for the root and every AP-bearing descendant BEFORE the create (zero transient duplicate AP-IDs), decoded wire text, the '↩ derived from … · source [ap:X] <uuid8>' line baked into the root note and the tags into the root name; completed descendants skipped unless include_completed (then re-completed after the create via list_nodes + complete_node); children:false copies the root alone; the source is never written. Ledger in input order + summary; success only when every row landed; partial_success on mixed outcomes.
+# ]
+async def _anchor_point_promote_impl(
+    *,
+    items: Any = None,
+    handles: Any = None,
+    destination: Any = None,
+    tags: Any = None,
+    mode: Any = None,
+    children: Any = None,
+    include_completed: bool = False,
+    target_tab: str | None = None,
+) -> dict[str, Any]:
+    """Promote (move-with-provenance) or derive (copy with fresh AP-IDs) a batch.
+
+    Returns the complete ledger (one row per input item, input order) or, for
+    a mid-batch typed coherence refusal, the universal error envelope with
+    the partial ledger under ``error.extra.promote``. Batch-level input
+    refusals raise :class:`_AnchorOperationError` (zero writes).
+    """
+    import time as _time
+
+    from .coherence.errors import CoherenceBarrierActiveError
+    from .models.requests import NodeListRequest
+
+    # ---- Input validation (batch REFUSE: zero writes) -----------------------
+    if not isinstance(include_completed, bool):
+        raise _AnchorOperationError(
+            "invalid_parameter_type", "include_completed must be a boolean."
+        )
+    normalized = normalize_promote_items(
+        items=items, handles=handles, destination=destination, tags=tags,
+        mode=mode, children=children,
+    )
+    seen_literal: dict[str, int] = {}
+    literal_duplicates: list[str] = []
+    for item in normalized:
+        key = item["handle"].lower()
+        seen_literal[key] = seen_literal.get(key, 0) + 1
+        if seen_literal[key] == 2:
+            literal_duplicates.append(item["handle"])
+    if literal_duplicates:
+        raise _AnchorOperationError(
+            "duplicate_handles",
+            "handles must not repeat within one call (a node is promoted once). "
+            f"Duplicated: {literal_duplicates}. No write was made.",
+            extra={"duplicates": literal_duplicates},
+        )
+
+    # ---- Ledger scaffolding (one row per item, INPUT order) -----------------
+    rows: list[dict[str, Any]] = [
+        {
+            "handle": item["handle"],
+            "uuid": None,
+            "ap_id": None,
+            "mode": item["mode"],
+            "from": None,
+            "to": None,
+            "trail_line": None,
+            "tags_applied": [],
+            "status": "not_run",
+            "reason": None,
+        }
+        for item in normalized
+    ]
+    warnings: list[str] = []
+    today = _promote_today()
+
+    # ---- Preflight A: resolve handle + destination against ONE pinned map ---
+    nodes_by_id = _anchor_cache_by_id()
+    uuid_owner: dict[str, int] = {}
+    for index, (row, item) in enumerate(zip(rows, normalized)):
+        try:
+            resolved = await _resolve_generic_node_handle(
+                item["handle"], label=f"anchor.point.promote (items[{index}].handle)"
+            )
+        except RuntimeError as exc:
+            row["status"] = "skipped"
+            row["reason"] = "unresolvable_handle"
+            row["detail"] = str(exc)
+            continue
+        row["uuid"] = str(resolved)
+        if row["uuid"] in uuid_owner:
+            first = uuid_owner[row["uuid"]]
+            raise _AnchorOperationError(
+                "duplicate_handles",
+                f"items[{first}] ({rows[first]['handle']!r}) and items[{index}] "
+                f"({row['handle']!r}) resolve to the same node {row['uuid']}; a node is "
+                "promoted once per call. No write was made.",
+                extra={"uuid": row["uuid"], "handles": [rows[first]["handle"], row["handle"]]},
+            )
+        uuid_owner[row["uuid"]] = index
+        try:
+            dest_uuid = await _resolve_generic_node_handle(
+                item["destination"], label=f"anchor.point.promote (items[{index}].destination)"
+            )
+        except RuntimeError as exc:
+            row["status"] = "skipped"
+            row["reason"] = "unresolvable_destination"
+            row["detail"] = str(exc)
+            continue
+        item["dest_uuid"] = str(dest_uuid)
+
+    # ---- Preflight B: cache presence, mapped-node refusals, cycle check -----
+    for index, (row, item) in enumerate(zip(rows, normalized)):
+        if row["status"] != "not_run" or row["uuid"] is None:
+            continue
+        src = row["uuid"]
+        dest = item["dest_uuid"]
+        cached = nodes_by_id.get(src)
+        dest_cached = nodes_by_id.get(dest)
+        if cached is None or dest_cached is None:
+            row["status"] = "skipped"
+            row["reason"] = "not_in_cache"
+            missing = "source" if cached is None else "destination"
+            row["detail"] = (
+                f"the {missing} node is absent from the local /nodes-export snapshot, so its "
+                "map state cannot be classified; system.cache.refresh once and retry."
+            )
+            continue
+        cached_name = str(cached.get("name") or cached.get("nm") or "")
+        core = _anchor_leading_ap_core(cached_name)
+        row["ap_id"] = f"[ap:{core}]" if core else None
+        row["to"] = {"uuid": dest, "title": _promote_title(nodes_by_id, dest)}
+        # Structural check, both directions (the real test).
+        for label, node_id in (("source", src), ("destination", dest)):
+            verdict = _classify_node_map_state(node_id, nodes_by_id)
+            if verdict.get("state") != "unmapped":
+                row["status"] = "skipped"
+                row["reason"] = "mapped_node_refused"
+                row["detail"] = (
+                    f"{label} is Cartographer-mapped material (state={verdict.get('state')}, "
+                    f"path={verdict.get('path_value')!r}): {_PROMOTE_MAPPED_REFUSAL_TEXT}"
+                )
+                break
+        if row["status"] == "skipped":
+            continue
+        # Content check, both directions (belt and suspenders for orphaned metadata).
+        for label, node in (("source", cached), ("destination", dest_cached)):
+            prefix = _promote_mapped_metadata_reason(node.get("note") or node.get("no"))
+            if prefix:
+                row["status"] = "skipped"
+                row["reason"] = "mapped_node_refused"
+                row["detail"] = (
+                    f"{label} note begins with orphaned Cartographer metadata ({prefix!r}): "
+                    f"{_PROMOTE_MAPPED_REFUSAL_TEXT}"
+                )
+                break
+        if row["status"] == "skipped":
+            continue
+        # Cycle: the destination is the source itself or inside its subtree.
+        if _promote_is_within(nodes_by_id, dest, src):
+            raise _AnchorOperationError(
+                "promote_cycle_refused",
+                f"items[{index}]: destination {dest} is the source node {src} or lies inside "
+                "its own subtree; moving or copying there would nest the node under itself. "
+                "No write was made.",
+                extra={"handle": row["handle"], "uuid": src, "destination": dest},
+            )
+        row["status"] = "eligible"
+
+    # ---- Origin: ONE Dock-vocabulary read per batch (only if anything runs) --
+    if any(row["status"] == "eligible" for row in rows):
+        base_tags, local_postfixes = await _read_anchor_dock_vocabulary(target_tab)
+        for row in rows:
+            if row["status"] != "eligible":
+                continue
+            origin = nearest_anchor_dock_ancestor(nodes_by_id, row["uuid"], base_tags, local_postfixes)
+            row["from"] = origin
+            row["trail_line"] = _promote_trail_line(
+                origin, mode=row["mode"], date=today,
+                source_uuid=row["uuid"], source_ap_id=row["ap_id"],
+            )
+
+    # ---- Execution (input order; per-item mode) ------------------------------
+    started = _time.monotonic()
+    stopped = False
+    stop_reason: str | None = None
+    mapped_refusal: dict[str, Any] | None = None
+    client = get_client()
+
+    def _finish() -> dict[str, Any]:
+        for row in rows:
+            if row["status"] == "eligible":
+                row["status"] = "not_run"
+                row["reason"] = row.get("reason") or "batch_stopped"
+        promoted = [r for r in rows if r["status"] == "promoted"]
+        counts = {
+            "requested": len(rows),
+            "promoted": len(promoted),
+            "moved": sum(1 for r in promoted if r["mode"] == "move"),
+            "copied": sum(1 for r in promoted if r["mode"] == "derivative"),
+            "skipped": sum(1 for r in rows if r["status"] == "skipped"),
+            "failed": sum(1 for r in rows if r["status"] == "failed"),
+            "not_run": sum(1 for r in rows if r["status"] == "not_run"),
+        }
+        changed = bool(promoted) or any(
+            r["status"] == "failed"
+            and (r.get("moved") or int((r.get("copy") or {}).get("nodes_created") or 0) > 0)
+            for r in rows
+        )
+        success = counts["promoted"] == counts["requested"] and counts["requested"] > 0
+        any_fail = counts["skipped"] + counts["failed"] + counts["not_run"] > 0
+        if stopped:
+            warnings.append(
+                f"Batch STOPPED ({stop_reason}); rows marked not_run were never written. "
+                "Read live state (node.read / dock.peek) before re-running; retry only "
+                "skipped/not_run rows after addressing their reasons."
+            )
+        return {
+            "success": success,
+            "operation": "anchor.point.promote",
+            "changed": changed,
+            "partial_success": bool(promoted) and any_fail and success is False,
+            "results": rows,
+            "summary": {
+                **counts,
+                "stopped": stopped,
+                "stop_reason": stop_reason,
+                "elapsed_seconds": round(_time.monotonic() - started, 3),
+                "writes": sum(int(r.get("writes") or 0) for r in rows),
+            },
+            "warnings": warnings,
+        }
+
+    def _add_tags_transform(want: list[str]):
+        def _transform(current: list[str]) -> list[str]:
+            return list(current) + [tag for tag in want if tag not in current]
+        return _transform
+
+    async def _run_move(row: dict[str, Any], item: dict[str, Any]) -> None:
+        nonlocal stopped, stop_reason, mapped_refusal
+        src, dest = row["uuid"], item["dest_uuid"]
+        row["moved"] = False
+        row["trail_written"] = False
+        try:
+            row["writes"] = int(row.get("writes") or 0) + 1
+            ok = await _node_move_impl(src, dest, position="bottom")
+        except CoherenceBarrierActiveError as exc:
+            row["status"], row["reason"], row["detail"] = "failed", "coherence_barrier_active", str(exc)
+            stopped, stop_reason = True, "coherence_barrier_active"
+            mapped_refusal = _mcp_exception_mapper(ANCHOR_REGISTRY.resolve("point.promote"), exc)
+            return
+        except Exception as exc:  # noqa: BLE001 -- outcome UNKNOWN: never re-send
+            row["status"], row["reason"] = "failed", "write_outcome_unknown"
+            row["detail"] = (
+                f"move: {type(exc).__name__}: {exc}. The move may or may not have committed; "
+                "the batch stopped and nothing was re-sent."
+            )
+            stopped, stop_reason = True, "write_outcome_unknown"
+            return
+        if not ok:
+            row["status"], row["reason"] = "failed", "move_rejected"
+            row["detail"] = "the move endpoint did not return status ok; the node was not moved."
+            return
+        row["moved"] = True
+        # Live GET: the authoritative post-move snapshot (note bytes + name for
+        # the protected-name composer); injected so the trail write costs ONE
+        # governed POST.
+        try:
+            live = await _node_read_impl(src, as_raw_node=False)
+        except Exception as exc:  # noqa: BLE001 -- no write attempted; not ambiguous
+            row["status"], row["reason"] = "failed", "trail_read_failed"
+            row["detail"] = (
+                f"moved, but the live read before the trail write failed ({type(exc).__name__}: "
+                f"{exc}); the trail line was NOT written. Re-running this item writes it."
+            )
+            return
+        old_note = _note_wire_to_semantic(getattr(live, "note", None) or "")
+        new_note = _promote_prepend_trail(row["trail_line"], old_note)
+        want = list(item["tags"])
+        try:
+            row["writes"] = int(row.get("writes") or 0) + 1
+            await _node_edit_core(
+                src, note=new_note,
+                _tag_transform=_add_tags_transform(want) if want else None,
+                _current_node=live,
+            )
+        except CoherenceBarrierActiveError as exc:
+            row["status"], row["reason"], row["detail"] = "failed", "coherence_barrier_active", str(exc)
+            stopped, stop_reason = True, "coherence_barrier_active"
+            mapped_refusal = _mcp_exception_mapper(ANCHOR_REGISTRY.resolve("point.promote"), exc)
+            return
+        except Exception as exc:  # noqa: BLE001 -- outcome UNKNOWN: never re-send
+            row["status"], row["reason"] = "failed", "write_outcome_unknown"
+            row["detail"] = (
+                f"moved; trail/tags write: {type(exc).__name__}: {exc}. The note update may or "
+                "may not have committed; the batch stopped and nothing was re-sent."
+            )
+            stopped, stop_reason = True, "write_outcome_unknown"
+            return
+        row["trail_written"] = True
+        row["tags_applied"] = want
+        row["status"], row["reason"] = "promoted", None
+
+    async def _recomplete_copies(
+        row: dict[str, Any], copy_root: str, plan: list[dict[str, Any]],
+    ) -> None:
+        """include_completed: re-complete copied nodes whose SOURCE was completed.
+
+        ETCH cannot create completed nodes and returns only root ids, so the
+        copies are located by ONE live list_nodes read per copied parent that
+        has children, matched by document order (ETCH appends in order). A
+        count mismatch skips that parent with a warning -- never a guess."""
+        wanted = [entry for entry in plan if entry["completed"]]
+        if not wanted:
+            return
+        source_to_copy: dict[str, str] = {plan[0]["uuid"]: copy_root}
+        # Children of each source node, in plan order.
+        children_of: dict[str, list[str]] = {}
+        for entry in plan[1:]:
+            children_of.setdefault(entry["parent"], []).append(entry["uuid"])
+        queue = [plan[0]["uuid"]]
+        located_failures: list[str] = []
+        while queue:
+            source_parent = queue.pop(0)
+            kids = children_of.get(source_parent)
+            if not kids:
+                continue
+            copy_parent = source_to_copy.get(source_parent)
+            if copy_parent is None:
+                located_failures.extend(kids)
+                continue
+            try:
+                listed, _total = await client.list_nodes(NodeListRequest(parentId=copy_parent))
+            except Exception as exc:  # noqa: BLE001 -- read failure; nothing written
+                warnings.append(
+                    f"{row['handle']}: could not list the copy's children under {copy_parent} "
+                    f"({type(exc).__name__}); completion state not reproduced beneath it."
+                )
+                located_failures.extend(kids)
+                continue
+            listed = sorted(
+                listed, key=lambda n: (0, float(n.priority)) if isinstance(n.priority, (int, float)) else (1, 0.0)
+            )
+            if len(listed) != len(kids):
+                warnings.append(
+                    f"{row['handle']}: copy parent {copy_parent} lists {len(listed)} children, "
+                    f"expected {len(kids)}; completion state not reproduced beneath it."
+                )
+                located_failures.extend(kids)
+                continue
+            for source_child, copy_child in zip(kids, listed):
+                source_to_copy[source_child] = str(copy_child.id)
+                queue.append(source_child)
+        recompleted = 0
+        for entry in wanted:
+            copy_uuid = source_to_copy.get(entry["uuid"])
+            if copy_uuid is None:
+                continue
+            # The copy is absent from the PINNED snapshot (created after the
+            # pin), so the handle resolver cannot see it: complete through the
+            # client's own governed funnel with the exact UUID ETCH/list_nodes
+            # returned (the same authority _node_set_completion_impl calls).
+            row["writes"] = int(row.get("writes") or 0) + 1
+            if _rate_limiter:
+                await _rate_limiter.acquire()
+            try:
+                await client.complete_node(copy_uuid)
+                if _rate_limiter:
+                    _rate_limiter.on_success()
+            except Exception as exc:
+                if _rate_limiter and exc.__class__.__name__ == "RateLimitError":
+                    _rate_limiter.on_rate_limit(getattr(exc, "retry_after", None))
+                raise
+            recompleted += 1
+        row["copy"]["completion"] = {
+            "requested": len(wanted), "recompleted": recompleted,
+            "unlocated": len(wanted) - recompleted,
+        }
+        if recompleted < len(wanted):
+            warnings.append(
+                f"{row['handle']}: {len(wanted) - recompleted} completed source node(s) could not be "
+                "located in the copy and remain un-completed there."
+            )
+
+    async def _run_derivative(row: dict[str, Any], item: dict[str, Any]) -> None:
+        nonlocal stopped, stop_reason, mapped_refusal
+        src, dest = row["uuid"], item["dest_uuid"]
+        try:
+            plan = _promote_enumerate_subtree(
+                nodes_by_id, src, children=item["children"], include_completed=include_completed
+            )
+        except ValueError as exc:
+            row["status"], row["reason"], row["detail"] = "failed", "subtree_enumeration_failed", str(exc)
+            return
+        # Reserve a fresh core for the root and for EVERY AP-bearing descendant
+        # BEFORE the create, so the payload never carries an old core.
+        reserved: dict[str, str] = {}
+        committed = False
+        try:
+            for entry in plan:
+                node = nodes_by_id[entry["uuid"]]
+                raw_name = str(node.get("name") or node.get("nm") or "")
+                if entry["depth"] == 0 or _anchor_leading_ap_core(raw_name):
+                    reserved[entry["uuid"]] = await _anchor_reserve_ap_core("auto", nodes_by_id=nodes_by_id)
+        except _AnchorOperationError as exc:
+            for core in reserved.values():
+                await _anchor_finish_ap_reservation(core, committed=False)
+            row["status"], row["reason"], row["detail"] = "failed", exc.code, exc.message
+            return
+        except Exception:
+            for core in reserved.values():
+                await _anchor_finish_ap_reservation(core, committed=False)
+            raise
+        try:
+            # Build the ETCH forest from DECODED cache text (ETCH encodes once).
+            forest_index: dict[str, dict[str, Any]] = {}
+            want = list(item["tags"])
+            for entry in plan:
+                node = nodes_by_id[entry["uuid"]]
+                semantic = _semantic_name_for_tag_merge(str(node.get("name") or node.get("nm") or ""))
+                parts = _split_leading_ap_handle(semantic)
+                new_core = reserved.get(entry["uuid"])
+                if new_core:
+                    name = f"{parts['decoration']}[ap:{new_core}] {parts['title']}".strip()
+                else:
+                    name = semantic
+                note = _note_wire_to_semantic(str(node.get("note") or node.get("no") or ""))
+                if entry["depth"] == 0:
+                    note = _promote_prepend_trail(row["trail_line"], note)
+                    if want:
+                        name = _compose_protected_name(
+                            current_semantic_name=name, tag_transform=_add_tags_transform(want)
+                        )["name"]
+                payload: dict[str, Any] = {"name": name, "children": []}
+                if note:
+                    payload["note"] = note
+                layout = _promote_layout_mode(node)
+                if layout:
+                    payload["layout_mode"] = layout
+                forest_index[entry["uuid"]] = payload
+                if entry["parent"] is not None:
+                    forest_index[entry["parent"]]["children"].append(payload)
+            for payload in forest_index.values():
+                if not payload["children"]:
+                    payload.pop("children")
+            root_payload = forest_index[src]
+            row["copy"] = {
+                "uuid": None, "ap_id": f"[ap:{reserved[src]}]", "expected_nodes": len(plan),
+                "nodes_created": 0, "children_copied": item["children"],
+                "completed_skipped": None if include_completed else 0,
+            }
+            if not include_completed:
+                from .dock_peek_metrics import build_dock_peek_index
+
+                ordered, _m = build_dock_peek_index(nodes_by_id, src)
+                copied = {entry["uuid"] for entry in plan}
+                row["copy"]["completed_skipped"] = sum(
+                    1 for parent in copied for child in ordered.get(parent, ()) if child not in copied
+                ) if item["children"] else 0
+            try:
+                row["writes"] = int(row.get("writes") or 0) + len(plan)
+                result = await _node_etch_sync_impl(dest, nodes=[root_payload])
+            except CoherenceBarrierActiveError as exc:
+                row["status"], row["reason"], row["detail"] = "failed", "coherence_barrier_active", str(exc)
+                stopped, stop_reason = True, "coherence_barrier_active"
+                mapped_refusal = _mcp_exception_mapper(ANCHOR_REGISTRY.resolve("point.promote"), exc)
+                return
+            except Exception as exc:  # noqa: BLE001 -- outcome UNKNOWN: never re-send
+                row["status"], row["reason"] = "failed", "write_outcome_unknown"
+                row["detail"] = (
+                    f"copy: {type(exc).__name__}: {exc}. Some nodes may have been created under the "
+                    "destination; inspect it (dock.peek) before retrying. The batch stopped."
+                )
+                stopped, stop_reason = True, "write_outcome_unknown"
+                return
+            created = int((result or {}).get("nodes_created") or 0) if isinstance(result, dict) else 0
+            root_ids = list((result or {}).get("root_node_ids") or []) if isinstance(result, dict) else []
+            errors = list((result or {}).get("errors") or []) if isinstance(result, dict) else ["no result"]
+            row["copy"]["nodes_created"] = created
+            row["copy"]["uuid"] = root_ids[0] if root_ids else None
+            committed = created > 0
+            if errors or not (isinstance(result, dict) and result.get("success")) or created != len(plan) or len(root_ids) != 1:
+                row["status"], row["reason"] = "failed", "copy_incomplete"
+                row["detail"] = (
+                    f"ETCH created {created} of {len(plan)} node(s) (root {row['copy']['uuid']}); "
+                    f"errors: {errors}. The source is untouched; inspect the destination and "
+                    "clean up the partial copy before retrying."
+                )
+                return
+            row["tags_applied"] = want
+            if include_completed:
+                try:
+                    await _recomplete_copies(row, root_ids[0], plan)
+                except CoherenceBarrierActiveError as exc:
+                    row["status"], row["reason"], row["detail"] = "failed", "coherence_barrier_active", str(exc)
+                    stopped, stop_reason = True, "coherence_barrier_active"
+                    mapped_refusal = _mcp_exception_mapper(ANCHOR_REGISTRY.resolve("point.promote"), exc)
+                    return
+                except Exception as exc:  # noqa: BLE001 -- a completion write's outcome is unknown
+                    row["status"], row["reason"] = "failed", "write_outcome_unknown"
+                    row["detail"] = (
+                        f"copy created ({row['copy']['uuid']}); re-completing copied nodes: "
+                        f"{type(exc).__name__}: {exc}. The batch stopped and nothing was re-sent."
+                    )
+                    stopped, stop_reason = True, "write_outcome_unknown"
+                    return
+            row["status"], row["reason"] = "promoted", None
+        finally:
+            for core in reserved.values():
+                await _anchor_finish_ap_reservation(core, committed=committed)
+
+    for row, item in zip(rows, normalized):
+        if stopped:
+            break
+        if row["status"] != "eligible":
+            continue
+        if row["mode"] == "derivative":
+            await _run_derivative(row, item)
+        else:
+            await _run_move(row, item)
+
+    ledger = _finish()
+    if mapped_refusal is not None:
+        mapped_refusal["error"].setdefault("extra", {})["promote"] = ledger
+        return mapped_refusal
+    return ledger
+
+
 # @beacon[
 #   id=mcp-api@build-anchor-registry,
 #   role=ƒ build_anchor_registry(),
@@ -28813,7 +29708,14 @@ def build_anchor_registry() -> OperationRegistry:
             "recently. To choose that view, anchor.point.touch an ordered working set "
             "(first handle = highest priority = newest afterwards; ~1 s per "
             "item) and dock.peek recent=N brings it back in that order without "
-            "moving bullets. Names are shown in full, tags included."
+            "moving bullets. Names are shown in full, tags included. Curation pass: "
+            "capture everything into a session Dock, then anchor.point.promote the "
+            "durable items into their topic Docks in one batch -- each moved node "
+            "gains a grep-able '↩ moved from <origin> (<uuid8>) · <date>' trail line "
+            "(node.search for it lists every promoted item); mode='derivative' "
+            "leaves the source untouched and lands a COPY with fresh AP-IDs ('↩ "
+            "derived from …') -- the way to lift reusable knowledge out of sealed "
+            "records. Bad items are skipped, good items always land."
         ),
         handle_grammar=(
             "dock_handle/node_handle/parent_handle = exact UUID | unique UUID prefix | "
@@ -29053,6 +29955,33 @@ def build_anchor_registry() -> OperationRegistry:
             return ledger
         ack = make_mutation_ack(
             operation="anchor.point.touch",
+            result=ledger,
+            changed=bool(ledger.get("changed")),
+            warnings=ledger.get("warnings") or (),
+        )
+        ack["partial_success"] = bool(ledger.get("partial_success"))
+        return ack
+
+    async def _promote_points(params: dict[str, Any]) -> dict:
+        try:
+            ledger = await _anchor_point_promote_impl(
+                items=params.get("items"),
+                handles=params.get("handles"),
+                destination=params.get("destination"),
+                tags=params.get("tags"),
+                mode=params.get("mode"),
+                children=params.get("children"),
+                include_completed=params.get("include_completed", False),
+                target_tab=params.get("target_tab"),
+            )
+        except _AnchorOperationError as exc:
+            return _error("point.promote", exc)
+        if isinstance(ledger, dict) and "error" in ledger and ledger.get("success") is False:
+            # Mid-batch typed coherence refusal: universal envelope, ledger
+            # under error.extra.promote (touch/extract parity).
+            return ledger
+        ack = make_mutation_ack(
+            operation="anchor.point.promote",
             result=ledger,
             changed=bool(ledger.get("changed")),
             warnings=ledger.get("warnings") or (),
@@ -29374,6 +30303,95 @@ def build_anchor_registry() -> OperationRegistry:
             related=("anchor.dock.peek", "anchor.point.resolve", "node.edit"),
             handler=_touch,
             domain_error_codes=("duplicate_handles", "invalid_parameter_value"),
+        ),
+        OperationSpec(
+            family="anchor", verb="point.promote",
+            cache_backed=True,
+            summary=(
+                "Batch move-with-provenance for the curation pass (session Dock -> topic Docks): "
+                "items=[{handle, destination, tags?, mode?, children?}] or handles=[...] + destination. "
+                "mode='move' (default) moves the node to the destination bottom and prepends the inert "
+                "'↩ moved from <origin> (<uuid8>) · <date>' trail line; mode='derivative' leaves the "
+                "source untouched and lands a COPY (subtree by default) with fresh AP-IDs and a "
+                "'↩ derived from …' line. AP-ID/title/emoji/existing tags untouched; refuses "
+                "Cartographer-mapped source/Markdown nodes (disk is truth). Bad items are skipped, "
+                "good items always land; duplicates and cycles refuse the batch; an uncertain write "
+                "stops it. Complete ledger + summary."
+            ),
+            side_effects=("workflowy_mutation",), async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {
+                    "items": {
+                        "type": "array", "minItems": 1,
+                        "description": (
+                            "Granular grammar: one object per item {handle, destination, tags?, mode?: "
+                            "'move'|'derivative', children?: bool}; items may have different destinations, "
+                            "tags and modes. Cannot mix with handles/destination/tags/mode/children."
+                        ),
+                        "items": {"type": "object", "properties": {
+                            "handle": {**handle, "description": "SOURCE node: exact UUID | unique UUID prefix | [ap:CORE]."},
+                            "destination": {**handle, "description": "New parent: a Dock or any safe unmapped node; lands at the bottom."},
+                            "tags": tags,
+                            "mode": {"type": ["string", "null"], "enum": ["move", "derivative", None]},
+                            "children": {"type": ["boolean", "null"], "description": "derivative only: copy the subtree (default true) or the root alone (false)."},
+                        }, "required": ["handle", "destination"], "additionalProperties": False},
+                    },
+                    "handles": {
+                        "type": "array", "minItems": 1, "items": {"type": "string"},
+                        "description": "Shorthand grammar: these SOURCE handles all go to destination with the same tags/mode/children. No repeats (literal or same resolved node).",
+                    },
+                    "destination": {**string_null, "description": "Shorthand: the one destination handle (Dock or any safe unmapped node)."},
+                    "tags": {**tags, "description": "Applied to the trailing-tag region of each landed item (plain, exactly as given, '#' optional); existing tags preserved."},
+                    "mode": {"type": ["string", "null"], "enum": ["move", "derivative", None], "description": "move (default): relocate + trail line. derivative: source byte-untouched; a COPY with fresh AP-IDs on the root and every AP-bearing descendant, '↩ derived from <origin> (<uuid8>) · <date> · source [ap:X] <uuid8>' baked into the copy's note."},
+                    "children": {"type": ["boolean", "null"], "description": "Shorthand, derivative only: copy the subtree (default true) or the root alone."},
+                    "include_completed": {"type": "boolean", "description": "derivative only, default false: completed descendants are skipped; true copies them and re-completes the copies after the create (extra governed writes)."},
+                    "target_tab": string_null,
+                },
+                "additionalProperties": False,
+            },
+            returns={"description": (
+                "Mutation ack {success, operation, changed, partial_success, warnings, detail}. "
+                "detail.results = one row per input item IN INPUT ORDER: {handle, uuid, ap_id, mode, "
+                "from: {uuid, title, is_dock, is_local} (origin = nearest ancestor Anchor Dock, else the "
+                "immediate parent), to: {uuid, title}, trail_line, tags_applied, status: "
+                "promoted|skipped|failed|not_run, reason, detail?, moved?/trail_written? (move), "
+                "copy?: {uuid, ap_id, expected_nodes, nodes_created, children_copied, completed_skipped, "
+                "completion?} (derivative)}. detail.summary = {requested, promoted, moved, copied, skipped, "
+                "failed, not_run, stopped, stop_reason, elapsed_seconds, writes}. success only when EVERY "
+                "row is promoted; partial_success on mixed outcomes; changed when any write committed. "
+                "SKIP reasons (batch continues): unresolvable_handle, unresolvable_destination, not_in_cache, "
+                "mapped_node_refused (source OR destination is Cartographer-mapped source/Markdown, or its "
+                "note begins with orphaned AST_QUALNAME:/MD_PATH:/BEACON ( metadata -- disk is truth; move "
+                "it in the file and refresh). Batch REFUSE (zero writes): malformed input, duplicate_handles "
+                "(literal or same resolved node), promote_cycle_refused (destination is the source or inside "
+                "its subtree). Per-item FAILED (batch continues): move_rejected, trail_read_failed (moved, "
+                "trail not written -- re-run the item), copy_incomplete (partial forest; source untouched; "
+                "clean the destination before retrying), AP-ID allocation errors. STOP (remaining rows "
+                "not_run, nothing re-sent): write_outcome_unknown, coherence_barrier_active. Cost: move = 2 "
+                "governed writes (~2-3 s) per item; derivative = one governed create per copied node. Trail "
+                "lines are plain text (never HTML comments), newest on top; a node moved three times shows "
+                "three lines. Source content for a derivative comes from the pinned cache; ETCH cannot "
+                "create completed nodes (see include_completed). A copied execution record is a "
+                "derivative/reference, never a new live dispatch, acceptance or seal."
+            )},
+            examples=(
+                {"call": {"verb": "point.promote", "params": {"items": [
+                    {"handle": "[ap:K7M2QF]", "destination": "[ap:TOPICA]", "tags": ["topic-a"]},
+                    {"handle": "0f3a9c1e", "destination": "[ap:TOPICB]"},
+                ]}}},
+                {"call": {"verb": "point.promote", "params": {"items": [
+                    {"handle": "[ap:RESULT1]", "destination": "[ap:KNOWLEDGE]", "mode": "derivative", "tags": ["reusable"]},
+                ]}}},
+                {"call": {"verb": "point.promote", "params": {"items": [
+                    {"handle": "[ap:K7M2QF]", "destination": "[ap:TOPICA]"},
+                    {"handle": "[ap:RESULT1]", "destination": "[ap:KNOWLEDGE]", "mode": "derivative", "children": False},
+                ]}}},
+                {"call": {"verb": "point.promote", "params": {"handles": ["[ap:K7M2QF]", "[ap:A1B2C3]", "0f3a9c1e"], "destination": "[ap:TOPICA]", "tags": ["topic-a"]}}},
+            ),
+            related=("anchor.point.capture", "anchor.dock.peek", "node.move", "node.search", "tag.batch"),
+            handler=_promote_points,
+            domain_error_codes=("duplicate_handles", "invalid_parameter_value", "promote_cycle_refused"),
         ),
     )
     for spec in specs:
