@@ -176,7 +176,7 @@ def test_real_boundary_one_index_no_live_reads_and_nested_dock_gates(monkeypatch
 def test_compact_flags_legend_ap_column_indentation_and_root_summary(monkeypatch):
     setup(monkeypatch)
     result = dispatch(recursive=True)
-    assert "Key: ⚓ Dock (recursion stops here) · Ⓛ local Dock · ✓ completed" in result
+    assert "Key: ⚓ Dock (recursion stops here) · ⭐ favorite Dock · Ⓛ local Dock · ✓ completed" in result
     assert " ▸3 · desc:8 · self:" in result.splitlines()[0]
     body = result.split("\n\n", 1)[1].splitlines()
     assert len(body) == 6

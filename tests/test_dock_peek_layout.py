@@ -105,7 +105,7 @@ def test_open_docks_remain_marked_and_legend_does_not_claim_they_stop(monkeypatc
     setup(monkeypatch)
     output = dispatch(recursive=True, descend_policy="all")
     assert "recursive; includes nested Docks" in output
-    assert "Key: ⚓ Dock · Ⓛ local Dock · ✓ completed" in output
+    assert "Key: ⚓ Dock · ⭐ favorite Dock · Ⓛ local Dock · ✓ completed" in output
     assert "recursion stops here" not in output
     lines = output.split("\n\n", 1)[1].splitlines()
     assert next(line for line in lines if "Local Dock" in line).endswith("⚓ Ⓛ")

@@ -7911,15 +7911,20 @@ async def _handle_list_anchors_for_widget(data: dict[str, Any], websocket) -> No
     try:
         # Read private flags from the widget request. These are NOT exposed
         # on the public MCP tool; they enable tree/raw-text views for the
-        # widget popup only.
+        # widget popup only. favorites_only defaults to FALSE when absent
+        # (§6.5.6): the same endpoint serves the Saved-Tabs Dock picker, which
+        # must keep seeing every Dock; the Anchors popup expresses the public
+        # shortlist default by SENDING favorites_only=true.
         tree_view = bool(data.get("tree_view", False))
         show_local_anchors = bool(data.get("show_local_anchors", False))
         include_raw_text = bool(data.get("include_raw_text", False))
+        favorites_only = bool(data.get("favorites_only", False))
         result = await _list_anchors_internal(
             target_tab=str(endpoint_id) if endpoint_id else None,
             tree_view=tree_view,
             show_local_anchors=show_local_anchors,
             include_raw_text=include_raw_text,
+            favorites_only=favorites_only,
         )
         await _reply(result if isinstance(result, dict) else {"success": False, "error": "Unexpected list_anchors result"})
     except Exception as e:  # noqa: BLE001
@@ -23338,17 +23343,20 @@ async def list_anchors(
             )
         return await _list_anchors_internal(target_tab=target_tab)
     # Invalid detail values raise loudly inside the impl (invalid_enum_value).
+    # favorites_only=False EXPLICITLY: the legacy tool keeps the full
+    # inventory byte-for-byte (§6.5.1/§10) -- the favorites shortlist default
+    # belongs to anchor.dock.list alone.
     return await _anchor_dock_list_impl(
-        False, target_tab, detail=view, max_chars=max_chars
+        False, target_tab, detail=view, max_chars=max_chars, favorites_only=False
     )
 
 
 # @beacon[
 #   id=anchor-widget@list-anchors-internal,
-#   role=async _list_anchors_internal(target_tab=None, tree_view=False, show_local_anchors=False, include_raw_text=False),
+#   role=async _list_anchors_internal(target_tab=None, tree_view=False, show_local_anchors=False, include_raw_text=False, favorites_only=False),
 #   slice_labels=nexus--note-sessions,nexus--glimpse-extension,ra-websocket,nexus--config,
 #   kind=ast,
-#   comment=Internal anchor listing wrapper: public list_anchors calls it with default flags; the private widget endpoint passes tree/raw/local flags. Keeps live config resolution + client.list_note_sessions delegation in one place while preserving the public MCP tool signature.
+#   comment=Internal anchor listing wrapper: public list_anchors calls it with default flags; the private widget endpoint passes tree/raw/local/favorites flags. Keeps live config resolution + client.list_note_sessions delegation in one place while preserving the public MCP tool signature. favorites_only defaults to FALSE here so the legacy list_anchors tool (all flags False) is unchanged; the public anchor.dock.list default (true) lives in _anchor_dock_list_impl alone.
 # ]
 async def _list_anchors_internal(
     *,
@@ -23356,13 +23364,16 @@ async def _list_anchors_internal(
     tree_view: bool = False,
     show_local_anchors: bool = False,
     include_raw_text: bool = False,
+    favorites_only: bool = False,
 ) -> dict:
-    """Internal anchor listing with optional tree/raw-text modes.
+    """Internal anchor listing with optional tree/raw-text/favorites modes.
 
     The public ``list_anchors`` MCP tool calls this with all flags False so its
     output is byte-for-byte unchanged. The private widget WS endpoint
     (``list_anchors_for_widget``) calls this with flags from the browser to get
     tree + raw-text representations without changing the public MCP surface.
+    ``favorites_only`` is forwarded to ``list_note_sessions`` (default False:
+    the full inventory).
     """
     client = get_client()
     try:
@@ -23373,6 +23384,7 @@ async def _list_anchors_internal(
             note_session_tags=note_session_tags,
             global_tags=global_tags,
             **_anchor_postfix_kwargs_from_reply(_reply),
+            favorites_only=bool(favorites_only),
             tree_view=tree_view,
             show_local_anchors=show_local_anchors,
             include_raw_text=include_raw_text,
@@ -27245,7 +27257,7 @@ def _normalize_inventory_view(
 #   role=ƒ _render_dock_peek_raw_text(dock_name, root_note, rows, show_ids, show_counts, show_description, max_chars, root_metrics, recursive, descend_policy, selection, sort),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
 #   kind=ast,
-#   comment=Pure compact Dock-peek serializer. One globally padded AP-only column over visible rows; blank for missing APs, no column if none. Names are shown in full (trailing #tags included) -- max_chars is an opt-in middle-ellipsis budget, 0/None = unlimited. Only the trimmed body indents (four spaces per real node depth) and only while the rows are the plain document-order walk: a recent-N selection or a timestamp sort renders FLAT (a timestamp order is not a tree order; depth stays in the JSON). The header names the selection/order. Optional UUID prefixes live in the body, not the AP column. Four source metrics and Dock/local/completed flags with a policy-aware legend. No acquisition, source mutation, document rendering or traversal decisions.
+#   comment=Pure compact Dock-peek serializer. One globally padded AP-only column over visible rows; blank for missing APs, no column if none. Names are shown in full (trailing #tags included) -- max_chars is an opt-in middle-ellipsis budget, 0/None = unlimited. Only the trimmed body indents (four spaces per real node depth) and only while the rows are the plain document-order walk: a recent-N selection or a timestamp sort renders FLAT (a timestamp order is not a tree order; depth stays in the JSON). The header names the selection/order. Optional UUID prefixes live in the body, not the AP column. Four source metrics and Dock/favorite/local/completed flags (marker order ⚓ ⭐ Ⓛ ✓; ⭐ only on a Dock row) with a policy-aware legend. No acquisition, source mutation, document rendering or traversal decisions.
 # ]
 def _render_dock_peek_raw_text(
     *,
@@ -27310,7 +27322,7 @@ def _render_dock_peek_raw_text(
         if one_line:
             lines.append(f"> {_middle_ellipsis(one_line, max_chars)}")
     dock_key = "⚓ Dock" if crosses_docks else "⚓ Dock (recursion stops here)"
-    lines.append(f"Key: {dock_key} · Ⓛ local Dock · ✓ completed")
+    lines.append(f"Key: {dock_key} · ⭐ favorite Dock · Ⓛ local Dock · ✓ completed")
     if show_counts:
         lines.append(
             "Metrics: ▸ direct children · desc all descendants · self title+note UTF-8 size "
@@ -27348,8 +27360,11 @@ def _render_dock_peek_raw_text(
     width = max(len(value) for value in id_strings)
     for row, id_str, name in zip(rows, id_strings, names):
         suffix = format_dock_peek_metrics(row) if show_counts else ""
+        # Compact marker order (§6.8): ⚓ then ⭐ (only when is_dock) then Ⓛ then ✓.
         if row.get("is_dock"):
             suffix += " ⚓"
+            if row.get("is_favorite_dock"):
+                suffix += " ⭐"
         if row.get("is_local_dock"):
             suffix += " Ⓛ"
         if row.get("completed"):
@@ -27413,10 +27428,10 @@ def _render_slice_group_inventory_raw_text(
 
 # @beacon[
 #   id=mcp-api@anchor-dock-list,
-#   role=⚡ _anchor_dock_list_impl(include_local, target_tab, detail, max_chars),
+#   role=⚡ _anchor_dock_list_impl(include_local, target_tab, detail, max_chars, favorites_only),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
 #   kind=ast,
-#   comment=Anchor Dock inventory front. detail='compact' (THE default everywhere -- consolidated registry, impl, and the legacy list_anchors delegate) returns ONE raw-text inventory string from one _list_anchors_internal(tree_view=True) acquisition, serialized by the ONE shared _render_anchor_tree_raw_text compact mode; detail='full' is the explicit escape hatch returning the established structured payload byte-for-byte. An inventory serializer, never a document render: no RenderProjectionSpec, no Stage 1/2, no composer.,
+#   comment=Anchor Dock inventory front. detail='compact' (THE default everywhere -- consolidated registry, impl, and the legacy list_anchors delegate) returns ONE raw-text inventory string from one _list_anchors_internal(tree_view=True) acquisition, serialized by the ONE shared _render_anchor_tree_raw_text compact mode; detail='full' is the explicit escape hatch returning the established structured payload (rows gain is_favorite; the favorites echo keys ride along). favorites_only defaults TRUE HERE (the public shortlist default; _list_anchors_internal and the legacy tool stay False): the ⭐ favorites shortlist with the zero-favorites fallback, compact header counts taken from the echoed shown_global_count/shown_local_count so the arithmetic is correct under favorites. An inventory serializer, never a document render: no RenderProjectionSpec, no Stage 1/2, no composer.,
 # ]
 async def _anchor_dock_list_impl(
     include_local: bool = False,
@@ -27424,6 +27439,7 @@ async def _anchor_dock_list_impl(
     *,
     detail: str = "compact",
     max_chars: int | None = None,
+    favorites_only: bool = True,
 ) -> Any:
     """Return the configured Anchor Dock inventory in Workflowy visual order.
 
@@ -27432,8 +27448,12 @@ async def _anchor_dock_list_impl(
     inventory string from the SAME single acquisition path -- one
     ``_list_anchors_internal(tree_view=True)`` call, serialized by the ONE
     shared ``_render_anchor_tree_raw_text`` compact mode. ``detail='full'``
-    is the explicit escape hatch returning the established structured payload
-    byte-for-byte. This is an inventory serializer, never a document render.
+    is the explicit escape hatch returning the established structured payload.
+    ``favorites_only`` defaults TRUE (the public shortlist default, §6.5.2):
+    only ⭐ favorite Docks (plus, with ``include_local``, local Docks reachable
+    from a favorite through local Docks only); zero favorites in the vault
+    falls back to the full list with a header saying so. This is an inventory
+    serializer, never a document render.
     """
     detail, max_chars, view_error = _normalize_inventory_view(detail, max_chars)
     if view_error:
@@ -27445,26 +27465,35 @@ async def _anchor_dock_list_impl(
             show_local_anchors=bool(include_local),
             tree_view=True,
             include_raw_text=False,
+            favorites_only=bool(favorites_only),
         )
         if not isinstance(result, dict) or not result.get("success"):
             return result
-        session_count = int(result.get("session_count") or 0)
-        local_count = int(result.get("local_anchor_count") or 0)
-        # sessions hold the INCLUDED anchors only: global + (local when shown).
-        global_count = (
-            session_count - local_count if include_local else session_count
-        )
+        # §6.5.5: the compact header counts come from the ECHOED shown counts
+        # in ALL modes -- numerically identical to today's
+        # session_count − local_anchor_count arithmetic when favorites_only
+        # is not effective, and correct under favorites (where the old
+        # arithmetic would be wrong: shown locals include starred locals even
+        # with include_local=False, and hidden globals are not session_count).
+        shown_global_count = int(result.get("shown_global_count") or 0)
+        shown_local_count = int(result.get("shown_local_count") or 0)
         return _render_anchor_tree_raw_text(
             result.get("anchor_tree"),
-            global_count=global_count,
-            local_count=local_count,
+            global_count=shown_global_count,
+            local_count=shown_local_count,
             show_local=bool(include_local),
             compact=True,
             max_chars=max_chars,
+            favorites_only=bool(result.get("favorites_only")),
+            favorites_fallback=bool(result.get("favorites_fallback")),
+            favorite_count=int(result.get("favorite_count") or 0),
+            total_dock_count=result.get("total_dock_count"),
+            favorite_tag_hint=result.get("favorite_tag_hint"),
         )
     result = await _list_anchors_internal(
         target_tab=target_tab,
         show_local_anchors=bool(include_local),
+        favorites_only=bool(favorites_only),
     )
     if not isinstance(result, dict) or not result.get("success"):
         return result
@@ -27476,6 +27505,8 @@ async def _anchor_dock_list_impl(
         dock["dock_handle"] = row.get("id")
         dock["topic"] = row.get("name")
         dock["is_local"] = bool(row.get("is_local", False))
+        # §6.5.2: full rows carry is_favorite (copied from the session row).
+        dock["is_favorite"] = bool(row.get("is_favorite", False))
         docks.append(dock)
     result["docks"] = docks
     result["dock_count"] = len(docks)
@@ -27965,6 +27996,7 @@ async def _anchor_dock_peek_impl(
                 "tags": [str(tag) for tag in child_tags],
                 "is_dock": bool(child_verdict.get("is_anchor")),
                 "is_local_dock": bool(child_verdict.get("is_local")),
+                "is_favorite_dock": bool(child_verdict.get("is_favorite")),
                 "has_children": child_metrics["child_count"] > 0,
                 **child_metrics,
                 "depth": depth,
@@ -29852,11 +29884,18 @@ def build_anchor_registry() -> OperationRegistry:
                 ),
             )
         try:
+            # favorites_only is forwarded ONLY when the key is present;
+            # otherwise the kwarg is omitted so the impl's default (True) is
+            # the single authority (§6.5.3).
+            list_kwargs: dict[str, Any] = {}
+            if "favorites_only" in params:
+                list_kwargs["favorites_only"] = params["favorites_only"]
             return await _anchor_dock_list_impl(
                 params.get("include_local", False),
                 params.get("target_tab"),
                 detail=detail,
                 max_chars=params.get("max_name_chars"),
+                **list_kwargs,
             )
         except _AnchorOperationError as exc:
             return _error("dock.list", exc)
@@ -30105,16 +30144,19 @@ def build_anchor_registry() -> OperationRegistry:
             family="anchor", verb="dock.list",
             cache_backed=True,
             summary=(
-                "List Anchor Docks in Workflowy visual order. detail='compact' "
-                "(default) returns one raw-text inventory string: a "
-                "resolver-compatible 8-char [prefix] column (never indented), "
-                "names indented by Dock ancestry, Ⓛ marking local Docks. "
-                "detail='full' returns the established structured dictionary."
+                "List Anchor Docks in Workflowy visual order. Defaults to the "
+                "⭐ favorites shortlist (favorites_only=true; full inventory "
+                "with a header saying so when nothing is starred). "
+                "detail='compact' (default) returns one raw-text inventory "
+                "string: a resolver-compatible 8-char [prefix] column (never "
+                "indented), names indented by Dock ancestry, ⭐ marking "
+                "favorite and Ⓛ local Docks. detail='full' returns the "
+                "established structured dictionary (rows carry is_favorite)."
             ),
             side_effects=("pure_read",), async_mode="never",
-            params_schema={"type":"object","properties":{"include_local":{"type":"boolean"},"detail":{"type":["string","null"],"enum":["compact","full",None],"description":"compact (default): one raw-text inventory string; full: the established structured dictionary."},"max_name_chars":{"type":["integer","null"],"description":"Opt-in compact-mode middle-ellipsis budget per displayed name. Default null/0 = unlimited (names are never truncated unless asked). Compact-only: rejected with detail='full'."},"target_tab":string_null},"additionalProperties":False},
-            returns={"description":"Raw-text inventory string (detail='compact', the default) or the established structured Anchor Dock inventory dictionary (detail='full')."},
-            examples=({"call":{"verb":"dock.list","params":{}}},{"call":{"verb":"dock.list","params":{"detail":"full","include_local":True}}},),
+            params_schema={"type":"object","properties":{"include_local":{"type":"boolean"},"favorites_only":{"type":"boolean","description":"Default true: only Docks tagged #‹base›--fav (plus, with include_local, local Docks reachable from a favorite through local Docks only). false = the full inventory. With zero favorites in the vault the full list is returned with a header saying so."},"detail":{"type":["string","null"],"enum":["compact","full",None],"description":"compact (default): one raw-text inventory string; full: the established structured dictionary."},"max_name_chars":{"type":["integer","null"],"description":"Opt-in compact-mode middle-ellipsis budget per displayed name. Default null/0 = unlimited (names are never truncated unless asked). Compact-only: rejected with detail='full'."},"target_tab":string_null},"additionalProperties":False},
+            returns={"description":"Raw-text inventory string (detail='compact', the default) or the established structured Anchor Dock inventory dictionary (detail='full'; docks[] rows carry is_favorite and the result echoes favorites_only, favorites_fallback, favorites_notice, favorite_count, total_dock_count, shown counts and favorite_tag_hint)."},
+            examples=({"call":{"verb":"dock.list","params":{}}},{"call":{"verb":"dock.list","params":{"favorites_only":False}}},{"call":{"verb":"dock.list","params":{"detail":"full","include_local":True}}},),
             related=("anchor.dock.peek",), handler=_list,
             param_aliases={"max_chars":"max_name_chars"},
         ),
@@ -30171,7 +30213,8 @@ def build_anchor_registry() -> OperationRegistry:
                 "('modified' default = current attention; 'created' = arrivals); "
                 "sort_by/sort_direction order the whole inventory by timestamp; neither = "
                 "document order. Full names with #tags. Nested Docks stop recursion by default; "
-                "descend_policy='all' enters global/local Docks too. ⚓ Dock; Ⓛ local; ✓ completed. "
+                "descend_policy='all' enters global/local Docks too. ⚓ Dock; ⭐ favorite; Ⓛ local; "
+                "✓ completed. "
                 "Four source metrics on rows/header. AP-IDs form one padded left column; "
                 "show_ids=true adds UUID prefixes. detail='full' returns JSON."
             ),
@@ -30202,7 +30245,7 @@ def build_anchor_registry() -> OperationRegistry:
                 "(flat -- no indentation -- under recent or a timestamp sort_by; the header names the selection/order). "
                 "Optional UUIDs are body content, never AP-column substitutes. "
                 "Rows carry uuid/ap_id/name (the FULL name verbatim, trailing #tags included)/title (tag-stripped)/tags/"
-                "is_dock/is_local_dock/has_children/child_count, depth (direct children=0), completed, descendant_count, "
+                "is_dock/is_local_dock/is_favorite_dock/has_children/child_count, depth (direct children=0), completed, descendant_count, "
                 "self_bytes, subtree_bytes, created_at and modified_at (the item's own int epoch seconds, null if absent). "
                 "selection = {recent, recent_by, candidates (rows before trimming), selected}; sort = {by, direction}. "
                 "root_metrics has the same four numeric fields. Sizes sum complete semantic title+note UTF-8 bytes, "

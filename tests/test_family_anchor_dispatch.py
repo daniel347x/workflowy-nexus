@@ -376,6 +376,7 @@ def test_peek_priority_shape_and_child_dock_signpost(monkeypatch):
         "tags": ["#wfy-ns--local"],
         "is_dock": True,
         "is_local_dock": True,
+        "is_favorite_dock": False,
         "has_children": True,
         "child_count": 1,
         "descendant_count": 1,

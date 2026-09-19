@@ -3741,10 +3741,10 @@ def _middle_ellipsis(text: Any, max_chars: int | None) -> str:
 # not a Markdown/node-tree render and does not go through Stage-1/Stage-2.
 # @beacon[
 #   id=anchor-widget@render-anchor-tree-raw-text,
-#   role=_render_anchor_tree_raw_text(anchor_tree, global_count, local_count, show_local, compact, max_chars),
+#   role=_render_anchor_tree_raw_text(anchor_tree, global_count, local_count, show_local, compact, max_chars, favorites_only, favorites_fallback, favorite_count, total_dock_count, favorite_tag_hint),
 #   slice_labels=nexus--note-sessions,nexus--glimpse-extension,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Pure anchor-inventory raw-text serializer: renders the anchor-only tree as a UUID-left / indented-name-right text outline. Domain serializer like Lightning Rod gather, deliberately NOT a Markdown/node-tree render or Stage-1/Stage-2 path. TWO modes: legacy (the defaults -- byte-for-byte the established widget clipboard format: full 36-char UUID column, blank line per row, '  [local]' suffix) and compact=True (the consolidated anchor.dock.list default: an 8-char resolver-compatible [prefix] column that NEVER indents -- only the Dock name receives two spaces per Dock-ancestry level -- plus ' Ⓛ' local markers, no blank spacer rows, and a one-line teaching header ending detail='full' for JSON).,
+#   comment=Pure anchor-inventory raw-text serializer: renders the anchor-only tree as a UUID-left / indented-name-right text outline. Domain serializer like Lightning Rod gather, deliberately NOT a Markdown/node-tree render or Stage-1/Stage-2 path. TWO modes: legacy (the defaults -- byte-for-byte the established widget clipboard format: full 36-char UUID column, blank line per row, '  [local]' suffix) and compact=True (the consolidated anchor.dock.list default: an 8-char resolver-compatible [prefix] column that NEVER indents -- only the Dock name receives two spaces per Dock-ancestry level -- plus ' ⭐' favorite (BEFORE ' Ⓛ') and ' Ⓛ' local markers, no blank spacer rows, and a one-line teaching header ending detail='full' for JSON). The favorites kwargs (favorites_only EFFECTIVE value, favorites_fallback, favorite_count, total_dock_count, favorite_tag_hint) drive the compact header grammar ONLY -- fallback header says 'no favorites configured: showing all' + the composed #base--word hint; an effective favorites header reports shown/favorites/hidden counts with the 'favorites_only=false to show' teaching. Legacy mode IGNORES every favorites kwarg (byte-identical).,
 # ]
 def _render_anchor_tree_raw_text(
     anchor_tree: dict[str, Any] | None,
@@ -3754,21 +3754,77 @@ def _render_anchor_tree_raw_text(
     show_local: bool,
     compact: bool = False,
     max_chars: int | None = None,
+    favorites_only: bool = False,
+    favorites_fallback: bool = False,
+    favorite_count: int = 0,
+    total_dock_count: int | None = None,
+    favorite_tag_hint: str | None = None,
 ) -> str:
     """Render an anchor tree as UUID-left, indented-name-right raw text.
 
     Legacy mode (the defaults) is byte-for-byte the established widget
-    clipboard format. ``compact=True`` is the consolidated
-    ``anchor.dock.list`` default view: an 8-char resolver-compatible
-    ``[prefix]`` column that NEVER indents (only the Dock name receives two
-    spaces per Dock-ancestry level), ``Ⓛ`` marking local Docks, no blank
-    spacer rows, and a one-line teaching header ending ``detail='full' for
-    JSON``. Names are middle-ellipsised to ``max_chars`` (None/0 unbounded).
+    clipboard format -- it IGNORES every favorites kwarg. ``compact=True`` is
+    the consolidated ``anchor.dock.list`` default view: an 8-char
+    resolver-compatible ``[prefix]`` column that NEVER indents (only the Dock
+    name receives two spaces per Dock-ancestry level), ``⭐`` marking favorite
+    Docks (BEFORE the ``Ⓛ`` local marker), no blank spacer rows, and a
+    one-line teaching header ending ``detail='full' for JSON``. Names are
+    middle-ellipsised to ``max_chars`` (None/0 unbounded).
+
+    Compact header grammar (favorites kwargs):
+      * ``favorites_only=False`` (incl. no fallback): today's text, unchanged.
+      * ``favorites_fallback=True``: ``Anchor Docks — no favorites configured:
+        showing all ·`` + today's count clause + ``· tag a Dock ‹hint› to
+        shortlist (tag.add, or dock.update favorite=true)`` + the tail.
+      * effective ``favorites_only=True``: ``Anchor Docks — {shown} shown:
+        {favorite_count} ⭐ favorites[ + K local via favorite chain] ·
+        {hidden} other Docks hidden (favorites_only=false to show)`` + the
+        tail, where ``K = shown − favorite_count`` and
+        ``hidden = total_dock_count − shown``.
     """
     if compact:
-        if show_local:
+        _tail = " · [xxxxxxxx] = 8-char handle prefix · detail='full' for JSON"
+        shown = global_count + local_count
+        if favorites_only:
+            # Effective favorites mode: the counts passed in are the SHOWN
+            # counts (shown_global_count / shown_local_count).
+            chain_clause = ""
+            via_chain = shown - favorite_count
+            if via_chain > 0:
+                chain_clause = f" + {via_chain} local via favorite chain"
+            hidden = (
+                (total_dock_count - shown)
+                if total_dock_count is not None
+                else 0
+            )
             compact_hdr = (
-                f"Anchor Docks — {global_count + local_count} shown "
+                f"Anchor Docks — {shown} shown: {favorite_count} ⭐ favorites"
+                f"{chain_clause} · {hidden} other Docks hidden "
+                f"(favorites_only=false to show)"
+            )
+        elif favorites_fallback:
+            if show_local:
+                count_clause = (
+                    f"{shown} shown ({global_count} global · {local_count} local)"
+                )
+            else:
+                count_clause = f"{global_count} global"
+                if local_count:
+                    count_clause += (
+                        f" · {local_count} local hidden (include_local=true to show)"
+                    )
+            compact_hdr = (
+                "Anchor Docks — no favorites configured: showing all · "
+                + count_clause
+            )
+            if favorite_tag_hint:
+                compact_hdr += (
+                    f" · tag a Dock {favorite_tag_hint} to shortlist "
+                    "(tag.add, or dock.update favorite=true)"
+                )
+        elif show_local:
+            compact_hdr = (
+                f"Anchor Docks — {shown} shown "
                 f"({global_count} global · {local_count} local)"
             )
         else:
@@ -3777,7 +3833,7 @@ def _render_anchor_tree_raw_text(
                 compact_hdr += (
                     f" · {local_count} local hidden (include_local=true to show)"
                 )
-        compact_hdr += " · [xxxxxxxx] = 8-char handle prefix · detail='full' for JSON"
+        compact_hdr += _tail
         compact_lines: list[str] = [compact_hdr, ""]
 
         def _emit_compact(node: dict[str, Any], depth: int) -> None:
@@ -3785,8 +3841,12 @@ def _render_anchor_tree_raw_text(
             name = _middle_ellipsis(
                 str(node.get("name", "")).strip() or "(unnamed)", max_chars
             )
+            # ⭐ BEFORE Ⓛ (compact marker order).
+            fav_mark = " ⭐" if node.get("is_favorite") else ""
             local_mark = " Ⓛ" if node.get("is_local") else ""
-            compact_lines.append(f"[{uid}] {'  ' * depth}{name}{local_mark}")
+            compact_lines.append(
+                f"[{uid}] {'  ' * depth}{name}{fav_mark}{local_mark}"
+            )
             for child in node.get("children", []):
                 _emit_compact(child, depth + 1)
 
@@ -9148,7 +9208,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@list_note_sessions,
     #   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus--tags,nexus-path-resolution-logic,core-v1-keep,
     #   kind=ast,
-    #   comment=Return anchors in Workflowy VISUAL order via a nested-priority DFS of the cache. Default/public mode enumerates GLOBAL anchors only (local anchors are recognized but hidden); private widget flags can include local anchors and add an anchor-only tree + raw-text inventory. Anchor-hood + locality are decided by the ONE shared classify_anchor_tags matcher (same one build_anchor_boundary_predicate uses), so listing and boundary can never drift. This is anchor inventory, NOT a Stage-1/Stage-2 render.
+    #   comment=Return anchors in Workflowy VISUAL order via a nested-priority DFS of the cache. Default/public mode enumerates GLOBAL anchors only (local anchors are recognized but hidden); private widget flags can include local anchors and add an anchor-only tree + raw-text inventory. Anchor-hood + attributes (local/favorite) are decided by the ONE shared classify_anchor_tags matcher over the FULL family vocabulary (local/favorite/deprecated word lists; --deprecated never confers Dock identity), so listing and boundary can never drift. favorites_only=True switches membership to the ⭐ shortlist: every favorite (global OR local, regardless of show_local), PLUS -- with show_local -- locals reachable from a favorite through an UNBROKEN chain of local Docks (an intervening non-favorite GLOBAL Dock cuts the chain and is connective; non-local non-favorite descendants of a favorite are hidden). Zero favorites in the vault -> favorites_fallback: the full list, flagged, with a composed favorite_tag_hint + favorites_notice. Rows/tree nodes carry is_favorite; the result echoes favorite_count / total_dock_count / shown counts. This is anchor inventory, NOT a Stage-1/Stage-2 render.
     # ]
     async def list_note_sessions(
         self,
@@ -9158,6 +9218,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         *,
         favorite_postfixes: list[str] | None = None,
         deprecated_postfixes: list[str] | None = None,
+        favorites_only: bool = False,
         include_local: bool = False,
         tree_view: bool = False,
         show_local_anchors: bool = False,
@@ -9181,7 +9242,25 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         boundary predicate uses), so 'what is an anchor' and 'is it local'
         can never drift between the enumeration and the recursion boundary.
         ``local_postfixes`` defaults to ``[DEFAULT_LOCAL_ANCHOR_POSTFIX]``
-        (``['local']``) when None so an older caller/tab still behaves sanely.
+        (``['local']``) when None so an older caller/tab still behaves sanely;
+        ``favorite_postfixes`` / ``deprecated_postfixes`` default to their own
+        shipped word lists the same way.
+
+        ⭐ FAVORITES (``favorites_only=True``) switch membership to the
+        shortlist: EVERY favorite Dock is included -- global OR local,
+        regardless of ``show_local_anchors`` (a starred local Dock was starred
+        deliberately). With ``show_local_anchors``, a NON-favorite local Dock
+        is also included iff it is reachable from a favorite through an
+        UNBROKEN chain of LOCAL Docks (nearest-Dock-ancestor walk): an
+        intervening non-favorite GLOBAL Dock cuts the chain. Non-included
+        Docks are CONNECTIVE (the existing ``_tree_visit`` attaches included
+        descendants to the nearest included ancestor); non-local non-favorite
+        descendants of a favorite are never included (rule (d)). There is NO
+        auto-expansion of descendant Docks because an ancestor is starred.
+        ZERO favorites in the vault triggers the FALLBACK: membership is
+        computed exactly as with ``favorites_only=False`` and the result is
+        flagged (``favorites_fallback=True`` + ``favorites_notice`` naming the
+        composed ``favorite_tag_hint``).
 
         Anchors are returned in Workflowy VISUAL order, reconstructed by a
         DFS of the full tree that honors each child-list's ``priority`` field
@@ -9266,6 +9345,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         session_ids: set[str] = set()
         local_anchor_ids: set[str] = set()
         anchor_is_local: dict[str, bool] = {}
+        anchor_is_favorite: dict[str, bool] = {}
         for n in all_nodes:
             raw_name = n.get("name") or n.get("nm") or ""
             try:
@@ -9289,11 +9369,82 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             else:
                 session_ids.add(nid)
                 anchor_is_local[nid] = False
+            # Per-Dock favorite fact, computed in the SAME classification loop
+            # (zero extra reads). A --deprecated-only node never reaches here
+            # (is_anchor False) and is counted nowhere.
+            anchor_is_favorite[nid] = bool(verdict["is_favorite"])
+
+        # ---- Favorites facts (§6.4.1) -------------------------------------
+        dock_ids = session_ids | local_anchor_ids
+        favorite_ids = {d for d in dock_ids if anchor_is_favorite.get(d)}
+        favorite_count = len(favorite_ids)
+
+        # ---- Fallback (§6.4.2): zero favorites -> the full list, flagged ---
+        favorites_fallback = bool(favorites_only) and favorite_count == 0
+        effective_favorites_only = bool(favorites_only) and not favorites_fallback
 
         # Determine which anchors are included in the listing.
-        included_ids = set(session_ids)
-        if show_local_anchors:
-            included_ids |= local_anchor_ids
+        if not effective_favorites_only:
+            # Byte-for-byte today's rule.
+            included_ids = set(session_ids)
+            if show_local_anchors:
+                included_ids |= local_anchor_ids
+        else:
+            # (§6.4.3) 1: EVERY starred Dock -- global or local, regardless of
+            # show_local_anchors (a starred local was starred deliberately).
+            included_ids = set(favorite_ids)
+            if show_local_anchors:
+                # 2: locals show through an UNBROKEN CHAIN OF LOCAL DOCKS from
+                # a favorite; an intervening non-favorite GLOBAL Dock cuts the
+                # chain. Nearest-Dock-ancestor walk, memoised per node,
+                # cycle-guarded and hop-capped (512, like
+                # _classify_node_map_state).
+                _nearest_memo: dict[str, str | None] = {}
+
+                def _nearest_dock_ancestor(nid: str) -> str | None:
+                    if nid in _nearest_memo:
+                        return _nearest_memo[nid]
+                    cur = nodes_by_id.get(nid, {}).get("parent_id") or (
+                        nodes_by_id.get(nid, {}).get("parentId")
+                    )
+                    visited: set[str] = set()
+                    hops = 0
+                    found: str | None = None
+                    while cur and cur not in visited and hops < 512:
+                        visited.add(cur)
+                        if cur in dock_ids:
+                            found = cur
+                            break
+                        node = nodes_by_id.get(cur)
+                        if not node:
+                            break
+                        cur = node.get("parent_id") or node.get("parentId")
+                        hops += 1
+                    _nearest_memo[nid] = found
+                    return found
+
+                for local_id in local_anchor_ids - favorite_ids:
+                    cur = _nearest_dock_ancestor(local_id)
+                    seen_chain: set[str] = set()
+                    chain_hops = 0
+                    while cur is not None and cur not in seen_chain and chain_hops < 512:
+                        seen_chain.add(cur)
+                        if cur in favorite_ids:
+                            # Reached a favorite through local Docks only.
+                            included_ids.add(local_id)
+                            break
+                        if cur in session_ids:
+                            # A GLOBAL non-favorite Dock cuts the chain (it
+                            # stays connective; starred things beneath it
+                            # still surface via step 1).
+                            break
+                        # A LOCAL non-favorite Dock: keep walking up.
+                        cur = _nearest_dock_ancestor(cur)
+                        chain_hops += 1
+            # 3 (rule (d)): non-local non-favorite descendants of a favorite
+            # are NOT included -- they fall out of step 1 and are never
+            # candidates in step 2. They are connective. NO auto-expansion of
+            # descendant Docks because an ancestor is starred.
 
         # Roots of the export (parent not present in cache) -> DFS entry points.
         roots = [
@@ -9356,7 +9507,23 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # private/widget concern unless local anchors are explicitly shown.
             if show_local_anchors:
                 entry["is_local"] = anchor_is_local.get(sid, False)
+            # is_favorite is ALWAYS present (additive key, I11).
+            entry["is_favorite"] = anchor_is_favorite.get(sid, False)
             sessions.append(entry)
+
+        # ---- Echo facts (§6.4.4) -------------------------------------------
+        _shown_local_count = len(included_ids & local_anchor_ids)
+        _shown_global_count = len(included_ids) - _shown_local_count
+        _base0 = str(base_anchor_tags[0] or "").strip()
+        if _base0.startswith("#"):
+            _base0 = _base0[1:].strip()
+        favorite_tag_hint = f"#{_base0}--{_favorite_postfixes[0]}"
+        favorites_notice = (
+            f"no favorites configured — showing all Docks; tag a Dock "
+            f"{favorite_tag_hint} to shortlist (tag.add, or dock.update favorite=true)"
+            if favorites_fallback
+            else None
+        )
 
         result: dict[str, Any] = {
             "success": True,
@@ -9371,6 +9538,19 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # leaking them into the routed enumeration.
             "local_anchor_count": len(local_anchor_ids),
             "ordering_incomplete": ordering_incomplete,
+            # ---- favorites echo (additive keys only, I11) ----
+            # favorites_only echoes the EFFECTIVE value (False under the
+            # zero-favorites fallback even when True was requested).
+            "favorites_only": effective_favorites_only,
+            "favorites_fallback": favorites_fallback,
+            "favorite_count": favorite_count,
+            "total_dock_count": len(dock_ids),
+            "shown_count": len(included_ids),
+            "shown_global_count": _shown_global_count,
+            "shown_local_count": _shown_local_count,
+            "favorite_tag_hint": favorite_tag_hint,
+            "note_session_favorite_postfixes": list(_favorite_postfixes),
+            "favorites_notice": favorites_notice,
         }
 
         # ── TREE VIEW ──────────────────────────────────────────────────────
@@ -9419,6 +9599,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         "id": nid,
                         "name": anchor_base_names.get(nid, ""),
                         "is_local": anchor_is_local.get(nid, False),
+                        "is_favorite": anchor_is_favorite.get(nid, False),
                         "children": [],
                     }
                     parent_list.append(tree_node)
@@ -9445,6 +9626,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             "id": sid,
                             "name": anchor_base_names.get(sid, ""),
                             "is_local": anchor_is_local.get(sid, False),
+                            "is_favorite": anchor_is_favorite.get(sid, False),
                             "children": [],
                         })
 
