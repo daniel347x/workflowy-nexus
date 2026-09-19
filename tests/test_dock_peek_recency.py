@@ -122,7 +122,7 @@ def test_neither_knob_is_identity_in_document_order():
         _rows(), recent=None, recent_by=None, sort_by=None, sort_direction=None
     )
     assert [r["uuid"] for r in rows] == ["a", "b", "c", "d", "e"]
-    assert selection == {"recent": None, "recent_by": None, "candidates": 5, "selected": 5}
+    assert selection == {"recent": None, "recent_by": None, "candidates": 5, "selected": 5, "completed_excluded": 0}
     assert sort == {"by": "none", "direction": "asc"}
     assert describe_dock_peek_selection(selection, sort, recursive=False) == ""
 
@@ -132,7 +132,7 @@ def test_recent_defaults_to_modified_newest_first_and_sinks_missing():
         _rows(), recent=2, recent_by=None, sort_by=None, sort_direction=None
     )
     assert [r["uuid"] for r in rows] == ["c", "a"]
-    assert selection == {"recent": 2, "recent_by": "modified", "candidates": 5, "selected": 2}
+    assert selection == {"recent": 2, "recent_by": "modified", "candidates": 5, "selected": 2, "completed_excluded": 0}
     assert sort == {"by": "modified", "direction": "desc"}
     # The newest N by MODIFIED is not the newest N by CREATED.
     by_created, sel2, _ = apply_dock_peek_recency(
@@ -223,7 +223,7 @@ def test_direct_children_recent_by_modified_full_json(monkeypatch):
     result = _peek(detail="full", recent=2)
     assert [row["uuid"] for row in result["rows"]] == ["C", "A"]
     assert result["count"] == 2
-    assert result["selection"] == {"recent": 2, "recent_by": "modified", "candidates": 5, "selected": 2}
+    assert result["selection"] == {"recent": 2, "recent_by": "modified", "candidates": 5, "selected": 2, "completed_excluded": 0}
     assert result["sort"] == {"by": "modified", "direction": "desc"}
     charlie = result["rows"][0]
     assert charlie["created_at"] == 300 and charlie["modified_at"] == 900

@@ -106,7 +106,7 @@ def node_timestamp(node: Mapping[str, Any], basis: str) -> int | None:
 #   id=dock-peek@recency-selection,
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
 #   kind=ast,
-#   comment=Pure Dock-peek recency policy shared by compact AND detail='full' so both select identical items: recent=N keeps the N newest walked rows on the ITEM's own created_at/modified_at (recent_by, default modified; ancestors are never injected or counted), then the whole result is ordered by sort_by/sort_direction (recent implies sort_by=recent_by desc unless overridden; 'none' keeps document order). Missing timestamps sink last under either direction; ties keep document order. Returns owned row copies plus a selection/sort description for the header and JSON.
+#   comment=Pure Dock-peek recency policy shared by compact AND detail='full' so both select identical items: recent=N keeps the N newest walked rows on the ITEM's own created_at/modified_at (recent_by, default modified; ancestors are never injected or counted), then the whole result is ordered by sort_by/sort_direction (recent implies sort_by=recent_by desc unless overridden; 'none' keeps document order). THE completed filter for peek's recency views lives HERE and nowhere else: while recency is active (recent=N or a timestamp sort_by), rows already flagged completed are excluded from the candidate pool and never consume slots unless include_completed=true; the plain document-order walk is NEVER filtered here (the inventory keeps listing ✓ rows -- peek's walk marks completed via the shared _node_is_completed predicate; this policy only consumes the row flag). Missing timestamps sink last under either direction; ties keep document order. Returns owned row copies plus a selection/sort description (selection carries completed_excluded) for the header and JSON.
 # ]
 def apply_dock_peek_recency(
     rows: list[dict[str, Any]],
@@ -115,20 +115,27 @@ def apply_dock_peek_recency(
     recent_by: str | None,
     sort_by: str | None,
     sort_direction: str | None,
+    include_completed: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
     """Select the most-recent N rows and/or order the inventory by timestamp.
 
     ``rows`` are the walked peek rows in document order, each carrying
-    ``created_at`` / ``modified_at`` (int seconds or None). Neither ``recent``
-    nor a timestamp ``sort_by`` given -> the rows come back unchanged, in
-    document order. Validation of the raw knobs is the caller's; this helper
-    trusts already-normalized values.
+    ``created_at`` / ``modified_at`` (int seconds or None) and the walk's
+    ``completed`` flag. Neither ``recent`` nor a timestamp ``sort_by`` given
+    -> the rows come back unchanged, in document order (completed rows
+    included -- the plain inventory lists them with their ✓ marker). While
+    recency IS active, completed rows leave the candidate pool by default
+    (they never consume ``recent`` slots and never appear in a timestamp
+    sort) unless ``include_completed``; rationale: completing a to-do
+    modifies it, so a cleanup pass would otherwise dominate the
+    current-attention view with ✓ rows. Validation of the raw knobs is the
+    caller's; this helper trusts already-normalized values.
 
     Returns ``(rows, selection, sort)`` where ``selection`` is
-    ``{recent, recent_by, candidates, selected}`` and ``sort`` is
-    ``{by, direction}`` (``by='none'`` = document order).
+    ``{recent, recent_by, candidates, selected, completed_excluded}``
+    (``candidates`` = the eligible pool the selection was taken from) and
+    ``sort`` is ``{by, direction}`` (``by='none'`` = document order).
     """
-    candidates = len(rows)
     basis = recent_by or "modified"
     effective_sort = sort_by
     effective_direction = sort_direction
@@ -143,6 +150,18 @@ def apply_dock_peek_recency(
             "desc" if (recent is not None and effective_sort in DOCK_PEEK_RECENCY_BASES) else "asc"
         )
 
+    # CF-MST-016: the ONE completed filter for peek's recency views. Active
+    # only while recency drives selection/ordering; the document-order
+    # inventory below is never filtered (✓ rows stay listed).
+    recency_active = recent is not None or effective_sort in DOCK_PEEK_RECENCY_BASES
+    if recency_active and not include_completed:
+        pool = [row for row in rows if not row.get("completed")]
+        completed_excluded = len(rows) - len(pool)
+    else:
+        pool = rows
+        completed_excluded = 0
+    candidates = len(pool)
+
     def _key(field: str, direction: str):
         def key(item: tuple[int, dict[str, Any]]) -> tuple[int, int, int]:
             index, row = item
@@ -153,7 +172,7 @@ def apply_dock_peek_recency(
             return (0, -value if direction == "desc" else value, index)
         return key
 
-    indexed = list(enumerate(rows))
+    indexed = list(enumerate(pool))
     if recent is not None:
         newest_first = sorted(indexed, key=_key(f"{basis}_at", "desc"))
         keep = {index for index, _row in newest_first[: int(recent)]}
@@ -166,6 +185,7 @@ def apply_dock_peek_recency(
         "recent_by": basis if recent is not None else None,
         "candidates": candidates,
         "selected": len(selected),
+        "completed_excluded": completed_excluded,
     }
     sort = {"by": effective_sort, "direction": effective_direction}
     return selected, selection, sort
@@ -176,6 +196,8 @@ def describe_dock_peek_selection(
 ) -> str:
     """One header phrase naming the selection and order (compact text)."""
     direction_word = "newest first" if sort.get("direction") == "desc" else "oldest first"
+    hidden = int(selection.get("completed_excluded") or 0)
+    hidden_note = f" · {hidden} completed hidden" if hidden > 0 else ""
     if selection.get("recent") is not None:
         pool = "descendants" if recursive else "children"
         phrase = (
@@ -188,9 +210,9 @@ def describe_dock_peek_selection(
             phrase += f", sorted by {sort.get('by')} ({direction_word})"
         else:
             phrase += f" ({direction_word})"
-        return phrase
+        return phrase + hidden_note
     if sort.get("by") in DOCK_PEEK_RECENCY_BASES:
-        return f"sorted by {sort.get('by')} ({direction_word})"
+        return f"sorted by {sort.get('by')} ({direction_word})" + hidden_note
     return ""
 
 

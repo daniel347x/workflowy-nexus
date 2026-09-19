@@ -391,7 +391,7 @@ def test_peek_priority_shape_and_child_dock_signpost(monkeypatch):
         "modified_at": None,
     }
     # No recency knobs: document order, and the JSON says so.
-    assert result["selection"] == {"recent": None, "recent_by": None, "candidates": 2, "selected": 2}
+    assert result["selection"] == {"recent": None, "recent_by": None, "candidates": 2, "selected": 2, "completed_excluded": 0}
     assert result["sort"] == {"by": "none", "direction": "asc"}
 
 
