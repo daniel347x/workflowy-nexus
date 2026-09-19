@@ -2561,6 +2561,19 @@
                     (w) => typeof w === 'string' && w.trim().length,
                   )
                 : ['local'];
+            // FAVORITE-ANCHOR postfix words: the same bare-word pass-through
+            // discipline as the local list above (NOT '#'-tags, so no
+            // parseExpandTagPrefixes / hashed()), defaulting to ['fav'] so an
+            // older stored settings blob (predating this field) still yields
+            // a usable postfix on the server side. The server's
+            // _favorite_anchor_postfixes_from_reply re-sanitizes + re-defaults,
+            // so this is belt-and-suspenders, never the sole guard.
+            const favoritePostfixes = Array.isArray(extensionSettings.note_session_favorite_postfixes)
+              && extensionSettings.note_session_favorite_postfixes.length
+                ? extensionSettings.note_session_favorite_postfixes.filter(
+                    (w) => typeof w === 'string' && w.trim().length,
+                  )
+                : ['fav'];
             const reply = {
               action: 'get_extension_settings_result',
               success: true,
@@ -2572,6 +2585,8 @@
                   : '') || null,
               note_session_local_postfixes:
                 (localPostfixes && localPostfixes.length) ? localPostfixes : ['local'],
+              note_session_favorite_postfixes:
+                (favoritePostfixes && favoritePostfixes.length) ? favoritePostfixes : ['fav'],
               request_id: request.request_id,
             };
             ws.send(JSON.stringify(reply));
@@ -2623,6 +2638,19 @@
                       (x) => typeof x === 'string' && x.trim()
                     )
                   : ['local'],
+              // FAVORITE-ANCHOR postfix words: the same bare-word filter +
+              // ['fav'] fallback idiom as the local list. The LensSpec
+              // Stage-0 Dock boundary classifies with the FULL family
+              // vocabulary from this ONE config read, so a --fav-only Dock
+              // must be recognised here too (a missing key would leave that
+              // boundary on the shipped default words).
+              note_session_favorite_postfixes:
+                Array.isArray(extensionSettings.note_session_favorite_postfixes)
+                && extensionSettings.note_session_favorite_postfixes.length
+                  ? extensionSettings.note_session_favorite_postfixes.filter(
+                      (x) => typeof x === 'string' && x.trim()
+                    )
+                  : ['fav'],
               f8_postfix_auto_expand: extensionSettings.f8_postfix_auto_expand || 'expand',
               f8_postfix_suppress: extensionSettings.f8_postfix_suppress || 'suppress',
               f8_postfix_deprecated: extensionSettings.f8_postfix_deprecated || 'deprecated',
@@ -9490,7 +9518,10 @@
       row.appendChild(uuidEl);
       const nameEl = document.createElement('span');
       const nameStr = String(node.name || '(unnamed)');
-      nameEl.textContent = nameStr + (node.is_local ? '  [local]' : '');
+      // ⭐ paints before [local] (the server compact render's ⭐-before-Ⓛ
+      // order); is_favorite is absent on a pre-favorites server reply, which
+      // simply paints no star.
+      nameEl.textContent = nameStr + (node.is_favorite ? ' ⭐' : '') + (node.is_local ? '  [local]' : '');
       nameEl.style.fontSize = '11px';
       nameEl.style.color = node.is_local ? '#8ac' : '#e8c87e';
       nameEl.style.cursor = 'pointer';
@@ -9544,7 +9575,9 @@
       });
       row.appendChild(uuidEl);
       const nameEl = document.createElement('span');
-      const _name = String((s && s.name) || '(unnamed)') + (s && s.is_local ? '  [local]' : '');
+      const _name = String((s && s.name) || '(unnamed)')
+        + ((s && s.is_favorite) ? ' ⭐' : '')
+        + ((s && s.is_local) ? '  [local]' : '');
       nameEl.textContent = _name;
       nameEl.style.fontSize = '11px';
       nameEl.style.color = (s && s.is_local) ? '#fc9' : '#e8c87e';
@@ -9584,12 +9617,12 @@
   // shared raw-root cache-render pipeline.
   // @beacon[
   //   id=anchor-widget@show-anchor-list-popup,
-  //   role=function showAnchorListPopup(res, rawText, copied, showLocalAnchors),
+  //   role=function showAnchorListPopup(res, rawText, copied, showLocalAnchors, favoritesOnly),
   //   slice_labels=nexus--glimpse-extension,nexus--explorer,nexus--note-sessions,nexus--md-preview,
   //   kind=ast,
-  //   comment=Clickable DOM popup for the UUID Explorer Anchors button. Displays the server-authoritative nested Anchor Dock inventory, click-to-copy UUID/name cells, a per-row Render button, the show/hide-local toggle, and the persisted descend-through-child-Docks toggle. Render delegates to the ONE raw-root apply pipeline; anchor classification stays server-side.
+  //   comment=Clickable DOM popup for the UUID Explorer Anchors button. Displays the server-authoritative nested Anchor Dock inventory, click-to-copy UUID/name cells, a per-row Render button, the show/hide-local toggle, the favorites-only/all toggle (re-requests with favorites_only flipped; NOT persisted -- the popup opens on the shortlist by default, the show-local precedent), the persisted descend-through-child-Docks toggle, and the server-composed favorites_notice line (fallback when nothing is starred). Render delegates to the ONE raw-root apply pipeline; anchor classification stays server-side.
   // ]
-  function showAnchorListPopup(res, rawText, copied, showLocalAnchors) {
+  function showAnchorListPopup(res, rawText, copied, showLocalAnchors, favoritesOnly) {
     closeAnchorListPopup();
 
     const backdrop = document.createElement('div');
@@ -9636,6 +9669,7 @@
     title.style.fontWeight = '600';
     title.style.color = '#e8c87e';
     const showLocalActive = !!showLocalAnchors;
+    const favoritesOnlyActive = !!favoritesOnly;
     let descendThroughDocks = !!_readAnchorPopupOptions().descendThroughDocks;
     const descendBtn = document.createElement('button');
     const paintDescendBtn = () => {
@@ -9670,7 +9704,29 @@
     showLocalBtn.style.marginLeft = '10px';
     showLocalBtn.addEventListener('click', () => {
       closeAnchorListPopup();
-      openAnchorListPopupFromServer({ showLocalAnchors: !showLocalActive });
+      // Carry the current favorites state so the two toggles never reset
+      // each other (either one re-requests with BOTH flags explicit).
+      openAnchorListPopupFromServer({ showLocalAnchors: !showLocalActive, favoritesOnly: favoritesOnlyActive });
+    });
+    // Favorites only / All toggle. Same close-and-re-request idiom as the
+    // show-local toggle: flips favorites_only on a fresh request. NOT
+    // persisted (the show-local precedent, not the descend-toggle's
+    // _saveAnchorPopupOptions one) -- the popup opens on the favorites
+    // shortlist by default each time.
+    const favoritesBtn = document.createElement('button');
+    favoritesBtn.textContent = favoritesOnlyActive ? 'Favorites only: ON' : 'Favorites only: OFF';
+    favoritesBtn.title = 'Toggle between the ⭐ favorites shortlist and the full Dock inventory. Not saved; the popup opens on the shortlist by default.';
+    favoritesBtn.style.background = 'transparent';
+    favoritesBtn.style.border = '1px solid #555';
+    favoritesBtn.style.borderRadius = '3px';
+    favoritesBtn.style.color = favoritesOnlyActive ? '#fc9' : '#aaa';
+    favoritesBtn.style.borderColor = favoritesOnlyActive ? '#fc9' : '#555';
+    favoritesBtn.style.cursor = 'pointer';
+    favoritesBtn.style.fontSize = '10px';
+    favoritesBtn.style.padding = '1px 6px';
+    favoritesBtn.addEventListener('click', () => {
+      closeAnchorListPopup();
+      openAnchorListPopupFromServer({ favoritesOnly: !favoritesOnlyActive, showLocalAnchors: showLocalActive });
     });
     const closeBtn = document.createElement('button');
     closeBtn.textContent = '\u2715';
@@ -9687,6 +9743,7 @@
     headerControls.style.gap = '8px';
     headerControls.appendChild(descendBtn);
     headerControls.appendChild(showLocalBtn);
+    headerControls.appendChild(favoritesBtn);
     headerControls.appendChild(closeBtn);
     header.appendChild(title);
     header.appendChild(headerControls);
@@ -9699,6 +9756,22 @@
     status.style.marginBottom = '6px';
     status.style.flex = '0 0 auto';
     pop.appendChild(status);
+
+    // Server-composed favorites notice (e.g. the zero-favorites fallback
+    // sentence, which names the tag to use). Painted verbatim -- the server
+    // owns the vocabulary (favorite_tag_hint), the client classifies nothing.
+    // Absent on a null notice or a pre-favorites server reply: no line.
+    const favoritesNotice = (res && typeof res.favorites_notice === 'string')
+      ? res.favorites_notice.trim() : '';
+    if (favoritesNotice) {
+      const notice = document.createElement('div');
+      notice.textContent = favoritesNotice;
+      notice.style.color = '#e8c87e';
+      notice.style.fontSize = '11px';
+      notice.style.marginBottom = '6px';
+      notice.style.flex = '0 0 auto';
+      pop.appendChild(notice);
+    }
 
     const body = document.createElement('div');
     body.style.flex = '1 1 auto';
@@ -9737,13 +9810,15 @@
   //   role=async function openAnchorListPopupFromServer(opts),
   //   slice_labels=nexus--glimpse-extension,nexus--explorer,nexus--note-sessions,ra-websocket,
   //   kind=ast,
-  //   comment=Slice-group header List anchors button orchestration: requestAnchorListForWidget({treeView,showLocalAnchors,includeRawText}) -> copy raw text to clipboard -> show clickable DOM popup (tree or flat). Client is display-only; server delegates to list_anchors.
+  //   comment=Slice-group header List anchors button orchestration: requestAnchorListForWidget({treeView,showLocalAnchors,favoritesOnly,includeRawText}) -> copy raw text to clipboard -> show clickable DOM popup (tree or flat). Client is display-only; server delegates to list_anchors. favoritesOnly DEFAULTS TRUE here (the Anchors popup expresses the public favorites shortlist default by SENDING favorites_only:true); pass {favoritesOnly:false} for the full inventory.
   // ]
   async function openAnchorListPopupFromServer(opts) {
     const o = opts || {};
     setSliceGroupStatus('Loading anchors...', true);
+    const favoritesOnly = o.favoritesOnly !== false; // default true: the popup shows the favorites shortlist
     const res = await requestAnchorListForWidget({
       showLocalAnchors: !!o.showLocalAnchors,
+      favoritesOnly: favoritesOnly,
       treeView: true,
       includeRawText: true,
     });
@@ -9757,7 +9832,7 @@
       : '';
     const copied = rawText ? await copyTextForAnchorPopup(rawText) : false;
     setSliceGroupStatus(copied ? 'Anchor list copied to clipboard.' : 'Anchor list loaded; clipboard copy failed.', copied);
-    showAnchorListPopup(res, rawText, copied, !!o.showLocalAnchors);
+    showAnchorListPopup(res, rawText, copied, !!o.showLocalAnchors, favoritesOnly);
   }
 
   // Build the slice-group EXPORT JSON (Dan, 2026): a durable, re-importable
@@ -22299,7 +22374,7 @@
   //   role=async function requestAnchorListForWidget(),
   //   slice_labels=nexus--glimpse-extension,nexus--explorer,nexus--note-sessions,ra-websocket,nexus--architecture,
   //   kind=ast,
-  //   comment=Client half of the UUID Explorer List anchors round-trip: mints request_id + endpoint_id, sends action=list_anchors_for_widget, and resolves the correlated list_anchors_for_widget_result. Mirrors requestCompileSliceSearch; the server owns anchor enumeration.
+  //   comment=Client half of the UUID Explorer List anchors round-trip: mints request_id + endpoint_id, sends action=list_anchors_for_widget (with tree_view / show_local_anchors / include_raw_text / favorites_only flags), and resolves the correlated list_anchors_for_widget_result. Mirrors requestCompileSliceSearch; the server owns anchor enumeration. favorites_only rides beside show_local_anchors; the server treats an absent/false flag as the full inventory, so the Saved-Tabs Dock picker (which omits it) keeps seeing every Dock while the Anchors popup sends true for the favorites shortlist.
   // ]
   async function requestAnchorListForWidget(opts) {
     // Small correlated browser->server round-trip, mirroring the slice search
@@ -22307,6 +22382,7 @@
     // client only formats/displays the returned anchor list/tree.
     const o = opts || {};
     const showLocalAnchors = !!o.showLocalAnchors;
+    const favoritesOnly = !!o.favoritesOnly;
     const treeView = o.treeView !== false; // default true for the widget
     const includeRawText = o.includeRawText !== false; // default true
     let ready = false;
@@ -22334,6 +22410,7 @@
         tree_view: treeView,
         show_local_anchors: showLocalAnchors,
         include_raw_text: includeRawText,
+        favorites_only: favoritesOnly,
       };
       try {
         ws.send(JSON.stringify(frame));

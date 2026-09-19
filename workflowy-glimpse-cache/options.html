@@ -533,6 +533,28 @@
         dropped).
       </div>
       <div class="setting-row">
+        <label for="note-session-favorite-postfixes">Favorite anchor postfix(es)</label>
+        <input id="note-session-favorite-postfixes" type="text" spellcheck="false" placeholder="fav" />
+      </div>
+      <div class="setting-help">
+        Default: <code>fav</code>. Comma-separated list of postfix
+        <em>words</em> (bare words &mdash; no <code>#</code>, no <code>--</code>).
+        A postfix appended to an anchor tag as
+        <code>&lt;anchor-tag&gt;--&lt;word&gt;</code> (e.g.
+        <code>wfy-ns--fav</code>) marks a <strong>favorite anchor</strong>
+        (starred, ⭐): it stays in every listing and anchors the favorites
+        shortlist that <code>dock.list</code> and the widget's Anchors popup
+        show by default (falling back to the full inventory, with a notice
+        naming the tag to use, when nothing is starred). The
+        <strong>first</strong> word is applied by
+        <code>dock.create</code>/<code>dock.promote</code>
+        <code>favorite=true</code>; <em>all</em> words are recognized when
+        reading. A favorite anchor that is also local carries both postfix
+        tags (one per attribute). Same input rules as the postfix fields
+        (leading <code>#</code> optional, spaces ignored, empty /
+        internal-space entries dropped).
+      </div>
+      <div class="setting-row">
         <label for="global-tags">Global tags in use</label>
         <input id="global-tags" type="text" spellcheck="false" placeholder="e.g. idea, todo, question" />
       </div>

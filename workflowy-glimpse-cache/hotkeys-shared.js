@@ -371,6 +371,24 @@
     // conflated. Seeded with ['local']; an emptied/malformed value falls back
     // to ['local'] at merge time so the local feature always has a usable word.
     note_session_local_postfixes: ['local'],
+    // note_session_favorite_postfixes: the FAVORITE-ANCHOR postfix words
+    // (stored as bare words, no leading '--', no '#'; same parse/sanitize as
+    // the F8 postfix words via sanitizeF8PostfixWord). Joined to a base
+    // anchor tag as base + '--' + word (e.g. 'wfy-ns' -> 'wfy-ns--fav') to
+    // mark an anchor as a FAVORITE (starred): it stays in every listing AND
+    // anchors the favorites shortlist the server's dock.list returns by
+    // default (falling back to the full inventory, with a notice, when
+    // nothing is starred). A LIST for forward-compat + parity with the
+    // local-postfix design, EXACTLY as note_session_tags is a list: the
+    // FIRST word is the default applied on create (dock.create/promote
+    // favorite=true), and ALL words are recognized on read. Distinct
+    // semantic domain from the F8 slice postfixes (expand/suppress/
+    // deprecated) AND from the local-anchor words -- deliberately NOT
+    // conflated (one tag per attribute; a favorite LOCAL anchor carries
+    // both postfix tags). Seeded with ['fav']; an emptied/malformed value
+    // falls back to ['fav'] at merge time so the favorites feature always
+    // has a usable word.
+    note_session_favorite_postfixes: ['fav'],
     // ── Tier-2 Apply-slice live-GUI-sync watcher timeout (Dan, July 2026) ─
     // After an 'Apply slice', the MODAL is correct (cache-sourced) but the live
     // Workflowy GUI is NOT yet in the sliced shape. The client installs a
@@ -1080,6 +1098,34 @@
         }
         if (words.length) {
           out.note_session_local_postfixes = words;
+        }
+      }
+      // FAVORITE-ANCHOR postfix words. Accept array OR comma-separated
+      // string; sanitize each token via sanitizeF8PostfixWord (the SAME
+      // validator the F8 postfix words + the local-anchor words use: strips
+      // a single leading '#', trims, rejects empty / internal-whitespace /
+      // embedded '#'). De-dupe, order-preserving. Fall back to the seeded
+      // ['fav'] when nothing valid is provided so the favorites feature
+      // always has a usable postfix word (mirrors the fallback-to-default
+      // discipline of the local-anchor words above, NOT the honor-empty
+      // discipline of global_tags -- an empty favorite-postfix set would
+      // silently disable favorites).
+      if (userSettings.note_session_favorite_postfixes !== undefined) {
+        const raw = userSettings.note_session_favorite_postfixes;
+        const arr = Array.isArray(raw)
+          ? raw
+          : (typeof raw === 'string' ? raw.split(',') : []);
+        const words = [];
+        const seen = new Set();
+        for (const tok of arr) {
+          const w = sanitizeF8PostfixWord(tok);
+          if (w && !seen.has(w)) {
+            seen.add(w);
+            words.push(w);
+          }
+        }
+        if (words.length) {
+          out.note_session_favorite_postfixes = words;
         }
       }
     }

@@ -65,6 +65,11 @@ const noteSessionTagsInput = document.getElementById('note-session-tags');
 // the UI). Comma-separated list; parsed/formatted with the SAME shared
 // helpers as the anchor tags; falls back to ['local'] when cleared/invalid.
 const localAnchorPostfixesInput = document.getElementById('note-session-local-postfixes');
+// FAVORITE-ANCHOR postfix words (sits directly beneath the local-anchor
+// field in the UI). Comma-separated list; parsed/formatted with the SAME
+// shared helpers as the local-anchor words; falls back to ['fav'] when
+// cleared/invalid.
+const favoriteAnchorPostfixesInput = document.getElementById('note-session-favorite-postfixes');
 const globalTagsInput = document.getElementById('global-tags');
 const defaultNoteSessionsParentInput = document.getElementById('default-note-sessions-parent');
 const defaultNoteSessionsParentActivateBtn = document.getElementById('default-note-sessions-parent-activate');
@@ -200,6 +205,13 @@ function renderSettings() {
         ? currentSettings.note_session_local_postfixes
         : ['local'];
     localAnchorPostfixesInput.value = GlimpseHotkeys.formatExpandTagPrefixes(words);
+  }
+  if (favoriteAnchorPostfixesInput) {
+    const words = Array.isArray(currentSettings.note_session_favorite_postfixes)
+      && currentSettings.note_session_favorite_postfixes.length
+        ? currentSettings.note_session_favorite_postfixes
+        : ['fav'];
+    favoriteAnchorPostfixesInput.value = GlimpseHotkeys.formatExpandTagPrefixes(words);
   }
   if (globalTagsInput) {
     const tags = Array.isArray(currentSettings.global_tags)
@@ -608,6 +620,27 @@ if (localAnchorPostfixesInput) {
   localAnchorPostfixesInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       localAnchorPostfixesInput.blur();
+    }
+  });
+}
+
+if (favoriteAnchorPostfixesInput) {
+  favoriteAnchorPostfixesInput.addEventListener('change', () => {
+    // Sanitize the comma-separated input into a canonical word list (reusing
+    // the same tag-token parser -- postfix words obey the same charset rules:
+    // no '#', no whitespace). If the user clears it or types only invalid
+    // tokens, fall back to the seeded ['fav'] so favorite anchors always have
+    // a usable postfix (mirrors the local-anchor field's fallback discipline,
+    // NOT the honor-empty discipline of global tags -- an empty
+    // favorite-postfix set would silently disable the favorites shortlist).
+    const words = GlimpseHotkeys.parseExpandTagPrefixes(favoriteAnchorPostfixesInput.value);
+    const finalWords = words.length ? words : ['fav'];
+    persistSettings({ note_session_favorite_postfixes: finalWords });
+    favoriteAnchorPostfixesInput.value = GlimpseHotkeys.formatExpandTagPrefixes(finalWords);
+  });
+  favoriteAnchorPostfixesInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      favoriteAnchorPostfixesInput.blur();
     }
   });
 }
