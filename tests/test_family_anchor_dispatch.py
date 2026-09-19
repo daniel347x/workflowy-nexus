@@ -45,8 +45,8 @@ def test_anchor_registry_routes_all_verbs_and_wraps_mutations(monkeypatch):
         calls.append(("create", topic, description, parent, local, extra, tab))
         return {"success": True, "root_node_ids": ["D"]}
 
-    async def dock_update(handle, topic, description, local, tab):
-        calls.append(("update", handle, topic, description, local, tab))
+    async def dock_update(handle, topic, description, local, tab, *, favorite=None, families=None):
+        calls.append(("update", handle, topic, description, local, tab, favorite, families))
         return {"success": True, "no_op": False}
 
     async def promote(handle, local, tab):
@@ -172,6 +172,8 @@ def test_anchor_registry_metadata_aliases_domain_codes_and_registration():
     ]
     assert registry.resolve("dock.create").param_aliases == {"parent_uuid": "parent_handle"}
     assert registry.resolve("dock.update").param_aliases == {"node_id": "dock_handle"}
+    assert "dock_families_ambiguous" in registry.resolve("dock.update").domain_error_codes
+    assert "dock_family_not_on_node" in registry.resolve("dock.update").domain_error_codes
     assert registry.resolve("dock.render").param_aliases == {"since": "recent", "tail": "recent"}
     assert registry.resolve("dock.peek").param_aliases == {"max_chars": "max_name_chars"}
     assert registry.resolve("dock.list").param_aliases == {"max_chars": "max_name_chars"}
@@ -232,7 +234,8 @@ def test_promote_and_demote_are_idempotent_and_use_all_dock_tag_forms(monkeypatc
     monkeypatch.setattr(server, "_tag_add_impl", add)
     result = asyncio.run(server._anchor_dock_promote_impl("N", local=True))
     assert result["success"] is True
-    assert added == [("N", "#wfy-ns--local")]
+    # §6.7: ONE _tag_add_impl call carrying the LIST of attribute tags.
+    assert added == [("N", ["#wfy-ns--local"])]
 
     cache["N"]["name"] = "Dock #wfy-ns--local"
     added.clear()

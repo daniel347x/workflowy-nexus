@@ -9676,7 +9676,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@create_note_session,
     #   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus--tags,nexus-path-resolution-logic,core-v1-keep,
     #   kind=ast,
-    #   comment=Create one plain note-session node (name = description + trailing union of session tag(s) + extra_tags; note = detail) under parent_uuid via ETCH. No metadata block, no children. When local_postfix is given, it is appended (as <SEP><word>) to EACH anchor/session tag only (NOT extra_tags), producing a LOCAL anchor (#wfy-ns--local) -- a real anchor hidden from list_anchors but still a descendants boundary. Guards the PARENT via _classify_node_map_state: a FOLDER parent is REJECTED with an actionable message (map to a FILE first); FILE/INSIDE_FILE parents are allowed but carry a mapped_subtree_warning (F12+3 to persist); UNMAPPED (the normal case for a plain note-sessions parent) is allowed silently. Returns whatever ETCH returns.
+    #   comment=Create one plain note-session node (name = description + trailing union of session tag(s) + extra_tags; note = detail) under parent_uuid via ETCH. No metadata block, no children. Attribute tags are ONE per attribute (family encoding): when local_postfix / favorite_postfix WORDS are given, _attribute_tags emits <SEP><word> variants as SEPARATE tags appended to EACH anchor/session tag only (NOT extra_tags) -- #wfy-ns--local and/or #wfy-ns--fav -- producing a LOCAL anchor (hidden from list_anchors, still a descendants boundary) and/or a FAVORITE anchor (the dock.list ⭐ shortlist); neither word -> the bare tag, byte-for-byte the prior behavior. Guards the PARENT via _classify_node_map_state: a FOLDER parent is REJECTED with an actionable message (map to a FILE first); FILE/INSIDE_FILE parents are allowed but carry a mapped_subtree_warning (F12+3 to persist); UNMAPPED (the normal case for a plain note-sessions parent) is allowed silently. Returns whatever ETCH returns.
     # ]
     async def create_note_session(
         self,
@@ -9686,6 +9686,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         session_tags: list[str],
         extra_tags: list[str] | str | None = None,
         local_postfix: str | None = None,
+        favorite_postfix: str | None = None,
     ) -> dict[str, Any]:
         """Create a single note-session node under ``parent_uuid``.
 
@@ -9694,15 +9695,17 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         NOTE is ``detail``. No Cartographer metadata block, no children -- a
         plain node. Etched under the parent; returns whatever ETCH returns.
 
-        ``local_postfix`` (optional): when a non-empty postfix WORD is given,
-        it is appended as ``<SEP><word>`` (e.g. ``--local``) to EACH ANCHOR
-        (``session_tags``) tag only -- NOT to ``extra_tags`` -- so the created
-        node becomes a LOCAL anchor (``#wfy-ns--local``). A local anchor is a
-        fully-real anchor (it nests and still bounds a ``descendants`` GLIMPSE)
-        that is simply hidden from the top-level ``list_anchors`` enumeration.
-        The caller (the ``create_anchor`` tool) resolves the FIRST configured
-        local postfix word from live config and passes it here; None/empty ->
-        an ordinary GLOBAL anchor (byte-for-byte the prior behavior).
+        ``local_postfix`` / ``favorite_postfix`` (optional WORDS): each
+        non-empty word produces its own attribute tag ``<SEP><word>`` (e.g.
+        ``--local`` / ``--fav``) appended to EACH ANCHOR (``session_tags``)
+        tag only -- NOT to ``extra_tags`` -- ONE tag per attribute, never
+        stacked. A local anchor is a fully-real anchor (it nests and still
+        bounds a ``descendants`` GLIMPSE) that is simply hidden from the
+        top-level ``list_anchors`` enumeration; a favorite anchor joins the
+        ``dock.list`` ⭐ shortlist. The caller (``dock.create``) resolves the
+        FIRST configured word of each kind from live config and passes it
+        here; None/empty -> no tag for that attribute (byte-for-byte the
+        prior behavior when both are absent).
 
         Caller is responsible for resolving ``parent_uuid`` and ``session_tags``
         (from the live extension config) BEFORE calling, and for ensuring
@@ -9716,19 +9719,30 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 return ""
             return t if t.startswith("#") else f"#{t}"
 
-        # Resolve the local postfix word once (trim, strip a leading '#', drop
-        # empties). Applied to the ANCHOR tags only, below.
+        # Resolve the attribute postfix words once (trim, strip a leading '#',
+        # drop empties). Applied to the ANCHOR tags only, below.
         _lp = (local_postfix or "").strip()
         if _lp.startswith("#"):
             _lp = _lp[1:].strip()
+        _fp = (favorite_postfix or "").strip()
+        if _fp.startswith("#"):
+            _fp = _fp[1:].strip()
 
-        def _apply_local(nt: str) -> str:
-            # nt is already '#'-normalized. Append <SEP><word> unless it is
-            # already present (idempotent) -- never double-postfix.
-            if not _lp:
-                return nt
-            suffix = f"{POSTFIX_SEP}{_lp}"
-            return nt if nt.endswith(suffix) else f"{nt}{suffix}"
+        def _attribute_tags(nt: str) -> list[str]:
+            # nt is already '#'-normalized. ONE tag per attribute (§6.7):
+            # the local variant and/or the favorite variant as SEPARATE tags,
+            # or the bare tag when neither attribute is requested. The
+            # idempotence guard (never double-postfix) is kept per word.
+            out: list[str] = []
+            if _lp:
+                suffix = f"{POSTFIX_SEP}{_lp}"
+                out.append(nt if nt.endswith(suffix) else f"{nt}{suffix}")
+            if _fp:
+                suffix = f"{POSTFIX_SEP}{_fp}"
+                out.append(nt if nt.endswith(suffix) else f"{nt}{suffix}")
+            if not out:
+                out.append(nt)
+            return out
 
         # Single-string coercion (Dan, 2026): mirror the create_anchor tool's
         # ingestion guard so a bare `extra_tags="foo"` is treated as one tag
@@ -9741,13 +9755,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         tag_union: list[str] = []
         seen: set[str] = set()
-        # ANCHOR tags first (with the optional local postfix applied), then the
-        # plain extra_tags (never postfixed -- they are not anchor-identity).
+        # ANCHOR tags first (with the optional attribute tags applied -- ONE
+        # tag per attribute, local BEFORE favorite), then the plain extra_tags
+        # (never postfixed -- they are not anchor-identity).
         for t in list(session_tags or []):
-            nt = _apply_local(_norm(t))
-            if nt and nt not in seen:
-                seen.add(nt)
-                tag_union.append(nt)
+            for nt in _attribute_tags(_norm(t)):
+                if nt and nt not in seen:
+                    seen.add(nt)
+                    tag_union.append(nt)
         for t in list(extra_tags or []):
             nt = _norm(t)
             if nt and nt not in seen:

@@ -33,15 +33,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from coherence_harness import make_boundary_capable
 from workflowy_mcp import server
+from workflowy_mcp.client import api_client_nexus as nx
 from workflowy_mcp.client.api_client_nexus import (
     WorkFlowyClientNexus,
     _render_anchor_tree_raw_text,
 )
 from workflowy_mcp.mcp_api_registry import dispatch_operation, validate_params
+from workflowy_mcp.models.node import WorkFlowyNode
 
 BASES = ["wfy-ns"]
 LOCAL_WORDS = ["local"]
@@ -866,3 +869,382 @@ def test_nearest_anchor_dock_ancestor_finds_favorite_and_skips_deprecated():
     # LEAF2: PLAIN is not a Dock → TOP.
     origin2 = server.nearest_anchor_dock_ancestor(nodes, "LEAF2", ["wfy-ns"], **kwargs)
     assert origin2["uuid"] == "TOP" and origin2["is_dock"] is True
+
+
+# ---------------------------------------------------------------------------
+# dock.update — the §6.6.4 truth table (real _node_edit_core + MagicMock
+# client, the test_update_locality_canonicalizes… pattern). Words default.
+# ---------------------------------------------------------------------------
+
+def _update_env(monkeypatch, live_name, reply=None, bases=("wfy-ns", "mealplan-docks")):
+    config = (
+        list(bases), [], None,
+        reply if reply is not None else {"note_session_local_postfixes": ["local"]},
+    )
+
+    async def _config(_tab):
+        return config
+
+    monkeypatch.setattr(server, "_resolve_note_session_config", _config)
+
+    async def _resolve(value, **_kw):
+        return value
+
+    monkeypatch.setattr(server, "_resolve_generic_node_handle", _resolve)
+    monkeypatch.setattr(
+        server, "_anchor_cache_by_id",
+        lambda: {"D": {"id": "D", "name": live_name}},
+    )
+    monkeypatch.setattr(
+        server, "_classify_node_map_state", lambda *_a: {"state": "unmapped"}
+    )
+    monkeypatch.setattr(server, "_rate_limiter", None)
+
+    async def _resolve_mutator(node_id, *, label, required=True):
+        return node_id
+
+    monkeypatch.setattr(server, "_resolve_mutator_node_id", _resolve_mutator)
+
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=WorkFlowyNode(id="D", name=live_name))
+    client.update_node = AsyncMock(return_value=WorkFlowyNode(id="D"))
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    return client
+
+
+# (live tags, call kwargs, expected final tag list OR an error code)
+UPDATE_TABLE = [
+    (["#wfy-ns"], {"local": True}, ["#wfy-ns--local"]),
+    (["#wfy-ns--local"], {"favorite": True}, ["#wfy-ns--local", "#wfy-ns--fav"]),
+    (["#wfy-ns--local", "#wfy-ns--fav"], {"favorite": False}, ["#wfy-ns--local"]),
+    (["#wfy-ns--local", "#wfy-ns--fav"], {"local": False}, ["#wfy-ns--fav"]),
+    (["#wfy-ns--fav"], {"favorite": False}, ["#wfy-ns"]),
+    (["#wfy-ns--local"], {"local": False}, ["#wfy-ns"]),
+    (["#wfy-ns", "#other", "#wfy-ns--local"], {"local": True},
+     ["#wfy-ns--local", "#other"]),
+    (["#wfy-ns--fav", "#wfy-ns--fav"], {"favorite": True}, ["#wfy-ns--fav"]),
+    (["#wfy-ns--nested"], {"favorite": True}, ["#wfy-ns--nested", "#wfy-ns--fav"]),
+    (["#mealplan-docks", "#other"], {"local": True},
+     ["#mealplan-docks--local", "#other"]),
+    (["#wfy-ns", "#wfy-ns--deprecated"], {"favorite": True},
+     ["#wfy-ns--fav", "#wfy-ns--deprecated"]),
+    (["#wfy-ns", "#mealplan-docks"], {"favorite": True}, "dock_families_ambiguous"),
+    (["#wfy-ns", "#mealplan-docks"],
+     {"favorite": True, "families": "mealplan-docks"},
+     ["#wfy-ns", "#mealplan-docks--fav"]),
+    (["#wfy-ns--local", "#mealplan-docks"],
+     {"favorite": True, "families": ["wfy-ns", "mealplan-docks"]},
+     ["#wfy-ns--local", "#wfy-ns--fav", "#mealplan-docks--fav"]),
+    (["#wfy-ns"], {"favorite": True, "families": "mealplan-docks"},
+     "dock_family_not_on_node"),
+    (["#wfy-ns--local", "#mealplan-docks--deprecated"],
+     {"favorite": True, "families": "mealplan-docks"}, "dock_family_not_on_node"),
+    (["#wfy-ns--fav", "#wfy-ns--expand"], {"favorite": False},
+     ["#wfy-ns", "#wfy-ns--expand"]),
+    (["#wfy-ns--local"], {"local": True}, "no_op"),
+]
+
+# Row 9 needs a SECOND configured local word.
+_ROW_REPLY = {
+    8: {"note_session_local_postfixes": ["local", "nested"]},
+}
+
+
+@pytest.mark.parametrize("index", range(len(UPDATE_TABLE)))
+def test_dock_update_truth_table(monkeypatch, index):
+    live_tags, call, expected = UPDATE_TABLE[index]
+    live_name = "Topic " + " ".join(live_tags)
+    client = _update_env(monkeypatch, live_name, reply=_ROW_REPLY.get(index))
+    if isinstance(expected, str) and expected.startswith("dock_"):
+        with pytest.raises(server._AnchorOperationError) as excinfo:
+            asyncio.run(server._anchor_dock_update_impl("D", **call))
+        assert excinfo.value.code == expected
+        assert "families_present" in (excinfo.value.extra or {})
+        client.update_node.assert_not_called()   # zero writes on error (§7)
+        return
+    result = asyncio.run(server._anchor_dock_update_impl("D", **call))
+    if expected == "no_op":
+        assert result["no_op"] is True
+        client.update_node.assert_not_called()
+        return
+    assert result["no_op"] is False
+    assert client.update_node.await_count == 1
+    request = client.update_node.call_args[0][1]
+    assert request.name == "Topic " + " ".join(expected)
+    assert result["tags"] == expected
+
+
+def test_dock_update_echo_keys_and_favorite_only_call(monkeypatch):
+    # A favorite-only call (no local) sets ONE attribute and echoes the
+    # recomputed verdict (§6.6.5).
+    client = _update_env(monkeypatch, "Topic #wfy-ns--local")
+    result = asyncio.run(server._anchor_dock_update_impl("D", favorite=True))
+    assert result["local"] is True
+    assert result["favorite"] is True
+    assert result["attributes"] == ["favorite", "local"]   # sorted list
+    assert result["families_updated"] == ["wfy-ns"]
+    assert result["tags"] == ["#wfy-ns--local", "#wfy-ns--fav"]
+    assert result["renamed"] is True
+    # Unsetting the last attribute leaves the bare base and echoes it.
+    client.update_node.reset_mock()
+    client2 = _update_env(monkeypatch, "Topic #wfy-ns--fav")
+    result2 = asyncio.run(server._anchor_dock_update_impl("D", favorite=False))
+    assert result2["attributes"] == []
+    assert result2["local"] is False and result2["favorite"] is False
+    assert result2["tags"] == ["#wfy-ns"]
+
+
+def test_dock_update_deprecated_only_target_is_refused(monkeypatch):
+    # A --deprecated-only node is NOT a Dock (I4): refused, zero writes.
+    client = _update_env(monkeypatch, "Topic #wfy-ns--deprecated")
+    with pytest.raises(RuntimeError, match="not an Anchor Dock"):
+        asyncio.run(server._anchor_dock_update_impl("D", favorite=True))
+    client.update_node.assert_not_called()
+
+
+def test_dock_update_families_shape_errors_are_loud_before_io(monkeypatch):
+    client = _update_env(monkeypatch, "Topic #wfy-ns")
+    # families with neither local nor favorite (topic-only call: the
+    # nothing-to-do ValueError legitimately fires first when NOTHING is
+    # requested, §6.6.1 order).
+    with pytest.raises(server._AnchorOperationError) as excinfo:
+        asyncio.run(server._anchor_dock_update_impl("D", topic="Topic", families="wfy-ns"))
+    assert excinfo.value.code == "invalid_parameter_combination"
+    # empty list / blank entry
+    with pytest.raises(server._AnchorOperationError) as excinfo:
+        asyncio.run(server._anchor_dock_update_impl("D", favorite=True, families=[]))
+    assert excinfo.value.code == "invalid_parameter_combination"
+    with pytest.raises(server._AnchorOperationError) as excinfo:
+        asyncio.run(server._anchor_dock_update_impl("D", favorite=True, families=[" # "]))
+    assert excinfo.value.code == "invalid_parameter_combination"
+    client.update_node.assert_not_called()
+
+
+def test_dock_update_nothing_to_do_message_names_favorite(monkeypatch):
+    _update_env(monkeypatch, "Topic #wfy-ns")
+    with pytest.raises(ValueError, match="topic, description, local and/or favorite"):
+        asyncio.run(server._anchor_dock_update_impl("D"))
+
+
+def test_dock_update_uses_configured_favorite_word_not_the_default(monkeypatch):
+    # NON-default favorite word 'star': setting favorite emits #wfy-ns--star;
+    # an existing --star tag is preserved (word kept) and unsettable.
+    reply = {
+        "note_session_local_postfixes": ["local"],
+        "note_session_favorite_postfixes": ["star"],
+    }
+    client = _update_env(monkeypatch, "Topic #wfy-ns", reply=reply)
+    result = asyncio.run(server._anchor_dock_update_impl("D", favorite=True))
+    assert result["tags"] == ["#wfy-ns--star"]
+    client.update_node.reset_mock()
+    client = _update_env(monkeypatch, "Topic #wfy-ns--star", reply=reply)
+    result = asyncio.run(server._anchor_dock_update_impl("D", favorite=False))
+    assert result["tags"] == ["#wfy-ns"]
+    assert result["favorite"] is False
+
+
+def test_dock_update_never_switches_families(monkeypatch):
+    # The §6.6.2 bug, locked: a mealplan-docks Dock updated with local=true
+    # stays a mealplan-docks Dock (the old transform canonicalised to
+    # base_tags[0] and silently switched the family).
+    client = _update_env(monkeypatch, "Topic #mealplan-docks")
+    result = asyncio.run(server._anchor_dock_update_impl("D", local=True))
+    assert result["tags"] == ["#mealplan-docks--local"]
+    request = client.update_node.call_args[0][1]
+    assert "wfy-ns" not in request.name
+
+
+# ---------------------------------------------------------------------------
+# dock.create / create_note_session (§6.7)
+# ---------------------------------------------------------------------------
+
+def _make_create_client(monkeypatch, etch_capture):
+    c = WorkFlowyClientNexus.__new__(WorkFlowyClientNexus)
+
+    async def _fake_export_nodes(node_id=None, use_cache=True, **kw):
+        return {"nodes": [
+            {"id": "PARENT", "name": "Anchor", "note": "", "parent_id": None},
+        ]}
+
+    c.export_nodes = _fake_export_nodes  # type: ignore[assignment]
+    monkeypatch.setattr(
+        nx, "_classify_node_map_state",
+        lambda uuid, nodes_by_id: {"state": "unmapped", "file_path": None},
+    )
+    monkeypatch.setattr(nx, "_anchor_target_guard_error", lambda verdict: None)
+
+    async def _fake_etch(parent_id, nodes, nodes_file=None):
+        etch_capture["nodes"] = nodes
+        return {"success": True, "nodes_created": 1,
+                "root_node_ids": ["root-1"], "errors": []}
+
+    c.workflowy_etch = _fake_etch  # type: ignore[assignment]
+    return c
+
+
+def test_create_note_session_attribute_tags(monkeypatch):
+    etch = {}
+    c = _make_create_client(monkeypatch, etch)
+
+    def _create(**kw):
+        return asyncio.run(c.create_note_session(
+            parent_uuid="PARENT", description="Topic", detail="note",
+            session_tags=["wfy-ns"], **kw,
+        ))
+
+    # favorite alone
+    _create(favorite_postfix="fav")
+    assert etch["nodes"][0]["name"] == "Topic #wfy-ns--fav"
+    # local + favorite: TWO tags, order local then favorite
+    _create(local_postfix="local", favorite_postfix="fav")
+    assert etch["nodes"][0]["name"] == "Topic #wfy-ns--local #wfy-ns--fav"
+    # neither: byte-identical to today
+    _create()
+    assert etch["nodes"][0]["name"] == "Topic #wfy-ns"
+    # local only: byte-identical to today
+    _create(local_postfix="local")
+    assert etch["nodes"][0]["name"] == "Topic #wfy-ns--local"
+    # extra tags are never postfixed
+    _create(extra_tags=["keep"], favorite_postfix="fav")
+    assert etch["nodes"][0]["name"] == "Topic #wfy-ns--fav #keep"
+    # idempotence guard: a session tag already ending in the word is not
+    # double-postfixed
+    asyncio.run(c.create_note_session(
+        parent_uuid="PARENT", description="Topic", detail="note",
+        session_tags=["wfy-ns--fav"], favorite_postfix="fav",
+    ))
+    assert etch["nodes"][0]["name"] == "Topic #wfy-ns--fav"
+
+
+def test_dock_create_impl_resolves_configured_favorite_word(monkeypatch):
+    # NON-default favorite word: the impl passes the FIRST configured word.
+    config = (
+        ["wfy-ns"], [], "PARENT",
+        {
+            "note_session_local_postfixes": ["local"],
+            "note_session_favorite_postfixes": ["star", "heart"],
+        },
+    )
+
+    async def _config(_tab):
+        return config
+
+    monkeypatch.setattr(server, "_resolve_note_session_config", _config)
+    seen = {}
+
+    class _Client:
+        async def create_note_session(self, **kwargs):
+            seen.update(kwargs)
+            return {"success": True, "nodes_created": 1, "root_node_ids": ["N"]}
+
+    monkeypatch.setattr(server, "get_client", lambda: _Client())
+    asyncio.run(server._anchor_dock_create_impl(
+        "Topic", "desc", local=True, favorite=True,
+    ))
+    assert seen["local_postfix"] == "local"
+    assert seen["favorite_postfix"] == "star"
+    # favorite=False -> None (byte-identical path)
+    seen.clear()
+    asyncio.run(server._anchor_dock_create_impl("Topic", "desc"))
+    assert seen["favorite_postfix"] is None and seen["local_postfix"] is None
+
+
+# ---------------------------------------------------------------------------
+# dock.promote (§6.7)
+# ---------------------------------------------------------------------------
+
+def _promote_env(monkeypatch, cache_name="Plain", reply=None):
+    config = (
+        ["wfy-ns"], [], None,
+        reply if reply is not None else {"note_session_local_postfixes": ["local"]},
+    )
+
+    async def _config(_tab):
+        return config
+
+    monkeypatch.setattr(server, "_resolve_note_session_config", _config)
+
+    async def _resolve(value, **_kw):
+        return value
+
+    monkeypatch.setattr(server, "_resolve_generic_node_handle", _resolve)
+    monkeypatch.setattr(
+        server, "_anchor_cache_by_id",
+        lambda: {"N": {"id": "N", "name": cache_name, "parent_id": None}},
+    )
+    monkeypatch.setattr(
+        server, "_classify_node_map_state", lambda *_a: {"state": "unmapped"}
+    )
+    added = []
+
+    async def _add(handle, tags):
+        added.append((handle, tags))
+        return {"success": True, "no_op": False, "tags_added": tags}
+
+    monkeypatch.setattr(server, "_tag_add_impl", _add)
+    return added
+
+
+def test_promote_favorite_and_local_attribute_lists(monkeypatch):
+    added = _promote_env(monkeypatch)
+    result = asyncio.run(server._anchor_dock_promote_impl("N", favorite=True))
+    assert result["success"] is True
+    # ONE call with the LIST: favorite alone.
+    assert added == [("N", ["#wfy-ns--fav"])]
+
+    added.clear()
+    asyncio.run(server._anchor_dock_promote_impl("N", local=True, favorite=True))
+    assert added == [("N", ["#wfy-ns--local", "#wfy-ns--fav"])]
+
+    added.clear()
+    asyncio.run(server._anchor_dock_promote_impl("N"))
+    assert added == [("N", ["#wfy-ns"])]
+
+
+def test_promote_already_dock_with_favorite_is_noop_and_teaches_update(monkeypatch):
+    added = _promote_env(monkeypatch, cache_name="Dock #wfy-ns")
+    result = asyncio.run(server._anchor_dock_promote_impl("N", favorite=True))
+    assert result["no_op"] is True
+    assert added == []                       # zero writes
+    assert "use dock.update(favorite=true) to add an attribute" in result["warnings"][0]
+    # Without favorite the warning text is unchanged from today.
+    result2 = asyncio.run(server._anchor_dock_promote_impl("N"))
+    assert result2["no_op"] is True
+    assert result2["warnings"] == ["already an Anchor Dock"]
+
+
+def test_promote_uses_configured_favorite_word(monkeypatch):
+    added = _promote_env(monkeypatch, reply={
+        "note_session_local_postfixes": ["local"],
+        "note_session_favorite_postfixes": ["star"],
+    })
+    asyncio.run(server._anchor_dock_promote_impl("N", favorite=True))
+    assert added == [("N", ["#wfy-ns--star"])]
+
+
+# ---------------------------------------------------------------------------
+# Registry describe (DoD 7): dock.update shows favorite + families + the two
+# new error codes; create/promote schemas carry favorite.
+# ---------------------------------------------------------------------------
+
+def test_registry_describe_discloses_the_favorite_surface():
+    registry = server.build_anchor_registry()
+    update = registry.describe_full("dock.update")
+    props = update["params_schema"]["properties"]
+    assert "favorite" in props and props["favorite"]["type"] == ["boolean", "null"]
+    assert "families" in props
+    assert props["families"]["type"] == ["string", "array", "null"]
+    assert props["families"]["items"] == {"type": "string"}
+    codes = registry.resolve("dock.update").domain_error_codes
+    assert "dock_families_ambiguous" in codes
+    assert "dock_family_not_on_node" in codes
+    assert "favorite" in registry.resolve("dock.create").params_schema["properties"]
+    assert "favorite" in registry.resolve("dock.promote").params_schema["properties"]
+    # The family summary teaches the tag family (one sentence, §6.10).
+    summary = registry.family_summary
+    assert "Dock tags are a family" in summary
+    assert "#‹base›--deprecated is in the family but is NOT a Dock" in summary
+    # Every dock.update example validates against the schema.
+    spec = registry.resolve("dock.update")
+    for example in registry.describe_full("dock.update")["examples"]:
+        validate_params(spec, example["call"].get("params") or {})

@@ -27515,7 +27515,7 @@ async def _anchor_dock_list_impl(
 
 # @beacon[
 #   id=mcp-api@anchor-dock-create,
-#   role=⚡ _anchor_dock_create_impl(topic, description, parent_handle, local, extra_tags, target_tab),
+#   role=⚡ _anchor_dock_create_impl(topic, description, parent_handle, local, extra_tags, target_tab, favorite),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
 #   kind=ast,
 # ]
@@ -27526,6 +27526,8 @@ async def _anchor_dock_create_impl(
     local: bool = False,
     extra_tags: list[str] | str | None = None,
     target_tab: str | None = None,
+    *,
+    favorite: bool = False,
 ) -> dict:
     """Create one node and promote it immediately into an Anchor Dock."""
 
@@ -27533,6 +27535,7 @@ async def _anchor_dock_create_impl(
     cfg_tags, _global_tags, default_parent, reply = (
         await _resolve_note_session_config(target_tab)
     )
+    postfix_kwargs = _anchor_postfix_kwargs_from_reply(reply)
     resolved_parent = str(parent_handle or "").strip() or str(default_parent or "").strip()
     if parent_handle is not None and str(parent_handle).strip():
         resolved_parent = await _resolve_generic_node_handle(
@@ -27552,7 +27555,10 @@ async def _anchor_dock_create_impl(
     if isinstance(extra_tags, str):
         extra_tags = [extra_tags]
     local_postfix = (
-        _local_anchor_postfixes_from_reply(reply)[0] if local else None
+        postfix_kwargs["local_postfixes"][0] if local else None
+    )
+    favorite_postfix = (
+        postfix_kwargs["favorite_postfixes"][0] if favorite else None
     )
     return await client.create_note_session(
         parent_uuid=resolved_parent,
@@ -27561,15 +27567,16 @@ async def _anchor_dock_create_impl(
         session_tags=session_tags,
         extra_tags=list(extra_tags or []),
         local_postfix=local_postfix,
+        favorite_postfix=favorite_postfix,
     )
 
 
 # @beacon[
 #   id=mcp-api@anchor-dock-update,
-#   role=⚡ _anchor_dock_update_impl(dock_handle, topic, description, local, target_tab),
+#   role=⚡ _anchor_dock_update_impl(dock_handle, topic, description, local, target_tab, favorite, families),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
 #   kind=ast,
-#   comment=Atomic Dock update front. All name work goes through _node_edit_core + the ONE protected-name composer from ONE live GET snapshot (title, AP-ID, and the tag list the locality transform rewrites never mix cache/live). Topic follows the public protected-name rules (supplied tags/AP changes rejected); explicit locality is the ONLY tag rewrite, delivered via the narrow _tag_transform channel (removes every recognized global/local Dock form, adds exactly one canonical form, preserves all unrelated tags) in the same single node write.
+#   comment=Atomic Dock update front. All name work goes through _node_edit_core + the ONE protected-name composer from ONE live GET snapshot (title, AP-ID, and the tag list the attribute transform rewrites never mix cache/live). Topic follows the public protected-name rules (supplied tags/AP changes rejected); explicit local/favorite attribute writes are the ONLY tag rewrite, delivered via the narrow _tag_transform channel as a per-FAMILY set/unset-ONE-attribute transform (I6/I7): for each targeted family it removes ONLY that family's proper tags and re-inserts one canonical tag per remaining attribute (fixed order local, favorite; existing words preserved; bare base when the last attribute is unset -- Dock identity is never deleted), leaving every other family's tags, every --deprecated tag, every unknown-postfix tag and every unrelated tag byte-for-byte in place. NEVER canonicalises to base_tags[0] (the old family-switch bug). families= names the family to write when the node carries more than one (dock_families_ambiguous otherwise; a family without a proper tag on the node is dock_family_not_on_node; --deprecated-only does not count as present). Zero writes on any validation error. One live GET, at most one write.
 # ]
 async def _anchor_dock_update_impl(
     dock_handle: str,
@@ -27577,21 +27584,69 @@ async def _anchor_dock_update_impl(
     description: str | None = None,
     local: bool | None = None,
     target_tab: str | None = None,
+    *,
+    favorite: bool | None = None,
+    families: str | list[str] | None = None,
 ) -> dict:
-    """Update a Dock, canonicalizing locality in one Workflowy write when asked."""
+    """Update a Dock, setting/unsetting ONE attribute per family in one write.
 
-    if topic is None and description is None and local is None:
-        raise ValueError("anchor.dock.update requires topic, description, and/or local.")
+    ``local`` / ``favorite`` set (True) or unset (False) exactly ONE attribute
+    each; every other attribute, every other family's tags, every
+    ``--deprecated`` tag and every unrelated tag ride through byte-for-byte.
+    Unsetting the LAST attribute leaves the bare base tag -- Dock identity is
+    never deleted by an attribute change (I7). ``families`` names the Dock
+    family (base tag, one string or a list) the attribute write targets; it is
+    required when the node carries proper tags from more than one family and
+    must name families actually present on the node.
+    """
+
+    if topic is None and description is None and local is None and favorite is None:
+        raise ValueError(
+            "anchor.dock.update requires topic, description, local and/or favorite."
+        )
     if topic is not None and "note session" in topic.lower():
         raise ValueError(
             "topic must not contain the words 'note session'; the Dock tag supplies identity."
         )
 
+    # ---- families: pure shape validation BEFORE any I/O (§6.6.1/§6.6.3) ----
+    normalized_families: list[str] | None = None
+    if families is not None:
+        if local is None and favorite is None:
+            raise _AnchorOperationError(
+                "invalid_parameter_combination",
+                "families only applies together with local and/or favorite; "
+                "it selects the Dock family an ATTRIBUTE write targets.",
+            )
+        raw_families = [families] if isinstance(families, str) else families
+        if not isinstance(raw_families, (list, tuple)) or not raw_families:
+            raise _AnchorOperationError(
+                "invalid_parameter_combination",
+                "families must be one family base tag (string) or a non-empty "
+                "list of them.",
+            )
+        normalized_families = []
+        for entry in raw_families:
+            if not isinstance(entry, str):
+                raise _AnchorOperationError(
+                    "invalid_parameter_combination",
+                    f"families entries must be strings; got {entry!r}.",
+                )
+            fam = entry.strip()
+            if fam.startswith("#"):
+                fam = fam[1:].strip()
+            if not fam:
+                raise _AnchorOperationError(
+                    "invalid_parameter_combination",
+                    "families entries must be non-empty family base tags.",
+                )
+            if fam not in normalized_families:
+                normalized_families.append(fam)  # de-dup, keep given order
+
     base_tags, _global_tags, _default_parent, reply = (
         await _resolve_note_session_config(target_tab)
     )
     postfix_kwargs = _anchor_postfix_kwargs_from_reply(reply)
-    local_postfixes = postfix_kwargs["local_postfixes"]
     resolved = await _resolve_generic_node_handle(
         dock_handle, label="anchor.dock.update (dock_handle)"
     )
@@ -27634,43 +27689,114 @@ async def _anchor_dock_update_impl(
     if not verdict.get("is_anchor"):
         raise RuntimeError(f"Node {resolved} is not an Anchor Dock; refusing to update it.")
 
-    # The NARROW dedicated tag channel: this transform is the ONLY tag rewrite
-    # anchor.dock.update may perform. It removes every recognized global/local
-    # Dock tag form and inserts exactly one canonical form at the first
-    # removed position; every UNRELATED tag rides through untouched.
-    def _locality_transform(tags: list[str]) -> list[str]:
-        first_base = str((base_tags or [""])[0]).strip().lstrip("#")
-        if not first_base:
-            raise RuntimeError("No canonical Anchor Dock tag is configured.")
-        desired_body = first_base
-        if local:
-            desired_body += f"{POSTFIX_SEP}{local_postfixes[0]}"
-        desired = f"#{desired_body}"
-        kept: list[str] = []
-        insertion_index: int | None = None
-        for actual in tags:
-            body = str(actual).strip().lstrip("#")
-            recognized = any(
-                match_anchor_tag(
-                    body,
-                    str(base).strip().lstrip("#"),
-                    local_postfixes=local_postfixes,
+    # ---- Family selection (§6.6.3) — on the LIVE tags, before any write ----
+    # present = the families that have at least one PROPER tag on the node
+    # (a family present only via --deprecated is NOT "on the node").
+    present = list(verdict.get("matched_bases") or ())
+    targets: list[str] = []
+    if local is not None or favorite is not None:
+        if normalized_families is None:
+            if len(present) == 1:
+                targets = [present[0]]
+            else:
+                # NEVER pick base_tags[0]: two or more families on the node is
+                # a choice only the caller may make.
+                raise _AnchorOperationError(
+                    "dock_families_ambiguous",
+                    (
+                        f"Dock carries tags from {len(present)} families "
+                        f"({', '.join('#' + fam for fam in present)}); pass "
+                        "families='‹one›' or families=[…] to say which to update"
+                    ),
+                    extra={"families_present": present},
                 )
-                is not None
-                for base in base_tags
-            )
-            if recognized:
-                if insertion_index is None:
-                    insertion_index = len(kept)
-                continue
-            kept.append(actual)
-        if insertion_index is None:
-            insertion_index = len(kept)
-        kept.insert(insertion_index, desired)
-        return kept
+        else:
+            for fam in normalized_families:
+                if fam not in present:
+                    raise _AnchorOperationError(
+                        "dock_family_not_on_node",
+                        (
+                            f"family #{fam} has no proper Dock tag on this node; "
+                            f"present: {', '.join('#' + f for f in present) or '(none)'} "
+                            "(a family carried only via a --deprecated tag does not count)"
+                        ),
+                        extra={"requested": fam, "families_present": present},
+                    )
+                targets.append(fam)
 
-    tag_transform = _locality_transform if local is not None else None
-    if topic is None and local is None:
+    # The NARROW dedicated tag channel: this transform is the ONLY tag rewrite
+    # anchor.dock.update may perform. Per targeted family it removes ONLY that
+    # family's PROPER tags and re-inserts one canonical tag per remaining
+    # attribute at the first removed position (§6.6.4). Left in place,
+    # untouched and in position: --deprecated tags of the family,
+    # unknown-postfix tags (#F--expand), every tag of every other family,
+    # every unrelated tag. The named anti-pattern -- "remove every recognised
+    # form, insert one canonical tag" -- is exactly what this is NOT.
+    def _attribute_transform(tags: list[str]) -> list[str]:
+        working = list(tags)
+        for fam in targets:
+            # 1. Collect the family's PROPER tags (ALL occurrences, duplicates
+            #    included): (index, attribute, postfix).
+            found: list[tuple[int, str | None, str]] = []
+            for idx, tag in enumerate(working):
+                m = match_anchor_tag(str(tag), fam, **postfix_kwargs)
+                if m is None or m["attribute"] == "deprecated":
+                    continue
+                found.append((idx, m["attribute"], m["postfix"]))
+            first_index = found[0][0] if found else None
+            # existing_word[a] = the postfix of the FIRST proper tag carrying a.
+            existing_word: dict[str, str] = {}
+            # 2. attrs asserted by the proper tags (a bare base asserts none).
+            attrs: set[str] = set()
+            for _idx, attr, word in found:
+                if attr is not None:
+                    attrs.add(attr)
+                    existing_word.setdefault(attr, word)
+            # 3. Apply the requested set/unset, ONE attribute at a time.
+            if local is not None:
+                attrs = (attrs | {"local"}) if local else (attrs - {"local"})
+            if favorite is not None:
+                attrs = (attrs | {"favorite"}) if favorite else (attrs - {"favorite"})
+            # 4. Remove every proper tag of THIS family; everything else stays
+            #    in place, untouched and in position.
+            remove_idx = {idx for idx, _attr, _word in found}
+            kept = [tag for idx, tag in enumerate(working) if idx not in remove_idx]
+            insert_at = (
+                len(kept)
+                if first_index is None
+                else sum(
+                    1 for idx in range(len(working))
+                    if idx < first_index and idx not in remove_idx
+                )
+            )
+            # 5. Build the canonical block: bare base when no attribute
+            #    remains (identity is never deleted, I7); else one tag per
+            #    attribute in the FIXED order local, favorite, preserving the
+            #    word already on the node and falling back to the FIRST
+            #    configured word for a newly-set attribute.
+            block: list[str] = []
+            if not attrs:
+                block = [f"#{fam}"]
+            else:
+                for attr in ("local", "favorite"):
+                    if attr not in attrs:
+                        continue
+                    if attr in existing_word:
+                        word = existing_word[attr]
+                    elif attr == "local":
+                        word = postfix_kwargs["local_postfixes"][0]
+                    else:
+                        word = postfix_kwargs["favorite_postfixes"][0]
+                    block.append(f"#{fam}{POSTFIX_SEP}{word}")
+            # 6. Insert the block at the first removed position (append if none).
+            kept[insert_at:insert_at] = block
+            working = kept
+        return working
+
+    tag_transform = (
+        _attribute_transform if (local is not None or favorite is not None) else None
+    )
+    if topic is None and local is None and favorite is None:
         # Description-only update: the name is NOT being edited, so do NOT
         # recompose it. Recomposing would normalize the trailing region
         # (trident / presentation markup peeled, canonical tag re-join) and
@@ -27697,12 +27823,18 @@ async def _anchor_dock_update_impl(
         name_changed = final_name != current_name
     note_changed = description is not None
     if not name_changed and not note_changed:
+        no_op_verdict = classify_anchor_tags(final_tags, base_tags, **postfix_kwargs)
         return {
             "success": True,
             "node_id": resolved,
             "no_op": True,
             "old_name": current_name,
             "new_name": current_name,
+            "local": bool(no_op_verdict.get("is_local")),
+            "favorite": bool(no_op_verdict.get("is_favorite")),
+            "attributes": sorted(no_op_verdict.get("attributes") or ()),
+            "families_updated": list(targets),
+            "tags": final_tags,
             "warnings": [],
         }
 
@@ -27713,6 +27845,8 @@ async def _anchor_dock_update_impl(
         _tag_transform=tag_transform if name_changed else None,
         _current_node=live_node,
     )
+    # §6.6.5: recompute the classifier verdict on the FINAL tags and echo it.
+    final_verdict = classify_anchor_tags(final_tags, base_tags, **postfix_kwargs)
     result: dict[str, Any] = {
         "success": True,
         "node_id": resolved,
@@ -27721,7 +27855,10 @@ async def _anchor_dock_update_impl(
         "new_name": final_name,
         "renamed": name_changed,
         "description_updated": description is not None,
-        "local": bool(local) if local is not None else bool(verdict.get("is_local")),
+        "local": bool(final_verdict.get("is_local")),
+        "favorite": bool(final_verdict.get("is_favorite")),
+        "attributes": sorted(final_verdict.get("attributes") or ()),
+        "families_updated": list(targets),
         "tags": final_tags,
         "warnings": [],
     }
@@ -27737,7 +27874,7 @@ async def _anchor_dock_update_impl(
 
 # @beacon[
 #   id=mcp-api@anchor-dock-promote,
-#   role=⚡ _anchor_dock_promote_impl(node_handle, local, target_tab),
+#   role=⚡ _anchor_dock_promote_impl(node_handle, local, target_tab, favorite),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
 #   kind=ast,
 # ]
@@ -27745,6 +27882,8 @@ async def _anchor_dock_promote_impl(
     node_handle: str,
     local: bool = False,
     target_tab: str | None = None,
+    *,
+    favorite: bool = False,
 ) -> dict:
     """Promote an existing safe node into an Anchor Dock without touching children."""
 
@@ -27754,7 +27893,6 @@ async def _anchor_dock_promote_impl(
         await _resolve_note_session_config(target_tab)
     )
     postfix_kwargs = _anchor_postfix_kwargs_from_reply(reply)
-    local_postfixes = postfix_kwargs["local_postfixes"]
     resolved = await _resolve_generic_node_handle(
         node_handle, label="anchor.dock.promote (node_handle)"
     )
@@ -27765,7 +27903,11 @@ async def _anchor_dock_promote_impl(
     _base, tags = split_name_and_tags(str(node.get("name") or node.get("nm") or ""))
     verdict = classify_anchor_tags(tags, base_tags, **postfix_kwargs)
     if verdict.get("is_anchor"):
+        # Already a Dock → no-op EVEN IF favorite=true was passed: adding an
+        # attribute to an existing Dock is dock.update's job (§6.7).
         warning = "already an Anchor Dock"
+        if favorite:
+            warning += "; use dock.update(favorite=true) to add an attribute"
         return {
             "success": True,
             "node_id": resolved,
@@ -27779,10 +27921,21 @@ async def _anchor_dock_promote_impl(
     first_base = str((base_tags or [""])[0]).strip().lstrip("#")
     if not first_base:
         raise RuntimeError("No Anchor Dock tag is configured on the target tab.")
-    tag_value = f"#{first_base}"
+    # ONE tag per attribute (never stacked), local BEFORE favorite; the bare
+    # base when neither attribute is requested. ONE _tag_add_impl call (it
+    # accepts a list) so a failure leaves either nothing or the complete set.
+    tags_to_add: list[str] = []
     if local:
-        tag_value += f"{POSTFIX_SEP}{local_postfixes[0]}"
-    result = await _tag_add_impl(resolved, tag_value)
+        tags_to_add.append(
+            f"#{first_base}{POSTFIX_SEP}{postfix_kwargs['local_postfixes'][0]}"
+        )
+    if favorite:
+        tags_to_add.append(
+            f"#{first_base}{POSTFIX_SEP}{postfix_kwargs['favorite_postfixes'][0]}"
+        )
+    if not tags_to_add:
+        tags_to_add = [f"#{first_base}"]
+    result = await _tag_add_impl(resolved, tags_to_add)
     if isinstance(result, dict):
         result.setdefault("warnings", [])
         if map_verdict.get("state") in ("file", "inside_file"):
@@ -29834,6 +29987,10 @@ def build_anchor_registry() -> OperationRegistry:
         "anchor",
         (
             "Anchor Dock containers and Anchor Point capture/citation operations. "
+            "Dock tags are a family: #‹base› (Dock), #‹base›--local (local), "
+            "#‹base›--fav (favorite, ⭐); dock.list defaults to favorites_only=true "
+            "(full list when nothing is starred, or favorites_only=false); "
+            "#‹base›--deprecated is in the family but is NOT a Dock. "
             "Anchor Points are ordinary Workflowy nodes: use node.read for exact "
             "notes or numbered line windows (offset/limit/with_line_numbers), "
             "node.search for line-numbered grep, and node.edit for note edits. "
@@ -29901,6 +30058,11 @@ def build_anchor_registry() -> OperationRegistry:
             return _error("dock.list", exc)
 
     async def _create(params: dict[str, Any]) -> dict:
+        # favorite is forwarded ONLY when the key is present; otherwise the
+        # impl default (False) is the single authority (dock.list pattern).
+        create_kwargs: dict[str, Any] = {}
+        if "favorite" in params:
+            create_kwargs["favorite"] = params["favorite"]
         result = await _anchor_dock_create_impl(
             params["topic"],
             params["description"],
@@ -29908,6 +30070,7 @@ def build_anchor_registry() -> OperationRegistry:
             params.get("local", False),
             params.get("extra_tags"),
             params.get("target_tab"),
+            **create_kwargs,
         )
         return make_mutation_ack(
             operation="anchor.dock.create",
@@ -29927,8 +30090,12 @@ def build_anchor_registry() -> OperationRegistry:
                 params.get("description"),
                 params.get("local"),
                 params.get("target_tab"),
+                favorite=params.get("favorite"),
+                families=params.get("families"),
             )
         except ProtectedNameViolation as exc:
+            return _error("dock.update", exc)
+        except _AnchorOperationError as exc:
             return _error("dock.update", exc)
         return make_mutation_ack(
             operation="anchor.dock.update",
@@ -29938,8 +30105,14 @@ def build_anchor_registry() -> OperationRegistry:
         )
 
     async def _promote(params: dict[str, Any]) -> dict:
+        # favorite forwarded ONLY when present (impl default False is the
+        # single authority — the dock.list handler pattern).
+        promote_kwargs: dict[str, Any] = {}
+        if "favorite" in params:
+            promote_kwargs["favorite"] = params["favorite"]
         result = await _anchor_dock_promote_impl(
-            params["node_handle"], params.get("local", False), params.get("target_tab")
+            params["node_handle"], params.get("local", False), params.get("target_tab"),
+            **promote_kwargs,
         )
         return make_mutation_ack(
             operation="anchor.dock.promote",
@@ -30165,7 +30338,7 @@ def build_anchor_registry() -> OperationRegistry:
             cache_backed=True,
             summary="Create a node and promote it immediately into an Anchor Dock.",
             side_effects=("workflowy_mutation",), async_mode="never",
-            params_schema={"type":"object","properties":{"topic":{"type":"string"},"description":{"type":"string"},"parent_handle":string_null,"local":{"type":"boolean"},"extra_tags":tags,"target_tab":string_null},"required":["topic","description"],"additionalProperties":False},
+            params_schema={"type":"object","properties":{"topic":{"type":"string"},"description":{"type":"string"},"parent_handle":string_null,"local":{"type":"boolean"},"favorite":{"type":"boolean"},"extra_tags":tags,"target_tab":string_null},"required":["topic","description"],"additionalProperties":False},
             returns={"description":"Standardized mutation acknowledgement."},
             examples=({"call":{"verb":"dock.create","params":{"topic":"Project notes","description":"Working context."}}},),
             related=("anchor.dock.promote",), handler=_create,
@@ -30174,21 +30347,21 @@ def build_anchor_registry() -> OperationRegistry:
         OperationSpec(
             family="anchor", verb="dock.update",
             cache_backed=True,
-            summary="Update Dock topic, description, or canonical global/local status. Topic renames follow the protected-name rules: supplied trailing #tags or a new/changed leading [ap:] handle are loud errors; existing tags and AP-ID are preserved automatically.",
+            summary="Update Dock topic or description, or set/unset local and favorite (one tag per attribute; other attributes and other families' tags preserved; `families` names the Dock family when a node carries more than one). Topic renames follow the protected-name rules: supplied trailing #tags or a new/changed leading [ap:] handle are loud errors; existing tags and AP-ID are preserved automatically.",
             side_effects=("workflowy_mutation",), async_mode="never",
-            params_schema={"type":"object","properties":{"dock_handle":handle,"topic":{"type":["string","null"],"description":"New Dock topic (ordinary title text only). Trailing #tags are rejected (use tag.add/remove/rename); a new/changed [ap:] handle is rejected (anchor.point.assign_id assigns, anchor.point.remove_id removes). Existing tags and AP-ID are preserved automatically."},"description":string_null,"local":{"type":["boolean","null"]},"target_tab":string_null},"required":["dock_handle"],"additionalProperties":False},
-            returns={"description":"Standardized mutation acknowledgement."},
-            examples=({"call":{"verb":"dock.update","params":{"dock_handle":"UUID","local":True}}},),
+            params_schema={"type":"object","properties":{"dock_handle":handle,"topic":{"type":["string","null"],"description":"New Dock topic (ordinary title text only). Trailing #tags are rejected (use tag.add/remove/rename); a new/changed [ap:] handle is rejected (anchor.point.assign_id assigns, anchor.point.remove_id removes). Existing tags and AP-ID are preserved automatically."},"description":string_null,"local":{"type":["boolean","null"],"description":"Set (true) / unset (false) the LOCAL attribute -- adds/removes the one #‹base›--local-family tag; every other attribute and tag is preserved. Unsetting the last attribute leaves the bare Dock tag (identity is never deleted). Omit to leave locality untouched."},"favorite":{"type":["boolean","null"],"description":"Set (true) / unset (false) the ⭐ FAVORITE attribute -- adds/removes the one #‹base›--fav-family tag; every other attribute and tag is preserved. Unsetting the last attribute leaves the bare Dock tag (identity is never deleted). Omit to leave favorite untouched. The human path is tag.add/tag.remove of the favorite tag."},"families":{"type":["string","array","null"],"items":{"type":"string"},"description":"Family selector for the attribute write: one Dock family base tag (or a list of them), '#' optional. Omit when the node carries a single Dock family (that family is updated); REQUIRED when it carries proper tags from more than one family -- otherwise dock_families_ambiguous (the tool never picks one for you). A family with no proper Dock tag on the node is refused (dock_family_not_on_node); a family present only via a --deprecated tag does not count. Other families' tags are left alone."},"target_tab":string_null},"required":["dock_handle"],"additionalProperties":False},
+            returns={"description":"Standardized mutation acknowledgement; the detail echoes local, favorite, attributes (sorted), families_updated and the final tags."},
+            examples=({"call":{"verb":"dock.update","params":{"dock_handle":"UUID","local":True}}},{"call":{"verb":"dock.update","params":{"dock_handle":"UUID","favorite":True}}},),
             related=("anchor.dock.demote","anchor.point.assign_id","anchor.point.remove_id"), handler=_update,
             param_aliases={"node_id":"dock_handle"},
-            domain_error_codes=("tags_in_name_rejected","ap_id_mutation_rejected"),
+            domain_error_codes=("tags_in_name_rejected","ap_id_mutation_rejected","dock_families_ambiguous","dock_family_not_on_node"),
         ),
         OperationSpec(
             family="anchor", verb="dock.promote",
             cache_backed=True,
-            summary="Promote an existing safe node into an Anchor Dock.",
+            summary="Promote an existing safe node into an Anchor Dock; already a Dock → no-op; attributes on an existing Dock are dock.update's job.",
             side_effects=("workflowy_mutation",), async_mode="never",
-            params_schema={"type":"object","properties":{"node_handle":handle,"local":{"type":"boolean"},"target_tab":string_null},"required":["node_handle"],"additionalProperties":False},
+            params_schema={"type":"object","properties":{"node_handle":handle,"local":{"type":"boolean"},"favorite":{"type":"boolean"},"target_tab":string_null},"required":["node_handle"],"additionalProperties":False},
             returns={"description":"Idempotent standardized mutation acknowledgement."},
             examples=({"call":{"verb":"dock.promote","params":{"node_handle":"UUID"}}},),
             related=("anchor.dock.demote",), handler=_promote,
