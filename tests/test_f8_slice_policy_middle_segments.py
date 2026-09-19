@@ -211,16 +211,42 @@ def test_multi_prefix_only_A_present_and_live():
 
 
 # ---------------------------------------------------------------------------
-# Curation predicate (since="curated") -- looser on postfix, strict on family
+# Curation predicate (since="curated") -- deprecated counts, presentation
+# postfixes (--suppress / --expand) do NOT, strict on family
 # ---------------------------------------------------------------------------
 
 
-def test_curated_counts_deprecated_and_suppressed_variants():
-    # A --deprecated / --suppress variant is STILL curated (triaging is a
-    # curation act), including middle-segment variants.
+def test_curated_counts_deprecated_variants():
+    # A --deprecated variant is STILL curated (triaging is a curation act),
+    # including middle-segment variants. (The "#comm-jim--suppress is STILL
+    # curated" assertion that used to live here pinned the Session-019
+    # curated-cursor bug; it moved, flipped, into
+    # test_curated_ignores_suppress_and_expand_variants below.)
     assert node_is_curated_for_prefixes("X #comm-jim-teams--deprecated", JP)
-    assert node_is_curated_for_prefixes("X #comm-jim--suppress", JP)
     assert node_is_curated_for_prefixes("X #comm-jim", JP)
+
+
+def test_curated_ignores_suppress_and_expand_variants():
+    # --suppress / --expand are PRESENTATION postfixes (a lens carve-out /
+    # auto-expansion), NOT curation acts: they must NOT move the curation
+    # cursor. Session-019 bug: a nested program Dock root tagged
+    # #curated--suppress became the newest "curated" node and stranded every
+    # AP captured before it.
+    assert not node_is_curated_for_prefixes("X #comm-jim--suppress", JP)
+    assert not node_is_curated_for_prefixes("X #comm-jim--expand", JP)
+    # middle-segment presentation variants are equally non-curating
+    assert not node_is_curated_for_prefixes("X #comm-jim-teams--suppress", JP)
+    assert not node_is_curated_for_prefixes("X #comm-jim-teams--expand", JP)
+    # a different family's presentation variant never curated anyway
+    assert not node_is_curated_for_prefixes("X #comm-jimx--suppress", JP)
+    # presentation variants in the NOTE field are equally non-curating
+    assert not node_is_curated_for_prefixes("X", JP, note="body #comm-jim--suppress")
+    # ...but a co-present plain or --deprecated variant of the family still
+    # curates the node (the non-presentation match counts)
+    assert node_is_curated_for_prefixes("X #comm-jim--suppress #comm-jim", JP)
+    assert node_is_curated_for_prefixes(
+        "X #comm-jim--suppress #comm-jim-teams--deprecated", JP
+    )
 
 
 def test_curated_respects_family_boundary():

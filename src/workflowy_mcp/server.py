@@ -14957,7 +14957,7 @@ def _compute_since_window_pivot(
 #   id=slice-groups@curated-high-water-mark,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=GLIMPSE `since="curated"` FORM-B PIVOT (the self-maintaining curation cursor). Walks the /nodes-export cache subtree under root_uuid, finds every node that has been CURATED = carries any tag matching an active slice prefix INCLUDING --deprecated/--suppress variants (via node_is_curated_for_prefixes -- deliberately looser than slice MEMBERSHIP, because deprecating/suppressing a tag is itself a curation act the user must not re-encounter). For each curated node it computes that node's branch-date using the SAME rule the sort uses (_branch_timestamp_key_static over the node's root->leaf cache path: created=the curated node's own createdAt; modified=branch-max modifiedAt down to it), and returns the MAX (ascending; MIN for descending) = the high-water mark. Everything strictly newer than this in the shared-tail prune is the UNCURATED tail. Returns None when NOTHING under root is curated yet (no group tag anywhere) so the tail shows the whole subtree (all of it is 'new since last curated'). Cache-only; pure aside from the cache read.
+#   comment=GLIMPSE `since="curated"` FORM-B PIVOT (the self-maintaining curation cursor). Walks the /nodes-export cache subtree under root_uuid, finds every node that has been CURATED = carries any tag matching an active slice prefix INCLUDING --deprecated variants but EXCLUDING the --suppress/--expand PRESENTATION variants (via node_is_curated_for_prefixes -- deliberately looser than slice MEMBERSHIP on the triage axis, because deprecating a tag is itself a curation act the user must not re-encounter; suppressing/expanding one is a lens carve-out, NOT triage, and must not move the cursor -- Session-019 curated-cursor fix). For each curated node it computes that node's branch-date using the SAME rule the sort uses (_branch_timestamp_key_static over the node's root->leaf cache path: created=the curated node's own createdAt; modified=branch-max modifiedAt down to it), and returns the MAX (ascending; MIN for descending) = the high-water mark. Everything strictly newer than this in the shared-tail prune is the UNCURATED tail. Returns None when NOTHING under root is curated yet (no group tag anywhere) so the tail shows the whole subtree (all of it is 'new since last curated'). Cache-only; pure aside from the cache read.
 # ]
 def _compute_curated_high_water_mark(
     *,
@@ -14970,9 +14970,11 @@ def _compute_curated_high_water_mark(
     """Form-B pivot: branch-date of the most-recent CURATED node under root.
 
     A node is "curated" iff it carries any tag matching an active prefix,
-    including ``--deprecated`` / ``--suppress`` variants (see
+    including ``--deprecated`` variants but NOT the ``--suppress`` /
+    ``--expand`` presentation variants (see
     :func:`node_is_curated_for_prefixes` -- looser than slice membership on
-    purpose). For each curated node we compute its branch-date with the SAME
+    the triage axis on purpose). For each curated node we compute its
+    branch-date with the SAME
     rule the sort/prune use (:meth:`WorkFlowyClientNexus._branch_timestamp_
     key_static` over its root->leaf cache path) and return the extremum
     (max ascending / min descending). Returns ``None`` when nothing under
@@ -14983,8 +14985,11 @@ def _compute_curated_high_water_mark(
     injecting ``node_is_curated_for_prefixes`` (bound to ``active_prefixes``) as
     the ``curated_predicate``. Passing the predicate IN keeps the pure module
     free of any ``f8_slice_policy`` import (no import cycle); the curation rule
-    -- looser than slice membership on purpose, so ``--deprecated`` /
-    ``--suppress`` variants still count as curated -- is unchanged.
+    -- looser than slice membership on the triage axis on purpose, so
+    ``--deprecated`` variants still count as curated while the
+    ``--suppress`` / ``--expand`` presentation variants never move the cursor
+    (Session-019 curated-cursor fix) -- lives entirely in the predicate; this
+    wrapper is postfix-agnostic.
     """
     def _curated_predicate(name: str, note: str) -> bool:
         return node_is_curated_for_prefixes(name, active_prefixes, note=note)
