@@ -101,6 +101,10 @@ def test_config_get_shapes_extension_settings_and_policy(monkeypatch):
         "canonical_tags": ["canonical-a", "canonical-b"],
         "anchor_dock_tags": ["wfy-ns"],
         "local_dock_postfixes": ["local", "nested"],
+        # The reply carries no note_session_favorite_postfixes /
+        # note_session_deprecated_postfixes keys -> the shipped defaults.
+        "favorite_dock_postfixes": ["fav"],
+        "deprecated_dock_postfixes": ["deprecated"],
         "slice_postfixes": {
             "expand": "open",
             "suppress": "hide",

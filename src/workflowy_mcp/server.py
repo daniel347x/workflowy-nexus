@@ -114,6 +114,8 @@ from .f8_slice_policy import (
     DEFAULT_DEPRECATED_POSTFIX,
     DEFAULT_SUPPRESS_POSTFIX,
     DEFAULT_LOCAL_ANCHOR_POSTFIX,
+    DEFAULT_FAVORITE_ANCHOR_POSTFIX,
+    DEFAULT_DEPRECATED_ANCHOR_POSTFIX,
     # NOTE: SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED is no longer imported here.
     # After the spec-hoist, every server-side STAGE-1 admission reads
     # exclude_completed OFF its RenderProjectionSpec (whose field defaults to
@@ -6490,7 +6492,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 return
             boundary_predicate = build_anchor_boundary_predicate(
                 _anchor_tags,
-                local_postfixes=_local_anchor_postfixes_from_reply(_settings_reply),
+                **_anchor_postfix_kwargs_from_reply(_settings_reply),
             )
 
         # -- LIGHTNING ROD: gather short-circuit ------------------------------
@@ -14536,6 +14538,8 @@ async def _system_config_get_impl(target_tab: str | None = None) -> dict:
         "canonical_tags": list(canonical_tags),
         "anchor_dock_tags": list(anchor_tags),
         "local_dock_postfixes": _local_anchor_postfixes_from_reply(reply),
+        "favorite_dock_postfixes": _favorite_anchor_postfixes_from_reply(reply),
+        "deprecated_dock_postfixes": _deprecated_anchor_postfixes_from_reply(reply),
         "slice_postfixes": {
             "expand": operands["auto_expand"],
             "suppress": operands["suppress"],
@@ -14647,7 +14651,7 @@ def build_system_registry() -> OperationRegistry:
             family="system",
             verb="config.get",
             cache_backed=False,
-            summary="Read canonical tags, Dock settings, postfixes, and defaults.",
+            summary="Read canonical tags, Dock settings (incl. favorite_dock_postfixes and deprecated_dock_postfixes), postfixes, and defaults.",
             side_effects=("pure_read",),
             async_mode="never",
             params_schema={
@@ -18500,7 +18504,7 @@ async def _lightning_rod_from_cache(
             return {"success": False, "error": ("descend_policy='stop_at_child_anchors' needs the live anchor-tag config, which could not be read (" + str(e) + "). Open Workflowy (with the GLIMPSE extension connected) and retry, or omit descend_policy.")}
         _boundary_predicate = build_anchor_boundary_predicate(
             _anchor_tags,
-            local_postfixes=_local_anchor_postfixes_from_reply(_settings_reply),
+            **_anchor_postfix_kwargs_from_reply(_settings_reply),
         )
 
     # ---- MODE: gather -----------------------------------------------------
@@ -19001,7 +19005,7 @@ async def _glimpse_slice_group_from_cache(
             return {"success": False, "error": ("descend_policy='stop_at_child_anchors' needs the live anchor-tag config, which could not be read (" + str(e) + "). Open Workflowy (with the GLIMPSE extension connected) and retry, or omit descend_policy.")}
         _boundary_predicate = build_anchor_boundary_predicate(
             _anchor_tags,
-            local_postfixes=_local_anchor_postfixes_from_reply(_settings_reply),
+            **_anchor_postfix_kwargs_from_reply(_settings_reply),
         )
 
     # 4) STAGE 1 (the base tree): Phases 1->4 (NO DOM) via the SHARED
@@ -19785,7 +19789,7 @@ async def _glimpse_dispatch_spec(
                 }
             _boundary_predicate = build_anchor_boundary_predicate(
                 _anchor_tags,
-                local_postfixes=_local_anchor_postfixes_from_reply(_reply),
+                **_anchor_postfix_kwargs_from_reply(_reply),
             )
         return await _glimpse_root_uuid_from_cache(
             root_uuid=spec.root_uuid,
@@ -20161,7 +20165,7 @@ async def _project_slice_base_tree_for_scoped_lightning(
             }
         boundary_predicate = build_anchor_boundary_predicate(
             _anchor_tags,
-            local_postfixes=_local_anchor_postfixes_from_reply(_settings_reply),
+            **_anchor_postfix_kwargs_from_reply(_settings_reply),
         )
 
     # ----- RAW_ROOT base: a bare-root dump (member_all) of the spec root. -----
@@ -22557,7 +22561,7 @@ async def _glimpse_run_impl(
                     }
             _boundary_predicate = build_anchor_boundary_predicate(
                 _anchor_vocabulary[0],
-                local_postfixes=_anchor_vocabulary[1],
+                **_anchor_vocabulary[1],
             )
         _rr = await _glimpse_root_uuid_from_cache(
             root_uuid=root_uuid,
@@ -22766,6 +22770,90 @@ def _local_anchor_postfixes_from_reply(reply: dict | None) -> list[str]:
     if not out:
         return [DEFAULT_LOCAL_ANCHOR_POSTFIX]
     return out
+
+
+# @beacon[
+#   id=note-sessions@_favorite_anchor_postfixes_from_reply,
+#   slice_labels=nexus--note-sessions,nexus--config,core-v1-keep,
+#   kind=ast,
+#   comment=Extract the configured FAVORITE-anchor postfix word list from a get_extension_settings raw reply (note_session_favorite_postfixes), defaulting to [DEFAULT_FAVORITE_ANCHOR_POSTFIX] ('fav') when absent/empty/malformed -- the exact sibling of _local_anchor_postfixes_from_reply (trim, strip one leading '#', drop non-strings/empties, order-preserving de-dup). The ONE server-side place the favorite-postfix default lives, so an extension that never sends the new key keeps working unchanged (I8: no vocabulary hardcoded in behaviour; words come from the reply through this helper).
+# ]
+def _favorite_anchor_postfixes_from_reply(reply: dict | None) -> list[str]:
+    """Return the configured favorite-anchor postfix words from a settings reply.
+
+    Reads ``note_session_favorite_postfixes`` from the ``get_extension_settings``
+    raw reply. Each entry is trimmed and a single leading ``#`` stripped;
+    empty / non-string entries are dropped; order-preserving de-dup. Falls back
+    to ``[DEFAULT_FAVORITE_ANCHOR_POSTFIX]`` (``['fav']``) when the field is
+    absent, empty, or contains no usable word -- so ``favorite=True`` on
+    ``dock.create``/``dock.promote`` and the ``is_favorite`` classifier always
+    have a meaningful postfix even against an older extension that predates
+    this setting (the FIRST configured word is the default applied on create;
+    ALL configured words are recognized on read).
+    """
+    raw = (reply or {}).get("note_session_favorite_postfixes")
+    out: list[str] = []
+    seen: set[str] = set()
+    if isinstance(raw, (list, tuple)):
+        for w in raw:
+            if not isinstance(w, str):
+                continue
+            t = w.strip()
+            if t.startswith("#"):
+                t = t[1:].strip()
+            if t and t not in seen:
+                seen.add(t)
+                out.append(t)
+    if not out:
+        return [DEFAULT_FAVORITE_ANCHOR_POSTFIX]
+    return out
+
+
+def _deprecated_anchor_postfixes_from_reply(reply: dict | None) -> list[str]:
+    """Return the configured deprecated-anchor postfix words from a reply.
+
+    The exact sibling of :func:`_favorite_anchor_postfixes_from_reply` reading
+    ``note_session_deprecated_postfixes``; falls back to
+    ``[DEFAULT_DEPRECATED_ANCHOR_POSTFIX]`` (``['deprecated']``) when the key
+    is absent, empty, or malformed. The key is OPTIONAL for the extension to
+    send (no options-page field this unit); a ``--deprecated`` Dock tag never
+    confers Dock identity (I4).
+    """
+    raw = (reply or {}).get("note_session_deprecated_postfixes")
+    out: list[str] = []
+    seen: set[str] = set()
+    if isinstance(raw, (list, tuple)):
+        for w in raw:
+            if not isinstance(w, str):
+                continue
+            t = w.strip()
+            if t.startswith("#"):
+                t = t[1:].strip()
+            if t and t not in seen:
+                seen.add(t)
+                out.append(t)
+    if not out:
+        return [DEFAULT_DEPRECATED_ANCHOR_POSTFIX]
+    return out
+
+
+def _anchor_postfix_kwargs_from_reply(reply: dict | None) -> dict[str, list[str]]:
+    """Aggregate the THREE anchor attribute-word lists into one kwargs dict.
+
+    Returns exactly the keys ``local_postfixes`` / ``favorite_postfixes`` /
+    ``deprecated_postfixes`` -- the keyword arguments ``match_anchor_tag``,
+    ``classify_anchor_tags`` and ``build_anchor_boundary_predicate`` take --
+    each read through its own ``_*_anchor_postfixes_from_reply`` sibling (with
+    its own shipped default). Every call site that classifies Docks or builds
+    a Dock boundary passes ``**_anchor_postfix_kwargs_from_reply(reply)`` so a
+    ``#‹base›--fav``-only node is a Dock at EVERY site (guard, boundary,
+    touch), never only in the classifier (I1/I3).
+    """
+    return {
+        "local_postfixes": _local_anchor_postfixes_from_reply(reply),
+        "favorite_postfixes": _favorite_anchor_postfixes_from_reply(reply),
+        "deprecated_postfixes": _deprecated_anchor_postfixes_from_reply(reply),
+    }
 
 
 # @beacon[
@@ -23284,7 +23372,7 @@ async def _list_anchors_internal(
         result = await client.list_note_sessions(
             note_session_tags=note_session_tags,
             global_tags=global_tags,
-            local_postfixes=_local_anchor_postfixes_from_reply(_reply),
+            **_anchor_postfix_kwargs_from_reply(_reply),
             tree_view=tree_view,
             show_local_anchors=show_local_anchors,
             include_raw_text=include_raw_text,
@@ -23556,9 +23644,10 @@ async def update_anchor(
             description=description,
             detail=detail,
             # LOCAL anchors must be editable exactly like global ones: pass the
-            # configured local postfixes (via the ONE shared extractor) so the
-            # anchor-hood guard recognizes #wfy-ns--local as an anchor.
-            local_postfixes=_local_anchor_postfixes_from_reply(_reply),
+            # FULL configured attribute vocabulary (via the ONE shared
+            # aggregator) so the anchor-hood guard recognizes #wfy-ns--local
+            # and #wfy-ns--fav as anchor tags.
+            **_anchor_postfix_kwargs_from_reply(_reply),
         )
         return result
     except Exception as e:
@@ -26851,19 +26940,23 @@ class _FullDumpRootCacheMiss(RuntimeError):
 
 async def _read_anchor_dock_vocabulary(
     target_tab: str | None,
-) -> tuple[list[str], list[str]]:
+) -> tuple[list[str], dict[str, list[str]]]:
     """One shared read of the live Anchor Dock tag vocabulary.
 
-    Returns ``(base_tags, local_postfixes)`` from the tab-agnostic
-    extension-settings read. Loud on transport failure (per the retracted
-    no-WebSocket doctrine: config vocabulary reads are first-class). The
-    Anchor-Dock root guard and the ``stop_at_child_anchors`` boundary
-    predicate share ONE read per operation through this seam.
+    Returns ``(base_tags, postfix_kwargs)`` from the tab-agnostic
+    extension-settings read, where ``postfix_kwargs`` is the THREE-key dict
+    from :func:`_anchor_postfix_kwargs_from_reply` (``local_postfixes`` /
+    ``favorite_postfixes`` / ``deprecated_postfixes``) ready to splat into
+    ``classify_anchor_tags`` / ``build_anchor_boundary_predicate``. Loud on
+    transport failure (per the retracted no-WebSocket doctrine: config
+    vocabulary reads are first-class). The Anchor-Dock root guard and the
+    ``stop_at_child_anchors`` boundary predicate share ONE read per operation
+    through this seam.
     """
     base_tags, _global_tags, _default_parent, reply = (
         await _resolve_note_session_config(target_tab)
     )
-    return base_tags, _local_anchor_postfixes_from_reply(reply)
+    return base_tags, _anchor_postfix_kwargs_from_reply(reply)
 
 
 # @beacon[
@@ -26878,7 +26971,7 @@ async def _anchor_dock_root_guard(
     *,
     target_tab: str | None,
     tool_label: str,
-    anchor_vocabulary: tuple[list[str], list[str]] | None = None,
+    anchor_vocabulary: tuple[list[str], dict[str, list[str]]] | None = None,
 ) -> dict[str, Any]:
     """Resolve + Anchor-Dock-classify an in-band full-dump root handle.
 
@@ -26889,7 +26982,7 @@ async def _anchor_dock_root_guard(
     almost always the right tool.
 
     Returns ``{"resolved": <uuid>, "anchor_vocabulary": (base_tags,
-    local_postfixes)}`` on a pass: ``resolved`` is the adopted UUID (a unique
+    postfix_kwargs)}`` on a pass: ``resolved`` is the adopted UUID (a unique
     prefix / ``[ap:CORE]`` handle exact-hits downstream), and the vocabulary
     is the ONE live read this guard performed (reusable by the caller, e.g.
     the ``stop_at_child_anchors`` boundary predicate). The cache map used for
@@ -26944,7 +27037,7 @@ async def _anchor_dock_root_guard(
         )
     if anchor_vocabulary is None:
         anchor_vocabulary = await _read_anchor_dock_vocabulary(target_tab)
-    base_tags, local_postfixes = anchor_vocabulary
+    base_tags, postfix_kwargs = anchor_vocabulary
     from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
 
     plain_name, name_tags = split_name_and_tags(
@@ -26953,7 +27046,7 @@ async def _anchor_dock_root_guard(
     verdict = classify_anchor_tags(
         name_tags,
         base_tags,
-        local_postfixes=local_postfixes,
+        **postfix_kwargs,
     )
     if not verdict.get("is_anchor"):
         return {"resolved": resolved, "anchor_vocabulary": anchor_vocabulary}
@@ -27466,7 +27559,8 @@ async def _anchor_dock_update_impl(
     base_tags, _global_tags, _default_parent, reply = (
         await _resolve_note_session_config(target_tab)
     )
-    local_postfixes = _local_anchor_postfixes_from_reply(reply)
+    postfix_kwargs = _anchor_postfix_kwargs_from_reply(reply)
+    local_postfixes = postfix_kwargs["local_postfixes"]
     resolved = await _resolve_generic_node_handle(
         dock_handle, label="anchor.dock.update (dock_handle)"
     )
@@ -27504,7 +27598,7 @@ async def _anchor_dock_update_impl(
     base_name, name_tags = _resolve_split_name_and_tags(current_name)
     # Anchor-hood revalidated against the LIVE tags (cache drift fails safely).
     verdict = classify_anchor_tags(
-        name_tags, base_tags, local_postfixes=local_postfixes
+        name_tags, base_tags, **postfix_kwargs
     )
     if not verdict.get("is_anchor"):
         raise RuntimeError(f"Node {resolved} is not an Anchor Dock; refusing to update it.")
@@ -27628,7 +27722,8 @@ async def _anchor_dock_promote_impl(
     base_tags, _global_tags, _default_parent, reply = (
         await _resolve_note_session_config(target_tab)
     )
-    local_postfixes = _local_anchor_postfixes_from_reply(reply)
+    postfix_kwargs = _anchor_postfix_kwargs_from_reply(reply)
+    local_postfixes = postfix_kwargs["local_postfixes"]
     resolved = await _resolve_generic_node_handle(
         node_handle, label="anchor.dock.promote (node_handle)"
     )
@@ -27637,7 +27732,7 @@ async def _anchor_dock_promote_impl(
     if not node:
         raise RuntimeError(f"Node {resolved} is absent from the nodes-export cache.")
     _base, tags = split_name_and_tags(str(node.get("name") or node.get("nm") or ""))
-    verdict = classify_anchor_tags(tags, base_tags, local_postfixes=local_postfixes)
+    verdict = classify_anchor_tags(tags, base_tags, **postfix_kwargs)
     if verdict.get("is_anchor"):
         warning = "already an Anchor Dock"
         return {
@@ -27686,19 +27781,19 @@ async def _anchor_dock_demote_impl(
     base_tags, _global_tags, _default_parent, reply = (
         await _resolve_note_session_config(target_tab)
     )
-    local_postfixes = _local_anchor_postfixes_from_reply(reply)
+    postfix_kwargs = _anchor_postfix_kwargs_from_reply(reply)
     resolved = await _resolve_generic_node_handle(
         dock_handle, label="anchor.dock.demote (dock_handle)"
     )
     nodes_by_id = _anchor_cache_by_id()
     node = nodes_by_id.get(resolved)
     if not node:
-        raise RuntimeError(f"Node {resolved} is absent from the nodes-export cache.")
+        raise RuntimeError(f"Anchor Dock {resolved} is absent from the nodes-export cache.")
     _base, name_tags = split_name_and_tags(
         str(node.get("name") or node.get("nm") or "")
     )
     verdict = classify_anchor_tags(
-        name_tags, base_tags, local_postfixes=local_postfixes
+        name_tags, base_tags, **postfix_kwargs
     )
     if not verdict.get("is_anchor"):
         warning = "not an Anchor Dock"
@@ -27715,7 +27810,7 @@ async def _anchor_dock_demote_impl(
             match_anchor_tag(
                 body,
                 str(base).strip().lstrip("#"),
-                local_postfixes=local_postfixes,
+                **postfix_kwargs,
             )
             is not None
             for base in base_tags
@@ -27822,7 +27917,7 @@ async def _anchor_dock_peek_impl(
     base_tags, _global_tags, _default_parent, reply = (
         await _resolve_note_session_config(target_tab)
     )
-    local_postfixes = _local_anchor_postfixes_from_reply(reply)
+    postfix_kwargs = _anchor_postfix_kwargs_from_reply(reply)
     resolved = await _resolve_generic_node_handle(
         dock_handle, label="anchor.dock.peek (dock_handle)"
     )
@@ -27834,7 +27929,7 @@ async def _anchor_dock_peek_impl(
         str(root.get("name") or root.get("nm") or "")
     )
     root_verdict = classify_anchor_tags(
-        root_tags, base_tags, local_postfixes=local_postfixes
+        root_tags, base_tags, **postfix_kwargs
     )
     if not root_verdict.get("is_anchor"):
         raise RuntimeError(f"Node {resolved} is not an Anchor Dock.")
@@ -27852,7 +27947,7 @@ async def _anchor_dock_peek_impl(
         raw_name = str(child.get("name") or child.get("nm") or "")
         plain_name, child_tags = split_name_and_tags(raw_name)
         child_verdict = classify_anchor_tags(
-            child_tags, base_tags, local_postfixes=local_postfixes
+            child_tags, base_tags, **postfix_kwargs
         )
         child_metrics = metrics[child_id]
         rows.append(
@@ -27958,12 +28053,12 @@ async def _anchor_dock_render_impl(
     if not classify_anchor_tags(
         root_tags,
         anchor_tags,
-        local_postfixes=_local_anchor_postfixes_from_reply(reply),
+        **_anchor_postfix_kwargs_from_reply(reply),
     ).get("is_anchor"):
         raise RuntimeError(f"Node {resolved} is not an Anchor Dock.")
     boundary = build_anchor_boundary_predicate(
         anchor_tags,
-        local_postfixes=_local_anchor_postfixes_from_reply(reply),
+        **_anchor_postfix_kwargs_from_reply(reply),
     )
     since_obj, since_error = _since_from_edge_result(recent)
     if since_error:
@@ -28599,10 +28694,10 @@ async def _anchor_point_touch_impl(
         if not allow_docks:
             if anchor_vocabulary is None:
                 anchor_vocabulary = await _read_anchor_dock_vocabulary(target_tab)
-            base_tags, local_postfixes = anchor_vocabulary
+            base_tags, postfix_kwargs = anchor_vocabulary
             _plain, name_tags = split_name_and_tags(cached_name)
             dock_verdict = classify_anchor_tags(
-                name_tags, base_tags, local_postfixes=local_postfixes
+                name_tags, base_tags, **postfix_kwargs
             )
             if dock_verdict.get("is_anchor"):
                 row["status"] = "skipped"
@@ -29019,13 +29114,17 @@ def nearest_anchor_dock_ancestor(
     node_id: str,
     base_tags: "Iterable[str]",
     local_postfixes: "Iterable[str]",
+    *,
+    favorite_postfixes: "Iterable[str] | None" = None,
+    deprecated_postfixes: "Iterable[str] | None" = None,
 ) -> dict[str, Any]:
     """Pure: the promote ORIGIN of ``node_id`` from the pinned cache.
 
     Walks ``parent_id`` upward from the node's PARENT (the node's own
     Dock-hood is irrelevant) and returns the first ancestor whose NAME tags
-    classify as an Anchor Dock (global OR local, via the ONE
-    :func:`classify_anchor_tags` authority). When no ancestor is a Dock the
+    classify as an Anchor Dock (bare / local / favorite form, via the ONE
+    :func:`classify_anchor_tags` authority; a ``--deprecated``-only node is
+    NOT a Dock and is skipped). When no ancestor is a Dock the
     immediate parent is the origin. Cycle-guarded and hop-capped like
     :func:`_classify_node_map_state`. Returns
     ``{"uuid", "title", "is_dock", "is_local"}``; ``uuid`` is None for a
@@ -29046,7 +29145,13 @@ def nearest_anchor_dock_ancestor(
             break
         raw = str(node.get("name") or node.get("nm") or "")
         _base, name_tags = split_name_and_tags(raw)
-        verdict = classify_anchor_tags(name_tags, bases, local_postfixes=postfixes)
+        verdict = classify_anchor_tags(
+            name_tags,
+            bases,
+            local_postfixes=postfixes,
+            favorite_postfixes=favorite_postfixes,
+            deprecated_postfixes=deprecated_postfixes,
+        )
         if verdict.get("is_anchor"):
             return {
                 "uuid": cur,
@@ -29326,11 +29431,11 @@ async def _anchor_point_promote_impl(
 
     # ---- Origin: ONE Dock-vocabulary read per batch (only if anything runs) --
     if any(row["status"] == "eligible" for row in rows):
-        base_tags, local_postfixes = await _read_anchor_dock_vocabulary(target_tab)
+        base_tags, postfix_kwargs = await _read_anchor_dock_vocabulary(target_tab)
         for row in rows:
             if row["status"] != "eligible":
                 continue
-            origin = nearest_anchor_dock_ancestor(nodes_by_id, row["uuid"], base_tags, local_postfixes)
+            origin = nearest_anchor_dock_ancestor(nodes_by_id, row["uuid"], base_tags, **postfix_kwargs)
             row["from"] = origin
             row["trail_line"] = _promote_trail_line(
                 origin, mode=row["mode"], date=today,
@@ -30572,7 +30677,7 @@ def _build_lens_stage0_snapshot_from_config(
     anchor_tags = list(raw_reply.get("note_session_tags") or [])
     anchor_boundary = build_anchor_boundary_predicate(
         anchor_tags,
-        local_postfixes=_local_anchor_postfixes_from_reply(raw_reply),
+        **_anchor_postfix_kwargs_from_reply(raw_reply),
     )
     context = LensEvalContext(
         cache_by_id=cache_snapshot,

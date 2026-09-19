@@ -190,6 +190,28 @@ DEFAULT_DEPRECATED_POSTFIX = "deprecated"
 # the slice postfix words); the FIRST configured word is the default applied on
 # create, and ALL configured words are recognized on read.
 DEFAULT_LOCAL_ANCHOR_POSTFIX = "local"
+# FAVORITE-ANCHOR postfix (Dan, 2026 -- Dock favorites). Joined to a base
+# anchor tag as ``base<SEP><word>`` (e.g. ``wfy-ns--fav``) to STAR an anchor:
+# a favorite is a FULLY-REAL anchor (it nests, bounds a ``descendants``
+# GLIMPSE, and is a valid dock.* target) that additionally joins the
+# ``dock.list`` favorites shortlist. The Dock tag is a FAMILY: ONE tag per
+# attribute (``#wfy-ns--local`` and ``#wfy-ns--fav`` are two separate tags);
+# postfixes are NEVER stacked (``--local--fav`` is an unknown postfix, hence
+# NOT an anchor tag at all). Same LIST discipline as the local words: the
+# FIRST configured word is the default applied on create, ALL are recognized
+# on read (``note_session_favorite_postfixes`` in the settings reply).
+DEFAULT_FAVORITE_ANCHOR_POSTFIX = "fav"
+# DEPRECATED-ANCHOR postfix (Dan, 2026 -- Dock favorites). ``base<SEP><word>``
+# (e.g. ``wfy-ns--deprecated``) RETIRES an anchor: the tag is in the Dock
+# family and registered, but it NEVER confers Dock identity -- for identity
+# purposes it is as if absent (a retired Dock leaves discovery, the glimpse
+# root guard, and stops bounding descent; another PROPER family tag on the
+# same node wins: ``--deprecated`` + ``--local`` is a LOCAL Dock). There is
+# deliberately NO deprecated= API: humans use tag.add / tag.remove /
+# tag.rename. ⚠️ DIFFERENT DOMAIN from the slice ``DEFAULT_DEPRECATED_POSTFIX``
+# above even though the shipped word is identical -- never alias one to the
+# other (``note_session_deprecated_postfixes`` in the settings reply).
+DEFAULT_DEPRECATED_ANCHOR_POSTFIX = "deprecated"
 # Global never-expand tags: a blanket suppressor list (canonical, '#'-less),
 # independent of any slice/topic. No shipped default (empty list).
 DEFAULT_GLOBAL_NEVER_EXPAND_TAGS: tuple[str, ...] = ()
@@ -346,9 +368,10 @@ def slice_tag_variant_match(
 
 
 # ===========================================================================
-# ANCHOR-TAG MATCHER  ---  base | base<SEP><local-postfix>   (EXACT base only)
+# ANCHOR-TAG MATCHER  ---  base | base<SEP><attribute-word>  (EXACT base only)
 # ===========================================================================
-# THE single shared anchor-tag classifier (Dan, 2026 -- "local anchors"). This
+# THE single shared anchor-tag classifier (Dan, 2026 -- "local anchors";
+# widened to the full Dock-tag FAMILY by the Dock-favorites unit). This
 # is the anchor-system analogue of ``slice_tag_variant_match`` above, and it is
 # a DELIBERATELY SEPARATE primitive, NOT a reuse of it. The two share only the
 # ``POSTFIX_SEP`` vocabulary; their MATCH STRICTNESS differs on purpose:
@@ -366,69 +389,124 @@ def slice_tag_variant_match(
 #     categorization; middle-segment anchor types would be over-design.
 #
 # THE RULE (given a '#'-stripped tag T, the set of configured base anchor tags
-# B = {wfy-ns, ...}, and the set of configured LOCAL postfix words
-# L = {local, ...}):
+# B = {wfy-ns, ...}, and the THREE configured attribute-word lists -- LOCAL
+# words L, FAVORITE words F, DEPRECATED words D):
 #
-#   * T is an ANCHOR tag iff EITHER
-#       (a) T == b            for some base b in B   (a GLOBAL anchor tag), OR
-#       (b) T == b<SEP>w      for some base b in B and some LOCAL postfix w
-#                             in L                    (a LOCAL anchor tag).
-#   * T is LOCAL iff it matched via form (b).
+#   * T is an ANCHOR-FAMILY tag iff EITHER
+#       (a) T == b            for some base b in B   (the BARE base: a Dock
+#                             tag asserting NO attribute), OR
+#       (b) T == b<SEP>w      for some base b in B and some word w in the
+#                             UNION L ∪ F ∪ D -- exactly ONE attribute per
+#                             tag (I2: postfixes are never stacked, so
+#                             ``b--local--fav`` matches NOTHING).
+#   * The matched ATTRIBUTE is ``local`` / ``favorite`` / ``deprecated`` for
+#     form (b) (None for the bare base). A word configured in TWO lists
+#     (degenerate config) resolves by the FIXED precedence
+#     local > favorite > deprecated -- deterministic, no error, no warning.
+#   * ``--deprecated`` NEVER confers Dock identity (I4): the matcher still
+#     REPORTS it (attribute='deprecated') so consumers can see the family
+#     tag, but ``classify_anchor_tags`` treats it as if absent for identity.
 #
 # There is NO middle segment and NO other postfix vocabulary here: only the
-# configured LOCAL postfix words are recognized (an anchor tag carrying, say, a
-# slice ``--expand`` postfix is simply not an anchor tag by this rule -- anchors
-# and slice postfixes are separate semantic domains, and we do not conflate
-# them). Longest-postfix-first so a local postfix that is a suffix of another
-# can never shadow the longer match (mirrors the slice matcher / the recognizer
-# ordering).
+# three registered attribute-word lists are recognized (an anchor tag carrying,
+# say, a slice ``--expand`` postfix is simply not an anchor tag by this rule --
+# anchors and slice postfixes are separate semantic domains, and we do not
+# conflate them; a base that DOUBLES as a slice prefix keeps its ``--expand``
+# meaning, §6.1.4 of the favorites spec). Longest-word-first across the UNION
+# so a word that is a suffix of another can never shadow the longer match
+# (mirrors the slice matcher / the recognizer ordering).
 
 
 # @beacon[
 #   id=f8policy@match-anchor-tag,
 #   slice_labels=f8-expand,nexus--note-sessions,nexus--tags,
 #   kind=ast,
-#   comment=THE single shared anchor-tag matcher: does '#'-stripped tag T match ONE base anchor tag B under the EXACT-base rule -- T == B (global anchor) or T == B<SEP><local-postfix> for a configured local postfix (local anchor)? Deliberately EXACT (no middle segment), unlike slice_tag_variant_match, so an anchor tag is a specific identity marker that cannot bleed into a sibling (wfy-ns !-> wfy-nsx / wfy-ns-project). Returns {matched, is_local, postfix} or None. Shares only POSTFIX_SEP with the slice matcher; anchor-local postfixes are a separate semantic domain from slice --expand/--suppress/--deprecated.
+#   comment=THE single shared anchor-tag matcher: does '#'-stripped tag T match ONE base anchor tag B under the EXACT-base rule -- T == B (the bare base, attribute None) or T == B<SEP>w for ONE registered attribute word w in the UNION of the local/favorite/deprecated word lists (attribute local|favorite|deprecated; one tag per attribute, postfixes never stacked)? Deliberately EXACT (no middle segment), unlike slice_tag_variant_match, so an anchor tag is a specific identity marker that cannot bleed into a sibling (wfy-ns !-> wfy-nsx / wfy-ns-project). Returns {matched_base, postfix, attribute, is_local} or None. Word collision across two lists resolves deterministically local > favorite > deprecated; longest-word-first across the union so a suffix word never shadows. --deprecated is REPORTED (attribute='deprecated') but never confers Dock identity -- that ruling lives in classify_anchor_tags. Shares only POSTFIX_SEP with the slice matcher; the anchor attribute words are a separate semantic domain from slice --expand/--suppress/--deprecated.
 # ]
 def match_anchor_tag(
     tag_stripped: str,
     base_tag: str,
     *,
     local_postfixes: "Iterable[str]",
+    favorite_postfixes: "Iterable[str] | None" = None,
+    deprecated_postfixes: "Iterable[str] | None" = None,
 ) -> dict[str, Any] | None:
     """Match one '#'-stripped tag against ONE base anchor tag (EXACT base).
 
     Returns ``None`` when the tag is neither ``base_tag`` exactly nor
-    ``base_tag<SEP><local-postfix>`` for a configured local postfix; else a
-    dict::
+    ``base_tag<SEP><word>`` for a registered attribute word ``word`` in the
+    UNION of the three configured word lists; else a dict::
 
-        {"matched_base": base_tag, "is_local": bool, "postfix": <str>}
+        {"matched_base": base_tag, "postfix": <str>,
+         "attribute": None | "local" | "favorite" | "deprecated",
+         "is_local": bool}
 
-    where ``is_local`` is True iff the tag matched via the
-    ``base<SEP><postfix>`` form and ``postfix`` is the recognized local postfix
-    word (``""`` for a plain/global anchor tag).
+    where ``postfix`` is the recognized attribute word (``""`` for the bare
+    base), ``attribute`` names the ONE attribute the tag carries (``None``
+    for the bare base -- it asserts nothing), and ``is_local`` is kept for
+    compatibility and equals ``attribute == "local"``.
+
+    ``favorite_postfixes`` / ``deprecated_postfixes`` default (``None``) to
+    the shipped default lists ``[DEFAULT_FAVORITE_ANCHOR_POSTFIX]`` /
+    ``[DEFAULT_DEPRECATED_ANCHOR_POSTFIX]``; ``local_postfixes`` keeps its
+    existing contract (caller-supplied; an empty list recognizes no local
+    word). A word configured in TWO lists (degenerate config) resolves by
+    the FIXED precedence ``local`` > ``favorite`` > ``deprecated`` --
+    deterministic, no error, no warning.
 
     EXACT base by design: there is NO wildcard middle segment (contrast
     :func:`slice_tag_variant_match`), so ``base='wfy-ns'`` matches ``wfy-ns``
-    and ``wfy-ns--local`` but NEVER ``wfy-nsx`` / ``wfy-ns-project``.
+    and ``wfy-ns--local`` but NEVER ``wfy-nsx`` / ``wfy-ns-project``. Stacked
+    postfixes (``wfy-ns--local--fav``) and unknown words (``wfy-ns--expand``,
+    a typo) match NOTHING: ONE attribute per tag, registered words only.
     """
     b = _strip_hash(base_tag) if base_tag else ""
     t = _strip_hash(tag_stripped) if tag_stripped else ""
     if not b or not t:
         return None
-    # Form (a): exact global anchor tag.
+    # Form (a): the bare base -- a Dock tag asserting NO attribute.
     if t == b:
-        return {"matched_base": b, "is_local": False, "postfix": ""}
-    # Form (b): exact base + <SEP><local-postfix>. Longest-first so a shorter
-    # postfix that is a suffix of a longer one cannot shadow it.
-    words = sorted(
-        {str(w or "").strip() for w in (local_postfixes or []) if str(w or "").strip()},
-        key=len,
-        reverse=True,
+        return {
+            "matched_base": b,
+            "postfix": "",
+            "attribute": None,
+            "is_local": False,
+        }
+    # Form (b): exact base + <SEP><one registered attribute word>. Build the
+    # word -> attribute map with the FIXED collision precedence (local >
+    # favorite > deprecated) by writing the LOWER-precedence lists first; the
+    # last write for a duplicate word wins.
+    fav_words = (
+        [DEFAULT_FAVORITE_ANCHOR_POSTFIX]
+        if favorite_postfixes is None
+        else list(favorite_postfixes)
     )
-    for w in words:
-        if t == f"{b}{POSTFIX_SEP}{w}":
-            return {"matched_base": b, "is_local": True, "postfix": w}
+    dep_words = (
+        [DEFAULT_DEPRECATED_ANCHOR_POSTFIX]
+        if deprecated_postfixes is None
+        else list(deprecated_postfixes)
+    )
+    word_attr: dict[str, str] = {}
+    for words, attr in (
+        (dep_words, "deprecated"),
+        (fav_words, "favorite"),
+        (list(local_postfixes or []), "local"),
+    ):
+        for w in words:
+            word = str(w or "").strip()
+            if word:
+                word_attr[word] = attr
+    # Longest-word-first across the UNION so a word that is a suffix of
+    # another cannot shadow the longer match.
+    for word in sorted(word_attr, key=len, reverse=True):
+        if t == f"{b}{POSTFIX_SEP}{word}":
+            attribute = word_attr[word]
+            return {
+                "matched_base": b,
+                "postfix": word,
+                "attribute": attribute,
+                "is_local": attribute == "local",
+            }
     return None
 
 
@@ -436,38 +514,58 @@ def match_anchor_tag(
 #   id=f8policy@classify-anchor-tags,
 #   slice_labels=f8-expand,nexus--note-sessions,nexus--tags,
 #   kind=ast,
-#   comment=Classify a node's NAME tags against the configured base anchor tags + local postfixes, via the shared match_anchor_tag matcher. Returns {is_anchor, is_local, matched_base, matched_tag}: is_anchor True iff ANY name tag matches a base (global OR local form); is_local True iff the matching anchor tag carried a configured local postfix. This is the ONE classifier BOTH list_anchors (is_anchor AND NOT is_local) and build_anchor_boundary_predicate (is_anchor -- a local anchor still stops descent) call, so anchor-hood + locality can never drift between the enumeration and the GLIMPSE 'descendants' boundary. A global-form match dominates a local-form one (if a node somehow carries both #wfy-ns and #wfy-ns--local it is a global anchor). Empty base set -> not an anchor. Pure; no I/O.
+#   comment=Classify a node's NAME tags against the configured base anchor tags + the THREE attribute-word lists (local/favorite/deprecated), via the shared match_anchor_tag matcher. UNION semantics (I5): is_anchor True iff at least one PROPER family tag matched (bare base, --local or --favorite); is_local / is_favorite are the union of their attribute over ALL proper family tags across ALL bases (a bare base asserts NOTHING, so #wfy-ns + #wfy-ns--local IS local -- the historical global-form-dominates rule is SUPERSEDED); a --deprecated match NEVER confers Dock identity (I4) and is reported via has_deprecated / family_tags(proper=False) only. Also returns matched_base/matched_tag (the FIRST proper family tag in name order), matched_bases (distinct bases with a proper tag, first-occurrence order -- the dock.update families: detector's input) and family_tags (every family-form tag in name order with base/attribute/postfix/proper). This is the ONE classifier BOTH list_anchors (is_anchor AND NOT is_local) and build_anchor_boundary_predicate (is_anchor -- a favorite or local anchor still stops descent; a deprecated-only node does NOT) call, so anchor-hood + attributes can never drift between the enumeration and the GLIMPSE 'descendants' boundary. Empty base set -> not an anchor. Pure; no I/O.
 # ]
 def classify_anchor_tags(
     name_tags: "Iterable[str]",
     base_tags: "Iterable[str]",
     *,
     local_postfixes: "Iterable[str]",
+    favorite_postfixes: "Iterable[str] | None" = None,
+    deprecated_postfixes: "Iterable[str] | None" = None,
 ) -> dict[str, Any]:
-    """Classify a node's NAME tags for anchor-hood + locality (shared primitive).
+    """Classify a node's NAME tags for Dock identity + attributes (shared primitive).
 
     ``name_tags`` are '#'-stripped tags (e.g. from :func:`extract_name_tags`).
     ``base_tags`` are the configured anchor base tags (``note_session_tags``);
-    ``local_postfixes`` are the configured local postfix words.
+    ``local_postfixes`` / ``favorite_postfixes`` / ``deprecated_postfixes``
+    are the configured attribute words (the two new lists default, ``None``,
+    to the shipped defaults).
 
-    Returns::
+    Returns (ALL keys always present)::
 
-        {"is_anchor": bool, "is_local": bool,
-         "matched_base": str | None, "matched_tag": str | None}
+        {"is_anchor": bool, "is_local": bool, "is_favorite": bool,
+         "attributes": frozenset[str],
+         "matched_base": str | None, "matched_tag": str | None,
+         "matched_bases": tuple[str, ...],
+         "family_tags": tuple[dict, ...],
+         "has_deprecated": bool}
 
-    * ``is_anchor`` — True iff ANY name tag matches a base tag in EITHER the
-      global (``base``) or local (``base<SEP><postfix>``) form.
-    * ``is_local`` — True iff the node is an anchor AND the matched anchor tag
-      carried a local postfix. A GLOBAL-form match DOMINATES: if a node
-      carries both ``#wfy-ns`` and ``#wfy-ns--local`` it is a (global) anchor,
-      NOT local (so it still appears in ``list_anchors``).
-    * ``matched_base`` / ``matched_tag`` — the base and the actual name tag
-      that decided anchor-hood (the global-form match if one exists, else the
-      local-form match), or None when not an anchor.
+    * ``is_anchor`` — True iff at least one PROPER family tag matched
+      (attribute ∈ {None, ``'local'``, ``'favorite'``}). A ``--deprecated``
+      match NEVER sets this (I4: for identity it is as if absent).
+    * ``is_local`` / ``is_favorite`` — UNION semantics (I5): each is True iff
+      its attribute is asserted by ANY proper family tag across ALL bases. A
+      bare base asserts NOTHING (``#wfy-ns`` + ``#wfy-ns--local`` IS local --
+      the superseded historical rule let the global form dominate).
+    * ``attributes`` — frozenset, the union over PROPER tags; a bare base
+      contributes nothing; ``'deprecated'`` is never a member.
+    * ``matched_base`` / ``matched_tag`` — the base and the '#'-stripped tag
+      of the FIRST PROPER family tag in ``name_tags`` order (compat: the root
+      guard and touch messages use them); None when not a Dock.
+    * ``matched_bases`` — distinct bases having at least one PROPER tag, in
+      first-occurrence order: the ``dock.update`` ``families:`` detector's
+      input. A family present only via ``--deprecated`` is NOT in it.
+    * ``family_tags`` — every tag that matched ANY family form, in name
+      order: ``{"tag", "base", "attribute", "postfix", "proper"}``; includes
+      ``--deprecated`` tags (``proper=False``).
+    * ``has_deprecated`` — True iff any ``--deprecated`` family tag is
+      present (diagnostic only; no behaviour keys off it).
 
     THE unification point for anchor recognition. ``list_anchors`` uses
     ``is_anchor and not is_local``; ``build_anchor_boundary_predicate`` uses
-    ``is_anchor`` (a local anchor still bounds a ``descendants`` GLIMPSE). Both
+    ``is_anchor`` (a local or favorite anchor still bounds a ``descendants``
+    GLIMPSE; a deprecated-only node is not a Dock and does not). Both
     call HERE so they cannot diverge. Pure; no I/O.
     """
     bases = [
@@ -475,40 +573,76 @@ def classify_anchor_tags(
     ]
     bases = [b for b in bases if b]
     if not bases:
-        return {"is_anchor": False, "is_local": False, "matched_base": None, "matched_tag": None}
+        return {
+            "is_anchor": False,
+            "is_local": False,
+            "is_favorite": False,
+            "attributes": frozenset(),
+            "matched_base": None,
+            "matched_tag": None,
+            "matched_bases": (),
+            "family_tags": (),
+            "has_deprecated": False,
+        }
 
     tags = [
         _strip_hash(t) for t in (name_tags or []) if isinstance(t, str) and t.strip()
     ]
     tags = [t for t in tags if t]
 
-    local_match: dict[str, Any] | None = None
-    local_tag: str | None = None
+    family_tags: list[dict[str, Any]] = []
+    attributes: set[str] = set()
+    matched_base: str | None = None
+    matched_tag: str | None = None
+    matched_bases: list[str] = []
+    has_deprecated = False
     for t in tags:
         for b in bases:
-            m = match_anchor_tag(t, b, local_postfixes=local_postfixes)
+            m = match_anchor_tag(
+                t,
+                b,
+                local_postfixes=local_postfixes,
+                favorite_postfixes=favorite_postfixes,
+                deprecated_postfixes=deprecated_postfixes,
+            )
             if not m:
                 continue
-            if not m["is_local"]:
-                # A global-form match dominates and short-circuits: the node is
-                # a global anchor regardless of any co-present local variant.
-                return {
-                    "is_anchor": True,
-                    "is_local": False,
-                    "matched_base": m["matched_base"],
-                    "matched_tag": t,
-                }
-            if local_match is None:
-                local_match = m
-                local_tag = t
-    if local_match is not None:
-        return {
-            "is_anchor": True,
-            "is_local": True,
-            "matched_base": local_match["matched_base"],
-            "matched_tag": local_tag,
-        }
-    return {"is_anchor": False, "is_local": False, "matched_base": None, "matched_tag": None}
+            attribute = m["attribute"]
+            proper = attribute != "deprecated"
+            family_tags.append({
+                "tag": t,
+                "base": m["matched_base"],
+                "attribute": attribute,
+                "postfix": m["postfix"],
+                "proper": proper,
+            })
+            if proper:
+                # UNION (I5): every proper family tag asserts its attribute;
+                # the bare base asserts nothing but DOES confer identity.
+                if attribute is not None:
+                    attributes.add(attribute)
+                if matched_base is None:
+                    matched_base = m["matched_base"]
+                    matched_tag = t
+                if m["matched_base"] not in matched_bases:
+                    matched_bases.append(m["matched_base"])
+            else:
+                # --deprecated: in the family, recorded, NEVER identity (I4).
+                has_deprecated = True
+            # EXACT-base rule: a tag matches at most one distinct base string;
+            # first configured base wins for this tag.
+            break
+    return {
+        "is_anchor": matched_base is not None,
+        "is_local": "local" in attributes,
+        "is_favorite": "favorite" in attributes,
+        "attributes": frozenset(attributes),
+        "matched_base": matched_base,
+        "matched_tag": matched_tag,
+        "matched_bases": tuple(matched_bases),
+        "family_tags": tuple(family_tags),
+        "has_deprecated": has_deprecated,
+    }
 
 
 # @beacon[
@@ -1885,12 +2019,14 @@ def _node_is_completed(node: dict[str, Any]) -> bool:
 #   id=f8policy@build-anchor-boundary-predicate,
 #   slice_labels=f8-expand,nexus--note-sessions,nexus--architecture,
 #   kind=ast,
-#   comment=Build the STOP-RECURSION boundary predicate for the anchor-points projection: a pure (node)->bool that is True iff the node is an anchor (its NAME trailing-tag region carries any configured base anchor tag OR that base tag + a configured LOCAL postfix). Routes through the shared classify_anchor_tags matcher on is_anchor -- so a LOCAL anchor (#wfy-ns--local) STILL bounds a 'descendants' GLIMPSE exactly like a global one (locality only hides an anchor from list_anchors, never from the recursion boundary; this parity is the whole point of the local-anchor feature). Reuses extract_name_tags (NAME-only, mirroring list_anchors / create_anchor) so 'what is an anchor' cannot drift between this traversal boundary, the enumeration, and the anchor tooling. Anchor tags are matched EXACTLY (no wildcard middle -- wfy-ns !-> wfy-nsx), unlike slice prefixes. Passed as build_selected_subtree_from_cache(boundary_predicate=...) so a raw-root / lightning projection stops descending at child anchors while still emitting the child-anchor node itself as a visible leaf signpost. Empty/blank anchor-tag list -> a predicate that is always False (no boundaries). Pure; no I/O.
+#   comment=Build the STOP-RECURSION boundary predicate for the anchor-points projection: a pure (node)->bool that is True iff the node is an anchor (its NAME trailing-tag region carries any configured base anchor tag -- bare, or with ONE registered attribute word: local OR favorite). Routes through the shared classify_anchor_tags matcher on is_anchor -- so a LOCAL anchor (#wfy-ns--local) and a FAVORITE anchor (#wfy-ns--fav) STILL bound a 'descendants' GLIMPSE exactly like a bare-base one (I10: favorite has no bearing on descent; locality only hides an anchor from list_anchors, never from the recursion boundary). A --deprecated-ONLY node is NOT an anchor (I4) and therefore does NOT bound. Reuses extract_name_tags (NAME-only, mirroring list_anchors / create_anchor) so 'what is an anchor' cannot drift between this traversal boundary, the enumeration, and the anchor tooling. Anchor tags are matched EXACTLY (no wildcard middle -- wfy-ns !-> wfy-nsx), unlike slice prefixes. Passed as build_selected_subtree_from_cache(boundary_predicate=...) so a raw-root / lightning projection stops descending at child anchors while still emitting the child-anchor node itself as a visible leaf signpost. Empty/blank anchor-tag list -> a predicate that is always False (no boundaries). Pure; no I/O.
 # ]
 def build_anchor_boundary_predicate(
     anchor_tags: Iterable[str],
     *,
     local_postfixes: "Iterable[str] | None" = None,
+    favorite_postfixes: "Iterable[str] | None" = None,
+    deprecated_postfixes: "Iterable[str] | None" = None,
 ) -> "Callable[[dict[str, Any]], bool]":
     """Build a STOP-RECURSION boundary predicate that fires on a CHILD ANCHOR.
 
@@ -1898,16 +2034,17 @@ def build_anchor_boundary_predicate(
     ``boundary_predicate`` of :func:`build_selected_subtree_from_cache`. The
     predicate is True iff the node is an ANCHOR -- its NAME trailing-tag region
     carries ANY configured base anchor tag (``anchor_tags`` /
-    ``note_session_tags``, a LIST) EITHER in the global form (``base``) OR in
-    the LOCAL form (``base<SEP><local-postfix>``).
+    ``note_session_tags``, a LIST) EITHER bare (``base``) OR with ONE
+    registered attribute word (``base<SEP><local-word>`` or
+    ``base<SEP><favorite-word>``). A ``--deprecated``-ONLY node is NOT an
+    anchor (I4) and does NOT bound.
 
-    ⭐ LOCAL ANCHORS STILL BOUND DESCENT. A local anchor (e.g.
-    ``#wfy-ns--local``) is a FULLY-REAL anchor that is merely hidden from
-    ``list_anchors``; it MUST still stop a ``descendants`` GLIMPSE from
-    recursing into it (otherwise its sub-anchors' descendants would leak up
-    into the parent view -- the exact thing anchors exist to prevent). So this
-    predicate keys off ``is_anchor`` (global OR local), NOT ``is_anchor and not
-    is_local``. Locality is a LISTING concern only, decided in ``list_anchors``.
+    ⭐ LOCAL AND FAVORITE ANCHORS STILL BOUND DESCENT (I10: favorite has no
+    bearing on descent -- a Dock is a Dock). A local anchor (e.g.
+    ``#wfy-ns--local``) or a favorite (``#wfy-ns--fav``) is a FULLY-REAL
+    anchor; locality/favoriteness are LISTING concerns only, decided in
+    ``list_anchors``. So this predicate keys off ``is_anchor``, NOT
+    ``is_anchor and not is_local``.
 
     Both this boundary and ``list_anchors`` route through the ONE shared
     :func:`classify_anchor_tags` matcher (over :func:`extract_name_tags`, NAME
@@ -1915,9 +2052,10 @@ def build_anchor_boundary_predicate(
     boundary and the enumeration. Matching is EXACT-base (no wildcard middle),
     NOT prefix/family: ``wfy-ns`` never bleeds into ``wfy-nsx``.
 
-    ``local_postfixes`` are the configured local postfix words (default
-    ``None`` -> the shipped default set); they only widen WHICH tags count as
-    a (local) anchor -- they never change the always-bound behavior.
+    ``local_postfixes`` / ``favorite_postfixes`` / ``deprecated_postfixes``
+    are the configured attribute words (each default ``None`` -> the shipped
+    default list); they only widen WHICH tags count as an anchor -- they never
+    change the always-bound behavior.
 
     An empty / blank / all-whitespace ``anchor_tags`` yields a predicate that
     is ALWAYS False (there are no anchor boundaries), so a caller that could
@@ -1936,6 +2074,16 @@ def build_anchor_boundary_predicate(
         if local_postfixes is not None
         else [DEFAULT_LOCAL_ANCHOR_POSTFIX]
     )
+    _favorite = (
+        list(favorite_postfixes)
+        if favorite_postfixes is not None
+        else [DEFAULT_FAVORITE_ANCHOR_POSTFIX]
+    )
+    _deprecated = (
+        list(deprecated_postfixes)
+        if deprecated_postfixes is not None
+        else [DEFAULT_DEPRECATED_ANCHOR_POSTFIX]
+    )
 
     def _is_anchor_boundary(node: dict[str, Any]) -> bool:
         if not isinstance(node, dict):
@@ -1944,8 +2092,11 @@ def build_anchor_boundary_predicate(
             extract_name_tags(node.get("name")),
             bases,
             local_postfixes=_local,
+            favorite_postfixes=_favorite,
+            deprecated_postfixes=_deprecated,
         )
-        # is_anchor (global OR local): a local anchor is still a boundary.
+        # is_anchor (bare / local / favorite): every proper family form is a
+        # boundary; a --deprecated-only node is not an anchor and does not bound.
         return bool(verdict["is_anchor"])
 
     return _is_anchor_boundary

@@ -9156,6 +9156,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         global_tags: list[str] | None = None,
         local_postfixes: list[str] | None = None,
         *,
+        favorite_postfixes: list[str] | None = None,
+        deprecated_postfixes: list[str] | None = None,
         include_local: bool = False,
         tree_view: bool = False,
         show_local_anchors: bool = False,
@@ -9198,6 +9200,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
         from ..f8_slice_policy import (  # local import (module-load-cycle safety)
             DEFAULT_LOCAL_ANCHOR_POSTFIX,
+            DEFAULT_FAVORITE_ANCHOR_POSTFIX,
+            DEFAULT_DEPRECATED_ANCHOR_POSTFIX,
             classify_anchor_tags,
         )
 
@@ -9212,7 +9216,19 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             raise NetworkError(
                 "No anchor tags configured/supplied; cannot identify anchors."
             )
-        _local = list(local_postfixes) if local_postfixes else [DEFAULT_LOCAL_ANCHOR_POSTFIX]
+        _local_postfixes = (
+            list(local_postfixes) if local_postfixes else [DEFAULT_LOCAL_ANCHOR_POSTFIX]
+        )
+        _favorite_postfixes = (
+            list(favorite_postfixes)
+            if favorite_postfixes
+            else [DEFAULT_FAVORITE_ANCHOR_POSTFIX]
+        )
+        _deprecated_postfixes = (
+            list(deprecated_postfixes)
+            if deprecated_postfixes
+            else [DEFAULT_DEPRECATED_ANCHOR_POSTFIX]
+        )
         # Kept only for the response echo (the '#'-normalized configured set).
         session_tagset = {
             (t if t.startswith("#") else f"#{t}") for t in base_anchor_tags
@@ -9257,7 +9273,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             except Exception:  # noqa: BLE001
                 tags = []
             verdict = classify_anchor_tags(
-                tags, base_anchor_tags, local_postfixes=_local
+                tags, base_anchor_tags,
+                local_postfixes=_local_postfixes,
+                favorite_postfixes=_favorite_postfixes,
+                deprecated_postfixes=_deprecated_postfixes,
             )
             if not verdict["is_anchor"]:
                 continue
@@ -9345,7 +9364,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             "sessions": sessions,
             "global_tags": list(global_tags or []),
             "note_session_tags": sorted(session_tagset),
-            "note_session_local_postfixes": list(_local),
+            "note_session_local_postfixes": list(_local_postfixes),
             # Count of LOCAL anchors recognized but HIDDEN from the list above
             # (diagnostic echo only -- never the visible sessions). Lets a
             # caller/agent see 'N local anchors were suppressed here' without
@@ -9896,6 +9915,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         description: str | None = None,
         detail: str | None = None,
         local_postfixes: list[str] | None = None,
+        *,
+        favorite_postfixes: list[str] | None = None,
+        deprecated_postfixes: list[str] | None = None,
     ) -> dict[str, Any]:
         """Rename and/or re-describe an existing anchor.
 
@@ -9929,6 +9951,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         """
         from ..f8_slice_policy import (  # local import (module-load-cycle safety)
             DEFAULT_LOCAL_ANCHOR_POSTFIX,
+            DEFAULT_FAVORITE_ANCHOR_POSTFIX,
+            DEFAULT_DEPRECATED_ANCHOR_POSTFIX,
             classify_anchor_tags,
         )
 
@@ -9942,7 +9966,19 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             raise NetworkError(
                 "No anchor tags configured/supplied; cannot verify the target is an anchor."
             )
-        _local = list(local_postfixes) if local_postfixes else [DEFAULT_LOCAL_ANCHOR_POSTFIX]
+        _local_postfixes = (
+            list(local_postfixes) if local_postfixes else [DEFAULT_LOCAL_ANCHOR_POSTFIX]
+        )
+        _favorite_postfixes = (
+            list(favorite_postfixes)
+            if favorite_postfixes
+            else [DEFAULT_FAVORITE_ANCHOR_POSTFIX]
+        )
+        _deprecated_postfixes = (
+            list(deprecated_postfixes)
+            if deprecated_postfixes
+            else [DEFAULT_DEPRECATED_ANCHOR_POSTFIX]
+        )
 
         export_data = await self.export_nodes(node_id=None, use_cache=True)
         all_nodes = export_data.get("nodes", []) or []
@@ -9994,7 +10030,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # one -- locality only hides an anchor from list_anchors, it is NEVER
         # an edit gate. Same primitive list_anchors + the boundary predicate
         # use, so 'what is an anchor' can't drift across these consumers.
-        _verdict = classify_anchor_tags(tags, base_anchor_tags, local_postfixes=_local)
+        _verdict = classify_anchor_tags(
+            tags, base_anchor_tags,
+            local_postfixes=_local_postfixes,
+            favorite_postfixes=_favorite_postfixes,
+            deprecated_postfixes=_deprecated_postfixes,
+        )
         if not _verdict["is_anchor"]:
             raise NetworkError(
                 f"Node {node_id} is not an anchor (its trailing tags do not include any "
