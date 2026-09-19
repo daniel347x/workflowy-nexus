@@ -300,6 +300,29 @@ def test_starred_local_shows_with_show_local_false():
     assert shown_ids(r2) == ["DASH", "BOX1", "BOX2"]
 
 
+def test_scenarios_two_three_four_with_show_local_off():
+    # §9.2: each starring scenario with show_local ON and OFF. With the flag
+    # off, only the starred Docks themselves show (no chain step) -- starred
+    # locals included, unstarred locals never.
+    nodes = star_nodes(make_nodes(), {"ARCH"})
+    r = list_sessions(nodes, favorites_only=True, show_local=False)
+    assert shown_ids(r) == ["ARCH"]
+    r = list_sessions(nodes, favorites_only=True, show_local=True)
+    assert shown_ids(r) == ["ARCH", "L1", "L2", "L2A", "L3", "L4"]
+
+    nodes = star_nodes(make_nodes(), {"AGENT"})
+    r = list_sessions(nodes, favorites_only=True, show_local=False)
+    assert shown_ids(r) == ["AGENT"]          # DASH is local, unstarred
+    r = list_sessions(nodes, favorites_only=True, show_local=True)
+    assert shown_ids(r) == ["AGENT", "DASH", "BOX1", "BOX2"]
+
+    nodes = star_nodes(make_nodes(), {"ARCH", "MGR"})
+    r = list_sessions(nodes, favorites_only=True, show_local=False)
+    assert shown_ids(r) == ["ARCH", "MGR"]
+    depths = {nid: d for nid, d, _ in tree_rows(r["anchor_tree"])}
+    assert depths == {"ARCH": 0, "MGR": 1}    # CONN connective even with locals off
+
+
 def test_zero_favorites_fallback_flags_notice_and_composed_hint():
     nodes = make_nodes()  # nothing starred anywhere
     r = list_sessions(nodes, favorites_only=True, show_local=False)
@@ -761,6 +784,24 @@ def test_peek_marks_favorite_child_docks(monkeypatch):
     assert f_line.endswith("⚓ ⭐")
     lf_line = next(ln for ln in lines if "Starred Local" in ln)
     assert lf_line.endswith("⚓ ⭐ Ⓛ")
+
+
+def test_peek_marks_default_word_favorite_child(monkeypatch):
+    # The §9.2 literal case: a #wfy-ns--fav child under the DEFAULT words
+    # (the non-default-word variant above proves the vocabulary threading).
+    nodes = [
+        _n("D", "Root Dock #wfy-ns", None, 0),
+        _n("F", "Fav Child #wfy-ns--fav", "D", 0),
+        _n("P", "Plain Child", "D", 1),
+    ]
+    _peek_env(monkeypatch, nodes, reply={"note_session_local_postfixes": ["local"]})
+    full = asyncio.run(server._anchor_dock_peek_impl("D", detail="full"))
+    by_id = {row["uuid"]: row for row in full["rows"]}
+    assert by_id["F"]["is_favorite_dock"] is True
+    assert by_id["P"]["is_favorite_dock"] is False
+    compact = asyncio.run(server._anchor_dock_peek_impl("D"))
+    f_line = next(ln for ln in compact.splitlines() if "Fav Child" in ln)
+    assert f_line.endswith("⚓ ⭐")
 
 
 # ---------------------------------------------------------------------------

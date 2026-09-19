@@ -22742,7 +22742,7 @@ async def _resolve_note_session_config(target_tab: str | None):
 #   id=note-sessions@_local_anchor_postfixes_from_reply,
 #   slice_labels=nexus--note-sessions,nexus--config,core-v1-keep,
 #   kind=ast,
-#   comment=Extract the configured LOCAL-anchor postfix word list from a get_extension_settings raw reply, defaulting to [DEFAULT_LOCAL_ANCHOR_POSTFIX] ('local') when absent/empty/malformed. The ONE server-side place the local-postfix default lives, so list_anchors and every build_anchor_boundary_predicate call site read locality vocabulary identically (no per-site defaulting, no drift). Rides in the raw reply (note_session_local_postfixes) rather than a widened _resolve_note_session_config tuple, to avoid an arity change across every existing unpack site.
+#   comment=Extract the configured LOCAL-anchor postfix word list from a get_extension_settings raw reply, defaulting to [DEFAULT_LOCAL_ANCHOR_POSTFIX] ('local') when absent/empty/malformed. The ONE server-side place the local-postfix default lives -- the Dock-favorites unit added the exact siblings _favorite_anchor_postfixes_from_reply / _deprecated_anchor_postfixes_from_reply and the ONE aggregator _anchor_postfix_kwargs_from_reply, so list_anchors and every classify/boundary call site read the full family vocabulary identically (no per-site defaulting, no drift). Rides in the raw reply (note_session_local_postfixes) rather than a widened _resolve_note_session_config tuple, to avoid an arity change across every existing unpack site.
 # ]
 def _local_anchor_postfixes_from_reply(reply: dict | None) -> list[str]:
     """Return the configured local-anchor postfix words from a settings reply.
