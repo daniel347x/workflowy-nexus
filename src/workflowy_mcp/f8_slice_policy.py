@@ -1562,7 +1562,7 @@ def is_slice_member(
 #   id=f8policy@node-is-curated-for-prefixes,
 #   slice_labels=f8-expand,
 #   kind=ast,
-#   comment=Form-B (GLIMPSE since='curated') CURATION predicate. True iff the node carries ANY tag (NAME or NOTE) that matches an active slice prefix under the SHARED middle-segment matcher (slice_tag_variant_match) -- INCLUDING deprecated/suppressed/expand postfix variants AND middle-segment variants (comm-jim-teams--deprecated curates the comm-jim slice), because a --deprecated / --suppress tag is ITSELF a curation act (the user tagged it, then triaged it; they must NOT re-see it in the uncurated tail). DELIBERATELY looser than is_slice_member on the POSTFIX axis (a node deprecated on every prefix is NOT a member but IS curated), but IDENTICAL on the FAMILY-BOUNDARY axis: it uses the same hyphen-delimited matcher, so comm-jimx does NOT curate the comm-jim slice (a different family). Using the shared matcher (not the loose tag_matches_prefix) keeps the family boundary consistent with membership/classification everywhere.
+#   comment=Form-B (GLIMPSE since='curated') CURATION predicate. True iff the node carries ANY tag (NAME or NOTE) that matches an active slice prefix under the SHARED middle-segment matcher (slice_tag_variant_match) -- INCLUDING the --deprecated postfix AND middle-segment variants (comm-jim-teams--deprecated curates the comm-jim slice), because a --deprecated tag is ITSELF a curation act (the user tagged it, then triaged it; they must NOT re-see it in the uncurated tail). EXCLUDING the --suppress / --expand postfix variants: those are PRESENTATION (a lens carve-out / auto-expansion -- e.g. a nested program Dock root tagged #curated--suppress to keep its subtree out of a tail), NOT a triage decision; counting them let a suppressed Dock root become the newest 'curated' node and advance the high-water mark past everything captured before it (Session-019 curated-cursor bug). Still DELIBERATELY looser than is_slice_member on the DEPRECATED axis (a node deprecated on every prefix is NOT a member but IS curated), but IDENTICAL on the FAMILY-BOUNDARY axis: it uses the same hyphen-delimited matcher, so comm-jimx does NOT curate the comm-jim slice (a different family). Using the shared matcher (not the loose tag_matches_prefix) keeps the family boundary consistent with membership/classification everywhere.
 # ]
 def node_is_curated_for_prefixes(
     name: Any,
@@ -1582,12 +1582,20 @@ def node_is_curated_for_prefixes(
     ``tag_matches_prefix``). Two properties, deliberately different on two
     different axes:
 
-    * POSTFIX axis -- LOOSE: it makes NO deprecation/suppress exclusion. A
-      ``--deprecated`` / ``--suppress`` / ``--expand`` variant (bare OR
-      middle-segment) still counts as curated, because tagging-then-triaging a
-      node is itself a curation act the user must not re-encounter in the
-      uncurated tail. So a node deprecated on every prefix is NOT a slice
-      member but IS curated.
+    * POSTFIX axis -- TRIAGE counts, PRESENTATION does not. A
+      ``--deprecated`` variant (bare OR middle-segment) still counts as
+      curated, because tagging-then-triaging a node is itself a curation act
+      the user must not re-encounter in the uncurated tail; so a node
+      deprecated on every prefix is NOT a slice member but IS curated.
+      ``--suppress`` / ``--expand`` variants (bare OR middle-segment) do NOT
+      count: they are presentation -- a lens carve-out / auto-expansion, e.g.
+      a nested program Dock root tagged ``#curated--suppress`` so its subtree
+      stays out of a tail -- not a triage decision. Counting them let such a
+      node become the newest "curated" one and advance the curation
+      high-water mark past everything captured before it (the Session-019
+      curated-cursor bug). A node whose ONLY matching tags carry presentation
+      postfixes is therefore NOT curated; one that also carries a plain or
+      ``--deprecated`` variant of the family IS.
     * FAMILY-BOUNDARY axis -- STRICT (same as membership): the matcher's
       hyphen-delimited middle rule applies, so ``comm-jimx`` does NOT curate
       the ``comm-jim`` slice (it is a different family). This is the fix that
@@ -1605,10 +1613,26 @@ def node_is_curated_for_prefixes(
         suppress_postfix=suppress_postfix,
         deprecated_postfix=deprecated_postfix,
     )
+    # --suppress / --expand are PRESENTATION postfixes (a lens carve-out /
+    # auto-expansion), NOT curation acts: they must not move the curation
+    # cursor. --deprecated IS a curation act (deliberate triage) and still
+    # counts, as does every plain / middle-segment variant of the family.
+    presentation_postfixes = {
+        w
+        for w in (
+            str(auto_expand_postfix or "").strip(),
+            str(suppress_postfix or "").strip(),
+        )
+        if w
+    }
     for t in tags:
         for prefix in prefixes:
-            if slice_tag_variant_match(t, prefix, postfix_words=postfix_words) is not None:
-                return True
+            m = slice_tag_variant_match(t, prefix, postfix_words=postfix_words)
+            if m is None:
+                continue
+            if m["postfix"] in presentation_postfixes:
+                continue  # presentation-only variant: not a curation act
+            return True
     return False
 
 
