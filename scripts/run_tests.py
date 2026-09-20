@@ -273,10 +273,19 @@ def parse_counts(output: str) -> dict:
     return counts
 
 
-def run_pytest(py: Path | str, args: list[str], cwd: Path) -> tuple[int, str, float]:
+def run_pytest(
+    py: Path | str,
+    args: list[str],
+    cwd: Path,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[int, str, float]:
     cmd = [str(py), "-m", "pytest", *args]
+    env = None
+    if extra_env:
+        env = os.environ.copy()
+        env.update(extra_env)
     start = time.monotonic()
-    proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True)
+    proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, env=env)
     duration = time.monotonic() - start
     combined = proc.stdout + proc.stderr
     sys.stdout.write(combined)
@@ -406,9 +415,14 @@ def main(argv: list[str] | None = None) -> int:
     if split_timing and tier == "full":
         tail_args = list(BASE_PYTEST_ARGS) + ["-m", TIMING_MARKER] + targets
         tail_cmd = " ".join(shlex.quote(c) for c in [str(interpreter), "-m", "pytest", *tail_args])
-        command = f"{parallel_cmd} ; {tail_cmd}"
-        print(f"==> {tail_cmd}")
-        code_tail, out_tail, dur_tail = run_pytest(interpreter, tail_args, target)
+        # Serial AND hash-seed-pinned: the quarantined tests are wall-clock/
+        # ordering sensitive (one of them is PYTHONHASHSEED-dependent), so a
+        # fixed seed makes the tail reproducible instead of occasionally red.
+        command = f"{parallel_cmd} ; PYTHONHASHSEED=0 {tail_cmd}"
+        print(f"==> PYTHONHASHSEED=0 {tail_cmd}")
+        code_tail, out_tail, dur_tail = run_pytest(
+            interpreter, tail_args, target, extra_env={"PYTHONHASHSEED": "0"}
+        )
         if code_tail == 5:  # pytest exit 5 == NO_TESTS_COLLECTED: empty tail is fine
             code_tail = 0
         tail_counts = parse_counts(out_tail)
