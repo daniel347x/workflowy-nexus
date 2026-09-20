@@ -316,6 +316,29 @@ def test_verify_reports_the_newest_failure_when_nothing_qualifies(
     assert "checked" in reason
 
 
+# --- Windows -> WSL routing: the composed command must carry every arg -----
+def test_compose_wsl_command_carries_every_passthrough_arg() -> None:
+    """Regression guard for the class of bug that lost every flag once: the
+    command is built from a list, and each passthrough token must survive."""
+    argv = ["--files", "tests\\test_a.py", "tests/test_b.py", "-n", "4", "--keep", "3"]
+    cmd = rt.compose_wsl_command("/mnt/e/repo", argv)
+    assert cmd.startswith("cd /mnt/e/repo && python3 scripts/run_tests.py ")
+    for token in ["--files", "tests/test_a.py", "tests/test_b.py", "-n", "4", "--keep", "3"]:
+        assert token in cmd.split(), (token, cmd)
+    assert "\\" not in cmd  # Windows path separators normalised for bash
+
+
+def test_compose_wsl_command_with_no_args_is_the_bare_full_run() -> None:
+    assert rt.compose_wsl_command("/mnt/e/repo", []) == (
+        "cd /mnt/e/repo && python3 scripts/run_tests.py"
+    )
+
+
+def test_wsl_repo_path_maps_drive_letters() -> None:
+    assert rt.wsl_repo_path(Path(r"E:\a\b c\repo")) == "/mnt/e/a/b c/repo"
+    assert rt.wsl_repo_path(Path("/home/x/repo")) is None
+
+
 # --- clone file list: clone == hashed tree by construction ------------------
 @pytest.mark.skipif(
     shutil.which("rsync") is None,

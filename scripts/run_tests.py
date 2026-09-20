@@ -71,6 +71,11 @@ except ImportError:  # pragma: no cover - Windows
     fcntl = None
 
 SCHEMA = 1
+# Every artifact a run writes INTO the repo must be gitignored (see .gitignore):
+# `tree_hash` covers tracked + untracked-unignored files, so an unignored
+# artifact would change the very tree hash the receipt has just pinned, and
+# `--verify` would refuse its own run. New run outputs go on this list AND in
+# .gitignore, together.
 RECEIPT_REL = Path("tests") / ".last_run.json"
 RUNS_DIR_REL = Path("tests") / ".runs"       # rolling window of the newest N runs
 LOG_REL = Path("tests") / ".last_run.log"    # full pytest output of the newest run
@@ -553,6 +558,20 @@ def wsl_available() -> bool:
     return probe.returncode == 0
 
 
+def compose_wsl_command(wsl_repo: str, argv: list[str]) -> str:
+    """The bash line the inner WSL call runs. Pure; tested.
+
+    Built from a LIST, never from a `{}` template: `str.format` silently drops
+    surplus arguments, and this exact line once lost every passthrough flag that
+    way (Session-023). A list has no placeholders to fall out of step with.
+    Windows-shaped paths (`--files tests\\x.py`) are normalised, because bash
+    would eat the backslashes and pytest would look for a literal `tests\\x.py`.
+    """
+    parts = ["cd", shlex.quote(wsl_repo), "&&", "python3", "scripts/run_tests.py"]
+    parts.extend(shlex.quote(arg.replace("\\", "/")) for arg in argv)
+    return " ".join(parts)
+
+
 def run_via_wsl(repo: Path, argv: list[str]) -> int | None:
     """Run this script inside WSL so the run gets the ext4 clone path.
 
@@ -575,13 +594,7 @@ def run_via_wsl(repo: Path, argv: list[str]) -> int | None:
             file=sys.stderr, flush=True,
         )
         return None
-    inner = "cd {} && python3 scripts/run_tests.py {}".format(
-        shlex.quote(wsl_repo),
-        # A Windows caller passes Windows-shaped paths (`--files tests\x.py`);
-        # bash would treat the backslashes as escapes and pytest would look for
-        # a file literally named `tests\x.py`. Normalise them for the inner call.
-        " ".join(shlex.quote(arg.replace("\\", "/")) for arg in argv),
-    ).strip()
+    inner = compose_wsl_command(wsl_repo, argv)
     cmd = ["wsl.exe", "-e", "bash", "-lc", inner]
     print(f"==> via WSL (ext4 clone path): {inner}", flush=True)
     return subprocess.run(cmd).returncode
