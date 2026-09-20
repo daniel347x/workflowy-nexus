@@ -40,7 +40,7 @@ class GroupAtom:
 class TagsAtom:
     root_handle: str
     tags: tuple[str, ...]
-    match_scope: str = "name_and_note"
+    match_scope: str | None = None
     kind: str = "tags"
 
 
@@ -207,8 +207,8 @@ def parse_lens_spec(raw: Mapping[str, Any] | str) -> LensNode:
                         path,
                     )
                 clean_tags.append(tag.strip())
-            match_scope = value.get("match_scope", "name_and_note")
-            if match_scope not in MATCH_SCOPES:
+            match_scope = value.get("match_scope")
+            if match_scope is not None and match_scope not in MATCH_SCOPES:
                 raise _error(
                     "invalid_match_scope",
                     f"match_scope must be one of {MATCH_SCOPES!r}.",
@@ -243,12 +243,14 @@ def lens_spec_to_wire(node: LensNode) -> dict[str, Any]:
             out["match_scope"] = node.match_scope
         return out
     if isinstance(node, TagsAtom):
-        return {
+        out: dict[str, Any] = {
             "kind": "tags",
             "root_handle": node.root_handle,
             "tags": list(node.tags),
-            "match_scope": node.match_scope,
         }
+        if node.match_scope is not None:
+            out["match_scope"] = node.match_scope
+        return out
     if isinstance(node, SubtreeAtom):
         return {
             "kind": "subtree",

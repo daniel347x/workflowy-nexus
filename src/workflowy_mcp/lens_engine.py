@@ -39,6 +39,12 @@ class LensEvalContext:
     global_never_stems: Iterable[str] = field(default_factory=tuple)
     exclude_completed: bool = False
     anchor_boundary_predicate: Callable[[dict[str, Any]], bool] | None = None
+    # The default match_scope for lens atoms that OMIT their own. Kept here (not
+    # on the atom) so the surface decides it per render: a RECIPE render threads
+    # the surface match_scope (default 'name'), a SIFT threads 'name' for its tag
+    # atoms while its query keeps 'name_and_note'. Left at 'name_and_note' for
+    # direct/internal callers so presentation paths are untouched (RULING 4).
+    default_match_scope: str = "name_and_note"
 
 
 @dataclass(frozen=True)
@@ -150,7 +156,7 @@ def _plan_warnings(plan: Mapping[str, Any] | None) -> tuple[str, ...]:
 #   role=ƒ evaluate_lens(node, ctx),
 #   slice_labels=nexus--mcp-api,nexus--architecture,
 #   kind=ast,
-#   comment=Pure recursive LensSpec evaluator. Resolves every atom once against injected snapshots, delegates group/tags/subtree meaning to the canonical Stage-1 primitives, extracts effective leaves, performs union/intersection/ordered-difference algebra over leaf IDs only, and returns a canonicalized recipe plus exact per-atom diagnostics.
+#   comment=Pure recursive LensSpec evaluator. Resolves every atom once against injected snapshots, delegates group/tags/subtree meaning to the canonical Stage-1 primitives, extracts effective leaves, performs union/intersection/ordered-difference algebra over leaf IDs only, and returns a canonicalized recipe plus exact per-atom diagnostics. A group/tags atom that OMITS its own match_scope takes ctx.default_match_scope (the surface threads 'name' for a recipe render, 'name' for sift tag atoms); an explicit per-atom match_scope always wins.
 # ]
 def evaluate_lens(node: LensNode, ctx: LensEvalContext) -> LensEvaluation:
     """Evaluate a parsed LensSpec into its effective Stage-1 leaf set."""
@@ -233,7 +239,7 @@ def evaluate_lens(node: LensNode, ctx: LensEvalContext) -> LensEvaluation:
                 # Preserve inheritance semantics: an omitted override must remain
                 # omitted so refreshing the canonical recipe follows group edits.
                 canonical_root_handle = None
-            match_scope = current.match_scope or "name_and_note"
+            match_scope = current.match_scope or ctx.default_match_scope
             final_tree, plan, _prune = build_stage1_base_tree(
                 cache,
                 root_uuid,
@@ -274,6 +280,7 @@ def evaluate_lens(node: LensNode, ctx: LensEvalContext) -> LensEvaluation:
 
         elif isinstance(current, TagsAtom):
             root_uuid = _resolve_root(ctx, current.root_handle, path)
+            tags_scope = current.match_scope or ctx.default_match_scope
             normalized = normalize_slice_group_tags(
                 current.tags,
                 auto_expand_postfix=ctx.auto_expand_postfix,
@@ -296,7 +303,7 @@ def evaluate_lens(node: LensNode, ctx: LensEvalContext) -> LensEvaluation:
                 deprecated_postfix=ctx.deprecated_postfix,
                 global_never_expand_tags=ctx.global_never_stems,
                 exclude_completed=ctx.exclude_completed,
-                match_scope=current.match_scope,
+                match_scope=tags_scope,
             )
             if final_tree is None:
                 raise _resolver_error(
@@ -310,14 +317,14 @@ def evaluate_lens(node: LensNode, ctx: LensEvalContext) -> LensEvaluation:
                 plan,
                 prefixes,
                 deprecated_postfix=ctx.deprecated_postfix,
-                match_scope=current.match_scope,
+                match_scope=tags_scope,
             )
             warnings = _plan_warnings(plan)
-            canonical = TagsAtom(root_uuid, tuple(prefixes), current.match_scope)
+            canonical = TagsAtom(root_uuid, tuple(prefixes), tags_scope)
             identity = {
                 "resolved_root_uuid": root_uuid,
                 "prefixes": tuple(prefixes),
-                "match_scope": current.match_scope,
+                "match_scope": tags_scope,
                 "collapsed": tuple(normalized["collapsed"]),
                 "dropped": tuple(normalized["dropped"]),
             }

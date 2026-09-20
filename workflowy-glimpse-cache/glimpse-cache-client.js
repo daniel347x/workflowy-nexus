@@ -3007,7 +3007,7 @@
                   // SELECTION scope (title-only vs title+body) for a slice /
                   // slice-override push; a lightning push carries it inside
                   // lightning2.match_scope instead.
-                  matchScope: (typeof pushSpec.match_scope === 'string') ? pushSpec.match_scope : 'name_and_note',
+                  matchScope: (typeof pushSpec.match_scope === 'string') ? pushSpec.match_scope : 'name',
                   // LIGHTNING scope: null for slice/raw-dump pushes.
                   lightning: lightning2,
                   // Generous render timeout for the (possibly ~minute-long)
@@ -9052,7 +9052,7 @@
   // (lightningBoxScope closure inside ensureDockedMarkdownPanel). Exposed so
   // triggerDynamicSliceGroup can read the current match_scope at submit time
   // without reaching into the panel's closure.
-  let _lightningBoxScope = 'name_and_note';
+  let _lightningBoxScope = 'name';
   let dockedFreezeNoteEl = null;   // small note shown under the ribbon when frozen
   let dockedCharCountEl = null;    // ribbon (far left): size of bottom render, in KB
   let dockedLeafCountEl = null;    // ribbon: 'last N' leaf count from the selected row down (Feature 1)
@@ -10805,7 +10805,7 @@
         descendPolicy: (String(spec.descend_policy || '').trim().toLowerCase() === 'stop_at_child_anchors')
           ? 'stop_at_child_anchors' : 'all',
         rootUuid: check.rid,
-        matchScope: (typeof spec.match_scope === 'string') ? spec.match_scope : 'name_and_note',
+        matchScope: (typeof spec.match_scope === 'string') ? spec.match_scope : 'name',
         lightning: check.lightning,
         // Generous timeout: a restored estate render can be a ~1000-row slice.
         renderTimeoutMs: CACHE_RENDER_LONG_TIMEOUT_MS,
@@ -12348,11 +12348,11 @@
   // knobs behind the single per-row APPLY button. One tiny localStorage
   // record; read on dialog open, written on checkbox change. Semantics map
   // 1:1 onto the spec fields the shared apply path already threads:
-  //   matchTitleBody (default true)  -> matchScope 'name_and_note' vs 'name'
+  //   matchTitleBody (default false) -> matchScope 'name' (trailing tag region) vs 'name_and_note'
   //   descendThroughDocks (def true) -> descendPolicy 'all' vs 'stop_at_child_anchors'
   const SLICE_APPLY_OPTS_KEY = 'glimpse_slice_apply_options';
   function _readSliceApplyOptions() {
-    const out = { matchTitleBody: true, descendThroughDocks: true };
+    const out = { matchTitleBody: false, descendThroughDocks: true };
     try {
       const raw = localStorage.getItem(SLICE_APPLY_OPTS_KEY);
       if (!raw) return out;
@@ -12659,7 +12659,7 @@
     };
     cbRow.appendChild(mkCheckbox(
       'Title + body search',
-      'Match slice-membership tags in node TITLES AND note bodies (Workflowy-search parity, the default). Uncheck for TITLE-only membership — tags living solely in a note body no longer pull the node into the slice. Saved globally (localStorage); applies to every slice group.',
+      'Match slice-membership tags in node TITLES AND note bodies (Workflowy-search parity). Unchecked (the default) restricts membership to the trailing tag region of the node TITLE — a "#tag" mentioned mid-title as prose, or living solely in a note body, no longer pulls the node into the slice. Saved globally (localStorage); applies to every slice group.',
       opts.matchTitleBody,
       (v) => { opts.matchTitleBody = !!v; _saveSliceApplyOptions({ matchTitleBody: !!v }); }
     ));
@@ -16123,17 +16123,22 @@
     // [Title | Title+Body] SELECTION-SCOPE toggle for the box (Dan, Aug 2026).
     // Sibling of the Text|Tags mode toggle, but ORTHOGONAL: mode picks WHAT the
     // box filters by (free-text vs tags); scope picks WHERE the match looks --
-    // 'name' = node TITLE only; 'name_and_note' (default) = title AND note
-    // body. Threaded into triggerLightningRod as the 3rd arg -> the lightning
-    // scope's match_scope (honored by ALL THREE modes: gather harvests title-
-    // only tags, render_tags matches title-only, render_search searches titles
-    // only). Transient page state (like lightningBoxMode); never persisted.
-    let lightningBoxScope = 'name_and_note';
-    const lightningScopeBtn = mkRibbonBtn('Title+Body',
-      'WHERE the gather/filter looks: Title+Body = match tags/text in the node '
-      + 'title AND its note body (default); Title = match in the node TITLE '
-      + 'only (note bodies are ignored). Click to toggle. Applies to Gather, '
-      + 'Tags, and Text alike.');
+    // 'name' (default) = the trailing tag region of the node TITLE (a mid-title
+    // prose '#tag' or a note-only '#tag' does not match); 'name_and_note' =
+    // anywhere in title AND note body (Workflowy parity). Threaded into
+    // triggerLightningRod as the 3rd arg -> the lightning scope's match_scope
+    // (honored by ALL THREE modes: gather harvests title-only tags, render_tags
+    // matches title-only, render_search searches titles only). The default is
+    // 'name' to match the server's tag-search default; a human wanting
+    // Workflowy parity for Text search clicks over to Title+Body. Transient
+    // page state (like lightningBoxMode); never persisted.
+    let lightningBoxScope = 'name';
+    const lightningScopeBtn = mkRibbonBtn('Title',
+      'WHERE the gather/filter looks: Title (default) = the trailing tag region '
+      + 'of the node title (a mid-title prose tag or a note-only tag does not '
+      + 'match); Title+Body = match tags/text anywhere in the title AND note '
+      + 'body (Workflowy parity). Click to toggle. Applies to Gather, Tags, and '
+      + 'Text alike.');
     lightningScopeBtn.style.minWidth = '64px';
     const _syncLightningScopeBtn = () => {
       lightningScopeBtn.textContent = (lightningBoxScope === 'name') ? 'Title' : 'Title+Body';
@@ -19041,7 +19046,7 @@
     group_id: null,
     group_name: null,
     lightning: null,
-    match_scope: 'name_and_note',
+    match_scope: 'name',
     descend_policy: 'all',
     sort_by: 'none',        // wire spelling ('none' | 'created' | 'modified')
     sort_direction: 'asc',
@@ -19076,13 +19081,18 @@
   // fallback -- an unknown value degrades to its default, mirroring the
   // server-side normalizer). `kind` MUST be decided before this runs so sort_by
   // can preserve null only for slice/slice_override request specs.
-  function _normSpecViewFields(opts, kind) {
+  // `defaultMatchScope` is the fallback when match_scope is absent/unrecognized:
+  // 'name' (the default) for the tag-search surfaces (slice/group renders,
+  // render_tags/gather), 'name_and_note' for free-text search (render_search).
+  function _normSpecViewFields(opts, kind, defaultMatchScope) {
     const o = (opts && typeof opts === 'object') ? opts : {};
     const ms = String(o.match_scope || '').trim().toLowerCase();
     const dp = String(o.descend_policy || '').trim().toLowerCase();
     const sd = String(o.sort_direction || '').trim().toLowerCase();
+    const fallbackMs = (String(defaultMatchScope || '').trim().toLowerCase() === 'name_and_note')
+      ? 'name_and_note' : 'name';
     return {
-      match_scope: (ms === 'name') ? 'name' : 'name_and_note',
+      match_scope: (ms === 'name' || ms === 'name_and_note') ? ms : fallbackMs,
       descend_policy: (dp === 'stop_at_child_anchors') ? 'stop_at_child_anchors' : 'all',
       sort_by: normalizeSpecSortBy(o.sort_by, kind),
       sort_direction: (sd === 'desc') ? 'desc' : 'asc',
@@ -19096,7 +19106,7 @@
   function makeSliceRenderSpec(groupId, opts) {
     const rootUuid = (opts && opts.root_uuid) ? String(opts.root_uuid) : null;
     const kind = rootUuid ? 'slice_override' : 'slice';
-    const v = _normSpecViewFields(opts, kind);
+    const v = _normSpecViewFields(opts, kind, 'name');
     return Object.assign({}, RENDER_SPEC_DEFAULTS, v, {
       kind: kind,
       group_id: groupId != null ? String(groupId) : null,
@@ -19111,7 +19121,7 @@
   // first-class projection knob today).
   function makeRawRootRenderSpec(rootUuid, opts) {
     const kind = 'raw_root';
-    const v = _normSpecViewFields(opts, kind);
+    const v = _normSpecViewFields(opts, kind, 'name');
     return Object.assign({}, RENDER_SPEC_DEFAULTS, v, {
       kind: kind,
       group_id: null,
@@ -19127,7 +19137,14 @@
   // render_search; render_symbols roots via its own selection.root_uuids.
   function makeLightningRenderSpec(rootUuid, lightning, opts) {
     const kind = 'lightning_rod';
-    const v = _normSpecViewFields(opts, kind);
+    // Tag-search modes (gather / render_tags) default to name-only (trailing
+    // tag region); the free-text mode (render_search) keeps name_and_note --
+    // its match_scope selects a FIELD, not tag semantics.
+    const _lmode = (lightning && typeof lightning === 'object')
+      ? String(lightning.mode || '').trim().toLowerCase() : '';
+    const v = _normSpecViewFields(
+      opts, kind, (_lmode === 'render_search') ? 'name_and_note' : 'name'
+    );
     return Object.assign({}, RENDER_SPEC_DEFAULTS, v, {
       kind: kind,
       group_id: null,
@@ -19154,13 +19171,19 @@
       else if (s.group_id) kind = 'slice';
       else kind = 'raw_root';
     }
-    const v = _normSpecViewFields(s, kind);
     // A lightning render_scope carries the opaque selection under `selection`
     // (behavioral) -- preserve it verbatim onto spec.lightning.
     const lightning = (kind === 'lightning_rod')
       ? ((s.selection && typeof s.selection === 'object') ? s.selection
          : ((s.lightning && typeof s.lightning === 'object') ? s.lightning : null))
       : null;
+    // Fallback only when the echo omits match_scope: name-only for the
+    // tag-search surfaces, name_and_note for free-text search (render_search).
+    const _selMode = (lightning && typeof lightning === 'object')
+      ? String(lightning.mode || '').trim().toLowerCase() : '';
+    const v = _normSpecViewFields(
+      s, kind, (kind === 'lightning_rod' && _selMode === 'render_search') ? 'name_and_note' : 'name'
+    );
     return Object.assign({}, RENDER_SPEC_DEFAULTS, v, {
       kind: kind,
       group_id: (s.group_id != null) ? String(s.group_id) : null,
@@ -19830,10 +19853,14 @@
     // SELECTION-stage scope (Title vs Title+Body) from the ribbon toggle. Rides
     // INSIDE the lightning object so it flows through the SAME frame the mode/
     // tags/query do; the server (build_tag_predicate / build_search_predicate /
-    // gather_tags_in_subtree) honors it for all three modes. Default (or any
-    // unrecognized value) is 'name_and_note' -- byte-for-byte prior behavior.
-    const ms = (String(matchScope || '').trim().toLowerCase() === 'name')
-      ? 'name' : 'name_and_note';
+    // gather_tags_in_subtree) honors it for all three modes. When not supplied,
+    // the default is name-only for the tag-search modes (gather/render_tags) and
+    // name_and_note for the free-text mode (render_search) -- matching the
+    // server's per-mode defaults.
+    const _msRaw = String(matchScope || '').trim().toLowerCase();
+    const ms = (_msRaw === 'name' || _msRaw === 'name_and_note')
+      ? _msRaw
+      : ((m === 'render_search') ? 'name_and_note' : 'name');
     const lightning = { mode: m, tags: [], query: '', query_mode: 'smart', match_scope: ms };
     if (m === 'render_search') {
       const q = (typeof query === 'string') ? query.trim() : '';
@@ -19973,7 +20000,7 @@
       : {
           kind: 'lightning_rod', group_id: null, group_name: null,
           root_uuid: rootUuid, lightning: lightning,
-          match_scope: 'name_and_note', descend_policy: 'all',
+          match_scope: ms, descend_policy: 'all',
           sort_by: 'none', sort_direction: 'asc', since: null,
           headings_only: (typeof getMdPreviewHeadingsOnly === 'function') ? !!getMdPreviewHeadingsOnly() : false,
         };
@@ -20407,7 +20434,7 @@
             headings_only: (typeof getMdPreviewHeadingsOnly === 'function') ? !!getMdPreviewHeadingsOnly() : false,
           })
         : { kind: 'lightning_rod', group_id: null, group_name: null, root_uuid: currentRootUuid, lightning: lightning,
-            match_scope: 'name_and_note', descend_policy: 'all', sort_by: sortSelect.value, sort_direction: sortDir,
+            match_scope: _lightningBoxScope, descend_policy: 'all', sort_by: sortSelect.value, sort_direction: sortDir,
             since: sinceWire, headings_only: (typeof getMdPreviewHeadingsOnly === 'function') ? !!getMdPreviewHeadingsOnly() : false };
       // 6. Close the dialog; fire the shared tail.
       closeDynamicSliceGroupDialog();

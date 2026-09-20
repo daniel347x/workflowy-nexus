@@ -190,7 +190,7 @@ def _normalize_group_refs(
 #   id=merge@merge-spec,
 #   slice_labels=nexus--architecture,nexus--tags,
 #   kind=ast,
-#   comment=ONE normalized, immutable MergeSliceGroups mutation request (frozen). Produced ONLY by normalize_from_tool_args (MCP ingress) or from_wire (the section-9 versioned client frame) -- both delegating to the ONE _normalize_group_refs core. NOT a RenderProjectionSpec (a merge is NOT a render request; the render kind taxonomy must NOT gain a 'merge' kind -- it is the Q4/WorkflowyTagMutationSpec mutation family). Carries the two STAGE-1 admission knobs the per-group projections need (exclude_completed default True = SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED; match_scope default 'name_and_note') -- read OFF the spec by the orchestrator (the "Stage 1 reads fields off the spec" doctrine, with the MUTATION spec as the request object). target_tab is deliberately NOT a spec field (it is transport routing, not merge identity -- A10); the orchestrator takes it as a separate argument.
+#   comment=ONE normalized, immutable MergeSliceGroups mutation request (frozen). Produced ONLY by normalize_from_tool_args (MCP ingress) or from_wire (the section-9 versioned client frame) -- both delegating to the ONE _normalize_group_refs core. NOT a RenderProjectionSpec (a merge is NOT a render request; the render kind taxonomy must NOT gain a 'merge' kind -- it is the Q4/WorkflowyTagMutationSpec mutation family). Carries the two STAGE-1 admission knobs the per-group projections need (exclude_completed default True = SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED; match_scope default 'name' -- a semantic tag search reads the NAME's trailing tag region via the core splitter, so a mid-title prose '#tag' or a note-only '#tag' does not join the merge projection; pass 'name_and_note' for Workflowy-search parity) -- read OFF the spec by the orchestrator (the "Stage 1 reads fields off the spec" doctrine, with the MUTATION spec as the request object). target_tab is deliberately NOT a spec field (it is transport routing, not merge identity -- A10); the orchestrator takes it as a separate argument.
 # ]
 @dataclass(frozen=True)
 class MergeSliceGroupsSpec:
@@ -204,7 +204,7 @@ class MergeSliceGroupsSpec:
     mode: str                   # 'union' | 'intersection'
     tag: str                    # single target tag, '#'-less, no postfix tail
     exclude_completed: bool     # default True (SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED)
-    match_scope: str            # default 'name_and_note'
+    match_scope: str            # default 'name' (trailing-region semantic tag search)
 
     @classmethod
     def normalize_from_tool_args(
@@ -252,7 +252,7 @@ class MergeSliceGroupsSpec:
             mode=_mode,
             tag=norm_tag,
             exclude_completed=True,   # SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED
-            match_scope="name_and_note",
+            match_scope="name",
         ), None
 
     @classmethod

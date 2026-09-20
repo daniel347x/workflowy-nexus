@@ -31,7 +31,7 @@ import unicodedata
 from contextlib import asynccontextmanager
 from datetime import datetime
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path  # noqa: E402
 from types import MappingProxyType
 from typing import Literal, Any, Awaitable, Callable, Iterable, Mapping
@@ -26179,7 +26179,14 @@ async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
     )
     make_active = bool(params.get("make_active", False))
 
-    evaluation = evaluate_lens(parsed, snapshot.context)
+    # Semantic tag-search default: a merge.persist lens selects slice members
+    # to merge, so atoms that omit their own match_scope take the flipped
+    # name-only default (trailing tag region via the core splitter), matching
+    # slice_group.merge.render / slice_group.render. An explicit per-atom
+    # match_scope (including 'name_and_note') still wins.
+    evaluation = evaluate_lens(
+        parsed, replace(snapshot.context, default_match_scope="name")
+    )
     effective_leaf_ids = set(evaluation.effective_leaf_ids)
     if not effective_leaf_ids:
         raise _S07OperationError(
@@ -30799,7 +30806,7 @@ def build_anchor_registry() -> OperationRegistry:
 #   role=ƒ _normalize_render_lens_selection(selection),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--md-preview,
 #   kind=ast,
-#   comment=The one pure Stage-0 normalizer for the opaque Lightning render_lens selection. Parses the recursive LensSpec, makes query/query_mode/match_scope defaults explicit, and preserves path-bearing LensSpecError failures for every ingress surface.
+#   comment=The one pure Stage-0 normalizer for the opaque Lightning render_lens selection. Parses the recursive LensSpec, makes query/query_mode/match_scope defaults explicit (an omitted match_scope defaults name-only for a recipe render, name_and_note for a sift query), and preserves path-bearing LensSpecError failures for every ingress surface.
 # ]
 def _normalize_render_lens_selection(
     selection: Mapping[str, Any] | None,
@@ -30842,9 +30849,15 @@ def _normalize_render_lens_selection(
             f"Unknown query_mode {query_mode!r}; use 'smart' or 'regex'.",
             "$.query_mode",
         )
-    match_scope = str(
-        selection.get("match_scope") or "name_and_note"
-    ).strip().lower()
+    match_scope_raw = selection.get("match_scope")
+    if not match_scope_raw:
+        # Per-mode surface default (omit =>): a RECIPE render (no query) is a
+        # semantic tag search and defaults name-only; a SIFT keeps the
+        # query-field default name_and_note (F5). Public surfaces pass an
+        # explicit value; this covers a hand-built / modal selection.
+        match_scope = "name_and_note" if query is not None else "name"
+    else:
+        match_scope = str(match_scope_raw).strip().lower()
     if match_scope not in ("name", "name_and_note"):
         raise LensSpecError(
             "invalid_lens_shape",
@@ -31183,7 +31196,7 @@ def _render_lens_empty_result(
 #   role=⚡ _project_render_lens_from_cache(selection, snapshot),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--md-preview,
 #   kind=ast,
-#   comment=Transport-free shared LensSpec projection core. Both the MCP family path and the docked-modal handler inject one already-read Lens Stage-0 snapshot, then reuse this single normalize/evaluate/materialize/sift implementation so canonical adoption, leaf algebra, and cache identity cannot drift.
+#   comment=Transport-free shared LensSpec projection core. Both the MCP family path and the docked-modal handler inject one already-read Lens Stage-0 snapshot, then reuse this single normalize/evaluate/materialize/sift implementation so canonical adoption, leaf algebra, and cache identity cannot drift. Threads the surface match_scope as the default for lens atoms that omit their own (recipe render = the surface value, default name-only; sift = 'name' for tag atoms while the query keeps its own name_and_note scope).
 # ]
 async def _project_render_lens_from_cache(
     selection: Mapping[str, Any] | None,
@@ -31200,7 +31213,26 @@ async def _project_render_lens_from_cache(
     lens, query, query_mode, match_scope = _normalize_render_lens_selection(
         selection
     )
-    evaluation = evaluate_lens(lens, snapshot.context)
+    # RULING 1 (lens-atom threading): the SURFACE match_scope is the default for
+    # lens atoms that omit their own; an explicit per-atom match_scope always
+    # wins (the engine's `atom.match_scope or ctx.default_match_scope`).
+    #   * RECIPE render (query is None): the surface match_scope IS the atom
+    #     default (its own default is 'name', so an omitted atom is name-only;
+    #     passing match_scope='name_and_note' at the surface restores parity for
+    #     atoms that omit their own).
+    #   * SIFT (query present): the surface match_scope is the QUERY-field scope
+    #     (default 'name_and_note', F5) and must NOT leak into the tag atoms --
+    #     those take the flipped atom-level default 'name' (RULING 2).
+    # The engine keeps its own dataclass default at name_and_note, so only this
+    # surface threading changes behaviour (direct evaluate_lens callers and
+    # internal presentation paths are untouched -- RULING 4).
+    atom_default_match_scope = match_scope if query is None else "name"
+    eval_context = (
+        replace(snapshot.context, default_match_scope=atom_default_match_scope)
+        if atom_default_match_scope != snapshot.context.default_match_scope
+        else snapshot.context
+    )
+    evaluation = evaluate_lens(lens, eval_context)
     materialized = build_lens_result_tree(
         evaluation.effective_leaf_ids,
         snapshot.context,
@@ -31356,7 +31388,7 @@ _SLICE_GROUP_HANDLE_GRAMMAR = (
 #   role=ƒ build_slice_group_registry(),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--config,
 #   kind=ast,
-#   comment=Assembly point for the S07 public Slice Group family. Re-fronts persisted CRUD including config-only delete, exposes render/sift and merge.render over the opaque render_lens projector, and adds verified merge.persist plus group-aware purge preview/apply; the registry remains the sole schema/effects/error/describe authority.
+#   comment=Assembly point for the S07 public Slice Group family. Re-fronts persisted CRUD including config-only delete, exposes render/sift and merge.render over the opaque render_lens projector, and adds verified merge.persist plus group-aware purge preview/apply; the registry remains the sole schema/effects/error/describe authority. render/merge.render expose match_scope (default name-only; the default for atoms that omit their own), while sift keeps match_scope as the QUERY-field scope (default name_and_note) with its tag atoms defaulting name-only.
 # ]
 def build_slice_group_registry() -> OperationRegistry:
     """Build the S07 ``slice_group`` registry, including merge and purge."""
@@ -31472,7 +31504,7 @@ def build_slice_group_registry() -> OperationRegistry:
         match_scope = (
             str(params.get("match_scope") or "name_and_note")
             if sift
-            else "name_and_note"
+            else str(params.get("match_scope") or "name")
         )
         selection = {
             "mode": "render_lens",
@@ -31725,6 +31757,22 @@ def build_slice_group_registry() -> OperationRegistry:
         "sort_direction": {"type":"string", "enum":["asc","desc"]},
         "recent": {"type":["string","null"], "description": _RECENT_TOKEN_DESCRIPTION},
         "headings_only": {"type":"boolean", "description": _HEADINGS_ONLY_DESCRIPTION},
+        "match_scope": {
+            "type": "string",
+            "enum": ["name", "name_and_note"],
+            "description": (
+                "WHERE the lens's semantic tag search reads tags. 'name' "
+                "(default) matches only the trailing tag region of the node "
+                "NAME (core splitter); a '#tag' mid-title as prose, or living "
+                "only in a note body, does NOT match. 'name_and_note' matches "
+                "anywhere in name or note (Workflowy parity). On a RECIPE render "
+                "this surface value is the default for lens atoms that omit "
+                "their own match_scope; an explicit per-atom match_scope always "
+                "wins. On slice_group.sift this value is the QUERY-field scope "
+                "(default 'name_and_note'); sift's own tag atoms default to "
+                "'name' independently."
+            ),
+        },
         "as_markdown": {"type":"boolean"},
         "output_file": string_null,
         "push_to_modal": {"type":"boolean"},
@@ -31754,7 +31802,15 @@ def build_slice_group_registry() -> OperationRegistry:
     sift_properties.update({
         "query": {"type":"string"},
         "query_mode": {"type":"string", "enum":["smart","regex"]},
-        "match_scope": {"type":"string", "enum":["name","name_and_note"]},
+        "match_scope": {
+            "type":"string", "enum":["name","name_and_note"],
+            "description": (
+                "QUERY-field scope for the free-text sift query (default "
+                "'name_and_note' -- Workflowy-search parity, F5). The lens's "
+                "TAG atoms default name-only (trailing tag region) "
+                "independently; an explicit per-atom match_scope wins."
+            ),
+        },
     })
     registry.register(
         OperationSpec(
@@ -32717,6 +32773,17 @@ def _render_selection_properties() -> dict[str, Any]:
         "match_scope": {
             "type": "string",
             "enum": ["name_and_note", "name"],
+            "description": (
+                "WHERE a semantic tag search reads tags. 'name' (the default "
+                "for tag-search surfaces: slice/group renders, lightning_rod "
+                "render_tags/gather) matches only the trailing tag region of "
+                "the node NAME, read by the core splitter -- a '#tag' mentioned "
+                "mid-title as prose, or living only in a note body, does NOT "
+                "match. 'name_and_note' matches a tag anywhere in the name or "
+                "note (Workflowy-search parity) and is the default for "
+                "free-text search (lightning_rod render_search; the sift "
+                "query half)."
+            ),
         },
         "descend_policy": {
             "type": "string",
@@ -32734,7 +32801,7 @@ def _render_selection_properties() -> dict[str, Any]:
 #   role=build_glimpse_registry(),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--glimpse-extension,nexus--md-preview,
 #   kind=ast,
-#   comment=Assembly point for the progressive-disclosure GLIMPSE family. The single run handler translates role-named public fields to the unchanged legacy render authority; the zero-argument default belongs only to glimpse_family_tool.
+#   comment=Assembly point for the progressive-disclosure GLIMPSE family. The single run handler translates role-named public fields to the unchanged legacy render authority; the zero-argument default belongs only to glimpse_family_tool. match_scope default is name-only (trailing tag region) for a slice-group scope and the harmless name_and_note no-op for live-DOM / bare raw-dump scopes the match_scope guard rejects an explicit 'name' on.
 # ]
 def build_glimpse_registry() -> OperationRegistry:
     """Build the one-operation public ``glimpse`` family registry."""
@@ -32762,7 +32829,15 @@ def build_glimpse_registry() -> OperationRegistry:
             headings_only=params.get("headings_only"),
             since=params.get("recent"),
             push_to_modal=params.get("push_to_modal", False),
-            match_scope=params.get("match_scope", "name_and_note"),
+            # SELECTION-scope default: name-only (trailing-region tag search)
+            # for a slice-group scope -- where a server tag predicate runs --
+            # and the harmless 'name_and_note' no-op for the live-DOM / bare
+            # raw-dump scopes the match_scope guard rejects an explicit 'name'
+            # on. An explicit caller value always wins.
+            match_scope=params.get(
+                "match_scope",
+                "name" if params.get("group_handle") else "name_and_note",
+            ),
             descend_policy=params.get("descend_policy", "all"),
             render_spec=params.get("render_spec"),
             allow_anchor_dock=params.get("allow_anchor_dock", False),
@@ -32824,7 +32899,7 @@ def build_glimpse_registry() -> OperationRegistry:
                     "Successful results preserve the established GLIMPSE-family contract: raw Markdown/text strings, structured full/UUID results, modal acknowledgements, or artifact summaries. "
                     "Scope truth table: neither group_handle nor root_handle = live DOM; root_handle only = raw dump; group_handle only = persisted slice group at its saved root; both = the group lens at an override root. "
                     "render_spec='modal' reads and exactly re-projects the dock, including frozen DOM captures; a render-spec object is the paste fallback. push_to_modal writes a server-side scope into the dock, the dual of modal readback: honored for explicit scopes AND for a render_spec blob (routed through the same push funnel; the blob's focus is dropped), invalid for a bare live-DOM call, and refused with an actionable error for render_spec='modal' (cross-tab read-then-push copy is a pending feature). "
-                    "recent (most-recent selection; legacy tail/since accepted) takes 'last N' | 'newest N', a window like '1w', or 'curated'; curated requires group_handle and pivots on creation time. match_scope='name' applies only to a slice-group scope. Omitted sort_by inherits a slice group's saved default; 'none' forces document order. headings_only=true in Markdown mode is the compact UUID harvest. "
+                    "recent (most-recent selection; legacy tail/since accepted) takes 'last N' | 'newest N', a window like '1w', or 'curated'; curated requires group_handle and pivots on creation time. match_scope selects WHERE a tag search reads tags and applies only to a slice-group scope: 'name' (default) = the trailing tag region of the node name, 'name_and_note' = tags anywhere in name or note. Omitted sort_by inherits a slice group's saved default; 'none' forces document order. headings_only=true in Markdown mode is the compact UUID harvest. "
                     "Low-level descend_policy='stop_at_child_anchors' means stop at child Anchor Docks."
                 )
             },
@@ -32855,7 +32930,7 @@ def build_glimpse_registry() -> OperationRegistry:
 #   role=build_lightning_rod_registry(),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--glimpse-extension,nexus--md-preview,
 #   kind=ast,
-#   comment=Assembly point for the render-only progressive-disclosure Lightning Rod family. Four tight schemas dissolve the legacy mode mega-schema while every handler fixes one mode and delegates to the one hoisted legacy authority. Permanent mutation vocabulary is intentionally absent.
+#   comment=Assembly point for the render-only progressive-disclosure Lightning Rod family. Four tight schemas dissolve the legacy mode mega-schema while every handler fixes one mode and delegates to the one hoisted legacy authority. Permanent mutation vocabulary is intentionally absent. match_scope default is name-only for the tag-search modes (gather/render_tags) and name_and_note for the free-text mode (render_search).
 # ]
 def build_lightning_rod_registry() -> OperationRegistry:
     """Build the four-operation render-only ``lightning_rod`` registry."""
@@ -32870,10 +32945,16 @@ def build_lightning_rod_registry() -> OperationRegistry:
     )
 
     async def _call(mode: str, params: dict[str, Any]) -> Any:
+        # SELECTION-scope default per mode: the tag-search modes (gather,
+        # render_tags) default to 'name' (trailing-region tag search); the
+        # FREE-TEXT mode (render_search) keeps 'name_and_note' (its match_scope
+        # selects a FIELD, not tag semantics -- F5). render_symbols drops
+        # match_scope below, so its default is irrelevant.
+        _default_match_scope = "name_and_note" if mode == "render_search" else "name"
         kwargs: dict[str, Any] = {
             "mode": mode,
             "root_uuid": params.get("root_handle"),
-            "match_scope": params.get("match_scope", "name_and_note"),
+            "match_scope": params.get("match_scope", _default_match_scope),
             "descend_policy": params.get("descend_policy", "all"),
             "push_to_modal": params.get("push_to_modal", False),
             "target_tab": params.get("target_tab"),

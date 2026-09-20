@@ -768,6 +768,50 @@ def _strip_hash(token: Any) -> str:
 
 
 # @beacon[
+#   id=f8policy@core-trailing-name-tags,
+#   slice_labels=f8-expand,nexus--tags,
+#   kind=ast,
+#   comment=THE name-only tag reader: return the '#'-stripped tags in a node NAME's TRAILING tag region, via the ONE canonical authority nexus_map_codebase.split_name_and_tags (reached BY IMPORT, never copied -- Pin 1). This is what match_scope='name' means on every semantic tag-search surface (is_slice_member / node_is_curated_for_prefixes / build_tag_predicate / node_is_live_self / build_anchor_boundary_predicate / gather): a tag is a tag only when it sits at the end of the name, exactly as the add/remove/rename_tag mutation core reads them. Contrast extract_name_tags (whitespace-token, ANYWHERE in the title) -- the pre-flip behaviour, kept only for the non-membership consumers (global-never exact match, parse_search_string_to_base_prefixes). Lazy function-local import mirrors _resolve_split_name_and_tags (api_client_core): nexus_map_codebase imports nothing from workflowy_mcp, so there is no cycle; the import is cached after first success.
+# ]
+_core_split_name_and_tags: "Callable[[str], tuple[str, list[str]]] | None" = None
+
+
+def _core_trailing_name_tags(name: Any) -> list[str]:
+    """Return the '#'-stripped tags in ``name``'s TRAILING tag region.
+
+    The name-only scope reader. Routes through the ONE canonical trailing-region
+    splitter ``nexus_map_codebase.split_name_and_tags`` -- the same authority the
+    add/remove/rename_tag mutation core uses -- so a semantic tag search under
+    ``match_scope='name'`` cannot disagree with the mutation half about what a
+    tag is. Reached BY IMPORT (Pin 1): never a copied parser. The canonical
+    splitter already strips presentational ``<u>`` markup; the returned tags are
+    additionally canonicalized through :func:`_strip_hash` (markup + leading
+    ``'#'``) so every downstream startswith/prefix test sees the same shape as
+    :func:`extract_name_tags` / :func:`extract_node_tags` produce.
+
+    A tag that appears mid-title (prose) or only in the note body is NOT in the
+    trailing region and is therefore not returned. A genuine import/split
+    failure raises -- there is deliberately NO inline fallback copy: a second
+    trailing-region parser is the one failure this bridge exists to prevent.
+    """
+    if not isinstance(name, str) or not name:
+        return []
+    global _core_split_name_and_tags
+    fn = _core_split_name_and_tags
+    if fn is None:
+        from nexus_map_codebase import split_name_and_tags as fn  # type: ignore[import-not-found]
+
+        _core_split_name_and_tags = fn
+    _base, tags = fn(name)
+    out: list[str] = []
+    for token in tags:
+        stripped = _strip_hash(token)
+        if stripped:
+            out.append(stripped)
+    return out
+
+
+# @beacon[
 #   id=f8policy@extract-name-tags,
 #   slice_labels=f8-expand,
 #   kind=ast,
@@ -1487,7 +1531,7 @@ def _deprecated_variants(active_prefixes: Iterable[str], deprecated_postfix: str
 #   id=f8policy@is-slice-member,
 #   slice_labels=f8-expand,
 #   kind=ast,
-#   comment=THE single membership predicate (per-prefix OR). A node is in the slice iff SOME active prefix P matches one of its tags AND no tag matches P--deprecated. Per-prefix scoping mirrors Workflowy's negation-binds-to-preceding-tag semantics (#P -#P--deprecated OR ...), so deprecating ONE tag does not evict a node still live via another. match_scope (SELECTION-stage scope knob) picks WHERE tags are read: 'name_and_note' (default) -> extract_node_tags (Workflowy-search parity, note counts); 'name' -> extract_name_tags (title only -- the accepted divergence from a pasted Workflowy search, which has no title-only mode). match_scope is ORTHOGONAL to the --deprecated OPERATION semantics (unchanged). Shared by Phase 1 membership, the compiled search string, and Phase 2's live-hit rescue so the three can never drift.
+#   comment=THE single membership predicate (per-prefix OR). A node is in the slice iff SOME active prefix P matches one of its tags AND no tag matches P--deprecated. Per-prefix scoping mirrors Workflowy's negation-binds-to-preceding-tag semantics (#P -#P--deprecated OR ...), so deprecating ONE tag does not evict a node still live via another. match_scope (SELECTION-stage scope knob) picks WHERE tags are read: 'name_and_note' (default) -> extract_node_tags (Workflowy-search parity, note counts); 'name' -> _core_trailing_name_tags (the NAME's TRAILING tag region via the core splitter nexus_map_codebase.split_name_and_tags -- a mid-title prose '#tag' or a note-only '#tag' does NOT count; the accepted divergence from a pasted Workflowy search, which has no title-only mode). match_scope is ORTHOGONAL to the --deprecated OPERATION semantics (unchanged). Shared by Phase 1 membership, the compiled search string, and Phase 2's live-hit rescue so the three can never drift.
 # ]
 def is_slice_member(
     name: Any,
@@ -1513,16 +1557,20 @@ def is_slice_member(
         search matches a tag ANYWHERE in either field -- so a node carrying the
         tag only in its note is still a member, exactly as the pasted search
         would surface it.
-      * ``"name"`` reads tags from the NAME (title) ONLY, so a tag living only
-        in the note body does NOT grant membership. (This is the one place the
-        server render deliberately diverges from a pasted-into-Workflowy search,
-        which has no title-only mode -- an accepted, documented divergence.)
+      * ``"name"`` reads tags from the NAME (title) ONLY, and -- because this
+        is a SEMANTIC tag search -- only from the name's TRAILING tag region,
+        via the core splitter (``_core_trailing_name_tags`` ->
+        ``nexus_map_codebase.split_name_and_tags``). A tag mentioned mid-title
+        as prose, or living only in the note body, does NOT grant membership.
+        (This is the one place the server render deliberately diverges from a
+        pasted-into-Workflowy search, which has no title-only mode -- an
+        accepted, documented divergence.)
     Any unrecognized value falls safe to the broader name+note harvest. This is
     purely SELECTION; it never touches the ``--deprecated`` OPERATION semantics
     below, which stay exactly as they were.
     """
     if match_scope == "name":
-        tags = extract_name_tags(name)
+        tags = _core_trailing_name_tags(name)
     else:
         tags = extract_node_tags(name, note)
     if not tags:
@@ -1562,7 +1610,7 @@ def is_slice_member(
 #   id=f8policy@node-is-curated-for-prefixes,
 #   slice_labels=f8-expand,
 #   kind=ast,
-#   comment=Form-B (GLIMPSE since='curated') CURATION predicate. True iff the node carries ANY tag that matches an active slice prefix under the SHARED middle-segment matcher (slice_tag_variant_match), read under the SAME match_scope SELECTION-stage scope knob is_slice_member uses ('name' -> extract_name_tags(title only), so a family tag living only in a note body never curates and never moves the cursor; 'name_and_note' default -> extract_node_tags(NAME or NOTE, Workflowy-search parity) -- the scope plumbing the server render callers thread into the since='curated' pivot, fixing the Session-019 misread where prose quoting a literal #curated in a note (ap:SP9EY1) advanced a match_scope='name' cursor past every earlier uncurated capture) -- INCLUDING the --deprecated postfix AND middle-segment variants (comm-jim-teams--deprecated curates the comm-jim slice), because a --deprecated tag is ITSELF a curation act (the user tagged it, then triaged it; they must NOT re-see it in the uncurated tail). EXCLUDING the --suppress / --expand postfix variants: those are PRESENTATION (a lens carve-out / auto-expansion -- e.g. a nested program Dock root tagged #curated--suppress to keep its subtree out of a tail), NOT a triage decision; counting them let a suppressed Dock root become the newest 'curated' node and advance the high-water mark past everything captured before it (Session-019 curated-cursor bug). Still DELIBERATELY looser than is_slice_member on the DEPRECATED axis (a node deprecated on every prefix is NOT a member but IS curated), but IDENTICAL on the FAMILY-BOUNDARY axis: it uses the same hyphen-delimited matcher, so comm-jimx does NOT curate the comm-jim slice (a different family). Using the shared matcher (not the loose tag_matches_prefix) keeps the family boundary consistent with membership/classification everywhere.
+#   comment=Form-B (GLIMPSE since='curated') CURATION predicate. True iff the node carries ANY tag that matches an active slice prefix under the SHARED middle-segment matcher (slice_tag_variant_match), read under the SAME match_scope SELECTION-stage scope knob is_slice_member uses ('name' -> _core_trailing_name_tags (the NAME's TRAILING tag region via the core splitter), so neither a mid-title prose family tag nor a family tag living only in a note body curates and neither can move the cursor; 'name_and_note' default -> extract_node_tags(NAME or NOTE, Workflowy-search parity) -- the scope plumbing the server render callers thread into the since='curated' pivot, fixing the Session-019 misread where prose quoting a literal #curated in a note (ap:SP9EY1) advanced a match_scope='name' cursor past every earlier uncurated capture) -- INCLUDING the --deprecated postfix AND middle-segment variants (comm-jim-teams--deprecated curates the comm-jim slice), because a --deprecated tag is ITSELF a curation act (the user tagged it, then triaged it; they must NOT re-see it in the uncurated tail). EXCLUDING the --suppress / --expand postfix variants: those are PRESENTATION (a lens carve-out / auto-expansion -- e.g. a nested program Dock root tagged #curated--suppress to keep its subtree out of a tail), NOT a triage decision; counting them let a suppressed Dock root become the newest 'curated' node and advance the high-water mark past everything captured before it (Session-019 curated-cursor bug). Still DELIBERATELY looser than is_slice_member on the DEPRECATED axis (a node deprecated on every prefix is NOT a member but IS curated), but IDENTICAL on the FAMILY-BOUNDARY axis: it uses the same hyphen-delimited matcher, so comm-jimx does NOT curate the comm-jim slice (a different family). Using the shared matcher (not the loose tag_matches_prefix) keeps the family boundary consistent with membership/classification everywhere.
 # ]
 def node_is_curated_for_prefixes(
     name: Any,
@@ -1608,15 +1656,16 @@ def node_is_curated_for_prefixes(
       choice :func:`is_slice_member` does. ``"name_and_note"`` (default --
       prior behavior) reads tags from the NAME *and* NOTE via
       :func:`extract_node_tags` (Workflowy-search parity: a tag ANYWHERE in
-      either field counts); ``"name"`` reads the NAME (title) ONLY via
-      :func:`extract_name_tags`, so a family tag living only in a note body
-      does NOT curate the node and can never move the curation high-water
-      mark (the Session-019 misread this plumbs: prose quoting a literal
-      ``#curated`` -- e.g. [ap:SP9EY1] -- advanced a ``match_scope='name'``
-      cursor past every earlier uncurated capture). Any unrecognized value
-      falls safe to the broader name+note harvest. Purely SELECTION --
-      orthogonal to the postfix/triage semantics above, exactly as in
-      :func:`is_slice_member`.
+      either field counts); ``"name"`` reads the NAME's TRAILING tag region
+      ONLY via the core splitter (``_core_trailing_name_tags`` ->
+      ``nexus_map_codebase.split_name_and_tags``), so neither a mid-title prose
+      family tag NOR a family tag living only in a note body curates the node,
+      and neither can move the curation high-water mark (the Session-019
+      misread this plumbs: prose quoting a literal ``#curated`` -- e.g.
+      [ap:SP9EY1] -- advanced a ``match_scope='name'`` cursor past every
+      earlier uncurated capture). Any unrecognized value falls safe to the
+      broader name+note harvest. Purely SELECTION -- orthogonal to the
+      postfix/triage semantics above, exactly as in :func:`is_slice_member`.
     """
     # match_scope (SELECTION-stage scope knob) picks WHERE tags are read --
     # the SAME extraction choice is_slice_member makes, so the curation pivot
@@ -1624,7 +1673,7 @@ def node_is_curated_for_prefixes(
     # anything else (default 'name_and_note', incl. unrecognized values)
     # falls safe to the broader Workflowy-search-parity harvest.
     if match_scope == "name":
-        tags = extract_name_tags(name)
+        tags = _core_trailing_name_tags(name)
     else:
         tags = extract_node_tags(name, note)
     if not tags:
@@ -2067,7 +2116,7 @@ def _node_is_completed(node: dict[str, Any]) -> bool:
 #   id=f8policy@build-anchor-boundary-predicate,
 #   slice_labels=f8-expand,nexus--note-sessions,nexus--architecture,
 #   kind=ast,
-#   comment=Build the STOP-RECURSION boundary predicate for the anchor-points projection: a pure (node)->bool that is True iff the node is an anchor (its NAME trailing-tag region carries any configured base anchor tag -- bare, or with ONE registered attribute word: local OR favorite). Routes through the shared classify_anchor_tags matcher on is_anchor -- so a LOCAL anchor (#wfy-ns--local) and a FAVORITE anchor (#wfy-ns--fav) STILL bound a 'descendants' GLIMPSE exactly like a bare-base one (I10: favorite has no bearing on descent; locality only hides an anchor from list_anchors, never from the recursion boundary). A --deprecated-ONLY node is NOT an anchor (I4) and therefore does NOT bound. Reuses extract_name_tags (NAME-only, mirroring list_anchors / create_anchor) so 'what is an anchor' cannot drift between this traversal boundary, the enumeration, and the anchor tooling. Anchor tags are matched EXACTLY (no wildcard middle -- wfy-ns !-> wfy-nsx), unlike slice prefixes. Passed as build_selected_subtree_from_cache(boundary_predicate=...) so a raw-root / lightning projection stops descending at child anchors while still emitting the child-anchor node itself as a visible leaf signpost. Empty/blank anchor-tag list -> a predicate that is always False (no boundaries). Pure; no I/O.
+#   comment=Build the STOP-RECURSION boundary predicate for the anchor-points projection: a pure (node)->bool that is True iff the node is an anchor (its NAME trailing-tag region carries any configured base anchor tag -- bare, or with ONE registered attribute word: local OR favorite). Routes through the shared classify_anchor_tags matcher on is_anchor -- so a LOCAL anchor (#wfy-ns--local) and a FAVORITE anchor (#wfy-ns--fav) STILL bound a 'descendants' GLIMPSE exactly like a bare-base one (I10: favorite has no bearing on descent; locality only hides an anchor from list_anchors, never from the recursion boundary). A --deprecated-ONLY node is NOT an anchor (I4) and therefore does NOT bound. Reads the NAME's TRAILING tag region via the core splitter (_core_trailing_name_tags -> nexus_map_codebase.split_name_and_tags), the SAME reader _anchor_dock_root_guard / list_note_sessions / the anchor tooling use, so 'what is an anchor' cannot drift between this traversal boundary, the enumeration, and the anchor tooling (and a mid-title prose '#wfy-ns' is NOT a boundary). Anchor tags are matched EXACTLY (no wildcard middle -- wfy-ns !-> wfy-nsx), unlike slice prefixes. Passed as build_selected_subtree_from_cache(boundary_predicate=...) so a raw-root / lightning projection stops descending at child anchors while still emitting the child-anchor node itself as a visible leaf signpost. Empty/blank anchor-tag list -> a predicate that is always False (no boundaries). Pure; no I/O.
 # ]
 def build_anchor_boundary_predicate(
     anchor_tags: Iterable[str],
@@ -2095,9 +2144,15 @@ def build_anchor_boundary_predicate(
     ``is_anchor and not is_local``.
 
     Both this boundary and ``list_anchors`` route through the ONE shared
-    :func:`classify_anchor_tags` matcher (over :func:`extract_name_tags`, NAME
-    field only), so 'what is an anchor' can never drift between the recursion
-    boundary and the enumeration. Matching is EXACT-base (no wildcard middle),
+    :func:`classify_anchor_tags` matcher. Both read the NAME's TRAILING tag
+    region via the core splitter (``_core_trailing_name_tags`` ->
+    ``nexus_map_codebase.split_name_and_tags``) -- the SAME reader the Dock
+    root guard (``_anchor_dock_root_guard``) and the enumeration
+    (``list_note_sessions``) use -- so Dock identity is uniformly
+    trailing-only and 'what is an anchor' can never drift between the recursion
+    boundary and the enumeration. (A mid-title prose ``#wfy-ns`` is NOT a
+    boundary; this closes the divergence where this predicate alone read the
+    title anywhere-in-name.) Matching is EXACT-base (no wildcard middle),
     NOT prefix/family: ``wfy-ns`` never bleeds into ``wfy-nsx``.
 
     ``local_postfixes`` / ``favorite_postfixes`` / ``deprecated_postfixes``
@@ -2137,7 +2192,7 @@ def build_anchor_boundary_predicate(
         if not isinstance(node, dict):
             return False
         verdict = classify_anchor_tags(
-            extract_name_tags(node.get("name")),
+            _core_trailing_name_tags(node.get("name")),
             bases,
             local_postfixes=_local,
             favorite_postfixes=_favorite,
@@ -2437,8 +2492,10 @@ def gather_tags_in_forest(
     The forest sibling of :func:`gather_tags_in_subtree`. Walks a provided
     captured-DOM forest (not the cache) and unions the tags found by the STRICT
     :func:`extract_strict_tags_from_text` recognizer over each node's scoped
-    field(s). ``match_scope`` matches the render modes: ``"name"`` harvests
-    titles only, ``"name_and_note"`` (default) harvests name AND note. Returns
+    field(s).     ``match_scope`` matches the render modes: ``"name"`` harvests the NAME's
+    TRAILING tag region only (via the core splitter; a mid-title prose ``#tag``
+    or a note-only ``#tag`` is not gathered), ``"name_and_note"`` (default)
+    harvests name AND note with the strict recognizer. Returns
     the SORTED, de-duped '#'-stripped tag list (``[]`` for an empty/None
     forest). Pure / read-only.
     """
@@ -2451,14 +2508,22 @@ def gather_tags_in_forest(
     else:
         return []
 
-    _fields = ("name",) if match_scope == "name" else ("name", "note")
+    _name_only = match_scope == "name"
     found: set[str] = set()
 
-    def walk(node: dict[str, Any]) -> None:
-        for _f in _fields:
+    def _scoped_tags(node: dict[str, Any]) -> list[str]:
+        if _name_only:
+            return _core_trailing_name_tags(node.get("name"))
+        out: list[str] = []
+        for _f in ("name", "note"):
             for t in extract_strict_tags_from_text(node.get(_f)):
                 if t:
-                    found.add(t)
+                    out.append(t)
+        return out
+
+    def walk(node: dict[str, Any]) -> None:
+        for t in _scoped_tags(node):
+            found.add(t)
         for ch in (node.get("children") or []):
             if isinstance(ch, dict):
                 walk(ch)
@@ -2723,7 +2788,7 @@ def collect_subtree_ids(
 #   id=f8policy@build-tag-predicate,
 #   slice_labels=f8-expand,nexus--architecture,
 #   kind=ast,
-#   comment=LIGHTNING ROD tag predicate (Option B -- prefix FAMILY match, NO postfix semantics). Builds a pure (node)->bool for build_selected_subtree_from_cache: admit a node iff any of its harvested tags matches any requested prefix via the ONE canonical family matcher slice_tag_variant_match. match_scope (SELECTION-stage scope knob) picks WHERE tags are harvested: 'name_and_note' (default) -> extract_node_tags (Workflowy-search semantics, note counts); 'name' -> extract_name_tags (title only, note body never peeked). Passes postfix_words=() so NOTHING is peeled as a postfix -- so a --deprecated/--suppress/--expand tail is treated as an ORDINARY middle segment and STILL MATCHES (Lightning Rod deliberately has ZERO deprecation/suppress/expand semantics under the DEFAULT postfix_policy='none'; ap:IMPPTX's opt-in postfix_policy='slice' uses the FULL slice funnel instead of this predicate). match_scope is ORTHOGONAL to the postfix OPERATION policy (a separate later stage that reads NAME+NOTE via classify_node_tags/extract_node_tags, independent of this SELECTION scope). Does NOT call is_slice_member (that is where deprecation EXCLUSION lives). The hyphen-boundary middle rule still holds (monitor matches monitor-dell / monitor--deprecated but NOT monitorx).
+#   comment=LIGHTNING ROD tag predicate (Option B -- prefix FAMILY match, NO postfix semantics). Builds a pure (node)->bool for build_selected_subtree_from_cache: admit a node iff any of its harvested tags matches any requested prefix via the ONE canonical family matcher slice_tag_variant_match. match_scope (SELECTION-stage scope knob) picks WHERE tags are harvested: 'name_and_note' (default) -> extract_node_tags (Workflowy-search semantics, note counts); 'name' -> _core_trailing_name_tags (the NAME's TRAILING tag region via the core splitter; a mid-title prose '#tag' or a note-only '#tag' is never peeked). Passes postfix_words=() so NOTHING is peeled as a postfix -- so a --deprecated/--suppress/--expand tail is treated as an ORDINARY middle segment and STILL MATCHES (Lightning Rod deliberately has ZERO deprecation/suppress/expand semantics under the DEFAULT postfix_policy='none'; ap:IMPPTX's opt-in postfix_policy='slice' uses the FULL slice funnel instead of this predicate). match_scope is ORTHOGONAL to the postfix OPERATION policy (a separate later stage that reads NAME+NOTE via classify_node_tags/extract_node_tags, independent of this SELECTION scope). Does NOT call is_slice_member (that is where deprecation EXCLUSION lives). The hyphen-boundary middle rule still holds (monitor matches monitor-dell / monitor--deprecated but NOT monitorx).
 # ]
 def build_tag_predicate(
     requested_prefixes: Iterable[str],
@@ -2746,9 +2811,10 @@ def build_tag_predicate(
       * ``"name_and_note"`` (default -- prior behavior) reads tags from NAME +
         NOTE via :func:`extract_node_tags` (Workflowy search semantics), so a
         node tagged only in its note still matches.
-      * ``"name"`` reads tags from the NAME (title) ONLY via
-        :func:`extract_name_tags`, so a tag living only in the note body does
-        NOT admit the node.
+      * ``"name"`` reads tags from the NAME (title) ONLY -- specifically the
+        name's TRAILING tag region via the core splitter
+        (``_core_trailing_name_tags``) -- so neither a mid-title prose ``#tag``
+        nor a tag living only in the note body admits the node.
     This is purely a SELECTION concern; it has nothing to do with the
     ``--expand``/``--suppress``/``--deprecated`` postfix OPERATION policy
     (a separate later stage that reads NAME+NOTE via
@@ -2771,7 +2837,7 @@ def build_tag_predicate(
         if not reqs:
             return False
         if match_scope == "name":
-            tags = extract_name_tags(node.get("name"))
+            tags = _core_trailing_name_tags(node.get("name"))
         else:
             tags = extract_node_tags(node.get("name"), node.get("note"))
         for t in tags:
@@ -2789,7 +2855,7 @@ def build_tag_predicate(
 #   id=f8policy@gather-tags-in-subtree,
 #   slice_labels=f8-expand,
 #   kind=ast,
-#   comment=LIGHTNING ROD gather-tags: union of all REAL '#'-stripped tags found under root_uuid in the /nodes-export cache, sorted + de-duped. match_scope (SELECTION-stage scope knob) picks WHERE tags are harvested: 'name_and_note' (default) -> name AND note; 'name' -> title only (note bodies skipped) -- matched to the two render modes so a gather->render_tags handoff surveys exactly the fields the render will filter on. boundary_predicate (Phase-C descend_policy='stop_at_child_anchors', default None) is a STOP-RECURSION traversal knob: when a descendant satisfies it (a child anchor), that node's OWN tags are still harvested (visible signpost) but its subtree is NOT surveyed -- so gather and a subsequent render_tags see the SAME bounded universe (root exempt). Uses the STRICT extract_strict_tags_from_text recognizer (NOT the generalized Workflowy-search harvester) so it does NOT return junk harvested from '#' glued inside prose/code (').strip()', 'f8-expand),', etc.). Lightning Rod is unmoored/divergent-from-Workflowy, so gather is free to be smarter about what counts as a genuine tag. Pure, no rendering, no pipeline -- the discovery call whose result feeds a follow-up Lightning Rod render_tags.
+#   comment=LIGHTNING ROD gather-tags: union of all REAL '#'-stripped tags found under root_uuid in the /nodes-export cache, sorted + de-duped. match_scope (SELECTION-stage scope knob) picks WHERE tags are harvested: 'name_and_note' (default) -> name AND note (strict recognizer); 'name' -> the NAME's TRAILING tag region via the core splitter (_core_trailing_name_tags; a mid-title prose '#tag' or a note-only '#tag' is not gathered) -- matched to the two render modes so a gather->render_tags handoff surveys exactly the fields the render will filter on. boundary_predicate (Phase-C descend_policy='stop_at_child_anchors', default None) is a STOP-RECURSION traversal knob: when a descendant satisfies it (a child anchor), that node's OWN tags are still harvested (visible signpost) but its subtree is NOT surveyed -- so gather and a subsequent render_tags see the SAME bounded universe (root exempt). Uses the STRICT extract_strict_tags_from_text recognizer (NOT the generalized Workflowy-search harvester) so it does NOT return junk harvested from '#' glued inside prose/code (').strip()', 'f8-expand),', etc.). Lightning Rod is unmoored/divergent-from-Workflowy, so gather is free to be smarter about what counts as a genuine tag. Pure, no rendering, no pipeline -- the discovery call whose result feeds a follow-up Lightning Rod render_tags.
 # ]
 def gather_tags_in_subtree(
     cache_by_id: dict[str, dict[str, Any]],
@@ -2811,18 +2877,22 @@ def gather_tags_in_subtree(
     fields the subsequent render will filter on:
       * ``"name_and_note"`` (default -- prior behavior) harvests tags from each
         node's name AND note.
-      * ``"name"`` harvests tags from the NAME (title) ONLY, so tags living
-        only in note bodies are not gathered.
+      * ``"name"`` harvests tags from the NAME's TRAILING tag region ONLY,
+        via the core splitter (``_core_trailing_name_tags``): a mid-title prose
+        ``#tag`` or a tag living only in a note body is not gathered (name-only
+        is a semantic tag search -- F1 names gather explicitly).
     Any unrecognized value falls safe to the broader name+note harvest.
 
-    Uses the STRICT recognizer -- NOT the generalized, Workflowy-search-parity
-    ``extract_node_tags`` -- ON PURPOSE: gather feeds a HUMAN-FACING tag list,
-    and the generalized harvester returns ugly false positives on prose/code
-    notes (a ``#`` glued inside ``lstrip("#tail")``, a tag with a trailing
-    ``),``). Lightning Rod is already an unmoored, divergent-from-Workflowy
-    surface, so it is free to recognize only genuine tags here. (Slice
-    MEMBERSHIP still uses the generalized harvester elsewhere -- do not confuse
-    the two.) Pure / read-only: no rendering, no pipeline, no I/O.
+    Under ``"name_and_note"`` uses the STRICT recognizer -- NOT the generalized,
+    Workflowy-search-parity ``extract_node_tags`` -- ON PURPOSE: gather feeds a
+    HUMAN-FACING tag list, and the generalized harvester returns ugly false
+    positives on prose/code notes (a ``#`` glued inside ``lstrip("#tail")``, a
+    tag with a trailing ``),``). Lightning Rod is already an unmoored,
+    divergent-from-Workflowy surface, so it is free to recognize only genuine
+    tags here. (Name-only instead reads the trailing region via the core
+    splitter, which is stricter still.) (Slice MEMBERSHIP still uses the
+    generalized harvester elsewhere -- do not confuse the two.) Pure /
+    read-only: no rendering, no pipeline, no I/O.
     """
     if root_uuid not in cache_by_id:
         return None
@@ -2835,19 +2905,34 @@ def gather_tags_in_subtree(
 
     found: set[str] = set()
 
-    # SELECTION scope: name-only harvest reads just the title; the default reads
-    # both fields. Decided ONCE here (not per-node) so the walk stays tight.
-    _fields = ("name",) if match_scope == "name" else ("name", "note")
+    # SELECTION scope (decided ONCE here, not per-node, so the walk stays tight):
+    #   * 'name'           -> the NAME's TRAILING tag region via the core
+    #     splitter (_core_trailing_name_tags). Name-only is a SEMANTIC tag search
+    #     (F1 names gather explicitly), so a mid-title prose '#tag' or a tag in
+    #     the note body is NOT gathered -- the same authority the mutation core
+    #     uses. The strict recognizer is NOT used here: name-only read the
+    #     trailing region, full stop.
+    #   * 'name_and_note'  -> today's STRICT recognizer over name AND note
+    #     (unchanged; the recognizer itself is untouched).
+    _name_only = match_scope == "name"
+    _fields = ("name", "note")
+
+    def _scoped_tags(node: dict[str, Any]) -> list[str]:
+        if _name_only:
+            return _core_trailing_name_tags(node.get("name"))
+        found_here: list[str] = []
+        for _f in _fields:
+            for t in extract_strict_tags_from_text(node.get(_f)):
+                if t:
+                    found_here.append(t)
+        return found_here
 
     def walk(nid: str) -> None:
         node = cache_by_id.get(nid)
         if node is None:
             return
-        # STRICT recognizer over the scoped field(s); union across them.
-        for _f in _fields:
-            for t in extract_strict_tags_from_text(node.get(_f)):
-                if t:
-                    found.add(t)
+        for t in _scoped_tags(node):
+            found.add(t)
         # STOP-RECURSION boundary (Phase-C descend_policy). The boundary node
         # itself is harvested as a visible signpost, but its descendants are not
         # surveyed; root is exempt so pointing at an anchor still surveys its
@@ -3534,7 +3619,7 @@ def build_expansion_plan(
             node = node_by_id.get(nid)
             if not isinstance(node, dict):
                 return False
-            for t in extract_name_tags(node.get("name")):
+            for t in _core_trailing_name_tags(node.get("name")):
                 for p in active_prefixes:
                     if p and slice_tag_variant_match(
                         t, p, postfix_words=_promotion_postfix_words

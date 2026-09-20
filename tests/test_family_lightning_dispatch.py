@@ -86,10 +86,13 @@ def test_lightning_four_verbs_translate_to_one_legacy_authority(monkeypatch):
     registry = server.build_lightning_rod_registry()
 
     assert asyncio.run(registry.resolve("gather").handler({"root_handle": "R"})) == "RAW gather"
+    # Contract [ap:LQ8RDA]+[ap:DR0C0W]: the tag-search modes (gather /
+    # render_tags) default match_scope to 'name' (trailing tag region); this
+    # expectation was 'name_and_note' before the flip.
     assert calls[-1] == {
         "mode": "gather",
         "root_uuid": "R",
-        "match_scope": "name_and_note",
+        "match_scope": "name",
         "descend_policy": "all",
         "push_to_modal": False,
         "target_tab": None,
@@ -138,6 +141,9 @@ def test_lightning_four_verbs_translate_to_one_legacy_authority(monkeypatch):
     assert asyncio.run(registry.resolve("render_search").handler(search)) == "RAW render_search"
     assert calls[-1]["query"] == search["query"]
     assert calls[-1]["query_mode"] == "regex"
+    # F5 guard: the free-text mode (render_search) keeps the name_and_note
+    # default -- its match_scope selects a FIELD, not tag semantics.
+    assert calls[-1]["match_scope"] == "name_and_note"
 
     symbols = {
         "symbols": ["handler", {"uuid": "[ap:K7M2QF]", "expand": True}],

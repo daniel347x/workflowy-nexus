@@ -101,7 +101,10 @@ class TestSpecNormalizer:
         assert spec.mode == "union"
         assert spec.tag == "merged"
         assert spec.exclude_completed is True
-        assert spec.match_scope == "name_and_note"
+        # Contract [ap:LQ8RDA]+[ap:DR0C0W] (MergeSliceGroupsSpec per-group
+        # projection default flip): this spec default was 'name_and_note' and is
+        # now 'name' -- a semantic tag search reads the trailing tag region.
+        assert spec.match_scope == "name"
 
     def test_dynamic_group(self):
         spec, err = MergeSliceGroupsSpec.normalize_from_tool_args(
