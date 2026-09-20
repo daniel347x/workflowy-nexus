@@ -1,5 +1,5 @@
 {
-  "manifest": "S03-B machine inventory (§11) — boundary owners, H2 allowlist, consumer dispositions, accessor/spawn sites",
+  "manifest": "S03-B machine inventory (\u00a711) \u2014 boundary owners, H2 allowlist, consumer dispositions, accessor/spawn sites",
   "baseline_commit": "06cd024",
   "registry_file": "tests/coherence_s03b_registry.json",
   "allowlist_size": 28,
@@ -51,7 +51,7 @@
     "server._lightning_rod_render_symbols": "already-clean (boundary: lightning_rod family front / ws:render_slice_modal)",
     "server._lightning_rod_mutate_beacons": "already-clean (boundary: beacon.tags.ensure/remove family fronts)",
     "server._lightning_rod_from_cache": "already-clean (boundary: lightning_rod family front)",
-    "server._merge_slice_groups": "already-clean (boundary: ws:merge_slice_groups front; same-operation COW advance serves post-mutation verification, §6.3)",
+    "server._merge_slice_groups": "already-clean (boundary: ws:merge_slice_groups front; same-operation COW advance serves post-mutation verification, \u00a76.3)",
     "server._glimpse_slice_group_from_cache": "already-clean (boundary: glimpse.run front)",
     "server._glimpse_push_slice_to_modal": "already-clean (boundary: glimpse.run front)",
     "server._project_slice_base_tree_for_scoped_lightning": "already-clean (boundary: ws:render_lightning_dom_capture front)",
@@ -62,12 +62,12 @@
     "server._anchor_cache_by_id": "migrated (explicit current_operation_cache() snapshot consumption)",
     "server._build_lens_stage0_snapshot_from_config": "migrated (explicit current_operation_cache() snapshot consumption when cache_by_id is not injected)",
     "server._node_export_impl": "already-clean (boundary: node.export front)",
-    "client.api_client_nexus.load_nodes_by_id_from_cache": "migrated (§8.1: accepts OperationCacheSnapshot | CacheView | nodes_by_id mapping | client; client form funnels through the §6.4 accessor)",
+    "client.api_client_nexus.load_nodes_by_id_from_cache": "migrated (\u00a78.1: accepts OperationCacheSnapshot | CacheView | nodes_by_id mapping | client; client form funnels through the \u00a76.4 accessor)",
     "client.api_client_nexus.resolve_uuid_like_node_handle": "already-clean (hybrid map-or-client; self-load funnels through the migrated loader; every front boundary-owned)",
     "client.api_client_nexus.resolve_uuid_from_anchor_point": "already-clean (same as resolve_uuid_like_node_handle)",
     "client.api_client_nexus.resolve_uuid_or_anchor_point_handle": "already-clean (same as resolve_uuid_like_node_handle)",
     "client.api_client_nexus.WorkFlowyClientNexus.resolve_node_handle": "already-clean (same as resolve_uuid_like_node_handle)",
-    "client.api_client_nexus.WorkFlowyClientNexus._modal_cache_nodes_by_id": "already-clean (fail-soft wrapper; its except covers the §6.4 loud error; inside a boundary it reads the task-local snapshot)",
+    "client.api_client_nexus.WorkFlowyClientNexus._modal_cache_nodes_by_id": "already-clean (fail-soft wrapper; its except covers the \u00a76.4 loud error; inside a boundary it reads the task-local snapshot)",
     "client.api_client_nexus.WorkFlowyClientNexus.list_note_sessions": "already-clean (boundary: anchor.dock.list front)",
     "client.api_client_nexus.WorkFlowyClientNexus.create_note_session": "already-clean (boundary: anchor.dock.create front)",
     "client.api_client_nexus.WorkFlowyClientNexus.add_to_anchor": "already-clean (boundary: anchor.point.capture front)",
@@ -81,7 +81,7 @@
     "client.api_client_nexus.WorkFlowyClientNexus.preflight_beacon_write_from_node": "already-clean (boundary: beacon.tags.ensure/remove fronts)",
     "client.api_client_nexus.WorkFlowyClientNexus.plan_beacon_write_from_node": "already-clean (boundary: beacon.tags.ensure/remove fronts)",
     "client.api_client_nexus.WorkFlowyClientNexus.commit_beacon_write_plan": "already-clean (boundary: beacon.tags.ensure/remove fronts)",
-    "client.api_client_etch.export_nodes_impl": "migrated (§9: use_cache hit consumes the task-local OperationCacheSnapshot — welded view + dirty (B1.1); the _allow_api_refresh refresh branch preserved; boundary-less + populated publisher fails LOUD with CacheViewError — S03 closure, CF-S03CR-01)",
+    "client.api_client_etch.export_nodes_impl": "migrated (\u00a79: use_cache hit consumes the task-local OperationCacheSnapshot \u2014 welded view + dirty (B1.1); the _allow_api_refresh refresh branch preserved; boundary-less + populated publisher fails LOUD with CacheViewError \u2014 S03 closure, CF-S03CR-01)",
     "client.api_client_etch.WorkFlowyClientEtch.export_nodes": "already-clean (delegates to export_nodes_impl inside caller boundaries)",
     "client.api_client_etch.bulk_export_to_file_impl": "already-clean (boundary: node.scry output_file front path)",
     "markdown_generate_pipeline.run_markdown_generate_pipeline": "already-clean (boundary: detached-worker pin, Gate c)",
@@ -96,11 +96,11 @@
     "src/workflowy_mcp/server.py::_start_carto_bulk_visible_apply_job(runner spawn)": "new_operation_fresh_context + boundary inside the runner (carto-bulk-apply:<job_id>)",
     "src/workflowy_mcp/server.py::websocket_handler(8 task-dispatched WS handlers)": "new_operation_fresh_context + boundary inside each handler (@_ws_cache_boundary)",
     "src/workflowy_mcp/carto_job_governance.py::_schedule_cleanup_obligation": "new_operation_fresh_context (long-lived cleanup supervisor; cache_free)",
-    "src/workflowy_mcp/carto_job_governance.py::_isolated_task_factory": "new_operation_fresh_context (the injectable isolated task factory itself — the default spawn authority for launch_carto_refresh_job prepared runners; audited A4.6 ledger closure)",
+    "src/workflowy_mcp/carto_job_governance.py::_isolated_task_factory": "new_operation_fresh_context (the injectable isolated task factory itself \u2014 the default spawn authority for launch_carto_refresh_job prepared runners; audited A4.6 ledger closure)",
     "src/workflowy_mcp/carto_job_governance.py::launch_carto_refresh_job(task_factory -> prepared runner)": "new_operation_fresh_context via the _isolated_task_factory default (injectable test seam preserved) + preparation boundary established through server._start_carto_refresh_job (the prepared callback's ONE execution-site cache operation boundary, S03B Chain-3 W1)",
     "src/workflowy_mcp/client/api_client_core.py::WorkFlowyClientCore._send_workflowy_write": "same_operation_inherit (send_task: short-lived HTTP subtask of the calling operation)",
     "src/workflowy_mcp/client/api_client_core.py::WorkFlowyClientCore.create_node": "same_operation_inherit (get_task: the post-POST fetch follow-up subtask of the create operation)",
-    "src/workflowy_mcp/coherence/checkpoint.py::request_checkpoint_if_due": "new_operation_fresh_context (S04 checkpoint rotation is an independent operation spawned by the one-flight scheduler, §9.3)"
+    "src/workflowy_mcp/coherence/checkpoint.py::request_checkpoint_if_due": "new_operation_fresh_context (S04 checkpoint rotation is an independent operation spawned by the one-flight scheduler, \u00a79.3)"
   },
   "ws_actions": {
     "owns_boundary": {
@@ -123,7 +123,8 @@
       "render_slice_row": "server._handle_render_slice_modal (@_ws_cache_boundary + create_isolated_context_task spawn)",
       "render_lightning_dom_capture": "server._handle_render_lightning_dom_capture (@_ws_cache_boundary + create_isolated_context_task spawn)",
       "mutate_node_tags": "server._handle_mutate_node_tags (@_ws_cache_boundary + create_isolated_context_task spawn)",
-      "merge_slice_groups": "server._handle_merge_slice_groups (@_ws_cache_boundary + create_isolated_context_task spawn)"
+      "merge_slice_groups": "server._handle_merge_slice_groups (@_ws_cache_boundary + create_isolated_context_task spawn)",
+      "anchor_dock_update": "server._handle_anchor_dock_update (@_ws_cache_boundary + create_isolated_context_task spawn)"
     },
     "cache_free": {
       "hello/hello_ack/ping": "transport handshake/keepalive",
@@ -191,6 +192,7 @@
     "src/workflowy_mcp/server.py::_start_carto_bulk_visible_apply_job [create_isolated_context_task]",
     "src/workflowy_mcp/server.py::lifespan [create_isolated_context_task]",
     "src/workflowy_mcp/server.py::lifespan [create_isolated_context_task]",
+    "src/workflowy_mcp/server.py::websocket_handler [create_isolated_context_task]",
     "src/workflowy_mcp/server.py::websocket_handler [create_isolated_context_task]",
     "src/workflowy_mcp/server.py::websocket_handler [create_isolated_context_task]",
     "src/workflowy_mcp/server.py::websocket_handler [create_isolated_context_task]",

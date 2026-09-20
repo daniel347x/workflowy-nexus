@@ -2734,6 +2734,11 @@
             // Reply to a MergeSliceGroups request. Resolve the pending promise
             // keyed on the client-minted request_id. See requestMergeSliceGroups.
             handleMergeSliceGroupsResult(request);
+          } else if (request.action === 'anchor_dock_update_result') {
+            // Reply to an Anchors-modal star toggle. Resolve the pending
+            // promise keyed on the client-minted request_id. See
+            // requestAnchorDockUpdate.
+            handleAnchorDockUpdateResult(request);
           } else if (request.action === 'list_anchors_for_widget_result') {
             // Reply to the anchor-view section's read-only "List anchors"
             // button. The SERVER delegated to the SAME list_anchors tool path
@@ -9488,7 +9493,153 @@
     return btn;
   }
 
-  function _renderAnchorTreeInto(treeChildren, container, depth) {
+  // Per-row ⭐/☆ Anchor Dock favorite toggle, beside _makeAnchorRenderButton.
+  // The button paints the row's SERVER-SUPPLIED state (node.is_favorite) and,
+  // on click, sends the OPPOSITE intent over the section-9 wire. It composes
+  // no tag and resolves no handle -- the server owns all semantics.
+  // @beacon[
+  //   id=anchor-widget@make-anchor-favorite-button,
+  //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--explorer,nexus--architecture,
+  //   kind=ast,
+  //   comment=Per-row ⭐/☆ favorite toggle button for the Anchors popup (tree + flat renderers). Reflects node.is_favorite from the server-supplied row; onClick fires _toggleAnchorFavorite, which sends favorite=!is_favorite (intent only) via requestAnchorDockUpdate. No tag composition, no handle resolution, no name reads. Disabled while its request is in flight.
+  // ]
+  function _makeAnchorFavoriteButton(node, popupOpts) {
+    const uid = String((node && (node.id || node.uuid || node.node_id)) || '').trim();
+    const isFav = !!(node && node.is_favorite);
+    const btn = document.createElement('button');
+    btn.textContent = isFav ? '\u2b50' : '\u2606';
+    btn.title = isFav ? 'Remove from favorites' : 'Add to favorites';
+    btn.style.background = 'transparent';
+    btn.style.border = '1px solid #555';
+    btn.style.borderRadius = '3px';
+    btn.style.color = isFav ? '#fc9' : '#aaa';
+    btn.style.cursor = 'pointer';
+    btn.style.fontSize = '11px';
+    btn.style.padding = '0 5px';
+    btn.style.margin = '0 2px 0 8px';
+    btn.style.flex = '0 0 auto';
+    if (!uid) {
+      btn.disabled = true;
+      return btn;
+    }
+    btn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      _toggleAnchorFavorite(node, popupOpts, btn);
+    });
+    return btn;
+  }
+
+  // Send the favorite toggle for one row and surface the outcome. The intent
+  // is derived from the row's server-supplied state (never from the name).
+  // On success the popup is re-listed (K5); on dock_families_ambiguous the
+  // server-supplied families_present drives a chooser that re-sends the same
+  // frame with families set.
+  async function _toggleAnchorFavorite(node, popupOpts, btn) {
+    const uid = String((node && (node.id || node.uuid || node.node_id)) || '').trim();
+    if (!uid) return;
+    const desired = !(node && node.is_favorite);
+    const priorDisabled = btn ? btn.disabled : false;
+    if (btn) { btn.disabled = true; btn.style.opacity = '0.5'; }
+    let res = null;
+    try { res = await requestAnchorDockUpdate({ dockHandle: uid, favorite: desired }); }
+    catch (e) { res = null; }
+    if (btn) { btn.disabled = priorDisabled; btn.style.opacity = ''; }
+    if (res == null) {
+      try { showDockToast('\u26a0 Favorite toggle unavailable \u2014 retry.', 6000); } catch (e) { /* ignore */ }
+      return;
+    }
+    if (res.success === false) {
+      if (res.error_code === 'dock_families_ambiguous') {
+        const families = (res.extra && Array.isArray(res.extra.families_present))
+          ? res.extra.families_present.slice() : [];
+        _showAnchorFamilyChooser(families, (picked) => {
+          _resendAnchorFavoritePick(uid, desired, picked, popupOpts);
+        });
+        return;
+      }
+      try { showDockToast('\u26a0 ' + (res.error || 'Favorite toggle failed.'), 6000); } catch (e) { /* ignore */ }
+      try { console.warn('[GLIMPSE Cache v' + GLIMPSE_VERSION + '] anchor_dock_update error:', res); } catch (e) { /* ignore */ }
+      return;
+    }
+    _anchorFavoriteOutcome(desired, popupOpts);
+  }
+
+  // Re-send the SAME favorite intent once the human has picked a family. The
+  // picked value is a server-supplied string, echoed verbatim.
+  async function _resendAnchorFavoritePick(uid, desired, picked, popupOpts) {
+    let res = null;
+    try { res = await requestAnchorDockUpdate({ dockHandle: uid, favorite: desired, families: picked }); }
+    catch (e) { res = null; }
+    if (res == null) {
+      try { showDockToast('\u26a0 Favorite toggle unavailable \u2014 retry.', 6000); } catch (e) { /* ignore */ }
+      return;
+    }
+    if (res.success === false) {
+      try { showDockToast('\u26a0 ' + (res.error || 'Favorite toggle failed.'), 6000); } catch (e) { /* ignore */ }
+      return;
+    }
+    _anchorFavoriteOutcome(desired, popupOpts);
+  }
+
+  // Toast the outcome and re-list the popup preserving its view flags (K5).
+  function _anchorFavoriteOutcome(desired, popupOpts) {
+    try {
+      showDockToast(desired ? '\u2b50 added' : '\u2606 removed \u2014 hidden in favorites view', 5000);
+    } catch (e) { /* ignore */ }
+    try { closeAnchorListPopup(); } catch (e) { /* ignore */ }
+    if (popupOpts) {
+      openAnchorListPopupFromServer({
+        favoritesOnly: popupOpts.favoritesOnly,
+        showLocalAnchors: popupOpts.showLocalAnchors,
+      });
+    }
+  }
+
+  // Small chooser shown when the server answers dock_families_ambiguous: the
+  // strings are SERVER-SUPPLIED (extra.families_present) and the pick is
+  // echoed verbatim. The client names no family it was not told.
+  function _showAnchorFamilyChooser(families, onPick) {
+    const list = Array.isArray(families) ? families.slice() : [];
+    if (!list.length) return;
+    const backdrop = document.createElement('div');
+    backdrop.id = 'glimpse-anchor-family-backdrop';
+    backdrop.style.cssText = 'position:fixed;left:0;top:0;right:0;bottom:0;z-index:100002;background:rgba(0,0,0,0.28);';
+    const pop = document.createElement('div');
+    pop.id = 'glimpse-anchor-family-popup';
+    pop.style.cssText = 'position:fixed;z-index:100003;left:50%;top:50%;transform:translate(-50%,-50%);background:rgba(18,18,18,0.98);border:1px solid #666;border-radius:8px;box-shadow:0 8px 28px rgba(0,0,0,0.75);padding:12px;color:#eee;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;max-width:420px;';
+    let esc = null;
+    function cleanup() {
+      try { document.removeEventListener('keydown', esc, true); } catch (e) { /* ignore */ }
+      [backdrop, pop].forEach((el) => { if (el && el.parentNode) el.parentNode.removeChild(el); });
+    }
+    backdrop.addEventListener('click', cleanup);
+    pop.addEventListener('click', (ev) => ev.stopPropagation());
+    const title = document.createElement('div');
+    title.textContent = 'This Dock carries tags from more than one family. Pick the family to update:';
+    title.style.fontSize = '12px';
+    title.style.color = '#e8c87e';
+    title.style.marginBottom = '8px';
+    pop.appendChild(title);
+    list.forEach((fam) => {
+      const b = document.createElement('button');
+      b.textContent = String(fam);
+      b.style.cssText = 'display:block;width:100%;text-align:left;background:transparent;border:1px solid #555;border-radius:3px;color:#9cf;cursor:pointer;font-size:11px;padding:4px 8px;margin:3px 0;';
+      b.addEventListener('click', () => { cleanup(); onPick(fam); });
+      pop.appendChild(b);
+    });
+    const cancel = document.createElement('button');
+    cancel.textContent = 'Cancel';
+    cancel.style.cssText = 'background:transparent;border:none;color:#ccc;cursor:pointer;font-size:11px;padding:4px;margin-top:6px;';
+    cancel.addEventListener('click', cleanup);
+    pop.appendChild(cancel);
+    document.body.appendChild(backdrop);
+    document.body.appendChild(pop);
+    esc = (ev) => { if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); cleanup(); } };
+    document.addEventListener('keydown', esc, true);
+  }
+
+  function _renderAnchorTreeInto(treeChildren, container, depth, popupOpts) {
     if (!Array.isArray(treeChildren) || !treeChildren.length) return;
     treeChildren.forEach((node) => {
       const row = document.createElement('div');
@@ -9541,12 +9692,13 @@
       });
       row.appendChild(nameEl);
       row.appendChild(_makeAnchorRenderButton(node.id));
+      row.appendChild(_makeAnchorFavoriteButton(node, popupOpts));
       container.appendChild(row);
-      if (node.children && node.children.length) _renderAnchorTreeInto(node.children, container, depth + 1);
+      if (node.children && node.children.length) _renderAnchorTreeInto(node.children, container, depth + 1, popupOpts);
     });
   }
 
-  function _renderAnchorFlatInto(sessions, container) {
+  function _renderAnchorFlatInto(sessions, container, popupOpts) {
     if (!Array.isArray(sessions) || !sessions.length) return;
     sessions.forEach((s) => {
       const row = document.createElement('div');
@@ -9596,6 +9748,7 @@
       });
       row.appendChild(nameEl);
       row.appendChild(_makeAnchorRenderButton(_uid));
+      row.appendChild(_makeAnchorFavoriteButton(s, popupOpts));
       container.appendChild(row);
     });
   }
@@ -9782,10 +9935,11 @@
     body.style.background = 'rgba(255,255,255,0.03)';
     body.style.border = '1px solid rgba(255,255,255,0.12)';
     body.style.borderRadius = '4px';
+    const _anchorPopupOpts = { favoritesOnly: favoritesOnlyActive, showLocalAnchors: showLocalActive };
     if (res && res.anchor_tree && Array.isArray(res.anchor_tree.children)) {
-      _renderAnchorTreeInto(res.anchor_tree.children, body, 0);
+      _renderAnchorTreeInto(res.anchor_tree.children, body, 0, _anchorPopupOpts);
     } else if (res && Array.isArray(res.sessions)) {
-      _renderAnchorFlatInto(res.sessions, body);
+      _renderAnchorFlatInto(res.sessions, body, _anchorPopupOpts);
     }
     if (!body.children.length) {
       const empty = document.createElement('div');
@@ -19279,6 +19433,22 @@
         pendingMergeSliceGroups.clear();
       }
     } catch (e) { /* ignore */ }
+    // AnchorDockUpdate liveness: the star-toggle round-trip has its OWN small
+    // pending map (pendingAnchorDockUpdate), so a socket drop mid-toggle must
+    // settle it here too -- otherwise it hangs until its 30s timeout.
+    // resolve(null) is the SAME 'request did not complete' signal its caller
+    // (_toggleAnchorFavorite) already handles. (Defined later in this same
+    // IIFE closure; the typeof guard handles that.)
+    try {
+      if (typeof pendingAnchorDockUpdate !== 'undefined' && pendingAnchorDockUpdate) {
+        pendingAnchorDockUpdate.forEach((pending) => {
+          n += 1;
+          try { if (pending && pending.timer) clearTimeout(pending.timer); } catch (e) { /* ignore */ }
+          try { if (pending && typeof pending.resolve === 'function') pending.resolve(null); } catch (e) { /* ignore */ }
+        });
+        pendingAnchorDockUpdate.clear();
+      }
+    } catch (e) { /* ignore */ }
     if (n) {
       console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] failAllPendingSliceRenders: settled ${n} pending render(s) as failed`
         + (reason ? ` (${reason})` : ''));
@@ -21609,7 +21779,7 @@
   //   id=lightning-rod@request-mutate-node-tags,
   //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--tags,
   //   kind=ast,
-  //   comment=Q4 Lightning Rod UI-READINESS helper (the section-9 wire contract; NO UI affordance calls this yet). Fire a mutate_node_tags WS request {action, request_id, endpoint_id, v:1, operations:[{handle, operation:'add'|'remove', tags:[...]} | {handle, operation:'rename', old_tag, new_tag}]} (client-minted request_id) and resolve with the server's mutate_node_tags_result ledger, or null on cold-socket/timeout. OWN 180s timeout class (a batch runs tens of seconds) -- deliberately NOT the shared 30s INTERACTIVE_WS_REPLY_TIMEOUT_MS. Socket-drop settling rides failAllPendingSliceRenders (G3). The server handler runs the SAME WorkflowyTagMutationSpec.from_wire grammar core + _lightning_rod_mutate_tags orchestrator as the MCP boundary. The dock already has everything a future UI needs to harvest handles: occurrence-exact row UUID triples + multi-select (dockedSelectedIndices / handleDockRowClick / updateDockRowMarkers).
+  //   comment=Q4 Lightning Rod batch tag-mutation wire helper (the section-9 wire contract). CALLED BY _submitTagMutation (the dock 🏷️ Tags… popup submit) -- the older "NO UI affordance calls this yet" note is stale. Fire a mutate_node_tags WS request {action, request_id, endpoint_id, v:1, operations:[{handle, operation:'add'|'remove', tags:[...]} | {handle, operation:'rename', old_tag, new_tag}]} (client-minted request_id) and resolve with the server's mutate_node_tags_result ledger, or null on cold-socket/timeout. OWN 180s timeout class (a batch runs tens of seconds) -- deliberately NOT the shared 30s INTERACTIVE_WS_REPLY_TIMEOUT_MS. Socket-drop settling rides failAllPendingSliceRenders (G3). The server handler runs the SAME WorkflowyTagMutationSpec.from_wire grammar core + _lightning_rod_mutate_tags orchestrator as the MCP boundary. The dock already has everything a future UI needs to harvest handles: occurrence-exact row UUID triples + multi-select (dockedSelectedIndices / handleDockRowClick / updateDockRowMarkers).
   // ]
   async function requestMutateNodeTags(operations) {
     // Same hardened cold-SW readiness model as the modal render / compile search.
@@ -21642,6 +21812,85 @@
         ws.send(JSON.stringify(frame));
       } catch (e) {
         pendingMutateNodeTags.delete(rid);
+        try { clearTimeout(timer); } catch (e2) { /* ignore */ }
+        resolve(null);
+      }
+    });
+  }
+
+  // =========================================================================
+  // AnchorDockUpdate -- the Anchors-modal star toggle (JS parity functions)
+  // =========================================================================
+
+  // Per-request pending map + counter (same pattern as pendingMutateNodeTags).
+  const pendingAnchorDockUpdate = new Map();  // request_id -> { resolve, timer }
+  let anchorDockUpdateReqCounter = 0;
+  // One attribute write is one GET + at most one write server-side, so this
+  // is the shared 30s INTERACTIVE class -- deliberately NOT the 180s batch
+  // class mutate_node_tags uses.
+  const ANCHOR_DOCK_UPDATE_TIMEOUT_MS = INTERACTIVE_WS_REPLY_TIMEOUT_MS;
+
+  // Resolve the pending anchor_dock_update promise keyed on request_id.
+  // @beacon[
+  //   id=anchor-widget@handle-anchor-dock-update-result,
+  //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--explorer,nexus--architecture,
+  //   kind=ast,
+  //   comment=Resolve the pending anchor_dock_update promise keyed on request_id (the handleMutateNodeTagsResult analog). The reply carries the canonical _anchor_dock_update_impl result (success, no_op, favorite, local, attributes, families_updated, tags, warnings) or a structured error (error_code + extra for dock_families_ambiguous).
+  // ]
+  function handleAnchorDockUpdateResult(message) {
+    const rid = message && message.request_id;
+    if (rid == null) return;
+    const pending = pendingAnchorDockUpdate.get(rid);
+    if (!pending) return;
+    pendingAnchorDockUpdate.delete(rid);
+    try { if (pending.timer) clearTimeout(pending.timer); } catch (e) { /* ignore */ }
+    try { pending.resolve(message); } catch (e) { /* ignore */ }
+  }
+
+  // @beacon[
+  //   id=anchor-widget@request-anchor-dock-update,
+  //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--explorer,nexus--architecture,
+  //   kind=ast,
+  //   comment=Fire an anchor_dock_update WS request (the section-9 wire contract) and resolve with the server's anchor_dock_update_result, or null on cold-socket/timeout. Carries INTENT ONLY: {action, request_id, endpoint_id, v:1, dock_handle, favorite?|local?, families?}. The client composes NO tag, resolves NO handle, picks NO postfix word. OWN pending map (pendingAnchorDockUpdate) + the shared 30s interactive timeout class; socket-drop settling rides failAllPendingSliceRenders. The server handler runs AnchorDockUpdateSpec.from_wire (transport shell only) + the ONE canonical _anchor_dock_update_impl seam the MCP anchor.dock.update tool uses.
+  // ]
+  async function requestAnchorDockUpdate(args) {
+    const a = args || {};
+    // Same hardened cold-SW readiness model as the modal render / compile search.
+    let ready = false;
+    try {
+      ready = await ensureSocketReady(4000);
+    } catch (e) {
+      ready = !!(ws && ws.readyState === WebSocket.OPEN);
+    }
+    if (!ready || !ws || ws.readyState !== WebSocket.OPEN) {
+      return null;  // genuine transport failure
+    }
+    const timeoutMs = (typeof a.timeoutSeconds === 'number' && a.timeoutSeconds > 0)
+      ? (a.timeoutSeconds * 1000)
+      : ANCHOR_DOCK_UPDATE_TIMEOUT_MS;
+    return new Promise((resolve) => {
+      const rid = `anchordockupdate-${Date.now()}-${++anchorDockUpdateReqCounter}`;
+      const timer = setTimeout(() => {
+        pendingAnchorDockUpdate.delete(rid);
+        resolve(null);
+      }, timeoutMs);
+      pendingAnchorDockUpdate.set(rid, { resolve, timer });
+      let endpointId = null;
+      try { endpointId = getEndpointId(); } catch (e) { endpointId = null; }
+      const frame = {
+        action: 'anchor_dock_update',
+        request_id: rid,
+        v: 1,
+        dock_handle: a.dockHandle,
+        endpoint_id: endpointId,
+      };
+      if (typeof a.favorite === 'boolean') frame.favorite = a.favorite;
+      if (typeof a.local === 'boolean') frame.local = a.local;
+      if (a.families !== undefined && a.families !== null) frame.families = a.families;
+      try {
+        ws.send(JSON.stringify(frame));
+      } catch (e) {
+        pendingAnchorDockUpdate.delete(rid);
         try { clearTimeout(timer); } catch (e2) { /* ignore */ }
         resolve(null);
       }

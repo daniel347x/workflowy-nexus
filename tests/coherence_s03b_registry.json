@@ -54,7 +54,8 @@
       "render_slice_row": "server._handle_render_slice_modal (@_ws_cache_boundary + create_isolated_context_task spawn)",
       "render_lightning_dom_capture": "server._handle_render_lightning_dom_capture (@_ws_cache_boundary + create_isolated_context_task spawn)",
       "mutate_node_tags": "server._handle_mutate_node_tags (@_ws_cache_boundary + create_isolated_context_task spawn)",
-      "merge_slice_groups": "server._handle_merge_slice_groups (@_ws_cache_boundary + create_isolated_context_task spawn)"
+      "merge_slice_groups": "server._handle_merge_slice_groups (@_ws_cache_boundary + create_isolated_context_task spawn)",
+      "anchor_dock_update": "server._handle_anchor_dock_update (@_ws_cache_boundary + create_isolated_context_task spawn)"
     },
     "cache_free": {
       "hello/hello_ack/ping": "transport handshake/keepalive",

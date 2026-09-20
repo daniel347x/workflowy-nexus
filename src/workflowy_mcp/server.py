@@ -176,6 +176,13 @@ from .lightning_rod_tag_mutation_spec import (
 # kind (a merge is not a render request).  The pure merge-compiler algorithms
 # live in merge_slice_groups_policy (a CONSUMER of the Stage-1 engine).
 from .merge_slice_groups_spec import MergeSliceGroupsSpec
+
+# AnchorDockUpdate: the FIRST semantic concern on the section-9 client->server
+# mutation channel (sibling MUTATION to the Q4 WorkflowyTagMutationSpec /
+# MergeSliceGroupsSpec, NOT a RenderProjectionSpec).  It carries dock-handle +
+# attribute INTENT only; the server's ONE canonical seam
+# _anchor_dock_update_impl owns every semantic decision.
+from .anchor_dock_update_spec import AnchorDockUpdateSpec
 from .lens_engine import (
     LensEmptyResult,
     LensEvalContext,
@@ -8595,6 +8602,22 @@ async def websocket_handler(websocket):
                 # and must not block the pump.
                 if action == 'merge_slice_groups':
                     create_isolated_context_task(_handle_merge_slice_groups(data, websocket))
+                    continue
+
+                # AnchorDockUpdate (the section-9 wire contract). Browser-
+                # initiated correlated request: the Anchors modal's per-row
+                # star toggle fires this frame; the handler runs the SAME
+                # AnchorDockUpdateSpec.from_wire grammar shell + the ONE
+                # canonical _anchor_dock_update_impl seam the MCP
+                # anchor.dock.update tool uses, and replies
+                # anchor_dock_update_result echoing request_id. TASK-DISPATCHED
+                # -- REQUIRED, not for duration: _anchor_dock_update_impl ->
+                # _resolve_note_session_config issues a nested Direction-A
+                # get_extension_settings read, so an inline await could
+                # deadlock the single websocket pump (the
+                # _handle_list_anchors_for_widget precedent).
+                if action == 'anchor_dock_update':
+                    create_isolated_context_task(_handle_anchor_dock_update(data, websocket))
                     continue
 
                 # List CARTO_REFRESH jobs (for async F12 status in the GLIMPSE widget)
@@ -18211,6 +18234,105 @@ async def _handle_merge_slice_groups(data: dict[str, Any], websocket) -> None:
         await _reply(result)
     except Exception as e:  # noqa: BLE001
         log_event(f"merge_slice_groups handler error: {e}", "WS_HANDLER")
+        await _reply({"success": False, "error": str(e)})
+
+
+# @beacon[
+#   id=anchor-widget@_handle_anchor_dock_update,
+#   role=async _handle_anchor_dock_update(data, websocket),
+#   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--explorer,nexus--architecture,
+#   kind=ast,
+#   comment=The FIRST semantic concern on the section-9 client->server mutation channel (action=anchor_dock_update). Browser-initiated correlated request (client-minted request_id) from the Anchors modal's per-row star toggle. Deserializes the versioned wire frame via AnchorDockUpdateSpec.from_wire (TRANSPORT SHELL ONLY -- K3: it validates object/fields/version/JSON types and "at least one attribute present", and never re-implements the impl's families/attribute semantics) and routes to the ONE canonical seam _anchor_dock_update_impl (K1: target_tab=str(endpoint_id) so the impl's nested Direction-A config read targets the asking tab), whose _attribute_transform -> _node_edit_core(_tag_transform=...) -> _compose_protected_name owns every semantic decision. Replies anchor_dock_update_result echoing request_id with the impl result. The client sends INTENT ONLY (dock_handle + favorite/local + optional families) and composes NO tag. TASK-DISPATCHED (see websocket_handler) because _anchor_dock_update_impl -> _resolve_note_session_config issues a nested Direction-A get_extension_settings read, so an inline await could deadlock the single websocket pump (the _handle_list_anchors_for_widget precedent). Domain errors (ProtectedNameViolation / _AnchorOperationError) reply STRUCTURED with error_code + extra (K2) so the client can render the family chooser from extra.families_present.
+# ]
+@_ws_cache_boundary("ws:anchor_dock_update")
+async def _handle_anchor_dock_update(data: dict[str, Any], websocket) -> None:
+    """AnchorDockUpdate over the §9 client wire (the Anchors star toggle).
+
+    Deserializes via :meth:`AnchorDockUpdateSpec.from_wire` (transport shell
+    only), routes to the ONE canonical ``_anchor_dock_update_impl`` seam, and
+    replies ``anchor_dock_update_result`` (echoing ``request_id``) with the
+    impl result. Domain errors carry ``error_code`` + ``extra`` intact.
+    """
+    request_id = data.get("request_id")
+    endpoint_id = data.get("endpoint_id")
+
+    async def _reply(payload: dict[str, Any]) -> None:
+        payload.setdefault("action", "anchor_dock_update_result")
+        if request_id is not None:
+            payload["request_id"] = request_id
+        try:
+            await websocket.send(json.dumps(payload))
+        except Exception:
+            pass
+
+    if request_id is None:
+        # Without a correlation id the reply cannot route back to the tab.
+        log_event(
+            "anchor_dock_update received with no request_id; dropping.",
+            "WS_HANDLER",
+        )
+        return
+
+    # S04 §7.2: hard-stop admission — refuse BEFORE any plan/mutation work
+    # (browser WS ingresses converge on the same canonical seam as the MCP
+    # front; the gate attaches at this shared WS seam).  The decorator does
+    # NOT admit; the handler must call it itself.
+    from .coherence.admission import require_coherence_mutation_admission
+    from .coherence.errors import CoherenceBarrierActiveError
+
+    try:
+        await require_coherence_mutation_admission(
+            _admission_coherence_paths, operation="ws:anchor_dock_update"
+        )
+    except CoherenceBarrierActiveError as exc:
+        await _reply(
+            {
+                "success": False,
+                "error": str(exc),
+                "error_code": "coherence_barrier_active",
+                "coherence_admission": exc.refusal_extra(),
+            }
+        )
+        return
+
+    spec, _wire_err = AnchorDockUpdateSpec.from_wire(data)
+    if _wire_err:
+        await _reply({"success": False, "error": _wire_err})
+        return
+
+    try:
+        # K1: pass the asking tab's endpoint so the impl's nested Direction-A
+        # config read targets it (the _handle_list_anchors_for_widget idiom).
+        result = await _anchor_dock_update_impl(
+            spec.dock_handle,
+            favorite=spec.favorite,
+            local=spec.local,
+            families=list(spec.families) if spec.families is not None else None,
+            target_tab=str(endpoint_id) if endpoint_id else None,
+        )
+        await _reply(result)
+    except ProtectedNameViolation as exc:
+        # K2: keep error_code + extra so the client can offer the family
+        # chooser (extra.families_present) instead of an opaque string.
+        await _reply(
+            {
+                "success": False,
+                "error": exc.message,
+                "error_code": exc.code,
+                "extra": exc.extra,
+            }
+        )
+    except _AnchorOperationError as exc:
+        await _reply(
+            {
+                "success": False,
+                "error": exc.message,
+                "error_code": exc.code,
+                "extra": exc.extra,
+            }
+        )
+    except Exception as e:  # noqa: BLE001
+        log_event(f"anchor_dock_update handler error: {e}", "WS_HANDLER")
         await _reply({"success": False, "error": str(e)})
 
 
