@@ -47,6 +47,9 @@ RECEIPT_FIELDS = [
     "duration_s",
     "timestamp_utc",
     "pytest_exit",
+    "failed_tests",
+    "duration_parallel_s",
+    "duration_tail_s",
 ]
 
 
@@ -65,7 +68,8 @@ def temp_repo(tmp_path: Path) -> Path:
     _git(repo, "config", "user.name", "Test")
     (repo / "a.txt").write_text("hello\n", encoding="utf-8")
     (repo / ".gitignore").write_text(
-        "ignored.txt\ntests/.last_run.json\n", encoding="utf-8"
+        "ignored.txt\ntests/.last_run.json\ntests/.runs/\ntests/.last_run.log\n",
+        encoding="utf-8",
     )
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "init")
@@ -96,6 +100,9 @@ def _green_receipt(repo: Path) -> dict:
         "duration_s": 1.0,
         "timestamp_utc": "2026-01-01T00:00:00+00:00",
         "pytest_exit": 0,
+        "failed_tests": [],
+        "duration_parallel_s": 1.0,
+        "duration_tail_s": 0.0,
     }
 
 
@@ -239,6 +246,74 @@ def test_parse_counts_handles_errors_and_xfail() -> None:
     assert counts["errors"] == 2
     assert counts["xfailed"] == 5
     assert counts["passed"] == 10
+
+
+# --- rolling window + newest-qualifying verify ------------------------------
+def test_parse_failed_tests_returns_node_ids_in_order() -> None:
+    output = (
+        "FAILED tests/test_a.py::test_one - AssertionError: nope\n"
+        "ERROR tests/test_b.py::test_two - RuntimeError: boom\n"
+        "FAILED tests/test_a.py::test_one - AssertionError: nope\n"
+        "1 failed, 1 error, 5 passed in 2.00s\n"
+    )
+    assert rt.parse_failed_tests(output) == [
+        "tests/test_a.py::test_one",
+        "tests/test_b.py::test_two",
+    ]
+
+
+def test_parse_failed_tests_is_empty_on_a_green_run() -> None:
+    assert rt.parse_failed_tests("3835 passed, 4 skipped in 40.00s\n") == []
+
+
+def test_window_keeps_the_newest_n_and_mirrors_the_newest(temp_repo: Path) -> None:
+    for i in range(12):
+        receipt = _green_receipt(temp_repo)
+        receipt["timestamp_utc"] = f"2026-01-01T00:00:{i:02d}+00:00"
+        rt.archive_run(temp_repo, receipt, f"log {i}\n", keep=10)
+    window = rt.runs_dir(temp_repo)
+    names = sorted(p.name for p in window.glob("*.json"))
+    assert len(names) == 10, names
+    assert names[0].startswith("20260101T000002"), names[0]  # oldest two pruned
+    assert len(sorted(window.glob("*.log"))) == 10  # logs pruned with them
+    mirror = rt.load_receipt(temp_repo)
+    assert mirror is not None and mirror["timestamp_utc"].endswith("00:11+00:00")
+
+
+def test_verify_finds_newest_qualifying_not_merely_the_last(temp_repo: Path) -> None:
+    """A later --files run must not destroy the citable full-tier receipt."""
+    full = _green_receipt(temp_repo)
+    full["timestamp_utc"] = "2026-01-01T00:00:01+00:00"
+    rt.archive_run(temp_repo, full)
+    later = _green_receipt(temp_repo)
+    later["tier"] = "files"
+    later["timestamp_utc"] = "2026-01-01T00:00:02+00:00"
+    rt.archive_run(temp_repo, later)
+    assert rt.load_receipt(temp_repo)["tier"] == "files"  # mirror is the newest
+    ok, reason = rt.verify(temp_repo, required_tier="full")
+    assert ok, reason
+    assert "tier full" in reason
+    assert "20260101T000001" in reason  # the full-tier window entry, not the newest
+
+
+def test_verify_reports_the_newest_failure_when_nothing_qualifies(
+    temp_repo: Path,
+) -> None:
+    stale = _green_receipt(temp_repo)
+    stale["tier"] = "files"
+    stale["timestamp_utc"] = "2026-01-01T00:00:01+00:00"
+    rt.archive_run(temp_repo, stale)
+    red = _green_receipt(temp_repo)
+    red["failed"] = 3
+    red["pytest_exit"] = 1
+    red["failed_tests"] = ["tests/test_c.py::test_three"]
+    red["timestamp_utc"] = "2026-01-01T00:00:02+00:00"
+    rt.archive_run(temp_repo, red)
+    ok, reason = rt.verify(temp_repo, required_tier="full")
+    assert not ok
+    assert reason.startswith("red receipt — failed=3")
+    assert "tests/test_c.py::test_three" in reason  # a red receipt names its own failures
+    assert "checked" in reason
 
 
 # --- clone file list: clone == hashed tree by construction ------------------

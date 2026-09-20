@@ -11,7 +11,10 @@ an ext4 clone with pytest-xdist at ~26-32 s — ~18x faster than WSL/DrvFs seria
 What it does
 ------------
   * WSL  -> rsync the working tree to an ext4 clone, run pytest there (`-n 8`).
-  * Windows -> run in place with the current interpreter.
+  * Windows -> hand the run to WSL by default (`--via-wsl`), so it gets the same
+    ext4 clone path (~3x faster than in place on NTFS); `--no-via-wsl` (or
+    `--in-place`) runs in place with the Windows interpreter, which is the only
+    way to produce WINDOWS-environment evidence.
   * `--in-place` forces in-place on WSL (the DrvFs path) for comparison.
 It writes a commit+tree-pinned `tests/.last_run.json` receipt after every run
 (red or green). `--verify` checks that receipt against HEAD + the working tree
@@ -28,6 +31,12 @@ bridge from a receipt to a commit.
 
 The receipt is signed with a SHA-256 over its own contents, so hand-editing the
 counts to look green is detected even though the receipt is gitignored.
+
+Every run is also archived into `tests/.runs/` — newest `--keep N` kept (default
+10), older ones unlinked, nothing ever rewritten — with the full pytest output
+alongside in a matching `.log`. `tests/.last_run.json` stays as a mirror of the
+newest, and a red run records `failed_tests:` so it can say what failed without
+anyone re-reading a pipe.
 
 The ext4 clone mirrors the repo by construction: its file list comes from
 `git ls-files -co --exclude-standard` — the same set the receipt's `tree_hash`
@@ -63,7 +72,10 @@ except ImportError:  # pragma: no cover - Windows
 
 SCHEMA = 1
 RECEIPT_REL = Path("tests") / ".last_run.json"
+RUNS_DIR_REL = Path("tests") / ".runs"       # rolling window of the newest N runs
+LOG_REL = Path("tests") / ".last_run.log"    # full pytest output of the newest run
 DEFAULT_N = 8
+DEFAULT_KEEP = 10
 DEFAULT_DIST = "loadfile"
 # `-p no:cacheprovider` keeps `.pytest_cache` out of the repo; `-q` keeps the
 # output compact (the final one-line summary is still emitted).
@@ -167,32 +179,92 @@ def load_receipt(repo: Path) -> dict | None:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def runs_dir(repo: Path) -> Path:
+    return repo / RUNS_DIR_REL
+
+
+def receipt_name(receipt: dict) -> str:
+    """`<utc>-<commit8>-<tier>` — lexical order is chronological order."""
+    try:
+        dt = datetime.fromisoformat(str(receipt.get("timestamp_utc") or ""))
+    except ValueError:
+        dt = datetime.now(timezone.utc)
+    stamp = dt.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%S%f")
+    commit = str(receipt.get("commit") or "nocommit")[:8]
+    tier = str(receipt.get("tier") or "unknown")
+    return f"{stamp}-{commit}-{tier}"
+
+
+def archive_run(
+    repo: Path, receipt: dict, log_text: str = "", keep: int = DEFAULT_KEEP
+) -> Path:
+    """Write this run into the rolling window and refresh `.last_run.json`.
+
+    The window is what makes a receipt citable later: a `--files` mutation check
+    run after the final full run adds a file instead of destroying the one a
+    conductor needs. Pruning is by name (== by time), newest N kept; nothing is
+    ever rewritten in place.
+    """
+    window = runs_dir(repo)
+    window.mkdir(parents=True, exist_ok=True)
+    stem = receipt_name(receipt)
+    json_path = window / f"{stem}.json"
+    json_path.write_text(
+        json.dumps(sign_receipt(receipt), indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    if log_text:
+        (window / f"{stem}.log").write_text(log_text, encoding="utf-8")
+    kept = 0
+    for old in sorted(window.glob("*.json"), key=lambda p: p.name, reverse=True):
+        kept += 1
+        if kept > keep:
+            old.unlink()
+            sibling = old.with_suffix(".log")
+            if sibling.exists():
+                sibling.unlink()
+    write_receipt(repo, receipt)
+    return json_path
+
+
+def receipt_candidates(repo: Path) -> list[tuple[str, dict]]:
+    """Every receipt worth checking, newest first: the window, then the mirror."""
+    found: list[tuple[str, dict]] = []
+    window = runs_dir(repo)
+    if window.is_dir():
+        for path in sorted(window.glob("*.json"), key=lambda p: p.name, reverse=True):
+            try:
+                found.append(
+                    (path.relative_to(repo).as_posix(),
+                     json.loads(path.read_text(encoding="utf-8")))
+                )
+            except (OSError, ValueError):
+                continue
+    mirror = repo / RECEIPT_REL
+    if mirror.is_file():
+        try:
+            found.append(
+                (mirror.relative_to(repo).as_posix(),
+                 json.loads(mirror.read_text(encoding="utf-8")))
+            )
+        except (OSError, ValueError):
+            pass
+    return found
+
+
 # ---------------------------------------------------------------------------
 # --verify
 # ---------------------------------------------------------------------------
-def verify(
-    repo: Path, required_tier: str = "full", allow_dirty: bool = False
+def _check_receipt(
+    receipt: dict, now_commit: str, now_tree: str,
+    required_tier: str, allow_dirty: bool,
 ) -> tuple[bool, str]:
-    """Check the receipt against HEAD + the working tree. About a second, no rerun.
-
-    A PASS means the receipt covers exactly the bytes in front of you AND (by
-    default) those bytes are the committed tree at HEAD. A receipt written from
-    a dirty tree is refused unless ``allow_dirty`` is set — it attests uncommitted
-    bytes, never a commit.
-    """
-    receipt = load_receipt(repo)
-    if receipt is None:
-        return False, "no receipt at tests/.last_run.json (run scripts/run_tests.py first)"
+    """One receipt against the live commit/tree/tier. Unchanged checks."""
     if receipt.get("schema") != SCHEMA:
         return False, f"unsupported receipt schema {receipt.get('schema')!r}"
     stored = receipt.get("receipt_sha256")
     if stored != receipt_digest(receipt):
         return False, "receipt integrity check failed — receipt contents were edited"
-    try:
-        now_commit = compute_commit(repo)
-        now_tree = compute_tree_hash(repo)
-    except Exception as exc:  # pragma: no cover - environmental
-        return False, f"cannot recompute commit/tree: {exc}"
     if receipt.get("commit") != now_commit:
         return False, (
             f"commit mismatch — receipt {receipt.get('commit')}, now {now_commit}"
@@ -216,6 +288,10 @@ def verify(
     if receipt.get("failed") or receipt.get("errors"):
         return False, (
             f"red receipt — failed={receipt.get('failed')}, errors={receipt.get('errors')}"
+            + (
+                f" · {', '.join(receipt['failed_tests'][:5])}"
+                if receipt.get("failed_tests") else ""
+            )
         )
     if receipt.get("pytest_exit") != 0:
         return False, f"pytest_exit={receipt.get('pytest_exit')}"
@@ -225,6 +301,47 @@ def verify(
         f"tree {str(now_tree)[:8]} | {state} "
         f"(tier {receipt.get('tier')}, "
         f"{receipt.get('passed')} passed / {receipt.get('skipped')} skipped)"
+    )
+
+
+def verify(
+    repo: Path, required_tier: str = "full", allow_dirty: bool = False
+) -> tuple[bool, str]:
+    """Check the newest QUALIFYING receipt against HEAD + the working tree.
+
+    A PASS means some receipt covers exactly the bytes in front of you AND (by
+    default) those bytes are the committed tree at HEAD. Candidates are scanned
+    newest-first across `tests/.runs/` and `tests/.last_run.json`, so a later
+    `--files` or fast-tier run cannot invalidate an earlier citable full-tier
+    receipt. A receipt written from a dirty tree is refused unless `allow_dirty`
+    is set — it attests uncommitted bytes, never a commit.
+    """
+    candidates = receipt_candidates(repo)
+    if not candidates:
+        return False, (
+            "no receipt at tests/.runs/ or tests/.last_run.json "
+            "(run scripts/run_tests.py first)"
+        )
+    try:
+        now_commit = compute_commit(repo)
+        now_tree = compute_tree_hash(repo)
+    except Exception as exc:  # pragma: no cover - environmental
+        return False, f"cannot recompute commit/tree: {exc}"
+    newest_reason = ""
+    for relpath, receipt in candidates:
+        ok, reason = _check_receipt(
+            receipt, now_commit, now_tree, required_tier, allow_dirty
+        )
+        if ok:
+            return True, f"{reason} · receipt {relpath}"
+        if not newest_reason:
+            newest_reason = reason
+    count = len(candidates)
+    return False, (
+        f"{newest_reason} · newest of {count} receipt{'' if count == 1 else 's'} "
+        f"checked, none qualifying (commit + tree must match, "
+        f"{'clean tree, ' if not allow_dirty else ''}tier {required_tier!r}, "
+        "zero failures)"
     )
 
 
@@ -410,6 +527,67 @@ def py_version(py: Path | str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Windows -> WSL routing
+# ---------------------------------------------------------------------------
+_WIN_PATH_RE = re.compile(r"^([A-Za-z]):[\\/](.*)$")
+
+
+def wsl_repo_path(repo: Path) -> str | None:
+    """`E:\\a\\b` -> `/mnt/e/a/b`. None for anything WSL cannot reach."""
+    match = _WIN_PATH_RE.match(str(repo))
+    if not match:
+        return None
+    drive = match.group(1).lower()
+    rest = match.group(2).replace("\\", "/").rstrip("/")
+    return f"/mnt/{drive}/{rest}"
+
+
+def wsl_available() -> bool:
+    """A cheap probe, so an unreachable WSL falls back instead of failing."""
+    try:
+        probe = subprocess.run(
+            ["wsl.exe", "-e", "true"], capture_output=True, timeout=60
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return probe.returncode == 0
+
+
+def run_via_wsl(repo: Path, argv: list[str]) -> int | None:
+    """Run this script inside WSL so the run gets the ext4 clone path.
+
+    Returns the inner exit code, or None when WSL cannot be used (the caller
+    then runs in place). The inner call detects `wsl` and takes the clone path,
+    so this never recurses. `--verify` never comes here: it recomputes a git
+    tree hash, which is OS-independent, and answers in about a second anyway.
+    """
+    wsl_repo = wsl_repo_path(repo)
+    if wsl_repo is None:
+        print(
+            "==> --via-wsl: this repo path cannot be mapped into WSL; running in place",
+            file=sys.stderr, flush=True,
+        )
+        return None
+    if not wsl_available():
+        print(
+            "==> --via-wsl: wsl.exe is unavailable; running in place on NTFS "
+            "(~3x slower, and this is the WINDOWS-environment path)",
+            file=sys.stderr, flush=True,
+        )
+        return None
+    inner = "cd {} && python3 scripts/run_tests.py {}".format(
+        shlex.quote(wsl_repo),
+        # A Windows caller passes Windows-shaped paths (`--files tests\x.py`);
+        # bash would treat the backslashes as escapes and pytest would look for
+        # a file literally named `tests\x.py`. Normalise them for the inner call.
+        " ".join(shlex.quote(arg.replace("\\", "/")) for arg in argv),
+    ).strip()
+    cmd = ["wsl.exe", "-e", "bash", "-lc", inner]
+    print(f"==> via WSL (ext4 clone path): {inner}", flush=True)
+    return subprocess.run(cmd).returncode
+
+
+# ---------------------------------------------------------------------------
 # Running + parsing pytest
 # ---------------------------------------------------------------------------
 _SUMMARY_RE = re.compile(
@@ -432,6 +610,34 @@ def parse_counts(output: str) -> dict:
         if key in counts:
             counts[key] = int(number)
     return counts
+
+
+_FAILED_LINE_RE = re.compile(r"^(?:FAILED|ERROR)\s+(\S+)")
+
+
+def parse_failed_tests(output: str) -> list[str]:
+    """Node ids from pytest's `short test summary info` block, in order, deduped."""
+    ids: list[str] = []
+    for line in output.splitlines():
+        match = _FAILED_LINE_RE.match(line.strip())
+        if match and match.group(1) not in ids:
+            ids.append(match.group(1))
+    return ids
+
+
+def format_run_log(
+    env_name: str, tier: str, parallel_cmd: str, out_parallel: str,
+    tail_cmd: str | None, out_tail: str,
+) -> str:
+    """The full pytest output of a run, so a red receipt can be diagnosed."""
+    parts = [
+        f"# run_tests.py · env={env_name} · tier={tier}",
+        f"# pass 1 (parallel): {parallel_cmd}",
+        out_parallel.rstrip("\n"),
+    ]
+    if tail_cmd:
+        parts += [f"# pass 2 (serial timing tail): {tail_cmd}", out_tail.rstrip("\n")]
+    return "\n".join(parts) + "\n"
 
 
 def run_pytest(
@@ -520,6 +726,24 @@ def build_parser() -> argparse.ArgumentParser:
             "'are these exact bytes green?', never 'is the commit green?'"
         ),
     )
+    parser.add_argument(
+        "--via-wsl", dest="via_wsl", action="store_true", default=True,
+        help=(
+            "on Windows: hand the run to WSL so it gets the ext4 clone path "
+            "(~3x faster than in place). This is the DEFAULT"
+        ),
+    )
+    parser.add_argument(
+        "--no-via-wsl", dest="via_wsl", action="store_false",
+        help=(
+            "on Windows: run in place on NTFS instead — the path that produces "
+            "WINDOWS-environment evidence, which a Linux run cannot"
+        ),
+    )
+    parser.add_argument(
+        "--keep", type=int, default=DEFAULT_KEEP, metavar="N",
+        help=f"how many runs to keep in tests/.runs/ (default {DEFAULT_KEEP})",
+    )
     return parser
 
 
@@ -538,6 +762,19 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if ok else 1
 
     host = detect_host(repo)
+
+    # On Windows the default is to hand the run to WSL, which gets the ext4
+    # clone path (~3x faster than in place on NTFS). The inner call detects
+    # `wsl` and takes the clone path itself, so this never recurses.
+    if host == "windows" and args.via_wsl and not args.in_place:
+        inner_argv = [
+            a for a in sys.argv[1:]
+            if a not in ("--via-wsl", "--no-via-wsl", "--in-place")
+        ]
+        code = run_via_wsl(repo, inner_argv)
+        if code is not None:
+            return code
+        # wsl unreachable: fall through and run in place on NTFS
 
     # Decide where to run. Compute the tree hash in the repo immediately before
     # the sync/run, so the receipt describes the tree that actually ran.
@@ -595,6 +832,8 @@ def main(argv: list[str] | None = None) -> int:
     # Pass 2 — serial `timing` tail (full tier only; never drops coverage).
     code_tail = 0
     dur_tail = 0.0
+    out_tail = ""
+    tail_cmd: str | None = None
     command = parallel_cmd
     if split_timing and tier == "full":
         tail_args = list(BASE_PYTEST_ARGS) + ["-m", TIMING_MARKER] + targets
@@ -615,6 +854,11 @@ def main(argv: list[str] | None = None) -> int:
 
     pytest_exit = code_parallel if code_parallel != 0 else code_tail
     duration_s = round(dur_parallel + dur_tail, 2)
+
+    failed_tests = parse_failed_tests(out_parallel)
+    for node in parse_failed_tests(out_tail):
+        if node not in failed_tests:
+            failed_tests.append(node)
 
     receipt = {
         "schema": SCHEMA,
@@ -637,12 +881,23 @@ def main(argv: list[str] | None = None) -> int:
         "duration_s": duration_s,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "pytest_exit": pytest_exit,
+        "failed_tests": failed_tests,
+        "duration_parallel_s": round(dur_parallel, 2),
+        "duration_tail_s": round(dur_tail, 2),
     }
-    receipt_path = write_receipt(repo, receipt)
+    log_text = format_run_log(
+        env_name, tier, parallel_cmd, out_parallel,
+        tail_cmd if (split_timing and tier == "full") else None, out_tail,
+    )
+    log_path = repo / LOG_REL
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text(log_text, encoding="utf-8")
+    receipt_path = archive_run(repo, receipt, log_text, keep=args.keep)
     print(
-        f"==> receipt {receipt_path} · {counts['passed']} passed, "
+        f"==> receipt {repo / RECEIPT_REL} | window {receipt_path.name} | "
+        f"{counts['passed']} passed, "
         f"{counts['failed']} failed, {counts['errors']} errors, "
-        f"{counts['skipped']} skipped · exit {pytest_exit} · {duration_s}s"
+        f"{counts['skipped']} skipped | exit {pytest_exit} | {duration_s}s"
     )
     if lock_fd is not None:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)

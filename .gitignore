@@ -22,3 +22,6 @@ __pycache__
 
 # test-run receipt written by scripts/run_tests.py (never commit)
 tests/.last_run.json
+# rolling window of the newest runs, plus the newest full pytest log
+tests/.runs/
+tests/.last_run.log
