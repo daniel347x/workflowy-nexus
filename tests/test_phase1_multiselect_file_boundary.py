@@ -91,6 +91,17 @@ def _mdheading(nid, name, hashes, section="", children=None):
     return _node(nid, name, note, kids)
 
 
+def _count_file_marker_headings(md, filename):
+    """Count the file-MARKER HEADING lines for ``filename``.
+
+    A bare substring count would also match the bold abs-path leader line
+    (``**/repo/fileA.md**``) whenever one is emitted, and whether the leader is
+    emitted for these fixtures is OS/filesystem-dependent; the invariant under
+    test is that the file NODE renders once, so count heading lines only.
+    """
+    return sum(1 for ln in md.splitlines() if ln.startswith("#") and filename in ln)
+
+
 def _render(mrd):
     """Compose the materialized render_forest exactly as production does."""
     return W._build_markdown_preview_from_tree(
@@ -201,8 +212,8 @@ def test_crossfile_both_file_markers_present():
         _crossfile_forest(), focus=_crossfile_rows_focus()
     )
     md = _render(mrd)
-    assert _count_lines_matching(md, "fileA.md") == 1, md
-    assert _count_lines_matching(md, "fileB.md") == 1, md
+    assert _count_file_marker_headings(md, "fileA.md") == 1, md
+    assert _count_file_marker_headings(md, "fileB.md") == 1, md
 
 
 # ===========================================================================
@@ -272,7 +283,7 @@ def test_samefile_multiselect_semantics_under_connected():
     # Shared spine (root, RN, fileA) each rendered once.
     assert _count_lines_matching(md, "Workflowy Root") == 1, md
     assert _count_lines_matching(md, "RESEARCH NOTES R&D") == 1, md
-    assert _count_lines_matching(md, "fileA.md") == 1, md
+    assert _count_file_marker_headings(md, "fileA.md") == 1, md
     # Both selected headings present; off-path sibling pruned.
     assert "Heading A1" in md, md
     assert "Heading A3" in md, md
@@ -364,8 +375,8 @@ def test_crossfile_source_files_nest_and_fence():
     assert _count_lines_matching(md, "Workflowy Root") == 1, md
     assert _count_lines_matching(md, "ENGINE") == 1, md
     # Both source files render, once each.
-    assert _count_lines_matching(md, "a.py") == 1, md
-    assert _count_lines_matching(md, "b.py") == 1, md
+    assert _count_file_marker_headings(md, "a.py") == 1, md
+    assert _count_file_marker_headings(md, "b.py") == 1, md
     # File nodes NOT at H1 (only the shared root is H1). Count REAL heading
     # lines only -- a '#'-comment line INSIDE a ```text fence (e.g. the fenced
     # source comment 'return 1'/'# a comment') is content, not a heading, so
@@ -505,8 +516,10 @@ def test_e2e_crossfile_connected_render(monkeypatch):
     assert "Heading B" in md, md
     assert [ln for ln in md.splitlines() if ln.strip() == "---"] == [], md
     # The abs-path leader IS resolved end-to-end via the Root:/Path: chain.
-    assert "E:\\repo\\a.md" in md, md
-    assert "E:\\repo\\b.md" in md, md
+    # The separator between the resolved root and the file is the platform
+    # path separator, so build the expectation with os.path.join.
+    assert os.path.join("E:\\repo", "a.md") in md, md
+    assert os.path.join("E:\\repo", "b.md") in md, md
     # Files nest below the shared folder (only the folder root is H1; count
     # real heading lines, fence-aware for safety).
     h1_lines = []

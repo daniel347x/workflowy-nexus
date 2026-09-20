@@ -637,6 +637,10 @@ def test_symlinked_account_root_escape_fails_closed(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="NTFS directory junctions are a Windows-only semantic (cmd mklink /J)",
+)
 def test_junctioned_account_root_escape_fails_closed(tmp_path):
     """An ordinary Windows directory junction at .coherence/<account>
     pointing OUTSIDE the coherence root fails closed (no privilege needed)."""

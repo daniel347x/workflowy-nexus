@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+"""Fast, receipt-verifiable runner for the workflowy-nexus-mcp-tools test suite.
+
+Why this exists
+---------------
+The suite costs 5-10 minutes serially on the Windows / DrvFs working path, which
+dominated every agent's loop. A RECON ([ap:KHO5EA]) measured the same suite from
+an ext4 clone with pytest-xdist at ~26-32 s — ~18x faster than WSL/DrvFs serial,
+~7.5x faster than ext4 serial — and found the suite red at its base commit.
+
+What it does
+------------
+  * WSL  -> rsync the working tree to an ext4 clone, run pytest there (`-n 8`).
+  * Windows -> run in place with the current interpreter.
+  * `--in-place` forces in-place on WSL (the DrvFs path) for comparison.
+It writes a commit+tree-pinned `tests/.last_run.json` receipt after every run
+(red or green). `--verify` checks that receipt against HEAD + the working tree
+in about a second, so a green suite is verified by receipt, never by rerun.
+
+The receipt is signed with a SHA-256 over its own contents, so hand-editing the
+counts to look green is detected even though the receipt is gitignored.
+
+Stdlib only; runnable by both the Windows and WSL venvs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+SCHEMA = 1
+RECEIPT_REL = Path("tests") / ".last_run.json"
+DEFAULT_N = 8
+DEFAULT_DIST = "loadfile"
+# `-p no:cacheprovider` keeps `.pytest_cache` out of the repo; `-q` keeps the
+# output compact (the final one-line summary is still emitted).
+BASE_PYTEST_ARGS = ["-p", "no:cacheprovider", "-q"]
+# Marker registered in pyproject.toml [tool.pytest.ini_options].
+TIMING_MARKER = "timing"
+# Fields excluded from the receipt's own integrity digest.
+_DIGEST_EXCLUDED = ("receipt_sha256",)
+RSYNC_EXCLUDES = [
+    ".git",
+    ".venv",
+    ".venv-wsl",
+    "tests/.last_run.json",
+    ".pytest_cache",
+    "__pycache__",
+]
+
+
+# ---------------------------------------------------------------------------
+# Repo / git helpers
+# ---------------------------------------------------------------------------
+def repo_root() -> Path:
+    """The repository root (this script lives in <repo>/scripts/)."""
+    return Path(__file__).resolve().parent.parent
+
+
+def compute_commit(repo: Path) -> str:
+    out = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=str(repo), capture_output=True, text=True, check=True,
+    )
+    return out.stdout.strip()
+
+
+def head_tree_hash(repo: Path) -> str:
+    out = subprocess.run(
+        ["git", "rev-parse", "HEAD^{tree}"],
+        cwd=str(repo), capture_output=True, text=True, check=True,
+    )
+    return out.stdout.strip()
+
+
+def compute_tree_hash(repo: Path) -> str:
+    """Hash the working tree EXACTLY as it will be synced and run.
+
+    A temporary index (`GIT_INDEX_FILE`) gets `git add -A` so untracked-but-not-
+    ignored files count and ignored files (`.gitignore`) do not, then
+    `git write-tree` emits the tree hash.
+    """
+    fd, tmp = tempfile.mkstemp(prefix="wnmt-index-", suffix=".idx")
+    os.close(fd)
+    os.unlink(tmp)  # git must create it fresh
+    env = os.environ.copy()
+    env["GIT_INDEX_FILE"] = tmp
+    try:
+        add = subprocess.run(
+            ["git", "add", "-A"], cwd=str(repo),
+            capture_output=True, text=True, env=env,
+        )
+        if add.returncode != 0:
+            raise RuntimeError(f"git add -A failed: {add.stderr.strip()}")
+        out = subprocess.run(
+            ["git", "write-tree"], cwd=str(repo),
+            capture_output=True, text=True, env=env, check=True,
+        )
+        return out.stdout.strip()
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Receipt: schema, signing, read/write
+# ---------------------------------------------------------------------------
+def receipt_digest(receipt: dict) -> str:
+    payload = {k: v for k, v in receipt.items() if k not in _DIGEST_EXCLUDED}
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def sign_receipt(receipt: dict) -> dict:
+    signed = dict(receipt)
+    signed["receipt_sha256"] = receipt_digest(signed)
+    return signed
+
+
+def write_receipt(repo: Path, receipt: dict) -> Path:
+    path = repo / RECEIPT_REL
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(sign_receipt(receipt), indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def load_receipt(repo: Path) -> dict | None:
+    path = repo / RECEIPT_REL
+    if not path.is_file():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# --verify
+# ---------------------------------------------------------------------------
+def verify(repo: Path, required_tier: str = "full") -> tuple[bool, str]:
+    """Check the receipt against HEAD + the working tree. Ten seconds, no rerun."""
+    receipt = load_receipt(repo)
+    if receipt is None:
+        return False, "no receipt at tests/.last_run.json (run scripts/run_tests.py first)"
+    if receipt.get("schema") != SCHEMA:
+        return False, f"unsupported receipt schema {receipt.get('schema')!r}"
+    stored = receipt.get("receipt_sha256")
+    if stored != receipt_digest(receipt):
+        return False, "receipt integrity check failed — receipt contents were edited"
+    try:
+        now_commit = compute_commit(repo)
+        now_tree = compute_tree_hash(repo)
+    except Exception as exc:  # pragma: no cover - environmental
+        return False, f"cannot recompute commit/tree: {exc}"
+    if receipt.get("commit") != now_commit:
+        return False, (
+            f"commit mismatch — receipt {receipt.get('commit')}, now {now_commit}"
+        )
+    if receipt.get("tree_hash") != now_tree:
+        return False, (
+            f"tree mismatch — receipt {receipt.get('tree_hash')}, now {now_tree} "
+            "(a tracked/untracked-unignored file changed since the run)"
+        )
+    if receipt.get("tier") != required_tier:
+        return False, (
+            f"tier mismatch — receipt {receipt.get('tier')!r}, required {required_tier!r}"
+        )
+    if receipt.get("failed") or receipt.get("errors"):
+        return False, (
+            f"red receipt — failed={receipt.get('failed')}, errors={receipt.get('errors')}"
+        )
+    if receipt.get("pytest_exit") != 0:
+        return False, f"pytest_exit={receipt.get('pytest_exit')}"
+    return True, (
+        f"green {receipt.get('env')} run at {str(now_commit)[:8]} "
+        f"(tier {receipt.get('tier')}, "
+        f"{receipt.get('passed')} passed / {receipt.get('skipped')} skipped)"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Environment detection and clone preparation
+# ---------------------------------------------------------------------------
+def detect_host(repo: Path) -> str:
+    """'windows' | 'wsl' | 'other'."""
+    if sys.platform == "win32":
+        return "windows"
+    if sys.platform.startswith("linux"):
+        try:
+            text = Path("/proc/version").read_text(encoding="utf-8", errors="replace").lower()
+        except OSError:
+            text = ""
+        if "microsoft" in text or str(repo).startswith("/mnt/"):
+            return "wsl"
+    return "other"
+
+
+def clone_dir_for(repo: Path) -> Path:
+    return Path.home() / ".cache" / "wnmt-tests" / repo.name
+
+
+def sync_to_clone(repo: Path, clone: Path) -> None:
+    clone.parent.mkdir(parents=True, exist_ok=True)
+    cmd = ["rsync", "-a", "--delete"]
+    for pat in RSYNC_EXCLUDES:
+        cmd += ["--exclude", pat]
+    cmd += [str(repo) + "/", str(clone) + "/"]
+    subprocess.run(cmd, check=True)
+
+
+def ensure_clone_venv(clone: Path) -> Path:
+    """Ensure the clone has a venv; return its python. `uv sync` is cheap when
+    unchanged. `UV_PROJECT_ENVIRONMENT` is pinned so a globally exported value
+    (the WSL `.venv-wsl` fix) cannot redirect the clone's venv."""
+    py = clone / ".venv" / "bin" / "python"
+    env = os.environ.copy()
+    env["UV_PROJECT_ENVIRONMENT"] = ".venv"
+    subprocess.run(
+        ["uv", "sync", "--extra", "dev"],
+        cwd=str(clone), env=env, check=True,
+    )
+    if not py.exists():
+        raise RuntimeError(f"uv sync did not produce {py}")
+    return py
+
+
+def py_version(py: Path | str) -> str:
+    try:
+        out = subprocess.run(
+            [str(py), "-c", "import platform;print(platform.python_version())"],
+            capture_output=True, text=True, check=True,
+        )
+        return out.stdout.strip()
+    except Exception:  # pragma: no cover - environmental
+        return platform.python_version()
+
+
+# ---------------------------------------------------------------------------
+# Running + parsing pytest
+# ---------------------------------------------------------------------------
+_SUMMARY_RE = re.compile(
+    r"(\d+)\s+(passed|failed|error|errors|skipped|xfailed|xpassed|deselected|warning|warnings)\b"
+)
+
+
+def parse_counts(output: str) -> dict:
+    """Parse pytest's final one-line summary (`-q` prints it plainly)."""
+    counts = {"passed": 0, "failed": 0, "skipped": 0, "errors": 0, "xfailed": 0}
+    summary = None
+    for line in reversed([ln.strip() for ln in output.splitlines() if ln.strip()]):
+        if re.search(r"\bin\s+\d+(?:\.\d+)?s\b", line) or "no tests ran" in line:
+            summary = line
+            break
+    if summary is None:
+        return counts
+    for number, word in _SUMMARY_RE.findall(summary):
+        key = "errors" if word in ("error", "errors") else word
+        if key in counts:
+            counts[key] = int(number)
+    return counts
+
+
+def run_pytest(py: Path | str, args: list[str], cwd: Path) -> tuple[int, str, float]:
+    cmd = [str(py), "-m", "pytest", *args]
+    start = time.monotonic()
+    proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True)
+    duration = time.monotonic() - start
+    combined = proc.stdout + proc.stderr
+    sys.stdout.write(combined)
+    sys.stdout.flush()
+    return proc.returncode, combined, duration
+
+
+def has_timing_marker(repo: Path) -> bool:
+    try:
+        return TIMING_MARKER in (repo / "pyproject.toml").read_text(
+            encoding="utf-8", errors="replace"
+        )
+    except OSError:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="run_tests.py",
+        description=(
+            "Fast, receipt-verifiable test runner. On WSL it rsyncs the working "
+            "tree to an ext4 clone and runs pytest there with xdist; on Windows "
+            "it runs in place. Writes tests/.last_run.json on every run."
+        ),
+    )
+    parser.add_argument(
+        "--tier", choices=["full", "fast"], default="full",
+        help=(
+            "full (default): parallel pass + serial `timing` tail. "
+            "fast: parallel pass only, excluding the `timing` marker. "
+            "For --verify, the required receipt tier (default: full)."
+        ),
+    )
+    parser.add_argument(
+        "--files", nargs="+", metavar="PATH",
+        help="run only these test files (mutation-sensitivity mode); sets tier='files'",
+    )
+    parser.add_argument(
+        "-n", type=int, default=DEFAULT_N, metavar="N",
+        help=f"xdist workers (default {DEFAULT_N}; never `auto`)",
+    )
+    parser.add_argument(
+        "--serial", action="store_true", help="disable xdist (run serially)",
+    )
+    parser.add_argument(
+        "--in-place", action="store_true",
+        help="force in-place on WSL (the DrvFs path) instead of the ext4 clone",
+    )
+    parser.add_argument(
+        "--clone-dir", default=None, metavar="DIR",
+        help="ext4 clone location (default ~/.cache/wnmt-tests/<repo-dir-name>)",
+    )
+    parser.add_argument(
+        "--verify", action="store_true",
+        help="check tests/.last_run.json against HEAD + the working tree; no rerun",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    repo = repo_root()
+
+    if args.verify:
+        if args.files:
+            print("FAIL: --verify does not take --files")
+            return 1
+        ok, reason = verify(repo, required_tier=args.tier)
+        print(("PASS: " if ok else "FAIL: ") + reason)
+        return 0 if ok else 1
+
+    host = detect_host(repo)
+
+    # Decide where to run. Compute the tree hash in the repo immediately before
+    # the sync/run, so the receipt describes the tree that actually ran.
+    commit = compute_commit(repo)
+    tree_hash = compute_tree_hash(repo)
+    dirty = tree_hash != head_tree_hash(repo)
+
+    if args.in_place or host != "wsl":
+        target = repo
+        interpreter = Path(sys.executable)
+        env_name = {"windows": "windows", "wsl": "wsl-drvfs"}.get(
+            host, platform.system().lower()
+        )
+    else:
+        clone = Path(args.clone_dir).expanduser() if args.clone_dir else clone_dir_for(repo)
+        sync_to_clone(repo, clone)
+        interpreter = ensure_clone_venv(clone)
+        target = clone
+        env_name = "wsl-ext4"
+
+    marker = has_timing_marker(repo) and not args.serial
+
+    if args.files:
+        tier = "files"
+        targets = list(args.files)
+        split_timing = False
+    else:
+        tier = args.tier
+        targets = []
+        split_timing = marker
+
+    common = list(BASE_PYTEST_ARGS)
+    if not args.serial:
+        common += ["-n", str(args.n), "--dist", DEFAULT_DIST]
+
+    # Pass 1 — parallel (timing tests excluded when the marker is active).
+    parallel_args = list(common)
+    if split_timing:
+        parallel_args += ["-m", f"not {TIMING_MARKER}"]
+    parallel_args += targets
+    parallel_cmd = " ".join(shlex.quote(c) for c in [str(interpreter), "-m", "pytest", *parallel_args])
+
+    print(f"==> run_tests.py: env={env_name} tier={tier} n={'serial' if args.serial else args.n}")
+    print(f"==> {parallel_cmd}")
+    code_parallel, out_parallel, dur_parallel = run_pytest(interpreter, parallel_args, target)
+    counts = parse_counts(out_parallel)
+
+    # Pass 2 — serial `timing` tail (full tier only; never drops coverage).
+    code_tail = 0
+    dur_tail = 0.0
+    command = parallel_cmd
+    if split_timing and tier == "full":
+        tail_args = list(BASE_PYTEST_ARGS) + ["-m", TIMING_MARKER] + targets
+        tail_cmd = " ".join(shlex.quote(c) for c in [str(interpreter), "-m", "pytest", *tail_args])
+        command = f"{parallel_cmd} ; {tail_cmd}"
+        print(f"==> {tail_cmd}")
+        code_tail, out_tail, dur_tail = run_pytest(interpreter, tail_args, target)
+        if code_tail == 5:  # pytest exit 5 == NO_TESTS_COLLECTED: empty tail is fine
+            code_tail = 0
+        tail_counts = parse_counts(out_tail)
+        for key in counts:
+            counts[key] += tail_counts[key]
+
+    pytest_exit = code_parallel if code_parallel != 0 else code_tail
+    duration_s = round(dur_parallel + dur_tail, 2)
+
+    receipt = {
+        "schema": SCHEMA,
+        "commit": commit,
+        "tree_hash": tree_hash,
+        "dirty": dirty,
+        "env": env_name,
+        "python": py_version(interpreter),
+        "platform": platform.platform(),
+        "n": 0 if args.serial else args.n,
+        "dist": "" if args.serial else DEFAULT_DIST,
+        "tier": tier,
+        "files": list(args.files) if args.files else [],
+        "command": command,
+        "passed": counts["passed"],
+        "failed": counts["failed"],
+        "skipped": counts["skipped"],
+        "errors": counts["errors"],
+        "xfailed": counts["xfailed"],
+        "duration_s": duration_s,
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "pytest_exit": pytest_exit,
+    }
+    receipt_path = write_receipt(repo, receipt)
+    print(
+        f"==> receipt {receipt_path} · {counts['passed']} passed, "
+        f"{counts['failed']} failed, {counts['errors']} errors, "
+        f"{counts['skipped']} skipped · exit {pytest_exit} · {duration_s}s"
+    )
+    return 0 if pytest_exit == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

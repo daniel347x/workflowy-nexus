@@ -3,19 +3,11 @@
   "baseline_commit": "06cd024",
   "consumer_idiom_sites": {
     "_get_nodes_export_cache_nodes(": {
+      "src/workflowy_mcp/client/api_client_core.py": 1,
+      "src/workflowy_mcp/client/api_client_nexus.py": 4,
       "src/workflowy_mcp/markdown_generate_pipeline.py": 1,
       "src/workflowy_mcp/server.py": 25,
-      "src/workflowy_mcp/weave_worker.py": 1,
-      "src/workflowy_mcp/client/api_client_core.py": 1,
-      "src/workflowy_mcp/client/api_client_nexus.py": 4
-    },
-    "load_nodes_by_id_from_cache(": {
-      "src/workflowy_mcp/server.py": 3,
-      "src/workflowy_mcp/client/api_client_nexus.py": 6
-    },
-    "_publish_lineage_view(": {
-      "src/workflowy_mcp/server.py": 1,
-      "src/workflowy_mcp/client/api_client_core.py": 4
+      "src/workflowy_mcp/weave_worker.py": 1
     },
     "export_nodes_impl(": {
       "src/workflowy_mcp/client/api_client_core.py": 2,
@@ -29,6 +21,14 @@
     "publish_local_cache_view(": {
       "src/workflowy_mcp/client/api_client_core.py": 7,
       "src/workflowy_mcp/coherence/operation_cache.py": 1
+    },
+    "_publish_lineage_view(": {
+      "src/workflowy_mcp/client/api_client_core.py": 4,
+      "src/workflowy_mcp/server.py": 1
+    },
+    "load_nodes_by_id_from_cache(": {
+      "src/workflowy_mcp/client/api_client_nexus.py": 6,
+      "src/workflowy_mcp/server.py": 3
     }
   },
   "deleted_consumers_absent": {
@@ -44,18 +44,18 @@
   },
   "surviving_consumers_present": {
     "refresh_file_node_beacons": [
+      "beacon_obtain_code_snippet.py",
+      "nexus_map_codebase.py",
       "src/workflowy_mcp/carto_job_governance.py",
+      "src/workflowy_mcp/client/api_client_nexus.py",
       "src/workflowy_mcp/markdown_generate_pipeline.py",
       "src/workflowy_mcp/server.py",
-      "src/workflowy_mcp/weave_worker.py",
-      "src/workflowy_mcp/client/api_client_nexus.py",
-      "nexus_map_codebase.py",
-      "beacon_obtain_code_snippet.py"
+      "src/workflowy_mcp/weave_worker.py"
     ],
     "refresh_folder_cartographer_sync": [
       "src/workflowy_mcp/carto_job_governance.py",
-      "src/workflowy_mcp/weave_worker.py",
-      "src/workflowy_mcp/client/api_client_nexus.py"
+      "src/workflowy_mcp/client/api_client_nexus.py",
+      "src/workflowy_mcp/weave_worker.py"
     ],
     "export_nodes_impl": [
       "src/workflowy_mcp/client/api_client.py",
@@ -64,38 +64,38 @@
       "src/workflowy_mcp/client/api_client_nexus.py"
     ],
     "resolve_cartographer_path_from_node": [
+      "src/workflowy_mcp/client/api_client_nexus.py",
       "src/workflowy_mcp/markdown_generate_pipeline.py",
       "src/workflowy_mcp/server.py",
-      "src/workflowy_mcp/weave_worker.py",
-      "src/workflowy_mcp/client/api_client_nexus.py"
+      "src/workflowy_mcp/weave_worker.py"
     ],
     "update_beacon_from_node": [
-      "src/workflowy_mcp/carto_job_governance.py",
-      "src/workflowy_mcp/legacy_tool_mapping.py",
-      "src/workflowy_mcp/server.py",
-      "src/workflowy_mcp/client/api_client_nexus.py",
+      "markdown_roundtrip.py",
       "nexus_map_codebase.py",
-      "markdown_roundtrip.py"
+      "src/workflowy_mcp/carto_job_governance.py",
+      "src/workflowy_mcp/client/api_client_nexus.py",
+      "src/workflowy_mcp/legacy_tool_mapping.py",
+      "src/workflowy_mcp/server.py"
     ],
     "preflight_beacon_write_from_node": [
-      "src/workflowy_mcp/server.py",
-      "src/workflowy_mcp/client/api_client_nexus.py"
+      "src/workflowy_mcp/client/api_client_nexus.py",
+      "src/workflowy_mcp/server.py"
     ],
     "plan_beacon_write_from_node": [
+      "src/workflowy_mcp/client/api_client_nexus.py",
       "src/workflowy_mcp/lightning_rod_mutation_spec.py",
-      "src/workflowy_mcp/server.py",
-      "src/workflowy_mcp/client/api_client_nexus.py"
+      "src/workflowy_mcp/server.py"
     ],
     "commit_beacon_write_plan": [
-      "src/workflowy_mcp/server.py",
-      "src/workflowy_mcp/client/api_client_nexus.py"
+      "src/workflowy_mcp/client/api_client_nexus.py",
+      "src/workflowy_mcp/server.py"
     ],
     "reconcile_tree": [
-      "src/workflowy_mcp/markdown_generate_pipeline.py",
-      "src/workflowy_mcp/server.py",
+      "nexus_map_codebase.py",
       "src/workflowy_mcp/client/api_client_nexus.py",
       "src/workflowy_mcp/client/workflowy_move_reconcile.py",
-      "nexus_map_codebase.py"
+      "src/workflowy_mcp/markdown_generate_pipeline.py",
+      "src/workflowy_mcp/server.py"
     ],
     "adopt_carto_worker_claim": [
       "src/workflowy_mcp/carto_job_governance.py",
@@ -108,15 +108,15 @@
       "src/workflowy_mcp/weave_worker.py"
     ],
     "_get_nodes_export_cache_nodes": [
+      "src/workflowy_mcp/client/api_client_core.py",
+      "src/workflowy_mcp/client/api_client_nexus.py",
       "src/workflowy_mcp/markdown_generate_pipeline.py",
       "src/workflowy_mcp/server.py",
-      "src/workflowy_mcp/weave_worker.py",
-      "src/workflowy_mcp/client/api_client_core.py",
-      "src/workflowy_mcp/client/api_client_nexus.py"
+      "src/workflowy_mcp/weave_worker.py"
     ],
     "load_nodes_by_id_from_cache": [
-      "src/workflowy_mcp/server.py",
-      "src/workflowy_mcp/client/api_client_nexus.py"
+      "src/workflowy_mcp/client/api_client_nexus.py",
+      "src/workflowy_mcp/server.py"
     ]
   }
 }

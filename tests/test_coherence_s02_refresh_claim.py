@@ -314,6 +314,7 @@ async def test_newer_generation_serializes_exactly_one_successor(tmp_path):
     assert outcome.hard_barrier_cleared is True
 
 
+@pytest.mark.timing
 @async_test
 async def test_compat_patch_never_dedupes_with_full_refresh(tmp_path):
     paths = make_coherence_root(tmp_path, ACCOUNT_A)

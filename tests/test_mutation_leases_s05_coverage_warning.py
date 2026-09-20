@@ -238,14 +238,24 @@ async def test_create_node_hint_kwarg_flows_through(tmp_path, monkeypatch):
 
 def test_create_caller_inventory_attached():
     """The current create_node caller inventory (for the S05 result record):
-    enumerated here so the record and the inventory can never drift apart."""
-    import subprocess
+    enumerated here so the record and the inventory can never drift apart.
 
-    result = subprocess.run(
-        ["git", "grep", "-n", "create_node(", "--", "src/", "*.py"],
-        capture_output=True,
-        text=True,
-        cwd=str(__import__("pathlib").Path(__file__).parent.parent),
-    )
-    callers = [line for line in result.stdout.splitlines() if line.strip()]
+    Derived from the working tree rather than ``git grep`` so the inventory is
+    identical whether or not the tree sits inside a git checkout (the fast
+    ext4 test clone ships without ``.git``).
+    """
+    import pathlib
+
+    repo = pathlib.Path(__file__).resolve().parent.parent
+    paths = [repo / "src"]
+    paths.extend(sorted(repo.glob("*.py")))
+    callers: list[str] = []
+    for path in paths:
+        files = [path] if path.is_file() else sorted(path.rglob("*.py"))
+        for py in files:
+            for lineno, line in enumerate(
+                py.read_text(encoding="utf-8", errors="replace").splitlines(), 1
+            ):
+                if "create_node(" in line:
+                    callers.append(f"{py.relative_to(repo)}:{lineno}:{line}")
     assert callers, "create_node caller inventory must be non-empty"

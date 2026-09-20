@@ -19,6 +19,8 @@ These ride alongside the resolver-#4 golden-baseline locks; they are the
 EXPLICIT Step-12b DOM-live producer locks so the migration is pinned.
 """
 
+import os
+
 from workflowy_mcp.client.api_client_nexus import WorkFlowyClientNexus as W
 
 
@@ -218,7 +220,9 @@ def test_modal_view_focus_below_file_keeps_abs_path_leader():
     # the abs-map was built over the note-preserving render_forest, NOT a
     # note-blanked prune). This is the real note-preservation proof.
     assert "doc.md" in md
-    assert "C:\\repo\\doc.md" in md
+    # The leader joins the 'C:\repo' root to the file with the platform path
+    # separator, so build the expectation with os.path.join.
+    assert os.path.join("C:\\repo", "doc.md") in md
     # The focused leaf's HEADING renders (its body is empty here only because a
     # synthetic MD_PATH note strips to empty under suppress_metadata -- the
     # documented Step-6 fixture trap; the abs-leader survival above is the

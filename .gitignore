@@ -19,3 +19,6 @@ uv.lock
 .pytest_cache
 .ruff_cache
 __pycache__
+
+# test-run receipt written by scripts/run_tests.py (never commit)
+tests/.last_run.json

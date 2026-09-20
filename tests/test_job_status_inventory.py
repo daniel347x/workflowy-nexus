@@ -156,7 +156,15 @@ def test_memory_detail_keeps_original_redaction_and_does_not_scan(monkeypatch):
 
 def test_unknown_id_retains_existing_failure(monkeypatch):
     setup(monkeypatch)
-    assert dispatch({"job_id": "unknown"}) == {"success": False, "error": "Unknown job_id: unknown"}
+    result = dispatch({"job_id": "unknown"})
+    # The original failure envelope is retained verbatim ...
+    assert {k: v for k, v in result.items() if k != "operation_doc"} == {
+        "success": False,
+        "error": "Unknown job_id: unknown",
+    }
+    # ... and dispatch_operation now appends the operation doc to explicit
+    # failure outcomes (the immediate failure-documentation funnel).
+    assert result["operation_doc"] == server.build_system_registry().describe_full("job.status")
 
 
 @pytest.mark.parametrize("params,code", [

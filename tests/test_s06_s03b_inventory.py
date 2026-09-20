@@ -65,6 +65,11 @@ SURVIVING_CONSUMERS = [
 def _build_inventory() -> dict:
     files = [p for p in SRC.rglob("*.py") if p.is_file()]
     files.extend(p for p in ROOT_MODULES if p.is_file())
+    # Deterministic order: rglob yields filesystem directory order, which
+    # differs between NTFS and ext4, so sort by the normalised repo-relative
+    # path. The inventory's question is the consumer POPULATION, not filesystem
+    # traversal order, so this makes the artifact reproducible on any platform.
+    files.sort(key=lambda p: str(p.relative_to(REPO)).replace("\\", "/"))
     idiom_hits: dict[str, dict[str, int]] = {}
     symbol_presence: dict[str, list[str]] = {}
     for path in files:
