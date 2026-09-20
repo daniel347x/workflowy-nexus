@@ -6901,8 +6901,9 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         # walks; render_tree is derived from the helper's returned forest.
         #
         # The ONE asymmetry the helper does NOT absorb (§2.1): the curated
-        # high-water-mark PIVOT needs THIS group's active_prefixes (a slice-only
-        # concept the pure helper cannot know), so it stays computed HERE (only
+        # high-water-mark PIVOT needs THIS group's active_prefixes and the
+        # render's resolved match_scope (slice-only concepts the pure helper
+        # cannot know), so it stays computed HERE (only
         # when since_is_curated, to avoid the expensive scan otherwise) and is
         # INJECTED as curated_pivot_ts. Its axis/direction come from the SINCE
         # object (default created/asc), NOT the presentation sort (the decouple).
@@ -6914,6 +6915,12 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 cache_by_id=cache_by_id,
                 root_uuid=root_uuid,
                 active_prefixes=active_prefixes,
+                # SELECTION scope: the SAME resolved match_scope the Stage-1
+                # membership used above (this local == incoming_spec.
+                # match_scope), so the pivot reads tags from exactly the same
+                # fields -- a note-body family tag never moves the cursor
+                # under match_scope='name'.
+                match_scope=match_scope,
                 axis=since.axis,
                 axis_direction=since.direction,
             )
@@ -14957,13 +14964,14 @@ def _compute_since_window_pivot(
 #   id=slice-groups@curated-high-water-mark,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=GLIMPSE `since="curated"` FORM-B PIVOT (the self-maintaining curation cursor). Walks the /nodes-export cache subtree under root_uuid, finds every node that has been CURATED = carries any tag matching an active slice prefix INCLUDING --deprecated variants but EXCLUDING the --suppress/--expand PRESENTATION variants (via node_is_curated_for_prefixes -- deliberately looser than slice MEMBERSHIP on the triage axis, because deprecating a tag is itself a curation act the user must not re-encounter; suppressing/expanding one is a lens carve-out, NOT triage, and must not move the cursor -- Session-019 curated-cursor fix). For each curated node it computes that node's branch-date using the SAME rule the sort uses (_branch_timestamp_key_static over the node's root->leaf cache path: created=the curated node's own createdAt; modified=branch-max modifiedAt down to it), and returns the MAX (ascending; MIN for descending) = the high-water mark. Everything strictly newer than this in the shared-tail prune is the UNCURATED tail. Returns None when NOTHING under root is curated yet (no group tag anywhere) so the tail shows the whole subtree (all of it is 'new since last curated'). Cache-only; pure aside from the cache read.
+#   comment=GLIMPSE `since="curated"` FORM-B PIVOT (the self-maintaining curation cursor). Walks the /nodes-export cache subtree under root_uuid, finds every node that has been CURATED = carries any tag matching an active slice prefix INCLUDING --deprecated variants but EXCLUDING the --suppress/--expand PRESENTATION variants (via node_is_curated_for_prefixes, threaded with the render caller's resolved match_scope -- the SAME SELECTION-stage scope knob Stage-1 membership uses, 'name' = title only so a note-body family tag never moves the cursor, 'name_and_note' = default NAME+NOTE -- deliberately looser than slice MEMBERSHIP on the triage axis, because deprecating a tag is itself a curation act the user must not re-encounter; suppressing/expanding one is a lens carve-out, NOT triage, and must not move the cursor -- Session-019 curated-cursor fix + match_scope plumbing). For each curated node it computes that node's branch-date using the SAME rule the sort uses (_branch_timestamp_key_static over the node's root->leaf cache path: created=the curated node's own createdAt; modified=branch-max modifiedAt down to it), and returns the MAX (ascending; MIN for descending) = the high-water mark. Everything strictly newer than this in the shared-tail prune is the UNCURATED tail. Returns None when NOTHING under root is curated yet (no group tag anywhere) so the tail shows the whole subtree (all of it is 'new since last curated'). Cache-only; pure aside from the cache read.
 # ]
 def _compute_curated_high_water_mark(
     *,
     cache_by_id: dict[str, dict[str, Any]],
     root_uuid: str,
     active_prefixes: list[str],
+    match_scope: str = "name_and_note",
     axis: str,
     axis_direction: str,
 ) -> int | None:
@@ -14973,7 +14981,13 @@ def _compute_curated_high_water_mark(
     including ``--deprecated`` variants but NOT the ``--suppress`` /
     ``--expand`` presentation variants (see
     :func:`node_is_curated_for_prefixes` -- looser than slice membership on
-    the triage axis on purpose). For each curated node we compute its
+    the triage axis on purpose). ``match_scope`` is the SELECTION-stage scope
+    knob the render caller already resolved for its Stage-1 membership
+    (``"name"`` = title only; ``"name_and_note"`` = default, NAME+NOTE); it
+    is threaded into the predicate so the pivot reads tags from exactly the
+    SAME fields the membership did -- a family tag living only in a note body
+    can never move the cursor under ``match_scope="name"`` (the Session-019
+    match_scope plumbing). For each curated node we compute its
     branch-date with the SAME
     rule the sort/prune use (:meth:`WorkFlowyClientNexus._branch_timestamp_
     key_static` over its root->leaf cache path) and return the extremum
@@ -14982,8 +14996,8 @@ def _compute_curated_high_water_mark(
     tail).
 
     DELEGATES to the pure ``glimpse_since_policy.compute_curated_high_water_mark``,
-    injecting ``node_is_curated_for_prefixes`` (bound to ``active_prefixes``) as
-    the ``curated_predicate``. Passing the predicate IN keeps the pure module
+    injecting ``node_is_curated_for_prefixes`` (bound to ``active_prefixes``
+    AND ``match_scope``) as the ``curated_predicate``. Passing the predicate IN keeps the pure module
     free of any ``f8_slice_policy`` import (no import cycle); the curation rule
     -- looser than slice membership on the triage axis on purpose, so
     ``--deprecated`` variants still count as curated while the
@@ -14992,7 +15006,9 @@ def _compute_curated_high_water_mark(
     wrapper is postfix-agnostic.
     """
     def _curated_predicate(name: str, note: str) -> bool:
-        return node_is_curated_for_prefixes(name, active_prefixes, note=note)
+        return node_is_curated_for_prefixes(
+            name, active_prefixes, note=note, match_scope=match_scope
+        )
 
     return _since_compute_curated_high_water_mark(
         cache_by_id=cache_by_id,
@@ -19118,8 +19134,13 @@ async def _glimpse_slice_group_from_cache(
     # 4c) `since` FORM-B (curation cursor) PIVOT computation. Only for
     #     since="curated": the pivot is the branch-date of the MOST RECENT node
     #     under root that carries ANY tag matching an active prefix -- INCLUDING
-    #     deprecated/suppressed variants (a --deprecated / --suppress tag is a
-    #     curation act; the user must not re-see it). We enumerate that curated
+    #     --deprecated variants (deprecating a tag is itself a curation act;
+    #     the user must not re-see it) but EXCLUDING the --suppress/--expand
+    #     PRESENTATION variants (Session-019 curated-cursor fix), read under
+    #     the SAME resolved match_scope the Stage-1 membership used ('name' =
+    #     title only, so a family tag living only in a note body never moves
+    #     the cursor; 'name_and_note' = default NAME+NOTE -- the match_scope
+    #     plumbing). We enumerate that curated
     #     set from the CACHE (independent of Phase-1 visibility, since a fully-
     #     deprecated node is curated yet NOT a slice member) and take the max
     #     branch-date via the SAME branch-date rule the sort uses. The prune in
@@ -19138,6 +19159,11 @@ async def _glimpse_slice_group_from_cache(
             cache_by_id=cache_by_id,
             root_uuid=root_uuid,
             active_prefixes=active_prefixes,
+            # SELECTION scope: READ OFF the SAME hoisted spec the Stage-1
+            # build_stage1_base_tree call above used (_slice_spec.match_scope),
+            # so the pivot and the membership can never diverge on WHERE tags
+            # are read.
+            match_scope=_slice_spec.match_scope,
             axis=_since_axis,
             axis_direction=_since_axis_dir,
         )

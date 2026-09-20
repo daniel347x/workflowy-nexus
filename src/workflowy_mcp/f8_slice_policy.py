@@ -1562,7 +1562,7 @@ def is_slice_member(
 #   id=f8policy@node-is-curated-for-prefixes,
 #   slice_labels=f8-expand,
 #   kind=ast,
-#   comment=Form-B (GLIMPSE since='curated') CURATION predicate. True iff the node carries ANY tag (NAME or NOTE) that matches an active slice prefix under the SHARED middle-segment matcher (slice_tag_variant_match) -- INCLUDING the --deprecated postfix AND middle-segment variants (comm-jim-teams--deprecated curates the comm-jim slice), because a --deprecated tag is ITSELF a curation act (the user tagged it, then triaged it; they must NOT re-see it in the uncurated tail). EXCLUDING the --suppress / --expand postfix variants: those are PRESENTATION (a lens carve-out / auto-expansion -- e.g. a nested program Dock root tagged #curated--suppress to keep its subtree out of a tail), NOT a triage decision; counting them let a suppressed Dock root become the newest 'curated' node and advance the high-water mark past everything captured before it (Session-019 curated-cursor bug). Still DELIBERATELY looser than is_slice_member on the DEPRECATED axis (a node deprecated on every prefix is NOT a member but IS curated), but IDENTICAL on the FAMILY-BOUNDARY axis: it uses the same hyphen-delimited matcher, so comm-jimx does NOT curate the comm-jim slice (a different family). Using the shared matcher (not the loose tag_matches_prefix) keeps the family boundary consistent with membership/classification everywhere.
+#   comment=Form-B (GLIMPSE since='curated') CURATION predicate. True iff the node carries ANY tag that matches an active slice prefix under the SHARED middle-segment matcher (slice_tag_variant_match), read under the SAME match_scope SELECTION-stage scope knob is_slice_member uses ('name' -> extract_name_tags(title only), so a family tag living only in a note body never curates and never moves the cursor; 'name_and_note' default -> extract_node_tags(NAME or NOTE, Workflowy-search parity) -- the scope plumbing the server render callers thread into the since='curated' pivot, fixing the Session-019 misread where prose quoting a literal #curated in a note (ap:SP9EY1) advanced a match_scope='name' cursor past every earlier uncurated capture) -- INCLUDING the --deprecated postfix AND middle-segment variants (comm-jim-teams--deprecated curates the comm-jim slice), because a --deprecated tag is ITSELF a curation act (the user tagged it, then triaged it; they must NOT re-see it in the uncurated tail). EXCLUDING the --suppress / --expand postfix variants: those are PRESENTATION (a lens carve-out / auto-expansion -- e.g. a nested program Dock root tagged #curated--suppress to keep its subtree out of a tail), NOT a triage decision; counting them let a suppressed Dock root become the newest 'curated' node and advance the high-water mark past everything captured before it (Session-019 curated-cursor bug). Still DELIBERATELY looser than is_slice_member on the DEPRECATED axis (a node deprecated on every prefix is NOT a member but IS curated), but IDENTICAL on the FAMILY-BOUNDARY axis: it uses the same hyphen-delimited matcher, so comm-jimx does NOT curate the comm-jim slice (a different family). Using the shared matcher (not the loose tag_matches_prefix) keeps the family boundary consistent with membership/classification everywhere.
 # ]
 def node_is_curated_for_prefixes(
     name: Any,
@@ -1572,15 +1572,16 @@ def node_is_curated_for_prefixes(
     auto_expand_postfix: str = DEFAULT_AUTO_EXPAND_POSTFIX,
     suppress_postfix: str = DEFAULT_SUPPRESS_POSTFIX,
     deprecated_postfix: str = DEFAULT_DEPRECATED_POSTFIX,
+    match_scope: str = "name_and_note",
 ) -> bool:
     """True iff the node carries any tag matching an active slice prefix.
 
-    The Form-B (``since="curated"``) curation predicate. Reads tags from the
-    node's NAME *and* NOTE (Workflowy tag search matches either field) and
-    tests each against the active prefixes with the SHARED middle-segment
-    matcher :func:`slice_tag_variant_match` (NOT the loose
-    ``tag_matches_prefix``). Two properties, deliberately different on two
-    different axes:
+    The Form-B (``since="curated"``) curation predicate. Reads tags under the
+    ``match_scope`` SELECTION-stage scope knob (third bullet below) and tests
+    each against the active prefixes with the SHARED middle-segment matcher
+    :func:`slice_tag_variant_match` (NOT the loose ``tag_matches_prefix``).
+    Two properties, deliberately different on two different axes -- plus one
+    property deliberately IDENTICAL to membership:
 
     * POSTFIX axis -- TRIAGE counts, PRESENTATION does not. A
       ``--deprecated`` variant (bare OR middle-segment) still counts as
@@ -1601,8 +1602,31 @@ def node_is_curated_for_prefixes(
       the ``comm-jim`` slice (it is a different family). This is the fix that
       keeps the family boundary consistent with is_slice_member /
       classify_node_tags rather than drifting back to naked ``startswith``.
+    * SCOPE axis -- SAME as membership: ``match_scope`` (keyword-only) is the
+      SELECTION-stage scope knob, the ONE place this predicate decides WHERE
+      to read the node's tags, and it makes exactly the same extraction
+      choice :func:`is_slice_member` does. ``"name_and_note"`` (default --
+      prior behavior) reads tags from the NAME *and* NOTE via
+      :func:`extract_node_tags` (Workflowy-search parity: a tag ANYWHERE in
+      either field counts); ``"name"`` reads the NAME (title) ONLY via
+      :func:`extract_name_tags`, so a family tag living only in a note body
+      does NOT curate the node and can never move the curation high-water
+      mark (the Session-019 misread this plumbs: prose quoting a literal
+      ``#curated`` -- e.g. [ap:SP9EY1] -- advanced a ``match_scope='name'``
+      cursor past every earlier uncurated capture). Any unrecognized value
+      falls safe to the broader name+note harvest. Purely SELECTION --
+      orthogonal to the postfix/triage semantics above, exactly as in
+      :func:`is_slice_member`.
     """
-    tags = extract_node_tags(name, note)
+    # match_scope (SELECTION-stage scope knob) picks WHERE tags are read --
+    # the SAME extraction choice is_slice_member makes, so the curation pivot
+    # and slice membership can never diverge on scope: 'name' -> title only;
+    # anything else (default 'name_and_note', incl. unrecognized values)
+    # falls safe to the broader Workflowy-search-parity harvest.
+    if match_scope == "name":
+        tags = extract_name_tags(name)
+    else:
+        tags = extract_node_tags(name, note)
     if not tags:
         return False
     prefixes = [p for p in active_prefixes if p]
