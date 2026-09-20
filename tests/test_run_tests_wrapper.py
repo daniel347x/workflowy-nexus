@@ -11,6 +11,7 @@ import errno
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -180,6 +181,48 @@ def test_verify_fails_on_wrong_tier(temp_repo: Path) -> None:
     assert not ok and "tier mismatch" in reason
 
 
+# --- dirty-tree receipts: refused by default, admitted only on request -------
+def _dirty_green_receipt(repo: Path) -> dict:
+    """A green receipt written from an UNCOMMITTED tree (a.txt edited in place)."""
+    (repo / "a.txt").write_text("edited but not committed\n", encoding="utf-8")
+    receipt = _green_receipt(repo)  # recomputes commit + tree_hash + dirty
+    assert receipt["dirty"] is True
+    return receipt
+
+
+def test_verify_refuses_dirty_receipt_by_default(temp_repo: Path) -> None:
+    rt.write_receipt(temp_repo, _dirty_green_receipt(temp_repo))
+    ok, reason = rt.verify(temp_repo, required_tier="full")
+    assert not ok and "dirty receipt" in reason and "UNCOMMITTED" in reason
+
+
+def test_verify_admits_dirty_receipt_only_with_allow_dirty(temp_repo: Path) -> None:
+    rt.write_receipt(temp_repo, _dirty_green_receipt(temp_repo))
+    ok, reason = rt.verify(temp_repo, required_tier="full", allow_dirty=True)
+    assert ok, reason
+    assert "DIRTY tree" in reason  # the PASS line says which claim it is making
+
+
+def test_verify_pass_line_names_tree_and_clean_state(temp_repo: Path) -> None:
+    rt.write_receipt(temp_repo, _green_receipt(temp_repo))
+    ok, reason = rt.verify(temp_repo, required_tier="full")
+    assert ok, reason
+    assert "clean tree" in reason
+    assert rt.compute_tree_hash(temp_repo)[:8] in reason
+
+
+def test_tree_hash_is_a_git_tree_object_and_survives_commit(temp_repo: Path) -> None:
+    """The bridge the doctrine relies on: committing the same bytes leaves
+    `tree_hash` unchanged and equal to `git rev-parse HEAD^{tree}`."""
+    (temp_repo / "a.txt").write_text("edited\n", encoding="utf-8")
+    dirty_tree = rt.compute_tree_hash(temp_repo)
+    assert dirty_tree != rt.head_tree_hash(temp_repo)
+    _git(temp_repo, "add", "-A")
+    _git(temp_repo, "commit", "-q", "-m", "edit")
+    assert rt.compute_tree_hash(temp_repo) == dirty_tree
+    assert rt.head_tree_hash(temp_repo) == dirty_tree
+
+
 # --- summary parsing --------------------------------------------------------
 def test_parse_counts_reads_the_final_summary_line() -> None:
     output = (
@@ -199,6 +242,10 @@ def test_parse_counts_handles_errors_and_xfail() -> None:
 
 
 # --- clone file list: clone == hashed tree by construction ------------------
+@pytest.mark.skipif(
+    shutil.which("rsync") is None,
+    reason="rsync not on PATH — the ext4 clone path is WSL-only and never runs here",
+)
 def test_sync_prunes_stale_and_seeds_lockfile(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()

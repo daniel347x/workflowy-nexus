@@ -17,6 +17,15 @@ It writes a commit+tree-pinned `tests/.last_run.json` receipt after every run
 (red or green). `--verify` checks that receipt against HEAD + the working tree
 in about a second, so a green suite is verified by receipt, never by rerun.
 
+`--verify` REFUSES a receipt written from a dirty tree (`dirty: true`) unless
+`--allow-dirty` is given: a PASS therefore means exactly one thing — the
+committed tree at HEAD is green. A dirty receipt is a mid-work artifact ("these
+uncommitted bytes are green") and is never a claim about a commit; `--allow-dirty`
+asks that narrower question explicitly. Because `tree_hash` is a real git tree
+object (temporary index + `git write-tree`), committing the same bytes leaves it
+unchanged: `git rev-parse <commit>^{tree}` == the receipt's `tree_hash` is the
+bridge from a receipt to a commit.
+
 The receipt is signed with a SHA-256 over its own contents, so hand-editing the
 counts to look green is detected even though the receipt is gitignored.
 
@@ -161,8 +170,16 @@ def load_receipt(repo: Path) -> dict | None:
 # ---------------------------------------------------------------------------
 # --verify
 # ---------------------------------------------------------------------------
-def verify(repo: Path, required_tier: str = "full") -> tuple[bool, str]:
-    """Check the receipt against HEAD + the working tree. Ten seconds, no rerun."""
+def verify(
+    repo: Path, required_tier: str = "full", allow_dirty: bool = False
+) -> tuple[bool, str]:
+    """Check the receipt against HEAD + the working tree. About a second, no rerun.
+
+    A PASS means the receipt covers exactly the bytes in front of you AND (by
+    default) those bytes are the committed tree at HEAD. A receipt written from
+    a dirty tree is refused unless ``allow_dirty`` is set — it attests uncommitted
+    bytes, never a commit.
+    """
     receipt = load_receipt(repo)
     if receipt is None:
         return False, "no receipt at tests/.last_run.json (run scripts/run_tests.py first)"
@@ -185,6 +202,13 @@ def verify(repo: Path, required_tier: str = "full") -> tuple[bool, str]:
             f"tree mismatch — receipt {receipt.get('tree_hash')}, now {now_tree} "
             "(a tracked/untracked-unignored file changed since the run)"
         )
+    if receipt.get("dirty") and not allow_dirty:
+        return False, (
+            f"dirty receipt — the run at {str(now_commit)[:8]} tested an UNCOMMITTED tree "
+            f"(tree {str(receipt.get('tree_hash'))[:8]} != HEAD^{{tree}}); this is not a claim "
+            "about the commit. Commit and rerun, or pass --allow-dirty to ask only "
+            "whether these uncommitted bytes are green"
+        )
     if receipt.get("tier") != required_tier:
         return False, (
             f"tier mismatch — receipt {receipt.get('tier')!r}, required {required_tier!r}"
@@ -195,8 +219,10 @@ def verify(repo: Path, required_tier: str = "full") -> tuple[bool, str]:
         )
     if receipt.get("pytest_exit") != 0:
         return False, f"pytest_exit={receipt.get('pytest_exit')}"
+    state = "DIRTY tree (uncommitted bytes; not a claim about the commit)" if receipt.get("dirty") else "clean tree"
     return True, (
         f"green {receipt.get('env')} run at {str(now_commit)[:8]} "
+        f"tree {str(now_tree)[:8]} | {state} "
         f"(tier {receipt.get('tier')}, "
         f"{receipt.get('passed')} passed / {receipt.get('skipped')} skipped)"
     )
@@ -481,7 +507,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--verify", action="store_true",
-        help="check tests/.last_run.json against HEAD + the working tree; no rerun",
+        help=(
+            "check tests/.last_run.json against HEAD + the working tree; no rerun. "
+            "PASS means the COMMITTED tree at HEAD is green; a receipt from a dirty "
+            "tree is refused unless --allow-dirty is given"
+        ),
+    )
+    parser.add_argument(
+        "--allow-dirty", action="store_true",
+        help=(
+            "with --verify: accept a receipt written from an uncommitted tree — asks only "
+            "'are these exact bytes green?', never 'is the commit green?'"
+        ),
     )
     return parser
 
@@ -494,7 +531,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.files:
             print("FAIL: --verify does not take --files")
             return 1
-        ok, reason = verify(repo, required_tier=args.tier)
+        ok, reason = verify(
+            repo, required_tier=args.tier, allow_dirty=args.allow_dirty
+        )
         print(("PASS: " if ok else "FAIL: ") + reason)
         return 0 if ok else 1
 
