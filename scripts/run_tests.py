@@ -20,6 +20,13 @@ in about a second, so a green suite is verified by receipt, never by rerun.
 The receipt is signed with a SHA-256 over its own contents, so hand-editing the
 counts to look green is detected even though the receipt is gitignored.
 
+The ext4 clone mirrors the repo by construction: its file list comes from
+`git ls-files -co --exclude-standard` — the same set the receipt's `tree_hash`
+covers — and a prune removes anything the repo no longer has, so the clone
+cannot drift from the hashed tree. The clone is flock-guarded (`<clone>/.lock`)
+so two concurrent runs never share it, and a clone path that is the repo itself
+or is not under `~/.cache` is refused (exit 2) rather than trusting `--delete`.
+
 Stdlib only; runnable by both the Windows and WSL venvs.
 """
 
@@ -32,12 +39,18 @@ import os
 import platform
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+try:
+    import fcntl  # POSIX only; the ext4 clone path exists only on WSL
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
 
 SCHEMA = 1
 RECEIPT_REL = Path("tests") / ".last_run.json"
@@ -50,14 +63,12 @@ BASE_PYTEST_ARGS = ["-p", "no:cacheprovider", "-q"]
 TIMING_MARKER = "timing"
 # Fields excluded from the receipt's own integrity digest.
 _DIGEST_EXCLUDED = ("receipt_sha256",)
-RSYNC_EXCLUDES = [
-    ".git",
-    ".venv",
-    ".venv-wsl",
-    "tests/.last_run.json",
-    ".pytest_cache",
-    "__pycache__",
-]
+# Clone-local infrastructure that is never repository content and is preserved
+# across the sync/prune: the ext4 clone's own venv, git's dir (if a clone ever
+# has one), and the run lock. `uv.lock` is re-seeded from the repo after each
+# sync instead (it is gitignored, so outside the git file set).
+CLONE_LOCAL_DIRS = {".venv", ".git"}
+CLONE_LOCAL_FILES = {".lock"}
 
 
 # ---------------------------------------------------------------------------
@@ -208,17 +219,141 @@ def detect_host(repo: Path) -> str:
     return "other"
 
 
+class ClonePathError(Exception):
+    """A clone path that would make the sync/prune unsafe."""
+
+
 def clone_dir_for(repo: Path) -> Path:
     return Path.home() / ".cache" / "wnmt-tests" / repo.name
 
 
+def resolve_clone_dir(repo: Path, requested: str | None = None) -> Path:
+    """Resolve and validate the ext4 clone path.
+
+    The prune is safe by check, not by luck: refuse the repository itself (or a
+    path inside/around it), and refuse anything that is not under `~/.cache`.
+    """
+    raw = Path(requested).expanduser() if requested else clone_dir_for(repo)
+    try:
+        resolved = raw.resolve()
+        repo_resolved = repo.resolve()
+        cache_resolved = (Path.home() / ".cache").resolve()
+    except OSError as exc:  # pragma: no cover - environmental
+        raise ClonePathError(f"cannot resolve clone path {raw}: {exc}") from exc
+    if (
+        resolved == repo_resolved
+        or repo_resolved in resolved.parents
+        or resolved in repo_resolved.parents
+    ):
+        raise ClonePathError(
+            f"clone path {resolved} is the repository itself ({repo_resolved})"
+        )
+    if resolved != cache_resolved and cache_resolved not in resolved.parents:
+        raise ClonePathError(
+            f"clone path {resolved} is not under {cache_resolved}"
+        )
+    return resolved
+
+
+def git_file_list(repo: Path) -> list[str]:
+    """The content set the clone must mirror: tracked + untracked-not-ignored.
+
+    This is exactly the set `compute_tree_hash` is computed over, so syncing it
+    makes the clone equal the hashed tree by construction — the audit's
+    "clone != tree" check becomes impossible rather than merely unobserved.
+    """
+    out = subprocess.run(
+        ["git", "ls-files", "-co", "--exclude-standard", "-z"],
+        cwd=str(repo), capture_output=True, check=True,
+    )
+    text = out.stdout.decode("utf-8", "surrogateescape")
+    return [name for name in text.split("\0") if name]
+
+
 def sync_to_clone(repo: Path, clone: Path) -> None:
+    """Make the ext4 clone's content identical to the git file set.
+
+    `--files-from` sends exactly the listed files, so a gitignored extra cannot
+    be dragged in. Naming individual files means rsync's own `--delete` cannot
+    remove files the repo has since renamed or deleted, so `prune_clone` closes
+    that gap explicitly. `uv.lock` (gitignored, outside the set) is re-seeded
+    afterwards so the clone venv resolves reproducibly.
+    """
     clone.parent.mkdir(parents=True, exist_ok=True)
-    cmd = ["rsync", "-a", "--delete"]
-    for pat in RSYNC_EXCLUDES:
-        cmd += ["--exclude", pat]
-    cmd += [str(repo) + "/", str(clone) + "/"]
-    subprocess.run(cmd, check=True)
+    files = git_file_list(repo)
+    cmd = [
+        "rsync", "-a", "--from0", "--files-from=-",
+        str(repo) + "/", str(clone) + "/",
+    ]
+    subprocess.run(
+        cmd, input="\0".join(files) + "\0", cwd=str(repo), text=True, check=True,
+    )
+    prune_clone(clone, files)
+    seed_lockfile(repo, clone)
+
+
+def prune_clone(clone: Path, keep: list[str]) -> None:
+    """Delete clone files that are not in the git file set.
+
+    `--files-from` names individual files, and rsync only deletes extraneous
+    entries from directories it was asked to synchronize wholesale — so its
+    `--delete` is a no-op here. This walk is the difference between "the clone
+    was correct once" and "the clone is correct by construction".
+    """
+    keep_set = set(keep)
+    for dirpath, dirnames, filenames in os.walk(clone, topdown=True):
+        rel = Path(dirpath).relative_to(clone)
+        if rel == Path("."):
+            dirnames[:] = [d for d in dirnames if d not in CLONE_LOCAL_DIRS]
+        for name in filenames:
+            if rel == Path(".") and name in CLONE_LOCAL_FILES:
+                continue
+            relname = name if rel == Path(".") else (rel / name).as_posix()
+            if relname not in keep_set:
+                (Path(dirpath) / name).unlink()
+    for dirpath, _dirnames, _filenames in os.walk(clone, topdown=False):
+        rel = Path(dirpath).relative_to(clone)
+        if rel == Path(".") or rel.parts[0] in CLONE_LOCAL_DIRS:
+            continue
+        try:
+            os.rmdir(dirpath)  # only succeeds once the prune has emptied it
+        except OSError:
+            pass
+
+
+def seed_lockfile(repo: Path, clone: Path) -> None:
+    """Copy the repo's `uv.lock` beside the clone venv.
+
+    The lockfile is gitignored, so it is not in the git file set; without it
+    `uv sync` re-resolves and can install different dependency versions than the
+    repo pins. Seeding it keeps the clone's environment reproducible.
+    """
+    src = repo / "uv.lock"
+    if src.is_file():
+        shutil.copy2(src, clone / "uv.lock")
+
+
+def acquire_clone_lock(clone: Path):
+    """Take an exclusive flock on `<clone>/.lock` for the whole run.
+
+    A second concurrent caller blocks here and says so on stderr, so two runs
+    on the same repository can never share one clone mid-run. No-op on Windows
+    (there is no clone there) and wherever `fcntl` is unavailable.
+    """
+    if fcntl is None:  # pragma: no cover - Windows
+        return None
+    clone.mkdir(parents=True, exist_ok=True)
+    lock_path = clone / ".lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print(
+            f"==> another run_tests.py holds {lock_path}; waiting for it …",
+            file=sys.stderr, flush=True,
+        )
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
 
 
 def ensure_clone_venv(clone: Path) -> Path:
@@ -339,7 +474,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--clone-dir", default=None, metavar="DIR",
-        help="ext4 clone location (default ~/.cache/wnmt-tests/<repo-dir-name>)",
+        help=(
+            "ext4 clone location (default ~/.cache/wnmt-tests/<repo-dir-name>); "
+            "refused unless it is under ~/.cache and is not the repo"
+        ),
     )
     parser.add_argument(
         "--verify", action="store_true",
@@ -374,8 +512,15 @@ def main(argv: list[str] | None = None) -> int:
         env_name = {"windows": "windows", "wsl": "wsl-drvfs"}.get(
             host, platform.system().lower()
         )
+        lock_fd = None
     else:
-        clone = Path(args.clone_dir).expanduser() if args.clone_dir else clone_dir_for(repo)
+        try:
+            clone = resolve_clone_dir(repo, args.clone_dir)
+        except ClonePathError as exc:
+            print(f"refusing to run: {exc}", file=sys.stderr)
+            return 2
+        # Held for the whole run (the fd stays referenced until main returns).
+        lock_fd = acquire_clone_lock(clone)
         sync_to_clone(repo, clone)
         interpreter = ensure_clone_venv(clone)
         target = clone
@@ -460,6 +605,8 @@ def main(argv: list[str] | None = None) -> int:
         f"{counts['failed']} failed, {counts['errors']} errors, "
         f"{counts['skipped']} skipped · exit {pytest_exit} · {duration_s}s"
     )
+    if lock_fd is not None:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
     return 0 if pytest_exit == 0 else 1
 
 

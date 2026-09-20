@@ -7,9 +7,13 @@ receipt signing, and the ``--verify`` guards) is exercised directly.
 
 from __future__ import annotations
 
+import errno
 import importlib.util
 import json
+import os
 import subprocess
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -192,3 +196,132 @@ def test_parse_counts_handles_errors_and_xfail() -> None:
     assert counts["errors"] == 2
     assert counts["xfailed"] == 5
     assert counts["passed"] == 10
+
+
+# --- clone file list: clone == hashed tree by construction ------------------
+def test_sync_prunes_stale_and_seeds_lockfile(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    (repo / "a.txt").write_text("a\n", encoding="utf-8")
+    (repo / ".gitignore").write_text("uv.lock\n", encoding="utf-8")
+    (repo / "uv.lock").write_text("LOCK\n", encoding="utf-8")
+    (repo / "sub").mkdir()
+    (repo / "sub" / "b.py").write_text("b = 1\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "init")
+
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    (clone / ".venv").mkdir()  # clone-local infra, must survive
+    (clone / ".venv" / "python").write_text("py", encoding="utf-8")
+    (clone / "stale.txt").write_text("stale", encoding="utf-8")
+    (clone / "sub").mkdir()
+    (clone / "sub" / "stale.py").write_text("stale", encoding="utf-8")
+
+    rt.sync_to_clone(repo, clone)
+    assert (clone / "a.txt").is_file()
+    assert (clone / "sub" / "b.py").is_file()
+    assert (clone / "uv.lock").read_text(encoding="utf-8") == "LOCK\n"  # seeded
+    assert (clone / ".venv" / "python").is_file()  # infra preserved
+    assert not (clone / "stale.txt").exists()  # extraneous pruned
+    assert not (clone / "sub" / "stale.py").exists()
+
+    # A file removed in the repo disappears from the clone on the next sync.
+    (repo / "a.txt").unlink()
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "rm")
+    rt.sync_to_clone(repo, clone)
+    assert not (clone / "a.txt").exists()
+    assert (clone / ".venv" / "python").is_file()
+
+
+# --- A3: clone-path guard ---------------------------------------------------
+def test_clone_guard_accepts_a_cache_path(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    target = (Path.home() / ".cache" / "wnmt-tests" / "wnmt-guard-test").resolve()
+    assert rt.resolve_clone_dir(repo, str(target)) == target
+    default = rt.resolve_clone_dir(repo, None)
+    assert default == (Path.home() / ".cache" / "wnmt-tests" / "repo").resolve()
+
+
+def test_clone_guard_refuses_the_repo_itself(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    with pytest.raises(rt.ClonePathError):
+        rt.resolve_clone_dir(repo, str(repo))
+
+
+def test_clone_guard_refuses_a_path_outside_the_cache(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    with pytest.raises(rt.ClonePathError):
+        rt.resolve_clone_dir(repo, str(tmp_path / "elsewhere"))
+
+
+def test_main_refuses_bad_clone_path_with_exit_2(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    if rt.detect_host(rt.repo_root()) != "wsl":
+        pytest.skip("the ext4 clone path is only used on WSL")
+    fake_repo = tmp_path / "repo"
+    fake_repo.mkdir()
+    # Isolate from the real repo's git state (there may be no checkout to
+    # hash, e.g. when this test itself runs inside the ext4 clone).
+    monkeypatch.setattr(rt, "repo_root", lambda: fake_repo)
+    monkeypatch.setattr(rt, "compute_commit", lambda repo: "0" * 40)
+    monkeypatch.setattr(rt, "compute_tree_hash", lambda repo: "0" * 40)
+    monkeypatch.setattr(rt, "head_tree_hash", lambda repo: "0" * 40)
+    assert rt.main(["--clone-dir", str(fake_repo)]) == 2
+    assert "refus" in capsys.readouterr().err.lower()
+    assert rt.main(["--clone-dir", str(tmp_path / "elsewhere")]) == 2
+    assert "refus" in capsys.readouterr().err.lower()
+
+
+# --- A2: flock on the clone -------------------------------------------------
+def test_clone_lock_is_exclusive(tmp_path: Path) -> None:
+    if rt.fcntl is None:
+        pytest.skip("fcntl unavailable on this platform")
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    first = rt.acquire_clone_lock(clone)
+    assert (clone / ".lock").is_file()
+    second = os.open(str(clone / ".lock"), os.O_CREAT | os.O_RDWR)
+    try:
+        with pytest.raises(OSError) as exc:
+            rt.fcntl.flock(second, rt.fcntl.LOCK_EX | rt.fcntl.LOCK_NB)
+        assert exc.value.errno in (errno.EAGAIN, errno.EACCES)
+    finally:
+        os.close(second)
+        rt.fcntl.flock(first, rt.fcntl.LOCK_UN)
+        os.close(first)
+
+
+def test_clone_lock_second_caller_waits_then_proceeds(tmp_path: Path, capsys) -> None:
+    if rt.fcntl is None:
+        pytest.skip("fcntl unavailable on this platform")
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    first = rt.acquire_clone_lock(clone)
+    acquired: dict[str, int] = {}
+
+    def second() -> None:
+        acquired["fd"] = rt.acquire_clone_lock(clone)
+
+    worker = threading.Thread(target=second)
+    worker.start()
+    try:
+        time.sleep(0.3)
+        assert worker.is_alive(), "the second caller must block while held"
+        rt.fcntl.flock(first, rt.fcntl.LOCK_UN)
+        os.close(first)
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+        assert "waiting" in capsys.readouterr().err
+    finally:
+        if "fd" in acquired:
+            rt.fcntl.flock(acquired["fd"], rt.fcntl.LOCK_UN)
+            os.close(acquired["fd"])
