@@ -20,3 +20,7 @@ cartographer_jobs
 .bash_history
 .venv
 .pytest_cache
+katex
+.ruff_cache
+.venv-wsl
+uv.lock

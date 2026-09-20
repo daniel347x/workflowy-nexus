@@ -799,7 +799,7 @@ def prune_tree_since(
 #   id=since-policy@compute-curated-high-water-mark,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=GLIMPSE `since="curated"` FORM-B PIVOT (the self-maintaining curation cursor). Walks the /nodes-export cache subtree under root_uuid, finds every CURATED node (curated_predicate(name, note) True -- the caller injects f8_slice_policy.node_is_curated_for_prefixes, deliberately looser than slice MEMBERSHIP: --deprecated/--suppress variants still count, because deprecating/suppressing a tag is itself a curation act), computes each curated node's branch-date via the SHARED branch_timestamp_key over its root->leaf cache path, and returns the MAX (ascending; MIN descending) = the high-water mark. Returns None when NOTHING under root is curated (whole subtree is the uncurated tail). curated_predicate is passed IN (not imported) so this module needs no f8_slice_policy dependency -> zero import-cycle risk. server._compute_curated_high_water_mark delegates here.
+#   comment=GLIMPSE `since="curated"` FORM-B PIVOT (the self-maintaining curation cursor). Walks the /nodes-export cache subtree under root_uuid, finds every CURATED node (curated_predicate(name, note) True -- the caller injects f8_slice_policy.node_is_curated_for_prefixes, deliberately looser than slice MEMBERSHIP on the triage axis: --deprecated variants still count, because deprecating a tag is itself a curation act; the --suppress/--expand PRESENTATION variants do NOT count and never move the mark -- Session-019 curated-cursor fix), computes each curated node's branch-date via the SHARED branch_timestamp_key over its root->leaf cache path, and returns the MAX (ascending; MIN descending) = the high-water mark. Returns None when NOTHING under root is curated (whole subtree is the uncurated tail). curated_predicate is passed IN (not imported) so this module needs no f8_slice_policy dependency -> zero import-cycle risk; the walk itself is postfix-agnostic -- the curation semantics live entirely in the injected predicate. server._compute_curated_high_water_mark delegates here.
 # ]
 def compute_curated_high_water_mark(
     *,
@@ -821,9 +821,13 @@ def compute_curated_high_water_mark(
     ``f8_slice_policy.node_is_curated_for_prefixes`` bound to the active slice
     prefixes) so this pure module needs no ``f8_slice_policy`` import — which is
     what keeps it free of any import cycle. The curation predicate is
-    deliberately LOOSER than slice membership: ``--deprecated`` / ``--suppress``
-    variants still count as curated, because deprecating/suppressing a tag is
-    itself a curation act the user must not re-encounter.
+    deliberately LOOSER than slice membership on the triage axis:
+    ``--deprecated`` variants still count as curated, because deprecating a
+    tag is itself a curation act the user must not re-encounter. The
+    ``--suppress`` / ``--expand`` PRESENTATION variants do NOT count and
+    never move the mark (Session-019 curated-cursor fix). The walk itself is
+    postfix-agnostic -- that semantics lives entirely in the injected
+    predicate.
 
     For each curated node we compute its branch-date with the SAME rule the
     sort/prune use (:func:`branch_timestamp_key` over its root->leaf cache path)
