@@ -23,4 +23,3 @@ cartographer_jobs
 katex
 .ruff_cache
 .venv-wsl
-uv.lock

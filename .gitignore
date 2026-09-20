@@ -13,3 +13,9 @@ __pycache__/
 *.stage2-backup-*
 *.stage2-corrupted-*
 
+uv.lock
+.venv/
+.venv-wsl/
+.pytest_cache
+.ruff_cache
+__pycache__
