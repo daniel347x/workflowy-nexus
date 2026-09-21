@@ -707,6 +707,62 @@ def _normalize_params(params: Any) -> dict[str, Any]:
     )
 
 
+# Tolerated key slips -- deliberately undocumented, like the JSON-string grace
+# above.  A model that means one of the note-keyed parameters is one keystroke
+# from typing ``node_*`` instead (``node_edits`` for ``note_edits`` was hit four
+# times in one conversation), and the resulting ``forbidden_parameter`` -- clear
+# as it is -- still costs a whole turn.  So the slip is absorbed here, at the
+# one params-normalization seam, and advertised nowhere: not in any schema,
+# describe output, skill page or tool reference.  It is a grace, not an
+# interface; do not add a second table or a second call site, and do not
+# document it.  The rules, in order: (1) a slip is honoured only when the
+# mistaken spelling is NOT itself a legitimate key of that verb (property or
+# legacy alias) AND the intended spelling IS -- ``nodes`` (the ETCH payload on
+# point.capture / node.etch) is a real key and is never touched, and a slip
+# aimed at a verb without the intended key falls through to the ordinary
+# forbidden_parameter; (2) the correct spelling always wins -- both present
+# with equal values drops the slip silently, both present with different
+# values is a loud error, never a coin toss.
+_TOLERATED_KEY_SLIPS: Mapping[str, str] = _deep_freeze(
+    {
+        "node_edits": "note_edits",
+        "node_file": "note_file",
+        "node_search": "note_search",
+        "node_replace": "note_replace",
+        "node": "note",
+    }
+)
+
+
+def _apply_tolerated_key_slips(
+    spec: OperationSpec, params: dict[str, Any]
+) -> dict[str, Any]:
+    """Map a tolerated misspelling onto its intended key (see the table above)."""
+
+    if not any(slip in params for slip in _TOLERATED_KEY_SLIPS):
+        return params
+    properties = spec.params_schema.get("properties") or {}
+    normalized = dict(params)
+    for slip, intended in _TOLERATED_KEY_SLIPS.items():
+        if slip not in normalized:
+            continue
+        if slip in properties or slip in spec.param_aliases:
+            continue  # a legitimate key of this verb -- never shadow it
+        if intended not in properties:
+            continue  # nothing to map onto; ordinary validation reports it
+        if intended in normalized:
+            if normalized[intended] == normalized[slip]:
+                normalized.pop(slip)
+                continue
+            raise OperationValidationError(
+                "forbidden_parameter",
+                f"parameters {slip!r} and {intended!r} are both present with "
+                f"different values; pass only {intended!r}",
+            )
+        normalized[intended] = normalized.pop(slip)
+    return normalized
+
+
 def _apply_param_aliases(
     spec: OperationSpec, params: dict[str, Any]
 ) -> dict[str, Any]:
@@ -876,6 +932,7 @@ async def _dispatch_operation_core(
 
     try:
         normalized_params = _apply_param_aliases(spec, normalized_params)
+        normalized_params = _apply_tolerated_key_slips(spec, normalized_params)
         validate_params(spec, normalized_params)
     except OperationValidationError as exc:
         return make_error(
