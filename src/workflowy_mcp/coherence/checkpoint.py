@@ -191,8 +191,9 @@ async def _acquire_checkpoint_claim(
 ) -> tuple[str, RefreshPublicationClaim | None]:
     """Checkpoint publication-claim acquisition.
 
-    Same fixed artifact, schema, PID+create-time identity, dead-owner
-    recovery, and exact-token discipline as the S02 full-refresh claim.
+    Same fixed artifact, schema, clock-independent owner-incarnation
+    identity (start ticks + boot id, U01), dead-owner recovery, and
+    exact-token discipline as the S02 full-refresh claim.
     Decision vocabulary:
 
     - ``owner``   — this caller minted the active checkpoint claim;
@@ -211,14 +212,16 @@ async def _acquire_checkpoint_claim(
             assert manifest is not None
             claim = read_refresh_claim(paths)
             if claim is None or claim.is_terminal:
-                owner_pid, owner_create = _owner_identity()
+                owner_identity = _owner_identity()
                 now = utc_now()
                 new_claim = RefreshPublicationClaim(
                     schema_version=1,
                     account_scope_id=manifest.account_scope_id,
                     claim_id=new_claim_id(),
-                    owner_pid=owner_pid,
-                    owner_pid_create_time=owner_create,
+                    owner_pid=owner_identity.pid,
+                    owner_pid_create_time=float(owner_identity.create_time),
+                    owner_start_ticks=owner_identity.start_ticks,
+                    owner_boot_id=owner_identity.boot_id,
                     refresh_kind="checkpoint",
                     status="claimed",
                     cut_token=None,
@@ -234,8 +237,8 @@ async def _acquire_checkpoint_claim(
                 )
                 write_refresh_claim(paths, new_claim, fs_ops=fs_ops)
                 return ("owner", new_claim)
-            liveness = gov.classify_pid_liveness(
-                claim.owner_pid, claim.owner_pid_create_time
+            liveness = gov.classify_owner_liveness(
+                gov.StoredOwnerIdentity.from_refresh_claim(claim)
             )
             if liveness == "dead":
                 _recover_dead_owner_locked(paths, claim, manifest, fs_ops=fs_ops)

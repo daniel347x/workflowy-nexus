@@ -227,7 +227,7 @@ def test_dead_sent_lease_sweeper_flags_covering_refresh_clears_exact_token(tmp_p
         # sweep that cannot classify the dead owner — no phase-aware
         # recovery, NO barrier_required persistence (the pre-S05 shape).
         # The flag assertion below then fails (no plan is produced).
-        gov.classify_pid_liveness = lambda pid, create_time: "live"
+        gov.classify_owner_liveness = lambda stored: "alive"
     plan = _sweep_flags(env, lease_id)
 
     refresh = launch_actor(_REFRESH_COVERING, str(tmp_path), str(REPO))

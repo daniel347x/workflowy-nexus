@@ -611,8 +611,10 @@ class MutationLeaseSet:
     """The ONE atomic lease-set artifact for one transaction (§6.2, schema v1).
 
     No TTL, expires-at, heartbeat, cooldown, or dedupe key exists (invariant
-    19): PID + creation-time identity and the exact phase — never age —
-    control recovery.
+    19): clock-independent owner-incarnation identity (start ticks + boot id,
+    U01) and the exact phase — never age — control recovery.  The legacy
+    ``owner_pid_create_time`` epoch float is write-only provenance, never
+    consulted as authority.
     """
 
     schema_version: int
@@ -641,6 +643,11 @@ class MutationLeaseSet:
     # consults is then gone, but this artifact-carried evidence survives.
     covered_by_epoch_id: str | None = None
     covered_at: str | None = None
+    # U01: ADDITIVE-OPTIONAL clock-independent owner identity (both None on
+    # pre-upgrade artifacts — such LEGACY artifacts fail closed: never reaped
+    # while their pid exists, epoch never consulted).
+    owner_start_ticks: int | None = None
+    owner_boot_id: str | None = None
 
     _KEYS = (
         "schema_version",
@@ -661,6 +668,8 @@ class MutationLeaseSet:
         "updated_at",
         "covered_by_epoch_id",
         "covered_at",
+        "owner_start_ticks",
+        "owner_boot_id",
     )
 
     def __post_init__(self) -> None:
@@ -747,6 +756,22 @@ class MutationLeaseSet:
                     "mutation lease: covered_by_epoch_id requires covered_at"
                 )
             _validate_lease_timestamp(self.covered_at, "covered_at")
+        # U01: additive-optional stable identity — int >= 0 or None; non-empty
+        # str or None.
+        if self.owner_start_ticks is not None and (
+            isinstance(self.owner_start_ticks, bool)
+            or not isinstance(self.owner_start_ticks, int)
+            or self.owner_start_ticks < 0
+        ):
+            raise MutationLeaseUnclassifiableError(
+                "mutation lease: owner_start_ticks must be a non-negative integer or null"
+            )
+        if self.owner_boot_id is not None and (
+            not isinstance(self.owner_boot_id, str) or not self.owner_boot_id
+        ):
+            raise MutationLeaseUnclassifiableError(
+                "mutation lease: owner_boot_id must be a nonempty string or null"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -768,6 +793,8 @@ class MutationLeaseSet:
             "updated_at": self.updated_at,
             "covered_by_epoch_id": self.covered_by_epoch_id,
             "covered_at": self.covered_at,
+            "owner_start_ticks": self.owner_start_ticks,
+            "owner_boot_id": self.owner_boot_id,
         }
 
     @classmethod
@@ -812,6 +839,10 @@ class MutationLeaseSet:
             # field existed read as uncovered (None).
             covered_by_epoch_id=payload.get("covered_by_epoch_id"),
             covered_at=payload.get("covered_at"),
+            # U01: additive-optional — pre-upgrade artifacts read as legacy
+            # (None) and fail closed at classification.
+            owner_start_ticks=payload.get("owner_start_ticks"),
+            owner_boot_id=payload.get("owner_boot_id"),
         )
 
     def with_updates(self, *, now: str | None = None, **changes: Any) -> MutationLeaseSet:
@@ -954,24 +985,30 @@ def build_mutation_lease_set(
     lease_id: str | None = None,
     owner_pid: int | None = None,
     owner_pid_create_time: float | None = None,
+    owner_start_ticks: int | None = None,
+    owner_boot_id: str | None = None,
     owner_kind: str = "process",
     hold_mode: str = "short",
     now_epoch: float | None = None,
 ) -> MutationLeaseSet:
     """Construct one validated lease set at phase ``acquired`` (no I/O)."""
 
-    if owner_pid is None or owner_pid_create_time is None:
-        pid, created = current_process_identity()
-        owner_pid = pid if owner_pid is None else owner_pid
-        owner_pid_create_time = created if owner_pid_create_time is None else owner_pid_create_time
+    identity = gov._caller_identity_or_defaults(
+        pid=owner_pid,
+        pid_create_time=owner_pid_create_time,
+        pid_start_ticks=owner_start_ticks,
+        pid_boot_id=owner_boot_id,
+    )
     stamp = gov.utc_now_iso(now_epoch)
     return MutationLeaseSet(
         schema_version=MUTATION_LEASE_SCHEMA_VERSION,
         lease_id=lease_id or uuid4().hex,
         transaction_id=transaction_id or uuid4().hex,
         account_scope_id=str(account_scope_id),
-        owner_pid=int(owner_pid),
-        owner_pid_create_time=float(owner_pid_create_time),
+        owner_pid=identity.pid,
+        owner_pid_create_time=float(identity.create_time),
+        owner_start_ticks=identity.start_ticks,
+        owner_boot_id=identity.boot_id,
         owner_kind=str(owner_kind),
         operation_kind=str(operation_kind),
         hold_mode=str(hold_mode),
@@ -1135,7 +1172,7 @@ def scan_mutation_leases_locked(
     jobs_root: str | os.PathLike[str] | None = None,
     *,
     now_epoch: float | None = None,
-    liveness_classifier: Callable[[Any, Any], str] | None = None,
+    liveness_classifier: Callable[[gov.StoredOwnerIdentity], str] | None = None,
     diagnostic: Callable[[str], Any] | None = None,
     atomic_writer: Callable[[str | os.PathLike[str], Mapping[str, Any]], Any] = atomic_write_json,
     unlink_fn: Callable[[Path], Any] | None = None,
@@ -1151,7 +1188,7 @@ def scan_mutation_leases_locked(
     """
 
     paths = governance_paths(jobs_root)
-    classify = liveness_classifier or (lambda pid, created: gov.classify_pid_liveness(pid, created))
+    classify = liveness_classifier or gov.classify_owner_liveness
     remover = unlink_fn or (lambda path: path.unlink())
     outcome = MutationSweepOutcome([], [], [], [], [])
     if not paths.mutation_leases_dir.exists():
@@ -1170,7 +1207,7 @@ def scan_mutation_leases_locked(
             outcome.unclassifiable_artifacts.append(str(artifact_path))
             _emit(f"Unclassifiable mutation lease preserved at '{artifact_path}': {exc}")
             continue
-        state = classify(lease.owner_pid, lease.owner_pid_create_time)
+        state = classify(gov.StoredOwnerIdentity.from_lease(lease))
         if state != "dead":
             # Alive or UNKNOWN ownership is LIVE (invariant 18); a flagged
             # live/unknown lease still hard-stops via the flag inspector but
@@ -2128,7 +2165,7 @@ def _verify_owner_token(
     handle: MutationLeaseHandle,
     lease: MutationLeaseSet,
     *,
-    pid_identity: tuple[int, float] | None = None,
+    pid_identity: gov.ProcessIdentity | None = None,
 ) -> None:
     if (
         lease.lease_id != handle.lease_id
@@ -2139,8 +2176,14 @@ def _verify_owner_token(
             f"mutation lease token mismatch at '{handle.artifact_path}'; "
             "the replacement artifact is preserved."
         )
-    pid, created = pid_identity or current_process_identity()
-    if lease.owner_pid != int(pid) or abs(float(lease.owner_pid_create_time) - float(created)) > gov.PID_CREATE_TIME_EPSILON_SECONDS:
+    # U01 C7 (R2 self-authority): the token triple is unchanged; then pid
+    # equal AND the lease's stable fields — when present — exactly equal the
+    # caller's (a legacy lease decides on pid equality alone; the epoch
+    # create-time is never consulted).
+    identity = pid_identity or current_process_identity()
+    if not gov._stored_identity_matches_current(
+        gov.StoredOwnerIdentity.from_lease(lease), identity
+    ):
         raise MutationLeasePhaseError(
             f"mutation lease at '{handle.artifact_path}' is owned by another "
             f"process (pid {lease.owner_pid}); this caller cannot advance it."

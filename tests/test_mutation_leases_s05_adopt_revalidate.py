@@ -100,7 +100,6 @@ async def test_unrelated_head_advance_retains_lease(tmp_path):
     assert "unrelated-node" in snapshot.nodes_by_id
 
 
-@pytest.mark.timing
 @async_test
 async def test_a1b_three_operation_topology_race_lock(tmp_path):
     """THE A1/A1b regression lock: hold child_set(P) under old ancestor A; a

@@ -314,7 +314,7 @@ def test_dead_at_acquired_clean_reap(tmp_path):
     lease_id = _kill_owner(tmp_path, "acquired", False)
     if os.environ.get("STAGE2_NEUTRALIZE_LIVENESS"):
         # SENSITIVITY-ONLY: every owner reads as live — nothing reaps.
-        gov.classify_pid_liveness = lambda pid, create_time: "live"
+        gov.classify_owner_liveness = lambda stored: "alive"
     sweep = gov.sweep_region_governance(env.jobs_root)
     assert lease_id in sweep.reaped_mutation_lease_ids
     assert sweep.mutation_recovery_plans == []

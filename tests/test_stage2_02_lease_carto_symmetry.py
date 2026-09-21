@@ -230,7 +230,7 @@ if os.environ.get("STAGE2_NEUTRALIZE_LIVENESS"):
     # pre-death predicate — every owner classified live forever.  The dead
     # lease is never reaped, so the waiter waits out its budget and refuses.
     from workflowy_mcp import carto_job_governance as gov
-    gov.classify_pid_liveness = lambda pid, create_time: "live"
+    gov.classify_owner_liveness = lambda stored: "alive"
 assert wait_for_file(root / "dead_planted", timeout=120)
 result = {"outcome": "waiting"}
 try:

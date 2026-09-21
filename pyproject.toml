@@ -195,18 +195,6 @@ include = [
 # for the package to install or run)
 # ---------------------------------------------------------------------------
 
-[tool.pytest.ini_options]
-# The `timing` marker quarantines wall-clock/timing-sensitive tests out of the
-# parallel (xdist) pass. scripts/run_tests.py runs the marked set as a serial
-# tail in the same run and the same receipt, so coverage is never dropped.
-# Registering the marker does not skip anything by itself — only tests
-# explicitly marked `timing` move to the serial tail.
-# Deliberately NO `-n` in addopts: a plain `pytest tests/test_x.py -k name`
-# must keep working exactly as before.
-markers = [
-    "timing: wall-clock/timing-sensitive test run serially (see scripts/run_tests.py)",
-]
-
 [tool.black]
 line-length = 100
 target-version = ["py310", "py311", "py312"]

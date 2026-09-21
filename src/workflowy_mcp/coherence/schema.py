@@ -1469,14 +1469,16 @@ class RefreshCutToken:
 #   id=coherence@refresh-claim-models,
 #   slice_labels=nexus--architecture,carto-governance,ra-workflowy-cache,core-v1-keep,mci-epoch-schema,
 #   kind=ast,
-#   comment=S02 refresh cut token + refresh-publication claim models: exact-token ownership, PID/create-time lifecycle authority, no cooldown, dead-owner recoverable via target-epoch identity; compat_patch never dedupes with a full refresh.,
+#   comment=S02 refresh cut token + refresh-publication claim models: exact-token ownership, clock-independent owner-incarnation identity (start ticks + boot id, U01) as lifecycle authority, no cooldown, dead-owner recoverable via target-epoch identity; compat_patch never dedupes with a full refresh.,
 # ]
 @dataclass(frozen=True)
 class RefreshPublicationClaim:
     """The account-scoped refresh-publication ownership artifact (S02 §5.3).
 
-    Exactly one epoch publication may be active per account.  PID +
-    creation-time identity is lifecycle authority; unknown liveness is
+    Exactly one epoch publication may be active per account.
+    Clock-independent owner-incarnation identity (start ticks + boot id,
+    U01) is lifecycle authority; the legacy ``owner_pid_create_time`` epoch
+    float is write-only provenance, never consulted.  Unknown liveness is
     treated as alive.  There is no cooldown and no dedupe by request
     reason: all full-refresh intents are equivalent when the active cut
     covers the requester's required generations.  Every phase/result write
@@ -1509,6 +1511,11 @@ class RefreshPublicationClaim:
     # claim kind — enforced in ``__post_init__``, so construction AND
     # deserialization fail closed on the illegal combination.
     basis_head_seq: int | None = None
+    # U01: ADDITIVE-OPTIONAL clock-independent owner identity (both None on
+    # pre-upgrade artifacts — LEGACY artifacts fail closed at classification:
+    # never reaped while their pid exists; the epoch field is never consulted).
+    owner_start_ticks: int | None = None
+    owner_boot_id: str | None = None
 
     _KEYS = (
         "schema_version",
@@ -1528,6 +1535,8 @@ class RefreshPublicationClaim:
         "result",
         "candidate_snapshot_path",
         "basis_head_seq",
+        "owner_start_ticks",
+        "owner_boot_id",
     )
 
     def __post_init__(self) -> None:
@@ -1614,6 +1623,22 @@ class RefreshPublicationClaim:
                 f"refresh claim: basis_head_seq is forbidden on a "
                 f"{self.refresh_kind!r} claim (checkpoint-only field)"
             )
+        # U01: additive-optional stable identity — int >= 0 or None; non-empty
+        # str or None.
+        if self.owner_start_ticks is not None and (
+            isinstance(self.owner_start_ticks, bool)
+            or not isinstance(self.owner_start_ticks, int)
+            or self.owner_start_ticks < 0
+        ):
+            raise CoherenceSchemaError(
+                "refresh claim: owner_start_ticks must be a non-negative integer or null"
+            )
+        if self.owner_boot_id is not None and (
+            not isinstance(self.owner_boot_id, str) or not self.owner_boot_id
+        ):
+            raise CoherenceSchemaError(
+                "refresh claim: owner_boot_id must be a nonempty string or null"
+            )
 
     @property
     def is_terminal(self) -> bool:
@@ -1638,6 +1663,8 @@ class RefreshPublicationClaim:
             "result": self.result,
             "candidate_snapshot_path": self.candidate_snapshot_path,
             "basis_head_seq": self.basis_head_seq,
+            "owner_start_ticks": self.owner_start_ticks,
+            "owner_boot_id": self.owner_boot_id,
         }
 
     @classmethod
@@ -1682,6 +1709,10 @@ class RefreshPublicationClaim:
                     payload, "candidate_snapshot_path", "refresh claim", path=path
                 ),
                 basis_head_seq=payload.get("basis_head_seq"),
+                # U01: additive-optional — pre-upgrade artifacts read as legacy
+                # (None) and fail closed at classification.
+                owner_start_ticks=payload.get("owner_start_ticks"),
+                owner_boot_id=payload.get("owner_boot_id"),
             )
         except CoherenceError as exc:
             raise _attach_context(exc, path=path, account=account) from exc

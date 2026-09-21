@@ -90,7 +90,7 @@ async def test_uncontended_acquire_release_p95(tmp_path):
 @async_test
 async def test_acquire_release_with_representative_artifacts(tmp_path):
     env = make_lease_env(tmp_path, ACCOUNT_A, nodes=_CACHE.values())
-    pid, created = live_identity()
+    identity = live_identity()
     # Representative existing CARTO/Q3 artifacts (claims, tombstones, Q3) —
     # rooted at "g" so the bench keys (file/f1) stay conflict-free.
     for index in range(4):
@@ -103,9 +103,11 @@ async def test_acquire_release_with_representative_artifacts(tmp_path):
             footprint=footprint,
             launcher="agent",
             parent_job_id=None,
-            launcher_pid=pid,
-            pid=pid,
-            pid_create_time=created,
+            launcher_pid=identity.pid,
+            pid=identity.pid,
+            pid_create_time=identity.create_time,
+            pid_start_ticks=identity.start_ticks,
+            pid_boot_id=identity.boot_id,
             handoff_state="running",
             spawn_started_at=None,
             execution_owner="launcher",
@@ -118,8 +120,10 @@ async def test_acquire_release_with_representative_artifacts(tmp_path):
                 lease_id=f"{index}" * 32,
                 account_scope_id=env.account,
                 footprint=footprint,
-                pid=pid,
-                pid_create_time=created,
+                pid=identity.pid,
+                pid_create_time=identity.create_time,
+                pid_start_ticks=identity.start_ticks,
+                pid_boot_id=identity.boot_id,
             ),
             env.jobs_root,
         )

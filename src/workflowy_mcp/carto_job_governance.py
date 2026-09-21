@@ -38,7 +38,7 @@ from .config import get_cartographer_jobs_dir, is_carto_job_terminal, merge_writ
 
 LOGGER = logging.getLogger(__name__)
 
-PID_CREATE_TIME_EPSILON_SECONDS = 0.001
+
 DEFAULT_MUTEX_WAIT_SECONDS = 10.0
 DEFAULT_MUTEX_POLL_SECONDS = 0.05
 DEFAULT_COOLDOWN_SECONDS = 60.0
@@ -1001,6 +1001,17 @@ def validate_claim(value: Mapping[str, Any]) -> dict[str, Any]:
         or not math.isfinite(float(claim["pid_create_time"]))
     ):
         raise ValueError("invalid pid_create_time")
+    # U01: additive-optional stable-identity fields, validated ONLY when present.
+    if claim.get("pid_start_ticks") is not None and (
+        not isinstance(claim["pid_start_ticks"], int)
+        or isinstance(claim["pid_start_ticks"], bool)
+        or claim["pid_start_ticks"] < 0
+    ):
+        raise ValueError("invalid pid_start_ticks")
+    if claim.get("pid_boot_id") is not None and (
+        not isinstance(claim["pid_boot_id"], str) or not claim["pid_boot_id"]
+    ):
+        raise ValueError("invalid pid_boot_id")
     if claim["handoff_state"] not in {"preparing", "spawning", "running"}:
         raise ValueError("invalid handoff_state")
     if claim["handoff_state"] == "spawning" and claim["spawn_started_at"] is None:
@@ -1052,6 +1063,17 @@ def validate_q3_lease(value: Mapping[str, Any]) -> dict[str, Any]:
         or not math.isfinite(float(lease["pid_create_time"]))
     ):
         raise ValueError("invalid lease pid_create_time")
+    # U01: additive-optional stable-identity fields, validated ONLY when present.
+    if lease.get("pid_start_ticks") is not None and (
+        not isinstance(lease["pid_start_ticks"], int)
+        or isinstance(lease["pid_start_ticks"], bool)
+        or lease["pid_start_ticks"] < 0
+    ):
+        raise ValueError("invalid lease pid_start_ticks")
+    if lease.get("pid_boot_id") is not None and (
+        not isinstance(lease["pid_boot_id"], str) or not lease["pid_boot_id"]
+    ):
+        raise ValueError("invalid lease pid_boot_id")
     _parse_time(lease["created_at"])
     return lease
 
@@ -1226,6 +1248,8 @@ def build_claim(
     execution_owner: Literal["launcher", "detached_worker"],
     claim_id: str | None = None,
     launched_at: str | None = None,
+    pid_start_ticks: int | None = None,
+    pid_boot_id: str | None = None,
 ) -> dict[str, Any]:
     claim = {
         "claim_id": claim_id or uuid4().hex,
@@ -1240,6 +1264,8 @@ def build_claim(
         "launcher_pid": launcher_pid,
         "pid": pid,
         "pid_create_time": float(pid_create_time),
+        "pid_start_ticks": pid_start_ticks,
+        "pid_boot_id": pid_boot_id,
         "handoff_state": handoff_state,
         "spawn_started_at": spawn_started_at,
         "execution_owner": execution_owner,
@@ -1364,6 +1390,8 @@ def build_q3_lease(
     pid: int,
     pid_create_time: float,
     created_at: str | None = None,
+    pid_start_ticks: int | None = None,
+    pid_boot_id: str | None = None,
 ) -> dict[str, Any]:
     return validate_q3_lease(
         {
@@ -1372,6 +1400,8 @@ def build_q3_lease(
             **validate_footprint(footprint),
             "pid": pid,
             "pid_create_time": float(pid_create_time),
+            "pid_start_ticks": pid_start_ticks,
+            "pid_boot_id": pid_boot_id,
             "created_at": created_at or utc_now_iso(),
         }
     )
@@ -1402,43 +1432,297 @@ def read_q3_lease(path: str | os.PathLike[str]) -> dict[str, Any]:
     return validate_q3_lease(_read_json(Path(path)))
 
 
-def current_process_identity() -> tuple[int, float]:
-    process = psutil.Process(os.getpid())
-    return process.pid, float(process.create_time())
+class ProcessIdentityError(RuntimeError):
+    """A process identity could not be read or was malformed (never fabricated)."""
+
+
+@dataclass(frozen=True)
+class ProcessIdentity:
+    """Clock-independent identity of one process incarnation (U01).
+
+    The AUTHORITY fields are ``start_ticks`` and ``boot_id``, derived ONLY
+    from clock-independent sources: Linux — ``/proc/<pid>/stat`` field 22
+    (unsigned clock ticks since boot) plus ``/proc/sys/kernel/random/boot_id``;
+    Windows — the kernel process creation time as an exact 100-nanosecond
+    integer (no boot token exists there).  ``create_time`` is the legacy
+    psutil epoch float, carried as write-only provenance and NEVER consulted
+    as authority anywhere (the retired 1 ms epoch-epsilon comparison was the
+    live-owner false-death defect repaired in U01).
+    """
+
+    pid: int
+    start_ticks: int | None
+    boot_id: str | None
+    create_time: float | None
+
+
+def _linux_process_identity(pid: int) -> ProcessIdentity:
+    try:
+        process = psutil.Process(pid)
+    except psutil.NoSuchProcess:
+        raise
+    except Exception as exc:  # noqa: BLE001 — fail closed, never fabricate
+        raise ProcessIdentityError(f"process {pid} identity unreadable: {exc}") from exc
+    try:
+        epoch_create_time = float(process.create_time())
+    except psutil.NoSuchProcess:
+        raise
+    except Exception as exc:  # noqa: BLE001 — provenance is required on artifacts
+        raise ProcessIdentityError(
+            f"process {pid} create-time provenance unreadable: {exc}"
+        ) from exc
+    try:
+        stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise psutil.NoSuchProcess(pid) from None
+    except OSError as exc:
+        raise ProcessIdentityError(f"process {pid} /proc stat unreadable: {exc}") from exc
+    # Field 22 (starttime, clock ticks since boot) follows the comm, which may
+    # itself contain spaces/parens: parse AFTER the LAST ')' — the remaining
+    # space-separated fields are fields 3.., so field 22 is index 19.
+    close = stat_text.rfind(")")
+    fields = stat_text[close + 1 :].split() if close >= 0 else []
+    if len(fields) < 20:
+        raise ProcessIdentityError(f"process {pid} /proc stat malformed")
+    try:
+        start_ticks = int(fields[19])
+    except ValueError as exc:
+        raise ProcessIdentityError(f"process {pid} start ticks malformed") from exc
+    try:
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise ProcessIdentityError(f"boot_id unreadable: {exc}") from exc
+    if not boot_id:
+        raise ProcessIdentityError("boot_id empty")
+    return ProcessIdentity(
+        pid=pid,
+        start_ticks=start_ticks,
+        boot_id=boot_id,
+        create_time=epoch_create_time,
+    )
+
+
+def _windows_process_identity(pid: int) -> ProcessIdentity:
+    try:
+        process = psutil.Process(pid)
+    except psutil.NoSuchProcess:
+        raise
+    except Exception as exc:  # noqa: BLE001 — fail closed, never fabricate
+        raise ProcessIdentityError(f"process {pid} identity unreadable: {exc}") from exc
+    try:
+        epoch_create_time = float(process.create_time())
+    except psutil.NoSuchProcess:
+        raise
+    except Exception as exc:  # noqa: BLE001 — provenance is required on artifacts
+        raise ProcessIdentityError(
+            f"process {pid} create-time provenance unreadable: {exc}"
+        ) from exc
+    return ProcessIdentity(
+        pid=pid,
+        # The kernel creation time is absolute and clock-independent: keep it
+        # as an exact 100-ns integer so comparison is integral, never float.
+        start_ticks=int(round(epoch_create_time * 10_000_000)),
+        boot_id=None,
+        create_time=epoch_create_time,
+    )
+
+
+def read_process_identity(pid: int) -> ProcessIdentity:
+    """Probe one process's clock-independent identity (fresh OS reads; NO caching).
+
+    Raises ``psutil.NoSuchProcess`` when the process is absent (reused, so
+    existing ``except psutil.NoSuchProcess`` handlers keep working) and
+    ``ProcessIdentityError`` when the identity is unreadable or malformed.
+    """
+
+    try:
+        parsed = int(pid)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ProcessIdentityError(f"malformed pid {pid!r}") from exc
+    if parsed <= 0:
+        raise ProcessIdentityError(f"malformed pid {parsed}")
+    if sys.platform.startswith("linux"):
+        return _linux_process_identity(parsed)
+    if sys.platform == "win32":
+        return _windows_process_identity(parsed)
+    raise ProcessIdentityError(f"unsupported platform {sys.platform!r}")
+
+
+def current_process_identity() -> ProcessIdentity:
+    """Stamp this process's clock-independent identity; raises instead of fabricating."""
+
+    try:
+        return read_process_identity(os.getpid())
+    except psutil.NoSuchProcess as exc:  # the current process always exists
+        raise ProcessIdentityError(f"current process identity unreadable: {exc}") from exc
+
+
+@dataclass(frozen=True)
+class StoredOwnerIdentity:
+    """The owner-identity fields read back from one governed artifact (U01).
+
+    ``pid_create_time`` is the legacy epoch provenance field: carried through,
+    NEVER consulted as authority.  ``start_ticks``/``boot_id`` are the stable
+    fields; an artifact lacking them is LEGACY and fails closed.
+    """
+
+    pid: Any
+    pid_create_time: Any
+    start_ticks: Any
+    boot_id: Any
+
+    @classmethod
+    def from_lease(cls, lease: Any) -> StoredOwnerIdentity:
+        """Read the stored owner identity off a ``MutationLeaseSet``."""
+
+        return cls(
+            pid=lease.owner_pid,
+            pid_create_time=lease.owner_pid_create_time,
+            start_ticks=lease.owner_start_ticks,
+            boot_id=lease.owner_boot_id,
+        )
+
+    @classmethod
+    def from_claim_dict(cls, claim: Mapping[str, Any]) -> StoredOwnerIdentity:
+        """Read the stored owner identity off a CARTO-claim or Q3-lease mapping."""
+
+        return cls(
+            pid=claim.get("pid"),
+            pid_create_time=claim.get("pid_create_time"),
+            start_ticks=claim.get("pid_start_ticks"),
+            boot_id=claim.get("pid_boot_id"),
+        )
+
+    @classmethod
+    def from_refresh_claim(cls, claim: Any) -> StoredOwnerIdentity:
+        """Read the stored owner identity off a ``RefreshPublicationClaim``."""
+
+        return cls(
+            pid=claim.owner_pid,
+            pid_create_time=claim.owner_pid_create_time,
+            start_ticks=claim.owner_start_ticks,
+            boot_id=claim.owner_boot_id,
+        )
 
 
 # @beacon[
 #   id=carto-governance@pid-liveness,
 #   slice_labels=ra-carto-jobs,nexus-core-v1,core-v1-keep,
 #   kind=ast,
-#   comment=Single psutil PID/create-time classifier shared by claims and Q3 leases: dead, alive, or unknown with unknown treated as live by every caller.,
+#   comment=THE one clock-independent owner-liveness classifier (U01): exact integer start-ticks and boot-id comparison, no epsilon (the retired 1 ms epoch-epsilon classifier is gone); the stored epoch create_time is never consulted; unknown (legacy artifact, unreadable identity, unprobeable current) is treated as live by every caller.,
 # ]
-def classify_pid_liveness(
-    pid: Any,
-    pid_create_time: Any,
+def classify_owner_liveness(
+    stored: StoredOwnerIdentity,
     *,
-    epsilon_seconds: float = PID_CREATE_TIME_EPSILON_SECONDS,
-    psutil_module: Any = psutil,
+    identity_reader: Callable[[int], ProcessIdentity] = read_process_identity,
 ) -> Literal["dead", "alive", "unknown"]:
-    """Implement the one §6.3 dead/alive/unknown PID truth table."""
+    """Implement the one U01 dead/alive/unknown owner-liveness truth table.
+
+    Clock-independent, exact comparison, no epsilon (the retired 1 ms
+    epoch-epsilon comparison is gone):
+
+    - probe ``psutil.NoSuchProcess`` -> ``dead``;
+    - probe ``ProcessIdentityError`` or any other exception -> ``unknown``;
+    - probed ``start_ticks is None`` -> ``unknown``;
+    - stored ``start_ticks is None`` (LEGACY artifact) -> ``unknown`` — the
+      epoch field is NEVER consulted, so a legacy artifact with a live pid is
+      never reaped (fail closed);
+    - stored ticks present and != current ticks -> ``dead`` (PID reuse);
+    - both boot ids present and != -> ``dead`` (different boot);
+    - otherwise -> ``alive``.
+    """
 
     try:
-        parsed_pid = int(pid)
-        expected_create_time = float(pid_create_time)
-        if parsed_pid <= 0:
-            return "unknown"
+        pid = int(stored.pid)
+        if pid <= 0:
+            raise ValueError("non-positive pid")
     except (TypeError, ValueError, OverflowError):
         return "unknown"
     try:
-        process = psutil_module.Process(parsed_pid)
-        observed = float(process.create_time())
-    except psutil_module.NoSuchProcess:
+        current = identity_reader(pid)
+    except psutil.NoSuchProcess:
         return "dead"
-    except Exception:
+    except Exception:  # noqa: BLE001 — unverifiable is live (invariant 18)
         return "unknown"
-    if abs(observed - expected_create_time) <= float(epsilon_seconds):
-        return "alive"
-    return "dead"
+    if current.start_ticks is None:
+        return "unknown"
+    if stored.start_ticks is None:
+        return "unknown"
+    try:
+        stored_ticks = int(stored.start_ticks)
+        if stored_ticks < 0:
+            raise ValueError("negative start ticks")
+    except (TypeError, ValueError, OverflowError):
+        return "unknown"
+    if stored_ticks != current.start_ticks:
+        return "dead"  # same pid, different incarnation — PID reuse
+    if (
+        stored.boot_id is not None
+        and current.boot_id is not None
+        and stored.boot_id != current.boot_id
+    ):
+        return "dead"  # different boot
+    return "alive"
+
+
+def _stored_identity_matches_current(
+    stored: StoredOwnerIdentity, current: ProcessIdentity
+) -> bool:
+    """R2 self-authority comparison (kill verification, phase advance, adoption).
+
+    pid equal AND the artifact's stable fields — WHEN PRESENT — exactly equal
+    the current identity.  A legacy artifact (no stored start ticks) decides
+    on pid equality alone; the epoch create-time is never consulted.
+    """
+
+    try:
+        stored_pid = int(stored.pid)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if stored_pid != current.pid:
+        return False
+    if stored.start_ticks is None:
+        return True
+    try:
+        stored_ticks = int(stored.start_ticks)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if current.start_ticks is None or stored_ticks != current.start_ticks:
+        return False
+    if stored.boot_id is not None and stored.boot_id != current.boot_id:
+        return False
+    return True
+
+
+def _caller_identity_or_defaults(
+    *,
+    pid: int | None,
+    pid_create_time: float | None,
+    pid_start_ticks: int | None,
+    pid_boot_id: str | None,
+) -> ProcessIdentity:
+    """Resolve one stamp-site caller identity (U01).
+
+    With no explicit ``pid`` the CURRENT process's full identity is read.
+    With an explicit ``pid`` the identity comes ENTIRELY from the kwargs —
+    never mixed with the current process's fields: an artifact whose ``pid``
+    and ``pid_start_ticks``/``pid_boot_id`` described different processes
+    would be a spec violation.
+    """
+
+    if pid is None:
+        return current_process_identity()
+    if pid_create_time is None:
+        raise ProcessIdentityError(
+            "an explicit owner pid requires its matching pid_create_time provenance; "
+            "identity fields are never mixed across processes"
+        )
+    return ProcessIdentity(
+        pid=int(pid),
+        start_ticks=pid_start_ticks,
+        boot_id=pid_boot_id,
+        create_time=float(pid_create_time),
+    )
 
 
 def classify_legacy_pid_liveness(
@@ -1752,7 +2036,7 @@ def sweep_region_governance_locked(
     cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS,
     start_grace_seconds: float = DEFAULT_START_GRACE_SECONDS,
     spawn_grace_seconds: float = DEFAULT_SPAWN_GRACE_SECONDS,
-    liveness_classifier: Callable[[Any, Any], str] | None = None,
+    liveness_classifier: Callable[[StoredOwnerIdentity], str] | None = None,
     legacy_liveness_classifier: Callable[[Any], str] | None = None,
     merge_writer: Callable[
         [str | os.PathLike[str], dict[str, Any]], bool
@@ -1763,7 +2047,7 @@ def sweep_region_governance_locked(
 
     paths = governance_paths(jobs_root)
     now = time.time() if now_epoch is None else float(now_epoch)
-    classify = liveness_classifier or (lambda pid, created: classify_pid_liveness(pid, created))
+    classify = liveness_classifier or classify_owner_liveness
     classify_legacy = legacy_liveness_classifier or (lambda pid: classify_legacy_pid_liveness(pid))
     result = SweepResult()
     jobs = _read_carto_jobs(paths)
@@ -1780,7 +2064,7 @@ def sweep_region_governance_locked(
                 diagnostic,
             )
             continue
-        state = classify(claim["pid"], claim["pid_create_time"])
+        state = classify(StoredOwnerIdentity.from_claim_dict(claim))
         if state == "dead" and not _claim_spawn_grace_active(
             claim, now, float(spawn_grace_seconds)
         ):
@@ -1821,7 +2105,7 @@ def sweep_region_governance_locked(
                 diagnostic,
             )
             continue
-        state = classify(lease["pid"], lease["pid_create_time"])
+        state = classify(StoredOwnerIdentity.from_claim_dict(lease))
         if state == "dead":
             try:
                 # Plain deletion is intentional: Q3 leases never mint cooldown.
@@ -1962,14 +2246,14 @@ def inspect_carto_job_liveness(
     now_epoch: float | None = None,
     start_grace_seconds: float = DEFAULT_START_GRACE_SECONDS,
     spawn_grace_seconds: float = DEFAULT_SPAWN_GRACE_SECONDS,
-    liveness_classifier: Callable[[Any, Any], str] | None = None,
+    liveness_classifier: Callable[[StoredOwnerIdentity], str] | None = None,
     legacy_liveness_classifier: Callable[[Any], str] | None = None,
 ) -> dict[str, Any]:
     """Classify one scanner view without mutating status, claims, or leases."""
 
     paths = governance_paths(jobs_root or Path(job_file).parent)
     now = time.time() if now_epoch is None else float(now_epoch)
-    classify = liveness_classifier or classify_pid_liveness
+    classify = liveness_classifier or classify_owner_liveness
     classify_legacy = legacy_liveness_classifier or classify_legacy_pid_liveness
     job_id = str(job.get("id") or Path(job_file).stem).strip()
     persisted_status = str(job.get("status") or "").strip().lower()
@@ -2006,7 +2290,7 @@ def inspect_carto_job_liveness(
         if str(job.get("claim_id") or claim.get("claim_id")) != str(claim.get("claim_id")):
             view["diagnostic"] = f"Claim-id mismatch for job '{job_id}'; preserving as active."
             return view
-        raw_liveness = classify(claim["pid"], claim["pid_create_time"])
+        raw_liveness = classify(StoredOwnerIdentity.from_claim_dict(claim))
         spawn_grace = _claim_spawn_grace_active(claim, now, float(spawn_grace_seconds))
         effective_liveness = "alive" if raw_liveness == "dead" and spawn_grace else raw_liveness
         view.update(
@@ -2170,6 +2454,7 @@ async def cancel_carto_job(
     sleep_fn: Callable[[float], Any] = asyncio.sleep,
     monotonic_fn: Callable[[], float] = time.monotonic,
     psutil_module: Any = psutil,
+    identity_reader: Callable[[int], ProcessIdentity] = read_process_identity,
     sweep_fn: Callable[..., Any] = sweep_region_governance,
     diagnostic: Callable[[str], Any] | None = None,
 ) -> dict[str, Any]:
@@ -2224,8 +2509,9 @@ async def cancel_carto_job(
                         "job_id": job_id,
                         "outcome": "kill_refused_unverified_pid",
                     }
-                state = classify_pid_liveness(
-                    claim["pid"], claim["pid_create_time"], psutil_module=psutil_module
+                state = classify_owner_liveness(
+                    StoredOwnerIdentity.from_claim_dict(claim),
+                    identity_reader=identity_reader,
                 )
                 if state == "dead":
                     reap_after_stop()
@@ -2266,7 +2552,6 @@ async def cancel_carto_job(
             }
         owner = str(claim.get("execution_owner") or "")
         pid = claim.get("pid")
-        pid_create_time = claim.get("pid_create_time")
 
     if owner == "launcher":
         return {
@@ -2281,14 +2566,22 @@ async def cancel_carto_job(
             "outcome": "kill_refused_unverified_pid",
         }
 
+    # Exact-kill verification (U01 R2): the claim's OWN pre-existing proofs
+    # decide.  A new claim requires the probed stable identity to match the
+    # stored stable fields exactly (pid equal + start ticks, plus boot id
+    # when the artifact carries one); a legacy claim (no stable fields)
+    # requires only that the pid exists.  The epoch create-time is never
+    # consulted.  The argv match is unchanged.
     try:
         process = psutil_module.Process(int(pid))
-        observed_create_time = float(process.create_time())
-        if abs(observed_create_time - float(pid_create_time)) > PID_CREATE_TIME_EPSILON_SECONDS:
-            raise ValueError("PID creation time mismatch")
+        probed = identity_reader(int(pid))
+        if not _stored_identity_matches_current(
+            StoredOwnerIdentity.from_claim_dict(claim), probed
+        ):
+            raise ValueError("PID incarnation mismatch")
         if not _exact_job_file_in_cmdline(process.cmdline(), path):
             raise ValueError("CARTO job-file argv mismatch")
-    except psutil_module.NoSuchProcess:
+    except (psutil_module.NoSuchProcess, psutil.NoSuchProcess):
         reap_after_stop()
         return {"success": True, "job_id": job_id, "outcome": "cooperative"}
     except Exception as exc:
@@ -2418,6 +2711,8 @@ def _acquire_q3_leases_impl(
     lease_id: str | None = None,
     pid: int | None = None,
     pid_create_time: float | None = None,
+    pid_start_ticks: int | None = None,
+    pid_boot_id: str | None = None,
     mutex_wait_seconds: float = DEFAULT_MUTEX_WAIT_SECONDS,
     cancel_check: Callable[[], Any] | None = None,
     atomic_writer: Callable[[str | os.PathLike[str], Mapping[str, Any]], Any] = atomic_write_json,
@@ -2433,10 +2728,12 @@ def _acquire_q3_leases_impl(
         return []
     operation_lease_id = lease_id or uuid4().hex
     _validate_hex(operation_lease_id, 32, "lease_id")
-    if pid is None or pid_create_time is None:
-        current_pid, current_created = current_process_identity()
-        pid = current_pid if pid is None else pid
-        pid_create_time = current_created if pid_create_time is None else pid_create_time
+    identity = _caller_identity_or_defaults(
+        pid=pid,
+        pid_create_time=pid_create_time,
+        pid_start_ticks=pid_start_ticks,
+        pid_boot_id=pid_boot_id,
+    )
     paths = governance_paths(jobs_root)
     remover = unlink_fn or (lambda path: path.unlink(missing_ok=True))
     lock_context = (
@@ -2476,8 +2773,10 @@ def _acquire_q3_leases_impl(
                 lease_id=operation_lease_id,
                 account_scope_id=account,
                 footprint=footprint,
-                pid=int(pid),
-                pid_create_time=float(pid_create_time),
+                pid=identity.pid,
+                pid_create_time=identity.create_time,
+                pid_start_ticks=identity.start_ticks,
+                pid_boot_id=identity.boot_id,
             )
             for footprint in target_footprints
         ]
@@ -2558,6 +2857,8 @@ async def acquire_q3_leases_async(
     lease_id: str | None = None,
     pid: int | None = None,
     pid_create_time: float | None = None,
+    pid_start_ticks: int | None = None,
+    pid_boot_id: str | None = None,
     mutex_wait_seconds: float = DEFAULT_MUTEX_WAIT_SECONDS,
     cancel_check: Callable[[], Any] | None = None,
     atomic_writer: Callable[[str | os.PathLike[str], Mapping[str, Any]], Any] = atomic_write_json,
@@ -2569,10 +2870,12 @@ async def acquire_q3_leases_async(
     materialized = list(targets)
     if not materialized:
         return []
-    if pid is None or pid_create_time is None:
-        current_pid, current_created = current_process_identity()
-        pid = current_pid if pid is None else pid
-        pid_create_time = current_created if pid_create_time is None else pid_create_time
+    identity = _caller_identity_or_defaults(
+        pid=pid,
+        pid_create_time=pid_create_time,
+        pid_start_ticks=pid_start_ticks,
+        pid_boot_id=pid_boot_id,
+    )
     paths = governance_paths(jobs_root)
     async with async_os_lock(
         paths.admission_mutex,
@@ -2584,8 +2887,10 @@ async def acquire_q3_leases_async(
             account_scope_id=account_scope_id,
             jobs_root=paths.jobs_root,
             lease_id=lease_id,
-            pid=pid,
-            pid_create_time=pid_create_time,
+            pid=identity.pid,
+            pid_create_time=identity.create_time,
+            pid_start_ticks=identity.start_ticks,
+            pid_boot_id=identity.boot_id,
             mutex_wait_seconds=mutex_wait_seconds,
             cancel_check=cancel_check,
             atomic_writer=atomic_writer,
@@ -3563,7 +3868,7 @@ def admit_carto_job_locked(
             conflict=tombstone,
         )
 
-    launcher_pid, launcher_created = current_process_identity()
+    launcher_identity = current_process_identity()
     initial_state = "preparing" if prepared else "spawning"
     spawn_started = None if prepared else utc_now_iso(now)
     claim = build_claim(
@@ -3574,9 +3879,11 @@ def admit_carto_job_locked(
         footprint=normalized_footprint,
         launcher=launcher,
         parent_job_id=parent_job_id,
-        launcher_pid=launcher_pid,
-        pid=launcher_pid,
-        pid_create_time=launcher_created,
+        launcher_pid=launcher_identity.pid,
+        pid=launcher_identity.pid,
+        pid_create_time=launcher_identity.create_time,
+        pid_start_ticks=launcher_identity.start_ticks,
+        pid_boot_id=launcher_identity.boot_id,
         handoff_state=initial_state,
         spawn_started_at=spawn_started,
         execution_owner="launcher",
@@ -3596,8 +3903,10 @@ def admit_carto_job_locked(
             "handoff_state": initial_state,
             "spawn_started_at": spawn_started,
             "execution_owner": "launcher",
-            "pid": launcher_pid,
-            "pid_create_time": launcher_created,
+            "pid": launcher_identity.pid,
+            "pid_create_time": launcher_identity.create_time,
+            "pid_start_ticks": launcher_identity.start_ticks,
+            "pid_boot_id": launcher_identity.boot_id,
         }
     )
     try:
@@ -3928,7 +4237,11 @@ async def _record_spawned_worker(
         if target[1].get("handoff_state") != "spawning":
             return
 
-    child_created = psutil.Process(int(pid)).create_time()
+    # U01 S10: probe the CHILD through the ONE identity primitive (never a
+    # bare psutil create-time call); an unreadable child identity
+    # (psutil.NoSuchProcess / ProcessIdentityError) propagates exactly as
+    # today's create_time() failure does into the post-Popen rollback.
+    child_identity = read_process_identity(int(pid))
     async with async_os_lock(paths.admission_mutex):
         target = _find_spawn_claim_locked(claim_id, jobs_root)
         if target is None:
@@ -3938,16 +4251,23 @@ async def _record_spawned_worker(
             return
         if claim.get("handoff_state") != "spawning" or claim.get("execution_owner") != "launcher":
             return
-        claim["pid"] = int(pid)
-        claim["pid_create_time"] = float(child_created)
+        # All four owner fields come from the SAME ProcessIdentity — a claim
+        # whose pid and stable fields described different processes would be
+        # a spec violation.
+        claim["pid"] = child_identity.pid
+        claim["pid_create_time"] = float(child_identity.create_time)
+        claim["pid_start_ticks"] = child_identity.start_ticks
+        claim["pid_boot_id"] = child_identity.boot_id
         claim["execution_owner"] = "detached_worker"
         write_claim(claim, paths.jobs_root)
         # Identity-only mirror: never write status from this stale post-Popen side.
         _merge_job_identity(
             job_file,
             {
-                "pid": int(pid),
-                "pid_create_time": float(child_created),
+                "pid": child_identity.pid,
+                "pid_create_time": float(child_identity.create_time),
+                "pid_start_ticks": child_identity.start_ticks,
+                "pid_boot_id": child_identity.boot_id,
                 "execution_owner": "detached_worker",
             },
         )
@@ -4594,6 +4914,8 @@ def adopt_carto_worker_claim(
     *,
     pid: int | None = None,
     pid_create_time: float | None = None,
+    pid_start_ticks: int | None = None,
+    pid_boot_id: str | None = None,
 ) -> dict[str, Any]:
     job_path = Path(job_file)
     job = _read_json(job_path)
@@ -4609,26 +4931,31 @@ def adopt_carto_worker_claim(
         raise GovernanceConflictError(
             f"Expected one claim suffix match for job '{job_id}', found {len(candidates)}; zero mutation work allowed."
         )
-    owner_pid, owner_created = current_process_identity()
-    if pid is not None:
-        owner_pid = int(pid)
-    if pid_create_time is not None:
-        owner_created = float(pid_create_time)
+    owner_identity = _caller_identity_or_defaults(
+        pid=pid,
+        pid_create_time=pid_create_time,
+        pid_start_ticks=pid_start_ticks,
+        pid_boot_id=pid_boot_id,
+    )
     with os_lock(paths.admission_mutex):
         claim = read_claim(candidates[0])
         if claim.get("claim_id") != claim_id:
             raise GovernanceConflictError(
                 "Claim-id mismatch during worker adoption; zero mutation work allowed."
             )
-        same_owner = (
-            int(claim.get("pid")) == owner_pid
-            and abs(float(claim.get("pid_create_time")) - owner_created)
-            <= PID_CREATE_TIME_EPSILON_SECONDS
-            and claim.get("execution_owner") == "detached_worker"
-        )
+        # U01 C5 (R2 self-authority): pid equal AND the claim's stable fields
+        # — when present — exactly equal the adopting worker's; a legacy claim
+        # (no stable fields) decides on pid equality alone; the epoch
+        # create-time is never consulted.
+        same_owner = _stored_identity_matches_current(
+            StoredOwnerIdentity.from_claim_dict(claim), owner_identity
+        ) and claim.get("execution_owner") == "detached_worker"
         if claim.get("handoff_state") in {"preparing", "spawning"}:
-            claim["pid"] = owner_pid
-            claim["pid_create_time"] = owner_created
+            # U01 S3: all four owner fields from the ONE worker identity.
+            claim["pid"] = owner_identity.pid
+            claim["pid_create_time"] = float(owner_identity.create_time)
+            claim["pid_start_ticks"] = owner_identity.start_ticks
+            claim["pid_boot_id"] = owner_identity.boot_id
             claim["handoff_state"] = "running"
             claim["execution_owner"] = "detached_worker"
             write_claim(claim, paths.jobs_root)
@@ -4643,8 +4970,10 @@ def adopt_carto_worker_claim(
             {
                 "status": "running",
                 "handoff_state": "running",
-                "pid": owner_pid,
-                "pid_create_time": owner_created,
+                "pid": owner_identity.pid,
+                "pid_create_time": float(owner_identity.create_time),
+                "pid_start_ticks": owner_identity.start_ticks,
+                "pid_boot_id": owner_identity.boot_id,
                 "execution_owner": "detached_worker",
             },
         )
@@ -4670,10 +4999,12 @@ __all__ = [
     "GovernancePaths",
     "GovernanceStateUnclassifiableError",
     "MutexWaitCancelledError",
-    "PID_CREATE_TIME_EPSILON_SECONDS",
     "PHASE_C_ORIGIN_MATRIX",
+    "ProcessIdentity",
+    "ProcessIdentityError",
     "Q3LeaseAcquisitionError",
     "Q3_LEASE_REQUIRED_FIELDS",
+    "StoredOwnerIdentity",
     "SweepResult",
     "TOMBSTONE_REQUIRED_FIELDS",
     "acquire_os_lock",
@@ -4696,7 +5027,7 @@ __all__ = [
     "cancellation_sentinel_path",
     "claim_path_for",
     "classify_legacy_pid_liveness",
-    "classify_pid_liveness",
+    "classify_owner_liveness",
     "cleanup_carto_auxiliary_artifacts",
     "cleanup_carto_auxiliary_artifacts_locked",
     "compute_footprint",
@@ -4723,6 +5054,7 @@ __all__ = [
     "q3_lease_path_for",
     "read_cancellation_sentinel",
     "read_claim",
+    "read_process_identity",
     "read_q3_lease",
     "read_tombstone",
     "release_q3_leases",

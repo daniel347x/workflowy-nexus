@@ -153,7 +153,7 @@ _CLAIM_HOLDER = (
     _COMMON
     + """
 touch(root / "pid_claim_holder", str(os.getpid()))
-pid, created = gov.current_process_identity()
+identity = gov.current_process_identity()
 claim = gov.build_claim(
     job_id="claim-holder-job",
     job_type="CARTO_REFRESH",
@@ -162,9 +162,11 @@ claim = gov.build_claim(
     footprint=FP,
     launcher="agent",
     parent_job_id=None,
-    launcher_pid=pid,
-    pid=pid,
-    pid_create_time=created,
+    launcher_pid=identity.pid,
+    pid=identity.pid,
+    pid_create_time=identity.create_time,
+    pid_start_ticks=identity.start_ticks,
+    pid_boot_id=identity.boot_id,
     handoff_state="running",
     spawn_started_at=None,
     execution_owner="detached_worker",

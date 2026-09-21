@@ -209,13 +209,16 @@ async def test_q3_lease_is_no_cross_class_conflict(tmp_path):
     disk-only under its existing semantics)."""
     env = make_lease_env(tmp_path, ACCOUNT_A, nodes=_CACHE.values())
     footprint = gov.compute_footprint(None, "file", _CACHE, kind="file")
+    identity = gov.current_process_identity()
     gov.write_q3_lease(
         gov.build_q3_lease(
             lease_id="3" * 32,
             account_scope_id=env.account,
             footprint=footprint,
-            pid=gov.current_process_identity()[0],
-            pid_create_time=gov.current_process_identity()[1],
+            pid=identity.pid,
+            pid_create_time=identity.create_time,
+            pid_start_ticks=identity.start_ticks,
+            pid_boot_id=identity.boot_id,
         ),
         env.jobs_root,
     )
@@ -228,7 +231,7 @@ async def test_claimless_legacy_job_globally_blocks(tmp_path):
     env = make_lease_env(tmp_path, ACCOUNT_A, nodes=_CACHE.values())
     (env.jobs_root / "claimless.json").write_text(
         '{"id": "legacy-1", "type": "CARTO_REFRESH", "status": "running", "pid": '
-        + str(gov.current_process_identity()[0])
+        + str(gov.current_process_identity().pid)
         + "}",
         encoding="utf-8",
     )
@@ -241,7 +244,7 @@ async def test_claimless_legacy_job_globally_blocks(tmp_path):
 async def test_carto_claim_conflict_refuses_with_retry_after(tmp_path):
     env = make_lease_env(tmp_path, ACCOUNT_A, nodes=_CACHE.values())
     footprint = gov.compute_footprint(None, "file", _CACHE, kind="file")
-    pid, created = live_identity()
+    identity = live_identity()
     gov.write_claim(
         gov.build_claim(
             job_id="job-1",
@@ -251,9 +254,11 @@ async def test_carto_claim_conflict_refuses_with_retry_after(tmp_path):
             footprint=footprint,
             launcher="agent",
             parent_job_id=None,
-            launcher_pid=pid,
-            pid=pid,
-            pid_create_time=created,
+            launcher_pid=identity.pid,
+            pid=identity.pid,
+            pid_create_time=identity.create_time,
+            pid_start_ticks=identity.start_ticks,
+            pid_boot_id=identity.boot_id,
             handoff_state="running",
             spawn_started_at=None,
             execution_owner="launcher",
@@ -274,7 +279,7 @@ async def test_carto_claim_conflict_refuses_with_retry_after(tmp_path):
 async def test_ap_core_only_lease_ignores_carto_claim(tmp_path):
     env = make_lease_env(tmp_path, ACCOUNT_A, nodes=_CACHE.values())
     footprint = gov.compute_footprint(None, "file", _CACHE, kind="file")
-    pid, created = live_identity()
+    identity = live_identity()
     gov.write_claim(
         gov.build_claim(
             job_id="job-2",
@@ -284,9 +289,11 @@ async def test_ap_core_only_lease_ignores_carto_claim(tmp_path):
             footprint=footprint,
             launcher="agent",
             parent_job_id=None,
-            launcher_pid=pid,
-            pid=pid,
-            pid_create_time=created,
+            launcher_pid=identity.pid,
+            pid=identity.pid,
+            pid_create_time=identity.create_time,
+            pid_start_ticks=identity.start_ticks,
+            pid_boot_id=identity.boot_id,
             handoff_state="running",
             spawn_started_at=None,
             execution_owner="launcher",
@@ -354,7 +361,7 @@ async def test_unresolvable_live_claim_key_fails_closed(tmp_path):
     fails closed rather than allowing on the stored chain."""
     env = make_lease_env(tmp_path, ACCOUNT_A, nodes=_CACHE.values())
     footprint = gov.compute_footprint(None, "file", _CACHE, kind="file")
-    pid, created = live_identity()
+    identity = live_identity()
     claim = gov.build_claim(
         job_id="job-ghost",
         job_type="CARTO_REFRESH",
@@ -363,9 +370,11 @@ async def test_unresolvable_live_claim_key_fails_closed(tmp_path):
         footprint=footprint,
         launcher="agent",
         parent_job_id=None,
-        launcher_pid=pid,
-        pid=pid,
-        pid_create_time=created,
+        launcher_pid=identity.pid,
+        pid=identity.pid,
+        pid_create_time=identity.create_time,
+        pid_start_ticks=identity.start_ticks,
+        pid_boot_id=identity.boot_id,
         handoff_state="running",
         spawn_started_at=None,
         execution_owner="launcher",

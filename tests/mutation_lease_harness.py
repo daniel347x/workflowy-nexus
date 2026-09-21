@@ -185,35 +185,32 @@ def make_lease_env(
 # ---------------------------------------------------------------------------
 
 
-def live_identity() -> tuple[int, float]:
+def live_identity() -> gov.ProcessIdentity:
     return gov.current_process_identity()
 
 
-def dead_identity() -> tuple[int, float]:
-    """PID + create_time of a provably dead process (captured while alive)."""
+def dead_identity() -> gov.ProcessIdentity:
+    """Full clock-independent identity of a provably dead process (captured
+    while alive; the pid is gone by classification time)."""
 
     process = subprocess.Popen([sys.executable, "-c", "pass"])
     assert process.pid is not None
-    import psutil
-
-    create_time = psutil.Process(process.pid).create_time()
+    identity = gov.read_process_identity(process.pid)
     process.wait(timeout=10)
     # Give the OS a beat to reap the handle before classification.
     time.sleep(0.05)
-    return process.pid, create_time
+    return identity
 
 
-def live_subprocess_owner() -> tuple[subprocess.Popen, tuple[int, float]]:
-    """A REAL live subprocess plus its (pid, create_time) owner identity, for
-    fixtures that must kill the owner at a precise point in a sequence
+def live_subprocess_owner() -> tuple[subprocess.Popen, gov.ProcessIdentity]:
+    """A REAL live subprocess plus its full clock-independent owner identity,
+    for fixtures that must kill the owner at a precise point in a sequence
     (A2 adversarial ordering: the owner dies BEFORE the journaled phase)."""
 
     process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
     assert process.pid is not None
-    import psutil
-
-    create_time = psutil.Process(process.pid).create_time()
-    return process, (process.pid, create_time)
+    identity = gov.read_process_identity(process.pid)
+    return process, identity
 
 
 def kill_owner(process: subprocess.Popen) -> None:
@@ -298,7 +295,7 @@ def make_lease(
     regions: Iterable[Any],
     phase: str = "acquired",
     hold_mode: str = "short",
-    owner: tuple[int, float] | None = None,
+    owner: gov.ProcessIdentity | None = None,
     account: str | None = None,
     operation_kind: str = "test_op",
     transaction_id: str | None = None,
@@ -309,14 +306,16 @@ def make_lease(
 ) -> MutationLeaseSet:
     """Build + persist one lease artifact directly (contention/dead-owner setups)."""
 
-    pid, created = owner if owner is not None else live_identity()
+    identity = owner if owner is not None else live_identity()
     lease = MutationLeaseSet(
         schema_version=1,
         lease_id=lease_id or os.urandom(16).hex(),
         transaction_id=transaction_id or os.urandom(16).hex(),
         account_scope_id=account or env.account,
-        owner_pid=pid,
-        owner_pid_create_time=created,
+        owner_pid=identity.pid,
+        owner_pid_create_time=identity.create_time,
+        owner_start_ticks=identity.start_ticks,
+        owner_boot_id=identity.boot_id,
         owner_kind="process",
         operation_kind=operation_kind,
         hold_mode=hold_mode,

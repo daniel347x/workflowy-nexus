@@ -189,14 +189,16 @@ def test_full_refresh_claim_excludes_checkpoint(tmp_path):
         write_refresh_claim,
     )
 
-    owner_pid, owner_create = current_process_identity()
+    owner_identity = current_process_identity()
     now = utc_now()
     claim = RefreshPublicationClaim(
         schema_version=1,
         account_scope_id=ACCOUNT_A,
         claim_id=new_claim_id(),
-        owner_pid=owner_pid,
-        owner_pid_create_time=owner_create,
+        owner_pid=owner_identity.pid,
+        owner_pid_create_time=owner_identity.create_time,
+        owner_start_ticks=owner_identity.start_ticks,
+        owner_boot_id=owner_identity.boot_id,
         refresh_kind="system",
         status="downloading",
         cut_token=None,
@@ -237,14 +239,16 @@ def test_checkpoint_dedupes_onto_covering_checkpoint_claim(tmp_path):
         write_refresh_claim,
     )
 
-    owner_pid, owner_create = current_process_identity()
+    owner_identity = current_process_identity()
     now = utc_now()
     claim = RefreshPublicationClaim(
         schema_version=1,
         account_scope_id=ACCOUNT_A,
         claim_id=new_claim_id(),
-        owner_pid=owner_pid,
-        owner_pid_create_time=owner_create,
+        owner_pid=owner_identity.pid,
+        owner_pid_create_time=owner_identity.create_time,
+        owner_start_ticks=owner_identity.start_ticks,
+        owner_boot_id=owner_identity.boot_id,
         refresh_kind="checkpoint",
         status="materializing",
         cut_token=None,

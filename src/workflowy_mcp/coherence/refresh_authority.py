@@ -157,26 +157,33 @@ class RefreshOutcome:
 # ---------------------------------------------------------------------------
 
 
-def _owner_identity() -> tuple[int, float]:
-    """PID + creation-time identity via the ONE audited authority (H2/A3).
+def _owner_identity() -> "gov.ProcessIdentity":
+    """Clock-independent owner identity via the ONE audited authority (H2/A3).
 
-    ``gov.current_process_identity`` raises on psutil failure — there is NO
-    fallback identity.  A fabricated creation time (e.g. 0.0) would later be
-    classified as a dead owner, letting another process recover/replace a
-    LIVE owner's claim, so acquisition must fail instead of persisting one.
+    ``gov.current_process_identity`` raises on identity-read failure — there
+    is NO fallback identity.  A fabricated identity (e.g. zeroed stable
+    fields) would later be classified as a dead owner, letting another
+    process recover/replace a LIVE owner's claim, so acquisition must fail
+    instead of persisting one.
     """
 
     try:
-        pid, create_time = gov.current_process_identity()
+        identity = gov.current_process_identity()
     except Exception as exc:  # noqa: BLE001 - refuse; never fabricate identity
         raise RefreshClaimError(
             "refresh owner identity unavailable; refusing to persist a claim"
         ) from exc
-    if not (isinstance(pid, int) and pid > 0 and create_time > 0):
+    if not (
+        isinstance(identity.pid, int)
+        and identity.pid > 0
+        and identity.create_time is not None
+        and identity.create_time > 0
+        and identity.start_ticks is not None
+    ):
         raise RefreshClaimError(
             "refresh owner identity malformed; refusing to persist a claim"
         )
-    return pid, float(create_time)
+    return identity
 
 
 def _check_cancel(cancel_check: Callable[[], Any] | None) -> None:
@@ -443,7 +450,7 @@ async def _acquire_or_join(
                 # Acquire: mint the claim with its cut in ONE mutex-held write.
                 # S05 §10.2 step 1 ran BEFORE this coherence-mutex entry
                 # (admission.mutex captured the token set; no nested locks).
-                owner_pid, owner_create = _owner_identity()
+                owner_identity = _owner_identity()
                 cut = RefreshCutToken(
                     schema_version=REFRESH_CUT_SCHEMA_VERSION,
                     account_scope_id=manifest.account_scope_id,
@@ -460,8 +467,10 @@ async def _acquire_or_join(
                     schema_version=1,
                     account_scope_id=manifest.account_scope_id,
                     claim_id=new_claim_id(),
-                    owner_pid=owner_pid,
-                    owner_pid_create_time=owner_create,
+                    owner_pid=owner_identity.pid,
+                    owner_pid_create_time=float(owner_identity.create_time),
+                    owner_start_ticks=owner_identity.start_ticks,
+                    owner_boot_id=owner_identity.boot_id,
                     refresh_kind=refresh_kind,
                     status="claimed",
                     cut_token=cut,
@@ -477,10 +486,10 @@ async def _acquire_or_join(
                 write_refresh_claim(paths, new_claim, fs_ops=fs_ops)
                 return _Acquisition("owner", new_claim, req_hard, req_external, successor)
 
-            # Active claim: PID + creation-time identity is lifecycle
-            # authority; unknown liveness is treated as alive.
-            liveness = gov.classify_pid_liveness(
-                claim.owner_pid, claim.owner_pid_create_time
+            # Active claim: clock-independent owner-incarnation identity is
+            # lifecycle authority; unknown liveness is treated as alive.
+            liveness = gov.classify_owner_liveness(
+                gov.StoredOwnerIdentity.from_refresh_claim(claim)
             )
             if liveness == "dead":
                 _recover_dead_owner_locked(paths, claim, manifest, fs_ops=fs_ops)
@@ -595,8 +604,8 @@ async def _join_refresh(
                 # Token replaced: re-evaluate coverage rather than assuming
                 # failure (§5.3) — re-enter the acquisition loop.
                 break
-            liveness = gov.classify_pid_liveness(
-                current.owner_pid, current.owner_pid_create_time
+            liveness = gov.classify_owner_liveness(
+                gov.StoredOwnerIdentity.from_refresh_claim(current)
             )
             if liveness != "dead":
                 await sleep(poll_seconds)

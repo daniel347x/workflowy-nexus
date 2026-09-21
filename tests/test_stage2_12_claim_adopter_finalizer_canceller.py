@@ -65,8 +65,7 @@ def _write_claim_and_job(
     root,
     *,
     job_id: str,
-    pid: int,
-    created: float,
+    identity: "gov.ProcessIdentity",
     handoff_state: str,
     execution_owner: str,
     footprint_root: str,
@@ -86,8 +85,10 @@ def _write_claim_and_job(
         launcher="agent",
         parent_job_id=None,
         launcher_pid=os.getpid(),
-        pid=pid,
-        pid_create_time=created,
+        pid=identity.pid,
+        pid_create_time=identity.create_time,
+        pid_start_ticks=identity.start_ticks,
+        pid_boot_id=identity.boot_id,
         handoff_state=handoff_state,
         spawn_started_at=(
             gov.utc_now_iso() if handoff_state == "spawning" else None
@@ -118,9 +119,11 @@ _SLEEPER = (
     "from coherence_harness import touch, wait_for_file\n"
     "from workflowy_mcp import carto_job_governance as gov\n"
     "root = Path(sys.argv[1])\n"
-    "pid, created = gov.current_process_identity()\n"
-    "touch(root / f'pid_worker_{sys.argv[3]}', str(pid))\n"
-    "(root / f'worker_identity_{sys.argv[3]}').write_text(f'{pid} {created}')\n"
+    "identity = gov.current_process_identity()\n"
+    "touch(root / f'pid_worker_{sys.argv[3]}', str(identity.pid))\n"
+    "(root / f'worker_identity_{sys.argv[3]}').write_text(\n"
+    "    f'{identity.pid} {identity.create_time} {identity.start_ticks} {identity.boot_id}'\n"
+    ")\n"
     "assert wait_for_file(root / 'test_done', timeout=300)\n"
 )
 
@@ -149,10 +152,11 @@ _CANCELLER = (
     "psutil_module = None\n"
     "if os.environ.get('STAGE2_NEUTRALIZE_PID_VERIFY'):\n"
     "    # SENSITIVITY-ONLY (never set in the shipped test): a psutil\n"
-    "    # double whose cmdline NEVER matches the job file (creation time\n"
-    "    # delegates to the real psutil, so the liveness classification\n"
-    "    # stays honest) — exact argv verification then REFUSES the kill\n"
-    "    # (kill_refused_unverified_pid), the worker stays alive, and the\n"
+    "    # double whose cmdline NEVER matches the job file — exact argv\n"
+    "    # verification then REFUSES the kill (kill_refused_unverified_pid),\n"
+    "    # the worker stays alive, and the 'forced' assertion fails.  (U01:\n"
+    "    # liveness classification never consulted this double's create_time;\n"
+    "    # it reads the child's clock-independent identity directly.)\n"
     "    # 'forced' assertion fails.\n"
     "    import psutil as _real_psutil\n"
     "\n"
@@ -197,9 +201,14 @@ _ADOPTER = (
 )
 
 
-def _read_worker_identity(root, tag: str) -> tuple[int, float]:
+def _read_worker_identity(root, tag: str) -> "gov.ProcessIdentity":
     text = (root / f"worker_identity_{tag}").read_text().split()
-    return int(text[0]), float(text[1])
+    return gov.ProcessIdentity(
+        pid=int(text[0]),
+        create_time=float(text[1]),
+        start_ticks=None if text[2] == "None" else int(text[2]),
+        boot_id=None if text[3] == "None" else text[3],
+    )
 
 
 def _tombstones(root) -> list:
@@ -224,14 +233,15 @@ def test_arm_a_finalizer_wins_tombstone_before_delete_and_replacement_preserved(
     worker = launch_actor(_SLEEPER, str(root), str(REPO), "a")
     finalizer = canceller = adopter = None
     try:
-        pid, created = _read_worker_identity(
-            root, "a"
-        ) if wait_for_file(root / "worker_identity_a", timeout=60) else (0, 0.0)
+        identity = (
+            _read_worker_identity(root, "a")
+            if wait_for_file(root / "worker_identity_a", timeout=60)
+            else gov.ProcessIdentity(pid=0, start_ticks=None, boot_id=None, create_time=0.0)
+        )
         claim, job_file = _write_claim_and_job(
             root,
             job_id="arm-a-job",
-            pid=pid,
-            created=created,
+            identity=identity,
             handoff_state="running",
             execution_owner="detached_worker",
             footprint_root="file-a",
@@ -261,8 +271,7 @@ def test_arm_a_finalizer_wins_tombstone_before_delete_and_replacement_preserved(
         replacement, _job_file2 = _write_claim_and_job(
             root,
             job_id="arm-a-job",
-            pid=pid,
-            created=created,
+            identity=identity,
             handoff_state="running",
             execution_owner="detached_worker",
             footprint_root="file-a",
@@ -310,12 +319,11 @@ def test_arm_b_adopter_wins_exact_pid_authority_second_adopter_refused(tmp_path)
     _seed(root)
     touch(root / "pid_parent", str(os.getpid()))
 
-    parent_pid, parent_created = gov.current_process_identity()
+    parent_identity = gov.current_process_identity()
     claim, job_file = _write_claim_and_job(
         root,
         job_id="arm-b-job",
-        pid=parent_pid,
-        created=parent_created,
+        identity=parent_identity,
         handoff_state="spawning",
         execution_owner="launcher",
         footprint_root="file-b",
@@ -411,12 +419,11 @@ def test_arm_c_canceller_wins_forced_and_no_in_process_owner_kill(tmp_path):
     canceller = canceller2 = None
     try:
         assert wait_for_file(root / "worker_identity_c", timeout=60)
-        pid, created = _read_worker_identity(root, "c")
+        worker_identity = _read_worker_identity(root, "c")
         claim, job_file = _write_claim_and_job(
             root,
             job_id="arm-c-job",
-            pid=pid,
-            created=created,
+            identity=worker_identity,
             handoff_state="running",
             execution_owner="detached_worker",
             footprint_root="file-c",
@@ -439,12 +446,11 @@ def test_arm_c_canceller_wins_forced_and_no_in_process_owner_kill(tmp_path):
         assert _tombstones(root)
 
         # NO IN-PROCESS OWNER KILL: a launcher-owned claim refuses the kill.
-        parent_pid, parent_created = gov.current_process_identity()
+        parent_identity = gov.current_process_identity()
         claim2, job_file2 = _write_claim_and_job(
             root,
             job_id="arm-c2-job",
-            pid=parent_pid,
-            created=parent_created,
+            identity=parent_identity,
             handoff_state="running",
             execution_owner="launcher",
             footprint_root="file-c2",

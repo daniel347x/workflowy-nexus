@@ -57,30 +57,39 @@ def _fake_claim(
     status: str = "downloading",
     owner_pid: int | None = None,
     owner_pid_create_time: float | None = None,
+    owner_start_ticks: int | None = None,
+    owner_boot_id: str | None = None,
     cut_hard: int = 0,
     cut_external: int = 0,
     target_epoch_number: int | None = None,
     target_epoch_id: str | None = None,
     refresh_kind: str = "system",
 ) -> RefreshPublicationClaim:
-    import psutil
+    from workflowy_mcp import carto_job_governance as gov
 
     manifest = read_manifest(paths, required=True)
     pid = os.getpid() if owner_pid is None else owner_pid
-    # A claim owned by the CURRENT pid must carry the real create time or the
-    # liveness classifier treats it as dead (create-time mismatch).
-    if owner_pid_create_time is not None:
-        create_time = owner_pid_create_time
-    elif pid == os.getpid():
-        create_time = float(psutil.Process(pid).create_time())
+    # A claim owned by the CURRENT pid must carry the real stable identity
+    # (start ticks + boot id) or the liveness classifier cannot see it alive;
+    # a foreign pid stamps NO stable fields (legacy shape — a genuinely
+    # absent pid still classifies dead, an unverifiable one unknown≡live).
+    if pid == os.getpid():
+        identity = gov.current_process_identity()
+        create_time = identity.create_time if owner_pid_create_time is None else owner_pid_create_time
+        start_ticks = identity.start_ticks if owner_start_ticks is None else owner_start_ticks
+        boot_id = identity.boot_id if owner_boot_id is None else owner_boot_id
     else:
-        create_time = 1.0
+        create_time = 1.0 if owner_pid_create_time is None else owner_pid_create_time
+        start_ticks = owner_start_ticks
+        boot_id = owner_boot_id
     claim = RefreshPublicationClaim(
         schema_version=1,
         account_scope_id=ACCOUNT_A,
         claim_id=new_claim_id(),
         owner_pid=pid,
         owner_pid_create_time=create_time,
+        owner_start_ticks=start_ticks,
+        owner_boot_id=boot_id,
         refresh_kind=refresh_kind,
         status=status,
         cut_token=RefreshCutToken(
@@ -314,7 +323,6 @@ async def test_newer_generation_serializes_exactly_one_successor(tmp_path):
     assert outcome.hard_barrier_cleared is True
 
 
-@pytest.mark.timing
 @async_test
 async def test_compat_patch_never_dedupes_with_full_refresh(tmp_path):
     paths = make_coherence_root(tmp_path, ACCOUNT_A)
@@ -410,7 +418,7 @@ async def test_unknown_pid_state_stays_blocking(tmp_path, monkeypatch):
     # Force the one liveness classifier to report "unknown" (a psutil-level
     # anomaly that cannot be constructed through schema-valid claim data).
     monkeypatch.setattr(
-        "workflowy_mcp.coherence.refresh_authority.gov.classify_pid_liveness",
+        "workflowy_mcp.coherence.refresh_authority.gov.classify_owner_liveness",
         lambda *_args, **_kwargs: "unknown",
     )
     calls: list[int] = []

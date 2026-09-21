@@ -37,7 +37,7 @@ _CACHE = cache_of(
 
 
 def _claim_kwargs(env, footprint, **overrides):
-    pid, created = live_identity()
+    identity = live_identity()
     kwargs = {
         "job_id": "job-x",
         "job_type": "CARTO_REFRESH",
@@ -46,9 +46,11 @@ def _claim_kwargs(env, footprint, **overrides):
         "footprint": footprint,
         "launcher": "agent",
         "parent_job_id": None,
-        "launcher_pid": pid,
-        "pid": pid,
-        "pid_create_time": created,
+        "launcher_pid": identity.pid,
+        "pid": identity.pid,
+        "pid_create_time": identity.create_time,
+        "pid_start_ticks": identity.start_ticks,
+        "pid_boot_id": identity.boot_id,
         "handoff_state": "running",
         "spawn_started_at": None,
         "execution_owner": "launcher",

@@ -42,6 +42,8 @@ def _claim(
     job_id: str = "job",
     pid: int | None = None,
     pid_create_time: float | None = None,
+    pid_start_ticks: int | None = None,
+    pid_boot_id: str | None = None,
     state: str = "running",
     owner: str = "detached_worker",
     launched_at: str | None = None,
@@ -59,11 +61,26 @@ def _claim(
         launcher_pid=os.getpid(),
         pid=os.getpid() if pid is None else pid,
         pid_create_time=(process.create_time() if pid_create_time is None else pid_create_time),
+        pid_start_ticks=pid_start_ticks,
+        pid_boot_id=pid_boot_id,
         handoff_state=state,
         spawn_started_at=spawn_started_at,
         execution_owner=owner,
         launched_at=launched_at,
     )
+
+
+def _identity_reader(mapping):
+    """U01 ``identity_reader`` double: map pid -> ProcessIdentity (or a
+    zero-arg callable producing one); absent pids raise NoSuchProcess."""
+
+    def _read(pid):
+        entry = mapping.get(int(pid))
+        if entry is None:
+            raise psutil.NoSuchProcess(pid)
+        return entry() if callable(entry) else entry
+
+    return _read
 
 
 def _write_job(
@@ -105,29 +122,89 @@ class _UnknownPsutil:
         raise psutil.AccessDenied(_pid)
 
 
-def test_pid_liveness_truth_table_epsilon_recycle_and_unknown():
-    class Process:
-        def __init__(self, _pid):
-            pass
+def test_owner_liveness_truth_table_reuse_boot_and_unknown():
+    """U01 P2 (probe doubles): every row of the one classifier's truth table —
+    reuse and boot mismatch are dead; unreadable, unprobeable and legacy are
+    unknown; epoch divergence alone is never death evidence."""
 
-        def create_time(self):
-            return 10.0005
-
-    module = SimpleNamespace(Process=Process, NoSuchProcess=psutil.NoSuchProcess)
-    assert gov.classify_pid_liveness(1, 10.0, psutil_module=module) == "alive"
-    assert (
-        gov.classify_pid_liveness(1, 10.0, epsilon_seconds=0.0001, psutil_module=module) == "dead"
+    stored = gov.StoredOwnerIdentity(
+        pid=123, pid_create_time=10.0, start_ticks=100, boot_id="boot-a"
     )
-    assert gov.classify_pid_liveness(1, 10.0, psutil_module=_UnknownPsutil) == "unknown"
 
-    class Missing:
-        NoSuchProcess = psutil.NoSuchProcess
+    def _reader(identity):
+        return lambda _pid: identity
 
-        @staticmethod
-        def Process(pid):
-            raise psutil.NoSuchProcess(pid)
+    assert (
+        gov.classify_owner_liveness(
+            stored,
+            identity_reader=_reader(
+                gov.ProcessIdentity(pid=123, start_ticks=100, boot_id="boot-a", create_time=10.0)
+            ),
+        )
+        == "alive"
+    )
+    # Same pid, different incarnation (start ticks differ) — PID reuse.
+    assert (
+        gov.classify_owner_liveness(
+            stored,
+            identity_reader=_reader(
+                gov.ProcessIdentity(pid=123, start_ticks=101, boot_id="boot-a", create_time=10.0)
+            ),
+        )
+        == "dead"
+    )
+    # Different boot.
+    assert (
+        gov.classify_owner_liveness(
+            stored,
+            identity_reader=_reader(
+                gov.ProcessIdentity(pid=123, start_ticks=100, boot_id="boot-b", create_time=10.0)
+            ),
+        )
+        == "dead"
+    )
+    # Epoch moved by seconds with the incarnation unchanged — alive (the
+    # retired epsilon comparison classified this live owner dead).
+    assert (
+        gov.classify_owner_liveness(
+            stored,
+            identity_reader=_reader(
+                gov.ProcessIdentity(pid=123, start_ticks=100, boot_id="boot-a", create_time=11.0)
+            ),
+        )
+        == "alive"
+    )
+    # Unreadable probe, unprobeable current, and legacy artifact: unknown.
+    assert gov.classify_owner_liveness(stored, identity_reader=_raise_psutil_access_denied) == "unknown"
+    assert (
+        gov.classify_owner_liveness(
+            stored,
+            identity_reader=_reader(
+                gov.ProcessIdentity(pid=123, start_ticks=None, boot_id=None, create_time=10.0)
+            ),
+        )
+        == "unknown"
+    )
+    legacy = gov.StoredOwnerIdentity(pid=123, pid_create_time=10.0, start_ticks=None, boot_id=None)
+    assert (
+        gov.classify_owner_liveness(
+            legacy,
+            identity_reader=_reader(
+                gov.ProcessIdentity(pid=123, start_ticks=100, boot_id="boot-a", create_time=10.0)
+            ),
+        )
+        == "unknown"
+    )
 
-    assert gov.classify_pid_liveness(1, 10.0, psutil_module=Missing) == "dead"
+    def _missing(pid):
+        raise psutil.NoSuchProcess(pid)
+
+    assert gov.classify_owner_liveness(stored, identity_reader=_missing) == "dead"
+    assert gov.classify_owner_liveness(legacy, identity_reader=_missing) == "dead"
+
+
+def _raise_psutil_access_denied(pid):
+    raise psutil.AccessDenied(pid)
 
 
 @pytest.mark.parametrize("sentinel, expected", [(False, "failed"), (True, "cancelled")])
@@ -141,7 +218,7 @@ def test_dead_claim_reap_terminalizes_tombstones_and_releases(tmp_path, sentinel
     result = gov.sweep_region_governance(
         jobs,
         now_epoch=1000,
-        liveness_classifier=lambda _pid, _created: "dead",
+        liveness_classifier=lambda _stored: "dead",
     )
     assert _load(job_file)["status"] == expected
     assert result.reaped_claim_ids == [claim["claim_id"]]
@@ -157,7 +234,7 @@ def test_dead_claim_reap_preserves_every_existing_terminal(tmp_path, terminal):
     claim = _claim(tmp_path, job_id=terminal)
     gov.write_claim(claim, jobs)
     job_file = _write_job(jobs, claim, job_id=terminal, status=terminal)
-    gov.sweep_region_governance(jobs, liveness_classifier=lambda _pid, _created: "dead")
+    gov.sweep_region_governance(jobs, liveness_classifier=lambda _stored: "dead")
     assert _load(job_file)["status"] == terminal
     assert list(gov.governance_paths(jobs).tombstones_dir.glob("*.json"))
 
@@ -181,7 +258,7 @@ def test_unknown_spawn_grace_and_age_only_claims_are_never_reaped(tmp_path):
             jobs,
             now_epoch=1000,
             spawn_grace_seconds=60,
-            liveness_classifier=lambda _pid, _created, value=classifier: value,
+            liveness_classifier=lambda _stored, value=classifier: value,
         )
         assert not result.reaped_claim_ids
         assert list(gov.governance_paths(jobs).claims_dir.glob("*.json"))
@@ -434,24 +511,33 @@ def _fake_psutil(process):
 
 def test_escalation_refusals_for_launcher_mismatch_cmdline_and_unknown(tmp_path):
     jobs = tmp_path / "jobs"
-    for name, owner, process, expected in (
+    for name, owner, process, expected, claim_ticks, probed in (
         (
             "launcher",
             "launcher",
             _FakeProcess(101, create_time=1, cmdline=[]),
             "kill_refused_in_process_job",
+            None,
+            gov.ProcessIdentity(pid=101, start_ticks=None, boot_id=None, create_time=1.0),
         ),
         (
+            # U01: same pid, different incarnation — the stored stable fields
+            # no longer match the probed ones, so the owner classifies dead
+            # and the cooperative poll reaps without any kill.
             "recycled",
             "detached_worker",
             _FakeProcess(102, create_time=2, cmdline=[]),
             "cooperative",
+            1,
+            gov.ProcessIdentity(pid=102, start_ticks=2, boot_id=None, create_time=2.0),
         ),
         (
             "cmdline",
             "detached_worker",
             _FakeProcess(103, create_time=1, cmdline=["other"]),
             "kill_refused_unverified_pid",
+            None,
+            gov.ProcessIdentity(pid=103, start_ticks=None, boot_id=None, create_time=1.0),
         ),
     ):
         root = jobs / name
@@ -460,6 +546,7 @@ def test_escalation_refusals_for_launcher_mismatch_cmdline_and_unknown(tmp_path)
             job_id=name,
             pid=process.pid,
             pid_create_time=1,
+            pid_start_ticks=claim_ticks,
             owner=owner,
         )
         gov.write_claim(claim, root)
@@ -470,6 +557,7 @@ def test_escalation_refusals_for_launcher_mismatch_cmdline_and_unknown(tmp_path)
                 requested_by="test",
                 cooperative_timeout_seconds=0,
                 psutil_module=_fake_psutil(process),
+                identity_reader=_identity_reader({process.pid: probed}),
             )
         )
         assert result["outcome"] == expected
@@ -479,12 +567,17 @@ def test_escalation_refusals_for_launcher_mismatch_cmdline_and_unknown(tmp_path)
     claim = _claim(tmp_path, job_id="unknown", pid=104, pid_create_time=1)
     gov.write_claim(claim, unknown_root)
     job_file = _write_job(unknown_root, claim, job_id="unknown")
+
+    def _denied(pid):
+        raise psutil.AccessDenied(pid)
+
     result = asyncio.run(
         gov.cancel_carto_job(
             job_file,
             requested_by="test",
             cooperative_timeout_seconds=0,
             psutil_module=_UnknownPsutil,
+            identity_reader=_denied,
         )
     )
     assert result["outcome"] == "kill_refused_unverified_pid"
@@ -509,6 +602,9 @@ def test_verified_detached_escalation_terminate_kill_mutex_release_and_sweep(tmp
             requested_by="test",
             cooperative_timeout_seconds=0,
             psutil_module=_fake_psutil(process),
+            identity_reader=_identity_reader(
+                {200: gov.ProcessIdentity(pid=200, start_ticks=None, boot_id=None, create_time=1.0)}
+            ),
             sweep_fn=lambda *args, **kwargs: sweeps.append((args, kwargs)),
         )
     )
@@ -543,6 +639,14 @@ def test_postpoll_ownership_reread_targets_transitioned_child(tmp_path):
         NoSuchProcess=psutil.NoSuchProcess,
         TimeoutExpired=psutil.TimeoutExpired,
     )
+    reader = _identity_reader(
+        {
+            os.getpid(): gov.ProcessIdentity(
+                pid=os.getpid(), start_ticks=None, boot_id=None, create_time=1.0
+            ),
+            300: gov.ProcessIdentity(pid=300, start_ticks=None, boot_id=None, create_time=3.0),
+        }
+    )
     clock = iter([0.0, 0.0, 2.0])
 
     def transition(_seconds):
@@ -561,6 +665,7 @@ def test_postpoll_ownership_reread_targets_transitioned_child(tmp_path):
             sleep_fn=transition,
             monotonic_fn=lambda: next(clock),
             psutil_module=process_module,
+            identity_reader=reader,
             sweep_fn=lambda *_args, **_kwargs: None,
         )
     )
@@ -568,32 +673,37 @@ def test_postpoll_ownership_reread_targets_transitioned_child(tmp_path):
     assert child.terminated
 
 
-def test_postpoll_creation_time_mismatch_refuses_kill(tmp_path):
+def test_postpoll_incarnation_mismatch_refuses_kill(tmp_path):
+    """U01: the cooperative poll sees the stored incarnation alive, then the
+    mandatory post-poll ownership reread probes a DIFFERENT incarnation
+    (start ticks changed) — exact-kill verification refuses, never fires."""
     jobs = tmp_path / "jobs"
-    claim = _claim(tmp_path, pid=400, pid_create_time=1)
+    claim = _claim(tmp_path, pid=400, pid_create_time=1, pid_start_ticks=100)
     gov.write_claim(claim, jobs)
     job_file = _write_job(jobs, claim)
+    process = _FakeProcess(
+        400,
+        create_time=1,
+        cmdline=["python", "--carto-job-file", str(job_file)],
+    )
+    reads = {"count": 0}
 
-    class ChangingProcess(_FakeProcess):
-        def __init__(self):
-            super().__init__(
-                400,
-                create_time=1,
-                cmdline=["python", "--carto-job-file", str(job_file)],
-            )
-            self._reads = 0
+    def changing_reader(pid):
+        reads["count"] += 1
+        return gov.ProcessIdentity(
+            pid=int(pid),
+            start_ticks=100 if reads["count"] == 1 else 101,
+            boot_id=None,
+            create_time=1.0,
+        )
 
-        def create_time(self):
-            self._reads += 1
-            return 1 if self._reads == 1 else 2
-
-    process = ChangingProcess()
     result = asyncio.run(
         gov.cancel_carto_job(
             job_file,
             requested_by="test",
             cooperative_timeout_seconds=0,
             psutil_module=_fake_psutil(process),
+            identity_reader=changing_reader,
         )
     )
     assert result["outcome"] == "kill_refused_unverified_pid"

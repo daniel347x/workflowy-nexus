@@ -459,7 +459,7 @@ def test_heartbeat_never_enters_admission_liveness_cancel_or_status_authorities(
         gov.finalize_claim_locked,
     ):
         assert "heartbeat" not in inspect.getsource(function).lower()
-    assert "heartbeat" not in inspect.getsource(gov.classify_pid_liveness).lower()
+    assert "heartbeat" not in inspect.getsource(gov.classify_owner_liveness).lower()
     controller_source = inspect.getsource(weave_worker.CartoHeartbeatController)
     assert "os_lock" not in controller_source
     assert "admission" not in controller_source

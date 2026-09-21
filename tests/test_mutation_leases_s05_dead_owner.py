@@ -199,10 +199,9 @@ async def test_unknown_pid_state_remains_live_and_blocking(tmp_path):
     """Unknown/unclassifiable ownership is LIVE (invariant 18): an owner
     whose liveness cannot be classified is never reaped and still excludes."""
     env = make_lease_env(tmp_path, ACCOUNT_A)
-    pid, created = live_identity()
-    lease = make_lease(env, regions=_regions(), phase="sent", owner=(pid, created))
+    lease = make_lease(env, regions=_regions(), phase="sent", owner=live_identity())
 
-    def unknown_classifier(_pid, _created) -> str:
+    def unknown_classifier(_stored) -> str:
         return "unknown"
 
     sweep = gov.sweep_region_governance(

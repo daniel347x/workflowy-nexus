@@ -346,22 +346,51 @@ def test_cross_drive_paths_are_non_overlapping():
     assert not gov.footprints_overlap(a, b)
 
 
-def test_pid_create_time_liveness_truth_table_and_epsilon():
-    current = psutil.Process(os.getpid())
-    assert gov.classify_pid_liveness(current.pid, current.create_time()) == "alive"
-    assert gov.classify_pid_liveness(current.pid, current.create_time() + 0.0005) == "alive"
-    assert gov.classify_pid_liveness(current.pid, current.create_time() + 1) == "dead"
-    assert gov.classify_pid_liveness(2**31 - 1, 1) == "dead"
+def test_owner_liveness_truth_table_clock_independent():
+    """U01 P2: exact start-ticks/boot-id comparison, no epsilon; the stored
+    epoch create_time is never consulted."""
 
-    class UnknownPsutil:
-        class NoSuchProcess(Exception):
-            pass
+    current = gov.current_process_identity()
+    stored = gov.StoredOwnerIdentity(
+        pid=current.pid,
+        pid_create_time=current.create_time,
+        start_ticks=current.start_ticks,
+        boot_id=current.boot_id,
+    )
+    assert gov.classify_owner_liveness(stored) == "alive"
+    # The stored epoch create_time moving by whole seconds changes NOTHING —
+    # it is provenance, never authority (the retired defect classified this
+    # live owner dead).
+    moved_epoch = gov.StoredOwnerIdentity(
+        pid=current.pid,
+        pid_create_time=current.create_time + 1.0,
+        start_ticks=current.start_ticks,
+        boot_id=current.boot_id,
+    )
+    assert gov.classify_owner_liveness(moved_epoch) == "alive"
+    # A legacy artifact (no stable fields) with a live pid fails closed.
+    legacy = gov.StoredOwnerIdentity(
+        pid=current.pid, pid_create_time=current.create_time, start_ticks=None, boot_id=None
+    )
+    assert gov.classify_owner_liveness(legacy) == "unknown"
+    # A nonexistent pid is dead; a recycled pid (ticks differ) is dead.
+    assert gov.classify_owner_liveness(
+        gov.StoredOwnerIdentity(
+            pid=2**31 - 1, pid_create_time=1.0, start_ticks=1, boot_id=None
+        )
+    ) == "dead"
+    reused = gov.StoredOwnerIdentity(
+        pid=current.pid,
+        pid_create_time=current.create_time,
+        start_ticks=current.start_ticks + 1,
+        boot_id=current.boot_id,
+    )
+    assert gov.classify_owner_liveness(reused) == "dead"
 
-        @staticmethod
-        def Process(_pid):
-            raise PermissionError("denied")
+    def _unreadable(_pid):
+        raise PermissionError("denied")
 
-    assert gov.classify_pid_liveness(1, 1, psutil_module=UnknownPsutil) == "unknown"
+    assert gov.classify_owner_liveness(stored, identity_reader=_unreadable) == "unknown"
 
 
 def test_claim_schema_requires_every_handoff_and_ownership_field(tmp_path):
@@ -465,7 +494,7 @@ def test_shared_sweep_spawn_grace_terminal_preservation_and_dead_claim_finalize(
         jobs_root,
         now_epoch=1000,
         spawn_grace_seconds=60,
-        liveness_classifier=lambda _pid, _created: "dead",
+        liveness_classifier=lambda _stored: "dead",
         merge_writer=merge_writer,
     )
     assert terminal_claim["claim_id"] in result.reaped_claim_ids
@@ -506,7 +535,7 @@ def test_unknown_claim_liveness_preserves_and_blocks(tmp_path):
     claim = _claim(tmp_path)
     path = gov.write_claim(claim, jobs_root)
     result = gov.sweep_region_governance(
-        jobs_root, liveness_classifier=lambda _pid, _created: "unknown"
+        jobs_root, liveness_classifier=lambda _stored: "unknown"
     )
     assert path.exists()
     assert result.live_claims == [claim]
@@ -524,7 +553,7 @@ def test_verified_dead_q3_lease_reap_is_plain_delete_without_tombstone(tmp_path)
     )
     path = gov.write_q3_lease(lease, jobs_root)
     result = gov.sweep_region_governance(
-        jobs_root, liveness_classifier=lambda _pid, _created: "dead"
+        jobs_root, liveness_classifier=lambda _stored: "dead"
     )
     assert lease["lease_id"] in result.reaped_lease_ids
     assert not path.exists()
@@ -591,7 +620,7 @@ def test_q3_lease_overlap_is_symmetric_with_active_claim_and_other_lease(tmp_pat
             [footprint],
             account_scope_id=ACCOUNT_B,
             jobs_root=jobs_root,
-            sweep_kwargs={"liveness_classifier": lambda _pid, _created: "alive"},
+            sweep_kwargs={"liveness_classifier": lambda _stored: "alive"},
         )
 
     # Remove the claim through the one exit door, then acquire a lease and show

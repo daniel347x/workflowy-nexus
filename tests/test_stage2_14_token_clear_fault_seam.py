@@ -100,7 +100,7 @@ def _plant_flagged_lease(env) -> str:
     """Plant one dead-owner lease already flagged barrier_required (the
     covered token the refresh must clear through the named seam)."""
 
-    dead_pid, dead_created = dead_identity()
+    identity = dead_identity()
     lease = mlg.build_mutation_lease_set(
         account_scope_id=env.account,
         operation_kind="capture",
@@ -114,8 +114,10 @@ def _plant_flagged_lease(env) -> str:
                 },
             )
         ],
-        owner_pid=dead_pid,
-        owner_pid_create_time=dead_created,
+        owner_pid=identity.pid,
+        owner_pid_create_time=identity.create_time,
+        owner_start_ticks=identity.start_ticks,
+        owner_boot_id=identity.boot_id,
     )
     flagged = lease.with_updates(barrier_required=True)
     mlg.write_mutation_lease_set(flagged, env.jobs_root)
