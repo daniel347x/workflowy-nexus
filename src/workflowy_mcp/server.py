@@ -100,6 +100,7 @@ from .config import (
     get_server_config_meta,
     normalize_mcp_registration_profile,
     resolve_mcp_registration_profile,
+    resolve_params_schema_mode,
     get_windsurf_exe_candidates,
     setup_logging,
 )
@@ -8036,6 +8037,62 @@ async def _handle_bulk_apply_visible_nodes(data: dict[str, Any], websocket) -> N
             pass
 
 
+# @beacon[
+#   id=ws@spawn-ws-result-handler,
+#   role=_spawn_ws_result_handler,
+#   slice_labels=ra-websocket,ra-carto-jobs,f9-f12-handlers,core-v1-keep,
+#   kind=ast,
+#   comment=The ONE module-level coroutine the WS reader loop spawns (via create_isolated_context_task) for the F12 refresh actions instead of awaiting the handler inline: awaits handler(data, websocket) inside the same try/except the inline clauses carried (log_event error line, then the best-effort {action, success:false, node_id, error} failure frame), so the pump keeps servicing frames while a refresh runs and a failed spawned handler still reports exactly as before,
+# ]
+async def _spawn_ws_result_handler(
+    handler,
+    data: dict[str, Any],
+    websocket,
+    *,
+    result_action: str,
+    node_id_key: str = "node_id",
+) -> None:
+    """Await one spawned WS result handler with the inline clauses' failure semantics.
+
+    This is the body the reader loop used to run INLINE for ``refresh_file_node``
+    and ``refresh_folder_node`` -- ``await handler(data, websocket)`` wrapped in
+    the ``log_event`` + failure-frame ``try/except`` -- lifted verbatim into one
+    coroutine so the loop can hand it to ``create_isolated_context_task`` and
+    ``continue`` reading frames.  The handler keeps its own
+    ``@_ws_cache_boundary`` decorator, so the operation boundary is established
+    inside the spawned task (``create_isolated_context_task`` clears the
+    spawner's snapshot; the boundary is newly adopted there).
+
+    On ANY exception from the handler, the SAME failure frame the inline path
+    sent is sent: ``{"action": result_action, "success": False,
+    "node_id": data.get(node_id_key), "error": str(exc)}`` -- preceded by the
+    same ``log_event`` error line.  The send is best-effort: a closed socket
+    (``ConnectionClosed`` etc.) is swallowed so a cancelled/closed connection
+    never bubbles an unhandled exception out of the task.
+    """
+    try:
+        await handler(data, websocket)
+    except Exception as e:
+        log_event(
+            f"{result_action.removesuffix('_result')} handler error: {e}",
+            "WS_HANDLER",
+        )
+        try:
+            await websocket.send(
+                json.dumps(
+                    {
+                        "action": result_action,
+                        "success": False,
+                        "node_id": data.get(node_id_key),
+                        "error": str(e),
+                    }
+                )
+            )
+        except Exception:
+            # Best-effort only; do not crash the task on error reporting
+            pass
+
+
 async def websocket_handler(websocket):
     """Handle WebSocket connections from Chrome extension.
     
@@ -8308,54 +8365,31 @@ async def websocket_handler(websocket):
                             pass
                     continue
 
-                # F12-driven: refresh Cartographer FILE node in Workflowy from source
+                # F12-driven: refresh Cartographer FILE node in Workflowy from source.
+                # TASK-DISPATCHED (not inline): the handler awaits nodes-export
+                # cache quiescence (a whole /nodes-export download) via
+                # _start_carto_refresh_job, and an inline await here froze every
+                # other tab<->daemon frame for the download's duration. The spawn
+                # helper carries the inline clause's failure-frame semantics.
                 if action == 'refresh_file_node':
-                    try:
-                        await _handle_refresh_file_node(data, websocket)
-                    except Exception as e:
-                        log_event(
-                            f"refresh_file_node handler error: {e}",
-                            "WS_HANDLER",
+                    create_isolated_context_task(
+                        _spawn_ws_result_handler(
+                            _handle_refresh_file_node, data, websocket,
+                            result_action="refresh_file_node_result",
                         )
-                        try:
-                            await websocket.send(
-                                json.dumps(
-                                    {
-                                        "action": "refresh_file_node_result",
-                                        "success": False,
-                                        "node_id": data.get('node_id'),
-                                        "error": str(e),
-                                    }
-                                )
-                            )
-                        except Exception:
-                            # Best-effort only; do not crash the handler on error reporting
-                            pass
+                    )
                     continue
 
-                # F12-driven: refresh Cartographer FOLDER subtree (multi-file sync)
+                # F12-driven: refresh Cartographer FOLDER subtree (multi-file sync).
+                # TASK-DISPATCHED (not inline) for the same reason as
+                # refresh_file_node above (the quiescence await in the chain).
                 if action == 'refresh_folder_node':
-                    try:
-                        await _handle_refresh_folder_node(data, websocket)
-                    except Exception as e:
-                        log_event(
-                            f"refresh_folder_node handler error: {e}",
-                            "WS_HANDLER",
+                    create_isolated_context_task(
+                        _spawn_ws_result_handler(
+                            _handle_refresh_folder_node, data, websocket,
+                            result_action="refresh_folder_node_result",
                         )
-                        try:
-                            await websocket.send(
-                                json.dumps(
-                                    {
-                                        "action": "refresh_folder_node_result",
-                                        "success": False,
-                                        "node_id": data.get('node_id'),
-                                        "error": str(e),
-                                    }
-                                )
-                            )
-                        except Exception:
-                            # Best-effort only; do not crash the handler on error reporting
-                            pass
+                    )
                     continue
 
                 # F12 popup: batch-apply Workflowy metadata (tags/comment/role)
@@ -9131,6 +9165,23 @@ mcp = FastMCP(
 
 
 REGISTRATION_PROFILE = resolve_mcp_registration_profile()
+# Import-time, env-only (WORKFLOWY_MCP_PARAMS_SCHEMA=object|union; default
+# object; blank = unset; invalid non-blank raises here, before any tool is
+# registered). Selects the PUBLISHED params schema of the six family tools
+# (see transforms.ParamsSchemaTransform) and the matching hint-line text of
+# their always-loaded descriptions. Runtime acceptance is mode-independent.
+PARAMS_SCHEMA_MODE = resolve_params_schema_mode()
+# The `describe` hint line of the SIX in-scope family descriptions follows the
+# published schema: object mode shows the params={...} convention (params is
+# advertised REQUIRED, so a bare verb-only call is never modelled); union mode
+# is byte-identical to the pre-flag text. glimpse / lightning_rod keep their
+# own literal hint lines and are NOT routed through this constant.
+_FAMILY_DESCRIBE_HINT_LINE = (
+    "\nUse verb='describe' with params={'detail':'index'} or "
+    "params={'of':'OPERATION','detail':'full'}"
+    if PARAMS_SCHEMA_MODE == "object"
+    else "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'"
+)
 
 
 # @beacon[
@@ -9419,9 +9470,18 @@ _consolidated_tool = _profile_tool("consolidated")
 # FastMCP 2.13.x and the apply_* helper silently no-ops there, leaving the
 # legacy install behaviorally identical to before. The new venv install at
 # the new repo runs FastMCP 3.3.1 and the workaround activates there.
-from .transforms import apply_strip_output_schema_workaround  # noqa: E402
+from .transforms import (  # noqa: E402
+    apply_params_schema_transform,
+    apply_strip_output_schema_workaround,
+)
 
 apply_strip_output_schema_workaround(mcp)
+# Published-params-schema override for the six family tools: attached only
+# in `object` mode; a no-op (returns False) in `union` mode or on a FastMCP
+# 2.x install. Advertisement only -- the tool signatures and the runtime
+# acceptance path (FunctionTool.run -> TypeAdapter -> _normalize_params) are
+# untouched in both modes.
+apply_params_schema_transform(mcp, PARAMS_SCHEMA_MODE)
 
 
 # In-memory job management for long-running operations (ETCH, NEXUS, etc.)
@@ -14786,7 +14846,7 @@ _SYSTEM_TOOL_DESCRIPTION = (
     SYSTEM_REGISTRY.family_summary
     + "\n"
     + "\n".join(SYSTEM_REGISTRY.index_lines())
-    + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'."
+    + _FAMILY_DESCRIBE_HINT_LINE + "."
 )
 
 
@@ -33528,37 +33588,37 @@ _ANCHOR_TOOL_DESCRIPTION = (
     + "\nheadings_only renders: " + _HEADINGS_ONLY_DESCRIPTION
     + "\n"
     + "\n".join(ANCHOR_REGISTRY.index_lines())
-    + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'"
-    " -- required for nested payloads (point.capture nodes, point.extract ranges)."
+    + _FAMILY_DESCRIBE_HINT_LINE
+    + " -- required for nested payloads (point.capture nodes, point.extract ranges)."
 )
 _SLICE_GROUP_TOOL_DESCRIPTION = (
     SLICE_GROUP_REGISTRY.family_summary
     + "\nheadings_only renders: " + _HEADINGS_ONLY_DESCRIPTION
     + "\n"
     + "\n".join(SLICE_GROUP_REGISTRY.index_lines())
-    + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'"
-    " -- required for the nested lens (LensSpec) payload."
+    + _FAMILY_DESCRIBE_HINT_LINE
+    + " -- required for the nested lens (LensSpec) payload."
 )
 _NODE_TOOL_DESCRIPTION = (
     NODE_REGISTRY.family_summary
     + "\n"
     + "\n".join(NODE_REGISTRY.index_lines())
-    + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'"
-    " -- required for nested payloads (nodes, note_edits)."
+    + _FAMILY_DESCRIBE_HINT_LINE
+    + " -- required for nested payloads (nodes, note_edits)."
 )
 _TAG_TOOL_DESCRIPTION = (
     TAG_REGISTRY.family_summary
     + "\n"
     + "\n".join(TAG_REGISTRY.index_lines())
-    + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'"
-    " -- required for the nested operations payload."
+    + _FAMILY_DESCRIBE_HINT_LINE
+    + " -- required for the nested operations payload."
 )
 _BEACON_TOOL_DESCRIPTION = (
     BEACON_REGISTRY.family_summary
     + "\n"
     + "\n".join(BEACON_REGISTRY.index_lines())
-    + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'"
-    " -- required for nested payloads (operations, symbols)."
+    + _FAMILY_DESCRIBE_HINT_LINE
+    + " -- required for nested payloads (operations, symbols)."
 )
 
 

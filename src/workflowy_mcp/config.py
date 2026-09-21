@@ -38,6 +38,15 @@ if os.getenv("WORKFLOWY_DEV_MODE") or os.getenv("WORKFLOWY_LOAD_ENV"):
 _CONFIG_ENV_VAR = "WORKFLOWY_NEXUS_CONFIG"
 _MCP_PROFILE_ENV_VAR = "WORKFLOWY_MCP_PROFILE"
 _VALID_MCP_REGISTRATION_PROFILES = ("legacy", "consolidated")
+# Import-time published-`params`-schema switch for the six family tools
+# (anchor/node/tag/beacon/system/slice_group). ENVIRONMENT-ONLY -- there is
+# deliberately no raw-config fallback key (ServerConfig is extra="forbid", so
+# an undeclared key would crash load_server_config() at lifespan start).
+# `object` (default) advertises params as a REQUIRED open object; `union`
+# advertises today's anyOf[object,string,null] optional shape. Runtime
+# acceptance is identical in both modes (the tool signatures never change).
+_PARAMS_SCHEMA_ENV_VAR = "WORKFLOWY_MCP_PARAMS_SCHEMA"
+_VALID_PARAMS_SCHEMA_MODES = ("object", "union")
 # Test-runtime isolation seam (S02 round 4, recorded deviation): when set,
 # get_runtime_base_dir() and get_cartographer_jobs_dir() resolve beneath
 # this directory instead of the operator's per-user runtime location.  The
@@ -548,6 +557,37 @@ def resolve_mcp_registration_profile() -> str:
         raw_config, _meta = _discover_raw_config()
         raw_profile = raw_config.get("mcpProfile", "consolidated")
     return normalize_mcp_registration_profile(raw_profile)
+
+
+# @beacon[
+#   id=mcp-api@normalize-params-schema-mode,
+#   role=normalize_params_schema_mode,
+#   slice_labels=nexus--config,nexus-loading-flow,nexus--mcp-api,
+#   kind=ast,
+#   comment=Normalize (strip+lower) and fail-loud validate the two published-params-schema modes (object | union) for the six family tools,
+# ]
+def normalize_params_schema_mode(value: Any) -> str:
+    """Return a supported normalized params-schema mode or fail loudly."""
+    normalized = str(value).strip().lower()
+    if normalized not in _VALID_PARAMS_SCHEMA_MODES:
+        valid = ", ".join(_VALID_PARAMS_SCHEMA_MODES)
+        raise ValueError(f"Invalid MCP params schema mode {value!r}; valid values: {valid}")
+    return normalized
+
+
+# @beacon[
+#   id=mcp-api@resolve-params-schema-mode,
+#   role=resolve_params_schema_mode,
+#   slice_labels=nexus--config,nexus-loading-flow,nexus--mcp-api,
+#   kind=ast,
+#   comment=Credential-free import-time bootstrap of the published-params-schema mode: a non-blank WORKFLOWY_MCP_PARAMS_SCHEMA wins (invalid raises at import); blank/whitespace/absent is unset and yields the `object` default; environment-only by decision -- no config-file key,
+# ]
+def resolve_params_schema_mode() -> str:
+    """Resolve the import-time published-params-schema mode (env-only)."""
+    env_mode = os.environ.get(_PARAMS_SCHEMA_ENV_VAR)
+    if env_mode is not None and env_mode.strip():
+        return normalize_params_schema_mode(env_mode)
+    return "object"
 
 
 def _parse_env_bool(raw: str) -> bool:
