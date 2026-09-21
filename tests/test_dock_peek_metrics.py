@@ -148,7 +148,9 @@ def test_real_boundary_one_index_no_live_reads_and_nested_dock_gates(monkeypatch
     import workflowy_mcp.dock_peek_metrics as module
     builder = Mock(wraps=module.build_dock_peek_index)
     monkeypatch.setattr(module, "build_dock_peek_index", builder)
-    result = dispatch(dock_handle=handle, detail="full", recursive=recursive)
+    # include_completed=True: this test's subject is the walk/index/boundary,
+    # not the completed policy (U6 hides the completed row C by default).
+    result = dispatch(dock_handle=handle, detail="full", recursive=recursive, include_completed=True)
     assert result["success"] is True and result["recursive"] is recursive
     assert [row["uuid"] for row in result["rows"]] == ids
     assert [row["depth"] for row in result["rows"]] == depths
@@ -175,7 +177,9 @@ def test_real_boundary_one_index_no_live_reads_and_nested_dock_gates(monkeypatch
 
 def test_compact_flags_legend_ap_column_indentation_and_root_summary(monkeypatch):
     setup(monkeypatch)
-    result = dispatch(recursive=True)
+    # include_completed=True keeps the completed row C visible (U6 hides it
+    # by default) so the ✓-marker and geometry assertions stay on subject.
+    result = dispatch(recursive=True, include_completed=True)
     assert "Key: ⚓ Dock (recursion stops here) · ⭐ favorite Dock · Ⓛ local Dock · ✓ completed" in result
     assert " ▸3 · desc:8 · self:" in result.splitlines()[0]
     body = result.split("\n\n", 1)[1].splitlines()
@@ -192,9 +196,15 @@ def test_compact_flags_legend_ap_column_indentation_and_root_summary(monkeypatch
 
 def test_default_direct_mode_and_no_count_knob(monkeypatch):
     setup(monkeypatch)
+    # U6: the completed row C is hidden by default; the header counts the
+    # displayed rows and names the hidden one.
     result = dispatch()
-    assert "3 children" in result.splitlines()[0]
-    assert len(result.split("\n\n", 1)[1].splitlines()) == 3
+    assert "2 children · 1 completed hidden" in result.splitlines()[0]
+    assert len(result.split("\n\n", 1)[1].splitlines()) == 2
+    # The opt-in restores the pre-U6 inventory.
+    opted = dispatch(include_completed=True)
+    assert "3 children" in opted.splitlines()[0]
+    assert len(opted.split("\n\n", 1)[1].splitlines()) == 3
     plain = dispatch(show_counts=False, show_description=False)
     assert "▸" not in plain and "self:" not in plain
     assert "Key: ⚓" in plain
@@ -240,7 +250,9 @@ def test_snapshot_publication_elsewhere_cannot_change_metrics_or_traversal(monke
         monkeypatch.setattr(client._cache_view_publisher, "capture", lambda: next_view)
         return value
     monkeypatch.setattr(server, "_resolve_generic_node_handle", resolving)
-    result = dispatch(detail="full", recursive=True)
+    # include_completed=True: the subject is snapshot isolation, not the
+    # completed policy (U6 hides the completed row by default).
+    result = dispatch(detail="full", recursive=True, include_completed=True)
     assert result["root_metrics"]["descendant_count"] == 8
     assert len(result["rows"]) == 6
     client._adopt_coherence_head.assert_awaited_once()

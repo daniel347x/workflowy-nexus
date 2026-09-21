@@ -27433,7 +27433,7 @@ def _dock_peek_description_excerpt(root_note: Any) -> str | None:
 #   role=ƒ _render_dock_peek_raw_text(dock_name, root_note, rows, show_ids, show_counts, show_description, max_chars, max_description_chars, root_metrics, recursive, descend_policy, selection, sort),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
 #   kind=ast,
-#   comment=Pure compact Dock-peek serializer. One globally padded AP-only column over visible rows; blank for missing APs, no column if none. Names are shown in full (trailing #tags included) -- max_chars is an opt-in middle-ellipsis budget, 0/None = unlimited. The Dock's own '> …' description excerpt is budgeted SEPARATELY (max_description_chars, default 256, CF-MST-015; the name budget never touches it and show_description=false still suppresses it entirely). Only the trimmed body indents (four spaces per real node depth) and only while the rows are the plain document-order walk: a recent-N selection or a timestamp sort renders FLAT (a timestamp order is not a tree order; depth stays in the JSON). The header names the selection/order, including 'N completed hidden' while a recency view excludes completed rows. Optional UUID prefixes live in the body, not the AP column. Four source metrics and Dock/favorite/local/completed flags (marker order ⚓ ⭐ Ⓛ ✓; ⭐ only on a Dock row) with a policy-aware legend. No acquisition, source mutation, document rendering or traversal decisions.
+#   comment=Pure compact Dock-peek serializer. One globally padded AP-only column over visible rows; blank for missing APs, no column if none. Names are shown in full (trailing #tags included) -- max_chars is an opt-in middle-ellipsis budget, 0/None = unlimited. The Dock's own '> …' description excerpt is budgeted SEPARATELY (max_description_chars, default 256, CF-MST-015; the name budget never touches it and show_description=false still suppresses it entirely). Only the trimmed body indents (four spaces per real node depth) and only while the rows are the plain document-order walk: a recent-N selection or a timestamp sort renders FLAT (a timestamp order is not a tree order; depth stays in the JSON). The header names the selection/order, including 'N completed hidden' whenever the default completed-exclusion removed rows (recency views AND the plain inventory alike, U6/J11). Optional UUID prefixes live in the body, not the AP column. Four source metrics and Dock/favorite/local/completed flags (marker order ⚓ ⭐ Ⓛ ✓; ⭐ only on a Dock row) with a policy-aware legend. No acquisition, source mutation, document rendering or traversal decisions.
 # ]
 def _render_dock_peek_raw_text(
     *,
@@ -27479,6 +27479,10 @@ def _render_dock_peek_raw_text(
             child_noun += f" · {selection_phrase}"
             if recursive:
                 child_noun += " · flat, depth in JSON"
+        elif selection_phrase:
+            # Document order: selection_phrase is exactly " · N completed
+            # hidden" when the default exclusion removed rows ("" otherwise).
+            child_noun += selection_phrase
         count_prefix = f"{count} "
     id_note = (
         "AP-IDs aligned left · [xxxxxxxx] UUID prefixes in body"
@@ -28189,7 +28193,7 @@ async def _anchor_dock_demote_impl(
 #   role=⚡ _anchor_dock_peek_impl(dock_handle, target_tab, detail, show_ids, show_counts, show_description, max_chars, recursive, descend_policy, recent, recent_by, sort_by, sort_direction, include_completed),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
 #   kind=ast,
-#   comment=Dock-peek read-only inventory front: existing one config read/resolver/pinned map and owned source-metrics index. Direct children remain default; recursive=true uses real node depth and stops at nested Docks unless descend_policy='all' explicitly opens them (global and local alike). Rows carry the FULL node name verbatim (trailing #tags included; title/tags split alongside) plus the item's own created_at/modified_at. recent=N selects the N newest walked rows on recent_by (default modified) and sort_by/sort_direction order the whole inventory -- one pure policy (apply_dock_peek_recency) applied between the walk and BOTH renderers so compact and detail='full' select identical items; neither knob given = document order, unchanged. Completed rows are marked but LISTED in the document-order inventory; while recency is active they leave the candidate pool by default (include_completed=true opts in) -- the filter lives solely inside the policy. detail='full' additionally carries the Dock's untruncated one-line 'description'; the compact '> …' excerpt budgets it at 256 chars. Totals always cover the full subtree. No new live reads, mutation claims, cache publication, renderer or broker path.
+#   comment=Dock-peek read-only inventory front: existing one config read/resolver/pinned map and owned source-metrics index. Direct children remain default; recursive=true uses real node depth and stops at nested Docks unless descend_policy='all' explicitly opens them (global and local alike). Rows carry the FULL node name verbatim (trailing #tags included; title/tags split alongside) plus the item's own created_at/modified_at. recent=N selects the N newest walked rows on recent_by (default modified) and sort_by/sort_direction order the whole inventory -- one pure policy (apply_dock_peek_recency) applied between the walk and BOTH renderers so compact and detail='full' select identical items; neither knob given = document order, unchanged. Completed rows are marked but HIDDEN by default on EVERY view -- recency, timestamp sort, and the plain document-order inventory alike (U6/J11; include_completed=true opts back in) -- the filter lives solely inside the policy. detail='full' additionally carries the Dock's untruncated one-line 'description'; the compact '> …' excerpt budgets it at 256 chars. Totals always cover the full subtree. No new live reads, mutation claims, cache publication, renderer or broker path.
 # ]
 async def _anchor_dock_peek_impl(
     dock_handle: str,
@@ -28218,10 +28222,11 @@ async def _anchor_dock_peek_impl(
     ``modified``, default ``modified`` -- the item's OWN timestamp) and
     implies ``sort_by=recent_by, sort_direction='desc'`` unless overridden;
     ``sort_by`` alone reorders the whole inventory (``sort_direction`` default
-    ``asc``); neither given = document order. While recency is active,
-    completed rows neither consume ``recent`` slots nor appear in a timestamp
-    sort unless ``include_completed=true`` (the plain document-order
-    inventory always lists them with their ✓ marker). With ``recursive=true``
+    ``asc``); neither given = document order. Completed rows are hidden by
+    default on EVERY view -- they neither consume ``recent`` slots nor
+    appear in a timestamp sort nor appear in the plain document-order
+    inventory (U6/J11) -- unless ``include_completed=true`` lists them
+    again with their ✓ marker. With ``recursive=true``
     the selection is taken from every walked row (``descend_policy``
     respected) and the output is flat in timestamp order -- ``depth`` stays
     as data, ancestors are never injected or counted.
@@ -28349,9 +28354,11 @@ async def _anchor_dock_peek_impl(
                 for descendant in reversed(children_by_parent.get(child_id, ()))
             )
     # SKWSXO: ONE recency policy between the walk and BOTH renderers, so the
-    # compact text and the full JSON select exactly the same items. CF-MST-016:
-    # the completed-exclusion for recency views lives inside that policy, the
-    # ONE place in peek where a completed row can be filtered.
+    # compact text and the full JSON select exactly the same items.
+    # CF-MST-016 + U6/J11: the completed-exclusion for EVERY peek view
+    # (recency, timestamp sort, and the plain document-order inventory)
+    # lives inside that policy, the ONE place in peek where a completed
+    # row can be filtered.
     rows, selection, sort = apply_dock_peek_recency(
         rows,
         recent=recent,
@@ -30191,8 +30198,8 @@ def build_anchor_registry() -> OperationRegistry:
             "A Dock doubles as an ad-hoc to-do list: dock.peek recent=N, "
             "recent_by='created' shows arrivals; recent_by='modified' (default) "
             "shows current attention -- what was worked on or touched most "
-            "recently; recency views hide completed items by default "
-            "(include_completed=true shows them). To choose that view, anchor.point.touch an ordered working set "
+            "recently; peek views hide completed items by default, the plain "
+            "inventory included (include_completed=true shows them). To choose that view, anchor.point.touch an ordered working set "
             "(first handle = highest priority = newest afterwards; ~1 s per "
             "item) and dock.peek recent=N brings it back in that order without "
             "moving bullets. Names are shown in full, tags included. Curation pass: "
@@ -30579,8 +30586,8 @@ def build_anchor_registry() -> OperationRegistry:
                 "node inventory. recent=N shows the N most recent items by recent_by "
                 "('modified' default = current attention; 'created' = arrivals); "
                 "sort_by/sort_direction order the whole inventory by timestamp; neither = "
-                "document order. Recency views hide ✓ completed by default "
-                "(include_completed=true includes them). Full names with #tags; the Dock's "
+                "document order. ✓ completed rows are hidden by default in EVERY view, "
+                "the plain inventory included (include_completed=true includes them). Full names with #tags; the Dock's "
                 "own '> …' description excerpt budgets at 256 chars (detail='full' carries "
                 "it untruncated). Nested Docks stop recursion by default; "
                 "descend_policy='all' enters global/local Docks too. ⚓ Dock; ⭐ favorite; Ⓛ local; "
@@ -30599,7 +30606,7 @@ def build_anchor_registry() -> OperationRegistry:
                     "recent_by": {"type": ["string", "null"], "enum": ["created", "modified", None], "description": "Recency basis for recent=N: the item's OWN created_at or modified_at (int epoch seconds). Default 'modified'. Requires recent."},
                     "sort_by": {"type": ["string", "null"], "enum": ["none", "created", "modified", None], "description": "Order the WHOLE inventory by the item's own timestamp; 'none' (default without recent) = document order. A timestamp order also hides completed rows by default (include_completed to include). Pass sort_by='none' with recent=N to keep the N newest in document order."},
                     "sort_direction": {"type": ["string", "null"], "enum": ["asc", "desc", None], "description": "asc = oldest first (default for a bare sort_by); desc = newest first (default when recent is given). The header always states which."},
-                    "include_completed": {"type": "boolean", "default": False, "description": "Recency views only (recent=N or a timestamp sort_by): true lets completed children consume slots and appear in the output. Default false keeps them out of the recency pool -- completing a to-do modifies it, so the attention view would otherwise fill with ✓ rows; selection.completed_excluded counts the hidden ones and the compact header says 'N completed hidden'. The plain document-order inventory ALWAYS lists completed rows with their ✓ marker, whatever this flag says."},
+                    "include_completed": {"type": "boolean", "default": False, "description": "Applies to EVERY view -- the plain document-order inventory as well as recency views (recent=N or a timestamp sort_by). Default false hides completed children everywhere: they consume no recency slots and no longer appear in the document-order inventory either -- completing a to-do modifies it, so time-ordered views would otherwise fill with ✓ rows and the inventory would hide what is left to do. selection.completed_excluded counts the hidden ones and the compact header says 'N completed hidden'. true lists them again with their ✓ marker (the escape hatch)."},
                     "detail": {"type": ["string", "null"], "enum": ["compact", "full", None], "description": "compact (default): raw-text inventory; full: structured rows, recursion flag, root_metrics, selection and sort."},
                     "show_ids": {"type": "boolean", "description": "Compact-mode: add bracketed 8-char UUID prefixes to the indented body. The globally aligned left column ALWAYS contains only intact AP-IDs, blank when absent; if no displayed row has an AP-ID the column disappears. Default false: no UUID fallback."},
                     "show_counts": {"type": "boolean", "default": True, "description": "Compact-mode: show all four source metrics on rows and the Dock header (children, descendants, self size, subtree size)."},
@@ -30625,9 +30632,10 @@ def build_anchor_registry() -> OperationRegistry:
                 "including AP-IDs, tags and AST/beacon metadata, with no stripping or JSON/generated-render "
                 "overhead. subtree_bytes includes self. Compact sizes use B/KiB/MiB/etc. Source totals include "
                 "ALL descendants, including completed/suppressed and content behind nested Dock signposts; "
-                "they are not displayed-row counts or live verification. The document-order inventory lists "
-                "completed nodes and marks them ✓; recency selection (recent=N) and timestamp sorts exclude "
-                "completed rows by default (include_completed=true includes them; completed_excluded counts the hidden). "
+                "they are not displayed-row counts or live verification. Completed rows are excluded by "
+                "default from EVERY view -- recency selection (recent=N), timestamp sorts, AND the "
+                "document-order inventory (include_completed=true lists them again, marked ✓; "
+                "completed_excluded counts the hidden on every path). "
                 "With recursive=true, nested Docks are emitted but not entered unless descend_policy='all'; "
                 "recent=N then selects from every walked row (ancestors are never injected or counted). "
                 "One pinned snapshot/config acquisition, "
@@ -30635,6 +30643,7 @@ def build_anchor_registry() -> OperationRegistry:
             )},
             examples=(
                 {"call": {"verb": "dock.peek", "params": {"dock_handle": "UUID"}}},
+                {"call": {"verb": "dock.peek", "params": {"dock_handle": "UUID", "include_completed": True}}},
                 {"call": {"verb": "dock.peek", "params": {"dock_handle": "UUID", "recent": 20}}},
                 {"call": {"verb": "dock.peek", "params": {"dock_handle": "UUID", "recent": 20, "recent_by": "created"}}},
                 {"call": {"verb": "dock.peek", "params": {"dock_handle": "UUID", "recent": 20, "include_completed": True}}},

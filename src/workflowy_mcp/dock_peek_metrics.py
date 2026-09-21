@@ -106,7 +106,7 @@ def node_timestamp(node: Mapping[str, Any], basis: str) -> int | None:
 #   id=dock-peek@recency-selection,
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
 #   kind=ast,
-#   comment=Pure Dock-peek recency policy shared by compact AND detail='full' so both select identical items: recent=N keeps the N newest walked rows on the ITEM's own created_at/modified_at (recent_by, default modified; ancestors are never injected or counted), then the whole result is ordered by sort_by/sort_direction (recent implies sort_by=recent_by desc unless overridden; 'none' keeps document order). THE completed filter for peek's recency views lives HERE and nowhere else: while recency is active (recent=N or a timestamp sort_by), rows already flagged completed are excluded from the candidate pool and never consume slots unless include_completed=true; the plain document-order walk is NEVER filtered here (the inventory keeps listing ✓ rows -- peek's walk marks completed via the shared _node_is_completed predicate; this policy only consumes the row flag). Missing timestamps sink last under either direction; ties keep document order. Returns owned row copies plus a selection/sort description (selection carries completed_excluded) for the header and JSON.
+#   comment=Pure Dock-peek recency policy shared by compact AND detail='full' so both select identical items: recent=N keeps the N newest walked rows on the ITEM's own created_at/modified_at (recent_by, default modified; ancestors are never injected or counted), then the whole result is ordered by sort_by/sort_direction (recent implies sort_by=recent_by desc unless overridden; 'none' keeps document order). THE completed filter for dock.peek lives HERE and nowhere else: rows already flagged completed are excluded from the candidate pool by default on EVERY path -- recency views (recent=N or a timestamp sort_by) AND the plain document-order inventory -- unless include_completed=true opts back in (U6/J11: the inventory no longer lists ✓ rows by default). Peek's walk marks completed via the shared _node_is_completed predicate; this policy only consumes the row flag. Missing timestamps sink last under either direction; ties keep document order. Returns owned row copies plus a selection/sort description (selection carries completed_excluded) for the header and JSON.
 # ]
 def apply_dock_peek_recency(
     rows: list[dict[str, Any]],
@@ -121,15 +121,15 @@ def apply_dock_peek_recency(
 
     ``rows`` are the walked peek rows in document order, each carrying
     ``created_at`` / ``modified_at`` (int seconds or None) and the walk's
-    ``completed`` flag. Neither ``recent`` nor a timestamp ``sort_by`` given
-    -> the rows come back unchanged, in document order (completed rows
-    included -- the plain inventory lists them with their ✓ marker). While
-    recency IS active, completed rows leave the candidate pool by default
-    (they never consume ``recent`` slots and never appear in a timestamp
-    sort) unless ``include_completed``; rationale: completing a to-do
-    modifies it, so a cleanup pass would otherwise dominate the
-    current-attention view with ✓ rows. Validation of the raw knobs is the
-    caller's; this helper trusts already-normalized values.
+    ``completed`` flag. Completed rows leave the candidate pool by default
+    on EVERY path -- the plain document-order inventory as well as recency
+    views (they never consume ``recent`` slots, never appear in a timestamp
+    sort, and no longer appear in the inventory) -- unless
+    ``include_completed`` lists them again with their ✓ marker. Rationale:
+    completing a to-do modifies it, so a cleanup pass would otherwise
+    dominate the current-attention view with ✓ rows, and an inventory that
+    lists them hides what is actually left to do. Validation of the raw
+    knobs is the caller's; this helper trusts already-normalized values.
 
     Returns ``(rows, selection, sort)`` where ``selection`` is
     ``{recent, recent_by, candidates, selected, completed_excluded}``
@@ -150,11 +150,11 @@ def apply_dock_peek_recency(
             "desc" if (recent is not None and effective_sort in DOCK_PEEK_RECENCY_BASES) else "asc"
         )
 
-    # CF-MST-016: the ONE completed filter for peek's recency views. Active
-    # only while recency drives selection/ordering; the document-order
-    # inventory below is never filtered (✓ rows stay listed).
-    recency_active = recent is not None or effective_sort in DOCK_PEEK_RECENCY_BASES
-    if recency_active and not include_completed:
+    # CF-MST-016 + U6/J11: the ONE completed filter for dock.peek, every
+    # view. Completed rows leave the candidate pool by default on the
+    # recency selection, a timestamp sort, AND the plain document-order
+    # inventory alike; include_completed=true is the escape hatch.
+    if not include_completed:
         pool = [row for row in rows if not row.get("completed")]
         completed_excluded = len(rows) - len(pool)
     else:
@@ -194,7 +194,13 @@ def apply_dock_peek_recency(
 def describe_dock_peek_selection(
     selection: Mapping[str, Any], sort: Mapping[str, Any], *, recursive: bool,
 ) -> str:
-    """One header phrase naming the selection and order (compact text)."""
+    """One header phrase naming the selection and order (compact text).
+
+    The plain document-order path has no selection/order to name: the
+    phrase is empty unless completed rows were excluded, in which case it
+    is exactly `` · N completed hidden`` so the inventory is never
+    silently shorter.
+    """
     direction_word = "newest first" if sort.get("direction") == "desc" else "oldest first"
     hidden = int(selection.get("completed_excluded") or 0)
     hidden_note = f" · {hidden} completed hidden" if hidden > 0 else ""
@@ -213,7 +219,9 @@ def describe_dock_peek_selection(
         return phrase + hidden_note
     if sort.get("by") in DOCK_PEEK_RECENCY_BASES:
         return f"sorted by {sort.get('by')} ({direction_word})" + hidden_note
-    return ""
+    # Document order: no selection/order phrase, but the hidden-completed
+    # count still surfaces ("" when nothing was excluded).
+    return hidden_note
 
 
 def _content_size(value: int | None) -> str:

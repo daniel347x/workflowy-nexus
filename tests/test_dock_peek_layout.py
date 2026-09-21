@@ -75,7 +75,9 @@ def test_policy_only_controls_existing_recursive_walk(monkeypatch, policy, recur
     import workflowy_mcp.dock_peek_metrics as metrics
     builder = Mock(wraps=metrics.build_dock_peek_index)
     monkeypatch.setattr(metrics, "build_dock_peek_index", builder)
-    result = dispatch(detail="full", recursive=recursive, descend_policy=policy)
+    # include_completed=True: the subject is descend_policy traversal, not
+    # the completed policy (U6 hides the completed row by default).
+    result = dispatch(detail="full", recursive=recursive, descend_policy=policy, include_completed=True)
     if not recursive:
         expected = [A, B, C]
         depths = [0, 0, 0]
