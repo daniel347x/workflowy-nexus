@@ -1,6 +1,7 @@
 // ============================================================================
 // test_favorite_postfix_settings.js — Unit 4 (extension): the favorite-anchor
-// postfix settings shape + the Anchors-popup favorites wiring.
+// postfix settings shape + the Anchors-popup favorites wiring; extended in
+// U6 item 2 for the Saved-Tabs Dock picker's ⭐ paint + Favorites-only toggle.
 //
 // Covers (contract [ap:7CYWWE] §6.11 rev 1 / DoD §11.9):
 //   • DEFAULT — DEFAULT_EXTENSION_SETTINGS carries
@@ -16,10 +17,14 @@
 //   • WIRE — requestAnchorListForWidget puts favorites_only in the
 //     list_anchors_for_widget frame; the Anchors popup orchestrator defaults
 //     favoritesOnly TRUE (the public shortlist default) while the Saved-Tabs
-//     Dock picker sends false-by-omission (§6.11.5/§6.11.6).
+//     Dock picker defaults favoritesOnly OFF in its orchestrator (full
+//     inventory) and sends the toggle state (U6 item 2; §6.11.5/§6.11.6).
 //   • PAINT — the popup paints ⭐ from is_favorite (tree + flat painters),
 //     the favorites-only/all toggle re-requests (NOT persisted), and the
 //     server-composed favorites_notice line tolerates a pre-favorites reply.
+//     The Saved-Tabs picker mirrors all three (U6 item 2): ⭐ in its addRows
+//     walker (before [local], OUT of nameStr), its own Favorites-only toggle
+//     with J6 mutual preservation, and the same absent-tolerant notice paint.
 //   • OPTIONS — the options.html field exists and options.js loads + persists
 //     it with the ['fav'] fallback (§6.11.3).
 //
@@ -207,23 +212,25 @@ console.log('— WIRE (§6.11.5/§6.11.6) —');
     'Anchors popup orchestrator defaults favoritesOnly TRUE (the public shortlist default)');
   const pickerRegion = regionBetween(clientSrc,
     'async function openSavedTabsDockPicker(opts) {',
-    'showSavedTabsDockPickerPopup(res, !!o.showLocalAnchors);');
-  ok(!pickerRegion.includes('favoritesOnly') && !pickerRegion.includes('favorites_only'),
-    'Saved-Tabs Dock picker sends false-by-omission (full inventory preserved)');
+    'showSavedTabsDockPickerPopup(res, !!o.showLocalAnchors, favoritesOnly);');
+  ok(pickerRegion.includes('const favoritesOnly = !!o.favoritesOnly;'),
+    'Saved-Tabs Dock picker defaults favoritesOnly OFF in ONE place (the orchestrator; full inventory preserved)');
+  ok(pickerRegion.includes('favoritesOnly: favoritesOnly,'),
+    'Saved-Tabs Dock picker sends the toggle state as favorites_only (default false = full inventory)');
 }
 
 console.log('— PAINT (popup) —');
 {
   const treeRegion = regionBetween(clientSrc,
-    'function _renderAnchorTreeInto(treeChildren, container, depth) {',
-    'function _renderAnchorFlatInto(sessions, container) {');
+    'function _renderAnchorTreeInto(treeChildren, container, depth, popupOpts) {',
+    'function _renderAnchorFlatInto(sessions, container, popupOpts) {');
   ok(treeRegion.includes("node.is_favorite ? ' ⭐' : ''"),
     'tree painter marks ⭐ from is_favorite');
   ok(treeRegion.indexOf("node.is_favorite ? ' ⭐' : ''")
       < treeRegion.indexOf("node.is_local ? '  [local]' : ''"),
     '⭐ paints before [local] (server compact ⭐-before-Ⓛ order)');
   const flatRegion = regionBetween(clientSrc,
-    'function _renderAnchorFlatInto(sessions, container) {',
+    'function _renderAnchorFlatInto(sessions, container, popupOpts) {',
     'function copyTextForAnchorPopup(text) {');
   ok(flatRegion.includes("(s && s.is_favorite) ? ' ⭐' : ''"),
     'flat painter marks ⭐ from is_favorite');
@@ -242,6 +249,38 @@ console.log('— PAINT (popup) —');
     'popup paints the server-composed favorites_notice verbatim');
   ok(popupRegion.includes("typeof res.favorites_notice === 'string'"),
     'notice paint tolerates a pre-favorites reply (absent key -> no line)');
+}
+
+console.log('— PAINT (picker — U6 item 2) —');
+{
+  const pickerPopRegion = regionBetween(clientSrc,
+    'function showSavedTabsDockPickerPopup(res, showLocalAnchors, favoritesOnly) {',
+    '//   id=saved-tabs@file-import,');
+  ok(pickerPopRegion.includes("(node && node.is_favorite) ? ' ⭐' : ''"),
+    'picker addRows paints ⭐ from is_favorite');
+  const pickerPaintRegion = regionBetween(clientSrc,
+    'nameEl.textContent = String((node && node.name) ||',
+    "nameEl.style.fontSize = '11px';");
+  ok(pickerPaintRegion.indexOf("(node && node.is_favorite) ? ' ⭐' : ''")
+      < pickerPaintRegion.indexOf("(node && node.is_local) ? '  [local]' : ''"),
+    'picker ⭐ paints before [local] (server compact ⭐-before-Ⓛ order, inside the nameEl paint expression)');
+  const pickerNameStrRegion = regionBetween(clientSrc,
+    "const nameStr = String((node && node.name) || '(unnamed)')",
+    "const row = document.createElement('div');");
+  ok(!pickerNameStrRegion.includes('is_favorite'),
+    'picker keeps ⭐ OUT of nameStr (the tooltip/status/last-used text reuse it)');
+  ok(pickerPopRegion.includes('is_favorite: !!(s && s.is_favorite)'),
+    'picker flat fallback carries is_favorite into addRows');
+  ok(pickerPopRegion.includes('favoritesBtn'),
+    'picker favorites-only/all toggle button exists in headerControls');
+  ok(pickerPopRegion.includes('openSavedTabsDockPicker({ favoritesOnly: !favoritesOnlyActive, showLocalAnchors: showLocalActive })'),
+    'picker favorites toggle re-requests flipped, carrying show-local (J6 mutual preservation)');
+  ok(pickerPopRegion.includes('openSavedTabsDockPicker({ showLocalAnchors: !showLocalActive, favoritesOnly: favoritesOnlyActive })'),
+    'picker show-local toggle carries the favorites state (the two toggles never reset each other)');
+  ok(pickerPopRegion.includes('res.favorites_notice'),
+    'picker paints the server-composed favorites_notice verbatim');
+  ok(pickerPopRegion.includes("typeof res.favorites_notice === 'string'"),
+    'picker notice paint tolerates a pre-Unit-4 reply (absent key -> no line)');
 }
 
 console.log('— OPTIONS (§6.11.3) —');

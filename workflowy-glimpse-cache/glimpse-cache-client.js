@@ -11615,14 +11615,22 @@
   //   role=async function openSavedTabsDockPicker(opts),
   //   slice_labels=nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
-  //   comment=Saved-Tabs Anchor-Dock PICKER (read-only, 3b): requestAnchorListForWidget — the widget Anchors button's OWN server-computed nested inventory (list_anchors_for_widget; NO parallel inventory, NO new server surface) — rendered in the SAME nested DFS order/indent as the Anchors popup; click a Dock to remember it as the last-used dock (savedTabsWriteLastDock → localStorage), the scan target of the "Latest from dock" import route and the save target once dock-save ships. Show/hide-local toggle mirrors the Anchors-popup precedent.,
+  //   comment=Saved-Tabs Anchor-Dock PICKER (read-only, 3b): requestAnchorListForWidget — the widget Anchors button's OWN server-computed nested inventory (list_anchors_for_widget; NO parallel inventory, NO new server surface) — rendered in the SAME nested DFS order/indent as the Anchors popup; click a Dock to remember it as the last-used dock (savedTabsWriteLastDock → localStorage), the scan target of the "Latest from dock" import route and the save target once dock-save ships. Show/hide-local toggle mirrors the Anchors-popup precedent. Rows paint ⭐ from the server-supplied is_favorite (kept OUT of nameStr, which the tooltip/status/last-used text reuse); the Favorites only ON/OFF toggle re-requests with favorites_only — the picker's default lives HERE, once: OFF (full inventory — the picker selects ANY Dock; the Anchors popup is the shortlist browser), and the server-composed favorites_notice paints verbatim when present.,
   // ]
   async function openSavedTabsDockPicker(opts) {
     const o = opts || {};
     closeSavedTabsPopup();
     setSavedTabsStatus('Loading Anchor Docks\u2026', true);
+    // The picker's favoritesOnly default lives HERE, once (the
+    // openAnchorListPopupFromServer single-default precedent): OFF — the
+    // picker selects ANY Dock to save as a tab, so it keeps the full
+    // inventory by default (its pre-favorites behaviour, purely additive);
+    // the in-popup toggle narrows to the ⭐ shortlist. (The Anchors popup,
+    // the shortlist browser, defaults TRUE instead.)
+    const favoritesOnly = !!o.favoritesOnly;
     const res = await requestAnchorListForWidget({
       showLocalAnchors: !!o.showLocalAnchors,
+      favoritesOnly: favoritesOnly,
       treeView: true,
       includeRawText: false,
     });
@@ -11631,14 +11639,18 @@
       setSavedTabsStatus('Dock picker failed: ' + msg, false);
       return;
     }
-    showSavedTabsDockPickerPopup(res, !!o.showLocalAnchors);
+    showSavedTabsDockPickerPopup(res, !!o.showLocalAnchors, favoritesOnly);
   }
 
   // The dock-picker popup (showSavedTabsExportPopup chrome; rows in the
   // server's nested DFS order with the _renderAnchorTreeInto indent idiom).
   // Click a row = remember that dock. Display: name + first 8 chars of the
-  // UUID (optional per the contract, included for disambiguation).
-  function showSavedTabsDockPickerPopup(res, showLocalAnchors) {
+  // UUID (optional per the contract, included for disambiguation). Rows
+  // paint ⭐ from the server-supplied is_favorite; the header carries the
+  // show-local toggle AND a Favorites only ON/OFF toggle (both re-request
+  // carrying EACH OTHER's state, the Unit-4 J6 mutual-preservation fix);
+  // the server-composed favorites_notice paints verbatim when present.
+  function showSavedTabsDockPickerPopup(res, showLocalAnchors, favoritesOnly) {
     closeSavedTabsPopup();
 
     const backdrop = document.createElement('div');
@@ -11689,6 +11701,7 @@
     headerControls.style.alignItems = 'center';
     headerControls.style.gap = '8px';
     const showLocalActive = !!showLocalAnchors;
+    const favoritesOnlyActive = !!favoritesOnly;
     const showLocalBtn = document.createElement('button');
     showLocalBtn.textContent = showLocalActive ? 'Hide local' : 'Show local';
     showLocalBtn.title = 'Toggle inclusion of local (hidden) anchors — the Anchors-popup precedent.';
@@ -11702,7 +11715,33 @@
     showLocalBtn.style.padding = '1px 6px';
     showLocalBtn.addEventListener('click', () => {
       closeSavedTabsPopup();
-      openSavedTabsDockPicker({ showLocalAnchors: !showLocalActive });
+      // Carry the current favorites state so the two toggles never reset
+      // each other (the Unit-4 J6 fix: either one re-requests with BOTH
+      // flags explicit).
+      openSavedTabsDockPicker({ showLocalAnchors: !showLocalActive, favoritesOnly: favoritesOnlyActive });
+    });
+    // Favorites only / All toggle. Same close-and-re-request idiom as the
+    // show-local toggle above (itself the Anchors popup's favorites-toggle
+    // precedent): flips favorites_only on a fresh request, carrying the
+    // show-local state so the two toggles never reset each other. NOT
+    // persisted (the show-local precedent); the picker defaults OFF — the
+    // full inventory (it selects ANY Dock; the Anchors popup is the
+    // shortlist browser). Server needs nothing: favorites_only:true already
+    // returns the shortlist plus favorites_fallback + favorites_notice.
+    const favoritesBtn = document.createElement('button');
+    favoritesBtn.textContent = favoritesOnlyActive ? 'Favorites only: ON' : 'Favorites only: OFF';
+    favoritesBtn.title = 'Toggle between the ⭐ favorites shortlist and the full Dock inventory. Not saved; the picker opens on the full inventory by default.';
+    favoritesBtn.style.background = 'transparent';
+    favoritesBtn.style.border = '1px solid #555';
+    favoritesBtn.style.borderRadius = '3px';
+    favoritesBtn.style.color = favoritesOnlyActive ? '#fc9' : '#aaa';
+    favoritesBtn.style.borderColor = favoritesOnlyActive ? '#fc9' : '#555';
+    favoritesBtn.style.cursor = 'pointer';
+    favoritesBtn.style.fontSize = '10px';
+    favoritesBtn.style.padding = '1px 6px';
+    favoritesBtn.addEventListener('click', () => {
+      closeSavedTabsPopup();
+      openSavedTabsDockPicker({ favoritesOnly: !favoritesOnlyActive, showLocalAnchors: showLocalActive });
     });
     const closeBtn = document.createElement('button');
     closeBtn.textContent = '\u2715';
@@ -11714,6 +11753,7 @@
     closeBtn.style.fontSize = '14px';
     closeBtn.addEventListener('click', closeSavedTabsPopup);
     headerControls.appendChild(showLocalBtn);
+    headerControls.appendChild(favoritesBtn);
     headerControls.appendChild(closeBtn);
     header.appendChild(title);
     header.appendChild(headerControls);
@@ -11734,6 +11774,23 @@
     hint.style.marginBottom = '6px';
     hint.style.flex = '0 0 auto';
     pop.appendChild(hint);
+
+    // Server-composed favorites notice (the zero-favorites fallback
+    // sentence, which names the tag to use — the Anchors popup's J6 paint).
+    // Painted verbatim: the server owns the vocabulary (favorite_tag_hint),
+    // the client classifies nothing. Absent on a null notice or a
+    // pre-Unit-4 daemon reply: no line.
+    const favoritesNotice = (res && typeof res.favorites_notice === 'string')
+      ? res.favorites_notice.trim() : '';
+    if (favoritesNotice) {
+      const notice = document.createElement('div');
+      notice.textContent = favoritesNotice;
+      notice.style.color = '#e8c87e';
+      notice.style.fontSize = '11px';
+      notice.style.marginBottom = '6px';
+      notice.style.flex = '0 0 auto';
+      pop.appendChild(notice);
+    }
 
     const body = document.createElement('div');
     body.style.flex = '1 1 auto';
@@ -11762,7 +11819,14 @@
         row.style.cursor = id ? 'pointer' : 'default';
         row.style.paddingLeft = (2 + (depth * 16)) + 'px';
         const nameEl = document.createElement('span');
-        nameEl.textContent = nameStr;
+        // ⭐ paints before [local] (the server compact render's ⭐-before-Ⓛ
+        // order, the _renderAnchorTreeInto precedent) and stays OUT of
+        // nameStr — that string is reused by the row tooltip and the
+        // last-used status text below, where a star would leak. is_favorite
+        // is absent on a pre-Unit-4 daemon reply, which simply paints no star.
+        nameEl.textContent = String((node && node.name) || '(unnamed)')
+          + ((node && node.is_favorite) ? ' ⭐' : '')
+          + ((node && node.is_local) ? '  [local]' : '');
         nameEl.style.fontSize = '11px';
         nameEl.style.color = (node && node.is_local) ? '#8ac' : '#e8c87e';
         nameEl.style.flex = '1 1 auto';
@@ -11803,7 +11867,7 @@
     } else if (res && Array.isArray(res.sessions)) {
       // Flat fallback shape (the showAnchorListPopup precedent tolerates it).
       (res.sessions || []).forEach((s) => {
-        addRows([{ id: (s && (s.id || s.uuid || s.node_id)) || '', name: (s && s.name) || '', is_local: !!(s && s.is_local) }], 0);
+        addRows([{ id: (s && (s.id || s.uuid || s.node_id)) || '', name: (s && s.name) || '', is_local: !!(s && s.is_local), is_favorite: !!(s && s.is_favorite) }], 0);
       });
     }
     if (!body.children.length) {
