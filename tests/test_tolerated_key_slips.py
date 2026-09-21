@@ -1,23 +1,29 @@
-"""Tolerated ``node_*`` -> ``note_*`` key slips at the params-normalization seam.
+"""Tolerated near-miss key slips at the params-normalization seam.
 
-Five mistaken spellings (``node_edits``, ``node_file``, ``node_search``,
-``node_replace``, ``node``) are absorbed silently in the one dispatch funnel
-(``_apply_tolerated_key_slips`` in ``mcp_api_registry``), beside the JSON-string
-grace, and advertised nowhere.  Locked here, per slip:
+A slipping key -- a model with the right intent typing the wrong spelling -- is
+absorbed silently in the one dispatch funnel (``_apply_tolerated_key_slips`` in
+``mcp_api_registry``), beside the JSON-string grace, and advertised nowhere.
+The U01 unit locked the five ``node_*``/``note_*`` slips; U02 widens the one
+table to every unambiguous near-miss the family surface admits (Brief
+``[ap:MOBKFJ]``), including the approved ``node`` -> ``content`` on
+``anchor.point.capture``.
+
+Locked here, per slip:
 
 (a) the mistaken spelling behaves byte-identically to the correct one --
     the handler receives identical kwargs and returns the identical result;
 (b) the mistaken spelling appears nowhere in ``tools/list`` or ``describe``
-    output (schema keys and serialized text);
+    output (schema keys, legacy aliases, and serialized text);
 (c) a correctly-spelled key is never overridden by the mistaken one;
-(d) a genuine ``nodes`` payload (point.capture / node.etch) is untouched, and a
-    slip that is itself a legitimate key of a verb is never shadowed;
+(d) a genuine real key is untouched, a slip that is itself a legitimate key of
+    a verb is never shadowed, and no slip is a published key/alias anywhere;
 (e) both spellings present with different values is the loud error.
 
-(b) and (d) are preservation assertions: they pass on the pre-fix tree by
-construction and exist to keep the grace invisible and the real key safe.
-(a), (c) and (e) are change-detecting: pre-fix every one of them is a
-``forbidden_parameter`` on the slip.
+(b), (d)'s preservation halves and the table-consistency check pass on the
+pre-fix tree by construction; they exist to keep the grace invisible and the
+real keys safe.  (a), (c) and (e) are change-detecting: pre-fix every newly
+added slip is a ``forbidden_parameter`` on the slip (the five U01 slips were
+change-detecting at U01's base).
 """
 
 from __future__ import annotations
@@ -36,17 +42,71 @@ from workflowy_mcp.mcp_api_registry import (
 )
 
 
-SLIPS = {
+# The enumeration under test -- mirrors ``_TOLERATED_KEY_SLIPS`` exactly
+# (asserted by ``test_table_matches_the_documented_enumeration``).  Each row is
+# a slip spelling -> its ordered candidate intended keys.
+SLIPS: dict[str, tuple[str, ...]] = {
+    # note/node misspellings (U01); bare ``node`` also reaches point.capture's
+    # body key ``content`` (U02 / approved Ledger L1).
+    "node_edits": ("note_edits",),
+    "node_file": ("note_file",),
+    "node_search": ("note_search",),
+    "node_replace": ("note_replace",),
+    "node": ("note", "content"),
+    # ``<thing>_id`` / ``<thing>_uuid`` typed for ``<thing>_handle``.
+    "node_uuid": ("node_handle",),
+    "root_id": ("root_handle",),
+    "root_ids": ("root_handles",),
+    "dock_id": ("dock_handle",),
+    "dock_uuid": ("dock_handle",),
+    "group_uuid": ("group_handle",),
+    "source_id": ("source_handle",),
+    "source_uuid": ("source_handle",),
+    # bare noun typed for the qualified handle key.
+    "parent": ("parent_handle",),
+    "dock": ("dock_handle",),
+    "root": ("root_handle", "root_handles"),
+    # singular for plural.
+    "range": ("ranges",),
+    # distinctive stem or keyword typed for the qualified key.
+    "direction": ("sort_direction",),
+    "regex": ("is_regex",),
+    "case": ("case_sensitive",),
+    "filter": ("name_filter",),
+    "output": ("output_file",),
+    "push": ("push_to_modal",),
+    "descend": ("descend_policy",),
+    "headings": ("headings_only",),
+    "markdown": ("as_markdown",),
+    "path": ("file_path",),
+    "diff": ("return_diff",),
+    "recurse": ("recursive",),
+    "operation": ("operations",),
+    "max": ("max_matches", "max_name_chars", "max_chars"),
+    "completed": ("include_completed",),
+    "counts": ("show_counts",),
+    "ids": ("show_ids",),
+    "job": ("job_id",),
+}
+
+# The five slips U01 shipped, as slip -> intended (real node.edit handler tests).
+NODE_EDIT_SLIPS = {
     "node_edits": "note_edits",
     "node_file": "note_file",
     "node_search": "note_search",
     "node_replace": "note_replace",
     "node": "note",
 }
+
+# Every (slip, candidate) pair -- the parametrization for the generic contract.
+SLIP_PAIRS = sorted(
+    (slip, intended) for slip, intendeds in SLIPS.items() for intended in intendeds
+)
+
 # ``node`` alone is a legitimate word everywhere (the family, ``node_handle``),
-# so the text check covers the four compound slips; the bare ``node`` slip is
-# covered by the schema-key check.
-_COMPOUND_SLIP_RE = re.compile(r"\bnode_(edits|file|search|replace)\b")
+# so the text check covers the distinctive compound slips; every slip is
+# covered by the schema-key and alias checks.
+_COMPOUND_SLIP_RE = re.compile(r"\bnode_(?:edits|file|search|replace|uuid)\b")
 
 
 def _run(coro):
@@ -85,12 +145,53 @@ def _edit_value(intended: str, tmp_path):
     return f"value-for-{intended}"
 
 
+async def _echo(params):
+    return params
+
+
+def _demo_spec(properties, **overrides):
+    values = {
+        "family": "demo",
+        "verb": "run",
+        "summary": "Run the demo operation.",
+        "side_effects": ("pure_read",),
+        "async_mode": "never",
+        "params_schema": {
+            "type": "object",
+            "properties": properties,
+            "additionalProperties": False,
+        },
+        "returns": {"type": "object"},
+        "examples": (),
+        "related": (),
+        "handler": _echo,
+        "cache_backed": False,
+    }
+    values.update(overrides)
+    return OperationSpec(**values)
+
+
+def _demo_registry(*properties_dicts) -> OperationRegistry:
+    registry = OperationRegistry("demo", "Demo operations.")
+    for properties in properties_dicts:
+        registry.register(_demo_spec(properties))
+    return registry
+
+
 # ---------------------------------------------------------------------------
-# (a) byte-identical behaviour, per slip, through the real family handlers
+# (a) byte-identical behaviour -- generic over every slip, plus real handlers
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("slip,intended", sorted(SLIPS.items()))
+@pytest.mark.parametrize("slip,intended", SLIP_PAIRS)
+def test_a_slip_maps_to_its_candidate_on_a_spec_exposing_it(slip, intended):
+    registry = _demo_registry({intended: {"type": "string"}})
+    result = _run(dispatch_operation(registry, "run", {slip: "v"}))
+    assert result == {intended: "v"}
+    assert slip not in result
+
+
+@pytest.mark.parametrize("slip,intended", sorted(NODE_EDIT_SLIPS.items()))
 def test_a_node_edit_slip_is_byte_identical_to_the_correct_key(
     monkeypatch, tmp_path, slip, intended
 ):
@@ -116,7 +217,7 @@ def test_a_node_edit_slip_is_byte_identical_to_the_correct_key(
     assert correct["success"] is True and correct["operation"] == "node.edit"
 
 
-def test_a_point_capture_node_file_slip_is_byte_identical(monkeypatch, tmp_path):
+def test_a_node_file_slip_is_byte_identical_on_point_capture(monkeypatch, tmp_path):
     registry, received = _anchor_registry(monkeypatch)
     path = tmp_path / "capture.md"
     path.write_text("# Captured\n", encoding="utf-8")
@@ -139,6 +240,27 @@ def test_a_point_capture_node_file_slip_is_byte_identical(monkeypatch, tmp_path)
     assert correct["changed"] is True
 
 
+def test_a_bare_node_maps_to_content_on_point_capture(monkeypatch):
+    """The approved L1: ``node`` on point.capture is the body key ``content``."""
+    registry, received = _anchor_registry(monkeypatch)
+    result = _run(
+        dispatch_operation(registry, "point.capture", {"parent_handle": "P", "node": "body"})
+    )
+    assert result["changed"] is True
+    assert received[0]["content"] == "body"
+    assert "node" not in received[0] and "note" not in received[0]
+    assert received[0]["note_file"] is None
+
+
+def test_a_node_uuid_reaches_the_node_edit_handler_as_node_handle(monkeypatch):
+    registry, received = _node_registry(monkeypatch)
+    result = _run(
+        dispatch_operation(registry, "edit", {"node_uuid": "N", "note": "x"})
+    )
+    assert result["success"] is True
+    assert received[0]["handle"] == "N"
+
+
 def test_a_slip_survives_the_json_string_grace(monkeypatch):
     registry, received = _node_registry(monkeypatch)
     payload = json.dumps({"node_handle": "N", "node_search": "s", "node_replace": "r"})
@@ -149,7 +271,7 @@ def test_a_slip_survives_the_json_string_grace(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# (b) advertised nowhere: describe output and tools/list
+# (b) advertised nowhere: describe output, tools/list, and no published key
 # ---------------------------------------------------------------------------
 
 
@@ -159,6 +281,14 @@ def _all_registries() -> dict[str, OperationRegistry]:
         for name, value in vars(server).items()
         if name.endswith("_REGISTRY") and isinstance(value, OperationRegistry)
     }
+
+
+def test_table_matches_the_documented_enumeration():
+    from workflowy_mcp.mcp_api_registry import _TOLERATED_KEY_SLIPS
+
+    assert {
+        slip: tuple(intendeds) for slip, intendeds in _TOLERATED_KEY_SLIPS.items()
+    } == SLIPS
 
 
 def test_b_slips_absent_from_every_describe_surface():
@@ -191,13 +321,36 @@ def test_b_slips_absent_from_tools_list():
         assert not set(properties).intersection(SLIPS), tool.name
 
 
+def test_b_no_slip_is_a_published_key_or_alias_of_any_verb():
+    """Rule 2: a tolerated slip spelling is never itself advertised anywhere.
+
+    If a slip were a schema property or a legacy alias of any verb, tolerating
+    it would put the slip spelling on that published surface -- so the table
+    must not contain such a spelling (``node_id``, ``tag``, ``symbol``, ... are
+    deliberately absent for exactly this reason).
+    """
+    for name, registry in _all_registries().items():
+        for spec in registry.operations():
+            properties = set(spec.params_schema.get("properties") or {})
+            assert not properties.intersection(SLIPS), (name, spec.verb)
+            assert not set(spec.param_aliases).intersection(SLIPS), (name, spec.verb)
+
+
 # ---------------------------------------------------------------------------
 # (c) the correct spelling always wins
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("slip,intended", sorted(SLIPS.items()))
-def test_c_correct_key_is_never_overridden_when_both_carry_the_same_value(
+@pytest.mark.parametrize("slip,intended", SLIP_PAIRS)
+def test_c_correct_spelling_wins_when_both_carry_the_same_value(slip, intended):
+    registry = _demo_registry({intended: {"type": "string"}})
+    correct_only = _run(dispatch_operation(registry, "run", {intended: "v"}))
+    both_same = _run(dispatch_operation(registry, "run", {intended: "v", slip: "v"}))
+    assert both_same == correct_only == {intended: "v"}
+
+
+@pytest.mark.parametrize("slip,intended", sorted(NODE_EDIT_SLIPS.items()))
+def test_c_node_edit_correct_key_is_never_overridden(
     monkeypatch, tmp_path, slip, intended
 ):
     registry, received = _node_registry(monkeypatch)
@@ -223,7 +376,7 @@ def test_c_correct_key_is_never_overridden_when_both_carry_the_same_value(
 
 
 # ---------------------------------------------------------------------------
-# (d) real keys pass through untouched; a legitimate slip-spelled key is never shadowed
+# (d) real keys pass through untouched; candidate priority is deterministic
 # ---------------------------------------------------------------------------
 
 
@@ -256,52 +409,28 @@ def test_d_node_etch_nodes_payload_is_untouched(monkeypatch):
     assert seen[0][0] == "P" and seen[0][1] == nodes
 
 
-def test_d_slip_without_an_intended_key_on_that_verb_falls_through_unchanged(monkeypatch):
-    # point.capture has no ``note`` key (its body is ``content``), so ``node``
-    # is not mapped there: the ordinary forbidden_parameter names the slip.
-    registry, received = _anchor_registry(monkeypatch)
+def test_d_slip_without_a_candidate_on_that_verb_falls_through_unchanged(monkeypatch):
+    # node.etch has neither ``note`` nor ``content`` (its payload key is the
+    # real ``nodes``), so ``node`` is not mapped there: the ordinary
+    # forbidden_parameter names the slip and the handler never runs.
+    seen = []
+
+    async def etch(parent, nodes=None, nodes_file=None, **kwargs):
+        seen.append(kwargs)
+        return {"success": True, "root_node_ids": ["E"]}
+
+    monkeypatch.setattr(server, "_node_etch_impl", etch)
+    registry = server.build_node_registry()
     result = _run(
-        dispatch_operation(
-            registry, "point.capture", {"parent_handle": "P", "node": "body"}
-        )
+        dispatch_operation(registry, "etch", {"parent_handle": "P", "node": "body"})
     )
     assert result["error"]["code"] == "forbidden_parameter"
     assert "'node'" in result["error"]["message"]
-    assert "'note'" not in result["error"]["message"].split(";")[0]
-    assert received == []
-
-
-async def _echo(params):
-    return params
-
-
-def _demo_spec(properties, **overrides):
-    values = {
-        "family": "demo",
-        "verb": "run",
-        "summary": "Run the demo operation.",
-        "side_effects": ("pure_read",),
-        "async_mode": "never",
-        "params_schema": {
-            "type": "object",
-            "properties": properties,
-            "additionalProperties": False,
-        },
-        "returns": {"type": "object"},
-        "examples": (),
-        "related": (),
-        "handler": _echo,
-        "cache_backed": False,
-    }
-    values.update(overrides)
-    return OperationSpec(**values)
+    assert seen == []
 
 
 def test_d_slip_that_is_a_legitimate_property_is_never_shadowed():
-    registry = OperationRegistry("demo", "Demo operations.")
-    registry.register(
-        _demo_spec({"node": {"type": "string"}, "note": {"type": "string"}})
-    )
+    registry = _demo_registry({"node": {"type": "string"}, "note": {"type": "string"}})
     assert _run(dispatch_operation(registry, "run", {"node": "N"})) == {"node": "N"}
     assert _run(dispatch_operation(registry, "run", {"node": "N", "note": "T"})) == {
         "node": "N",
@@ -320,13 +449,43 @@ def test_d_slip_that_is_a_legacy_alias_is_never_shadowed():
     assert _run(dispatch_operation(registry, "run", {"node": "N"})) == {"node_handle": "N"}
 
 
+def test_d_candidate_priority_picks_the_first_real_property():
+    # ``node`` has two candidates; with both real on one spec, the earlier one wins.
+    registry = _demo_registry(
+        {"note": {"type": "string"}, "content": {"type": "string"}}
+    )
+    assert _run(dispatch_operation(registry, "run", {"node": "v"})) == {"note": "v"}
+    # ``root`` has two candidates (handle, then handles).
+    registry = _demo_registry(
+        {"root_handle": {"type": "string"}, "root_handles": {"type": "string"}}
+    )
+    assert _run(dispatch_operation(registry, "run", {"root": "v"})) == {"root_handle": "v"}
+    # ``max`` resolves by verb: only the exposed candidate maps.
+    registry = _demo_registry({"max_name_chars": {"type": "string"}})
+    assert _run(dispatch_operation(registry, "run", {"max": "v"})) == {
+        "max_name_chars": "v"
+    }
+
+
 # ---------------------------------------------------------------------------
 # (e) both spellings, different values -> loud error, handler never runs
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("slip,intended", sorted(SLIPS.items()))
-def test_e_both_spellings_with_different_values_is_a_loud_error(
+@pytest.mark.parametrize("slip,intended", SLIP_PAIRS)
+def test_e_both_spellings_with_different_values_is_a_loud_error(slip, intended):
+    registry = _demo_registry({intended: {"type": "string"}})
+    result = _run(
+        dispatch_operation(registry, "run", {intended: "kept", slip: "other"})
+    )
+    assert result["error"]["code"] == "forbidden_parameter"
+    assert "different values" in result["error"]["message"]
+    assert repr(slip) in result["error"]["message"]
+    assert repr(intended) in result["error"]["message"]
+
+
+@pytest.mark.parametrize("slip,intended", sorted(NODE_EDIT_SLIPS.items()))
+def test_e_node_edit_both_spellings_with_different_values_is_a_loud_error(
     monkeypatch, tmp_path, slip, intended
 ):
     registry, received = _node_registry(monkeypatch)

@@ -708,28 +708,82 @@ def _normalize_params(params: Any) -> dict[str, Any]:
 
 
 # Tolerated key slips -- deliberately undocumented, like the JSON-string grace
-# above.  A model that means one of the note-keyed parameters is one keystroke
-# from typing ``node_*`` instead (``node_edits`` for ``note_edits`` was hit four
-# times in one conversation), and the resulting ``forbidden_parameter`` -- clear
-# as it is -- still costs a whole turn.  So the slip is absorbed here, at the
-# one params-normalization seam, and advertised nowhere: not in any schema,
-# describe output, skill page or tool reference.  It is a grace, not an
-# interface; do not add a second table or a second call site, and do not
-# document it.  The rules, in order: (1) a slip is honoured only when the
-# mistaken spelling is NOT itself a legitimate key of that verb (property or
-# legacy alias) AND the intended spelling IS -- ``nodes`` (the ETCH payload on
-# point.capture / node.etch) is a real key and is never touched, and a slip
-# aimed at a verb without the intended key falls through to the ordinary
-# forbidden_parameter; (2) the correct spelling always wins -- both present
-# with equal values drops the slip silently, both present with different
-# values is a loud error, never a coin toss.
-_TOLERATED_KEY_SLIPS: Mapping[str, str] = _deep_freeze(
+# above.  A model that means one parameter is a keystroke or a naming habit away
+# from typing another: ``node_edits`` for ``note_edits`` was hit four times in
+# one conversation; ``node_uuid`` for ``node_handle``, ``output`` for
+# ``output_file`` and ``node`` for point.capture's body key ``content`` are the
+# same failure.  The resulting ``forbidden_parameter`` is clear, but it still
+# costs a whole turn, so the slip is absorbed here, at the one
+# params-normalization seam, and advertised nowhere: not in any schema, describe
+# output, skill page or tool reference.  It is a grace, not an interface; do not
+# add a second table or a second call site, and do not document it.
+#
+# A row maps one slip spelling to one or more candidate intended keys.  The
+# candidates are tried in order and the first that is a real property of the
+# verb wins -- that is how the bare ``node`` resolves to ``note`` on ``node.edit``
+# yet to ``content`` (point.capture's body key) on ``anchor.point.capture``.
+#
+# The rules, in order:
+#
+#   (1) a slip is honoured only when the mistaken spelling is NOT itself a
+#       legitimate key of that verb (schema property or legacy alias) AND at
+#       least one candidate IS -- ``nodes`` (the ETCH payload on point.capture /
+#       node.etch) is a real key and is never touched, and a slip aimed at a
+#       verb with none of its candidates falls through to the ordinary
+#       forbidden_parameter;
+#   (2) a slip spelling must not itself be a published key or legacy alias of
+#       ANY verb, or the tolerance would show up on that surface.  This is why
+#       the already-advertised alias spellings (``node_id``, ``parent_id``,
+#       ``parent_uuid``, ``root_uuid``, ``root_uuids``, ``group_id``, ``tag``,
+#       ``symbol``) and the cross-verb real keys (``sort_by``, ``sort_direction``,
+#       ``context``, ``family``, ``local``) are NOT rows here;
+#   (3) the correct spelling always wins -- both spellings present with equal
+#       values drops the slip silently, both present with different values is a
+#       loud error, never a coin toss.
+_TOLERATED_KEY_SLIPS: Mapping[str, tuple[str, ...]] = _deep_freeze(
     {
-        "node_edits": "note_edits",
-        "node_file": "note_file",
-        "node_search": "note_search",
-        "node_replace": "note_replace",
-        "node": "note",
+        # note/node misspellings (U01); bare ``node`` also reaches point.capture's
+        # body key ``content`` (U02 / approved Ledger L1).
+        "node_edits": ("note_edits",),
+        "node_file": ("note_file",),
+        "node_search": ("note_search",),
+        "node_replace": ("note_replace",),
+        "node": ("note", "content"),
+        # ``<thing>_id`` / ``<thing>_uuid`` typed for ``<thing>_handle`` -- only
+        # the spellings that are not already legacy aliases of some verb.
+        "node_uuid": ("node_handle",),
+        "root_id": ("root_handle",),
+        "root_ids": ("root_handles",),
+        "dock_id": ("dock_handle",),
+        "dock_uuid": ("dock_handle",),
+        "group_uuid": ("group_handle",),
+        "source_id": ("source_handle",),
+        "source_uuid": ("source_handle",),
+        # a bare noun typed for the qualified handle key
+        "parent": ("parent_handle",),
+        "dock": ("dock_handle",),
+        "root": ("root_handle", "root_handles"),
+        # singular for plural
+        "range": ("ranges",),
+        # the distinctive stem or keyword typed for the qualified key
+        "direction": ("sort_direction",),
+        "regex": ("is_regex",),
+        "case": ("case_sensitive",),
+        "filter": ("name_filter",),
+        "output": ("output_file",),
+        "push": ("push_to_modal",),
+        "descend": ("descend_policy",),
+        "headings": ("headings_only",),
+        "markdown": ("as_markdown",),
+        "path": ("file_path",),
+        "diff": ("return_diff",),
+        "recurse": ("recursive",),
+        "operation": ("operations",),
+        "max": ("max_matches", "max_name_chars", "max_chars"),
+        "completed": ("include_completed",),
+        "counts": ("show_counts",),
+        "ids": ("show_ids",),
+        "job": ("job_id",),
     }
 )
 
@@ -743,12 +797,13 @@ def _apply_tolerated_key_slips(
         return params
     properties = spec.params_schema.get("properties") or {}
     normalized = dict(params)
-    for slip, intended in _TOLERATED_KEY_SLIPS.items():
+    for slip, intended_keys in _TOLERATED_KEY_SLIPS.items():
         if slip not in normalized:
             continue
         if slip in properties or slip in spec.param_aliases:
             continue  # a legitimate key of this verb -- never shadow it
-        if intended not in properties:
+        intended = next((key for key in intended_keys if key in properties), None)
+        if intended is None:
             continue  # nothing to map onto; ordinary validation reports it
         if intended in normalized:
             if normalized[intended] == normalized[slip]:
