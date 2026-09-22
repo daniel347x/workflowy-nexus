@@ -102,7 +102,26 @@ class FocusResolutionError(RuntimeError):
 #     Phase 0.5 (the full/UUID serializer deliberately does NOT honor it —
 #     v3.1 #2 / v3.2(a) — a surviving --deprecated node still shows its [note]
 #     in full mode unless that is separately signed off).
-BODY_SUPPRESSION_CAUSES: tuple[str, ...] = ("breadcrumb", "deprecated")
+#   * ``chronological_ancestor`` — U6 (ap:E03BN3, Dan's ruling: *any
+#     chronological sort of any form never displays ancestor notes*): on a
+#     CHRONOLOGICAL render (``glimpse_since_policy.render_is_chronological`` —
+#     a resolved created/modified sort in either direction, or a date-form
+#     ``since`` window/curated), EVERY non-leaf of the final render forest
+#     (the root included when non-leaf) renders heading-only. OCCURRENCE /
+#     index-path keyed exactly like ``breadcrumb`` (a sorted render re-emits
+#     the same ancestor uuid at multiple index paths — uuid keying would be a
+#     real bug), computed ONLY inside ``materialize_from_document_forest``
+#     from the producer-supplied ``chronological`` boolean. Consumed by BOTH
+#     renderers (occurrence-local causes follow the breadcrumb precedent; the
+#     full/UUID serializer leaks the same 25 KB inline ``[note]`` otherwise).
+#     Member set, ordering and leaf identity are untouched — only what gets
+#     PRINTED. The ``RenderProjectionSpec.ancestor_notes`` teaching flag
+#     (default false) is the sole opt-out.
+BODY_SUPPRESSION_CAUSES: tuple[str, ...] = (
+    "breadcrumb",
+    "deprecated",
+    "chronological_ancestor",
+)
 
 # The render-forest occurrence key type. The occurrence-exact ``_index_path``
 # (:meth:`WorkFlowyClientNexus._iter_markdown_focus_rows`) is a list of child
@@ -216,7 +235,7 @@ def _canonicalize_focus(focus: Any) -> dict[str, Any] | None:
 #   id=cache-render-spec@render-policy,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,build-v1,
 #   kind=ast,
-#   comment=RenderPolicy — the immutable, RENDER-FOREST-KEYED carrier of the two occurrence-local render directives a focused/deprecated render needs, DECOUPLED from the tree: (1) the per-file/heading H1 rebase baseline, keyed by render-forest _index_path (covers BOTH the file-node root and the bare-MD-heading root); and (2) body suppression, carried as TWO CAUSE-LABELED sets in DISTINCT keying disciplines — breadcrumb suppression is OCCURRENCE/index-path keyed (NOT a uuid-set, because a timestamp sort re-emits the same uuid and only SOME occurrences are focus breadcrumbs), deprecated-body suppression is uuid keyed (a per-node property). The cause label is load-bearing: emit_body_false_for(render_key, uuid) lets the Markdown composer consume BOTH causes while the full/UUID serializer consumes ONLY breadcrumb (deprecated-body suppression is Markdown-only). It is the policy the materializer fills and the composer/serializer consume, in place of loose side-channel params (focus_index_path / body_suppressed_ids / inline _min_md_depth_in_subtree). Frozen value object, no I/O; a sibling of RenderProjectionSpec (the request) — this is the derived RESULT-side policy.
+#   comment=RenderPolicy — the immutable, RENDER-FOREST-KEYED carrier of the occurrence-local render directives a focused/deprecated/chronological render needs, DECOUPLED from the tree: (1) the per-file/heading H1 rebase baseline, keyed by render-forest _index_path (covers BOTH the file-node root and the bare-MD-heading root); and (2) body suppression, carried as THREE CAUSE-LABELED sets in DISTINCT keying disciplines — breadcrumb suppression is OCCURRENCE/index-path keyed (NOT a uuid-set, because a timestamp sort re-emits the same uuid and only SOME occurrences are focus breadcrumbs), deprecated-body suppression is uuid keyed (a per-node property), and chronological-ancestor suppression (U6, ap:E03BN3) is OCCURRENCE/index-path keyed like breadcrumb (every non-leaf of the final render forest on a chronological render — computed ONLY inside the materializer from the producer-supplied chronological boolean). The cause label is load-bearing: emit_body_false_for(render_key, uuid) lets BOTH renderers consume the TWO occurrence-keyed causes (breadcrumb ∪ chronological-ancestor) via the render_key branch, while deprecated-body suppression stays Markdown-only (include_deprecated). It is the policy the materializer fills and the composer/serializer consume, in place of loose side-channel params (focus_index_path / body_suppressed_ids / inline _min_md_depth_in_subtree). Frozen value object, no I/O; a sibling of RenderProjectionSpec (the request) — this is the derived RESULT-side policy.
 # ]
 @dataclass(frozen=True)
 class RenderPolicy:
@@ -250,12 +269,12 @@ class RenderPolicy:
         composer consumes it instead of recomputing ``_min_md_depth_in_subtree``
         inline over the (possibly pruned) render_forest.
 
-    BODY SUPPRESSION (two causes, DISTINCT keying — v3.3 #1)
+    BODY SUPPRESSION (three causes, DISTINCT keying — v3.3 #1 / U6)
       * ``breadcrumb_emit_body_false`` — ``set[RenderKey]``. Focus-breadcrumb
         ancestors that render heading-only. OCCURRENCE/index-path keyed (NOT a
         uuid-set): under a timestamp sort the same uuid re-emits and only SOME
         occurrences are breadcrumb ancestors of the focus, so a uuid-set would
-        wrongly suppress the node's body at EVERY occurrence (re-introducing
+        wrongly suppress the body at EVERY occurrence (re-introducing
         symptom #5 in full mode). Consumed by BOTH renderers.
       * ``deprecated_emit_body_false`` — ``set[str]`` of UUIDs. Surviving
         ``--deprecated`` nodes that render header-only (ap:DEPBOD). Deprecation
@@ -263,6 +282,21 @@ class RenderPolicy:
         occurrence). Consumed by the Markdown composer ONLY in Phase 0.5; the
         full/UUID serializer deliberately ignores this cause (v3.1 #2 /
         v3.2(a)).
+      * ``chronological_ancestor_emit_body_false`` — ``set[RenderKey]`` (U6,
+        ap:E03BN3; Dan's ruling: *any chronological sort of any form never
+        displays ancestor notes*). On a CHRONOLOGICAL render, every NON-LEAF
+        occurrence of the final render forest (the root included when non-leaf)
+        renders heading-only; leaf notes print. OCCURRENCE/index-path keyed
+        exactly like ``breadcrumb`` — a sorted render re-emits the same
+        ancestor uuid at multiple index paths, so a uuid-set would suppress
+        the body at occurrences that are leaves there (a real bug, not a
+        variant). Computed ONLY inside ``materialize_from_document_forest``
+        (strict prefixes of ``collect_leaf_branches(render_forest)``) when the
+        producer passes ``chronological=True``; empty on every
+        non-chronological render, so behavior is byte-identical to before.
+        Consumed by BOTH renderers (the full/UUID serializer leaks the same
+        ancestor notes inline otherwise). Membership, ordering and leaf
+        identity are never affected — only what gets PRINTED.
 
     The cause labels survive INTO this object (not just debug) precisely
     because they determine the keying discipline AND which renderer consumes
@@ -284,6 +318,16 @@ class RenderPolicy:
 
     rebase_by_render_key: dict[RenderKey, int] = field(default_factory=dict)
     breadcrumb_emit_body_false: frozenset[RenderKey] = field(
+        default_factory=frozenset
+    )
+    # U6 (ap:E03BN3): the THIRD body-suppression cause — chronological-ancestor.
+    # OCCURRENCE/index-path keyed (never uuid keyed — a sorted render re-emits
+    # the same ancestor uuid at multiple index paths). Filled ONLY by
+    # materialize_from_document_forest when the producer signals
+    # chronological=True; consulted by BOTH renderers through
+    # emit_body_false_for's render_key branch. Empty (the default) on every
+    # non-chronological render => byte-identical prior behavior.
+    chronological_ancestor_emit_body_false: frozenset[RenderKey] = field(
         default_factory=frozenset
     )
     deprecated_emit_body_false: frozenset[str] = field(default_factory=frozenset)
@@ -338,9 +382,11 @@ class RenderPolicy:
         The ONE consult point both renderers call, so the cause-keying
         discipline lives in exactly one place:
 
-          * ``render_key`` (a RenderKey / index_path) tests the OCCURRENCE-keyed
-            ``breadcrumb`` cause — a focus breadcrumb ancestor. Both renderers
-            pass this.
+          * ``render_key`` (a RenderKey / index_path) tests BOTH
+            OCCURRENCE-keyed causes — the ``breadcrumb`` cause (a focus
+            breadcrumb ancestor) and, since U6, the ``chronological_ancestor``
+            cause (a non-leaf of the final forest on a chronological render).
+            Both renderers pass this.
           * ``uuid`` tests the uuid-keyed ``deprecated`` cause — a surviving
             ``--deprecated`` node. Only the Markdown composer consults it; the
             full/UUID serializer passes ``include_deprecated=False`` so DEPBOD
@@ -351,8 +397,17 @@ class RenderPolicy:
         like the current per-node ``_body_suppressed`` boolean — the heading
         still renders; only the body is withheld.
         """
-        if render_key is not None and tuple(render_key) in self.breadcrumb_emit_body_false:
-            return True
+        if render_key is not None:
+            _render_key = tuple(render_key)
+            if _render_key in self.breadcrumb_emit_body_false:
+                return True
+            # U6 (ap:E03BN3): the chronological-ancestor cause is
+            # occurrence-keyed exactly like breadcrumb, so it rides the SAME
+            # render_key branch at the SAME gates — no second suppression
+            # path, no gate changes in either renderer. Empty set (every
+            # non-chronological render) => this test never fires.
+            if _render_key in self.chronological_ancestor_emit_body_false:
+                return True
         if (
             include_deprecated
             and uuid is not None
@@ -393,8 +448,9 @@ class MaterializedRenderDocument:
         RENDER-FOREST coordinates. Its rebase baseline VALUES are computed
         from the unpruned ``document_forest`` (hazard-b immune) and re-keyed to
         render-forest ``_index_path`` (v3.3 #2), and its body-suppression sets
-        follow the RenderPolicy keying discipline (breadcrumb = occurrence /
-        index-path keyed; deprecated = uuid keyed -- v3.3 #1).
+        follow the RenderPolicy keying discipline (breadcrumb AND, since U6,
+        chronological-ancestor = occurrence / index-path keyed; deprecated =
+        uuid keyed -- v3.3 #1).
       * ``document_rows`` -- the ordered top-half tree-view rows, derived from
         ``document_forest`` (NOT the focused subset), so focusing the bottom
         pane never shrinks / renumbers the top-half list.
@@ -422,7 +478,7 @@ class MaterializedRenderDocument:
 #   id=cache-render-spec@render-projection-spec,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
 #   kind=ast,
-#   comment=THE normalized cache-render request object -- the keystone of the cache-render pipeline. ONE immutable, frozen dataclass every cache-projected render (raw root dump / slice / slice+override / Lightning Rod) normalizes to before projection+render, so the same shared render pipeline is driven identically from EITHER origin: the SERVER (glimpse / lightning_rod MCP tools, and the push twin _glimpse_push_slice_to_modal) OR the CLIENT (Apply button, Refresh, row click, Lightning Rod ribbon). The origin fills the object with what it already knows and passes it through -- the server NEVER queries the client for a value it can supply itself (a server push forwards headings_only explicitly rather than inheriting the client dock toggle). Field groups: SOURCE/SCOPE identity (kind + root_uuid + group_id/group_name + opaque lightning selection); SELECTION/TRAVERSAL knobs (match_scope = WHERE to look for a tag/text match; descend_policy = HOW FAR to walk, a Phase-1 traversal boundary; exclude_completed); VIEW knobs (sort_by [wire spelling 'none'|'created'|'modified'] / sort_direction / since / headings_only); OUTPUT/RENDER contract (as_markdown / content_format / tree_mode). Two orthogonal axes kept strictly separate and NEVER conflated: match_scope (selection predicate) vs descend_policy+exclude_completed (traversal) -- and descend_policy lives at the TOP LEVEL, never inside a Lightning Rod selection (which is about WHAT matches, not how far to walk) and never in Phase 2/3/4 (presentation policy). Two classmethod normalizers -- normalize_from_glimpse_args (the glimpse/lightning_rod public-arg surface) and normalize_from_modal_frame (an incoming client Apply/push frame) -- both encode the (slice_group, root_uuid, lightning) -> kind truth table identically (lightning>override>slice>raw_root); from_render_spec_blob deserializes the opaque wire blob through that SAME normalizer. sort_by_internal() is the ONE wire('none')<->internal(None) translation; to_render_scope_fields() serializes the scope-echo knobs for the server render_scope echo; to_render_spec_blob() serializes the FULL spec (incl. the opaque lightning selection) as the nested render_spec wire blob. WIRE CONTRACT: the nested render_spec blob is the SOLE scope/view contract on every render_slice_modal / render_slice_row / apply_slice_in_dock frame -- the only flat frame keys are the transport envelope (action / request_id / endpoint_id / row / max_prerender_chars). There is NO flat-scope-field fallback anywhere (client producers send blob-only; the server reads blob-only; the tab-side push receiver reconstructs the spec from the blob). BOTH origins are fully wired through this object: SERVER -- glimpse / lightning_rod / _glimpse_push_slice_to_modal build the spec (normalize_from_glimpse_args -> with_overrides(resolved scope)) and derive render_scope FROM it via the ONE bridge _compose_render_scope_from_spec (whose sole delegate is the scalar _compose_render_scope -- the single render_scope birthplace); _handle_render_slice_modal builds ONE incoming_spec (normalize_from_modal_frame) and derives every scope/view local from it. CLIENT -- requestSliceModalRender / requestSliceRowRender send frame.render_spec only; dockedSliceContext.render_spec is the SOLE client scope handle (adoptRenderScope -> normalizeRenderScopeToSpec), reused verbatim by Refresh + per-row re-render. So this object is the one and only cache-render request contract on BOTH origins.
+#   comment=THE normalized cache-render request object -- the keystone of the cache-render pipeline. ONE immutable, frozen dataclass every cache-projected render (raw root dump / slice / slice+override / Lightning Rod) normalizes to before projection+render, so the same shared render pipeline is driven identically from EITHER origin: the SERVER (glimpse / lightning_rod MCP tools, and the push twin _glimpse_push_slice_to_modal) OR the CLIENT (Apply button, Refresh, row click, Lightning Rod ribbon). The origin fills the object with what it already knows and passes it through -- the server NEVER queries the client for a value it can supply itself (a server push forwards headings_only explicitly rather than inheriting the client dock toggle). Field groups: SOURCE/SCOPE identity (kind + root_uuid + group_id/group_name + opaque lightning selection); SELECTION/TRAVERSAL knobs (match_scope = WHERE to look for a tag/text match; descend_policy = HOW FAR to walk, a Phase-1 traversal boundary; exclude_completed); VIEW knobs (sort_by [wire spelling 'none'|'created'|'modified'] / sort_direction / since / headings_only / ancestor_notes [U6 teaching opt-out of the chronological ancestor-note suppression, default false]); OUTPUT/RENDER contract (as_markdown / content_format / tree_mode). Two orthogonal axes kept strictly separate and NEVER conflated: match_scope (selection predicate) vs descend_policy+exclude_completed (traversal) -- and descend_policy lives at the TOP LEVEL, never inside a Lightning Rod selection (which is about WHAT matches, not how far to walk) and never in Phase 2/3/4 (presentation policy). Two classmethod normalizers -- normalize_from_glimpse_args (the glimpse/lightning_rod public-arg surface) and normalize_from_modal_frame (an incoming client Apply/push frame) -- both encode the (slice_group, root_uuid, lightning) -> kind truth table identically (lightning>override>slice>raw_root); from_render_spec_blob deserializes the opaque wire blob through that SAME normalizer. sort_by_internal() is the ONE wire('none')<->internal(None) translation; to_render_scope_fields() serializes the scope-echo knobs for the server render_scope echo; to_render_spec_blob() serializes the FULL spec (incl. the opaque lightning selection) as the nested render_spec wire blob. WIRE CONTRACT: the nested render_spec blob is the SOLE scope/view contract on every render_slice_modal / render_slice_row / apply_slice_in_dock frame -- the only flat frame keys are the transport envelope (action / request_id / endpoint_id / row / max_prerender_chars). There is NO flat-scope-field fallback anywhere (client producers send blob-only; the server reads blob-only; the tab-side push receiver reconstructs the spec from the blob). BOTH origins are fully wired through this object: SERVER -- glimpse / lightning_rod / _glimpse_push_slice_to_modal build the spec (normalize_from_glimpse_args -> with_overrides(resolved scope)) and derive render_scope FROM it via the ONE bridge _compose_render_scope_from_spec (whose sole delegate is the scalar _compose_render_scope -- the single render_scope birthplace); _handle_render_slice_modal builds ONE incoming_spec (normalize_from_modal_frame) and derives every scope/view local from it. CLIENT -- requestSliceModalRender / requestSliceRowRender send frame.render_spec only; dockedSliceContext.render_spec is the SOLE client scope handle (adoptRenderScope -> normalizeRenderScopeToSpec), reused verbatim by Refresh + per-row re-render. So this object is the one and only cache-render request contract on BOTH origins.
 # ]
 @dataclass(frozen=True)
 class RenderProjectionSpec:
@@ -456,12 +512,19 @@ class RenderProjectionSpec:
       * ``exclude_completed`` — TRAVERSAL admission policy (Phase-1).
 
     VIEW KNOBS
-      * ``sort_by`` / ``sort_direction`` / ``since`` / ``headings_only``.
+      * ``sort_by`` / ``sort_direction`` / ``since`` / ``headings_only`` /
+        ``ancestor_notes``.
         ``sort_by`` is a REQUEST field: ``None`` may temporarily mean
         "inherit the slice group's saved default" for slice/slice_override
         specs only; the string ``'none'`` is the resolved sentinel for explicit
         document order. ``render_scope`` is the RESOLVED echo boundary and must
         never receive an unresolved slice ``None``.
+        ``ancestor_notes`` (U6, default ``False``) is the teaching opt-out of
+        the chronological-render rule: chronological renders suppress every
+        non-leaf's note body (heading-only ancestors); ``True`` restores the
+        old behavior for that request. It round-trips through the wire blob so
+        frozen/scoped re-projections keep it; it is deliberately NOT part of
+        the ``render_scope`` echo (the echo stays byte-identical, §10).
 
     OUTPUT / RENDER CONTRACT
       * ``as_markdown``     — output FORMAT (Markdown pseudo-doc vs bracketed
@@ -510,6 +573,17 @@ class RenderProjectionSpec:
     sort_direction: str = "asc"
     since: SinceSpec | None = None
     headings_only: bool = False
+    # U6 (ap:E03BN3) TEACHING FLAG — default False = the rule ships: on a
+    # CHRONOLOGICAL render (render_is_chronological: a resolved created/modified
+    # sort in either direction, or a date-form since window/curated) every
+    # non-leaf of the final render forest (root included when non-leaf) renders
+    # HEADING-ONLY; leaf notes print. Passing True is the sole opt-out: the
+    # materializer skips the chronological-ancestor cause entirely, restoring
+    # the old ancestor-notes behavior for that call. It exists so the schema
+    # itself teaches that ancestor notes are a choice. There is deliberately NO
+    # way to suppress ancestor notes in DOCUMENT order (Dan's rule doesn't ask
+    # for one). A VIEW knob: never request identity, never a `since` token.
+    ancestor_notes: bool = False
 
     # --- output / render contract ---
     as_markdown: bool = True
@@ -632,6 +706,11 @@ class RenderProjectionSpec:
             headings_only=(
                 self.headings_only if headings_only is None else bool(headings_only)
             ),
+            # U6 ancestor_notes is NOT one of the tri-state agent-override
+            # knobs; it is CARRIED THROUGH unchanged (like content_format /
+            # tree_mode) so a blob-sourced opt-out survives view overrides and
+            # an override never silently re-decides the teaching flag.
+            ancestor_notes=self.ancestor_notes,
             as_markdown=(
                 self.as_markdown if as_markdown is None else bool(as_markdown)
             ),
@@ -680,8 +759,9 @@ class RenderProjectionSpec:
         to reconstruct the request spec: the scope identity (``kind`` /
         ``group_id`` / ``group_name`` / ``root_uuid`` / the OPAQUE ``lightning``
         selection), the selection/traversal knobs (``match_scope`` /
-        ``descend_policy``), the view knobs (``sort_by`` [wire ``'none'``] /
-        ``sort_direction`` / ``since`` object-or-null / ``headings_only``), and the output
+        ``descend_policy``),         the view knobs (``sort_by`` [wire ``'none'``] /
+        ``sort_direction`` / ``since`` object-or-null / ``headings_only`` /
+        ``ancestor_notes``), and the output
         contract (``as_markdown`` / ``content_format`` / ``tree_mode``).
         ``from_render_spec_blob`` re-derives ``kind`` from the truth table, so
         emitting it here is redundant-but-honest (a debugging aid); the
@@ -701,6 +781,12 @@ class RenderProjectionSpec:
             "sort_direction": self.sort_direction if self.sort_direction in ("asc", "desc") else "asc",
             "since": since_to_wire(self.since),
             "headings_only": bool(self.headings_only),
+            # U6 teaching flag: rides the wire blob so frozen/scoped
+            # re-projections round-trip it (an old blob WITHOUT the key
+            # deserializes to False — the rule's default — so frozen modals
+            # re-project safely). Deliberately NOT in to_render_scope_fields:
+            # the render_scope echo stays byte-identical (§10).
+            "ancestor_notes": bool(self.ancestor_notes),
             "as_markdown": bool(self.as_markdown),
             "content_format": self.content_format if self.content_format in CONTENT_FORMATS else "markdown",
             "tree_mode": self.tree_mode if self.tree_mode in TREE_MODES else "render_tree",
@@ -725,6 +811,7 @@ class RenderProjectionSpec:
         sort_direction: str = "asc",
         since: SinceSpec | None = None,
         headings_only: bool = False,
+        ancestor_notes: bool = False,
         as_markdown: bool = True,
         content_format: str = "markdown",
         tree_mode: str = "render_tree",
@@ -833,6 +920,7 @@ class RenderProjectionSpec:
             sort_direction=sd,
             since=since,
             headings_only=bool(headings_only),
+            ancestor_notes=bool(ancestor_notes),
             as_markdown=bool(as_markdown),
             content_format=cf,
             tree_mode=tm,
@@ -882,6 +970,9 @@ class RenderProjectionSpec:
             sort_direction=str(b.get("sort_direction") or "asc"),
             since=since_from_wire(b.get("since")),
             headings_only=bool(b.get("headings_only") or False),
+            # U6: an old blob without the key deserializes to False (the
+            # rule's default) — frozen modals re-project safely (§10).
+            ancestor_notes=bool(b.get("ancestor_notes") or False),
             as_markdown=bool(b.get("as_markdown", True)),
             content_format=str(b.get("content_format") or "markdown"),
             tree_mode=str(b.get("tree_mode") or "render_tree"),

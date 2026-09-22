@@ -364,16 +364,20 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
         render_forest, so ``_build_abs_path_map_for_preview`` can still resolve
         a breadcrumb file node's ``→abs:`` leader from its intact note.
 
-        CRITICAL KEYING (v3.3 #1 -- the load-bearing guardrail): the BREADCRUMB
-        cause is consulted by RENDER-FOREST OCCURRENCE (the list-rooted
-        0-based ``_index_path`` this walk seeds as ``(top_index,)`` and extends
-        as ``index_path + (ci,)`` -- the SAME coordinate system
+        CRITICAL KEYING (v3.3 #1 -- the load-bearing guardrail): the
+        OCCURRENCE-keyed causes are consulted by RENDER-FOREST OCCURRENCE (the
+        list-rooted 0-based ``_index_path`` this walk seeds as ``(top_index,)``
+        and extends as ``index_path + (ci,)`` -- the SAME coordinate system
         ``_iter_markdown_focus_rows`` / the materializer emit), NOT by bare
         uuid. Under a timestamp sort the same uuid re-emits at multiple
         occurrences and only SOME are breadcrumb ancestors of the focus; a
         uuid-set would suppress the body at EVERY occurrence (re-introducing
-        symptom-#5 in full mode). The full/UUID serializer consumes ONLY the
-        ``breadcrumb`` cause (``include_deprecated=False``): the DEPBOD
+        symptom-#5 in full mode). The full/UUID serializer consumes BOTH
+        occurrence-keyed causes -- ``breadcrumb`` AND (since U6, ap:E03BN3)
+        ``chronological_ancestor`` (every non-leaf of the final forest on a
+        chronological render; the inline ``[note]`` of a 25 KB ancestor would
+        leak identically here otherwise) -- through this ONE
+        ``include_deprecated=False`` consult: only the uuid-keyed DEPBOD
         surviving-``--deprecated`` suppression stays Markdown-only in Phase 0.5
         (v3.1 ② / v3.2(a)) unless separately signed off. Default None => no
         policy consulted, byte-for-byte prior behavior.
@@ -448,7 +452,8 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
                     str(node_uuid), getattr(render_policy, "direct_child_counts", None)
                 )
             # BODY-SUPPRESSION POLICY (Phase 0.5 Step 7): consult the render-
-            # forest OCCURRENCE-keyed breadcrumb policy. include_deprecated=
+            # forest OCCURRENCE-keyed causes -- breadcrumb AND (U6, ap:E03BN3)
+            # chronological-ancestor. include_deprecated=
             # False keeps DEPBOD Markdown-only (v3.1 ② / v3.2(a)). When the
             # policy withholds this occurrence's body, we render name-only --
             # exactly as if the note were absent, but WITHOUT ever blanking the

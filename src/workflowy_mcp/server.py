@@ -226,6 +226,11 @@ from .glimpse_since_policy import (
     since_from_edge_result as _since_from_edge_result,
     since_to_wire as _since_to_wire,
     since_from_wire as _since_from_wire,
+    # U6 (ap:E03BN3): THE chronological-render predicate -- one definition,
+    # consulted by every materializer-fed producer to compute the single
+    # boolean the materializer turns into the occurrence-keyed
+    # chronological-ancestor body-suppression cause.
+    render_is_chronological as _since_render_is_chronological,
 )
 
 
@@ -6919,6 +6924,19 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             await _reply({"success": False, "error": _since_err})
             return
         render_tree = preview_nodes[0] if preview_nodes else final_subtree
+        # U6 (ap:E03BN3): THE chronological-render signal for this Apply-slice
+        # surface, computed ONCE from the RESOLVED sort (the slice cell's
+        # group-default-sort inheritance ran above via
+        # _resolve_slice_group_effective_sort; None/'none' = document order)
+        # and the SAME SinceSpec handed to prepare_stage2_render_forest, with
+        # the ancestor_notes teaching opt-out (render_spec wire-blob field,
+        # default False; JS clients never send it) folded in. Every
+        # materialize site below (multi-select covering render, full-document
+        # render) and BOTH per-row paths (snapshot pre-render + on-demand
+        # render_slice_row) consume this one boolean.
+        _chronological = _since_render_is_chronological(
+            sort_by, since
+        ) and not bool(incoming_spec.ancestor_notes)
         from .node_child_counts import build_direct_child_counts
 
         # One source-graph index per request, shared by full/row/snapshot paths.
@@ -6948,6 +6966,9 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     deprecated_ids=(
                         set(_body_suppressed_ids) if _body_suppressed_ids else None
                     ),
+                    # U6: a chronological multi-select covering render withholds
+                    # every non-leaf occurrence's body (shared spine included).
+                    chronological=_chronological,
                 )
             except _FRE:
                 # NB: _grp_id/_grp_name are computed further below (after this
@@ -6975,16 +6996,38 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 render_policy=_mrd_multi.policy_by_occurrence,
             )
         else:
-            from .cache_render_spec import RenderPolicy
-
-            markdown = client._build_markdown_preview_from_tree(
+            # U6 (ap:E03BN3): the plain full-document render routes through the
+            # SHARED MATERIALIZER (focus=None) so the chronological-ancestor
+            # cause reaches this branch through the ONE RenderPolicy gate --
+            # the cause set is built ONLY inside the materializer (producers
+            # never compute or carry their own ancestor set), and this surface's
+            # negative postcondition (a chronological Apply-slice render cannot
+            # print a non-leaf's body) holds for the PRIMARY full-pane document
+            # too, not just the multi-select covering render. focus=None =>
+            # render_forest is the whole (sorted + since-pruned) forest, the
+            # breadcrumb set is empty, and the rebase entries equal the
+            # composer's inline fallback byte-for-byte (its documented
+            # FALLBACK/PARITY guarantee for the unfocused path); the DEPBOD
+            # uuid set moves from the legacy body_suppressed_ids side channel
+            # to the policy's deprecated cause -- the composer folds either
+            # channel into the SAME _body_suppressed boolean at the SAME gates.
+            # Non-chronological output is byte-identical to the pre-U6 direct
+            # composer call (golden-locked by the full tier).
+            _mrd_full_doc = client.materialize_from_document_forest(
                 preview_nodes,
+                focus=None,
+                direct_child_counts=_direct_child_counts,
+                deprecated_ids=(
+                    set(_body_suppressed_ids) if _body_suppressed_ids else None
+                ),
+                chronological=_chronological,
+            )
+            markdown = client._build_markdown_preview_from_tree(
+                _mrd_full_doc.render_forest,
                 suppress_metadata=True,
                 root_in_non_md_file=root_seed,
                 headings_only=headings_only,
-                render_policy=RenderPolicy(direct_child_counts=_direct_child_counts),
-                # DEPRECATED-BODY SUPPRESSION (ap:DEPBOD): full-document render.
-                body_suppressed_ids=_body_suppressed_ids,
+                render_policy=_mrd_full_doc.policy_by_occurrence,
             )
 
         # RENDER_SYMBOLS REPORT PLACEMENT (row-0 / full-document ONLY): append
@@ -7122,6 +7165,10 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 # DEPRECATED-BODY SUPPRESSION (ap:DEPBOD): single on-demand
                 # per-row render -- MUST match the full-document render.
                 body_suppressed_ids=_body_suppressed_ids,
+                # U6: per-row render of a chronological Apply-slice inherits
+                # the SAME signal as the full document (breadcrumb ancestors
+                # heading-only there too).
+                chronological=_chronological,
             )
             # LEAF COUNT (Feature 1): the number of LEAF nodes from THIS clicked
             # row DOWN to the end of the render order -- exactly the
@@ -7201,6 +7248,9 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     # DEPRECATED-BODY SUPPRESSION (ap:DEPBOD): snapshot per-row
                     # pre-render -- MUST match the full-document render.
                     body_suppressed_ids=_body_suppressed_ids,
+                    # U6: snapshot pre-renders carry the SAME chronological
+                    # signal as the full document and the on-demand row path.
+                    chronological=_chronological,
                 )
                 if (
                     _symbols_report_md
@@ -15341,6 +15391,20 @@ def render_stage2_filter_sort(
     # sort_by_internal() translates the wire 'none' <-> internal None.
     _sort_by = spec.sort_by_internal()
     _sort_dir = spec.sort_direction if spec.sort_direction in ("asc", "desc") else "asc"
+    # U6 (ap:E03BN3): THE chronological-render signal for every cache-sourced
+    # GLIMPSE (slice-group, bare root_uuid, Lightning Rod). Evaluated on the
+    # RESOLVED sort -- slice-group default-sort inheritance already ran
+    # upstream (_resolve_slice_group_effective_sort), so an inherited
+    # chronological default counts exactly like an explicit one; None/'none'
+    # is document order -- and on the SAME SinceSpec handed to
+    # prepare_stage2_render_forest below (a date-form window/curated `since`
+    # is chronological even unsorted; an item-count tail alone is NOT). The
+    # ancestor_notes teaching opt-out (spec VIEW field, default False) folds
+    # into this one boolean -- the materializer receives the signal, never the
+    # spec, and computes the occurrence-keyed cause set itself.
+    _chronological = _since_render_is_chronological(
+        _sort_by, since
+    ) and not bool(spec.ancestor_notes)
 
     # Sort + since prune + empty-window + counts, via the shared helper (same
     # prep the modal and dom_capture sibling run). This tail owns only the
@@ -15586,6 +15650,9 @@ def render_stage2_filter_sort(
             deprecated_ids=(
                 set(body_suppressed_ids) if body_suppressed_ids else None
             ),
+            # U6: chronological render => every non-leaf occurrence of the
+            # final render_forest (root included) renders heading-only.
+            chronological=_chronological,
         )
         # Focused stats come from the materialized render_forest.
         if _mat_focus is not None or _mat_focus_multi is not None:
@@ -15614,6 +15681,10 @@ def render_stage2_filter_sort(
             direct_child_counts=direct_child_counts,
             focus=(_mat_focus_multi if _mat_focus_multi is not None else _mat_focus),
             deprecated_ids=None,
+            # U6: BOTH serializers honor the occurrence-keyed chronological-
+            # ancestor cause (the inline [note] of a 25 KB ancestor would leak
+            # identically in full/UUID mode otherwise).
+            chronological=_chronological,
         )
         if _mat_focus is not None or _mat_focus_multi is not None:
             node_count = _mrd_full.node_count
@@ -15719,6 +15790,12 @@ async def _glimpse_root_uuid_from_cache(
     since: _SinceSpec | None = None,
     boundary_predicate=None,
     focus: dict[str, Any] | None = None,
+    # U6 (ap:E03BN3) teaching-flag threading: the surfaces that expose
+    # ancestor_notes (glimpse run, anchor.dock.render) forward it here; it is a
+    # spec VIEW field, read once at the Stage-2 tail (render_stage2_filter_sort)
+    # to fold into the materializer's chronological signal. Default False = the
+    # rule ships (chronological renders suppress ancestor notes).
+    ancestor_notes: bool = False,
 ) -> dict:
     """RAW-DUMP GLIMPSE of an entire cache subtree by bare ``root_uuid``.
 
@@ -15829,6 +15906,7 @@ async def _glimpse_root_uuid_from_cache(
         sort_direction=sort_direction,
         since=since,
         headings_only=headings_only,
+        ancestor_notes=ancestor_notes,
         as_markdown=as_markdown,
     ).with_overrides(root_uuid=resolved)
 
@@ -19085,6 +19163,10 @@ async def _glimpse_slice_group_from_cache(
     match_scope: str = "name_and_note",
     descend_policy: str = "all",
     focus: dict[str, Any] | None = None,
+    # U6 (ap:E03BN3) teaching-flag threading (see _glimpse_root_uuid_from_cache):
+    # forwarded onto the hoisted spec; the Stage-2 tail folds it into the
+    # materializer's chronological signal. Default False = the rule ships.
+    ancestor_notes: bool = False,
 ) -> dict:
     """GLIMPSE a slice group straight from the /nodes-export cache (no DOM).
 
@@ -19309,6 +19391,7 @@ async def _glimpse_slice_group_from_cache(
         sort_direction=_sort_dir,
         since=since,
         headings_only=headings_only,
+        ancestor_notes=ancestor_notes,
         as_markdown=as_markdown,
     ).with_overrides(
         kind=(
@@ -19466,6 +19549,11 @@ async def _glimpse_push_slice_to_modal(
     match_scope: str = "name_and_note",
     headings_only: bool = False,
     descend_policy: str = "all",
+    # U6 (ap:E03BN3) teaching-flag threading: a pushed scope carries its
+    # ancestor_notes opt-out on the spec, which rides the wire blob to the
+    # tab's Apply handler -- so a push honors the same flag the in-band render
+    # does. Default False = the rule ships.
+    ancestor_notes: bool = False,
 ) -> dict:
     """Command the target tab to render a server-side scope into its docked modal.
 
@@ -19821,6 +19909,7 @@ async def _glimpse_push_slice_to_modal(
             sort_direction=_sort_dir,
             since=since,
             headings_only=headings_only,
+            ancestor_notes=ancestor_notes,
         )
         _payload: dict[str, Any] = {
             "render_spec": _push_spec.to_render_spec_blob(),
@@ -20031,6 +20120,13 @@ async def _glimpse_dispatch_spec(
             match_scope=spec.match_scope,
             descend_policy=spec.descend_policy,
             focus=spec.focus if isinstance(spec.focus, dict) else None,
+            # U6: the teaching flag is a spec VIEW field. SERVER-produced
+            # render_spec blobs (the push funnel's to_render_spec_blob) carry
+            # it and from_render_spec_blob reads it back, so a blob-driven
+            # re-projection honors the flag the blob was built with; a
+            # client-rebuilt blob without the key deserializes to False (the
+            # rule's default) -- frozen modals re-project safely (§10).
+            ancestor_notes=bool(spec.ancestor_notes),
         )
 
     if spec.kind == "raw_root":
@@ -20070,6 +20166,8 @@ async def _glimpse_dispatch_spec(
             since=_since,
             boundary_predicate=_boundary_predicate,
             focus=spec.focus if isinstance(spec.focus, dict) else None,
+            # U6: see the slice branch above -- the flag rides the spec blob.
+            ancestor_notes=bool(spec.ancestor_notes),
         )
 
     if spec.kind == "lightning_rod":
@@ -21338,6 +21436,12 @@ async def _glimpse_dispatch_dom_capture(
 
     _sort_by = sort_by if sort_by in ("created", "modified") else None
     _sort_dir = sort_direction if sort_direction in ("asc", "desc") else "asc"
+    # U6 (ap:E03BN3): the chronological signal from the SAME resolved sort +
+    # SinceSpec handed to prepare_stage2_render_forest below. A frozen-DOM
+    # capture carries no RenderProjectionSpec, so there is no ancestor_notes
+    # opt-out to fold in here (the flag is a spec-surface field; the frozen
+    # modal inherits the rule from the server -- §10, no client change).
+    _chronological_dc = _since_render_is_chronological(_sort_by, since)
 
     # ---- STAGE-2 FOREST PREP (TIER-1, ap:NXST2R1) -- the timestamp-sort ->
     # `since`-prune -> empty-window -> node_count/depth sequence is the SHARED
@@ -21471,6 +21575,10 @@ async def _glimpse_dispatch_dom_capture(
         # else None (whole captured tree).
         focus=(_mat_focus_multi_dc if _mat_focus_multi_dc is not None else _mat_focus_dc),
         deprecated_ids=None,  # deprecated-body suppression is markdown-only
+        # U6: a chronologically-sorted/windowed frozen-DOM read withholds every
+        # non-leaf occurrence's body (both markdown and headings-only-full
+        # branches consume the same policy).
+        chronological=_chronological_dc,
     )
     _focused_forest: list[dict] | None = None
     if _mat_focus_dc is not None or _mat_focus_multi_dc is not None:
@@ -22005,6 +22113,7 @@ async def _glimpse_run_impl(
     descend_policy: str = "all",
     render_spec: str | dict[str, Any] | None = None,
     allow_anchor_dock: bool = False,
+    ancestor_notes: bool = False,
 ) -> Any:
     """Load the currently-visible Workflowy subtree into agent context.
 
@@ -22226,11 +22335,26 @@ async def _glimpse_run_impl(
             ``sort_direction`` participates (Forms A/B/C): ascending (the
             intended mode) keeps the newest tail; descending keeps the oldest
             tail (a don't-care corner, handled for completeness). The response
-            echoes a ``since_applied`` block -- ``{form:"window"|"curated",
-            pivot_ts:N}`` for A/B or ``{form:"item_count", count:N}`` for C --
-            and, when nothing survives, ``empty_window: true`` (a valid answer,
-            e.g. once the curation cursor has caught up).
-        push_to_modal: Defaults to False. When True, GLIMPSE does NOT return the
+        echoes a ``since_applied`` block -- ``{form:"window"|"curated",
+        pivot_ts:N}`` for A/B or ``{form:"item_count", count:N}`` for C --
+        and, when nothing survives, ``empty_window: true`` (a valid answer,
+        e.g. once the curation cursor has caught up).
+    ancestor_notes: Defaults to False. U6 TEACHING FLAG (ap:E03BN3, Dan's
+        ruling): ancestor notes are SUPPRESSED ON CHRONOLOGICAL RENDERS --
+        an explicit ``sort_by`` of created OR modified (either direction), or
+        a date-form ``recent`` (a window like '1w', or 'curated') -- where
+        every non-leaf of the final render forest (the root included when it
+        is a non-leaf) renders HEADING-ONLY and leaf notes print. Member set,
+        ordering and document-order renders (no sort; an item-count 'last N'
+        tail alone) are untouched -- there, ancestor notes genuinely frame
+        what follows and stay. Pass ``ancestor_notes: true`` -- the sole
+        opt-out -- to include ancestor notes on a chronological render (the
+        old behavior). Applies to this tool's server-side cache scopes
+        (group_handle / root_handle cells, push included); with ``render_spec``
+        present, the spec blob's own value applies (the render_spec
+        short-circuit ignores explicit scope args). There is deliberately NO
+        knob to suppress ancestor notes in document order.
+    push_to_modal: Defaults to False. When True, GLIMPSE does NOT return the
             rendered content to the agent; instead it COMMANDS the target
             Workflowy tab to render the requested server-side SCOPE straight
             into its docked Markdown modal -- the server-push equivalent of the
@@ -22592,6 +22716,10 @@ async def _glimpse_run_impl(
                 match_scope=_spec.match_scope,
                 headings_only=bool(_spec.headings_only),
                 descend_policy=_spec.descend_policy,
+                # U6: the blob's OWN flag rides the push (the render_spec
+                # short-circuit ignores the explicit ancestor_notes arg, like
+                # every other scope/view arg the blob carries).
+                ancestor_notes=bool(_spec.ancestor_notes),
             )
         _br = await _glimpse_dispatch_spec(
             _spec, output_file=output_file, target_tab=target_tab
@@ -22732,6 +22860,9 @@ async def _glimpse_run_impl(
             # frame and NEVER inherits the tab's dock toggle.
             headings_only=headings_only,
             descend_policy=_descend_policy,
+            # U6: the pushed spec carries the teaching flag on the wire blob,
+            # so the tab's Apply render honors the same opt-out.
+            ancestor_notes=ancestor_notes,
         )
 
     # SLICE-GROUP (cache-only) path: when a slice_group is supplied, GLIMPSE
@@ -22759,6 +22890,8 @@ async def _glimpse_run_impl(
             # short-circuits above through _glimpse_dispatch_spec. An
             # explicit-arg slice_group GLIMPSE always renders the WHOLE slice.
             focus=None,
+            # U6 teaching flag (default False = the rule ships).
+            ancestor_notes=ancestor_notes,
         )
         return _shape_glimpse_family_return(_sr, output_file=output_file, headings_only=headings_only)
 
@@ -22846,6 +22979,8 @@ async def _glimpse_run_impl(
             # and short-circuits at the top. A bare root_uuid GLIMPSE renders
             # the WHOLE subtree.
             focus=None,
+            # U6 teaching flag (default False = the rule ships).
+            ancestor_notes=ancestor_notes,
         )
         return _shape_glimpse_family_return(_rr, output_file=output_file, headings_only=headings_only)
 
@@ -28747,6 +28882,11 @@ async def _anchor_dock_render_impl(
     output_file: str | None = None,
     push_to_modal: bool = False,
     target_tab: str | None = None,
+    # U6 (ap:E03BN3) teaching flag: default False = the rule ships (a
+    # chronological dock.render -- sort_by created/modified in either direction,
+    # or a date-form recent window/curated -- renders every non-leaf ancestor
+    # heading-only); True is the sole opt-out restoring ancestor note bodies.
+    ancestor_notes: bool = False,
 ) -> dict:
     """Render one Dock as a raw-root preset bounded at every child Dock."""
 
@@ -28792,6 +28932,7 @@ async def _anchor_dock_render_impl(
             match_scope="name_and_note",
             headings_only=headings_only,
             descend_policy="stop_at_child_anchors",
+            ancestor_notes=ancestor_notes,
         )
     return await _glimpse_root_uuid_from_cache(
         root_uuid=resolved,
@@ -28803,6 +28944,7 @@ async def _anchor_dock_render_impl(
         since=since_obj,
         boundary_predicate=boundary,
         focus=None,
+        ancestor_notes=ancestor_notes,
     )
 
 
@@ -30714,6 +30856,7 @@ def build_anchor_registry() -> OperationRegistry:
                 output_file=params.get("output_file"),
                 push_to_modal=params.get("push_to_modal", False),
                 target_tab=params.get("target_tab"),
+                ancestor_notes=bool(params.get("ancestor_notes", False)),
             )
         except _AnchorOperationError as exc:
             return _error("dock.render", exc)
@@ -30989,9 +31132,9 @@ def build_anchor_registry() -> OperationRegistry:
         OperationSpec(
             family="anchor", verb="dock.render",
             cache_backed=True,
-            summary="Render a Dock fully while stopping at every child Dock. Markdown mode (as_markdown, default true) returns the rendered document as a raw Markdown string. recent='last N' | 'newest N' | '1w' | 'curated' keeps only the most recent part.",
+            summary="Render a Dock fully while stopping at every child Dock. Markdown mode (as_markdown, default true) returns the rendered document as a raw Markdown string. recent='last N' | 'newest N' | '1w' | 'curated' keeps only the most recent part. Chronological renders (a sort_by date basis in either direction, or a date-form recent) suppress ancestor notes automatically; ancestor_notes=true includes them.",
             side_effects=("render","modal_push","artifact_write"), async_mode="never",
-            params_schema={"type":"object","properties":{"dock_handle":handle,"sort_by":{"type":["string","null"],"enum":["none","created","modified",None]},"sort_direction":{"type":"string","enum":["asc","desc"]},"recent":{"type":["string","null"],"description":_RECENT_TOKEN_DESCRIPTION},"headings_only":{"type":"boolean","description":_HEADINGS_ONLY_DESCRIPTION},"as_markdown":{"type":"boolean","description":"true (default): return the rendered document as a raw Markdown string; false: return the established structured render result with preview_tree and metadata."},"output_file":string_null,"push_to_modal":{"type":"boolean"},"target_tab":string_null},"required":["dock_handle"],"additionalProperties":False},
+            params_schema={"type":"object","properties":{"dock_handle":handle,"sort_by":{"type":["string","null"],"enum":["none","created","modified",None]},"sort_direction":{"type":"string","enum":["asc","desc"]},"recent":{"type":["string","null"],"description":_RECENT_TOKEN_DESCRIPTION},"headings_only":{"type":"boolean","description":_HEADINGS_ONLY_DESCRIPTION},"as_markdown":{"type":"boolean","description":"true (default): return the rendered document as a raw Markdown string; false: return the established structured render result with preview_tree and metadata."},"output_file":string_null,"push_to_modal":{"type":"boolean"},"target_tab":string_null,"ancestor_notes":{"type":"boolean","description":_ANCESTOR_NOTES_DESCRIPTION}},"required":["dock_handle"],"additionalProperties":False},
             returns={"description":"Raw Markdown string (as_markdown=true, the default); the established structured render result when as_markdown=false; a file-write summary when output_file is set; or a modal acknowledgement when push_to_modal is set."},
             examples=({"call":{"verb":"dock.render","params":{"dock_handle":"UUID","headings_only":True}}},{"call":{"verb":"dock.render","params":{"dock_handle":"UUID","recent":"newest 10","headings_only":True}}},),
             related=("anchor.dock.peek","glimpse.run"), handler=_render,
@@ -31983,6 +32126,11 @@ def build_slice_group_registry() -> OperationRegistry:
             since=since_obj,
             headings_only=bool(headings_only),
             as_markdown=bool(params.get("as_markdown", True)),
+            # U6 teaching flag: exposed on slice_group.render's schema ONLY
+            # (sift / merge.render / lightning_rod do not declare it -- their
+            # schemas' additionalProperties:false keeps it out, and the spec
+            # default False = the rule ships for every chronological render).
+            ancestor_notes=bool(params.get("ancestor_notes") or False),
         )
         if params.get("push_to_modal"):
             return await _glimpse_push_slice_to_modal(
@@ -31993,6 +32141,7 @@ def build_slice_group_registry() -> OperationRegistry:
                 lightning=selection,
                 match_scope=match_scope,
                 headings_only=bool(headings_only),
+                ancestor_notes=bool(params.get("ancestor_notes") or False),
             )
         return await _lightning_rod_render_lens(
             render_spec,
@@ -32240,6 +32389,16 @@ def build_slice_group_registry() -> OperationRegistry:
         "push_to_modal": {"type":"boolean"},
         "target_tab": string_null,
     }
+    # U6 (ap:E03BN3): slice_group.render ALONE exposes the ancestor_notes
+    # teaching flag -- sift and merge.render keep the flag-free shared
+    # common_view_properties (their specs default the field false; the
+    # chronological rule still applies to them, only the opt-out knob is not
+    # exposed -- §4 OUT).
+    render_properties = dict(common_view_properties)
+    render_properties["ancestor_notes"] = {
+        "type": "boolean",
+        "description": _ANCESTOR_NOTES_DESCRIPTION,
+    }
     registry.register(
         OperationSpec(
             family="slice_group", verb="render",
@@ -32249,10 +32408,13 @@ def build_slice_group_registry() -> OperationRegistry:
                 "config. lens = {kind:'group'|'tags'|'subtree'} atom or "
                 "{kind:'merge', operation:'union'|'intersection'|'difference', "
                 "inputs:[...]}, nestable. A one-atom group lens does NOT "
-                "inherit that group's saved sort."
+                "inherit that group's saved sort. Chronological renders "
+                "(sort_by created/modified, or a date-form recent) suppress "
+                "ancestor notes automatically; ancestor_notes=true includes "
+                "them."
             ),
             side_effects=("render","modal_push","artifact_write"), async_mode="never",
-            params_schema={"type":"object","properties":dict(common_view_properties),"required":["lens"],"additionalProperties":False},
+            params_schema={"type":"object","properties":render_properties,"required":["lens"],"additionalProperties":False},
             returns={"description":"Structured GLIMPSE-family render payload with canonical lens and render_scope echo."},
             examples=({"call":{"verb":"render","params":{"lens":{"kind":"group","group_handle":"Architecture"}}}},),
             related=("slice_group.sift","glimpse.run"), handler=_render,
@@ -33237,6 +33399,23 @@ _RECENT_TOKEN_DESCRIPTION = (
     "curation."
 )
 
+# U6 (ap:E03BN3, Dan's ruling): the ONE public description of the
+# ancestor-notes teaching flag. The chronological-render semantics are stated
+# ONCE here and shared by the three exposing surfaces' schemas (glimpse.run,
+# anchor.dock.render, slice_group.render) -- merge.render / lightning_rod
+# deliberately do NOT expose the flag (their specs default it false; the rule
+# still applies to them).
+_ANCESTOR_NOTES_DESCRIPTION = (
+    "Ancestor notes are suppressed on chronological renders: when sort_by is "
+    "'created' or 'modified' (either direction), or recent is a date window "
+    "('1w') or 'curated', every non-leaf of the final render forest (the root "
+    "included when it is a non-leaf) renders HEADING-ONLY and leaf notes "
+    "print -- membership and ordering are untouched. Document-order renders "
+    "(no sort; an item-count 'last N' tail alone) keep ancestor notes. Pass "
+    "ancestor_notes: true to include ancestor notes on a chronological render "
+    "(the sole opt-out; default false)."
+)
+
 
 def _render_view_properties() -> dict[str, Any]:
     """Return a fresh canonical low-level render-view schema fragment."""
@@ -33331,6 +33510,7 @@ def build_glimpse_registry() -> OperationRegistry:
             descend_policy=params.get("descend_policy", "all"),
             render_spec=params.get("render_spec"),
             allow_anchor_dock=params.get("allow_anchor_dock", False),
+            ancestor_notes=bool(params.get("ancestor_notes", False)),
         )
         return _render_family_result_or_error(registry, "run", result)
 
@@ -33362,6 +33542,14 @@ def build_glimpse_registry() -> OperationRegistry:
         },
         **_render_view_properties(),
         **_render_selection_properties(),
+        # U6 (ap:E03BN3) teaching flag. NOT in _render_view_properties() --
+        # that fragment is SHARED with the lightning_rod registry, which
+        # deliberately does not expose the flag (§4 OUT); it is added here, on
+        # the glimpse.run schema alone.
+        "ancestor_notes": {
+            "type": "boolean",
+            "description": _ANCESTOR_NOTES_DESCRIPTION,
+        },
     }
     registry.register(
         OperationSpec(
@@ -33390,7 +33578,8 @@ def build_glimpse_registry() -> OperationRegistry:
                     "Scope truth table: neither group_handle nor root_handle = live DOM; root_handle only = raw dump; group_handle only = persisted slice group at its saved root; both = the group lens at an override root. "
                     "render_spec='modal' reads and exactly re-projects the dock, including frozen DOM captures; a render-spec object is the paste fallback. push_to_modal writes a server-side scope into the dock, the dual of modal readback: honored for explicit scopes AND for a render_spec blob (routed through the same push funnel; the blob's focus is dropped), invalid for a bare live-DOM call, and refused with an actionable error for render_spec='modal' (cross-tab read-then-push copy is a pending feature). "
                     "recent (most-recent selection; legacy tail/since accepted) takes 'last N' | 'newest N', a window like '1w', or 'curated'; curated requires group_handle and pivots on creation time. match_scope selects WHERE a tag search reads tags and applies only to a slice-group scope: 'name' (default) = the trailing tag region of the node name, 'name_and_note' = tags anywhere in name or note. Omitted sort_by inherits a slice group's saved default; 'none' forces document order. headings_only=true in Markdown mode is the compact UUID harvest. "
-                    "Low-level descend_policy='stop_at_child_anchors' means stop at child Anchor Docks."
+                    "Low-level descend_policy='stop_at_child_anchors' means stop at child Anchor Docks. "
+                    "ancestor_notes (default false) is the U6 teaching flag: chronological renders -- sort_by created/modified in either direction, or a date-form recent window/'curated' -- suppress ancestor notes automatically (every non-leaf of the final render forest, the root included, renders heading-only; leaf notes print); pass ancestor_notes=true to include them. Document-order renders always keep ancestor notes."
                 )
             },
             examples=(

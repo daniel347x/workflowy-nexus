@@ -125,6 +125,57 @@ class SinceSpec:
 
 
 # @beacon[
+#   id=since-policy@render-is-chronological,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
+#   kind=ast,
+#   comment=THE chronological-render predicate (U6, ap:E03BN3 -- Dan's ruling 'any chronological sort of any form => never display ancestor notes'): True iff a render is CHRONOLOGICAL -- a resolved presentation sort_by of 'created' or 'modified' (EITHER direction) OR a date-form since (window / curated). An item-count since ('last N') ALONE is NOT chronological: it is a document-order tail trim whose axis/direction are inert by design (combined with a sort, the sort triggers the rule). Callers evaluate it on the RESOLVED sort_by (after slice-group default inheritance; None/'none' = document order) and on the SinceSpec actually handed to Stage-2 prep. THE single definition of 'chronological' every materializer-fed render surface consults to decide ancestor-note body suppression (the third RenderPolicy cause, occurrence-keyed, computed ONLY inside materialize_from_document_forest). Direction is deliberately NOT a parameter: created OR modified, asc OR desc -- one rule, no created/modified distinction.
+# ]
+def render_is_chronological(
+    sort_by: str | None,
+    since_spec: "SinceSpec | None",
+) -> bool:
+    """True iff this render is CHRONOLOGICAL (U6 ancestor-note rule trigger).
+
+    THE one predicate behind Dan's ruling (ap:E03BN3): *if it is a
+    chronological sort of any form — ``recent``, the curated tail, an explicit
+    ``sort_by`` created **or** modified, ascending **or** descending — then
+    automatically do not display ancestor notes.*
+
+    Chronological iff EITHER:
+
+      * the RESOLVED presentation ``sort_by`` is ``'created'`` or
+        ``'modified'`` (either direction — direction is not an input to this
+        rule), OR
+      * ``since_spec`` is a DATE form — ``form in {'window', 'curated'}``
+        (the ``recent`` window / curated-tail selections).
+
+    ``form == 'item_count'`` (``'last N'``) alone is NOT chronological: an
+    item-count tail is a positional trim of the CURRENT order (document order
+    when unsorted), and its axis/direction are inert by design — ancestor
+    notes genuinely frame what follows in a document-order presentation.
+    Combined with a created/modified sort, the SORT triggers the rule.
+
+    ``sort_by`` must be the RESOLVED value: ``None`` (internal natural order)
+    and the wire sentinel ``'none'`` both mean document order => False. Only
+    ``'created'`` / ``'modified'`` count — callers resolve slice-group default
+    sort inheritance BEFORE consulting (``_resolve_slice_group_effective_sort``
+    / ``sort_by_internal()``), so an inherited chronological default counts
+    exactly like an explicit one.
+
+    Pure; no I/O. Membership, ordering and leaf identity are never this
+    predicate's concern — it classifies the PRESENTATION only.
+    """
+    if sort_by in ("created", "modified"):
+        return True
+    if since_spec is not None and getattr(since_spec, "form", None) in (
+        "window",
+        "curated",
+    ):
+        return True
+    return False
+
+
+# @beacon[
 #   id=since-policy@since-codec,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,nexus--architecture,
 #   kind=ast,

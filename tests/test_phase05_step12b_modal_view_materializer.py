@@ -97,6 +97,12 @@ def test_modal_view_no_focus_whole_document():
 
 # ---------------------------------------------------------------------------
 # 2. SORTED occurrence-exact (symptom-#5) on the MIGRATED DOM producer.
+#    U6 (ap:E03BN3): a created sort makes these CHRONOLOGICAL renders, so the
+#    focused Section A -- a NON-LEAF of its option-Y render forest (ancestor
+#    of Point A1/A2) -- now renders HEADING-ONLY ("body A" withheld by the
+#    occurrence-keyed chronological-ancestor cause). The occurrence-exactness
+#    guarantee (A1 for occ 0, A2 for occ 1) is untouched. Goldens updated in
+#    lockstep with the U6 commit, per Dan's ruling.
 # ---------------------------------------------------------------------------
 def test_modal_view_sorted_occurrence0_renders_A1():
     c = _client_with_cache(_CACHE)
@@ -107,7 +113,7 @@ def test_modal_view_sorted_occurrence0_renders_A1():
     )
     assert res["success"] is True
     assert res["markdown"] == (
-        "# Root\n\n## Section A\n\nbody A\n\n### Point A1\n\nalpha one"
+        "# Root\n\n## Section A\n\n### Point A1\n\nalpha one"
     )
 
 
@@ -120,7 +126,23 @@ def test_modal_view_sorted_occurrence1_renders_A2():
     )
     assert res["success"] is True
     assert res["markdown"] == (
-        "# Root\n\n## Section A\n\nbody A\n\n### Point A2\n\nalpha two"
+        "# Root\n\n## Section A\n\n### Point A2\n\nalpha two"
+    )
+
+
+def test_modal_view_sorted_unsorted_control_keeps_focused_body():
+    """U6 control: the SAME fixture WITHOUT the sort (document order) keeps
+    the focused non-leaf's body -- the suppression is sort-conditional, never
+    a focus/materializer side effect (§10 byte-identity for document order)."""
+    c = _client_with_cache(_CACHE)
+    res = c.compose_markdown_modal_view(
+        _visible_tree(), focus_leaf=_A,
+        focus_ancestor_path=[_ROOT], focus_occurrence=0,
+    )
+    assert res["success"] is True
+    assert res["markdown"] == (
+        "# Root\n\n## Section A\n\nbody A\n\n### Point A1\n\nalpha one\n\n"
+        "### Point A2\n\nalpha two"
     )
 
 

@@ -40,6 +40,9 @@ def test_default_policy_is_empty_and_frozen():
     assert p.rebase_by_render_key == {}
     assert p.breadcrumb_emit_body_false == frozenset()
     assert p.deprecated_emit_body_false == frozenset()
+    # U6 (ap:E03BN3): the third cause's set defaults empty — every
+    # non-chronological render keeps byte-identical behavior.
+    assert p.chronological_ancestor_emit_body_false == frozenset()
     # Frozen dataclass: field assignment must raise.
     import dataclasses
     try:
@@ -61,8 +64,16 @@ def test_default_suppression_sets_do_not_alias():
     # one policy is impossible at all — covered by the frozen test above.)
 
 
-def test_cause_vocabulary_is_the_two_expected_causes():
-    assert BODY_SUPPRESSION_CAUSES == ("breadcrumb", "deprecated")
+def test_cause_vocabulary_is_the_expected_causes():
+    # U6 (ap:E03BN3) added the THIRD cause: ``chronological_ancestor`` —
+    # occurrence/index-path keyed like ``breadcrumb`` (never uuid keyed) and
+    # consumed by BOTH renderers through the same render_key branch; the
+    # uuid-keyed ``deprecated`` cause stays Markdown-only.
+    assert BODY_SUPPRESSION_CAUSES == (
+        "breadcrumb",
+        "deprecated",
+        "chronological_ancestor",
+    )
 
 
 # ---------------------------------------------------------------------------

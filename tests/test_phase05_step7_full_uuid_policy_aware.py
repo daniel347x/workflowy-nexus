@@ -25,6 +25,11 @@ relying on the old note-blanking prune. The consequences locked here:
     ``[note]`` withheld, while the SAME uuid's OTHER (non-breadcrumb)
     occurrence renders its ``[note]`` normally. A uuid-set policy would have
     wrongly suppressed both (symptom-#5 in full mode).
+    U6 NOTE (ap:E03BN3): chronological renders now ALSO withhold every
+    non-leaf occurrence's ``[note]`` by default via the sibling
+    ``chronological_ancestor`` cause (same occurrence keying, same consult);
+    the breadcrumb-only discrimination is pinned via the ancestor_notes=true
+    opt-out and the direct policy-boundary lock (see the L2 test).
 
   * L3 (v3.1 ② / v3.2(a)): DEPBOD surviving-``--deprecated`` body suppression
     stays MARKDOWN-ONLY. The full/UUID serializer consults ONLY the
@@ -74,7 +79,7 @@ def _make_client(cache_nodes):
 
 def _run_root_glimpse(monkeypatch, cache_nodes, root_uuid, *, as_markdown,
                       focus=None, headings_only=False, sort_by=None,
-                      sort_direction="asc"):
+                      sort_direction="asc", ancestor_notes=False):
     client = _make_client(cache_nodes)
     monkeypatch.setattr(srv, "get_client", lambda: client)
     return asyncio.run(
@@ -87,6 +92,7 @@ def _run_root_glimpse(monkeypatch, cache_nodes, root_uuid, *, as_markdown,
             headings_only=headings_only,
             since=None,
             focus=focus,
+            ancestor_notes=ancestor_notes,
         )
     )
 
@@ -186,8 +192,12 @@ def test_L1_markdown_focus_leader_survives_parity(monkeypatch):
 #   Mid
 #   Shared > Late
 # So "Shared" appears at TWO occurrences. Focusing the LATE leaf makes the
-# SECOND Shared a breadcrumb (its [note] withheld); the FIRST Shared is NOT a
-# breadcrumb of that focus, so it must KEEP its [note].
+# SECOND Shared a breadcrumb (its [note] withheld). U6 (ap:E03BN3): on a
+# CHRONOLOGICAL render every non-leaf occurrence is heading-only by DEFAULT,
+# so the pre-U6 discriminator "the FIRST Shared is NOT a breadcrumb of that
+# focus, so it KEEPS its [note]" is now pinned via the ancestor_notes=true
+# opt-out (and the direct policy-boundary lock below), not via the default
+# sorted render.
 # ===========================================================================
 _RROOT = "bbbbbbbb-0000-0000-0000-000000000001"
 _SHARED = "bbbbbbbb-0000-0000-0000-000000000002"
@@ -219,19 +229,34 @@ def test_L2_breadcrumb_suppression_is_occurrence_keyed_not_uuid_set(monkeypatch)
     under a `created` sort, but its [note] is suppressed in the render by
     OCCURRENCE (render-forest index_path), never by bare uuid.
 
-    We prove the occurrence keying in two complementary ways:
-      (i) UNFOCUSED sorted render: BOTH Shared occurrences show their [note]
-          (no focus -> no breadcrumb suppression) -- so the fixture really does
-          re-emit the same uuid twice, and neither is uuid-blanked.
+    U6 UPDATE (ap:E03BN3, contract [ap:UXYCID]): a `created` sort now makes
+    this a CHRONOLOGICAL render, so the sibling ``chronological_ancestor``
+    cause (SAME occurrence keying, SAME emit_body_false_for consult) withholds
+    EVERY non-leaf occurrence's [note] by default -- both Shared occurrences
+    included. The pre-U6 discrimination (unfocused sorted => both bodies
+    print) is therefore re-proven via the ``ancestor_notes=true`` opt-out,
+    which restores exactly the old behavior, and via the focused variant
+    below, where the BREADCRUMB cause alone (opt-out on) still targets one
+    occurrence only. The direct policy-boundary lock
+    (test_L2_unit_occurrence_keyed_policy_direct) is unchanged.
+
+    We prove the occurrence keying in complementary ways:
+      (i) UNFOCUSED sorted render (default): the fixture really does re-emit
+          the same uuid twice (two Shared LINES), and U6 withholds both
+          bodies (both occurrences are non-leaves); with ancestor_notes=true
+          BOTH [note]s are back -- nothing is uuid-blanked.
       (ii) FOCUSED render on Late (its ONLY occurrence is 0): the option-Y
            breadcrumb spine Root > Shared > Late has Shared's [note] SUPPRESSED
-           (it is a breadcrumb ancestor of the focus), while Late keeps its
-           body and the non-breadcrumb Early/Mid branches are pruned. Because
-           the breadcrumb key is the FOCUSED render_forest index_path (not the
-           uuid), the suppression targets exactly this occurrence.
-    A uuid-set policy could not distinguish the two Shared occurrences in (i).
+           (breadcrumb AND chronological causes both mark it), while Late --
+           a LEAF of the final forest -- keeps its body, and the
+           non-breadcrumb Early/Mid branches are pruned.
+      (ii-b) The SAME focused render with ancestor_notes=true: the chrono
+           cause is off, so the suppression that remains is the BREADCRUMB
+           cause ALONE -- still exactly the one spine occurrence, never a
+           uuid-set (the original L2 discrimination, preserved).
     """
-    # (i) UNFOCUSED sorted render re-emits Shared twice, BOTH bodies present.
+    # (i) UNFOCUSED sorted render re-emits Shared twice. U6: both occurrences
+    # are non-leaves of the final forest => both [note]s withheld by default.
     res_unfocused = _run_root_glimpse(
         monkeypatch, _SORT_CACHE, _RROOT, as_markdown=False,
         sort_by="created", sort_direction="asc",
@@ -242,8 +267,22 @@ def test_L2_breadcrumb_suppression_is_occurrence_keyed_not_uuid_set(monkeypatch)
         "fixture precondition: the created-sort must re-emit the straddled "
         f"ancestor twice; got {len(shared_unfocused)} occurrence(s)."
     )
-    assert all("[shared body]" in ln for ln in shared_unfocused), (
-        "unfocused: both Shared occurrences keep their [note] (no breadcrumb)."
+    assert not any("[shared body]" in ln for ln in shared_unfocused), (
+        "U6: an unfocused CHRONOLOGICAL render withholds EVERY non-leaf "
+        "occurrence's [note] (the names/UUIDs still render)."
+    )
+    # ancestor_notes=true (the sole opt-out) restores BOTH bodies -- proving
+    # the two occurrences are real re-emissions and the suppression is the
+    # occurrence-keyed policy cause, never a uuid blank.
+    res_optout = _run_root_glimpse(
+        monkeypatch, _SORT_CACHE, _RROOT, as_markdown=False,
+        sort_by="created", sort_direction="asc", ancestor_notes=True,
+    )
+    assert res_optout["success"] is True
+    shared_optout = _shared_lines(res_optout["preview_tree"])
+    assert len(shared_optout) == 2
+    assert all("[shared body]" in ln for ln in shared_optout), (
+        "opt-out: both Shared occurrences keep their [note] (pre-U6 behavior)."
     )
 
     # (ii) FOCUS the LATE leaf (its unique occurrence is 0). The option-Y view
@@ -270,6 +309,24 @@ def test_L2_breadcrumb_suppression_is_occurrence_keyed_not_uuid_set(monkeypatch)
     # The non-breadcrumb branches (Early, Mid) are pruned out of option-Y.
     assert not any(f"[{_EARLY}]" in ln for ln in lines)
     assert not any(f"[{_MID}]" in ln for ln in lines)
+
+    # (ii-b) SAME focused render, chronological cause OFF (ancestor_notes
+    # opt-out): the breadcrumb cause ALONE still suppresses exactly the one
+    # spine occurrence -- the original L2 discrimination against a uuid-set.
+    res_b = _run_root_glimpse(
+        monkeypatch, _SORT_CACHE, _RROOT, as_markdown=False, focus=focus,
+        sort_by="created", sort_direction="asc", ancestor_notes=True,
+    )
+    assert res_b["success"] is True
+    lines_b = res_b["preview_tree"]
+    shared_b = _shared_lines(lines_b)
+    assert len(shared_b) == 1
+    assert "[shared body]" not in shared_b[0], (
+        "L2 (opt-out): the breadcrumb occurrence stays suppressed by the "
+        "breadcrumb cause alone."
+    )
+    late_b = next(ln for ln in lines_b if f"[{_LATE}]" in ln)
+    assert "late body" in late_b
 
 
 def test_L2_unit_occurrence_keyed_policy_direct():

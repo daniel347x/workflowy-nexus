@@ -704,3 +704,54 @@ def test_legacy_list_anchors_defaults_compact_with_full_escape(monkeypatch):
     assert full == {"success": True, "sessions": []}
     with pytest.raises(ValueError, match="compact-mode knob"):
         asyncio.run(server.list_anchors(detail="full", max_chars=10))
+
+
+def test_dock_render_exposes_ancestor_notes_flag_defaulting_false(monkeypatch):
+    """U6 (ap:E03BN3): dock.render is one of the THREE surfaces exposing the
+    ancestor_notes teaching flag, and the registry handler defaults it False
+    (the chronological ancestor-note suppression rule ships by default)."""
+    registry = server.build_anchor_registry()
+    spec = registry.resolve("dock.render")
+    props = spec.params_schema["properties"]
+    assert "ancestor_notes" in props
+    assert props["ancestor_notes"]["type"] == "boolean"
+    assert (
+        "Ancestor notes are suppressed on chronological renders"
+        in props["ancestor_notes"]["description"]
+    )
+    assert "suppress ancestor notes" in spec.summary
+    validate_params(spec, {"dock_handle": "D", "ancestor_notes": True})
+
+    seen = []
+
+    async def render_impl(handle, **kwargs):
+        seen.append((handle, kwargs))
+        return {"success": True, "preview_markdown": "# Dock"}
+
+    monkeypatch.setattr(server, "_anchor_dock_render_impl", render_impl)
+    asyncio.run(dispatch_operation(registry, "dock.render", {"dock_handle": "D"}))
+    assert seen[-1][1]["ancestor_notes"] is False
+    asyncio.run(dispatch_operation(
+        registry, "dock.render", {"dock_handle": "D", "ancestor_notes": True},
+    ))
+    assert seen[-1][1]["ancestor_notes"] is True
+
+
+def test_dock_render_impl_threads_ancestor_notes_to_the_raw_root_preset(monkeypatch):
+    """U6: the flag rides the bounded raw-root preset (and its push twin), so
+    a chronological dock.render suppresses ancestor notes unless opted out."""
+    config = (["wfy-ns"], [], None, {"note_session_local_postfixes": ["local"]})
+    monkeypatch.setattr(server, "_resolve_note_session_config", lambda _tab: _async_value(config))
+    monkeypatch.setattr(server, "_resolve_generic_node_handle", lambda value, **_kw: _async_value("D"))
+    monkeypatch.setattr(server, "_anchor_cache_by_id", lambda: {"D": {"id": "D", "name": "Dock #wfy-ns"}})
+    seen = []
+
+    async def raw(**kwargs):
+        seen.append(kwargs)
+        return {"success": True, "preview_markdown": "# Dock"}
+
+    monkeypatch.setattr(server, "_glimpse_root_uuid_from_cache", raw)
+    asyncio.run(server._anchor_dock_render_impl("D", sort_by="created"))
+    assert seen[-1]["ancestor_notes"] is False
+    asyncio.run(server._anchor_dock_render_impl("D", sort_by="created", ancestor_notes=True))
+    assert seen[-1]["ancestor_notes"] is True

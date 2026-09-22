@@ -48,6 +48,18 @@ def test_glimpse_registry_inventory_describe_and_schema_examples():
     assert "Scope truth table" in full["returns"]["description"]
     assert "render_spec='modal'" in full["returns"]["description"]
     assert "'curated'" in full["returns"]["description"]
+    # U6 (ap:E03BN3): the run schema exposes the ancestor_notes TEACHING flag
+    # (boolean; the handler defaults it False so the chronological rule ships),
+    # and the describe text teaches the rule + the opt-out.
+    _props = full["params_schema"]["properties"]
+    assert "ancestor_notes" in _props
+    assert _props["ancestor_notes"]["type"] == "boolean"
+    assert (
+        "Ancestor notes are suppressed on chronological renders"
+        in _props["ancestor_notes"]["description"]
+    )
+    assert "ancestor_notes" in full["returns"]["description"]
+    validate_params(spec, {"root_handle": "R", "ancestor_notes": True})
     for example in full["examples"]:
         call = example["call"]
         validate_params(spec, call.get("params") or {})
@@ -105,7 +117,19 @@ def test_glimpse_wrapper_zero_arg_and_translation_contract(monkeypatch):
         "descend_policy": "stop_at_child_anchors",
         "render_spec": "modal",
         "allow_anchor_dock": True,
+        # U6 (ap:E03BN3): the teaching flag defaults False at the registry
+        # handler — the rule ships unless the caller opts out.
+        "ancestor_notes": False,
     }
+
+    # U6: an explicit ancestor_notes=true rides through to the impl (the
+    # sole opt-out of the chronological ancestor-note suppression).
+    assert asyncio.run(
+        server.glimpse_family_tool(
+            "run", {"root_handle": "R3", "ancestor_notes": True}
+        )
+    ) == "RAW MARKDOWN"
+    assert calls[-1]["ancestor_notes"] is True
 
     assert asyncio.run(
         server.glimpse_family_tool(

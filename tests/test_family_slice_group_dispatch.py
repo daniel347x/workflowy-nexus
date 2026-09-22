@@ -214,3 +214,43 @@ def test_legacy_list_slice_groups_defaults_compact_with_full_escape(monkeypatch)
     full = asyncio.run(server.list_slice_groups("t", detail="full"))
     assert isinstance(full, dict) and full["slice_groups"][0]["id"] == "grp-x"
     assert calls[1] == ("core", "t")
+
+
+def test_render_exposes_ancestor_notes_sift_and_merge_render_do_not(monkeypatch):
+    """U6 (ap:E03BN3): slice_group.render is one of the THREE surfaces
+    exposing the ancestor_notes teaching flag; sift and merge.render keep the
+    flag-free shared view schema (their specs default the field False — the
+    chronological rule still applies to them, only the opt-out knob is not
+    exposed, §4 OUT). The recipe folds the param onto the lens render spec."""
+    registry = server.build_slice_group_registry()
+
+    render_props = registry.resolve("render").params_schema["properties"]
+    assert "ancestor_notes" in render_props
+    assert render_props["ancestor_notes"]["type"] == "boolean"
+    assert (
+        "Ancestor notes are suppressed on chronological renders"
+        in render_props["ancestor_notes"]["description"]
+    )
+    assert "suppress ancestor notes" in registry.resolve("render").summary
+    assert "ancestor_notes" not in registry.resolve("sift").params_schema["properties"]
+    assert "ancestor_notes" not in registry.resolve("merge.render").params_schema["properties"]
+
+    captured = []
+
+    async def fake_render_lens(render_spec, **kwargs):
+        captured.append(render_spec)
+        return {"success": True, "preview_markdown": "# Lens"}
+
+    monkeypatch.setattr(server, "_lightning_rod_render_lens", fake_render_lens)
+    lens = {"kind": "tags", "tags": ["x"]}
+
+    asyncio.run(dispatch_operation(
+        registry, "render", {"lens": lens, "sort_by": "created"},
+    ))
+    assert captured[-1].ancestor_notes is False
+
+    asyncio.run(dispatch_operation(
+        registry, "render",
+        {"lens": lens, "sort_by": "created", "ancestor_notes": True},
+    ))
+    assert captured[-1].ancestor_notes is True

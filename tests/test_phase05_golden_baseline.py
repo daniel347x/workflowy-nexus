@@ -476,6 +476,12 @@ def test_r4_modal_view_sorted_focus_A_occurrence0_renders_A1():
 
     OCCURRENCE 0 must render the first A subtree (Point A1) — the symptom-#5
     occurrence-exact guarantee, via the PUBLIC modal-view call.
+
+    U6 (ap:E03BN3): the created sort makes this a CHRONOLOGICAL render, so
+    the focused Section A — a NON-LEAF of its option-Y render forest —
+    renders heading-only ("body A" withheld by the occurrence-keyed
+    chronological-ancestor cause). Golden updated in lockstep with the U6
+    commit; occurrence-exactness (A1, never A2) is the preserved guarantee.
     """
     c = _client_with_cache(_S_CACHE)
     res = c.compose_markdown_modal_view(
@@ -485,7 +491,7 @@ def test_r4_modal_view_sorted_focus_A_occurrence0_renders_A1():
     )
     assert res["success"] is True
     assert res["markdown"] == (
-        "# Root\n\n## Section A\n\nbody A\n\n### Point A1\n\nalpha one"
+        "# Root\n\n## Section A\n\n### Point A1\n\nalpha one"
     )
 
 
@@ -493,7 +499,9 @@ def test_r4_modal_view_sorted_focus_A_occurrence1_renders_A2():
     """OCCURRENCE 1 must render the SECOND A subtree (Point A2), NOT leak to the
 
     first. This is the exact behavior Step 12 must preserve after deleting the
-    legacy resolvers.
+    legacy resolvers. U6 (ap:E03BN3): "body A" is withheld (the focused
+    Section A is a non-leaf of a CHRONOLOGICAL render's final forest); the
+    occurrence-exact A2 subtree is the preserved guarantee.
     """
     c = _client_with_cache(_S_CACHE)
     res = c.compose_markdown_modal_view(
@@ -503,7 +511,7 @@ def test_r4_modal_view_sorted_focus_A_occurrence1_renders_A2():
     )
     assert res["success"] is True
     assert res["markdown"] == (
-        "# Root\n\n## Section A\n\nbody A\n\n### Point A2\n\nalpha two"
+        "# Root\n\n## Section A\n\n### Point A2\n\nalpha two"
     )
 
 
