@@ -58,6 +58,10 @@ def test_each_node_verb_routes_with_exact_parameter_unpack(monkeypatch):
         calls.append(("scry", handle, depth, size_limit, output_file, allow_anchor_dock))
         return {"root": handle}
 
+    async def ancestors(handle, **kwargs):
+        calls.append(("ancestors", handle, kwargs))
+        return "ANCESTOR DOCUMENT"
+
     monkeypatch.setattr(server, "_node_read_impl", read)
     monkeypatch.setattr(server, "_node_edit_impl", edit)
     monkeypatch.setattr(server, "_node_update_emoji_impl", update_emoji)
@@ -70,6 +74,7 @@ def test_each_node_verb_routes_with_exact_parameter_unpack(monkeypatch):
     monkeypatch.setattr(server, "_node_delete_impl", delete)
     monkeypatch.setattr(server, "_node_export_impl", export)
     monkeypatch.setattr(server, "_node_scry_impl", scry)
+    monkeypatch.setattr(server, "_node_ancestors_impl", ancestors)
     registry = server.build_node_registry()
 
     assert asyncio.run(
@@ -139,6 +144,13 @@ def test_each_node_verb_routes_with_exact_parameter_unpack(monkeypatch):
             },
         )
     ) == {"root": "R"}
+    assert asyncio.run(
+        dispatch_operation(
+            registry,
+            "ancestors",
+            {"node_id": "N", "uuids": "every-level", "detail": "full"},
+        )
+    ) == "ANCESTOR DOCUMENT"
 
     assert calls == [
         ("read", "N", False),
@@ -166,6 +178,13 @@ def test_each_node_verb_routes_with_exact_parameter_unpack(monkeypatch):
         ("delete", "N"),
         ("export", None),
         ("scry", "R", 2, 50, "out.json", False),
+        ("ancestors", "N", {
+            "uuids": "every-level",
+            "markers": True,
+            "metrics": True,
+            "detail": "full",
+            "target_tab": None,
+        }),
     ]
 
 
@@ -353,6 +372,7 @@ def test_node_registry_metadata_examples_and_fastmcp_registration():
         "delete",
         "export",
         "scry",
+        "ancestors",
     ]
     assert registry.resolve("scry").side_effects == ("pure_read", "artifact_write")
     for spec in registry.operations():

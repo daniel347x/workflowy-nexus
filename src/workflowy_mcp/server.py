@@ -1970,22 +1970,34 @@ def _log(message: str, component: str = "SERVER") -> None:
 #   role=⚡ _resolve_uuid_path_and_respond(target_uuid, websocket, format_mode: str),
 #   slice_labels=f9-f12-handlers,ra-carto-jobs,ra-websocket,ra-reconcile,core-v1-keep,
 #   kind=ast,
+#   comment=F3/F2 ancestor-chain WS handler: virtual-UUID (mirror) parsing, /nodes-export cache fetch + dirty-ID advisory, shaped error frames — but the walk and the WHOLE Markdown grammar are delegated to ancestor_path.build_ancestor_path_document, the ONE shared core the node.ancestors MCP verb also calls, so the hotkey and the verb can never drift. The document carries dock.peek-vocabulary right-side markers (⚓ ⭐ Ⓛ ✓ + ▸N/desc/self/tree metrics) plus the 🗺️ mapped-folder / 📄 mapped-file markers with the key at the top, so this handler reads the configured Dock vocabulary via a nested get_extension_settings Direction-A read — which is why websocket_handler TASK-dispatches it (an inline await would deadlock the pump, the list_anchors_for_widget reason).,
 # ]
 @_ws_cache_boundary("ws:resolve_uuid_path")
 async def _resolve_uuid_path_and_respond(target_uuid: str | None, websocket, format_mode: str = "f3") -> None:
     """Resolve full ancestor path for target_uuid and send result back to extension.
 
-    Implementation note (v3):
+    Implementation note (v4 — U1 ancestor-chain verb):
     - Uses /nodes-export cache to build parent map (all nodes in one call)
-    - Walks parent_id chain from leaf to root using cached data
-    - O(1) API call + O(depth) traversal = fast and reliable
+    - The parent-chain walk AND the entire Markdown grammar are delegated to
+      the shared pure core ``ancestor_path.build_ancestor_path_document`` —
+      the SAME core the ``node.ancestors`` MCP verb calls, so the F3 hotkey
+      and the verb can never drift. This handler never composes path lines
+      itself. (The verb NEVER calls this handler — it sends WS frames.)
+    - The document carries dock.peek-vocabulary right-side markers (⚓ ⭐ Ⓛ ✓
+      plus the four source metrics) and the 🗺️ mapped-folder / 📄 mapped-file
+      markers, with the key at the top of the render. The Dock vocabulary
+      comes from ONE nested get_extension_settings Direction-A read, which is
+      why websocket_handler task-dispatches this handler.
+    - O(1) API call + O(depth) traversal + one O(nodes) metrics pass
     - Decodes HTML entities (&lt; &gt; &amp;) in node names for display
-    
+
     format_mode:
-      - "f3" (default): Compact mode. One line per node.
-      - "f2": Full/Verbose mode. Node name, then UUID on next line, then blank line.
+      - "f3" (default): Compact mode. One line per node; leaf UUID after →.
+      - "f2": Full/Verbose mode. Node name, then UUID on next line, then
+        blank line; ends with the "Use Leaf UUID" block.
     """
-    import html
+    from .ancestor_path import build_ancestor_path_document, walk_ancestor_chain
+
     client = get_client()
     target = (target_uuid or "").strip()
 
@@ -2087,38 +2099,22 @@ async def _resolve_uuid_path_and_respond(target_uuid: str | None, websocket, for
             )
             return
 
-        # Walk parent chain from target to root
-        path_nodes = []
-        visited: set[str] = set()
-        current_id: str | None = target
-        max_hops = 512
-        hops = 0
+        # ONE shared core with node.ancestors: the walk and the whole Markdown
+        # grammar live in ancestor_path — never here. f2 == 'every-level',
+        # f3 (and any unknown mode, as before) == 'leaf'.
+        uuids_mode = "every-level" if format_mode == "f2" else "leaf"
 
-        while current_id and current_id not in visited and hops < max_hops:
-            visited.add(current_id)
-            node_dict = nodes_by_id.get(current_id)
-            
-            if not node_dict:
-                break
-            
-            # DEBUG: Log each node found
-            parent_id = node_dict.get("parent_id") or node_dict.get("parentId")
-            raw_name = node_dict.get("nm") or node_dict.get("name") or "Untitled"
-            node_name = html.unescape(raw_name)  # Decode &lt; &gt; &amp; etc.
-            log_event(f"Found node: {current_id} (name: {node_name}), parent: {parent_id}", "UUID_RES")
-            
-            # Store decoded name in dict for later use
-            node_dict["_decoded_name"] = node_name
-            path_nodes.append(node_dict)
-            current_id = parent_id
-            hops += 1
+        # Dock-marker vocabulary: ONE Direction-A config read (tab-agnostic,
+        # exactly like dock.peek / the scry guard). A failed read fails the
+        # request loudly through the error frame below — never a silent
+        # marker-less render.
+        anchor_base_tags, _global_tags, _default_parent, settings_reply = (
+            await _resolve_note_session_config(None)
+        )
+        anchor_postfix_kwargs = _anchor_postfix_kwargs_from_reply(settings_reply)
 
-        path_nodes.reverse()
-        
-        # DEBUG: Log final path length
-        log_event(f"Resolved path length: {len(path_nodes)}", "UUID_RES")
-
-        if not path_nodes:
+        chain = walk_ancestor_chain(target, nodes_by_id)
+        if not chain:
             log_event(f"Path resolution returned empty for {target_uuid}", "UUID_RES")
             await websocket.send(json.dumps({
                 "action": "uuid_path_result",
@@ -2128,100 +2124,43 @@ async def _resolve_uuid_path_and_respond(target_uuid: str | None, websocket, for
             }))
             return
 
-        lines: list[str] = []
-        
-        # Determine which nodes are leaves vs ancestors for bullet selection
-        leaf_index = len(path_nodes) - 1
-        
-        if format_mode == "f2":
-            # FULL / VERBOSE MODE (F2-style)
-            # Render name, then UUID, then blank line for every node
-            for depth, node_dict in enumerate(path_nodes):
-                # Use decoded name (HTML entities already unescaped)
-                name = node_dict.get("_decoded_name") or "Untitled"
-                node_id = node_dict.get("id") or ""
-                prefix = "#" * (depth + 1)
-                # Bullet: ⦿ for ancestors, • for leaf
-                bullet = "•" if depth == leaf_index else "⦿"
-                lines.append(f"{prefix} {bullet} {name}")
-                lines.append(f"`{node_id}`")
-                lines.append("")
-            
-            # Ending block
-            lines.append("→ Use Leaf UUID:")
-            lines.append(f"`{target}`")
-            
-        else:
-            # COMPACT MODE (F3-style / Default)
-            for depth, node_dict in enumerate(path_nodes):
-                # Use decoded name (HTML entities already unescaped)
-                name = node_dict.get("_decoded_name") or "Untitled"
-                prefix = "#" * (depth + 1)
-                # Bullet: ⦿ for ancestors, • for leaf
-                bullet = "•" if depth == leaf_index else "⦿"
-                lines.append(f"{prefix} {bullet} {name}")
+        document = build_ancestor_path_document(
+            chain,
+            nodes_by_id,
+            target_uuid=target,
+            uuids=uuids_mode,
+            anchor_base_tags=anchor_base_tags,
+            anchor_postfix_kwargs=anchor_postfix_kwargs,
+        )
+        markdown = document["markdown"]
+        path_rows = document["path"]
 
-            lines.append("")
-            lines.append(f"→ `{target}`")
+        # DEBUG: Log final path length
+        log_event(f"Resolved path length: {len(path_rows)}", "UUID_RES")
 
-        markdown = "\n".join(lines)
-        
-        # If this was a mirrored node, append the mirror location context
+        # If this was a mirrored node, append the mirror location context.
+        # Same shared walk; "Untitled" nodes are Workflowy mirror detritus
+        # and are filtered out of the context block (as the pre-lift inline
+        # walk did). The fragment carries no key/legend/tail of its own —
+        # the main document's key covers the whole render.
         if is_mirrored and mirror_parent_uuid:
-            # Build path for mirror parent to show where the mirror appears
-            mirror_path_nodes = []
-            current_id = mirror_parent_uuid
-            visited_mirror: set[str] = set()
-            hops_mirror = 0
-            
-            while current_id and current_id not in visited_mirror and hops_mirror < 512:
-                visited_mirror.add(current_id)
-                node_dict = nodes_by_id.get(current_id)
-                
-                if not node_dict:
-                    break
-                
-                # Decode name and skip "Untitled" nodes (Workflowy mirror detritus)
-                raw_name = node_dict.get("nm") or node_dict.get("name") or "Untitled"
-                decoded_name = html.unescape(raw_name)
-                
-                if decoded_name.strip() != "Untitled":
-                    # Store decoded name for later use
-                    node_dict["_decoded_name"] = decoded_name
-                    mirror_path_nodes.append(node_dict)
-                
-                parent_id = node_dict.get("parent_id") or node_dict.get("parentId")
-                current_id = parent_id
-                hops_mirror += 1
-            
-            mirror_path_nodes.reverse()
-            
-            if mirror_path_nodes:
-                # Add separator and header
+            mirror_chain = [
+                entry
+                for entry in walk_ancestor_chain(mirror_parent_uuid, nodes_by_id)
+                if str(entry.get("name") or "").strip() != "Untitled"
+            ]
+            if mirror_chain:
+                mirror_document = build_ancestor_path_document(
+                    mirror_chain,
+                    nodes_by_id,
+                    uuids=uuids_mode,
+                    anchor_base_tags=anchor_base_tags,
+                    anchor_postfix_kwargs=anchor_postfix_kwargs,
+                    standalone=False,
+                )
                 markdown += "\n\n---\n\n"
                 markdown += "**Mirror appears under:**\n\n"
-                
-                # Generate mirror path markdown (same format as main path)
-                mirror_lines = []
-                leaf_index_mirror = len(mirror_path_nodes) - 1
-                
-                if format_mode == "f2":
-                    for depth, node_dict in enumerate(mirror_path_nodes):
-                        name = node_dict.get("_decoded_name") or "Untitled"
-                        node_id = node_dict.get("id") or ""
-                        prefix = "#" * (depth + 1)
-                        bullet = "•" if depth == leaf_index_mirror else "⦿"
-                        mirror_lines.append(f"{prefix} {bullet} {name}")
-                        mirror_lines.append(f"`{node_id}`")
-                        mirror_lines.append("")
-                else:
-                    for depth, node_dict in enumerate(mirror_path_nodes):
-                        name = node_dict.get("_decoded_name") or "Untitled"
-                        prefix = "#" * (depth + 1)
-                        bullet = "•" if depth == leaf_index_mirror else "⦿"
-                        mirror_lines.append(f"{prefix} {bullet} {name}")
-                
-                markdown += "\n".join(mirror_lines)
+                markdown += mirror_document["markdown"]
         
         # UUID Explorer no longer writes persistent runtime markdown logs.
         # Historically this appended to uuid_and_glimpse_explorer/uuid_explorer.md;
@@ -2234,14 +2173,7 @@ async def _resolve_uuid_path_and_respond(target_uuid: str | None, websocket, for
             "success": True,
             "target_uuid": target_uuid,
             "markdown": markdown,
-            "path": [
-                {
-                    "id": node_dict.get("id"),
-                    "name": node_dict.get("_decoded_name") or "Untitled",
-                    "parent_id": node_dict.get("parent_id") or node_dict.get("parentId"),
-                }
-                for node_dict in path_nodes
-            ],
+            "path": path_rows,
         }))
 
     except Exception as e:  # noqa: BLE001
@@ -8138,11 +8070,24 @@ async def websocket_handler(websocket):
                     log_event("Sent pong response", "WS_HANDLER")
                     continue
 
-                # Handle UUID path resolution requests (UUID Navigator)
+                # Handle UUID path resolution requests (UUID Navigator + F2/F3
+                # hotkeys). TASK-dispatched (U1 ancestor-chain verb): the shared
+                # ancestor_path core renders dock.peek-vocabulary markers, whose
+                # Dock vocabulary the handler reads via a nested
+                # get_extension_settings Direction-A read — an inline await
+                # would deadlock this pump exactly like list_anchors_for_widget
+                # / compile_slice_search. The handler owns its shaped,
+                # correlated reply frames (and its @_ws_cache_boundary
+                # establishes the operation boundary inside the task), so the
+                # bare create_isolated_context_task form is the right spawn —
+                # the compile_slice_search precedent, not _spawn_ws_result_handler's
+                # generic failure frame.
                 if action == 'resolve_uuid_path':
                     target_uuid = data.get('target_uuid') or data.get('uuid')
                     format_mode = data.get('format', 'f3')  # Default to compact f3 mode
-                    await _resolve_uuid_path_and_respond(target_uuid, websocket, format_mode)
+                    create_isolated_context_task(
+                        _resolve_uuid_path_and_respond(target_uuid, websocket, format_mode)
+                    )
                     continue
 
                 # UUID Explorer anchor-list convenience button. TASK-dispatched
@@ -24197,6 +24142,109 @@ async def _node_scry_impl(
         raise
 
 
+# @beacon[
+#   id=mcp-api@node-ancestors,
+#   role=⚡ _node_ancestors_impl(node_handle, uuids, markers, metrics, detail, target_tab),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus-path-resolution-logic,
+#   kind=ast,
+#   comment=node.ancestors: the extension's F3 ancestor chain as a real MCP verb — 'where does this node live in the full document, and is it inside a mapped file/folder?'. Pure cache read through the existing operation boundary (NO new transport): resolve handle against the pinned snapshot, walk + compose via ancestor_path.build_ancestor_path_document (the ONE core the F3/F2 WS handler delegates to, so the two homes can never drift; the WS frame-sending _resolve_uuid_path_and_respond is NEVER called from here), Dock-marker vocabulary via the ONE established Direction-A config read (skipped entirely when markers=false). detail='compact' returns the raw Markdown document (key line + chain + → uuid tail); detail='full' adds structured rows (title/tags/dock flags/completed/map_state/metrics + ap_id via the ONE shared leading-AP splitter) beside the same markdown.,
+# ]
+async def _node_ancestors_impl(
+    node_handle: str,
+    *,
+    uuids: str = "leaf",
+    markers: bool = True,
+    metrics: bool = True,
+    detail: str = "compact",
+    target_tab: str | None = None,
+) -> Any:
+    """Return the root→node ancestor chain (the extension's F3) for any node.
+
+    The structural complement of ``anchor.dock.peek``: peek shows what is
+    INSIDE a container; this shows what a node is inside. Right-side markers
+    reuse dock.peek's vocabulary (⚓ ⭐ Ⓛ ✓ plus the four source metrics) and
+    add the mapped file/folder markers (🗺️ / 📄) that answer the mapping
+    question on the line itself.
+
+    NEVER calls ``_resolve_uuid_path_and_respond`` (that handler sends WS
+    frames); both homes delegate to the shared pure core in
+    ``ancestor_path`` instead, so F3 and this verb cannot drift.
+    """
+    from .ancestor_path import UUIDS_MODES, build_ancestor_path_document, walk_ancestor_chain
+    from .mcp_api_registry import OperationValidationError
+
+    if uuids not in UUIDS_MODES:
+        raise OperationValidationError(
+            "invalid_enum_value",
+            f"uuids must be one of {', '.join(repr(m) for m in UUIDS_MODES)}.",
+        )
+    if detail not in ("compact", "full"):
+        raise OperationValidationError(
+            "invalid_enum_value", "detail must be 'compact' or 'full'.",
+        )
+    if not isinstance(markers, bool):
+        raise OperationValidationError("invalid_parameter_type", "markers must be a boolean.")
+    if not isinstance(metrics, bool):
+        raise OperationValidationError("invalid_parameter_type", "metrics must be a boolean.")
+
+    # Resolution AND traversal weld to the SAME pinned operation snapshot
+    # (the resolver echoes the map it actually used).
+    resolved, nodes_by_id = await _resolve_generic_node_handle_with_cache(
+        node_handle, label="node.ancestors (node_handle)"
+    )
+    if not nodes_by_id or resolved not in nodes_by_id:
+        raise RuntimeError(
+            f"node.ancestors: node {resolved} is absent from the cached "
+            "/nodes-export snapshot; call system.cache.refresh and retry."
+        )
+
+    # Dock-marker vocabulary: the ONE established Direction-A config read
+    # (tab-agnostic), exactly like dock.peek / the scry guard. Skipped
+    # entirely when markers=false — no WS round-trip on the lean path.
+    anchor_base_tags: list[str] | None = None
+    anchor_postfix_kwargs: dict[str, list[str]] | None = None
+    if markers:
+        anchor_base_tags, _global_tags, _default_parent, settings_reply = (
+            await _resolve_note_session_config(target_tab)
+        )
+        anchor_postfix_kwargs = _anchor_postfix_kwargs_from_reply(settings_reply)
+
+    chain = walk_ancestor_chain(resolved, nodes_by_id)
+    document = build_ancestor_path_document(
+        chain,
+        nodes_by_id,
+        target_uuid=resolved,
+        uuids=uuids,
+        markers=markers,
+        metrics=metrics,
+        anchor_base_tags=anchor_base_tags,
+        anchor_postfix_kwargs=anchor_postfix_kwargs,
+    )
+    if detail == "full":
+        rows = [
+            {
+                "ap_id": (
+                    f"[ap:{core}]"
+                    if (core := _anchor_leading_ap_core(row["name"]))
+                    else None
+                ),
+                **row,
+            }
+            for row in document["path"]
+        ]
+        return {
+            "success": True,
+            "node_handle": resolved,
+            "uuids": uuids,
+            "markers": markers,
+            "metrics": metrics,
+            "count": len(rows),
+            "rows": rows,
+            "markdown": document["markdown"],
+        }
+    return document["markdown"]
+
+
 # Tool: LIGHTNING ROD (temporary/in-memory slice selection)
 _LIGHTNING_ROD_LEGACY_TOOL_DECORATOR = _legacy_tool(
     name="lightning_rod",
@@ -25299,7 +25347,11 @@ def build_node_registry() -> OperationRegistry:
             "Point note can be a full Markdown document: use read(offset, limit, "
             "with_line_numbers=true) for file-like line windows and search for "
             "literal/regex grep with numbered hits and context. Read live note text "
-            "before node.edit; GLIMPSE/Dock renders are views, not exact edit sources."
+            "before node.edit; GLIMPSE/Dock renders are views, not exact edit sources. "
+            "Place a node in the document with ancestors (the extension's F3 ancestor "
+            "chain): never assume an anchor point or other node is mapped — the "
+            "🗺️/📄 markers on its ancestor lines are the authority for mapped "
+            "file/folder status; an unmapped node needs only node.read."
         ),
         handle_grammar=(
             "node_handle = exact UUID | unique UUID prefix | [ap:CORE]; "
@@ -25503,6 +25555,24 @@ def build_node_registry() -> OperationRegistry:
             )
         except (_AnchorDockRootDetected, _FullDumpRootCacheMiss) as exc:
             return _error("scry", exc)
+
+    async def _ancestors(params: dict[str, Any]) -> Any:
+        from .mcp_api_registry import OperationValidationError
+
+        try:
+            return await _node_ancestors_impl(
+                params["node_handle"],
+                uuids=params.get("uuids", "leaf"),
+                markers=params.get("markers", True),
+                metrics=params.get("metrics", True),
+                detail=params.get("detail", "compact"),
+                target_tab=params.get("target_tab"),
+            )
+        except OperationValidationError as exc:
+            return make_error(
+                family="node", operation="node.ancestors", code=exc.code,
+                message=exc.message, operation_spec=registry.resolve("ancestors"),
+            )
 
     string_or_null = {"type": ["string", "null"]}
     node_handle_property = {
@@ -26027,6 +26097,98 @@ def build_node_registry() -> OperationRegistry:
                 "root_uuid": "root_handle",
             },
             domain_error_codes=("anchor_dock_root_detected", "root_not_in_cache"),
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="node",
+            verb="ancestors",
+            cache_backed=True,
+            summary=(
+                "The node's ancestor chain as the extension's F3 document: one heading "
+                "per ancestor (H1 = root, deepening by level), the target as the final "
+                "• line, trailing tags shown, the leaf UUID after →. Right-side markers "
+                "use dock.peek's vocabulary (⚓ Anchor Dock · ⭐ favorite · Ⓛ local · "
+                "✓ completed · ▸N/desc/self/tree metrics) plus 🗺️ mapped folder / "
+                "📄 mapped file, with a key line at the top of the render. Never assume "
+                "an anchor point or other node is mapped: call this verb — a 🗺️/📄 "
+                "marker on an ancestor line is the authority; an unmapped node needs "
+                "only node.read. uuids: 'leaf' (F3) | 'every-level' (F2) | 'none' (F4)."
+            ),
+            side_effects=("pure_read",),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {
+                    "node_handle": node_handle_property,
+                    "uuids": {
+                        "type": "string",
+                        "enum": ["leaf", "every-level", "none"],
+                        "default": "leaf",
+                        "description": (
+                            "The F2/F3/F4 hotkey family as one knob: 'leaf' = F3 (the "
+                            "target UUID after →); 'every-level' = F2 (a UUID line under "
+                            "every heading, ending with the Use-Leaf-UUID block); 'none' "
+                            "= the chain without UUIDs (F4 copies the bare UUID "
+                            "client-side)."
+                        ),
+                    },
+                    "markers": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": (
+                            "Right-side markers (⚓ ⭐ Ⓛ ✓ 🗺️ 📄) plus the key line. "
+                            "true costs one tab-agnostic config read for the Dock "
+                            "vocabulary; false skips it entirely."
+                        ),
+                    },
+                    "metrics": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": (
+                            "dock.peek's four source metrics per line (▸N direct "
+                            "children · desc all descendants · self title+note UTF-8 "
+                            "size · tree self+all descendants) plus the legend line. "
+                            "Snapshot facts, not live verification."
+                        ),
+                    },
+                    "detail": {
+                        "type": "string",
+                        "enum": ["compact", "full"],
+                        "default": "compact",
+                        "description": (
+                            "compact = the raw Markdown document; full = structured JSON "
+                            "(one row per chain node: ap_id, title/tags split, Dock "
+                            "flags, completed, map_state, metrics, depth) beside the "
+                            "same markdown."
+                        ),
+                    },
+                    "target_tab": string_or_null,
+                },
+                "required": ["node_handle"],
+                "additionalProperties": False,
+            },
+            returns={"description": (
+                "compact: the raw Markdown document — key line, metrics legend, one "
+                "heading per ancestor with markers/metrics on the right, the target as "
+                "the final • line, and (per uuids mode) the → UUID tail. full: "
+                "{success, node_handle, uuids, markers, metrics, count, rows, markdown} "
+                "where each row carries id, ap_id, name (full, tags included), title, "
+                "tags, parent_id, depth, completed, is_dock, is_favorite_dock, "
+                "is_local_dock, map_state (unmapped | file | inside_file | folder; null "
+                "when markers=false — not evaluated) and the four metrics. A target "
+                "absent from the pinned cache fails loudly (system.cache.refresh and "
+                "retry). Mirrored/virtual GLIMPSE ids are a WS-hotkey concern; pass the "
+                "underlying UUID here."
+            )},
+            examples=(
+                {"call": {"verb": "ancestors", "params": {"node_handle": "[ap:K7M2QF]"}}},
+                {"call": {"verb": "ancestors", "params": {"node_handle": "UUID", "uuids": "every-level"}}},
+                {"call": {"verb": "ancestors", "params": {"node_handle": "UUID", "detail": "full", "metrics": False}}},
+            ),
+            related=("node.read", "node.scry", "anchor.dock.peek"),
+            handler=_ancestors,
+            param_aliases={"node_id": "node_handle"},
         )
     )
     return registry

@@ -35,7 +35,7 @@
   },
   "ws_actions": {
     "owns_boundary": {
-      "resolve_uuid_path": "server._resolve_uuid_path_and_respond (@_ws_cache_boundary, inline)",
+      "resolve_uuid_path": "server._resolve_uuid_path_and_respond (@_ws_cache_boundary + create_isolated_context_task spawn; was inline -- U1 (node.ancestors): the shared ancestor_path core now renders dock.peek-vocabulary markers whose Dock vocabulary needs a nested get_extension_settings Direction-A read, and an inline await would deadlock the pump exactly like list_anchors_for_widget)",
       "refresh_file_node": "server._handle_refresh_file_node (@_ws_cache_boundary + create_isolated_context_task spawn via _spawn_ws_result_handler; was inline -- the inline await froze the pump for the nodes-export quiescence wait)",
       "refresh_folder_node": "server._handle_refresh_folder_node (@_ws_cache_boundary + create_isolated_context_task spawn via _spawn_ws_result_handler; was inline -- same quiescence-wait freeze)",
       "open_node_in_windsurf": "server._handle_open_node_in_windsurf (@_ws_cache_boundary, inline)",
@@ -75,7 +75,7 @@
     "src/workflowy_mcp/server.py::lifespan(_carto_jobs_watcher_loop spawn)": "new_operation_fresh_context (job-file watcher; cache_free)",
     "src/workflowy_mcp/server.py::_start_background_job(runner spawn)": "new_operation_fresh_context + boundary inside the runner (job:<kind>)",
     "src/workflowy_mcp/server.py::_start_carto_bulk_visible_apply_job(runner spawn)": "new_operation_fresh_context + boundary inside the runner (carto-bulk-apply:<job_id>)",
-    "src/workflowy_mcp/server.py::websocket_handler(11 task-dispatched WS handlers)": "new_operation_fresh_context + boundary inside each handler (@_ws_cache_boundary); the two F12 refresh actions spawn through the module-level _spawn_ws_result_handler helper, which carries the former inline clauses' failure-frame semantics",
+    "src/workflowy_mcp/server.py::websocket_handler(12 task-dispatched WS handlers)": "new_operation_fresh_context + boundary inside each handler (@_ws_cache_boundary); the two F12 refresh actions spawn through the module-level _spawn_ws_result_handler helper, which carries the former inline clauses' failure-frame semantics",
     "src/workflowy_mcp/carto_job_governance.py::_schedule_cleanup_obligation": "new_operation_fresh_context (long-lived cleanup supervisor; cache_free)",
     "src/workflowy_mcp/carto_job_governance.py::_isolated_task_factory": "new_operation_fresh_context (the injectable isolated task factory itself — the default spawn authority for launch_carto_refresh_job prepared runners; audited A4.6 ledger closure)",
     "src/workflowy_mcp/carto_job_governance.py::launch_carto_refresh_job(task_factory -> prepared runner)": "new_operation_fresh_context via the _isolated_task_factory default (injectable test seam preserved) + preparation boundary established through server._start_carto_refresh_job (the prepared callback's ONE execution-site cache operation boundary, S03B Chain-3 W1)",
