@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import threading
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -470,3 +471,199 @@ def test_clone_lock_second_caller_waits_then_proceeds(tmp_path: Path, capsys) ->
         if "fd" in acquired:
             rt.fcntl.flock(acquired["fd"], rt.fcntl.LOCK_UN)
             os.close(acquired["fd"])
+
+
+# --- the `--files` .js branch ([ap:SFK1C9]): partition, node, exit-code fold ---
+def _write_js_harness(repo: Path, name: str, exit_code: int) -> str:
+    """A minimal dependency-free harness under tests/js/; returns its rel path."""
+    js_dir = repo / "tests" / "js"
+    js_dir.mkdir(parents=True, exist_ok=True)
+    rel = f"tests/js/{name}"
+    (js_dir / name).write_text(
+        f"console.log('harness {name}');\nprocess.exit({exit_code});\n",
+        encoding="utf-8",
+    )
+    return rel
+
+
+def test_partition_file_targets_splits_by_extension() -> None:
+    py, js = rt.partition_file_targets(
+        ["tests/test_a.py", "tests/js/h1.js", "tests/js/h2.js", "tests/test_b.py"]
+    )
+    assert py == ["tests/test_a.py", "tests/test_b.py"]  # order preserved
+    assert js == ["tests/js/h1.js", "tests/js/h2.js"]
+
+
+def test_partition_file_targets_py_only_and_js_only() -> None:
+    assert rt.partition_file_targets(["tests/test_a.py"]) == (["tests/test_a.py"], [])
+    assert rt.partition_file_targets(["tests/js/h1.js"]) == ([], ["tests/js/h1.js"])
+    assert rt.partition_file_targets([]) == ([], [])
+
+
+def test_partition_file_targets_keeps_node_ids_and_other_suffixes_on_pytest() -> None:
+    """Everything that is not `.js` keeps today's behaviour: pytest sees it
+    (pytest node ids, stray non-test files — pytest errors on those, as before).
+    A directory whose NAME ends in `.js` must not confuse the suffix check."""
+    py, js = rt.partition_file_targets(
+        ["tests/test_a.py::test_x", "tests/js/README.md", "tests/js.d/odd.py"]
+    )
+    assert js == []
+    assert py == ["tests/test_a.py::test_x", "tests/js/README.md", "tests/js.d/odd.py"]
+
+
+def test_partition_file_targets_accepts_uppercase_js_suffix() -> None:
+    py, js = rt.partition_file_targets(["tests/js/H1.JS"])
+    assert js == ["tests/js/H1.JS"] and py == []
+
+
+def test_fold_js_results_counts_exit_codes_not_summary_lines() -> None:
+    """JS results are exit-code accounting: one harness = one passed/failed
+    unit, failing harnesses NAMED in failed_tests, first nonzero exit wins."""
+    counts = {"passed": 5, "failed": 0, "skipped": 2, "errors": 0, "xfailed": 0}
+    failed_tests = ["tests/test_a.py::test_x"]  # a pytest failure stays first
+    js_exit = rt.fold_js_results(
+        counts,
+        failed_tests,
+        [
+            ("tests/js/h1.js", 0),
+            ("tests/js/h2.js", 1),
+            ("tests/js/h3.js", 2),
+        ],
+    )
+    assert counts == {"passed": 6, "failed": 2, "skipped": 2, "errors": 0, "xfailed": 0}
+    assert js_exit == 1  # the FIRST nonzero code, not the last
+    assert failed_tests == [
+        "tests/test_a.py::test_x",
+        "tests/js/h2.js (node exit 1)",
+        "tests/js/h3.js (node exit 2)",
+    ]
+
+
+def test_fold_js_results_all_green_leaves_everything_quiet() -> None:
+    counts = {"passed": 0, "failed": 0, "skipped": 0, "errors": 0, "xfailed": 0}
+    failed_tests: list[str] = []
+    assert rt.fold_js_results(counts, failed_tests, [("tests/js/h1.js", 0)]) == 0
+    assert counts["passed"] == 1 and counts["failed"] == 0
+    assert failed_tests == []
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not on PATH")
+def test_run_js_harness_captures_exit_code_and_output(tmp_path: Path) -> None:
+    node = shutil.which("node")
+    (tmp_path / "ok.js").write_text(
+        "console.log('ALL PASS');process.exit(0);\n", encoding="utf-8"
+    )
+    (tmp_path / "bad.js").write_text(
+        "console.error('1 FAILURES');process.exit(3);\n", encoding="utf-8"
+    )
+    code, out, dur = rt.run_js_harness(node, "ok.js", tmp_path)
+    assert code == 0 and "ALL PASS" in out and dur >= 0.0
+    code, out, _ = rt.run_js_harness(node, "bad.js", tmp_path)
+    assert code == 3 and "1 FAILURES" in out  # the REAL node exit code survives
+
+
+def test_format_run_log_includes_js_sections_and_omits_absent_passes() -> None:
+    log = rt.format_run_log(
+        "wsl-ext4", "files", None, "", None, "",
+        js_runs=[("node tests/js/h1.js", "ALL PASS\n")],
+    )
+    assert "# js harness: node tests/js/h1.js" in log
+    assert "ALL PASS" in log
+    assert "pass 1" not in log  # a .js-only run never started pytest
+    # The pre-existing pytest shape is unchanged.
+    log2 = rt.format_run_log(
+        "wsl-ext4", "files", "pytest cmd", "3 passed in 0.1s\n", None, ""
+    )
+    assert "# pass 1 (parallel): pytest cmd" in log2
+    assert "3 passed in 0.1s" in log2
+    assert "js harness" not in log2
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not on PATH")
+def test_main_files_js_only_never_starts_pytest(
+    temp_repo: Path, monkeypatch, capsys
+) -> None:
+    """The trap this branch must not fall into: an empty pytest target list
+    means 'collect the WHOLE suite', so a .js-only --files run must skip the
+    pytest pass entirely and still write one folded receipt."""
+    # main() derives the repo from its own file location (inside the ext4
+    # clone, which is not a git repo) — point it at the temp repo instead.
+    monkeypatch.setattr(rt, "repo_root", lambda: temp_repo)
+    rel = _write_js_harness(temp_repo, "ok.js", 0)
+
+    def _no_pytest(*args, **kwargs):
+        raise AssertionError("pytest must not run for a .js-only --files set")
+
+    monkeypatch.setattr(rt, "run_pytest", _no_pytest)
+    assert rt.main(["--in-place", "--files", rel]) == 0
+    receipt = rt.load_receipt(temp_repo)
+    assert receipt["tier"] == "files"
+    assert receipt["files"] == [rel]
+    assert receipt["pytest_exit"] == 0
+    assert receipt["passed"] == 1 and receipt["failed"] == 0  # exit-code fold
+    assert receipt["failed_tests"] == []
+    assert rel in receipt["command"] and "pytest" not in receipt["command"]
+    log = (temp_repo / rt.LOG_REL).read_text(encoding="utf-8")
+    assert "# js harness:" in log and "pass 1" not in log
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not on PATH")
+def test_main_files_js_failure_makes_a_red_receipt_naming_the_harness(
+    temp_repo: Path, monkeypatch, capsys
+) -> None:
+    monkeypatch.setattr(rt, "repo_root", lambda: temp_repo)
+    rel = _write_js_harness(temp_repo, "bad.js", 3)
+
+    def _no_pytest(*args, **kwargs):
+        raise AssertionError("pytest must not run for a .js-only --files set")
+
+    monkeypatch.setattr(rt, "run_pytest", _no_pytest)
+    assert rt.main(["--in-place", "--files", rel]) == 1  # the wrapper goes red
+    receipt = rt.load_receipt(temp_repo)
+    assert receipt["failed"] == 1 and receipt["passed"] == 0
+    assert receipt["pytest_exit"] == 3  # the REAL node exit code, folded
+    assert receipt["failed_tests"] == [f"{rel} (node exit 3)"]  # harness NAMED
+    log = (temp_repo / rt.LOG_REL).read_text(encoding="utf-8")
+    assert "harness bad.js" in log  # a red receipt is diagnosable from its log
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not on PATH")
+def test_main_files_mixed_py_and_js_partitions_targets(
+    temp_repo: Path, monkeypatch, capsys
+) -> None:
+    """Mixed set: pytest sees ONLY the .py side; node runs the .js side; one
+    receipt accounts for both."""
+    monkeypatch.setattr(rt, "repo_root", lambda: temp_repo)
+    rel = _write_js_harness(temp_repo, "ok.js", 0)
+    calls: list[list[str]] = []
+
+    def fake_run_pytest(py, args, cwd, extra_env=None):
+        calls.append(list(args))
+        return 0, "2 passed in 0.01s\n", 0.01
+
+    monkeypatch.setattr(rt, "run_pytest", fake_run_pytest)
+    assert rt.main(["--in-place", "--files", "tests/test_a.py", rel]) == 0
+    assert len(calls) == 1
+    assert "tests/test_a.py" in calls[0]
+    assert rel not in calls[0]  # the .js target never reaches pytest
+    receipt = rt.load_receipt(temp_repo)
+    assert receipt["passed"] == 3  # 2 pytest + 1 node harness
+    assert receipt["failed"] == 0 and receipt["pytest_exit"] == 0
+    assert "pytest" in receipt["command"] and rel in receipt["command"]
+    assert " ; " in receipt["command"]  # both invocations named
+
+
+def test_main_files_js_without_node_fails_closed(
+    temp_repo: Path, monkeypatch, capsys
+) -> None:
+    """No node on PATH is a loud red receipt (exit 127, harness named), never
+    a silent skip — the JS mutation check must not vanish quietly."""
+    monkeypatch.setattr(rt, "repo_root", lambda: temp_repo)
+    rel = _write_js_harness(temp_repo, "ok.js", 0)
+    monkeypatch.setattr(rt, "shutil", types.SimpleNamespace(which=lambda name: None))
+    assert rt.main(["--in-place", "--files", rel]) == 1
+    assert "not found" in capsys.readouterr().err.lower()
+    receipt = rt.load_receipt(temp_repo)
+    assert receipt["failed"] == 1 and receipt["passed"] == 0
+    assert receipt["pytest_exit"] == rt.NODE_NOT_FOUND_EXIT == 127
+    assert receipt["failed_tests"] == [f"{rel} (node exit 127)"]

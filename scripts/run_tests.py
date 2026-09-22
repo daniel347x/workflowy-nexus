@@ -16,6 +16,11 @@ What it does
     `--in-place`) runs in place with the Windows interpreter, which is the only
     way to produce WINDOWS-environment evidence.
   * `--in-place` forces in-place on WSL (the DrvFs path) for comparison.
+  * `--files` partitions its targets by extension: `.py` (and anything else
+    non-`.js`) through pytest as before, each `.js` through `node <harness>.js`
+    with its exit code captured. Both fold into the SAME receipt — JS results
+    are exit-code accounting (0 = pass, nonzero = fail and named in
+    `failed_tests`), never pytest summary parsing.
 It writes a commit+tree-pinned `tests/.last_run.json` receipt after every run
 (red or green). `--verify` checks that receipt against HEAD + the working tree
 in about a second, so a green suite is verified by receipt, never by rerun.
@@ -639,17 +644,20 @@ def parse_failed_tests(output: str) -> list[str]:
 
 
 def format_run_log(
-    env_name: str, tier: str, parallel_cmd: str, out_parallel: str,
+    env_name: str, tier: str, parallel_cmd: str | None, out_parallel: str,
     tail_cmd: str | None, out_tail: str,
+    js_runs: list[tuple[str, str]] | None = None,
 ) -> str:
-    """The full pytest output of a run, so a red receipt can be diagnosed."""
-    parts = [
-        f"# run_tests.py · env={env_name} · tier={tier}",
-        f"# pass 1 (parallel): {parallel_cmd}",
-        out_parallel.rstrip("\n"),
-    ]
+    """The full output of a run (pytest passes + JS harnesses), so a red
+    receipt can be diagnosed. A pass that did not run (cmd None) is omitted —
+    a `.js`-only `--files` run never starts pytest."""
+    parts = [f"# run_tests.py · env={env_name} · tier={tier}"]
+    if parallel_cmd:
+        parts += [f"# pass 1 (parallel): {parallel_cmd}", out_parallel.rstrip("\n")]
     if tail_cmd:
         parts += [f"# pass 2 (serial timing tail): {tail_cmd}", out_tail.rstrip("\n")]
+    for js_cmd, js_out in js_runs or []:
+        parts += [f"# js harness: {js_cmd}", js_out.rstrip("\n")]
     return "\n".join(parts) + "\n"
 
 
@@ -671,6 +679,72 @@ def run_pytest(
     sys.stdout.write(combined)
     sys.stdout.flush()
     return proc.returncode, combined, duration
+
+
+# ---------------------------------------------------------------------------
+# Running the JS harnesses (`--files` only)
+# ---------------------------------------------------------------------------
+NODE_NOT_FOUND_EXIT = 127  # the shell convention for "command not found"
+
+
+def partition_file_targets(files: list[str]) -> tuple[list[str], list[str]]:
+    """Split `--files` targets into (pytest_targets, js_targets). Pure; tested.
+
+    The harnesses under `tests/js/` are dependency-free node scripts, not
+    pytest modules — pytest only collects `test_*.py`, so a `.js` path handed
+    to pytest is a usage error and the JS harnesses get no mutation check
+    through this wrapper ([ap:SFK1C9]). Everything that is not `.js` stays on
+    the pytest side exactly as before — including pytest node ids such as
+    `tests/test_x.py::test_a`, whose final-component suffix is not `.js`.
+    """
+    pytest_targets: list[str] = []
+    js_targets: list[str] = []
+    for item in files:
+        if Path(item).suffix.lower() == ".js":
+            js_targets.append(item)
+        else:
+            pytest_targets.append(item)
+    return pytest_targets, js_targets
+
+
+def run_js_harness(node_bin: str, js_path: str, cwd: Path) -> tuple[int, str, float]:
+    """Run ONE JS harness under node; same contract as run_pytest.
+
+    The harnesses' own convention (tests/js/README.md): exit 0 = all pass,
+    nonzero = failure. Output is echoed live and returned for the run log.
+    """
+    cmd = [node_bin, js_path]
+    start = time.monotonic()
+    proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True)
+    duration = time.monotonic() - start
+    combined = proc.stdout + proc.stderr
+    sys.stdout.write(combined)
+    sys.stdout.flush()
+    return proc.returncode, combined, duration
+
+
+def fold_js_results(
+    counts: dict, failed_tests: list[str], js_results: list[tuple[str, int]]
+) -> int:
+    """Fold JS harness (path, exit_code) results into the pytest-shaped fields.
+
+    JS results are EXIT-CODE ACCOUNTING, not summary parsing — `parse_counts`
+    is pytest-shaped and never sees node output. Each harness counts as one
+    passed/failed unit, so the receipt's red/green logic (`failed` > 0 or
+    `pytest_exit` != 0) covers JS unchanged, and every failing harness is
+    NAMED in `failed_tests`. Returns the run's JS exit: the first nonzero
+    harness code, else 0.
+    """
+    js_exit = 0
+    for path, code in js_results:
+        if code == 0:
+            counts["passed"] += 1
+        else:
+            counts["failed"] += 1
+            failed_tests.append(f"{path} (node exit {code})")
+            if js_exit == 0:
+                js_exit = code
+    return js_exit
 
 
 def has_timing_marker(repo: Path) -> bool:
@@ -704,7 +778,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--files", nargs="+", metavar="PATH",
-        help="run only these test files (mutation-sensitivity mode); sets tier='files'",
+        help=(
+            "run only these test files (mutation-sensitivity mode); sets "
+            "tier='files'. Targets partition by extension: .py through pytest, "
+            "each .js through `node <path>` (exit-code accounting, same receipt)"
+        ),
     )
     parser.add_argument(
         "-n", type=int, default=DEFAULT_N, metavar="N",
@@ -817,29 +895,39 @@ def main(argv: list[str] | None = None) -> int:
 
     marker = has_timing_marker(repo) and not args.serial
 
+    js_targets: list[str] = []
     if args.files:
         tier = "files"
-        targets = list(args.files)
+        # `.js` harnesses ride node; everything else stays on the pytest side.
+        targets, js_targets = partition_file_targets(list(args.files))
         split_timing = False
     else:
         tier = args.tier
         targets = []
         split_timing = marker
 
+    # A `--files` run with ONLY `.js` targets must not start pytest at all:
+    # an empty pytest target list means "collect the whole suite".
+    run_pytest_pass = bool(targets) or not args.files
+
     common = list(BASE_PYTEST_ARGS)
     if not args.serial:
         common += ["-n", str(args.n), "--dist", DEFAULT_DIST]
 
     # Pass 1 — parallel (timing tests excluded when the marker is active).
-    parallel_args = list(common)
-    if split_timing:
-        parallel_args += ["-m", f"not {TIMING_MARKER}"]
-    parallel_args += targets
-    parallel_cmd = " ".join(shlex.quote(c) for c in [str(interpreter), "-m", "pytest", *parallel_args])
+    parallel_cmd: str | None = None
+    code_parallel, out_parallel, dur_parallel = 0, "", 0.0
+    if run_pytest_pass:
+        parallel_args = list(common)
+        if split_timing:
+            parallel_args += ["-m", f"not {TIMING_MARKER}"]
+        parallel_args += targets
+        parallel_cmd = " ".join(shlex.quote(c) for c in [str(interpreter), "-m", "pytest", *parallel_args])
 
     print(f"==> run_tests.py: env={env_name} tier={tier} n={'serial' if args.serial else args.n}")
-    print(f"==> {parallel_cmd}")
-    code_parallel, out_parallel, dur_parallel = run_pytest(interpreter, parallel_args, target)
+    if run_pytest_pass:
+        print(f"==> {parallel_cmd}")
+        code_parallel, out_parallel, dur_parallel = run_pytest(interpreter, parallel_args, target)
     counts = parse_counts(out_parallel)
 
     # Pass 2 — serial `timing` tail (full tier only; never drops coverage).
@@ -847,7 +935,7 @@ def main(argv: list[str] | None = None) -> int:
     dur_tail = 0.0
     out_tail = ""
     tail_cmd: str | None = None
-    command = parallel_cmd
+    command = parallel_cmd or ""
     if split_timing and tier == "full":
         tail_args = list(BASE_PYTEST_ARGS) + ["-m", TIMING_MARKER] + targets
         tail_cmd = " ".join(shlex.quote(c) for c in [str(interpreter), "-m", "pytest", *tail_args])
@@ -865,13 +953,49 @@ def main(argv: list[str] | None = None) -> int:
         for key in counts:
             counts[key] += tail_counts[key]
 
+    # Pass 3 — the JS harnesses (only `--files` can request them): node,
+    # serial, one process per harness, exit codes captured. Their output never
+    # reaches parse_counts (pytest-shaped) — see fold_js_results.
+    js_results: list[tuple[str, int]] = []
+    js_logs: list[tuple[str, str]] = []
+    dur_js = 0.0
+    if js_targets:
+        node_bin = shutil.which("node")
+        if node_bin is None:
+            print(
+                f"==> ERROR: `node` not found on PATH — cannot run "
+                f"{len(js_targets)} JS harness(es); counted as failures "
+                f"(exit {NODE_NOT_FOUND_EXIT})",
+                file=sys.stderr, flush=True,
+            )
+            for js_path in js_targets:
+                js_results.append((js_path, NODE_NOT_FOUND_EXIT))
+                js_logs.append((f"node {js_path}", "node: not found on PATH\n"))
+        else:
+            for js_path in js_targets:
+                js_cmd = " ".join(shlex.quote(c) for c in [node_bin, js_path])
+                print(f"==> {js_cmd}", flush=True)
+                code_js, out_js, dur_one = run_js_harness(node_bin, js_path, target)
+                dur_js += dur_one
+                js_results.append((js_path, code_js))
+                js_logs.append((js_cmd, out_js))
+    if js_logs:
+        js_cmds = " ; ".join(cmd for cmd, _ in js_logs)
+        command = f"{command} ; {js_cmds}" if command else js_cmds
+
     pytest_exit = code_parallel if code_parallel != 0 else code_tail
-    duration_s = round(dur_parallel + dur_tail, 2)
+    duration_s = round(dur_parallel + dur_tail + dur_js, 2)
 
     failed_tests = parse_failed_tests(out_parallel)
     for node in parse_failed_tests(out_tail):
         if node not in failed_tests:
             failed_tests.append(node)
+    # Exit-code accounting folds into the SAME fields: counts, failed_tests
+    # (naming failing harnesses), and pytest_exit — so the receipt's red/green
+    # logic and --verify cover JS runs unchanged.
+    js_exit = fold_js_results(counts, failed_tests, js_results)
+    if pytest_exit == 0:
+        pytest_exit = js_exit
 
     receipt = {
         "schema": SCHEMA,
@@ -901,6 +1025,7 @@ def main(argv: list[str] | None = None) -> int:
     log_text = format_run_log(
         env_name, tier, parallel_cmd, out_parallel,
         tail_cmd if (split_timing and tier == "full") else None, out_tail,
+        js_runs=js_logs,
     )
     log_path = repo / LOG_REL
     log_path.parent.mkdir(parents=True, exist_ok=True)
