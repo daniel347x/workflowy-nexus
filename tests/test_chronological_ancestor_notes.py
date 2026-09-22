@@ -19,9 +19,11 @@ Mechanism locks (the spec's §2 governing invariants):
   4. Membership, ordering and leaf identity untouched; document-order output
      byte-identical (tests 1/9).
   5. No created/modified or asc/desc distinction (tests 1/2).
-  6. Document order is NOT chronological: an item-count tail (``'last N'``)
-     alone keeps ancestor notes; combined with a sort, the sort triggers the
-     rule (tests 3/10).
+  6. CF-13 = Option A (Dan's ruling 2026-09-22, relayed Manager-Session-033;
+     supersedes U6 §2 invariant 6): an item-count tail (``'last N'``) alone
+     IS chronological for note suppression — ancestor notes withheld — while
+     its excerpt stays in DOCUMENT order (tests 3/10). A pure document-order
+     render (no sort, no since) keeps ancestor notes (tests 1/9).
 
 Patterns after ``tests/test_deprecated_body_suppression.py`` and
 ``tests/test_render_policy_phase05_step3.py``: forests and policies are built
@@ -229,8 +231,10 @@ def test_sorted_modified_desc_identical_suppression():
 
 
 # ===========================================================================
-# TEST 3 (§9.3) — since forms: window ⇒ suppress · curated ⇒ suppress ·
-# 'last 2' alone ⇒ NO suppression · 'last 2' with a sort ⇒ suppress.
+# TEST 3 (§9.3 as flipped by CF-13 = Option A, Dan's ruling 2026-09-22) —
+# since forms: window ⇒ suppress · curated ⇒ suppress · 'last 2' alone ⇒
+# SUPPRESS (ancestor notes withheld; the excerpt's order untouched) ·
+# 'last 2' with a sort ⇒ suppress.
 # ===========================================================================
 
 def test_since_window_signal_suppresses():
@@ -248,15 +252,19 @@ def test_since_curated_signal_suppresses():
     assert render_is_chronological(None, spec) is True
 
 
-def test_since_item_count_alone_is_document_order_no_suppression():
+def test_since_item_count_alone_suppresses_ancestor_notes():
     spec = since_from_edge("last 2")
     assert spec is not None and spec.form == "item_count"
-    # An item-count tail alone is NOT chronological (§2 invariant 6).
-    assert render_is_chronological(None, spec) is False
+    # CF-13 = Option A (Dan's ruling 2026-09-22, relayed Manager-Session-033;
+    # supersedes U6 §2 invariant 6): a bare item-count tail IS chronological
+    # for ancestor-note suppression. The excerpt's document order is
+    # PRESERVED — the ruling flips what PRINTS, never the ordering.
+    assert render_is_chronological(None, spec) is True
     forest = _sorted_forest()
-    md = _compose(_materialize(copy.deepcopy(forest), focus=None, chronological=False))
-    # Ancestor notes stay (document-order presentation).
-    assert "BIG-ROOT-NOTE" in md and "MID-NOTE" in md
+    md = _compose(_materialize(copy.deepcopy(forest), focus=None, chronological=True))
+    # Ancestor notes are withheld; leaf notes print.
+    assert "BIG-ROOT-NOTE" not in md and "MID-NOTE" not in md
+    assert "LEAF-ONE-BODY" in md and "LEAF-TWO-BODY" in md
 
 
 def test_since_item_count_with_sort_suppresses():
@@ -477,10 +485,12 @@ def test_render_is_chronological_truth_table():
     # axis, descending, is still a date-form window).
     assert render_is_chronological(None, window_desc_modified) is True
 
-    # Item-count tail alone — NOT chronological ...
-    assert render_is_chronological(None, item_count) is False
-    assert render_is_chronological("none", item_count) is False
-    # ... combined with a sort, the SORT triggers the rule.
+    # Item-count tail alone — CHRONOLOGICAL (CF-13 = Option A, Dan's ruling
+    # 2026-09-22; supersedes U6 §9 test-10's item-count rows). The excerpt's
+    # document order is untouched — this classifies note presentation only.
+    assert render_is_chronological(None, item_count) is True
+    assert render_is_chronological("none", item_count) is True
+    # ... and combined with a sort, still chronological.
     assert render_is_chronological("created", item_count) is True
     assert render_is_chronological("modified", item_count) is True
 

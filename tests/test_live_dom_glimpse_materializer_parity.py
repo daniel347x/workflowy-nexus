@@ -13,18 +13,22 @@ generations:
 Two lock classes:
 
   1. PARITY cells (document order and every non-chronological sort/since
-     combination — including the item-count tail ``'last 1'`` alone, which is
-     a document-order presentation, and headings-only renders) assert the
-     output STILL equals ``GOLDENS_PRE`` byte for byte. The document-order
-     case is guarded explicitly (the rule is inert there: ancestor note
-     bodies PRESENT). ``GOLDENS_PRE == GOLDENS_POST`` is asserted for these
+     combination, headings-only renders included) assert the output STILL
+     equals ``GOLDENS_PRE`` byte for byte. The document-order case is
+     guarded explicitly (the rule is inert there: ancestor note bodies
+     PRESENT). ``GOLDENS_PRE == GOLDENS_POST`` is asserted for these
      cells, so the pre/post golden generations themselves are parity
-     evidence, not just the live run.
+     evidence, not just the live run. (The bare item-count tail ``'last
+     1'`` alone LEFT this class under CF-13 = Option A — Dan's ruling
+     2026-09-22, relayed Manager-Session-033: its excerpt order is still
+     document order, but ancestor notes are now withheld, so it is a
+     CHRONOLOGICAL cell.)
 
   2. CHRONOLOGICAL cells (``sort_by`` created|modified × asc|desc; ``'last
-     N'`` + sort; a ``'1w'`` window with OR without a presentation sort —
-     the window form carries its OWN axis per ``apply_since_to_forest`` and
-     is chronological per ``render_is_chronological`` either way) assert:
+     N'`` alone OR + sort — the item-count form counts per CF-13 Option A;
+     a ``'1w'`` window with OR without a presentation sort — the window
+     form carries its OWN axis per ``apply_since_to_forest`` and is
+     chronological per ``render_is_chronological`` either way) assert:
        a. heading lines byte-identical to the PRE golden (headings, rows,
           counts, order — the contract's bar);
        b. every ancestor note body WITHHELD (unique markers absent) while
@@ -193,7 +197,6 @@ MATRIX = {
     # ---- PARITY cells (byte-identical pre == post) ----
     "doc_order": {"kwargs": {}},
     "doc_order_headings": {"kwargs": {"headings_only": True}},
-    "last1_alone": {"kwargs": {"since": since_from_edge("last 1")}},
     "headings_created_asc": {"kwargs": {"sort_by": "created", "headings_only": True}},
     "md_doc_order": {"kwargs": {}, "fixture": "md"},
     "full_doc_order": {"kwargs": {"as_markdown": False}, "full": True},
@@ -210,6 +213,8 @@ MATRIX = {
     "modified_asc": {"kwargs": {"sort_by": "modified"}, "chrono": True},
     "modified_desc": {"kwargs": {"sort_by": "modified", "sort_direction": "desc"},
                       "chrono": True},
+    "last1_alone": {"kwargs": {"since": since_from_edge("last 1")},
+                    "chrono": True},
     "last1_created_asc": {"kwargs": {"sort_by": "created",
                                      "since": since_from_edge("last 1")},
                           "chrono": True},
@@ -240,6 +245,8 @@ CHRONO_EXPECT = {
                      "present": [LEAF1_MARK, LEAF2_MARK]},
     "modified_desc": {"absent": [ROOT_MARK, MID_MARK],
                       "present": [LEAF1_MARK, LEAF2_MARK]},
+    "last1_alone": {"absent": [ROOT_MARK, MID_MARK, LEAF1_MARK],
+                    "present": [LEAF2_MARK]},
     "last1_created_asc": {"absent": [ROOT_MARK, MID_MARK, LEAF2_MARK],
                           "present": [LEAF1_MARK]},
     "window_modified_desc": {"absent": [ROOT_MARK, MID_MARK, LEAF2_MARK],
@@ -345,7 +352,7 @@ GOLDENS_POST: dict[str, str] = {
         "# [11111111-1111-4111-8111-111111111111] Rich root \u25b82\n\n## [44444444-4444-4444-8444-444444444444] Leaf two \u25b80\n\n## [22222222-2222-4222-8222-222222222222] Middle ancestor \u25b81\n\n### [33333333-3333-4333-8333-333333333333] Leaf one \u25b80"
     ),
     'last1_alone': (
-        "# Rich root\n\nROOT-NOTE-BODY: the whole framing document lives here.\n\nSecond paragraph of the root note.\n\n## Leaf two\n\nLEAF-TWO-BODY"
+        "# Rich root\n\n## Leaf two\n\nLEAF-TWO-BODY"
     ),
     'last1_created_asc': (
         "# Rich root\n\n## Middle ancestor\n\n### Leaf one\n\nLEAF-ONE-BODY"

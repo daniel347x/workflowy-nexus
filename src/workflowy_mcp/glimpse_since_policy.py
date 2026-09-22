@@ -128,7 +128,7 @@ class SinceSpec:
 #   id=since-policy@render-is-chronological,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
 #   kind=ast,
-#   comment=THE chronological-render predicate (U6, ap:E03BN3 -- Dan's ruling 'any chronological sort of any form => never display ancestor notes'): True iff a render is CHRONOLOGICAL -- a resolved presentation sort_by of 'created' or 'modified' (EITHER direction) OR a date-form since (window / curated). An item-count since ('last N') ALONE is NOT chronological: it is a document-order tail trim whose axis/direction are inert by design (combined with a sort, the sort triggers the rule). Callers evaluate it on the RESOLVED sort_by (after slice-group default inheritance; None/'none' = document order) and on the SinceSpec actually handed to Stage-2 prep. THE single definition of 'chronological' every materializer-fed render surface consults to decide ancestor-note body suppression (the third RenderPolicy cause, occurrence-keyed, computed ONLY inside materialize_from_document_forest). Direction is deliberately NOT a parameter: created OR modified, asc OR desc -- one rule, no created/modified distinction.
+#   comment=THE chronological-render predicate (U6, ap:E03BN3 -- Dan's ruling 'any chronological sort of any form => never display ancestor notes'): True iff a render is CHRONOLOGICAL -- a resolved presentation sort_by of 'created' or 'modified' (EITHER direction) OR ANY since (window / curated / item_count). An item-count since ('last N') ALONE counts since CF-13 = Option A (Dan's ruling 2026-09-22, relayed Manager-Session-033; supersedes U6 ap:UXYCID §2 invariant 6 + §9 tests 3/10): a bare item-count tail withholds ancestor notes exactly like the date forms, while its excerpt order STAYS document order -- the tail remains a positional trim with inert axis/direction, and the predicate classifies NOTE PRESENTATION only, never ordering. Callers evaluate it on the RESOLVED sort_by (after slice-group default inheritance; None/'none' = document order) and on the SinceSpec actually handed to Stage-2 prep. THE single definition of 'chronological' every materializer-fed render surface consults to decide ancestor-note body suppression (the third RenderPolicy cause, occurrence-keyed, computed ONLY inside materialize_from_document_forest). Direction is deliberately NOT a parameter: created OR modified, asc OR desc -- one rule, no created/modified distinction.
 # ]
 def render_is_chronological(
     sort_by: str | None,
@@ -146,14 +146,20 @@ def render_is_chronological(
       * the RESOLVED presentation ``sort_by`` is ``'created'`` or
         ``'modified'`` (either direction — direction is not an input to this
         rule), OR
-      * ``since_spec`` is a DATE form — ``form in {'window', 'curated'}``
-        (the ``recent`` window / curated-tail selections).
+      * ``since_spec`` is not None — ANY form counts: ``form in {'window',
+        'curated', 'item_count'}`` (the ``recent`` window / curated-tail /
+        item-count-tail selections).
 
-    ``form == 'item_count'`` (``'last N'``) alone is NOT chronological: an
-    item-count tail is a positional trim of the CURRENT order (document order
-    when unsorted), and its axis/direction are inert by design — ancestor
-    notes genuinely frame what follows in a document-order presentation.
-    Combined with a created/modified sort, the SORT triggers the rule.
+    ``form == 'item_count'`` (``'last N'``) counts since CF-13 = Option A
+    (Dan's ruling 2026-09-22, relayed Manager-Session-033; supersedes the
+    LOCKED U6 spec's §2 invariant 6 and §9 test-3 expectation): a BARE
+    item-count tail — no sort, no date window — withholds ancestor notes
+    exactly like the date forms, the Dock's own long description included.
+    What the ruling does NOT change: the excerpt's order. An item-count tail
+    stays a positional trim of the CURRENT order (document order when
+    unsorted) with inert axis/direction — this predicate classifies NOTE
+    PRESENTATION only; membership, ordering and leaf identity are never its
+    concern.
 
     ``sort_by`` must be the RESOLVED value: ``None`` (internal natural order)
     and the wire sentinel ``'none'`` both mean document order => False. Only
@@ -170,6 +176,7 @@ def render_is_chronological(
     if since_spec is not None and getattr(since_spec, "form", None) in (
         "window",
         "curated",
+        "item_count",
     ):
         return True
     return False
