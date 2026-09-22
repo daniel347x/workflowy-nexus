@@ -167,6 +167,12 @@ const CLIENT_LONG_TIMEOUT_REAL = extractConstNumber(clientSrc, 'CACHE_RENDER_LON
 const receiverSrc = extractIifeFunction(clientSrc, 'handleSavedTabsDriveApply');
 const validateSrc = extractIifeFunction(clientSrc, 'savedTabsValidateEntrySpec');
 const groupIdExistsSrc = extractIifeFunction(clientSrc, 'savedTabsGroupIdExists');
+// E2 ([ap:ARDOF6] §E2): the receiver now calls the ONE shared focus-restore
+// helper — extracted REAL here so the receiver runs its true focus path
+// (every T2A fixture carries focus:null → the helper returns 'none'; the
+// behavioural focus checks live in test_saved_tabs_drive_ui.js groups 10–12).
+const restoreFocusSrc = extractIifeFunction(clientSrc, 'restoreSavedTabsRowFocus');
+const tripleEqualSrc = extractIifeFunction(clientSrc, 'savedTabsRowFocusTripleEqual');
 
 // --- SW module builder (mirrors the real module scope) ------------------------
 function makeSwModule(cfg) {
@@ -417,14 +423,37 @@ function makeReceiver(cfg) {
       return (cfg.applyResult !== undefined) ? cfg.applyResult : { success: true };
     });
   const sinceFromWire = cfg.sinceFromWire || ((v) => v);
+  // E2: the receiver's focus-restore dependency rides the REAL shared helper;
+  // the selection paint-path entry points are recording mocks (never reached
+  // by the T2A fixtures — focus:null → 'none'), and the dock selection state
+  // is real module state inside the eval scope.
+  const setDockedSelection = cfg.setDockedSelection
+    || ((idx, render) => { calls.push({ fn: 'sel', idx, render }); });
+  const updateDockRowMarkers = cfg.updateDockRowMarkers
+    || (() => { calls.push({ fn: 'markers' }); });
+  const renderDockedMultiSelection = cfg.renderDockedMultiSelection
+    || (() => { calls.push({ fn: 'multi' }); });
+  const receiverBody = [
+    'let dockedListRows = [];',
+    'let dockedSelectedIndex = 0;',
+    'let dockedSelectedIndices = new Set([0]);',
+    'let dockedMultiAnchorIndex = 0;',
+    'let dockedRenderGeneration = 1;',
+    tripleEqualSrc,
+    restoreFocusSrc,
+    receiverSrc,
+    'return handleSavedTabsDriveApply;',
+  ].join('\n');
   const receiver = new Function(
     'window', 'BRIDGE_SENTINEL', 'GLIMPSE_VERSION', 'console',
     'setEndpointAlias', 'setSavedTabsStatus', 'savedTabsValidateEntrySpec',
     'applySliceGroupIntoDock', 'sinceFromWire', 'CACHE_RENDER_LONG_TIMEOUT_MS',
-    receiverSrc + '\nreturn handleSavedTabsDriveApply;'
+    'setDockedSelection', 'updateDockRowMarkers', 'renderDockedMultiSelection',
+    receiverBody
   )(win, BRIDGE_SENTINEL, 'harness', quietConsole, setEndpointAlias,
     setSavedTabsStatus, validate, applySliceGroupIntoDock, sinceFromWire,
-    CLIENT_LONG_TIMEOUT_REAL);
+    CLIENT_LONG_TIMEOUT_REAL,
+    setDockedSelection, updateDockRowMarkers, renderDockedMultiSelection);
   return { receiver, posted, calls };
 }
 function lastResponse(posted) {

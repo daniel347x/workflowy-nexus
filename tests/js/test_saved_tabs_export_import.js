@@ -230,8 +230,13 @@ check('endpoint_id-less row selects via the tab-<id> fallback key',
 
 // --------------------------- classification --------------------------------
 const cRef = api.savedTabsClassifyRow(refusedRow);
-check('unfrozen live-DOM refusal -> not exportable, reason names freezing',
-  !cRef.exportable && /unfrozen live-DOM/.test(cRef.reason) && /freeze/i.test(cRef.reason));
+// E2 ([ap:ARDOF6] §E2 wording fix): in the EXPORT context freezing does NOT
+// help (a frozen DOM capture is not exportable either) — the reason is the
+// export-specific text, never the agent-readback path's 'freeze first'.
+check('unfrozen live-DOM refusal -> not exportable, reason is the EXPORT-specific E2 text (no freeze advice)',
+  !cRef.exportable
+  && cRef.reason === 'live DOM view — nothing to reproduce; apply a slice, a Dock render or a Lightning Rod to make this tab exportable'
+  && !/freeze/i.test(cRef.reason));
 
 const nothingApplied = makeRow(98, FIXTURES[0], {
   responded: true,

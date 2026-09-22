@@ -1,6 +1,12 @@
 // ============================================================================
 // test_saved_tabs_drive_ui.js — Saved Tabs (Tier-2) unit T2B harness: the
 // import-list multi-select + Go + progress console (the ORIGIN-tab UI).
+// EXTENDED by unit E2 ([ap:ARDOF6] §E2): groups 10–12 cover the saved
+// row-FOCUS restore on every import route (the REAL applySavedTabsEntry +
+// the REAL Tier-2 receiver handleSavedTabsDriveApply through the ONE shared
+// helper restoreSavedTabsRowFocus — single row restored · rows restored ·
+// stale → full document + loud status · no focus → unchanged) plus the E2
+// static locks (one helper/two call sites, wording, no spec/wire change).
 //
 // Contract: MasterSpec [ap:7S217K] rev 2 LOCKED §9 (unit T2B) — §9.4's
 // required tests 1–8 live here as behavioral groups; item 9 (mutation
@@ -42,6 +48,12 @@ let failed = 0;
 function ok(cond, label) {
   if (cond) { passed++; console.log('  ok  ' + label); }
   else { failed++; console.log('FAIL  ' + label); }
+}
+function eqJson(actual, expected, label) {
+  const a = JSON.stringify(actual);
+  const b = JSON.stringify(expected);
+  if (a === b) { passed++; console.log('  ok  ' + label); }
+  else { failed++; console.log('FAIL  ' + label + '\n        got:      ' + a + '\n        expected: ' + b); }
 }
 const tick = (ms) => new Promise((r) => setTimeout(r, ms == null ? 0 : ms));
 async function flush(rounds) {
@@ -126,8 +138,25 @@ const setStatusSrc = extractIifeFunction(clientSrc, 'setSavedTabsStatus');
 const closePopupSrc = extractIifeFunction(clientSrc, 'closeSavedTabsPopup');
 const dialogSrc = extractIifeFunction(clientSrc, 'openSavedTabsImportDialog');
 
+// E2 ([ap:ARDOF6] §E2): the focus-restore machinery — the ONE shared helper
+// + the PURE triple matcher + the TWO real call sites. On the pre-E2 tree
+// the first of these throws "function not found" (the recorded E2
+// pre-implementation extraction failure, the §5.5a mutation evidence for
+// groups 10–12).
+const applyEntrySrc = extractIifeFunction(clientSrc, 'applySavedTabsEntry');
+const receiverSrc = extractIifeFunction(clientSrc, 'handleSavedTabsDriveApply');
+const restoreFocusSrc = extractIifeFunction(clientSrc, 'restoreSavedTabsRowFocus');
+const tripleEqualSrc = extractIifeFunction(clientSrc, 'savedTabsRowFocusTripleEqual');
+
 const BRIDGE_SENTINEL = extractConstString(clientSrc, 'BRIDGE_SENTINEL');
 const DOCK_RUN_PREFIX = extractConstString(clientSrc, 'SAVED_TABS_DOCK_RUN_PREFIX');
+
+function extractConstNumber(src, name) {
+  const m = src.match(new RegExp('const ' + name + ' = (\\d+)'));
+  if (!m) throw new Error('number const not found: ' + name);
+  return parseInt(m[1], 10);
+}
+const LONG_TIMEOUT_REAL = extractConstNumber(clientSrc, 'CACHE_RENDER_LONG_TIMEOUT_MS');
 
 // The ONE new sw→page listener branch, rebuilt from the REAL bytes so the
 // branch tests fire the shipped code (not a harness re-implementation).
@@ -380,6 +409,102 @@ function fireProgress(ui, frame) {
     Object.assign({ type: 'saved_tabs_drive_progress' }, frame),
     ui.mod.handleSavedTabsDriveProgress, 'harness', quietConsole
   );
+}
+
+// --- E2 focus-restore world --------------------------------------------------
+// The REAL applySavedTabsEntry (import route), the REAL
+// handleSavedTabsDriveApply (Tier-2 receiver), the REAL shared helper and the
+// REAL triple matcher, evaluated against the REAL admission kernel — with the
+// funnel (applySliceGroupIntoDock) and the THREE selection paint-path entry
+// points (setDockedSelection / updateDockRowMarkers /
+// renderDockedMultiSelection) injected as recording mocks. The dock selection
+// state is REAL module state inside the eval scope, initialized to the exact
+// post-paint state displaySliceInDock leaves (row 0 selected, full document
+// painted), so the assertions read the same bytes the live dock would.
+function focusRow(uuid, ap, occurrence, text) {
+  return {
+    uuid: uuid,
+    depth: (ap || []).length,
+    text: text || uuid,
+    el: null,
+    kind: 'none',
+    collapsed: false,
+    created: null,
+    modified: null,
+    ancestor_path: (ap || []).slice(),
+    occurrence: occurrence || 0,
+  };
+}
+// The painted dockedListRows: a root, two children, a SECOND placement of bbb
+// (same uuid + ancestor_path, occurrence 1 — the mirror case the triple exists
+// for), and a grandchild.
+const FOCUS_ROWS = () => ([
+  focusRow('root-uuid', [], 0, 'Root'),
+  focusRow('aaa', ['root-uuid'], 0, 'A'),
+  focusRow('bbb', ['root-uuid'], 0, 'B'),
+  focusRow('bbb', ['root-uuid'], 1, 'B (second placement)'),
+  focusRow('ccc', ['root-uuid', 'aaa'], 0, 'C'),
+]);
+function makeFocusWorld(cfg) {
+  cfg = cfg || {};
+  const calls = { apply: [], sel: [], markers: 0, multi: 0, status: [], alias: [] };
+  const posted = [];
+  const win = { postMessage: (msg) => { posted.push(msg); } };
+  const groups = cfg.groups || [{ id: GID_A, name: 'Harness|Fixture Group[-10]' }];
+  const normalize = cfg.normalizeRenderScopeToSpec || ((spec) => spec);
+  const currentExpandGroupsCopy = cfg.currentExpandGroupsCopy || (() => groups);
+  const validate = new Function(
+    'normalizeRenderScopeToSpec', 'currentExpandGroupsCopy',
+    groupIdExistsSrc + '\n' + validateSrc + '\nreturn savedTabsValidateEntrySpec;'
+  )(normalize, currentExpandGroupsCopy);
+  const applySliceGroupIntoDock = cfg.applySliceGroupIntoDock
+    || (async (gid, opts) => { calls.apply.push({ gid, opts }); return { success: true }; });
+  const setDockedSelection = (idx, render) => { calls.sel.push([idx, render]); };
+  const updateDockRowMarkers = () => { calls.markers++; };
+  const renderDockedMultiSelection = () => { calls.multi++; };
+  const setSavedTabsStatus = (msg, isOk) => { calls.status.push({ msg, ok: isOk }); };
+  const setEndpointAlias = (alias) => { calls.alias.push(alias); };
+  const rows = cfg.rows || FOCUS_ROWS();
+  const body = [
+    'let dockedListRows = ' + JSON.stringify(rows) + ';',
+    // The exact post-paint state (displaySliceInDock's setDockedSelection(0, false)).
+    'let dockedSelectedIndex = 0;',
+    'let dockedSelectedIndices = new Set([0]);',
+    'let dockedMultiAnchorIndex = 0;',
+    'let dockedRenderGeneration = 7;',
+    tripleEqualSrc,
+    restoreFocusSrc,
+    applyEntrySrc,
+    receiverSrc,
+    'return {',
+    '  applySavedTabsEntry, handleSavedTabsDriveApply,',
+    '  restoreSavedTabsRowFocus, savedTabsRowFocusTripleEqual,',
+    '  getIndex: () => dockedSelectedIndex,',
+    '  getSet: () => Array.from(dockedSelectedIndices).sort((a, b) => a - b),',
+    '  getAnchor: () => dockedMultiAnchorIndex,',
+    '  getGen: () => dockedRenderGeneration,',
+    '};',
+  ].join('\n');
+  const mod = new Function(
+    'window', 'console', 'BRIDGE_SENTINEL', 'GLIMPSE_VERSION',
+    'setEndpointAlias', 'setSavedTabsStatus', 'savedTabsValidateEntrySpec',
+    'applySliceGroupIntoDock', 'sinceFromWire', 'CACHE_RENDER_LONG_TIMEOUT_MS',
+    'setDockedSelection', 'updateDockRowMarkers', 'renderDockedMultiSelection',
+    body
+  )(win, quietConsole, BRIDGE_SENTINEL, 'harness',
+    setEndpointAlias, setSavedTabsStatus, validate,
+    applySliceGroupIntoDock, (v) => v, LONG_TIMEOUT_REAL,
+    setDockedSelection, updateDockRowMarkers, renderDockedMultiSelection);
+  const onStatus = (msg, isOk) => { calls.status.push({ msg, ok: isOk }); };
+  return { mod, calls, posted, hooks: { onStatus } };
+}
+function specWithFocus(focus) {
+  const s = fixtureSpec();
+  if (focus !== undefined) s.focus = focus;
+  return s;
+}
+function lastStatus(calls) {
+  return calls.status.length ? calls.status[calls.status.length - 1] : { msg: '', ok: null };
 }
 
 // ===========================================================================
@@ -753,6 +878,205 @@ function fireProgress(ui, frame) {
       'exactly ONE new beacon — the drive-console opener');
     ok(!/saved-tabs@drive-(validate|sender|cancel|progress)/.test(clientSrc),
       'no helper-only beacon blocks');
+  }
+
+  // -------------------------------------------------------------------------
+  console.log('\n== group 10 — E2: the shared focus-restore helper on the import route ([ap:ARDOF6] §E2) ==');
+  {
+    // 10a — the PURE triple matcher: uuid alone is NEVER enough.
+    const w = makeFocusWorld({});
+    const eq = w.mod.savedTabsRowFocusTripleEqual;
+    const rows = FOCUS_ROWS();
+    ok(eq(rows[2], { uuid: 'bbb', ancestor_path: ['root-uuid'], occurrence: 0 }),
+      'triple match: (uuid, ancestor_path, occurrence) all equal');
+    ok(!eq(rows[2], { uuid: 'bbb', ancestor_path: ['root-uuid'], occurrence: 1 }),
+      'occurrence differs → NO match (uuid+ancestor_path equal is NOT enough)');
+    ok(eq(rows[3], { uuid: 'bbb', ancestor_path: ['root-uuid'], occurrence: 1 }),
+      'the second placement matches at occurrence 1 (the mirror case the triple exists for)');
+    ok(!eq(rows[2], { uuid: 'bbb', ancestor_path: ['OTHER'], occurrence: 0 }),
+      'ancestor_path differs → NO match');
+    ok(!eq(rows[2], { uuid: 'aaa', ancestor_path: ['root-uuid'], occurrence: 0 }),
+      'uuid differs → NO match');
+    ok(!eq(rows[2], { uuid: 'bbb', ancestor_path: ['root-uuid', 'EXTRA'], occurrence: 0 }),
+      'ancestor_path length differs → NO match');
+    ok(eq(rows[3], { uuid: 'bbb', ancestor_path: ['root-uuid'], occurrence: '1' }),
+      'a string occurrence is parsed tolerantly (hand-authored estate)');
+    ok(!eq(rows[2], null) && !eq(null, { uuid: 'bbb', ancestor_path: ['root-uuid'], occurrence: 0 }),
+      'null on either side never matches');
+  }
+  {
+    // 10b — single saved row → the EXISTING plain-click paint path.
+    const w = makeFocusWorld({});
+    const entry = { alias: 'a', title: 't', url: 'https://workflowy.com/#/x',
+      spec: specWithFocus({ mode: 'row', uuid: 'ccc', ancestor_path: ['root-uuid', 'aaa'], occurrence: 0 }) };
+    const res = await w.mod.applySavedTabsEntry(entry, w.hooks);
+    ok(res && res.success === true, 'single row: the import apply itself succeeds');
+    eqJson(w.calls.sel, [[4, true]],
+      'single row → setDockedSelection(idx, true) — the existing single-select paint path');
+    ok(w.calls.multi === 0 && w.calls.markers === 0,
+      'single row → the multi-select path is NOT touched');
+    const st = lastStatus(w.calls);
+    ok(st.ok === true && /re-selected \(1 row\)/.test(st.msg),
+      'status line: green, names the re-selected focus');
+    ok(st.msg.indexOf('deliberately dropped') < 0 && st.msg.indexOf('FULL document') < 0,
+      'no dropped-focus / full-document wording on a restored focus');
+    ok(w.calls.apply.length === 1
+      && w.calls.apply[0].opts.renderTimeoutMs === LONG_TIMEOUT_REAL
+      && !('focus' in w.calls.apply[0].opts),
+      'the funnel call is unchanged: long timeout, NO focus in the apply opts');
+    // Occurrence-exact: the second placement of bbb restores row 3, not row 2.
+    const w2 = makeFocusWorld({});
+    const entry2 = { alias: '', title: '', url: '',
+      spec: specWithFocus({ mode: 'row', uuid: 'bbb', ancestor_path: ['root-uuid'], occurrence: 1 }) };
+    await w2.mod.applySavedTabsEntry(entry2, w2.hooks);
+    eqJson(w2.calls.sel, [[3, true]], 'occurrence 1 selects the SECOND placement, not the uuid\'s first row');
+  }
+  {
+    // 10c — the exact multi-row list → the EXISTING multi-select paint path.
+    const w = makeFocusWorld({});
+    const entry = { alias: 'a', title: 't', url: 'u',
+      spec: specWithFocus({ mode: 'rows', rows: [
+        { uuid: 'aaa', ancestor_path: ['root-uuid'], occurrence: 0 },
+        { uuid: 'ccc', ancestor_path: ['root-uuid', 'aaa'], occurrence: 0 },
+      ] }) };
+    const res = await w.mod.applySavedTabsEntry(entry, w.hooks);
+    ok(res && res.success === true, 'rows: the import apply itself succeeds');
+    eqJson(w.calls.sel, [], 'rows → setDockedSelection NOT called (the multi path paints)');
+    eqJson(w.mod.getSet(), [1, 4], 'the selection set = exactly the saved rows');
+    ok(w.mod.getIndex() === 1 && w.mod.getAnchor() === 1,
+      'primary + shift-anchor = the first (topmost) saved row');
+    ok(w.mod.getGen() === 8, 'the shared supersession clock bumped (a new selection intent)');
+    ok(w.calls.markers === 1, 'the markers repainted once from the set');
+    ok(w.calls.multi === 1, 'renderDockedMultiSelection fired once (the covering-subtree render)');
+    const st = lastStatus(w.calls);
+    ok(st.ok === true && /re-selected \(2 rows\)/.test(st.msg), 'status line: green, names the N rows');
+  }
+  {
+    // 10d — FAIL SOFT: any saved row absent → full document + loud status.
+    const w = makeFocusWorld({});
+    const entry = { alias: 'a', title: 't', url: 'u',
+      spec: specWithFocus({ mode: 'row', uuid: 'gone', ancestor_path: [], occurrence: 0 }) };
+    const res = await w.mod.applySavedTabsEntry(entry, w.hooks);
+    ok(res && res.success === true, 'stale row: the IMPORT STILL SUCCEEDS (never fails over focus)');
+    eqJson(w.calls.sel, [], 'stale row → nothing is selected (no paint-path call)');
+    ok(w.calls.multi === 0, 'stale row → no multi render');
+    ok(w.mod.getIndex() === -1 && w.mod.getSet().length === 0 && w.mod.getAnchor() === -1,
+      'the selection is CLEARED (the established no-selection state)');
+    ok(w.calls.markers === 1, 'the markers repainted once to show nothing selected');
+    const st = lastStatus(w.calls);
+    ok(st.ok === false
+      && st.msg.indexOf('saved focus row(s) no longer present — showing the full document') >= 0,
+      'status line: the contract’s fail-soft text, loud (red)');
+    // A stale row INSIDE a multi-row list fails the WHOLE restore (never a partial).
+    const w2 = makeFocusWorld({});
+    const entry2 = { alias: '', title: '', url: '',
+      spec: specWithFocus({ mode: 'rows', rows: [
+        { uuid: 'aaa', ancestor_path: ['root-uuid'], occurrence: 0 },
+        { uuid: 'gone', ancestor_path: ['root-uuid'], occurrence: 0 },
+      ] }) };
+    await w2.mod.applySavedTabsEntry(entry2, w2.hooks);
+    eqJson(w2.calls.sel, [], 'one missing row in a rows list → the WHOLE restore fails soft');
+    ok(w2.calls.multi === 0 && w2.mod.getIndex() === -1, 'never a partial multi-restore');
+    ok(lastStatus(w2.calls).ok === false, 'the partial-stale case is loud too');
+  }
+  {
+    // 10e — no focus → behaviour UNCHANGED from before E2.
+    const w = makeFocusWorld({});
+    const res = await w.mod.applySavedTabsEntry(
+      { alias: 'a', title: 't', url: 'u', spec: specWithFocus(null) }, w.hooks);
+    ok(res && res.success === true, 'no focus: the apply succeeds');
+    eqJson(w.calls.sel, [], 'no focus → NO selection-path call');
+    ok(w.calls.multi === 0 && w.calls.markers === 0, 'no focus → no multi paint, no marker repaint');
+    ok(w.mod.getIndex() === 0 && w.mod.getGen() === 7,
+      'the post-paint selection state is UNTOUCHED (row 0, same generation)');
+    const st = lastStatus(w.calls);
+    ok(st.ok === true && st.msg.indexOf('FULL document') >= 0
+      && st.msg.indexOf('deliberately dropped') < 0 && st.msg.indexOf('re-selected') < 0,
+      'status line: the plain full-document success, no dropped-focus wording');
+    // A spec with NO focus key at all is the same unchanged path.
+    const w2 = makeFocusWorld({});
+    await w2.mod.applySavedTabsEntry({ alias: '', title: '', url: '', spec: specWithFocus() }, w2.hooks);
+    eqJson(w2.calls.sel, [], 'absent focus key → also the unchanged path');
+    ok(lastStatus(w2.calls).msg.indexOf('FULL document') >= 0, 'absent focus key → full-document status');
+  }
+
+  // -------------------------------------------------------------------------
+  console.log('\n== group 11 — E2: the Tier-2 receiver restores focus from the spec (no wire change) ==');
+  {
+    const lastApplyResponse = (posted) => {
+      const rs = posted.filter((m) => m && m.kind === 'saved_tabs_drive_apply_response');
+      return rs.length ? rs[rs.length - 1].payload : null;
+    };
+    // 11a — single row restored on the receiver.
+    const w = makeFocusWorld({});
+    await w.mod.handleSavedTabsDriveApply({ drive_id: 'd', entry_index: 0, alias: '',
+      spec: specWithFocus({ mode: 'row', uuid: 'ccc', ancestor_path: ['root-uuid', 'aaa'], occurrence: 0 }) });
+    eqJson(w.calls.sel, [[4, true]], 'receiver: single row → the same plain-click path');
+    const resp = lastApplyResponse(w.posted);
+    ok(resp && resp.ok === true && resp.drive_id === 'd' && resp.entry_index === 0,
+      'receiver: terminal {ok:true} echoes drive_id + entry_index');
+    eqJson(Object.keys(resp).sort(), ['drive_id', 'entry_index', 'ok'],
+      'the response carries NO focus field (the wire is unchanged)');
+    ok(lastStatus(w.calls).ok === true && /re-selected \(1 row\)/.test(lastStatus(w.calls).msg),
+      'receiver: green re-selected status on the new tab');
+    // 11b — rows restored on the receiver.
+    const w2 = makeFocusWorld({});
+    await w2.mod.handleSavedTabsDriveApply({ drive_id: 'd', entry_index: 1, alias: 'beta',
+      spec: specWithFocus({ mode: 'rows', rows: [
+        { uuid: 'aaa', ancestor_path: ['root-uuid'], occurrence: 0 },
+        { uuid: 'ccc', ancestor_path: ['root-uuid', 'aaa'], occurrence: 0 },
+      ] }) });
+    eqJson(w2.mod.getSet(), [1, 4], 'receiver: rows → the same multi-select set');
+    ok(w2.calls.multi === 1 && w2.calls.markers === 1, 'receiver: the multi paint path fired');
+    eqJson(w2.calls.alias, ['beta'], 'the alias is still set FIRST (step order preserved)');
+    ok(lastApplyResponse(w2.posted).ok === true, 'receiver rows: {ok:true}');
+    // 11c — stale on the receiver: fail soft, the entry STILL succeeds.
+    const w3 = makeFocusWorld({});
+    await w3.mod.handleSavedTabsDriveApply({ drive_id: 'd', entry_index: 2, alias: '',
+      spec: specWithFocus({ mode: 'row', uuid: 'gone', ancestor_path: [], occurrence: 0 }) });
+    ok(lastApplyResponse(w3.posted).ok === true,
+      'receiver stale: the entry STILL reports {ok:true} (never fails over focus)');
+    ok(w3.mod.getIndex() === -1 && w3.calls.sel.length === 0,
+      'receiver stale: nothing selected, full document kept');
+    const st3 = lastStatus(w3.calls);
+    ok(st3.ok === false
+      && st3.msg.indexOf('saved focus row(s) no longer present — showing the full document') >= 0,
+      'receiver stale: the same contract fail-soft status text');
+    // 11d — no focus on the receiver: unchanged.
+    const w4 = makeFocusWorld({});
+    await w4.mod.handleSavedTabsDriveApply({ drive_id: 'd', entry_index: 3, alias: '', spec: specWithFocus(null) });
+    ok(lastApplyResponse(w4.posted).ok === true, 'receiver no-focus: {ok:true}');
+    eqJson(w4.calls.sel, [], 'receiver no-focus: no selection call');
+    const st4 = lastStatus(w4.calls);
+    ok(st4.ok === true && st4.msg.indexOf('FULL document') >= 0
+      && st4.msg.indexOf('deliberately dropped') < 0,
+      'receiver no-focus: the plain full-document success, no dropped-focus wording');
+  }
+
+  // -------------------------------------------------------------------------
+  console.log('\n== group 12 — E2 LOCKS (one helper · two call sites · wording · no spec/wire change) ==');
+  {
+    ok(countOcc(clientSrc, 'function restoreSavedTabsRowFocus(focus) {') === 1,
+      'exactly ONE shared focus-restore helper exists');
+    ok(countOcc(clientSrc, 'restoreSavedTabsRowFocus(') === 3,
+      'the helper has exactly TWO call sites (the import apply + the drive receiver) + its own definition');
+    ok(applyEntrySrc.indexOf('restoreSavedTabsRowFocus(entry.spec') >= 0,
+      'the import route reads focus from the RAW entry spec (the normalized spec drops it)');
+    ok(receiverSrc.indexOf('restoreSavedTabsRowFocus(p.spec') >= 0,
+      'the receiver reads focus from the RAW drive-frame spec (no wire change)');
+    ok(clientSrc.indexOf('deliberately dropped') < 0,
+      'the "deliberately dropped" claim is GONE from the client (status lines · tooltip · help text · comments)');
+    ok(clientSrc.indexOf('live DOM view — nothing to reproduce; apply a slice, a Dock render or a Lightning Rod to make this tab exportable') >= 0,
+      'the export unfrozen-DOM reason is the export-specific E2 text');
+    const optsRegion = (src) => regionBetween(src, 'applySliceGroupIntoDock(check.gid, {', '});');
+    ok(optsRegion(applyEntrySrc).indexOf('focus') < 0 && optsRegion(receiverSrc).indexOf('focus') < 0,
+      'the funnel opts carry NO focus on either route (the restore is a client-side selection, never a render-spec change)');
+    ok(restoreFocusSrc.indexOf('setDockedSelection') >= 0
+      && restoreFocusSrc.indexOf('renderDockedMultiSelection') >= 0
+      && restoreFocusSrc.indexOf('updateDockRowMarkers') >= 0,
+      'the helper rides the EXISTING selection paint paths (no second selection mechanism)');
+    eqJson(countOcc(clientSrc, '@beacon['), 260,
+      'E2 adds NO beacon blocks (the helper is one step from its beaconed callers — curate; update this count when a later unit adds one)');
   }
 
   // -------------------------------------------------------------------------

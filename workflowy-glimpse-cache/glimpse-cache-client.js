@@ -6285,8 +6285,9 @@
     // {alias,title,url,spec}. IMPORT takes a paste of that same payload,
     // lists it with human-friendly labels, and applies one entry to THIS
     // tab's modal in-page (shared apply funnel; group_id pre-validated;
-    // saved focus deliberately dropped). Machinery lives in the SAVED TABS
-    // helper block beside the slice-group export/import precedent.
+    // saved row-focus re-selected after the paint — E2). Machinery lives in
+    // the SAVED TABS helper block beside the slice-group export/import
+    // precedent.
     // @beacon[
     //   id=saved-tabs@uuid-widget-ui,
     //   slice_labels=nexus--glimpse-extension,nexus--explorer,
@@ -6327,7 +6328,7 @@
 
     const importSavedTabsBtn = document.createElement('button');
     importSavedTabsBtn.textContent = 'Import';
-    importSavedTabsBtn.title = 'Import saved tabs from a JSON payload ([{ alias, title, url, spec }, …]): lists the entries with human-friendly labels; click one to apply it to THIS tab\u2019s modal (full document — the saved row-focus is deliberately dropped; the saved url is not applied). Slice entries are pre-validated against this browser\u2019s slice-group definitions. Click = paste dialog (which also offers From-file and Latest-from-dock); Shift+click = pick a .json file directly.';
+    importSavedTabsBtn.title = 'Import saved tabs from a JSON payload ([{ alias, title, url, spec }, …]): lists the entries with human-friendly labels; click one to apply it to THIS tab\u2019s modal (the full document paints, then any saved row-focus is re-selected — a saved row that no longer exists falls back to the full document, never fails the import; the saved url is not applied). Slice entries are pre-validated against this browser\u2019s slice-group definitions. Click = paste dialog (which also offers From-file and Latest-from-dock); Shift+click = pick a .json file directly.';
     importSavedTabsBtn.style.background = 'transparent';
     importSavedTabsBtn.style.border = 'none';
     importSavedTabsBtn.style.color = '#9cf';
@@ -10315,7 +10316,10 @@
         ? result.error : 'render-spec builder returned no result';
       let short = err;
       if (err.indexOf('NOT frozen') !== -1) {
-        short = 'unfrozen live-DOM view — freeze it (\uD83D\uDD12) or apply a slice to make it exportable';
+        // E2 wording fix: in the EXPORT context freezing does NOT help (a
+        // frozen DOM capture is not exportable either) — the reason text is
+        // export-specific, not the agent-readback path's 'freeze first'.
+        short = 'live DOM view — nothing to reproduce; apply a slice, a Dock render or a Lightning Rod to make this tab exportable';
       } else if (err.indexOf('not currently showing') !== -1) {
         short = 'nothing applied to the modal — apply a slice or freeze a view first';
       } else if (short.length > 160) {
@@ -11059,6 +11063,111 @@
     return { ok: true, spec, gid, rid, lightning };
   }
 
+  // ── Saved Tabs E2 — restore a saved row FOCUS after an import paint ─────
+  // ([ap:ARDOF6] §E2 — Dan's ruling REVERSING [ap:HIH414] ruling 6.)
+
+  // PURE identity-triple equality: one painted dockedListRows row vs one
+  // saved focus row. The triple is (uuid, ancestor_path, occurrence) — a
+  // bare uuid match is NEVER enough (mirrors/duplicate placements share a
+  // uuid; occurrence disambiguates them). Both sides are stringified /
+  // int-parsed with the file's own tolerant idioms so a hand-authored estate
+  // with numeric path elements or a string occurrence still matches.
+  function savedTabsRowFocusTripleEqual(row, f) {
+    if (!row || !f || typeof f !== 'object') return false;
+    if (String(row.uuid || '') !== String(f.uuid || '')) return false;
+    const ra = Array.isArray(row.ancestor_path) ? row.ancestor_path.map((p) => String(p)) : [];
+    const fa = Array.isArray(f.ancestor_path) ? f.ancestor_path.map((p) => String(p)) : [];
+    if (ra.length !== fa.length) return false;
+    for (let i = 0; i < ra.length; i++) { if (ra[i] !== fa[i]) return false; }
+    const ro = (function () { try { return parseInt(row.occurrence, 10) || 0; } catch (e) { return 0; } })();
+    const fo = (function () { try { return parseInt(f.occurrence, 10) || 0; } catch (e) { return 0; } })();
+    return ro === fo;
+  }
+
+  // THE ONE shared focus-restore helper (E2), called by EVERY import route —
+  // applySavedTabsEntry (paste · From file · Latest from dock) and the
+  // Tier-2 drive receiver handleSavedTabsDriveApply — right AFTER the
+  // entry's render paints. The focus is read VERBATIM from the RAW entry
+  // spec blob (normalizeRenderScopeToSpec deliberately does not carry
+  // `focus`, and applySliceGroupIntoDock has no focus argument — the
+  // restore is a CLIENT-side re-selection, never a render-spec or wire
+  // change):
+  //   • {mode:'row', uuid, ancestor_path, occurrence} → looked up by its
+  //     identity triple in the painted dockedListRows and selected through
+  //     the EXISTING plain-click path setDockedSelection(idx, true) — the
+  //     same state a human click produces (the ⌖ focus button and
+  //     render_spec='modal' read back the same focus).
+  //   • {mode:'rows', rows:[…]} → every row looked up the same way, then
+  //     selected through the EXISTING multi-select paint path — the settled
+  //     tail of handleDockRowClick: the selection set + primary/anchor, a
+  //     dockedRenderGeneration bump, updateDockRowMarkers(), and
+  //     renderDockedMultiSelection() (the covering-subtree render). Primary
+  //     = the FIRST (topmost) saved row: exports carry rows ascending, so
+  //     the list stays near the top and the filled-dot row is visible.
+  //   • FAIL SOFT (mandatory): if ANY saved row is absent from the new
+  //     render (or unidentifiable), NOTHING is selected — the full document
+  //     the paint just produced stays up — and the caller is told 'stale'
+  //     so it says so on the Saved-Tabs status line. Never guess a
+  //     neighbour; never fail the import over a missing row.
+  // Returns { status: 'none' | 'restored' | 'stale', count: N } — 'none'
+  // when the spec carried no (named-row) focus, so the caller's behaviour
+  // is unchanged from before E2.
+  function restoreSavedTabsRowFocus(focus) {
+    if (!focus || typeof focus !== 'object') return { status: 'none', count: 0 };
+    const mode = String(focus.mode || '').trim().toLowerCase();
+    let wanted = null;
+    if (mode === 'row') {
+      wanted = [focus];
+    } else if (mode === 'rows' && Array.isArray(focus.rows)) {
+      wanted = focus.rows;
+    }
+    if (!wanted || !wanted.length) return { status: 'none', count: 0 };
+    try {
+      const indices = [];
+      for (let k = 0; k < wanted.length; k++) {
+        const f = wanted[k];
+        const idx = (f && typeof f === 'object' && f.uuid)
+          ? (Array.isArray(dockedListRows) ? dockedListRows : [])
+            .findIndex((r) => savedTabsRowFocusTripleEqual(r, f))
+          : -1;
+        if (idx < 0) {
+          // FAIL SOFT — select NOTHING (dockedSelectedIndex -1 is the
+          // dock's established no-selection state); the full document the
+          // paint just produced stays painted. The caller reports 'stale'.
+          dockedSelectedIndex = -1;
+          dockedSelectedIndices = new Set();
+          dockedMultiAnchorIndex = -1;
+          updateDockRowMarkers();
+          return { status: 'stale', count: 0 };
+        }
+        indices.push(idx);
+      }
+      if (indices.length === 1) {
+        // Single saved row → the EXISTING single-select paint path (a
+        // plain click: markers + the row's option-Y bottom-pane render).
+        setDockedSelection(indices[0], true);
+        return { status: 'restored', count: 1 };
+      }
+      // Multiple saved rows → the EXISTING multi-select paint path (the
+      // settled tail of handleDockRowClick — no second selection
+      // mechanism). A multi-select is always SLICE-mode here: the import
+      // just painted through displaySliceInDock, so dockedRenderSource is
+      // 'slice' and renderDockedMultiSelection applies.
+      const primary = indices[0];  // the first (topmost) saved row
+      dockedSelectedIndices = new Set(indices);
+      dockedSelectedIndex = primary;
+      dockedMultiAnchorIndex = primary;
+      dockedRenderGeneration++;
+      updateDockRowMarkers();
+      renderDockedMultiSelection();
+      return { status: 'restored', count: indices.length };
+    } catch (e) {
+      // A focus-restore hiccup must NEVER fail a successful import.
+      console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] saved-tabs focus restore failed (full document kept):`, e);
+      return { status: 'stale', count: 0 };
+    }
+  }
+
   // Apply ONE imported entry to THIS tab's docked modal, IN-PAGE: the same
   // two functions the push receiver rides (normalizeRenderScopeToSpec →
   // applySliceGroupIntoDock — the ONE shared apply funnel the human APPLY
@@ -11066,9 +11175,12 @@
   // frame; the render round-trip rides the page's live BridgeSocket, and a
   // cold socket / server failure stays LOUD (surfaceRenderFailure toast
   // inside applySliceGroupIntoDock + the status hook here).
-  //   • `focus` is DELIBERATELY DROPPED ([ap:HIH414] ruling 6): the normalizer
-  //     does not carry it and applySliceGroupIntoDock has no focus arg —
-  //     import paints the FULL document, not a focused-row view.
+  //   • `focus` is RE-SELECTED after the paint ([ap:ARDOF6] §E2 — Dan's
+  //     ruling REVERSING [ap:HIH414] ruling 6): the normalizer still does
+  //     not carry it and applySliceGroupIntoDock still has no focus arg —
+  //     the restore is a CLIENT-side re-selection through the existing
+  //     selection paint paths (restoreSavedTabsRowFocus above). FAIL SOFT:
+  //     a missing saved row keeps the FULL document and says so loudly.
   //   • renderGeneration is OMITTED: a synchronous click gesture —
   //     displaySliceInDock claims a fresh generation at paint time.
   //   • renderTimeoutMs mirrors the push receiver (CACHE_RENDER_LONG_TIMEOUT_MS)
@@ -11081,7 +11193,7 @@
   //   role=async function applySavedTabsEntry(entry, hooks),
   //   slice_labels=nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
-  //   comment=Saved-Tabs IMPORT apply: validate (savedTabsValidateEntrySpec — exact group_id pre-validation) then drive the ONE shared apply funnel in-page (normalizeRenderScopeToSpec -> applySliceGroupIntoDock, push-receiver opts minus renderGeneration); focus deliberately dropped (full-document paint), url never applied, failures loud via surfaceRenderFailure + the status hook,
+  //   comment=Saved-Tabs IMPORT apply: validate (savedTabsValidateEntrySpec — exact group_id pre-validation) then drive the ONE shared apply funnel in-page (normalizeRenderScopeToSpec -> applySliceGroupIntoDock, push-receiver opts minus renderGeneration); saved row-focus RE-SELECTED after the paint via restoreSavedTabsRowFocus (E2 — fail-soft to the full document + a loud status line), url never applied, failures loud via surfaceRenderFailure + the status hook,
   // ]
   async function applySavedTabsEntry(entry, hooks) {
     const o = (hooks && typeof hooks === 'object') ? hooks : {};
@@ -11124,8 +11236,21 @@
         status('\u26A0 Apply failed: ' + detail, false);
         return res || null;
       }
-      status('\u2713 Applied — the modal now shows the FULL document '
-        + '(any saved row-focus is deliberately dropped).', true);
+      // E2: RE-SELECT the saved row focus (if any) through the existing
+      // selection paint paths — read VERBATIM from the RAW entry spec (the
+      // normalized check.spec does not carry `focus`). Fail SOFT: a missing
+      // saved row keeps the full document and a loud status line; the
+      // import itself has already succeeded and never fails over focus.
+      const focusRes = restoreSavedTabsRowFocus(entry.spec && entry.spec.focus);
+      if (focusRes.status === 'restored') {
+        status('\u2713 Applied — the saved row focus was re-selected ('
+          + focusRes.count + (focusRes.count === 1 ? ' row).' : ' rows).'), true);
+      } else if (focusRes.status === 'stale') {
+        status('\u26A0 Applied — saved focus row(s) no longer present — '
+          + 'showing the full document.', false);
+      } else {
+        status('\u2713 Applied — the modal now shows the FULL document.', true);
+      }
       return res;
     } catch (e) {
       status('\u26A0 Apply failed: ' + ((e && e.message) ? e.message : String(e)), false);
@@ -11221,7 +11346,8 @@
       + 'entries and click Go to DRIVE them: one NEW tab per ticked entry (sequential), '
       + 'each named by its saved alias, each modal loading its saved render \u2014 this tab '
       + 'stays the progress console and Cancel stops at the next entry boundary. Applying '
-      + 'renders the FULL document \u2014 any saved row-focus is deliberately dropped. The saved '
+      + 'renders the FULL document, then RE-SELECTS any saved row-focus \u2014 a saved row '
+      + 'that no longer exists falls back to the full document, never fails the import. The saved '
       + 'url is NOT applied (navigate manually if needed); slice entries are pre-validated '
       + 'against this browser\u2019s slice-group definitions.';
     help.style.color = '#aaa';
@@ -19466,9 +19592,25 @@
       // through the funnel's ONE loud sink, exactly as in the single-entry
       // import.
       if (res && res.success === true) {
-        setSavedTabsStatus('\u2713 Applied from the saved-tabs drive — the '
-          + 'modal shows the FULL document (any saved row-focus is '
-          + 'deliberately dropped).', true);
+        // E2: RE-SELECT the saved row focus (if any) — read VERBATIM from
+        // the RAW drive-frame spec (the wire carries it untouched; no wire
+        // change) through the SAME shared helper the import routes use.
+        // Fail SOFT: a missing saved row keeps the full document + a loud
+        // status line; the terminal response still echoes the APPLY's
+        // success (A9) — the drive never fails an entry over focus.
+        const focusRes = restoreSavedTabsRowFocus(p.spec && p.spec.focus);
+        if (focusRes.status === 'restored') {
+          setSavedTabsStatus('\u2713 Applied from the saved-tabs drive — the '
+            + 'saved row focus was re-selected (' + focusRes.count
+            + (focusRes.count === 1 ? ' row).' : ' rows).'), true);
+        } else if (focusRes.status === 'stale') {
+          setSavedTabsStatus('\u26A0 Applied from the saved-tabs drive — '
+            + 'saved focus row(s) no longer present — showing the full '
+            + 'document.', false);
+        } else {
+          setSavedTabsStatus('\u2713 Applied from the saved-tabs drive — the '
+            + 'modal shows the FULL document.', true);
+        }
         respond(true);
       } else {
         const detail = (res && res.error)
