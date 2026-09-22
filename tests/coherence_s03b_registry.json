@@ -107,6 +107,7 @@
     "server._project_slice_base_tree_for_scoped_lightning": "already-clean (boundary: ws:render_lightning_dom_capture front)",
     "server._glimpse_read_modal": "already-clean (boundary: glimpse.run front)",
     "server._glimpse_run_impl": "already-clean (boundary: glimpse.run front)",
+    "server._glimpse_estate_impl": "already-clean (boundary: glimpse.estate front)",
     "server._resolve_uuid_path_and_respond": "migrated (owns boundary via decorator; legacy _nodes_export_dirty_ids advisory read RETAINED until S16 per Wave-A amendment F3; the cache view itself comes from the pinned snapshot)",
     "server._current_cache_by_id": "migrated (explicit current_operation_cache() snapshot consumption)",
     "server._anchor_cache_by_id": "migrated (explicit current_operation_cache() snapshot consumption)",

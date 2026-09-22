@@ -25,7 +25,7 @@ def _boundary_client(monkeypatch):
 
 def test_glimpse_registry_inventory_describe_and_schema_examples():
     registry = server.GLIMPSE_REGISTRY
-    assert [spec.verb for spec in registry.operations()] == ["run"]
+    assert [spec.verb for spec in registry.operations()] == ["run", "estate"]
     spec = registry.resolve("run")
     assert spec is not None
     assert spec.side_effects == ("render", "modal_push", "artifact_write")
@@ -39,7 +39,7 @@ def test_glimpse_registry_inventory_describe_and_schema_examples():
     assert spec.domain_error_codes == ("glimpse_request_failed",)
 
     index = registry.describe_index()
-    assert [row["verb"] for row in index["operations"]] == ["run", "describe"]
+    assert [row["verb"] for row in index["operations"]] == ["run", "estate", "describe"]
     full = registry.describe_full("run")
     assert not set(spec.param_aliases).intersection(
         full["params_schema"]["properties"]

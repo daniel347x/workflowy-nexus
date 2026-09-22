@@ -232,6 +232,11 @@ from .glimpse_since_policy import (
     # chronological-ancestor body-suppression cause.
     render_is_chronological as _since_render_is_chronological,
 )
+# Saved Tabs unit E1 ([ap:ARDOF6] §E1): the PURE estate-payload parser (the
+# widget's tolerant saved-tabs import grammar, ported + the named-slice-group
+# entry form). The render half is _glimpse_estate_impl below — every entry
+# rides the EXISTING spec funnel; the parser never renders or resolves.
+from .glimpse_estate_payload import EstateEntry, parse_estate_note
 
 
 class _ClientLogger:
@@ -22087,6 +22092,704 @@ def _shape_glimpse_family_return(result, *, output_file, headings_only: bool = F
     return result
 
 
+# ─────────────────────────────────────────────────────────────────────────
+# ESTATE verb (Saved Tabs unit E1, [ap:ARDOF6] §E1) — render the saved-tabs
+# payload held in an Anchor Point's note, server-side, entry by entry.
+#
+# The estate is the set of views a session stands in: the Tier-0 export
+# payload ([{alias, title, url, spec}, ...]) held in an ordinary AP note,
+# consumable by an agent BY HANDLE with no tab and no modal ([ap:KORN3Z]
+# §3(a)). This region is ORCHESTRATION ONLY: parsing is the pure
+# glimpse_estate_payload module; rendering is the EXISTING funnel
+# (from_render_spec_blob → the one normalizer → _glimpse_dispatch_spec →
+# projection → the one composer). No new render kind, no new composer path,
+# no wire change ([ap:LLBHG5] R4).
+# ─────────────────────────────────────────────────────────────────────────
+
+# The Tier-3 pointer for the reserved 'tabs' mode ([ap:DNMYMZ]).
+_ESTATE_TABS_RESERVED_ERROR = (
+    "glimpse estate mode='tabs' is RESERVED and NOT IMPLEMENTED: opening the "
+    "estate's entries as real browser tabs is Tier 3 of the Saved Tabs "
+    "program ([ap:DNMYMZ]). The server cannot open tabs — only the extension "
+    "service worker can — so an agent-triggered drive needs a new "
+    "server→extension wire kind that does not exist yet and must be designed "
+    "on purpose under the no-side-channels law. Use mode='output' (the "
+    "default): every entry renders server-side into this tool's result (or "
+    "output_file) with no tab and no modal. The human-side equivalent already "
+    "exists: the widget's Saved-Tabs import multi-select → Go (Tier 2)."
+)
+
+
+def _estate_focus_intended(blob_focus: Any) -> bool:
+    """Did a raw entry blob INTEND a focus? (mirror of the modal-path check).
+
+    Same predicate semantics as :func:`_glimpse_read_modal`'s loud
+    focus-intent-loss guard: a ``rows`` focus counts as intended when any
+    element carries a uuid; a single-row focus when its uuid is non-empty.
+    Kept as a private estate helper rather than extracted from the modal path
+    — the modal read is protected adjacent code this unit must not disturb.
+    """
+    if not isinstance(blob_focus, dict):
+        return False
+    mode = str(blob_focus.get("mode") or "row").strip().lower()
+    if mode == "rows":
+        return bool(
+            [
+                r
+                for r in (blob_focus.get("rows") or [])
+                if isinstance(r, dict) and (r or {}).get("uuid")
+            ]
+        )
+    return bool(str(blob_focus.get("uuid") or "").strip())
+
+
+def _estate_focus_survived(spec_focus: Any) -> bool:
+    """Did the focus SURVIVE deserialize/canonicalize/grace onto the spec?"""
+    if not isinstance(spec_focus, dict):
+        return False
+    return bool(str(spec_focus.get("uuid") or "").strip()) or bool(
+        [
+            r
+            for r in (spec_focus.get("rows") or [])
+            if isinstance(r, dict) and (r or {}).get("uuid")
+        ]
+    )
+
+
+def _estate_error_message(err_like: Any) -> str:
+    """Flatten a funnel error payload (str or dict) into one loud message."""
+    if isinstance(err_like, dict):
+        inner = err_like.get("error")
+        if isinstance(inner, dict):
+            return str(inner.get("message") or inner)
+        if inner is not None:
+            return str(inner)
+        return str(err_like.get("message") or err_like)
+    return str(err_like)
+
+
+def _estate_extra_fields(payload: Any, *, drop: tuple[str, ...]) -> dict | None:
+    """Carry a funnel error's structured fields (codes/flags) minus noise."""
+    if not isinstance(payload, dict):
+        return None
+    extra = {k: v for k, v in payload.items() if k not in drop}
+    return extra or None
+
+
+def _estate_slug(text: Any, fallback: str) -> str:
+    """Filesystem-safe slug for a per-entry filename component."""
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", str(text or "").strip()).strip("-.")
+    return (slug[:60] or fallback)
+
+
+def _estate_apply_entries_filter(
+    parsed: list[EstateEntry], filt: Any
+) -> "tuple[list[EstateEntry] | None, str | None]":
+    """Apply the optional ``entries`` subset filter (aliases or 1-based indices).
+
+    Selection is de-duplicated and rendered in PAYLOAD order regardless of
+    filter order. Every unmatched filter item is a LOUD top-level error
+    naming the known aliases and the valid index range — never a silent skip.
+    """
+    if filt is None:
+        return list(parsed), None
+    if not isinstance(filt, list):
+        return None, (
+            "the entries filter must be an ARRAY of entry aliases (strings) "
+            "and/or 1-based payload indices (integers); omit it to render "
+            "every entry."
+        )
+    if not filt:
+        return None, (
+            "the entries filter is an EMPTY array — omit it to render every "
+            "entry of the estate."
+        )
+    by_index = {e.index: e for e in parsed}
+    selected: dict[int, EstateEntry] = {}
+    for item in filt:
+        if isinstance(item, bool) or not isinstance(item, (int, str)):
+            return None, (
+                "entries filter items must be aliases (strings) or 1-based "
+                f"indices (integers); got {type(item).__name__} {item!r}."
+            )
+        if isinstance(item, int):
+            if item not in by_index:
+                return None, (
+                    f"entries filter index {item} is out of range — the estate "
+                    f"payload has {len(parsed)} entr"
+                    f"{'y' if len(parsed) == 1 else 'ies'} (1-based indices "
+                    f"1..{len(parsed)})."
+                )
+            selected[item] = by_index[item]
+            continue
+        hits = [e for e in parsed if e.alias == item]
+        if not hits and item.strip():
+            target = item.strip().lower()
+            hits = [e for e in parsed if e.alias.strip().lower() == target]
+        if not hits:
+            known = ", ".join(repr(e.alias) for e in parsed if e.alias.strip()) or (
+                "(no entry carries an alias — filter by 1-based index)"
+            )
+            return None, (
+                f"entries filter alias {item!r} matches no entry alias. Known "
+                f"aliases: {known}; indices are 1-based (1..{len(parsed)})."
+            )
+        for e in hits:
+            selected[e.index] = e
+    return [by_index[i] for i in sorted(selected)], None
+
+
+def _glimpse_estate_output_form(output_file: Any) -> "tuple[str | None, str | None]":
+    """Classify the estate ``output_file`` target: 'pattern' | 'dir' | 'file'.
+
+    A pattern carries {index}/{alias}/{title} placeholders (any other
+    ``{...}`` token is a loud teaching error); a directory is an existing
+    directory or a trailing-separator path; anything else is a plain file
+    path (the assembled document). PURE classification + existence
+    pre-checks; the caller fails fast BEFORE rendering any entry.
+    """
+    raw = output_file if isinstance(output_file, str) else ""
+    raw = raw.strip()
+    if not raw:
+        return None, "output_file must be a non-blank path or pattern string."
+    placeholders = re.findall(r"\{([A-Za-z_][A-Za-z0-9_]*)\}", raw)
+    bad = [p for p in placeholders if p not in ("index", "alias", "title")]
+    if bad:
+        named = ", ".join("{" + b + "}" for b in dict.fromkeys(bad))
+        return None, (
+            f"output_file pattern carries unsupported placeholder(s) {named}; "
+            "supported placeholders are {index} (1-based), {alias} and "
+            "{title} (both filename-slugged)."
+        )
+    if placeholders:
+        parent = os.path.dirname(raw) or "."
+        if not os.path.isdir(parent):
+            return None, (
+                f"output_file pattern's parent directory {parent!r} does not "
+                "exist (estate never creates directories); create it or point "
+                "at an existing directory."
+            )
+        return "pattern", None
+    if raw.endswith(("/", os.sep)) or os.path.isdir(raw):
+        if not os.path.isdir(raw):
+            return None, (
+                f"output_file directory {raw!r} does not exist (estate never "
+                "creates directories); create it, or pass a plain file path "
+                "or a {index}/{alias}/{title} pattern."
+            )
+        return "dir", None
+    parent = os.path.dirname(raw) or "."
+    if not os.path.isdir(parent):
+        return None, (
+            f"output_file's parent directory {parent!r} does not exist "
+            "(estate never creates directories); create it or point at an "
+            "existing directory."
+        )
+    return "file", None
+
+
+def _glimpse_estate_entry_path(out_form: str, output_file: str, rec: dict) -> str:
+    """Resolve one entry's disk path under the 'dir'/'pattern' forms."""
+    display_slug = _estate_slug(rec.get("display"), f"entry-{rec.get('index')}")
+    if out_form == "dir":
+        return os.path.join(
+            output_file,
+            f"estate-{int(rec.get('index') or 0):02d}-{display_slug}.md",
+        )
+    alias_slug = _estate_slug(rec.get("alias"), display_slug)
+    title_slug = _estate_slug(rec.get("title"), display_slug)
+    return (
+        output_file.replace("{index}", str(rec.get("index")))
+        .replace("{alias}", alias_slug)
+        .replace("{title}", title_slug)
+    )
+
+
+def _glimpse_estate_write_bytes(path: str, content: str) -> int:
+    """Exact-byte disk write (the Stage-2 writer's contract: newline='')."""
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(content)
+    return len(content.encode("utf-8"))
+
+
+def _glimpse_estate_entry_section(rec: dict) -> str:
+    """One entry's Markdown document section: heading + scope echo + body.
+
+    A rendered entry gets ``# 📄 [N] display`` + a ONE-LINE compact-JSON
+    ``render_scope`` echo (blockquote) + its document; a failed entry gets a
+    loud ``# ⚠️ [N] display — ENTRY FAILED`` block quoting the error. The
+    same section rides the assembled string, the structured dict's
+    ``document`` field, and each per-entry disk file.
+    """
+    lines: list[str] = []
+    if rec.get("ok"):
+        lines.append(f"# 📄 [{rec.get('index')}] {rec.get('display')}")
+        scope = rec.get("render_scope")
+        if isinstance(scope, dict):
+            echo = json.dumps(scope, sort_keys=True, separators=(",", ":"), default=str)
+            lines.append(f"> render_scope: {echo}")
+        doc = rec.get("document")
+        if isinstance(doc, str) and doc.strip():
+            lines.append(doc.rstrip("\n"))
+        elif isinstance(doc, str):
+            lines.append("_(empty render — nothing in scope)_")
+    else:
+        lines.append(
+            f"# ⚠️ [{rec.get('index')}] {rec.get('display')} — ENTRY FAILED"
+        )
+        msg = str(rec.get("error") or "unknown error")
+        quoted = "\n".join(
+            (f"> {ln}" if ln else ">") for ln in ("error: " + msg).splitlines()
+        )
+        lines.append(quoted)
+    return "\n\n".join(lines)
+
+
+# @beacon[
+#   id=saved-tabs@estate-entry-render,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--glimpse-extension,nexus--md-preview,
+#   kind=ast,
+#   comment=ONE estate entry through the EXISTING server render funnel (no new render path): a named-group entry normalizes via normalize_from_glimpse_args(group_id=<handle>, match_scope='name') — a slice spec at the group's stored root with its saved default sort/policy, resolved by the SAME _resolve_slice_group_handle glimpse(group_handle=…) uses; a spec entry deserializes via RenderProjectionSpec.from_render_spec_blob (spec VERBATIM, focus included), rides the UUID prefix-grace, then the loud focus-intent-loss check (a saved selection that collapses to None aborts the entry rather than dumping the whole scope). Both go through the ONE override+guard seam (_apply_modal_view_overrides_and_guard → with_view_overrides) and _glimpse_dispatch_spec — which honors single-row AND mode='rows' covering-subtree focus via the shared Stage-2 tail, and NEVER runs the in-band Anchor-Dock raw-dump guard (every estate entry passes as allow_anchor_dock=true by construction). Returns a flat per-entry record; every failure shape (invalid entry, unresolvable group, root_not_in_cache, stale focus, guard rejection, funnel error, unexpected exception) is a LOUD record — the caller keeps rendering the others.
+# ]
+async def _glimpse_estate_render_entry(
+    entry: EstateEntry,
+    *,
+    ov_as_markdown: bool | None,
+    ov_headings_only: bool | None,
+    ov_sort_by: str | None,
+    ov_sort_direction: str | None,
+    ov_since: Any,
+    target_tab: str | None,
+    cache_by_id: dict[str, dict[str, Any]],
+    disk_only_markdown: bool,
+) -> dict:
+    """Funnel one estate entry; return its flat result record (never raises)."""
+    rec: dict[str, Any] = {
+        "index": entry.index,
+        "display": entry.display_name,
+        "alias": entry.alias,
+        "title": entry.title,
+        "ok": False,
+        "as_markdown": None,
+        "document": None,
+        "result": None,
+        "render_scope": None,
+        "error": None,
+        "error_extra": None,
+        "node_count": None,
+        "depth": None,
+    }
+    if not entry.valid:
+        rec["error"] = f"invalid estate entry: {entry.invalid_reason}"
+        return rec
+    try:
+        if entry.is_group:
+            # NAMED SLICE GROUP entry ([ap:ARDOF6] §E1 item 1): a slice spec
+            # at the group's STORED root with its SAVED default sort/policy —
+            # sort_by=None is the inherit sentinel; the handle itself rides
+            # verbatim into _glimpse_slice_group_from_cache's resolution
+            # (exact id → unique grp- prefix → full name → short name), the
+            # SAME resolution glimpse(group_handle=…) uses. match_scope
+            # 'name' mirrors the glimpse.run registry default for a
+            # group_handle scope.
+            spec = RenderProjectionSpec.normalize_from_glimpse_args(
+                group_id=entry.group,
+                match_scope="name",
+            )
+        else:
+            blob = entry.spec if isinstance(entry.spec, dict) else {}
+            spec = RenderProjectionSpec.from_render_spec_blob(blob)
+            # UUID prefix-grace (the paste path's hallucination net), best
+            # effort exactly as the render_spec blob path: a cache hiccup
+            # never fails the entry — downstream helpers surface their own
+            # loud cache-miss errors.
+            if cache_by_id:
+                try:
+                    spec = _grace_resolve_spec_uuids(spec, cache_by_id)
+                except Exception:  # noqa: BLE001
+                    pass
+            # LOUD focus intent-loss (the _glimpse_read_modal guard, per
+            # entry): a saved selection that collapsed to None must never
+            # silently fall through to a whole-scope render — that fallback
+            # could dump megabytes into the agent conversation.
+            if _estate_focus_intended(blob.get("focus")) and not (
+                _estate_focus_survived(spec.focus)
+            ):
+                rec["error"] = (
+                    "the entry's saved selection (focus) could not be "
+                    "resolved server-side — it did not survive "
+                    "deserialization/canonicalization — so this entry was "
+                    "ABORTED rather than silently rendering its entire scope "
+                    "(which could be very large). Re-export the entry from "
+                    "the modal's ⌖ focus button, or refresh the nodes cache "
+                    "if Workflowy was edited since the last refresh."
+                )
+                rec["error_extra"] = {"focus_intent_lost": True}
+                return rec
+        # Per-call view overrides through the ONE normalized seam
+        # (with_view_overrides + the loud focus/since guards). Tri-state:
+        # None = inherit the entry's own saved view.
+        spec, ov_err = _apply_modal_view_overrides_and_guard(
+            spec,
+            as_markdown=ov_as_markdown,
+            headings_only=ov_headings_only,
+            sort_by=ov_sort_by,
+            sort_direction=ov_sort_direction,
+            since=ov_since,
+        )
+        if ov_err is not None:
+            rec["error"] = _estate_error_message(ov_err)
+            rec["error_extra"] = _estate_extra_fields(
+                ov_err, drop=("error", "success")
+            )
+            return rec
+        rec["as_markdown"] = bool(spec.as_markdown)
+        if disk_only_markdown and not spec.as_markdown:
+            # The slice-group output_file guard's estate twin: never write a
+            # wrong file — fail the entry loudly instead.
+            rec["error"] = (
+                "entry renders in full/UUID mode (as_markdown=false): estate "
+                "disk writes are Markdown-only (the same restriction as the "
+                "slice-group output_file guard). Pass as_markdown=true, or "
+                "omit output_file to render in memory."
+            )
+            return rec
+        res = await _glimpse_dispatch_spec(
+            spec, output_file=None, target_tab=target_tab
+        )
+        if not isinstance(res, dict):
+            rec["error"] = (
+                f"entry render returned {type(res).__name__}, expected a "
+                "result dict"
+            )
+            return rec
+        # FAILURE, both shapes. (1) the ordinary success:false error payload.
+        # (2) the Stage-2 STALE-FOCUS payload: success:true BUT an `error`
+        # message + `focus_unresolved` marker + an EMPTY render (the shared
+        # exact-or-error contract — the requested row does not exist in the
+        # current forest and is never guessed). For the estate assembly that
+        # entry did NOT render its saved view: it is a loud per-entry
+        # failure, never an empty document.
+        _res_error = res.get("error")
+        if res.get("success") is False or _res_error or res.get("focus_unresolved"):
+            rec["error"] = _estate_error_message(res) if _res_error else (
+                "the entry's saved focus row could not be resolved "
+                f"(focus_unresolved={res.get('focus_unresolved')!r})"
+            )
+            rec["error_extra"] = _estate_extra_fields(
+                res,
+                drop=(
+                    "error", "success", "preview_markdown", "preview_text",
+                    "preview_tree", "rows", "root", "children",
+                    "node_count", "depth", "_source", "render_scope",
+                    "since_applied",
+                ),
+            )
+            return rec
+        shaped = _shape_glimpse_family_return(
+            res, output_file=None, headings_only=bool(spec.headings_only)
+        )
+        rec["ok"] = True
+        _scope = res.get("render_scope")
+        rec["render_scope"] = _scope if isinstance(_scope, dict) else None
+        rec["node_count"] = res.get("node_count")
+        rec["depth"] = res.get("depth")
+        if isinstance(shaped, str):
+            rec["document"] = shaped
+        elif isinstance(shaped, dict):
+            rec["result"] = shaped
+        else:
+            rec["document"] = str(shaped)
+        return rec
+    except Exception as exc:  # noqa: BLE001 — per-entry isolation is the contract
+        rec["error"] = f"{type(exc).__name__}: {exc}"
+        return rec
+
+
+# @beacon[
+#   id=saved-tabs@estate-verb,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--glimpse-extension,nexus--md-preview,
+#   kind=ast,
+#   comment=THE estate verb orchestrator (glimpse verb='estate', Saved Tabs unit E1, ap:ARDOF6 §E1): reads the Anchor Point's note LIVE through the ONE node-read core (_node_read_impl as_raw_node=False — the _node_search_impl precedent, governor path, never a private read), parses the saved-tabs payload with the PURE estate parser (the widget's tolerant grammar + named-group entries), and funnels EVERY entry through the EXISTING render pipeline (_glimpse_estate_render_entry → _glimpse_dispatch_spec) — no new render kind, no new composer path, no wire change; Dock-rooted raw_root entries pass with no teaching error (the spec-dispatch path never runs the in-band guard). OUTPUT contract: one document per entry in payload order, each with its alias/title heading + a one-line render_scope echo — ONE assembled Markdown string when every rendered entry is Markdown, else a structured per-entry dict; output_file (existing directory / {index}{alias}{title} pattern / plain path) writes per-entry .md files or the assembled document with a COMPACT ACK (estate never creates directories; disk writes are Markdown-only). Per-entry loud failures; a zero-render run is the only top-level failure. Per-call view overrides are tri-state (unset = inherit each entry's saved view) and ride the ONE with_view_overrides seam; sort_direction counts only alongside sort_by (the run-path rule). entries = alias/1-based-index subset filter, loud on any miss. mode='tabs' is RESERVED — a teaching error pointing at Tier 3 (ap:DNMYMZ); mode has exactly one implemented value, 'output' (default).
+# ]
+async def _glimpse_estate_impl(
+    *,
+    handle: str | None,
+    mode: str | None = None,
+    entries: list | None = None,
+    output_file: str | None = None,
+    as_markdown: bool | None = None,
+    headings_only: bool | None = None,
+    sort_by: str | None = None,
+    sort_direction: str | None = None,
+    since: str | None = None,
+    target_tab: str | None = None,
+) -> Any:
+    """Render an ESTATE — the saved-tabs payload held in an AP's note.
+
+    ``glimpse(verb='estate')``. OUTPUT mode only; ``mode='tabs'`` is the
+    reserved Tier-3 drive ([ap:DNMYMZ]) and is refused with a teaching error.
+    Every entry rides the existing render funnel; see the beacon and
+    :func:`_glimpse_estate_render_entry` for the contract. Returns the
+    assembled Markdown string (all-Markdown render), a structured dict (any
+    full/UUID entry, or the file-write ack), or a loud error payload.
+    """
+    # ── mode: exactly one implemented value ─────────────────────────────
+    _mode = str(mode or "output").strip().lower()
+    if _mode == "tabs":
+        return {
+            "success": False,
+            "error": _ESTATE_TABS_RESERVED_ERROR,
+            "estate_tabs_reserved": True,
+        }
+    if _mode != "output":
+        return {
+            "success": False,
+            "error": (
+                f"unknown estate mode {mode!r}; the only implemented mode is "
+                "'output' (the default). mode='tabs' (the agent-triggered "
+                "browser-tab drive) is RESERVED — Tier 3 of the Saved Tabs "
+                "program ([ap:DNMYMZ]), not built."
+            ),
+        }
+    if not isinstance(handle, str) or not handle.strip():
+        return {
+            "success": False,
+            "error": (
+                "glimpse estate requires 'handle': the [ap:CORE] handle or "
+                "UUID of the Anchor Point whose note holds the estate (the "
+                "saved-tabs payload)."
+            ),
+        }
+
+    # ── per-call view overrides (tri-state; parsed once for every entry) ─
+    _since_obj, _since_err = _since_from_edge_result(since)
+    if _since_err:
+        return {"success": False, "error": _since_err}
+    # sort_direction is an override ONLY alongside sort_by (the run-path
+    # rule: a direction with no sort_by is meaningless/undecidable).
+    _ov_sort_direction = sort_direction if sort_by is not None else None
+
+    # ── output_file classification + fail-fast pre-checks ───────────────
+    out_form: str | None = None
+    if output_file is not None:
+        out_form, _out_err = _glimpse_estate_output_form(output_file)
+        if _out_err:
+            return {"success": False, "error": _out_err}
+
+    # ── 1) LIVE note read through the ONE node-read core ────────────────
+    try:
+        node = await _node_read_impl(handle, False)
+    except Exception as exc:  # noqa: BLE001 — actionable resolve/read errors
+        return {
+            "success": False,
+            "error": (
+                f"could not read the estate Anchor Point {handle!r}: {exc}"
+            ),
+        }
+    node_uuid = str(getattr(node, "id", "") or "")
+    node_name = str(getattr(node, "name", "") or "")
+    note = _note_wire_to_semantic(getattr(node, "note", "") or "")
+
+    # ── 2) parse the saved-tabs payload (tolerant grammar) ──────────────
+    parsed, parse_err = parse_estate_note(note)
+    if parse_err is not None or not parsed:
+        return {
+            "success": False,
+            "error": (
+                f"estate {handle!r}"
+                + (f" ({node_name})" if node_name else "")
+                + f": {parse_err or 'the note carries no estate entries.'}"
+            ),
+        }
+
+    # ── 3) optional subset filter ────────────────────────────────────────
+    selected, filter_err = _estate_apply_entries_filter(parsed, entries)
+    if filter_err is not None or not selected:
+        return {
+            "success": False,
+            "error": f"estate {handle!r}: "
+            + (filter_err or "the entries filter selected no entry."),
+        }
+
+    # ── 4) one best-effort cache map for the per-entry UUID grace ───────
+    cache_by_id: dict[str, dict[str, Any]] = {}
+    try:
+        _client = get_client()
+        _all_nodes = _client._get_nodes_export_cache_nodes() or []
+        cache_by_id = {
+            str(n["id"]): n
+            for n in _all_nodes
+            if isinstance(n, dict) and n.get("id")
+        }
+    except Exception:  # noqa: BLE001 — grace is best-effort by contract
+        cache_by_id = {}
+
+    # ── 5) render every selected entry, in payload order ────────────────
+    records: list[dict] = []
+    for entry in selected:
+        rec = await _glimpse_estate_render_entry(
+            entry,
+            ov_as_markdown=as_markdown,
+            ov_headings_only=headings_only,
+            ov_sort_by=sort_by,
+            ov_sort_direction=_ov_sort_direction,
+            ov_since=_since_obj,
+            target_tab=target_tab,
+            cache_by_id=cache_by_id,
+            disk_only_markdown=out_form is not None,
+        )
+        records.append(rec)
+
+    n_ok = sum(1 for r in records if r["ok"])
+    n_failed = len(records) - n_ok
+    estate_meta = {
+        "handle": handle,
+        "node_uuid": node_uuid,
+        "node_name": node_name,
+        "entry_count": len(parsed),
+        "selected": len(selected),
+        "rendered": n_ok,
+        "failed": n_failed,
+    }
+
+    # ── 6) zero renders = the only top-level failure ────────────────────
+    if n_ok == 0:
+        return {
+            "success": False,
+            "error": (
+                f"every entry of the estate failed to render "
+                f"({n_failed} of {n_failed} attempted); no document was "
+                "produced. The estate itself parsed cleanly — see the "
+                "per-entry errors."
+            ),
+            "mode": _mode,
+            "estate": estate_meta,
+            "failed_entries": [
+                {"index": r["index"], "display": r["display"], "error": r["error"]}
+                for r in records
+            ],
+        }
+
+    # ── 7) assemble ──────────────────────────────────────────────────────
+    header_bits = [
+        "# 🏛️ ESTATE",
+        node_name or "(untitled)",
+        f"handle {handle}",
+        (
+            f"{len(records)} of {len(parsed)} entries"
+            if len(records) != len(parsed)
+            else f"{len(records)} entr{'y' if len(records) == 1 else 'ies'}"
+        ),
+        f"{n_ok} rendered" + (f" · {n_failed} FAILED" if n_failed else ""),
+    ]
+    header = " · ".join(header_bits)
+    sections = [_glimpse_estate_entry_section(r) for r in records]
+    assembled = header + "\n\n" + "\n\n---\n\n".join(sections) + "\n"
+
+    # ── 8) output_file: disk is the deliverable, ack is compact ─────────
+    if out_form is not None:
+        written: list[dict] = []
+        failed_entries: list[dict] = [
+            {"index": r["index"], "display": r["display"], "error": r["error"]}
+            for r in records
+            if not r["ok"]
+        ]
+        if out_form == "file":
+            try:
+                nbytes = _glimpse_estate_write_bytes(output_file, assembled)
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    "success": False,
+                    "error": f"failed to write output_file {output_file!r}: {exc}",
+                    "mode": _mode,
+                    "estate": estate_meta,
+                }
+            written.append(
+                {
+                    "index": None,
+                    "display": "(assembled estate document)",
+                    "path": output_file,
+                    "bytes_written": nbytes,
+                }
+            )
+        else:
+            for r in records:
+                if not r["ok"]:
+                    continue
+                path = _glimpse_estate_entry_path(out_form, output_file, r)
+                content = _glimpse_estate_entry_section(r) + "\n"
+                try:
+                    nbytes = _glimpse_estate_write_bytes(path, content)
+                except Exception as exc:  # noqa: BLE001 — per-entry isolation
+                    failed_entries.append(
+                        {
+                            "index": r["index"],
+                            "display": r["display"],
+                            "error": f"failed to write {path!r}: {exc}",
+                        }
+                    )
+                    continue
+                written.append(
+                    {
+                        "index": r["index"],
+                        "display": r["display"],
+                        "path": path,
+                        "bytes_written": nbytes,
+                    }
+                )
+            if not written:
+                return {
+                    "success": False,
+                    "error": (
+                        "no entry of the estate could be written to disk — "
+                        "every write failed; see failed_entries."
+                    ),
+                    "mode": _mode,
+                    "estate": estate_meta,
+                    "failed_entries": failed_entries,
+                }
+        return {
+            "success": True,
+            "mode": _mode,
+            "estate": estate_meta,
+            "output_files": written,
+            "failed_entries": failed_entries,
+        }
+
+    # ── 9) in-memory result: ONE string when every rendered entry is
+    # Markdown; a structured per-entry dict when any entry rendered in
+    # full/UUID mode (a preview_tree cannot ride an assembled string). ──
+    structured_needed = any(
+        r["ok"] and r.get("document") is None for r in records
+    )
+    if structured_needed:
+        return {
+            "success": True,
+            "mode": _mode,
+            "estate": estate_meta,
+            "entries": [
+                {
+                    "index": r["index"],
+                    "alias": r["alias"],
+                    "title": r["title"],
+                    "display": r["display"],
+                    "ok": r["ok"],
+                    "as_markdown": r["as_markdown"],
+                    "render_scope": r["render_scope"],
+                    "document": r["document"],
+                    "result": r["result"],
+                    "node_count": r["node_count"],
+                    "depth": r["depth"],
+                    "error": r["error"],
+                    "error_extra": r["error_extra"],
+                }
+                for r in records
+            ],
+        }
+    return assembled
+
+
 # Tool: GLIMPSE (Read Node Trees)
 _GLIMPSE_LEGACY_TOOL_DECORATOR = _legacy_tool(
     name="workflowy_glimpse",
@@ -33509,10 +34212,10 @@ def _render_selection_properties() -> dict[str, Any]:
 #   role=build_glimpse_registry(),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--glimpse-extension,nexus--md-preview,
 #   kind=ast,
-#   comment=Assembly point for the progressive-disclosure GLIMPSE family. The single run handler translates role-named public fields to the unchanged legacy render authority; the zero-argument default belongs only to glimpse_family_tool. match_scope default is name-only (trailing tag region) for a slice-group scope and the harmless name_and_note no-op for live-DOM / bare raw-dump scopes the match_scope guard rejects an explicit 'name' on.
+#   comment=Assembly point for the progressive-disclosure GLIMPSE family. The run handler translates role-named public fields to the unchanged legacy render authority; the zero-argument default belongs only to glimpse_family_tool. match_scope default is name-only (trailing tag region) for a slice-group scope and the harmless name_and_note no-op for live-DOM / bare raw-dump scopes the match_scope guard rejects an explicit 'name' on. Second operation (Saved Tabs E1): estate — renders the saved-tabs payload held in an Anchor Point's note entry-by-entry through the same funnel (_glimpse_estate_impl); mode='tabs' reserved (Tier 3).
 # ]
 def build_glimpse_registry() -> OperationRegistry:
-    """Build the one-operation public ``glimpse`` family registry."""
+    """Build the public ``glimpse`` family registry (run + estate)."""
 
     registry = OperationRegistry(
         "glimpse",
@@ -33637,6 +34340,134 @@ def build_glimpse_registry() -> OperationRegistry:
                 "since": "recent",
                 "tail": "recent",
             },
+            domain_error_codes=("glimpse_request_failed",),
+        )
+    )
+
+    # ── ESTATE (Saved Tabs unit E1, [ap:ARDOF6] §E1) ─────────────────────
+    # Render the saved-tabs payload held in an Anchor Point's note, entry by
+    # entry, through the SAME funnel run's render_spec path uses. Handler is
+    # a thin param translator over _glimpse_estate_impl (like _run over
+    # _glimpse_run_impl); the impl owns the whole contract.
+    async def _estate(params: dict[str, Any]) -> Any:
+        result = await _glimpse_estate_impl(
+            handle=params.get("handle"),
+            mode=params.get("mode"),
+            entries=params.get("entries"),
+            output_file=params.get("output_file"),
+            as_markdown=params.get("as_markdown"),
+            headings_only=params.get("headings_only"),
+            sort_by=params.get("sort_by"),
+            sort_direction=params.get("sort_direction"),
+            since=params.get("recent"),
+            target_tab=params.get("target_tab"),
+        )
+        return _render_family_result_or_error(registry, "estate", result)
+
+    estate_properties = {
+        "handle": {
+            "type": "string",
+            "description": (
+                "The [ap:CORE] handle or UUID of the Anchor Point whose note "
+                "holds the estate (the saved-tabs payload)."
+            ),
+        },
+        "mode": {
+            "type": "string",
+            "enum": ["output", "tabs"],
+            "description": (
+                "'output' (default): render every entry server-side into this "
+                "tool's result (or output_file). 'tabs' (agent-triggered "
+                "browser-tab drive) is RESERVED and refused with a teaching "
+                "error — Tier 3 of the Saved Tabs program ([ap:DNMYMZ])."
+            ),
+        },
+        "entries": {
+            "type": "array",
+            "items": {"type": ["string", "integer"]},
+            "description": (
+                "Optional subset filter: entry aliases (strings) and/or "
+                "1-based payload indices (integers); rendered in payload "
+                "order. Any filter item that matches nothing is a loud error "
+                "naming the known aliases and index range."
+            ),
+        },
+        **_render_view_properties(),
+    }
+    # estate is OUTPUT-only: it never pushes into a modal (no tab involved).
+    estate_properties.pop("push_to_modal", None)
+    registry.register(
+        OperationSpec(
+            family="glimpse",
+            verb="estate",
+            cache_backed=True,
+            summary=(
+                "Render an ESTATE — the saved-tabs payload held in an Anchor "
+                "Point's note: every entry (a render_spec blob or a NAMED "
+                "SLICE GROUP) re-projected server-side through the ONE "
+                "render funnel, saved focus honored, one document per entry "
+                "with its alias/title heading + render_scope echo; "
+                "mode='tabs' is reserved (Tier 3)."
+            ),
+            side_effects=("render", "artifact_write"),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": estate_properties,
+                "required": ["handle"],
+                "additionalProperties": False,
+            },
+            returns={
+                "description": (
+                    "OUTPUT mode (the only implemented mode) reads the Anchor Point's note LIVE through the one node-read core, extracts the estate payload — a fenced ```json block or bare JSON: the canonical [{alias,title,url,spec},...] Saved-Tabs export array (the widget's tolerant grammar: a single such entry, or one bare render_spec blob, also parse); an entry may also be a NAMED SLICE GROUP — a bare string or {group, alias}, whatever group_handle accepts (exact id, unique prefix, full name, or the short name after the last '|') — normalized to a slice spec at the group's stored root with its saved default sort/policy, via the same resolution glimpse(group_handle=…) uses — and renders EVERY entry through the EXISTING server render funnel (RenderProjectionSpec.from_render_spec_blob → the one normalizer → projection → the one composer; no new render kind, no new composer path, no wire change). "
+                    "Saved focus is HONORED: {mode:'row'} renders that row's option-Y view and {mode:'rows'} the minimal covering-subtree selection, exactly as the modal readback does; a saved focus that cannot be resolved fails that entry LOUDLY (focus_intent_lost / slice_row_stale), never a silent whole-scope fallback. A raw_root entry at an Anchor Dock passes through with NO teaching error (every entry is treated as allow_anchor_dock=true). "
+                    "Per-call view overrides (as_markdown / headings_only / sort_by / sort_direction / recent) are TRI-STATE — unset inherits each entry's own saved view — and apply to every entry via the one normalized override path (with_view_overrides + the loud focus guards; sort_direction counts only alongside sort_by). "
+                    "RESULT: one document per entry, payload order, each with its alias/title heading + a one-line render_scope echo — assembled into ONE Markdown string when every rendered entry is Markdown, else a structured dict with per-entry documents/results. output_file writes to disk with a COMPACT ACK: an existing DIRECTORY (one estate-NN-<name>.md per entry), a PATTERN with {index}/{alias}/{title} placeholders (per-entry files), or a PLAIN PATH (the assembled document); estate never creates directories and its disk writes are Markdown-only. "
+                    "PER-ENTRY LOUD FAILURES: an unresolvable group handle, a root not in cache, a stale focus or a rejected override combination produces an error block for that entry while the others still render; only a zero-render run returns a top-level error. "
+                    "RECORDED DEPENDENCY: slice/slice_override entries (and lenses with group atoms) resolve their slice-group definitions from browser storage through a connected tab (any tab; target_tab optional) — exactly as an agent group_handle GLIMPSE does today. "
+                    "mode='tabs' (the agent-triggered drive that would open the entries as real browser tabs) is RESERVED and refused with a teaching error — Tier 3 of the Saved Tabs program ([ap:DNMYMZ]): it needs a server→extension wire kind that does not exist; the human-side equivalent is the widget's Saved-Tabs import multi-select → Go."
+                )
+            },
+            examples=(
+                {
+                    "call": {"verb": "estate", "params": {"handle": "[ap:K7M2QF]"}},
+                    "note": "Render every entry of the estate into this tool's result.",
+                },
+                {
+                    "call": {
+                        "verb": "estate",
+                        "params": {"handle": "[ap:K7M2QF]", "headings_only": True},
+                    },
+                    "note": "Compact UUID harvest across every entry.",
+                },
+                {
+                    "call": {
+                        "verb": "estate",
+                        "params": {"handle": "[ap:K7M2QF]", "entries": ["DOCS", 2]},
+                    },
+                    "note": "Subset: the entry aliased DOCS plus entry 2 (1-based).",
+                },
+                {
+                    "call": {
+                        "verb": "estate",
+                        "params": {"handle": "[ap:K7M2QF]", "output_file": "/tmp/estate/"},
+                    },
+                    "note": "Per-entry .md files into an existing directory; compact ack.",
+                },
+                {
+                    "call": {
+                        "verb": "estate",
+                        "params": {
+                            "handle": "[ap:K7M2QF]",
+                            "output_file": "/tmp/estate-{index}-{alias}.md",
+                        },
+                    },
+                    "note": "Per-entry filename pattern.",
+                },
+            ),
+            related=("glimpse.run", "slice_group.render", "anchor.dock.render"),
+            handler=_estate,
+            param_aliases={"since": "recent", "tail": "recent"},
             domain_error_codes=("glimpse_request_failed",),
         )
     )
