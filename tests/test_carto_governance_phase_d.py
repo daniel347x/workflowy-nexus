@@ -918,10 +918,17 @@ def test_shared_sweep_wiring_and_no_kill_in_watcher_or_startup():
 
 def test_both_public_cancel_fronts_share_the_controller():
     system_source = inspect.getsource(server._system_job_cancel_impl)
-    websocket_source = inspect.getsource(server.websocket_handler)
+    # U4 (WS reader loop): the carto_cancel_job clause was lifted VERBATIM
+    # into _handle_carto_cancel_job and is spawned, so the WS front's source
+    # is the lifted handler; the reader loop must dispatch THAT front (and
+    # never hand-roll the cancellation itself).
+    websocket_source = inspect.getsource(server._handle_carto_cancel_job)
+    pump_source = inspect.getsource(server.websocket_handler)
     assert "cancel_carto_job(" in system_source
     assert "_system_job_cancel_impl(" in websocket_source
     assert 'carto_job["status"] = "cancelled"' not in websocket_source
+    assert 'carto_job["status"] = "cancelled"' not in pump_source
+    assert "_handle_carto_cancel_job(" in pump_source
 
 
 def test_worker_startup_adoption_cancel_and_sentinel_checker_contracts_are_textual():

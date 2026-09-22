@@ -431,9 +431,17 @@ def test_websocket_handler_source_has_no_inline_refresh_await():
             assert isinstance(handler_arg, ast.Name)
             result_action = [kw.value.value for kw in inner.keywords if kw.arg == "result_action"]
             helper_spawns[handler_arg.id] = result_action[0]
+    # U4 (WS reader loop) extended the helper family with the four long
+    # handlers whose inline failure frame was the SAME generic shape; the
+    # map lock stays complete (every _spawn_ws_result_handler spawn inside
+    # websocket_handler, named with its result_action).
     assert helper_spawns == {
         "_handle_refresh_file_node": "refresh_file_node_result",
         "_handle_refresh_folder_node": "refresh_folder_node_result",
+        "_handle_open_node_in_windsurf": "open_node_in_windsurf_result",
+        "_handle_materialize_markdown_file": "materialize_markdown_file_result",
+        "_handle_bulk_materialize_markdown": "bulk_materialize_markdown_result",
+        "_handle_bulk_generate_markdown": "bulk_generate_markdown_result",
     }
 
 

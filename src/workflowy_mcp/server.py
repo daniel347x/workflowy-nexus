@@ -4330,7 +4330,7 @@ async def _handle_bulk_generate_markdown(data: dict[str, Any], websocket) -> Non
 #   role=async _handle_render_markdown_modal(data, websocket),
 #   slice_labels=f9-f12-handlers,nexus--md-preview,ra-websocket,nexus-path-resolution-logic,nexus--glimpse-extension,core-v1-keep,
 #   kind=ast,
-#   comment=WebSocket handler for the docked-modal SERVER render (action=render_markdown_modal). Direction-A request_id rail: composes Markdown STRING(s) on the server from a DOM/captured-tree payload: snapshot -> all row option-Y views, rows_only -> server-authored row list only, single -> one focus_leaf row, rows -> frozen-DOM multi-select minimal covering subtree via _glimpse_dispatch_dom_capture. Echoes request_id. Never forces a /nodes-export refresh (detect+warn staleness).
+#   comment=WebSocket handler for the docked-modal SERVER render (action=render_markdown_modal). Direction-A request_id rail: composes Markdown STRING(s) on the server from a DOM/captured-tree payload: snapshot -> all row option-Y views, rows_only -> server-authored row list only, single -> one focus_leaf row, rows -> frozen-DOM multi-select minimal covering subtree via _glimpse_dispatch_dom_capture. Echoes request_id. Never forces a /nodes-export refresh (detect+warn staleness). TASK-DISPATCHED from the reader loop (U4), and the three SYNCHRONOUS compose_markdown_modal_* calls run via asyncio.to_thread so a large compose cannot monopolize the event loop -- the task's S03 operation-boundary snapshot propagates into the thread (contextvars).
 # ]
 @_ws_cache_boundary("ws:render_markdown_modal")
 async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None:
@@ -4473,7 +4473,21 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
     _perf_t0 = time.perf_counter()
     try:
         if mode == "snapshot":
-            result = client.compose_markdown_modal_snapshot(
+            # NOTE-1 OFFLOAD (U4): compose_markdown_modal_* are SYNCHRONOUS CPU
+            # — spawning this handler alone would still let a large snapshot
+            # compose monopolize the event loop and freeze the pump for its
+            # duration. The compose therefore runs in a worker thread; the loop
+            # keeps servicing frames while sharing the GIL with it (millisecond
+            # scheduling latency instead of a whole-compose freeze).
+            # asyncio.to_thread PROPAGATES the current context, so this task's
+            # S03 operation-boundary snapshot (established inside the spawned
+            # task by @_ws_cache_boundary) stays the cache authority in the
+            # thread: _get_nodes_export_cache_nodes reads current_operation_cache()
+            # and the immutable CacheView is read-only there. An exception in
+            # the thread propagates back through this await into the handler's
+            # own envelope below (unchanged failure reply).
+            result = await asyncio.to_thread(
+                client.compose_markdown_modal_snapshot,
                 visible_tree,
                 note_source="dom",
                 max_chars=max_chars,
@@ -4586,7 +4600,10 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
             # reuses compose_markdown_modal_rows (a thin context-build + rows
             # emit), so there is no new row-identity code and it cannot drift
             # from the snapshot/single row identity.
-            result = client.compose_markdown_modal_rows(
+            # NOTE-1 OFFLOAD (U4): same synchronous-CPU thread offload as the
+            # snapshot path (context propagates; boundary stays authoritative).
+            result = await asyncio.to_thread(
+                client.compose_markdown_modal_rows,
                 visible_tree,
                 note_source="dom",
                 sort_by=sort_by,
@@ -4636,7 +4653,10 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
             # in the resolver, which is correct there (uuid is unique).
             _focc = data.get("focus_occurrence")
             focus_occurrence = int(_focc) if isinstance(_focc, int) else None
-            result = client.compose_markdown_modal_view(
+            # NOTE-1 OFFLOAD (U4): same synchronous-CPU thread offload as the
+            # snapshot path (context propagates; boundary stays authoritative).
+            result = await asyncio.to_thread(
+                client.compose_markdown_modal_view,
                 visible_tree,
                 str(focus_leaf) if focus_leaf else None,
                 note_source="dom",
@@ -7974,7 +7994,7 @@ async def _handle_bulk_apply_visible_nodes(data: dict[str, Any], websocket) -> N
 #   role=_spawn_ws_result_handler,
 #   slice_labels=ra-websocket,ra-carto-jobs,f9-f12-handlers,core-v1-keep,
 #   kind=ast,
-#   comment=The ONE module-level coroutine the WS reader loop spawns (via create_isolated_context_task) for the F12 refresh actions instead of awaiting the handler inline: awaits handler(data, websocket) inside the same try/except the inline clauses carried (log_event error line, then the best-effort {action, success:false, node_id, error} failure frame), so the pump keeps servicing frames while a refresh runs and a failed spawned handler still reports exactly as before,
+#   comment=The ONE module-level coroutine the WS reader loop spawns (via create_isolated_context_task) for the long handlers whose inline failure frame was the generic {action, success:false, node_id, error} shape, instead of awaiting the handler inline: the two F12 refresh actions and (since U4) open_node_in_windsurf / materialize_markdown_file / bulk_materialize_markdown / bulk_generate_markdown. Awaits handler(data, websocket) inside the same try/except the inline clauses carried (log_event error line, then the best-effort failure frame), so the pump keeps servicing frames while a handler runs and a failed spawned handler still reports exactly as before. Handlers whose failure frames are shaped/correlated differently own their envelopes and spawn bare (the compile_slice_search precedent),
 # ]
 async def _spawn_ws_result_handler(
     handler,
@@ -7994,6 +8014,14 @@ async def _spawn_ws_result_handler(
     ``@_ws_cache_boundary`` decorator, so the operation boundary is established
     inside the spawned task (``create_isolated_context_task`` clears the
     spawner's snapshot; the boundary is newly adopted there).
+
+    Since U4 (WS reader loop) the helper carries EVERY long handler whose
+    inline failure frame was the generic ``{action, success: false, node_id,
+    error}`` shape -- the two F12 refresh actions plus
+    ``open_node_in_windsurf``, ``materialize_markdown_file``,
+    ``bulk_materialize_markdown`` and ``bulk_generate_markdown``.  Handlers
+    with differently-shaped or correlated replies own their envelopes and are
+    spawned bare (the ``compile_slice_search`` precedent).
 
     On ANY exception from the handler, the SAME failure frame the inline path
     sent is sent: ``{"action": result_action, "success": False,
@@ -8022,6 +8050,109 @@ async def _spawn_ws_result_handler(
             )
         except Exception:
             # Best-effort only; do not crash the task on error reporting
+            pass
+
+
+# @beacon[
+#   id=ws@handle-carto-clear-job-history,
+#   role=⚡ _handle_carto_clear_job_history(data, websocket),
+#   slice_labels=ra-websocket,ra-carto-jobs,f9-f12-handlers,core-v1-keep,
+#   kind=ast,
+#   comment=WebSocket handler for the widget's 'Clear job history' sweep (action=carto_clear_job_history). U4 (WS reader loop): the inline clause body LIFTED VERBATIM into a module-level coroutine so the pump can spawn it via create_isolated_context_task -- the sweep deletes terminal job JSONs/logs/folders (disk I/O that can take a moment with a long history) and must not hold the reader loop. Cache-free by classification (tests/coherence_s03b_registry.json ws_actions.cache_free -- job-file GC only), so it carries NO @_ws_cache_boundary, exactly like the inline clause it replaced. Owns its shaped carto_clear_job_history_result success/failure frames (no node_id/request_id correlation on this action -- unchanged wire shape),
+# ]
+async def _handle_carto_clear_job_history(data: dict[str, Any], websocket) -> None:
+    """Clear terminal CARTO job history and reply (lifted from the reader loop).
+
+    Manual cleanup from the Workflowy widget: preserves active jobs
+    (queued/running/waiting/pending/cancelling) but removes failed /
+    completed_with_warnings / completed / cancelled records plus their logs
+    and per-job folders.  This is the body the ``carto_clear_job_history``
+    clause used to run INLINE -- lifted verbatim (same frames, same
+    best-effort guarded failure send) so the loop can hand it to
+    ``create_isolated_context_task`` and ``continue`` reading frames.
+    """
+    try:
+        result = await _clear_carto_job_history()
+        await websocket.send(
+            json.dumps(
+                {
+                    "action": "carto_clear_job_history_result",
+                    **result,
+                }
+            )
+        )
+    except Exception as e:
+        log_event(
+            f"carto_clear_job_history handler error: {e}",
+            "WS_HANDLER",
+        )
+        try:
+            await websocket.send(
+                json.dumps(
+                    {
+                        "action": "carto_clear_job_history_result",
+                        "success": False,
+                        "error": str(e),
+                    }
+                )
+            )
+        except Exception:
+            pass
+
+
+# @beacon[
+#   id=ws@handle-carto-cancel-job,
+#   role=⚡ _handle_carto_cancel_job(data, websocket),
+#   slice_labels=ra-websocket,ra-carto-jobs,f9-f12-handlers,core-v1-keep,
+#   kind=ast,
+#   comment=WebSocket handler for the widget's per-job CANCEL button (action=carto_cancel_job). U4 (WS reader loop): the inline clause body LIFTED VERBATIM into a module-level coroutine so the pump can spawn it via create_isolated_context_task -- cancellation runs the sentinel-first controller (durable sentinel write, cooperative claim/PID poll, terminate-to-kill escalation) whose awaits must not hold the reader loop. Cache-free by classification (tests/coherence_s03b_registry.json ws_actions.cache_free -- cancellation sentinel only), so it carries NO @_ws_cache_boundary, exactly like the inline clause it replaced. Delegates to the SAME _system_job_cancel_impl the system.job.cancel MCP verb uses; owns its shaped carto_cancel_job_result frames (unchanged wire shape),
+# ]
+async def _handle_carto_cancel_job(data: dict[str, Any], websocket) -> None:
+    """Cancel a claimed CARTO job and reply (lifted from the reader loop).
+
+    CANCEL a claimed CARTO job through the same sentinel-first controller
+    used by ``system.job.cancel`` (``_system_job_cancel_impl``).  This is the
+    body the ``carto_cancel_job`` clause used to run INLINE -- lifted verbatim
+    (same missing-job_id refusal frame, same result splat, same best-effort
+    guarded failure send) so the loop can hand it to
+    ``create_isolated_context_task`` and ``continue`` reading frames.
+    """
+    try:
+        job_id = str(data.get("job_id") or "").strip()
+        if not job_id:
+            result = {
+                "success": False,
+                "error": "Missing job_id in carto_cancel_job payload.",
+            }
+        else:
+            result = await _system_job_cancel_impl(
+                job_id,
+                requested_by="websocket:carto_cancel_job",
+            )
+        await websocket.send(
+            json.dumps(
+                {
+                    "action": "carto_cancel_job_result",
+                    **result,
+                }
+            )
+        )
+    except Exception as e:
+        log_event(
+            f"carto_cancel_job handler error: {e}",
+            "WS_HANDLER",
+        )
+        try:
+            await websocket.send(
+                json.dumps(
+                    {
+                        "action": "carto_cancel_job_result",
+                        "success": False,
+                        "error": str(e),
+                    }
+                )
+            )
+        except Exception:
             pass
 
 
@@ -8285,29 +8416,20 @@ async def websocket_handler(websocket):
                         )
                     continue
 
-                # F10-driven: open associated code file in WindSurf from the hovered node
+                # F10-driven: open associated code file in WindSurf from the hovered node.
+                # TASK-DISPATCHED (U4, not inline): the handler awaits
+                # beacon_get_code_snippet and can fall into a
+                # refresh_file_node_beacons(dry_run=True) resolution — long
+                # enough that the inline await froze every other tab<->daemon
+                # frame. The spawn helper carries this clause's failure-frame
+                # semantics ({action, success:false, node_id, error}).
                 if action == 'open_node_in_windsurf':
-                    try:
-                        await _handle_open_node_in_windsurf(data, websocket)
-                    except Exception as e:
-                        log_event(
-                            f"open_node_in_windsurf handler error: {e}",
-                            "WS_HANDLER",
+                    create_isolated_context_task(
+                        _spawn_ws_result_handler(
+                            _handle_open_node_in_windsurf, data, websocket,
+                            result_action="open_node_in_windsurf_result",
                         )
-                        try:
-                            await websocket.send(
-                                json.dumps(
-                                    {
-                                        "action": "open_node_in_windsurf_result",
-                                        "success": False,
-                                        "node_id": data.get('node_id'),
-                                        "error": str(e),
-                                    }
-                                )
-                            )
-                        except Exception:
-                            # Best-effort only; do not crash the handler on error reporting
-                            pass
+                    )
                     continue
 
                 # F12-driven: refresh Cartographer FILE node in Workflowy from source.
@@ -8350,33 +8472,50 @@ async def websocket_handler(websocket):
                 # Workflowy, regardless of what the user has expanded in the
                 # GUI. The Chrome extension may continue to send a payload for
                 # backwards compatibility but it is no longer used.
+                #
+                # TASK-DISPATCHED (U4, not inline): the handler awaits ONE
+                # forced /nodes-export freshness read (_carto_select_snapshot:
+                # refresh request + quiescence wait — the original freeze
+                # class) before the governed bulk-job launch, so an inline
+                # await froze every other tab<->daemon frame for the whole
+                # download. The handler owns its complete failure envelope
+                # (whole-body try/except + guarded bulk_apply_visible_nodes_result
+                # frames), so the bare compile_slice_search-precedent spawn is
+                # semantics-preserving.
                 if action == "bulk_apply_visible_nodes":
-                    await _handle_bulk_apply_visible_nodes(data, websocket)
+                    create_isolated_context_task(
+                        _handle_bulk_apply_visible_nodes(data, websocket)
+                    )
                     continue
 
+                # F12+3 single: TASK-DISPATCHED (U4, not inline) — the governed
+                # MARKDOWN_GENERATE launcher owns a PRE /nodes-export freshness
+                # read + admission before the detached spawn (the original
+                # freeze class). The handler owns its complete failure envelope
+                # (whole-body try/except + guarded generate_markdown_file_result
+                # frames), so the bare compile_slice_search-precedent spawn is
+                # semantics-preserving; the former inline net (log-only) could
+                # only fire on a leak the handler's envelope cannot produce.
                 if action == "generate_markdown_file":
-                    try:
-                        await _handle_generate_markdown_file(data, websocket)
-                    except Exception as e:
-                        log_event(f"generate_markdown_file handler error: {e}", "WS_HANDLER")
+                    create_isolated_context_task(
+                        _handle_generate_markdown_file(data, websocket)
+                    )
                     continue
 
                 # F12+4: materialize a node's NOTE (raw Markdown blob) into a NEW
                 # on-disk Markdown FILE node, then auto-run F12+1 to map it.
+                # TASK-DISPATCHED (U4, not inline): the handler's chain includes
+                # the auto-F12+1 launch (freshness + admission awaits — the
+                # original freeze class) plus disk writes. Its envelope is
+                # SEGMENTED (escapes are possible), so the spawn helper carries
+                # this clause's generic failure frame verbatim.
                 if action == "materialize_markdown_file":
-                    try:
-                        await _handle_materialize_markdown_file(data, websocket)
-                    except Exception as e:
-                        log_event(f"materialize_markdown_file handler error: {e}", "WS_HANDLER")
-                        try:
-                            await websocket.send(json.dumps({
-                                "action": "materialize_markdown_file_result",
-                                "success": False,
-                                "node_id": data.get('node_id'),
-                                "error": str(e),
-                            }))
-                        except Exception:
-                            pass
+                    create_isolated_context_task(
+                        _spawn_ws_result_handler(
+                            _handle_materialize_markdown_file, data, websocket,
+                            result_action="materialize_markdown_file_result",
+                        )
+                    )
                     continue
 
                 # F12+4 BULK eligibility query: the FIRST server-queried F12
@@ -8405,20 +8544,18 @@ async def websocket_handler(websocket):
                 # 'visible' uses the client visible_tree payload; 'all' walks
                 # the cache subtree incl. hidden children. Fires N independent
                 # detached F12+1 jobs (one widget status line each).
+                # TASK-DISPATCHED (U4, not inline): N per-leaf disk writes +
+                # N governed F12+1 launches (each with freshness/admission
+                # awaits — the bulk stall the tether names). Segmented
+                # envelope, so the spawn helper carries this clause's generic
+                # failure frame verbatim.
                 if action == 'bulk_materialize_markdown':
-                    try:
-                        await _handle_bulk_materialize_markdown(data, websocket)
-                    except Exception as e:
-                        log_event(f"bulk_materialize_markdown handler error: {e}", "WS_HANDLER")
-                        try:
-                            await websocket.send(json.dumps({
-                                "action": "bulk_materialize_markdown_result",
-                                "success": False,
-                                "node_id": data.get('node_id'),
-                                "error": str(e),
-                            }))
-                        except Exception:
-                            pass
+                    create_isolated_context_task(
+                        _spawn_ws_result_handler(
+                            _handle_bulk_materialize_markdown, data, websocket,
+                            result_action="bulk_materialize_markdown_result",
+                        )
+                    )
                     continue
 
                 # F12+3 BULK eligibility query: like the F12+4 bulk verdict but
@@ -8447,20 +8584,19 @@ async def websocket_handler(websocket):
                 # visible_tree payload; 'all' walks the cache subtree incl.
                 # hidden children. Fires N independent detached F12+3 jobs
                 # (one widget status line each).
+                # TASK-DISPATCHED (U4, not inline): ONE gesture-level
+                # /nodes-export freshness read (L9 GESTURE) plus N governed
+                # F12+3 launches — the bulk stall the tether names. Segmented
+                # envelope (the success tail's send is unguarded), so the
+                # spawn helper carries this clause's generic failure frame
+                # verbatim.
                 if action == 'bulk_generate_markdown':
-                    try:
-                        await _handle_bulk_generate_markdown(data, websocket)
-                    except Exception as e:
-                        log_event(f"bulk_generate_markdown handler error: {e}", "WS_HANDLER")
-                        try:
-                            await websocket.send(json.dumps({
-                                "action": "bulk_generate_markdown_result",
-                                "success": False,
-                                "node_id": data.get('node_id'),
-                                "error": str(e),
-                            }))
-                        except Exception:
-                            pass
+                    create_isolated_context_task(
+                        _spawn_ws_result_handler(
+                            _handle_bulk_generate_markdown, data, websocket,
+                            result_action="bulk_generate_markdown_result",
+                        )
+                    )
                     continue
 
                 # Docked Markdown modal SERVER render: the browser sends its
@@ -8468,21 +8604,21 @@ async def websocket_handler(websocket):
                 # STRING(s). mode 'snapshot' pre-renders all rows; 'single'
                 # renders one focus_leaf row's option-Y view. Rides the
                 # request_id correlation rail (client-minted) so the reply
-                # returns to the originating tab. See _handle_render_markdown_modal.
+                # returns to the originating tab.
+                # TASK-DISPATCHED (U4, not inline): the heaviest handler on
+                # this pump — a large snapshot compose ran the whole
+                # tab<->daemon channel into the ground for its duration. The
+                # handler owns its shaped, correlated replies (request_id
+                # rail; whole-body try/except + guarded _reply failure frame
+                # byte-identical to the former inline net), so the bare
+                # compile_slice_search-precedent spawn fits — and its three
+                # SYNCHRONOUS compose_* calls run via asyncio.to_thread
+                # inside the task, so the compose CPU no longer monopolizes
+                # the event loop either (see the handler's NOTE-1 comment).
                 if action == 'render_markdown_modal':
-                    try:
-                        await _handle_render_markdown_modal(data, websocket)
-                    except Exception as e:
-                        log_event(f"render_markdown_modal handler error: {e}", "WS_HANDLER")
-                        try:
-                            await websocket.send(json.dumps({
-                                "action": "render_markdown_modal_result",
-                                "success": False,
-                                "request_id": data.get('request_id'),
-                                "error": str(e),
-                            }))
-                        except Exception:
-                            pass
+                    create_isolated_context_task(
+                        _handle_render_markdown_modal(data, websocket)
+                    )
                     continue
 
                 # Slice-group copy button: compile the Workflowy membership
@@ -8637,76 +8773,32 @@ async def websocket_handler(websocket):
                 # Preserves active jobs (queued/running/waiting/pending/cancelling) but
                 # removes failed / completed_with_warnings / completed / cancelled records
                 # plus their logs and per-job folders.
+                # TASK-DISPATCHED (U4, not inline): the sweep's disk I/O grows
+                # with the job history and must not hold the reader loop. The
+                # clause body was lifted VERBATIM into
+                # _handle_carto_clear_job_history (same frames, same guarded
+                # failure send; cache-free — no boundary, as before), so the
+                # bare spawn is semantics-preserving.
                 if action == 'carto_clear_job_history':
-                    try:
-                        result = await _clear_carto_job_history()
-                        await websocket.send(
-                            json.dumps(
-                                {
-                                    "action": "carto_clear_job_history_result",
-                                    **result,
-                                }
-                            )
-                        )
-                    except Exception as e:
-                        log_event(
-                            f"carto_clear_job_history handler error: {e}",
-                            "WS_HANDLER",
-                        )
-                        try:
-                            await websocket.send(
-                                json.dumps(
-                                    {
-                                        "action": "carto_clear_job_history_result",
-                                        "success": False,
-                                        "error": str(e),
-                                    }
-                                )
-                            )
-                        except Exception:
-                            pass
+                    create_isolated_context_task(
+                        _handle_carto_clear_job_history(data, websocket)
+                    )
                     continue
 
                 # CANCEL a claimed CARTO job through the same sentinel-first
                 # controller used by system.job.cancel.
+                # TASK-DISPATCHED (U4, not inline): the sentinel-first
+                # controller's cooperative claim/PID poll and
+                # terminate-to-kill escalation await well past a frame gap.
+                # The clause body was lifted VERBATIM into
+                # _handle_carto_cancel_job (same missing-job_id refusal, same
+                # result splat, same guarded failure send; cache-free — no
+                # boundary, as before), so the bare spawn is
+                # semantics-preserving.
                 if action == "carto_cancel_job":
-                    try:
-                        job_id = str(data.get("job_id") or "").strip()
-                        if not job_id:
-                            result = {
-                                "success": False,
-                                "error": "Missing job_id in carto_cancel_job payload.",
-                            }
-                        else:
-                            result = await _system_job_cancel_impl(
-                                job_id,
-                                requested_by="websocket:carto_cancel_job",
-                            )
-                        await websocket.send(
-                            json.dumps(
-                                {
-                                    "action": "carto_cancel_job_result",
-                                    **result,
-                                }
-                            )
-                        )
-                    except Exception as e:
-                        log_event(
-                            f"carto_cancel_job handler error: {e}",
-                            "WS_HANDLER",
-                        )
-                        try:
-                            await websocket.send(
-                                json.dumps(
-                                    {
-                                        "action": "carto_cancel_job_result",
-                                        "success": False,
-                                        "error": str(e),
-                                    }
-                                )
-                            )
-                        except Exception:
-                            pass
+                    create_isolated_context_task(
+                        _handle_carto_cancel_job(data, websocket)
+                    )
                     continue
 
                 # Put all other messages in queue for workflowy_glimpse() to consume
