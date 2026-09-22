@@ -134,8 +134,8 @@ def test_beacon_registry_routes_all_six_verbs_with_exact_unpack(monkeypatch):
         calls.append(("sync", handle))
         return {"success": True, "operation": "beacon.sync_node", "changed": True}
 
-    async def refresh(handle, mode):
-        calls.append(("refresh", handle, mode))
+    async def refresh(handle, mode, force=False):
+        calls.append(("refresh", handle, mode, force))
         return {
             "success": True,
             "operation": "beacon.map.refresh",
@@ -238,7 +238,7 @@ def test_beacon_registry_routes_all_six_verbs_with_exact_unpack(monkeypatch):
             },
         ),
         ("sync", "N"),
-        ("refresh", "F", "file"),
+        ("refresh", "F", "file", False),
     ]
 
 

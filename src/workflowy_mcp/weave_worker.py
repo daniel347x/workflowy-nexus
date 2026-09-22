@@ -752,6 +752,20 @@ async def main():
         root_uuid = job.get("root_uuid")
         carto_mode = job.get("mode")
 
+        # U5 fail-closed override (spec [ap:HFYAG2] §6): an explicit per-run
+        # force rides in the job JSON (beacon.map.refresh force=True or the
+        # F12+1 popup's override row → WS payload → extra_job_fields).  The
+        # key is absent for ordinary runs and for job files written before
+        # this unit — bool(None) is False, so absence means normal guarded
+        # behavior.  Nothing ever defaults it to True.
+        force = bool(job.get("force"))
+        if force:
+            log_worker(
+                "CARTO_REFRESH: explicit force=True in job payload — fail-closed "
+                "delete-threshold guards are overridden for THIS run only.",
+                "CARTO",
+            )
+
         exit_code = 0
 
         try:
@@ -858,6 +872,7 @@ async def main():
                     progress_callback=_carto_progress_for_file,
                     source_path_override=_source_path_override,
                     carto_claim_id=str(job.get("claim_id") or ""),
+                    force=force,
                 )
                 files_refreshed = 1
 
@@ -971,6 +986,7 @@ async def main():
                     cancel_callback=_carto_should_cancel,
                     progress_callback=_carto_progress,
                     carto_claim_id=str(job.get("claim_id") or ""),
+                    force=force,
                 )
                 if isinstance(result, dict):
                     files_refreshed = result.get("refreshed_file_nodes", 0)

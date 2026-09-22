@@ -2673,6 +2673,11 @@ async def _handle_refresh_file_node(data: dict[str, Any], websocket) -> None:
         )
         return
     node_id = str(node_id)
+    # U5: the F12+1 popup's confirmed override row is the ONLY sender of
+    # force:true; an absent/falsy key means a normal guarded run (older
+    # extensions never send it).  Forwarded into the job JSON via
+    # extra_job_fields, read back by the detached worker.
+    _force_fields = {"force": True} if data.get("force") else None
     client = get_client()
     all_nodes = client._get_nodes_export_cache_nodes() or []
     cache_by_id = {
@@ -2708,7 +2713,9 @@ async def _handle_refresh_file_node(data: dict[str, Any], websocket) -> None:
                 f"Normalizing legacy carto_async={data.get('carto_async')!r} to governed FILE launch for {node_id}",
                 "WS_HANDLER",
             )
-        result = await _start_carto_refresh_job(node_id, "file", launcher="gui")
+        result = await _start_carto_refresh_job(
+            node_id, "file", extra_job_fields=_force_fields, launcher="gui"
+        )
         await websocket.send(
             json.dumps(
                 {
@@ -2816,6 +2823,7 @@ async def _handle_refresh_file_node(data: dict[str, Any], websocket) -> None:
     result = await _start_carto_refresh_job(
         node_id,
         "file",
+        extra_job_fields=_force_fields,
         launcher="gui",
         preparation=prepare,
         preparation_gate=gate,
@@ -2872,8 +2880,14 @@ async def _handle_refresh_folder_node(data: dict[str, Any], websocket) -> None:
             f"to detached FOLDER refresh for {node_id}",
             "WS_HANDLER",
         )
+    # U5: forward the popup's confirmed override row only (absent = normal
+    # guarded run); the detached worker reads force from the job JSON.
+    _force_fields = {"force": True} if data.get("force") else None
     async_result = await _start_carto_refresh_job(
-        root_uuid=str(node_id), mode="folder", launcher="gui"
+        root_uuid=str(node_id),
+        mode="folder",
+        extra_job_fields=_force_fields,
+        launcher="gui",
     )
     payload: dict[str, Any] = {
         "action": "refresh_folder_node_result",
@@ -32742,10 +32756,20 @@ async def _beacon_sync_node_impl(node_handle: str) -> dict[str, Any]:
 #   role=async _beacon_map_refresh_impl(node_handle, mode),
 #   slice_labels=nexus--mcp-api,nexus--architecture,f9-f12-handlers,ra-carto-jobs,
 #   kind=ast,
-#   comment=S08 async F12+1 front. Resolves to an exact UUID, rejects predictably-invalid FILE/FOLDER targets before any job artifact is created, then returns the normalized cross-family job record.
+#   comment=S08 async F12+1 front. Resolves to an exact UUID, rejects predictably-invalid FILE/FOLDER targets before any job artifact is created, then returns the normalized cross-family job record. U5: carries the explicit per-run force override (never the default) into the job JSON via extra_job_fields so the detached worker's fail-closed delete-threshold guards are overridden only for that run.
 # ]
-async def _beacon_map_refresh_impl(node_handle: str, mode: str) -> dict[str, Any]:
-    """Launch a validated detached Cartographer FILE/FOLDER refresh job."""
+async def _beacon_map_refresh_impl(
+    node_handle: str, mode: str, force: bool = False
+) -> dict[str, Any]:
+    """Launch a validated detached Cartographer FILE/FOLDER refresh job.
+
+    ``force`` (U5, spec [ap:HFYAG2]): explicit per-run override of the
+    fail-closed delete-threshold guards, ``False`` unless the caller
+    deliberately set it for THIS run.  A true value rides in the job JSON
+    (``extra_job_fields={"force": True}``) and is read back by the detached
+    worker; an absent/false value leaves the guards fully armed.  It never
+    bypasses the root-validity guard.
+    """
 
     resolved, outcome = _resolve_beacon_graph_handle(node_handle)
     if not resolved:
@@ -32782,7 +32806,11 @@ async def _beacon_map_refresh_impl(node_handle: str, mode: str) -> dict[str, Any
             },
         )
 
-    legacy = await _start_carto_refresh_job(root_uuid=resolved, mode=mode)
+    # U5: force is threaded only when true — absent means a normal guarded run.
+    extra_job_fields = {"force": True} if force else None
+    legacy = await _start_carto_refresh_job(
+        root_uuid=resolved, mode=mode, extra_job_fields=extra_job_fields
+    )
     if not isinstance(legacy, dict) or not legacy.get("success"):
         error_kind = (
             str(legacy.get("error_kind") or "job_launch_failed")
@@ -32900,7 +32928,9 @@ def build_beacon_registry() -> OperationRegistry:
     async def _map_refresh(params: dict[str, Any]) -> dict[str, Any]:
         try:
             return await _beacon_map_refresh_impl(
-                params["node_handle"], params["mode"]
+                params["node_handle"],
+                params["mode"],
+                force=bool(params.get("force")),
             )
         except _BeaconOperationError as exc:
             return _beacon_error_result(registry, "map.refresh", exc)
@@ -33113,6 +33143,17 @@ def build_beacon_registry() -> OperationRegistry:
                 "properties": {
                     "node_handle": node_handle,
                     "mode": {"type": "string", "enum": ["file", "folder"]},
+                    "force": {
+                        "type": "boolean",
+                        "description": (
+                            "Explicit per-run override of the fail-closed delete-threshold guards. "
+                            "NEVER the default — omit it for a normal guarded refresh. Set true ONLY when "
+                            "the refresh refuses on a mass-deletion threshold (would-be count above the "
+                            "configured governance threshold) and you have deliberately confirmed that "
+                            "deletion. Does NOT bypass the root-validity guard: a missing/unmounted "
+                            "resolved root always refuses."
+                        ),
+                    },
                 },
                 "required": ["node_handle", "mode"],
                 "additionalProperties": False,
@@ -33123,6 +33164,7 @@ def build_beacon_registry() -> OperationRegistry:
                     "NEVER loop it, NEVER launch overlapping refreshes, and NEVER re-fire because the cache still looks stale; poll system.job.status or the widget, and cancel with system.job.cancel. A stale cache is not a failed refresh. Prefer one whole-repository refresh over many per-file jobs; non-overlapping repositories may run concurrently but rarely need to. "
                     "The governance contract is one active job per overlapping disk/Workflowy region, a 60-second cooldown with retry_after, account-wide write pacing, and an account write-block circuit breaker; admission refusals explain the conflict and recovery action. "
                     "map.refresh normally treats disk as authoritative and reconciles Workflowy from it. "
+                    "Refreshes are fail-closed: a missing/unmounted resolved root refuses before any write (force cannot bypass that guard), and a folder sweep or per-file reconcile planning deletions above the configured governance thresholds refuses with the would-be count unless THIS run passes force=true — an explicit per-run override, never the default. "
                     "Markdown parsing, snippet reads, and dry runs sanitize illegal C0 controls in memory only and never modify source bytes; persistent C0 repair is an explicit, logged atomic mutation the claimed job performs before authoritative parsing. "
                     "Unpersisted Workflowy-side edits under the mapped subtree are overwritten."
                 )

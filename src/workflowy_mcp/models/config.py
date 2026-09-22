@@ -209,6 +209,24 @@ class GovernanceConfiguration(BaseModel):
     carto_mutation_lease_retry_after_seconds: float = Field(
         1.0, alias="cartoMutationLeaseRetryAfterSeconds", ge=0, le=30
     )
+    # U5 fail-closed refresh guards: deletion-count thresholds armed on the
+    # Cartographer refresh paths.  A folder refresh whose missing-FILE sweep
+    # would delete more than carto_folder_file_delete_threshold nodes refuses
+    # before any write; a per-file reconcile planning more than
+    # carto_reconcile_delete_threshold delete-roots aborts through the
+    # reconcile engine's existing threshold machinery.  Both are overridable
+    # ONLY by an explicit per-run force (beacon.map.refresh force=True / the
+    # F12+1 popup override row) — never by configuration.  Conservative
+    # defaults: the folder sweep cap is 10 (the unmounted-root incident
+    # deleted 93 FILE nodes; ordinary temp-file churn is 1-3) and the
+    # reconcile cap is 100 delete-roots (legitimate single-file refactors
+    # stay green; the emptied-file case refuses).
+    carto_folder_file_delete_threshold: int = Field(
+        10, alias="cartoFolderFileDeleteThreshold", ge=0
+    )
+    carto_reconcile_delete_threshold: int = Field(
+        100, alias="cartoReconcileDeleteThreshold", ge=0
+    )
 
     model_config = {"extra": "forbid"}
 

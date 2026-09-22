@@ -3685,12 +3685,12 @@
 
   // @beacon[
   //   id=glimpse-path@dispatchF12RefreshAction,
-  //   role=function dispatchF12RefreshAction(state, cartoAsync),
+  //   role=function dispatchF12RefreshAction(state, cartoAsync, force),
   //   slice_labels=f9-f12-handlers,nexus--glimpse-extension,nexus-path-resolution-logic,f12-popup,
   //   kind=ast,
-  //   comment=Route extension-side F12 actions to file vs folder refresh requests based on classified Path:/Root: semantics,
+  //   comment=Route extension-side F12 actions to file vs folder refresh requests based on classified Path:/Root: semantics. U5: a confirmed force=true (only ever sent by the popup's two-step override row) rides in the WS payload so the daemon threads the explicit per-run fail-closed-guard override into the job JSON; absent = normal guarded run and old daemons ignore the key.,
   // ]
-  function dispatchF12RefreshAction(state, cartoAsync) {
+  function dispatchF12RefreshAction(state, cartoAsync, force) {
     if (!state || !state.uuid || !ws || ws.readyState !== WebSocket.OPEN) {
       return false;
     }
@@ -3702,10 +3702,18 @@
       node_note: state.note,
       carto_async: !!cartoAsync,
     };
+    if (force) {
+      // U5 fail-closed override: ONLY the popup's confirmed override row sets
+      // this. The key is omitted entirely for normal runs so older daemons
+      // (which do not know it) behave exactly as before.
+      payload.force = true;
+    }
     ws.send(JSON.stringify(payload));
 
     let message = 'Starting refresh...';
-    if (state.targetType === 'folder') {
+    if (force) {
+      message = 'Starting FORCED refresh (mass-deletion guards overridden for this run)...';
+    } else if (state.targetType === 'folder') {
       message = 'Starting async CARTO_REFRESH for folder subtree...';
     } else if (state.targetType === 'file') {
       message = 'Starting async CARTO_REFRESH for file node...';
@@ -4122,6 +4130,30 @@
     }
 
     const state = f12PopupState;
+
+    // U5 two-click confirm step (spec [ap:HFYAG2] §6 — inside the popup, not
+    // a new modal system): the fail-closed override row carries confirmFirst.
+    // The FIRST selection only arms the row in place — relabeled, popup stays
+    // open, nothing is sent over the socket. Only a second deliberate
+    // selection of the SAME row dispatches. ESC, choosing any other row, or
+    // reopening the popup discards the armed state (action objects are
+    // rebuilt fresh on every popup open, so the override is never sticky and
+    // never the default).
+    if (action.confirmFirst && !action._confirmArmed) {
+      action._confirmArmed = true;
+      if (action.confirmLabel) action.label = action.confirmLabel;
+      if (action.confirmDetail) action.detail = action.confirmDetail;
+      if (typeof state.rerender === 'function') {
+        try {
+          state.rerender();
+        } catch (e) {
+          // Keep the popup as-is on a re-render error; the row is armed
+          // regardless, so a second click still dispatches.
+        }
+      }
+      return true;
+    }
+
     hideF12ActionPopup();
 
     if (action.disabled) {
@@ -4259,6 +4291,28 @@
       actions: [],
     };
     state.actions = getF12ActionOptions(state);
+
+    // U5 fail-closed override row (spec [ap:HFYAG2] §6): ALWAYS present on
+    // refresh popups (folder/file/node targets), placed LAST, never the
+    // default or preselected row. Dispatches the ordinary F12+1 async
+    // refresh with force:true ONLY after the second confirming click (the
+    // confirmFirst step in executeF12PopupAction). '0' is its dedicated key:
+    // static rows use 1-5 and the async bulk verdicts use fixed '3'/'4', so
+    // '0' can never collide. Materialize-only popups get no override row —
+    // they dispatch no refresh action.
+    if (targetType === 'folder' || targetType === 'file' || targetType === 'node') {
+      state.actions.push({
+        key: '0',
+        label: '⚠ Refresh allowing mass deletion (override fail-closed guards)',
+        detail: 'Two-step confirm · only for a deliberately moved/emptied root',
+        disabled: false,
+        alwaysLast: true,
+        confirmFirst: true,
+        confirmLabel: '⚠ Press 0 AGAIN to confirm the forced refresh',
+        confirmDetail: 'Deletions beyond the configured thresholds will be allowed for THIS run only',
+        onSelect: () => dispatchF12RefreshAction(state, true, true),
+      });
+    }
     f12PopupState = state;
 
     // Full popup (re)render. Factored into a closure so the async bulk-F12+4
@@ -4316,13 +4370,20 @@
         row.style.cursor = action.disabled ? 'default' : 'pointer';
         row.style.opacity = action.disabled ? '0.55' : '1';
         row.style.background = action.disabled ? 'transparent' : 'rgba(255, 255, 255, 0.03)';
+        if (action.confirmFirst && action._confirmArmed) {
+          // Armed confirm state: an unmistakable red tint so the second click
+          // reads as a deliberate destructive-override confirmation.
+          row.style.background = 'rgba(255, 85, 85, 0.14)';
+        }
 
         if (!action.disabled) {
           row.addEventListener('mouseenter', () => {
             row.style.background = 'rgba(102, 179, 255, 0.12)';
           });
           row.addEventListener('mouseleave', () => {
-            row.style.background = 'rgba(255, 255, 255, 0.03)';
+            row.style.background = (action.confirmFirst && action._confirmArmed)
+              ? 'rgba(255, 85, 85, 0.14)'
+              : 'rgba(255, 255, 255, 0.03)';
           });
         }
 
@@ -4344,6 +4405,10 @@
         const label = document.createElement('div');
         label.textContent = action.label;
         label.style.fontSize = '12px';
+        if (action.confirmFirst && action._confirmArmed) {
+          label.style.color = '#ff8585';
+          label.style.fontWeight = '600';
+        }
 
         const detail = document.createElement('div');
         detail.textContent = action.detail;
@@ -4368,6 +4433,10 @@
       popup.appendChild(footer);
     };
 
+    // U5: expose the in-popup re-render so executeF12PopupAction's two-step
+    // confirm can relabel the armed override row without leaving the popup.
+    state.rerender = renderPopup;
+
     renderPopup();
 
     // Resolve the async bulk-F12+4 verdict and, when bulk-eligible, append a
@@ -4389,7 +4458,13 @@
     const hasKey = (k) => Array.isArray(state.actions) && state.actions.some((a) => a.key === k);
     const sortActionsByKey = () => {
       if (Array.isArray(state.actions)) {
-        state.actions.sort((a, b) => String(a.key).localeCompare(String(b.key)));
+        // U5: the override row (alwaysLast) stays LAST regardless of its '0'
+        // key; every other row sorts by key as before.
+        state.actions.sort((a, b) => {
+          if (a.alwaysLast && !b.alwaysLast) return 1;
+          if (!a.alwaysLast && b.alwaysLast) return -1;
+          return String(a.key).localeCompare(String(b.key));
+        });
       }
     };
     const maybeDismissPlaceholder = () => {
@@ -8325,7 +8400,7 @@
         return;
       }
 
-      if (/^[1-9]$/.test(event.key)) {
+      if (/^[0-9]$/.test(event.key)) {
         const handled = executeF12PopupAction(event.key);
         if (handled) {
           event.preventDefault();
@@ -8368,7 +8443,7 @@
           hideF12ActionPopup();
           return;
         }
-        if (/^[1-9]$/.test(event.key)) {
+        if (/^[0-9]$/.test(event.key)) {
           const handled = executeF12PopupAction(event.key);
           if (handled) {
             event.preventDefault();

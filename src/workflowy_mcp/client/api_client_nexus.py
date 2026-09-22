@@ -11,7 +11,12 @@ from datetime import datetime
 from pathlib import Path
 from dataclasses import dataclass
 
-from ..config import get_cartographer_file_refresh_dir, get_nexus_runs_base_dir, get_runtime_subdir
+from ..config import (
+    get_cartographer_file_refresh_dir,
+    get_nexus_runs_base_dir,
+    get_runtime_subdir,
+    get_server_config,
+)
 from ..models import (
     APIResponseError,
     NetworkError,
@@ -12901,6 +12906,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ refresh_file_node_beacons(self, file_node_id: str),
     #   slice_labels=ra-notes,ra-notes-cartographer,ra-reconcile,f9-f12-handlers,ra-logging,ra-carto-jobs,nexus--config,nexus-path-resolution-logic,core-v1-keep,
     #   kind=ast,
+    #   comment=Per-file F12+1 refresh implementation (both processes run THIS code). FAIL-CLOSED GUARDS (U5, spec [ap:HFYAG2]): (1) root-validity — raises NetworkError when the resolved source path does not exist, regardless of dry_run, including the unmounted case; a directory Path reroutes to refresh_folder_cartographer_sync which refuses on the same terms. (2b) delete threshold — its one live reconcile_tree call is armed with max_delete_threshold=governance.carto_reconcile_delete_threshold and the per-run force flag, so an emptied/truncated source file cannot delete the FILE node's whole symbol subtree without an explicit override. force is explicit per-run and never defaults True.,
     # ]
     async def refresh_file_node_beacons(
         self,
@@ -12912,6 +12918,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         diagnostic_parent_id: str | None = None,
         source_path_override: str | None = None,
         carto_claim_id: str | None = None,
+        force: bool = False,
     ) -> dict[str, Any]:
         """Incremental, beacon-aware per-file refresh (F12).
 
@@ -13214,6 +13221,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     cancel_callback=cancel_callback,
                     progress_callback=progress_callback,
                     carto_claim_id=carto_claim_id,
+                    force=force,
                 )
                 if isinstance(folder_result, dict):
                     folder_result.setdefault("routed_from", "refresh_file_node_beacons")
@@ -13789,6 +13797,26 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 #   slice_labels=ra-carto-jobs,ra-reconcile,f9-f12-handlers,
                 #   kind=span,
                 # ]
+                # U5 guard 2b (spec [ap:HFYAG2] §6): arm reconcile_tree's
+                # dormant delete threshold on this one live call site.  A
+                # truncated/accidentally-blanked source file would otherwise
+                # delete the FILE node's whole symbol subtree; the threshold
+                # aborts the reconcile before its DELETE phase unless this run
+                # carries an explicit per-run force.  Config read follows the
+                # established try/except-default idiom — a config failure
+                # falls back to the GovernanceConfiguration model defaults so
+                # the guard never fails open.
+                try:
+                    _reconcile_governance = get_server_config().governance
+                except Exception:  # noqa: BLE001
+                    from ..models.config import (
+                        GovernanceConfiguration as _GovernanceConfiguration,
+                    )
+
+                    _reconcile_governance = _GovernanceConfiguration()
+                _reconcile_delete_threshold = int(
+                    _reconcile_governance.carto_reconcile_delete_threshold
+                )
                 reconcile_result = await _reconcile_tree_for_f12(
                     source_json=source_json,
                     parent_uuid=str(file_node_id),
@@ -13800,6 +13828,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     export_nodes=export_wrapper,
                     import_policy="strict",
                     dry_run=dry_run,
+                    max_delete_threshold=_reconcile_delete_threshold,
+                    force=force,
                     skip_delete_bulk_export_wait=True,
                     log_weave_entry=log_weave_entry_fn,
                     log_to_file_msg=lambda m: _log_to_file_helper(m, "reconcile"),
@@ -14302,6 +14332,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ refresh_folder_cartographer_sync(self, folder_node_id: str),
     #   slice_labels=ra-notes,ra-notes-cartographer,f9-f12-handlers,ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,core-v1-keep,
     #   kind=ast,
+    #   comment=Folder-subtree F12+1 sync implementation (both processes run THIS code). FAIL-CLOSED GUARDS (U5, spec [ap:HFYAG2]): (1) root-validity — raises NetworkError before any write when no Root:/Path: resolved or the resolved root is missing/not a directory/unmounted; fires on dry_run too; there is NO force bypass for an invalid root. (2a) FILE-node delete threshold — after the FILE-scan collection loop and before the per-file refresh loop and the deletion sweep, a missing_count above governance.carto_folder_file_delete_threshold refuses with zero writes unless the run carries an explicit per-run force. The per-file refreshes inside the 2a loop pass force through to refresh_file_node_beacons. force is explicit per-run and never defaults True.,
     # ]
     async def refresh_folder_cartographer_sync(
         self,
@@ -14311,6 +14342,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         cancel_callback: Callable[[], bool] | None = None,
         progress_callback: Callable[[str, int, int], None] | None = None,
         carto_claim_id: str | None = None,
+        force: bool = False,
     ) -> dict[str, Any]:
         """Multi-file Cartographer sync for a FOLDER subtree.
 
@@ -14444,12 +14476,32 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             except Exception:
                 root_path = normalize_cartographer_path(root_path) or root_path
 
-        if root_path and not os.path.isdir(root_path):
-            log_event(
-                f'refresh_folder_cartographer_sync: root Path="{root_path}" is not a directory; ignoring disk sync',
-                "BEACON",
+        # U5 GUARD 1 — FAIL-CLOSED root validity (spec [ap:HFYAG2] §6).
+        # This block used to LOG the invalid root and then continue with
+        # root_path=None: every mapped FILE then failed path resolution and
+        # the 2b sweep deleted the whole subtree (the 93-node XY2N10 loss).
+        # Refuse before any write instead — before the FILE-scan collection
+        # loop, the per-file refresh loop, the sweep and the create phase.
+        # Fires on dry_run too, matching the file-level guard's idiom in
+        # refresh_file_node_beacons. There is NO force bypass: an invalid
+        # root has nothing to sync against, so forcing would only guarantee
+        # the mass deletion this guard exists to prevent.
+        if not root_path:
+            raise NetworkError(
+                "Cartographer folder refresh REFUSED (root-validity guard): no Root:/Path: "
+                f"header resolved to a root directory for folder_node_id={folder_node_id}. "
+                "Refusing to run the folder refresh: without a resolved root every mapped "
+                "FILE node would count as missing and be deleted. Fix the folder's "
+                "Root:/Path: header (typo, moved repo, unmounted drive) and retry."
             )
-            root_path = None
+        if not os.path.isdir(root_path):
+            raise NetworkError(
+                "Cartographer folder refresh REFUSED (root-validity guard): resolved root "
+                f'Path="{root_path}" does not exist, is not a directory, or is unmounted '
+                f"(folder_node_id={folder_node_id}). Refusing to run the folder refresh: "
+                "reconciling against a missing root would delete every mapped FILE node in "
+                "this subtree. Fix the root path (typo, moved repo, unmounted drive) and retry."
+            )
 
         # Segments mode migration:
         # If this folder sync is operating under a Root (repo_root_abs present),
@@ -14771,6 +14823,41 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # have a resolved absolute path. Store that absolute path so
             # .nexusignore path-pattern logic can be applied reliably.
             file_nodes_info.append((s_nid, source_path_abs, True))
+
+        # U5 GUARD 2a — FAIL-CLOSED FILE-node delete threshold (spec
+        # [ap:HFYAG2] §6).  The collection loop is complete: file_nodes_info
+        # and missing_paths are final.  Compute the sweep's would-be deletion
+        # count (the same count the 2b pass logs) and refuse BEFORE the 2a
+        # per-file refresh loop and the 2b deletion pass when it exceeds the
+        # configured threshold — zero Workflowy writes have occurred on the
+        # refusal path.  The per-node safe_delete_missing_file_node
+        # conservatism above is untouched; this guards the count of nodes
+        # that passed it.  force is explicit per-run, never defaulted;
+        # dry_run plans without refusing (the real run refuses).
+        missing_count = sum(1 for _nid, _p, _exists in file_nodes_info if not _exists)
+        if not dry_run and not force:
+            try:
+                _folder_governance = get_server_config().governance
+            except Exception:  # noqa: BLE001
+                from ..models.config import (
+                    GovernanceConfiguration as _GovernanceConfiguration,
+                )
+
+                _folder_governance = _GovernanceConfiguration()
+            _folder_delete_threshold = int(
+                _folder_governance.carto_folder_file_delete_threshold
+            )
+            if missing_count > _folder_delete_threshold:
+                raise NetworkError(
+                    "Cartographer folder refresh REFUSED (mass-deletion guard): the missing-FILE "
+                    f"sweep would delete {missing_count} FILE nodes, above the configured threshold "
+                    f"of {_folder_delete_threshold} (folder_node_id={folder_node_id}, "
+                    f'root_path="{root_path}"). Nothing was deleted and no Workflowy write occurred. '
+                    "This usually means the root's content moved or unmounted while the map stayed "
+                    "behind. If this mass deletion is genuinely deliberate, re-run with the explicit "
+                    "override: beacon.map.refresh(..., force=True) or the F12+1 popup's "
+                    "'⚠ Refresh allowing mass deletion' row."
+                )
 
         # Compute total number of existing FILE nodes for optional job progress reporting.
         total_existing_files = sum(1 for _nid, _path, _exists in file_nodes_info if _exists)
@@ -15345,6 +15432,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     dry_run=dry_run,
                     diagnostic_parent_id=str(folder_node_id),
                     carto_claim_id=carto_claim_id,
+                    force=force,
                 )
                 if isinstance(result, dict) and result.get("success"):
                     refreshed_count += 1
