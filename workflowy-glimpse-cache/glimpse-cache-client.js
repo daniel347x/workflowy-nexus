@@ -476,6 +476,16 @@
       handleSavedTabsDriveApply(p).catch((e) => {
         console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] saved_tabs_drive_apply failed:`, e);
       });
+    } else if (p.type === 'saved_tabs_drive_progress') {
+      // Saved Tabs (Tier-2) DRIVE progress (spec [ap:7S217K] §6/§9, unit T2B):
+      // the SW PUSHES per-entry transitions + the terminal summary for the
+      // drive THIS tab started. Paint into the open import dialog's console
+      // rows and through setSavedTabsStatus (the ONE status writer, P11) —
+      // extension-internal plumbing, never the server wire. Pushed, never
+      // polled (§9.9); this .catch is a last-resort breadcrumb.
+      try { handleSavedTabsDriveProgress(p); } catch (e) {
+        console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] saved_tabs_drive_progress failed:`, e);
+      }
     }
   });
   
@@ -9434,6 +9444,13 @@
   // slot: 'glimpse-saved-tabs-popup' / 'glimpse-saved-tabs-backdrop').
   let savedTabsStatusEl = null;
   let savedTabsPopupEscHandler = null;
+  // The Tier-2 DRIVE console session (unit T2B, spec [ap:7S217K] §9): set by
+  // openSavedTabsDriveConsole on an accepted saved_tabs_drive_request, painted
+  // by handleSavedTabsDriveProgress (the ONE progress branch), cleared at the
+  // summary/aborted frame. Holds the dialog row map (drive entry_index -> row
+  // record), the posted entries, and the cancel-once flag — the §9.9 permitted
+  // direct-state internals.
+  let savedTabsDriveConsoleSession = null;
   // Independent expand/collapse state for the anchor-views nested display (do
   // NOT reuse the slice-group sets).
   const anchorViewExpandedPaths = new Set();
@@ -11200,7 +11217,10 @@
     help.textContent = 'Paste the saved-tabs JSON (the array the Export button copied), load it '
       + 'From file\u2026, or pull the Latest from dock (the last-used Anchor Dock\u2019s newest '
       + '"' + SAVED_TABS_DOCK_RUN_PREFIX + '" runs \u2014 pick the dock via the widget\u2019s '
-      + 'Pick dock button). Then click an entry to apply it to THIS tab\u2019s modal. Applying '
+      + 'Pick dock button). Then click an entry to apply it to THIS tab\u2019s modal \u2014 or tick '
+      + 'entries and click Go to DRIVE them: one NEW tab per ticked entry (sequential), '
+      + 'each named by its saved alias, each modal loading its saved render \u2014 this tab '
+      + 'stays the progress console and Cancel stops at the next entry boundary. Applying '
       + 'renders the FULL document \u2014 any saved row-focus is deliberately dropped. The saved '
       + 'url is NOT applied (navigate manually if needed); slice entries are pre-validated '
       + 'against this browser\u2019s slice-group definitions.';
@@ -11275,6 +11295,102 @@
     body.style.borderRadius = '4px';
     body.style.display = 'none';
     pop.appendChild(body);
+
+    // ── Tier-2 DRIVE footer (unit T2B, spec [ap:7S217K] §9): the multi-select
+    // controls + Go + Cancel — the export popup's idiom (P12), hidden until
+    // entries are listed. The dialog BECOMES the drive console while a drive
+    // runs (per-entry state rows + Cancel); the single-entry row-click apply
+    // is untouched (§9.2-6a).
+    const driveFooter = document.createElement('div');
+    driveFooter.style.display = 'none';
+    driveFooter.style.alignItems = 'center';
+    driveFooter.style.gap = '10px';
+    driveFooter.style.marginTop = '8px';
+    driveFooter.style.flex = '0 0 auto';
+    pop.appendChild(driveFooter);
+    const driveAllBtn = mkBtn('Select All', 'Tick every valid entry (invalid rows can never be driven).');
+    const driveNoneBtn = mkBtn('Select None', 'Untick every entry.');
+    const driveSpacer = document.createElement('span');
+    driveSpacer.style.flex = '1 1 auto';
+    const driveCancelBtn = mkBtn('Cancel', 'Stop the drive at the NEXT entry boundary: the in-flight entry completes, the rest are reported skipped-cancelled. Posts saved_tabs_drive_cancel ONCE, then disables.');
+    const driveGoBtn = mkBtn('Go (0)', 'Drive the ticked entries: one NEW tab per entry, sequential, each named by its saved alias and loading its saved render — this tab stays the progress console. Duplicate non-empty aliases inside the selection refuse the drive.');
+    driveCancelBtn.style.display = 'none';
+    driveCancelBtn.disabled = true;
+    driveFooter.appendChild(driveAllBtn);
+    driveFooter.appendChild(driveNoneBtn);
+    driveFooter.appendChild(driveSpacer);
+    driveFooter.appendChild(driveCancelBtn);
+    driveFooter.appendChild(driveGoBtn);
+
+    // Per-listing drive state (§9.9 permitted internals): the selection Set
+    // (row indices), rebuilt by every List-entries run.
+    let driveListState = null;
+    const setDriveConsoleMode = (active, drivenSet) => {
+      ta.disabled = active;
+      [pasteBtn, fileBtn, recentBtn, listBtn].forEach((b) => { b.disabled = active; });
+      driveAllBtn.disabled = active;
+      driveNoneBtn.disabled = active;
+      driveGoBtn.style.display = active ? 'none' : '';
+      driveCancelBtn.style.display = active ? '' : 'none';
+      driveCancelBtn.disabled = !active;
+      driveCancelBtn.style.opacity = active ? '1' : '0.5';
+      const s = driveListState;
+      if (s) {
+        s.rowRecs.forEach((r, i) => {
+          r.cb.disabled = active ? true : !r.entry.valid;
+          r.el.style.pointerEvents = active ? 'none' : '';
+          r.stateEl.style.display = (active && drivenSet && drivenSet.has(i)) ? 'block' : 'none';
+        });
+      }
+    };
+    driveAllBtn.addEventListener('click', () => {
+      const s = driveListState;
+      if (!s) return;
+      s.rowRecs.forEach((r, i) => {
+        if (r.entry.valid) { s.driveSelected.add(i); r.cb.checked = true; }
+      });
+      s.refreshGoLabel();
+    });
+    driveNoneBtn.addEventListener('click', () => {
+      const s = driveListState;
+      if (!s) return;
+      s.rowRecs.forEach((r) => { r.cb.checked = false; });
+      s.driveSelected.clear();
+      s.refreshGoLabel();
+    });
+    driveGoBtn.addEventListener('click', async () => {
+      const s = driveListState;
+      if (!s) return;
+      // Go-time validation BEFORE any bridge traffic (§9.2-2): non-empty
+      // selection; duplicate non-empty aliases refuse the drive (D3).
+      const sel = Array.from(s.driveSelected).sort((a, b) => a - b);
+      if (!sel.length) {
+        dialogStatus('Tick at least one entry to drive, then Go — or click an entry to apply just that one.');
+        return;
+      }
+      const verdict = savedTabsDriveValidateSelection(s.entries, sel);
+      if (!verdict.ok) {
+        dialogStatus('\u26A0 ' + verdict.error, false);
+        return;
+      }
+      await openSavedTabsDriveConsole({
+        entries: s.entries,
+        rowRecs: s.rowRecs,
+        pop,
+        cancelBtn: driveCancelBtn,
+        dialogStatus,
+        setDriveConsoleMode,
+      }, sel);
+    });
+    driveCancelBtn.addEventListener('click', () => {
+      const s = savedTabsDriveConsoleSession;
+      if (!s || s.cancelPosted) return;
+      s.cancelPosted = true;
+      cancelSavedTabsDrive(s.drive_id);
+      driveCancelBtn.disabled = true;
+      driveCancelBtn.style.opacity = '0.5';
+      dialogStatus('Cancel requested — the in-flight entry completes; the rest are reported skipped-cancelled.');
+    });
 
     pasteBtn.addEventListener('click', () => {
       if (navigator.clipboard && navigator.clipboard.readText) {
@@ -11385,6 +11501,7 @@
       } catch (e) {
         body.style.display = 'none';
         body.textContent = '';
+        driveFooter.style.display = 'none';
         dialogStatus('Import parse failed: '
           + ((e && e.message) ? e.message : 'invalid JSON') + '. Nothing was applied.', false);
         return;
@@ -11392,6 +11509,7 @@
       const entries = parsed.entries;
       body.textContent = '';
       if (!entries.length) {
+        driveFooter.style.display = 'none';
         body.style.display = 'block';
         const empty = document.createElement('div');
         empty.textContent = 'Parsed 0 entries — nothing to apply.';
@@ -11402,10 +11520,44 @@
         dialogStatus('Parsed 0 entries.', false);
         return;
       }
-      entries.forEach((entry) => {
+      // Tier-2 (unit T2B): per-listing selection state — keyed by ROW INDEX
+      // (§9.1); a fresh listing resets it. The export popup's idiom (P12).
+      const driveSelected = new Set();
+      const rowRecs = [];
+      const refreshGoLabel = () => {
+        driveGoBtn.textContent = 'Go (' + driveSelected.size + ')';
+        driveGoBtn.style.opacity = driveSelected.size ? '1' : '0.5';
+      };
+      driveListState = { entries, rowRecs, driveSelected, refreshGoLabel };
+      entries.forEach((entry, entryIndex) => {
         const el = document.createElement('div');
-        el.style.padding = '4px 2px';
+        el.setAttribute('data-entry-index', String(entryIndex));
+        el.style.display = 'flex';
+        el.style.alignItems = 'flex-start';
+        el.style.gap = '6px';
+        el.style.padding = '3px 2px';
         el.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
+        // The drive checkbox: UNCHECKED by default (a drive is opt-in — U8);
+        // an invalid entry can never be driven (disabled — the export-popup
+        // idiom). Ticking NEVER applies — the row's text click still does
+        // (§9.2-6a); the checkbox's own click must not bubble into it.
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.style.marginTop = '2px';
+        cb.disabled = !entry.valid;
+        cb.checked = false;
+        cb.title = entry.valid
+          ? 'Tick to include this entry in a drive (Go opens one NEW tab per ticked entry).'
+          : 'This entry has no spec object - it cannot be applied or driven.';
+        cb.addEventListener('click', (ev) => { ev.stopPropagation(); });
+        cb.addEventListener('change', () => {
+          if (cb.checked) driveSelected.add(entryIndex);
+          else driveSelected.delete(entryIndex);
+          refreshGoLabel();
+        });
+        const textCol = document.createElement('div');
+        textCol.style.flex = '1 1 auto';
+        textCol.style.minWidth = '0';
         const labelLine = document.createElement('div');
         labelLine.textContent = (entry.valid ? '\u25B8 ' : '\u2715 ') + savedTabsEntryLabel(entry);
         labelLine.style.fontSize = '12px';
@@ -11423,8 +11575,18 @@
         detailLine.style.whiteSpace = 'nowrap';
         detailLine.style.overflow = 'hidden';
         detailLine.style.textOverflow = 'ellipsis';
-        el.appendChild(labelLine);
-        el.appendChild(detailLine);
+        // The drive-state line: hidden until this dialog becomes the console.
+        const stateEl = document.createElement('div');
+        stateEl.style.fontSize = '10px';
+        stateEl.style.display = 'none';
+        stateEl.style.whiteSpace = 'nowrap';
+        stateEl.style.overflow = 'hidden';
+        stateEl.style.textOverflow = 'ellipsis';
+        textCol.appendChild(labelLine);
+        textCol.appendChild(detailLine);
+        textCol.appendChild(stateEl);
+        el.appendChild(cb);
+        el.appendChild(textCol);
         if (entry.valid) {
           el.style.cursor = 'pointer';
           el.title = 'Click to apply this saved tab to THIS tab\u2019s modal (full document; saved focus dropped).';
@@ -11451,11 +11613,14 @@
           el.style.opacity = '0.62';
         }
         body.appendChild(el);
+        rowRecs.push({ el, cb, textCol, stateEl, entry, label: savedTabsEntryLabel(entry) });
       });
       body.style.display = 'block';
+      driveFooter.style.display = 'flex';
+      refreshGoLabel();
       const validCount = entries.filter((e) => e.valid).length;
       dialogStatus('Parsed ' + entries.length + ' entr' + (entries.length === 1 ? 'y' : 'ies')
-        + ' (' + validCount + ' applicable) — click one to apply it to THIS tab.', true);
+        + ' (' + validCount + ' applicable) — click one to apply it to THIS tab, or tick several and Go (N) to drive them into NEW tabs.', true);
     });
 
     document.body.appendChild(backdrop);
@@ -11474,6 +11639,248 @@
       dialogStatus('Loaded from ' + (dlgOpts.prefillSource || 'file')
         + (dlgOpts.autoList ? ' \u2014 listing entries\u2026' : '.'));
       if (dlgOpts.autoList) listBtn.click();
+    }
+  }
+
+  // ── Saved Tabs TIER-2 DRIVE UI (unit T2B, spec [ap:7S217K] §6/§9) ──
+  // The ORIGIN-tab half of the multi-tab drive: the import-dialog multi-select
+  // + Go, the saved_tabs_drive_request sender, the ONE progress branch's
+  // painter, and the cancel sender. The SW drives (T2A); this UI only posts
+  // bridge kinds and paints what the SW pushes — progress is PUSHED, never
+  // polled (§9.9); the Saved-Tabs status line is written ONLY through
+  // setSavedTabsStatus (the ONE writer, P11); the drive never applies here —
+  // the NEW tab's receiver applies through the ONE shared funnel (§6).
+
+  // Go-time validation (§9.2-2, D3) — PURE: a non-empty selection is required;
+  // duplicate NON-EMPTY aliases inside the selection refuse the drive, each
+  // offender named (two new tabs sharing one broker alias would make
+  // target_tab routing first-match-ambiguous — §12 item 5). Empty aliases are
+  // exempt: unnamed entries stay unnamed (D3).
+  function savedTabsDriveValidateSelection(entries, selectedIndices) {
+    const sel = Array.isArray(selectedIndices) ? selectedIndices : [];
+    if (!sel.length) {
+      return { ok: false, error: 'Tick at least one entry to drive.' };
+    }
+    const seen = new Set();
+    const dups = [];
+    sel.forEach((i) => {
+      const e = (entries && entries[i] && typeof entries[i] === 'object') ? entries[i] : {};
+      const alias = (typeof e.alias === 'string') ? e.alias.trim() : '';
+      if (!alias) return;
+      if (seen.has(alias)) {
+        if (dups.indexOf(alias) < 0) dups.push(alias);
+      } else {
+        seen.add(alias);
+      }
+    });
+    if (dups.length) {
+      return {
+        ok: false,
+        error: 'Duplicate alias' + (dups.length === 1 ? '' : 'es') + ' in the selection: '
+          + dups.join(', ') + ' \u2014 two new tabs would share one broker alias '
+          + '(first-match routing becomes ambiguous). Deselect entries until no '
+          + 'duplicates remain, then Go again.',
+      };
+    }
+    return { ok: true };
+  }
+
+  // Ask the SW to START a drive (kind 'saved_tabs_drive_request' —
+  // extension-INTERNAL; never touches the broker WebSocket, A2). Promise
+  // wrapper over the requestSavedTabsCollection bridge idiom (P10):
+  // postMessage with a correlationId + a transient sw-to-page listener + a
+  // widget-side timeout. The SW answers IMMEDIATELY — an acceptance ack only
+  // (§6; outcomes arrive as saved_tabs_drive_progress); resolves the bridge
+  // response payload { ok, drive_id?, error? } — never throws.
+  function requestSavedTabsDrive(entries, driveId) {
+    return new Promise((resolve) => {
+      const corr = 'svtabsdrv-' + Date.now().toString(36) + '-'
+        + Math.random().toString(36).slice(2, 8);
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { window.removeEventListener('message', onResp); } catch (e) { /* ignore */ }
+        resolve({ ok: false, error: 'no response from the extension (timed out)' });
+      }, 12000);  // the SW's ack is IMMEDIATE; this outlasts any SW wake
+      function onResp(ev) {
+        if (ev.source !== window) return;
+        const m = ev.data;
+        if (!m || m[BRIDGE_SENTINEL] !== true || m.direction !== 'sw-to-page') return;
+        if (m.correlationId !== corr) return;
+        const p = m.payload || {};
+        if (p.type !== 'bridge_response') return;
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try { window.removeEventListener('message', onResp); } catch (e) { /* ignore */ }
+        resolve(p);
+      }
+      try {
+        window.addEventListener('message', onResp);
+        window.postMessage({
+          [BRIDGE_SENTINEL]: true,
+          direction: 'page-to-sw',
+          kind: 'saved_tabs_drive_request',
+          correlationId: corr,
+          payload: { drive_id: driveId, entries },
+        }, '*');
+      } catch (e) {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          try { window.removeEventListener('message', onResp); } catch (e2) { /* ignore */ }
+          resolve({ ok: false, error: String(e) });
+        }
+      }
+    });
+  }
+
+  // Cancel at the next entry boundary (D6): fire-and-forget — no response is
+  // defined (§6); the drive's own summary reports the cancellation. The
+  // cancel-once flag lives on the console session (§9.9).
+  function cancelSavedTabsDrive(driveId) {
+    try {
+      window.postMessage({
+        [BRIDGE_SENTINEL]: true,
+        direction: 'page-to-sw',
+        kind: 'saved_tabs_drive_cancel',
+        payload: { drive_id: driveId },
+      }, '*');
+    } catch (e) { /* best effort — the SW's state is the ground truth */ }
+  }
+
+  // @beacon[
+  //   id=saved-tabs@drive-console,
+  //   role=async function openSavedTabsDriveConsole(ctx, selectedIndices),
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   kind=ast,
+  //   comment=Saved-Tabs Tier-2 DRIVE console opener (page world of the ORIGIN tab, spec [ap:7S217K] §6/§9, unit T2B): build the drive entries in LIST order with each spec BY OBJECT IDENTITY from the parsed payload (A1/G4 — never cloned, re-keyed or mutated), mint the drive_id, turn the import dialog into the drive console, and post saved_tabs_drive_request through the requestSavedTabsCollection bridge idiom (P10); a refused ack ({ok:false} — one drive already active, G10) paints LOUDLY in the dialog + the ONE status writer and REVERTS to the selection list; an acceptance registers the module console session (the dialog row map keyed by drive entry_index + the cancel-once flag — §9.9 permitted internals) that handleSavedTabsDriveProgress paints into,
+  // ]
+  async function openSavedTabsDriveConsole(ctx, selectedIndices) {
+    const sel = (Array.isArray(selectedIndices) ? selectedIndices.slice() : [])
+      .sort((a, b) => a - b);
+    const driveEntries = sel.map((i) => {
+      const e = (ctx.entries && ctx.entries[i] && typeof ctx.entries[i] === 'object')
+        ? ctx.entries[i] : {};
+      return {
+        alias: (typeof e.alias === 'string') ? e.alias : '',
+        title: (typeof e.title === 'string') ? e.title : '',
+        url: (typeof e.url === 'string') ? e.url : '',
+        spec: e.spec,   // BY OBJECT IDENTITY (A1/G4) — the drive never reads it
+      };
+    });
+    const driveId = 'std-' + Date.now().toString(36) + '-'
+      + Math.random().toString(36).slice(2, 8);
+    // §9.2-2: the dialog becomes the drive console, then the request is posted.
+    ctx.setDriveConsoleMode(true, new Set(sel));
+    ctx.dialogStatus('Requesting the drive\u2026');
+    const ack = await requestSavedTabsDrive(driveEntries, driveId);
+    if (!ack || ack.ok !== true) {
+      const err = (ack && ack.error) ? String(ack.error) : 'no response from the extension';
+      // §9.2-5: a refused drive request paints LOUDLY — and the console
+      // reverts to the selection list so the selection can be re-posted.
+      ctx.dialogStatus('\u26A0 Saved-tabs drive refused: ' + err, false);
+      setSavedTabsStatus('\u26A0 Saved-tabs drive refused: ' + err, false);
+      ctx.setDriveConsoleMode(false, null);
+      return false;
+    }
+    // Acceptance: register the console session the progress branch paints
+    // into. The SW acks BEFORE the drive starts (the acceptance ack is
+    // synchronous), so no progress frame can arrive first; the drive
+    // entry_index keys the row map (§6).
+    const rows = new Map();
+    sel.forEach((listIdx, driveIdx) => { rows.set(driveIdx, ctx.rowRecs[listIdx]); });
+    savedTabsDriveConsoleSession = {
+      drive_id: (typeof ack.drive_id === 'string' && ack.drive_id) ? ack.drive_id : driveId,
+      pop: ctx.pop,
+      rows,
+      entries: driveEntries,
+      total: driveEntries.length,
+      cancelPosted: false,
+      cancelBtn: ctx.cancelBtn,
+      dialogStatus: ctx.dialogStatus,
+    };
+    ctx.dialogStatus('Drive accepted \u2014 running sequentially, one new tab per entry. '
+      + 'Cancel stops at the next entry boundary.', true);
+    setSavedTabsStatus('\u23F3 Saved-tabs drive started \u00B7 0/' + driveEntries.length
+      + ' \u2014 progress paints here and in the dialog.', true);
+    return true;
+  }
+
+  // The ONE progress branch's painter (§9.2-3/4/5): per-entry frames update
+  // the matching dialog row's state line AND ride through setSavedTabsStatus
+  // (the ONE writer); the summary paints counts + named failures and REMAINS
+  // on the status line after the dialog closes. Frames are gated on the
+  // session's drive_id — a stale or foreign drive never paints.
+  function handleSavedTabsDriveProgress(p) {
+    const s = savedTabsDriveConsoleSession;
+    if (!s || !p || p.drive_id !== s.drive_id) return;
+    const total = (typeof p.total === 'number') ? p.total : s.total;
+    if (p.kind === 'entry') {
+      const idx = p.entry_index;
+      const state = String(p.state || '');
+      const name = (typeof p.name === 'string' && p.name) ? p.name : ('entry ' + (idx + 1));
+      const glyph = (state === 'settled') ? '\u2713'
+        : (state === 'failed') ? '\u26A0'
+        : (state === 'skipped-cancelled') ? '\u2298' : '\u25B8';
+      const color = (state === 'settled') ? '#7ec87e'
+        : (state === 'failed') ? '#e08a8a'
+        : (state === 'skipped-cancelled') ? '#e0a060' : '#9ecbff';
+      const row = (s.rows && typeof s.rows.get === 'function') ? s.rows.get(idx) : null;
+      // Dialog rows live inside the dialog (§9.2-6c); once the dialog closes,
+      // the status line alone carries the drive (§9.2-3).
+      if (row && row.stateEl && s.pop && s.pop.isConnected) {
+        row.stateEl.textContent = glyph + ' ' + state
+          + ((state === 'failed' && p.detail) ? (' \u2014 ' + p.detail) : '');
+        row.stateEl.style.color = color;
+        row.stateEl.style.display = 'block';
+      }
+      const n = (typeof idx === 'number') ? (idx + 1) : '?';
+      if (state === 'failed') {
+        setSavedTabsStatus('\u26A0 Saved-tabs drive \u00B7 ' + n + '/' + total
+          + ' FAILED: ' + name + ' \u2014 ' + (p.detail || 'failed'), false);
+      } else if (state === 'settled') {
+        setSavedTabsStatus('\u2713 Saved-tabs drive \u00B7 ' + n + '/' + total
+          + ' settled: ' + name, true);
+      } else if (state === 'skipped-cancelled') {
+        setSavedTabsStatus('\u2298 Saved-tabs drive \u00B7 ' + n + '/' + total
+          + ' skipped-cancelled: ' + name, true);
+      } else {
+        setSavedTabsStatus('\u23F3 Saved-tabs drive \u00B7 ' + n + '/' + total
+          + ' \u2014 ' + state + ': ' + name, true);
+      }
+      return;
+    }
+    if (p.kind === 'summary') {
+      const applied = (typeof p.applied === 'number') ? p.applied : 0;
+      const failedList = Array.isArray(p.failed) ? p.failed : [];
+      const skipped = (typeof p.skipped === 'number') ? p.skipped : 0;
+      let msg = '\u2713 Saved-tabs drive complete \u2014 ' + applied + ' applied';
+      if (failedList.length) {
+        msg += ' \u00B7 \u26A0 ' + failedList.length + ' failed: '
+          + failedList.map((f) => {
+            const frec = (f && typeof f === 'object') ? f : {};
+            return (frec.name || '?') + ' (' + (frec.phase || '?')
+              + (frec.reason ? (' \u2014 ' + frec.reason) : '') + ')';
+          }).join('; ');
+      }
+      if (skipped) msg += ' \u00B7 ' + skipped + ' skipped-cancelled';
+      const okFinal = failedList.length === 0;
+      // The summary REMAINS on the status line after the dialog closes (§9.2-3).
+      setSavedTabsStatus(msg, okFinal);
+      if (typeof s.dialogStatus === 'function') s.dialogStatus(msg, okFinal);
+      if (s.cancelBtn) { s.cancelBtn.disabled = true; s.cancelBtn.style.opacity = '0.5'; }
+      savedTabsDriveConsoleSession = null;   // G8: nothing left to paint into
+      return;
+    }
+    if (p.kind === 'aborted') {
+      const msg = '\u26A0 Saved-tabs drive ABORTED \u2014 '
+        + (p.detail || 'the drive was interrupted; re-run the remaining entries');
+      setSavedTabsStatus(msg, false);
+      if (typeof s.dialogStatus === 'function') s.dialogStatus(msg, false);
+      if (s.cancelBtn) { s.cancelBtn.disabled = true; s.cancelBtn.style.opacity = '0.5'; }
+      savedTabsDriveConsoleSession = null;
     }
   }
 

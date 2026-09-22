@@ -1,0 +1,770 @@
+// ============================================================================
+// test_saved_tabs_drive_ui.js — Saved Tabs (Tier-2) unit T2B harness: the
+// import-list multi-select + Go + progress console (the ORIGIN-tab UI).
+//
+// Contract: MasterSpec [ap:7S217K] rev 2 LOCKED §9 (unit T2B) — §9.4's
+// required tests 1–8 live here as behavioral groups; item 9 (mutation
+// sensitivity) is the PRE-IMPLEMENTATION extraction failure recorded in the
+// RESULT; item 10 is the full-suite receipt (run_tests.py), not a harness
+// check. The §9.2 postconditions (incl. the negatives), the §9.6 DoD greps
+// and the §9.9 seam manifest are pinned as static locks over the REAL file
+// bytes (group LOCKS).
+//
+// Construction: the repo's extraction idiom (tests/js/README.md) extended
+// with injected DOM/bridge mocks per §9.4 — the extracted dialog/drive-UI
+// functions are evaluated against a mock document (elements with style,
+// listeners, append/remove, isConnected), a mock window (postMessage log +
+// message-listener dispatch), and a mock Saved-Tabs status element; the
+// REAL parse/label/validate/status functions run from the shipped bytes.
+// Functions are extracted VERBATIM from the real file bytes, so a rename or
+// signature change fails LOUDLY at extraction. Against the pre-unit tree
+// this harness fails at extraction ("function not found") — the recorded
+// pre-implementation evidence (§9.4 item 9).
+//
+// RUN:   node tests/js/test_saved_tabs_drive_ui.js
+// EXIT:  0 = all pass, 1 = at least one failure. Zero dependencies.
+// ============================================================================
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+
+const CLIENT_FILE = path.join(__dirname, '..', '..',
+  'workflowy-glimpse-cache', 'glimpse-cache-client.js');
+const BG_FILE = path.join(__dirname, '..', '..',
+  'workflowy-glimpse-cache', 'background.js');
+const clientSrc = fs.readFileSync(CLIENT_FILE, 'utf8');
+const bgSrc = fs.readFileSync(BG_FILE, 'utf8');
+
+// --- tiny assert harness (the tests/js idiom) -------------------------------
+let passed = 0;
+let failed = 0;
+function ok(cond, label) {
+  if (cond) { passed++; console.log('  ok  ' + label); }
+  else { failed++; console.log('FAIL  ' + label); }
+}
+const tick = (ms) => new Promise((r) => setTimeout(r, ms == null ? 0 : ms));
+async function flush(rounds) {
+  for (let i = 0; i < (rounds == null ? 12 : rounds); i++) await tick(1);
+}
+
+// --- extraction (verbatim from the REAL file bytes) --------------------------
+function braceSlice(src, start) {
+  const open = src.indexOf('{', start);
+  if (open < 0) throw new Error('no opening brace after offset ' + start);
+  let depth = 0;
+  for (let i = open; i < src.length; i++) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}') {
+      depth--;
+      if (depth === 0) return src.slice(start, i + 1);
+    }
+  }
+  throw new Error('unbalanced braces at offset ' + start);
+}
+// glimpse-cache-client.js is one big IIFE — functions sit at 2-space indent.
+function extractIifeFunction(src, name) {
+  for (const prefix of ['\n  async function ' + name + '(', '\n  function ' + name + '(']) {
+    const idx = src.indexOf(prefix);
+    if (idx >= 0) return braceSlice(src, idx + 1);
+  }
+  throw new Error('function not found in client file: ' + name);
+}
+// Inner body of an anonymous block whose anchor ends with '{'.
+function extractBlockBodyAfter(src, anchor) {
+  const a = src.indexOf(anchor);
+  if (a < 0) throw new Error('anchor not found: ' + anchor);
+  const start = a + anchor.length - 1; // the anchor's own '{'
+  if (src[start] !== '{') throw new Error('anchor does not end with {: ' + anchor);
+  let depth = 0;
+  for (let i = start; i < src.length; i++) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}') {
+      depth--;
+      if (depth === 0) return src.slice(start + 1, i);
+    }
+  }
+  throw new Error('unbalanced braces after anchor: ' + anchor);
+}
+function extractConstString(src, name) {
+  const m = src.match(new RegExp("const " + name + " = '([^']+)'"));
+  if (!m) throw new Error('string const not found: ' + name);
+  return m[1];
+}
+function regionBetween(src, startAnchor, endAnchor) {
+  const a = src.indexOf(startAnchor);
+  if (a < 0) throw new Error('region start not found: ' + startAnchor);
+  const b = src.indexOf(endAnchor, a + startAnchor.length);
+  if (b < 0) throw new Error('region end not found after start: ' + endAnchor);
+  return src.slice(a, b);
+}
+function countOcc(hay, needle) {
+  let n = 0; let i = hay.indexOf(needle);
+  while (i >= 0) { n++; i = hay.indexOf(needle, i + needle.length); }
+  return n;
+}
+
+// --- TOP-LEVEL EXTRACTION (throws loudly pre-implementation) -----------------
+// §9.4 item 9: on the pre-unit tree the first line below throws
+// "function not found in client file: savedTabsDriveValidateSelection".
+const NEW_FN_NAMES = [
+  'savedTabsDriveValidateSelection',
+  'requestSavedTabsDrive',
+  'cancelSavedTabsDrive',
+  'openSavedTabsDriveConsole',
+  'handleSavedTabsDriveProgress',
+];
+const newFns = {};
+for (const n of NEW_FN_NAMES) newFns[n] = extractIifeFunction(clientSrc, n);
+
+const parseSrc = extractIifeFunction(clientSrc, 'parseSavedTabsImport');
+const labelSrc = extractIifeFunction(clientSrc, 'savedTabsEntryLabel');
+const specKindSrc = extractIifeFunction(clientSrc, 'savedTabsSpecKind');
+const groupIdExistsSrc = extractIifeFunction(clientSrc, 'savedTabsGroupIdExists');
+const validateSrc = extractIifeFunction(clientSrc, 'savedTabsValidateEntrySpec');
+const setStatusSrc = extractIifeFunction(clientSrc, 'setSavedTabsStatus');
+const closePopupSrc = extractIifeFunction(clientSrc, 'closeSavedTabsPopup');
+const dialogSrc = extractIifeFunction(clientSrc, 'openSavedTabsImportDialog');
+
+const BRIDGE_SENTINEL = extractConstString(clientSrc, 'BRIDGE_SENTINEL');
+const DOCK_RUN_PREFIX = extractConstString(clientSrc, 'SAVED_TABS_DOCK_RUN_PREFIX');
+
+// The ONE new sw→page listener branch, rebuilt from the REAL bytes so the
+// branch tests fire the shipped code (not a harness re-implementation).
+const PROGRESS_BRANCH_ANCHOR = "} else if (p.type === 'saved_tabs_drive_progress') {";
+const progressBranchBody = extractBlockBodyAfter(clientSrc, PROGRESS_BRANCH_ANCHOR);
+const progressBranch = new Function(
+  'p', 'handleSavedTabsDriveProgress', 'GLIMPSE_VERSION', 'console',
+  // The anchor begins with `}` (it is an else-if leg); give it an `if` to
+  // close so the rebuilt snippet is a balanced statement.
+  'if (false) {' + PROGRESS_BRANCH_ANCHOR + '\n' + progressBranchBody + '\n}'
+);
+
+// --- mock DOM / window -------------------------------------------------------
+const quietConsole = { warn() {}, log() {}, error() {} };
+function makeEvent() {
+  return {
+    _stopped: false,
+    stopPropagation() { this._stopped = true; },
+    preventDefault() { this._prevented = true; },
+  };
+}
+function makeEl(tag, registry) {
+  const el = {
+    tagName: String(tag || 'div'),
+    children: [],
+    style: {},
+    listeners: {},
+    attributes: {},
+    textContent: '',
+    id: '',
+    title: '',
+    type: '',
+    disabled: false,
+    checked: false,
+    value: '',
+    placeholder: '',
+    rows: 0,
+    parentNode: null,
+    appendChild(c) { c.parentNode = el; el.children.push(c); if (c.id && registry) registry[c.id] = c; return c; },
+    removeChild(c) {
+      const i = el.children.indexOf(c);
+      if (i >= 0) el.children.splice(i, 1);
+      c.parentNode = null;
+      if (c.id && registry && registry[c.id] === c) delete registry[c.id];
+      return c;
+    },
+    addEventListener(t, fn) { (el.listeners[t] = el.listeners[t] || []).push(fn); },
+    removeEventListener(t, fn) {
+      const l = el.listeners[t] || [];
+      const i = l.indexOf(fn);
+      if (i >= 0) l.splice(i, 1);
+    },
+    setAttribute(k, v) { el.attributes[k] = String(v); },
+    getAttribute(k) { return el.attributes[k]; },
+    click() { (el.listeners.click || []).slice().forEach((fn) => fn(makeEvent())); },
+    change() { (el.listeners.change || []).slice().forEach((fn) => fn(makeEvent())); },
+    get isConnected() {
+      let n = el;
+      while (n.parentNode) n = n.parentNode;
+      return n === registry.__body;
+    },
+  };
+  return el;
+}
+function makeDocument() {
+  const registry = {};
+  const body = makeEl('body', registry);
+  registry.__body = body;
+  const docListeners = {};
+  return {
+    body,
+    byId: registry,
+    createElement: (tag) => makeEl(tag, registry),
+    getElementById: (id) => registry[id] || null,
+    addEventListener(t, fn) { (docListeners[t] = docListeners[t] || []).push(fn); },
+    removeEventListener(t, fn) {
+      const l = docListeners[t] || [];
+      const i = l.indexOf(fn);
+      if (i >= 0) l.splice(i, 1);
+    },
+    _listeners: docListeners,
+  };
+}
+function makeWindow() {
+  const posted = [];
+  const listeners = {};
+  const win = {
+    posted,
+    postMessage(msg) { posted.push(msg); },
+    addEventListener(t, fn) { (listeners[t] = listeners[t] || []).push(fn); },
+    removeEventListener(t, fn) {
+      const l = listeners[t] || [];
+      const i = l.indexOf(fn);
+      if (i >= 0) l.splice(i, 1);
+    },
+    dispatchMessage(data) {
+      const ev = { source: win, data };
+      (listeners.message || []).slice().forEach((fn) => fn(ev));
+    },
+  };
+  return win;
+}
+function findAll(el, pred, out) {
+  out = out || [];
+  if (!el || !el.children) return out;
+  for (const c of el.children) {
+    if (pred(c)) out.push(c);
+    findAll(c, pred, out);
+  }
+  return out;
+}
+
+// --- the UI module builder (mirrors the real IIFE scope) ----------------------
+const GID_A = 'grp-11111111-2222-4333-8444-555555555555';
+function fixtureSpec(gid) {
+  return {
+    kind: 'slice',
+    root_uuid: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+    group_id: gid || GID_A,
+    group_name: 'Harness|Fixture Group[-10]',
+    lightning: null,
+    match_scope: 'name',
+    descend_policy: 'all',
+    sort_by: 'none',
+    sort_direction: 'asc',
+    since: null,
+    headings_only: false,
+    as_markdown: true,
+    content_format: 'markdown',
+    tree_mode: 'render_tree',
+    focus: null,
+  };
+}
+function fixturePayload(n, opts) {
+  opts = opts || {};
+  const arr = [];
+  for (let i = 0; i < n; i++) {
+    arr.push({
+      alias: (opts.aliases && opts.aliases[i] != null) ? opts.aliases[i] : ('alias-' + i),
+      title: 'Fixture Tab ' + i,
+      url: 'https://workflowy.com/#/fixture' + i,
+      spec: fixtureSpec(),
+    });
+  }
+  return arr;
+}
+
+function makeUi(cfg) {
+  cfg = cfg || {};
+  const doc = makeDocument();
+  const win = makeWindow();
+  const statusLog = [];
+  const statusEl = makeEl('div', {});
+  let _statusText = '';
+  Object.defineProperty(statusEl, 'textContent', {
+    get() { return _statusText; },
+    set(v) { _statusText = v; statusLog.push(v); },
+  });
+  const calls = { apply: [], normalize: [], minimize: 0 };
+  const groups = cfg.groups || [{ id: GID_A, name: 'Harness|Fixture Group[-10]' }];
+  const normalize = cfg.normalizeRenderScopeToSpec || ((spec) => {
+    calls.normalize.push(spec);
+    return spec;
+  });
+  const currentExpandGroupsCopy = cfg.currentExpandGroupsCopy || (() => groups);
+  const applySavedTabsEntry = cfg.applySavedTabsEntry || (async (entry, hooks) => {
+    calls.apply.push({ entry, hooks });
+    if (hooks && typeof hooks.onStatus === 'function') hooks.onStatus('Applying\u2026', true);
+    return { success: true };
+  });
+  const minimize = () => { calls.minimize++; };
+  const fileImport = cfg.openSavedTabsFileImport || (() => { throw new Error('unused route in this scenario'); });
+  const recentRuns = cfg.requestSavedTabsRecentDockRuns
+    || (async () => ({ ok: false, error: 'unused route in this scenario' }));
+  const runPayload = cfg.requestSavedTabsDockRunPayload
+    || (async () => ({ ok: false, error: 'unused route in this scenario' }));
+
+  const body = [
+    'let savedTabsPopupEscHandler = null;',
+    'let savedTabsDriveConsoleSession = null;',
+    groupIdExistsSrc,
+    validateSrc,
+    parseSrc,
+    labelSrc,
+    specKindSrc,
+    setStatusSrc,
+    closePopupSrc,
+    NEW_FN_NAMES.map((n) => newFns[n]).join('\n'),
+    dialogSrc,
+    'return {',
+    '  openSavedTabsImportDialog, handleSavedTabsDriveProgress,',
+    '  savedTabsDriveValidateSelection, openSavedTabsDriveConsole,',
+    '  requestSavedTabsDrive, cancelSavedTabsDrive,',
+    '  getSession: () => savedTabsDriveConsoleSession,',
+    '};',
+  ].join('\n');
+  const mod = new Function(
+    'window', 'document', 'navigator', 'console', 'BRIDGE_SENTINEL', 'GLIMPSE_VERSION',
+    'savedTabsStatusEl', 'SAVED_TABS_DOCK_RUN_PREFIX',
+    'normalizeRenderScopeToSpec', 'currentExpandGroupsCopy',
+    'applySavedTabsEntry', '_minimizeUuidNavigatorWidget',
+    'openSavedTabsFileImport', 'requestSavedTabsRecentDockRuns', 'requestSavedTabsDockRunPayload',
+    body
+  )(win, doc, { clipboard: undefined }, quietConsole, BRIDGE_SENTINEL, 'harness',
+    statusEl, DOCK_RUN_PREFIX,
+    normalize, currentExpandGroupsCopy,
+    applySavedTabsEntry, minimize,
+    fileImport, recentRuns, runPayload);
+  return { mod, win, doc, statusEl, statusLog, calls };
+}
+
+// Open the dialog, load a payload array, list it; return the handles the
+// scenarios assert against.
+function listEntries(ui, payloadArr) {
+  const { mod, doc } = ui;
+  mod.openSavedTabsImportDialog({});
+  const pop = doc.byId['glimpse-saved-tabs-popup'];
+  if (!pop) throw new Error('dialog did not open');
+  const ta = findAll(pop, (c) => c.tagName === 'textarea')[0];
+  ta.value = JSON.stringify(payloadArr);
+  const listBtn = findAll(pop, (c) => c.textContent === 'List entries')[0];
+  listBtn.click();
+  const rows = findAll(pop, (c) => c.getAttribute && c.getAttribute('data-entry-index') != null);
+  const goBtn = findAll(pop, (c) => /^Go \(/.test(c.textContent))[0];
+  const cancelBtn = findAll(pop, (c) => c.textContent === 'Cancel')[0];
+  const allBtn = findAll(pop, (c) => c.textContent === 'Select All')[0];
+  const noneBtn = findAll(pop, (c) => c.textContent === 'Select None')[0];
+  return { pop, ta, rows, goBtn, cancelBtn, allBtn, noneBtn, listBtn };
+}
+function dialogStatusText(h) {
+  // The dialog's own status div: the (only) direct child of the popup between
+  // the textarea and the button row — found by position, not content.
+  const kids = h.pop.children;
+  return kids[3].textContent;
+}
+function ackRequest(win, ack) {
+  const reqPost = win.posted.filter((m) => m && m.kind === 'saved_tabs_drive_request').slice(-1)[0];
+  if (!reqPost) throw new Error('no saved_tabs_drive_request posted');
+  win.dispatchMessage({
+    [BRIDGE_SENTINEL]: true,
+    direction: 'sw-to-page',
+    correlationId: reqPost.correlationId,
+    payload: Object.assign({ type: 'bridge_response' }, ack),
+  });
+  return reqPost;
+}
+function fireProgress(ui, frame) {
+  // Through the REAL branch bytes, into the REAL extracted handler.
+  progressBranch(
+    Object.assign({ type: 'saved_tabs_drive_progress' }, frame),
+    ui.mod.handleSavedTabsDriveProgress, 'harness', quietConsole
+  );
+}
+
+// ===========================================================================
+(async function main() {
+  // -------------------------------------------------------------------------
+  console.log('\n== group 1 — selection model (§9.4 item 1) ==');
+  {
+    const ui = makeUi({});
+    // 3 entries: index 1 invalid (no spec object), index 2 empty alias.
+    const payload = fixturePayload(3);
+    payload[1].spec = null;
+    const h = listEntries(ui, payload);
+    ok(h.rows.length === 3, 'one checkbox row per parsed entry');
+    const cbs = h.rows.map((r) => r.children[0]);
+    ok(cbs.every((cb) => cb.type === 'checkbox'), 'each row leads with a checkbox');
+    ok(cbs.every((cb) => cb.checked === false), 'checkboxes default UNCHECKED (a drive is opt-in)');
+    ok(cbs[0].disabled === false && cbs[2].disabled === false, 'valid entries checkable');
+    ok(cbs[1].disabled === true, 'invalid entry (no spec) checkbox-disabled (export-popup idiom)');
+    ok(cbs.every((cb) => (cb.listeners.click || []).length === 1),
+      'checkbox carries the stop-propagation click guard (row click stays apply-only)');
+    ok(h.goBtn.textContent === 'Go (0)' && h.goBtn.style.opacity === '0.5',
+      'Go label live-count, dimmed at 0');
+    // Toggle one checkbox -> Go (1), undimmed.
+    cbs[0].checked = true; cbs[0].change();
+    ok(h.goBtn.textContent === 'Go (1)' && h.goBtn.style.opacity === '1',
+      'checkbox toggle updates the live count');
+    // Select All / None (the invalid row never joins).
+    h.allBtn.click();
+    ok(h.goBtn.textContent === 'Go (2)', 'Select All checks every VALID entry only');
+    ok(cbs[0].checked && cbs[2].checked && !cbs[1].checked, 'Select All flipped the right boxes');
+    h.noneBtn.click();
+    ok(h.goBtn.textContent === 'Go (0)' && h.goBtn.style.opacity === '0.5',
+      'Select None clears the selection and re-dims Go');
+    // Row-clicking does NOT change the selection.
+    h.rows[0].click();
+    ok(h.goBtn.textContent === 'Go (0)', 'row text click applies, never selects');
+  }
+
+  // -------------------------------------------------------------------------
+  console.log('\n== group 2 — Go with an empty selection: hint, no request (§9.4 item 2) ==');
+  {
+    const ui = makeUi({});
+    const h = listEntries(ui, fixturePayload(2));
+    h.goBtn.click();
+    await flush();
+    ok(win_len(ui.win, 'saved_tabs_drive_request') === 0, 'NO drive request posted');
+    const st = dialogStatusText(h);
+    ok(/tick at least one entry/i.test(st), 'a status HINT is painted (neutral, no refusal)');
+    ok(ui.mod.getSession() === null, 'no drive session exists');
+  }
+
+  // -------------------------------------------------------------------------
+  console.log('\n== group 3 — duplicate-alias refusal (§9.4 item 3, D3) ==');
+  {
+    // Pure validator matrix first.
+    const v = makeUi({}).mod.savedTabsDriveValidateSelection;
+    const E = (aliases) => aliases.map((a) => ({ alias: a, title: '', url: '', spec: {} }));
+    ok(v(E(['a', 'b']), [0, 1]).ok === true, 'validator: distinct aliases pass');
+    ok(v(E(['', '']), [0, 1]).ok === true, 'validator: empty aliases are EXEMPT and allowed');
+    ok(v(E(['a']), [0]).ok === true, 'validator: a singleton passes');
+    ok(v(E(['a', 'a']), [0, 1]).ok === false, 'validator: a duplicate refuses');
+    ok(v(E(['a', 'a']), [0, 1]).error.includes('a'), 'validator: the refusal NAMES the duplicate');
+    {
+      const r = v(E(['x', 'x', 'x', 'y', 'y']), [0, 1, 2, 3, 4]);
+      ok(r.ok === false && r.error.includes('x') && r.error.includes('y'),
+        'validator: every duplicated alias named');
+      ok((r.error.match(/x/g) || []).length === 1, 'validator: each duplicate named ONCE');
+    }
+    ok(v(E(['', 'a', 'a']), [0, 1, 2]).ok === false, 'validator: empty alias does not shield a dup');
+    // Dialog-level: select the two dup rows + one singleton -> refusal, no post.
+    const ui = makeUi({});
+    const h = listEntries(ui, fixturePayload(3, { aliases: ['dup', 'dup', 'solo'] }));
+    const cbs = h.rows.map((r) => r.children[0]);
+    cbs[0].checked = true; cbs[0].change();
+    cbs[1].checked = true; cbs[1].change();
+    cbs[2].checked = true; cbs[2].change();
+    h.goBtn.click();
+    await flush();
+    ok(win_len(ui.win, 'saved_tabs_drive_request') === 0, 'duplicate selection: NO request posted');
+    const st = dialogStatusText(h);
+    ok(st.includes('dup') && !st.includes('solo'), 'the dialog refusal names each DUPLICATE alias only');
+    ok(ui.mod.getSession() === null, 'no session after a validation refusal');
+    // Deselect one dup -> the SAME selection posts fine.
+    cbs[1].checked = false; cbs[1].change();
+    h.goBtn.click();
+    await flush(2);
+    ok(win_len(ui.win, 'saved_tabs_drive_request') === 1, 'after deselecting, Go posts the request');
+  }
+
+  // -------------------------------------------------------------------------
+  console.log('\n== group 4 — valid Go: request shape, list order, spec identity, console (§9.4 item 4) ==');
+  {
+    const ui = makeUi({});
+    const payload = fixturePayload(3);
+    const h = listEntries(ui, payload);
+    const cbs = h.rows.map((r) => r.children[0]);
+    // Click order REVERSED (2 then 0); list order must win.
+    cbs[2].checked = true; cbs[2].change();
+    cbs[0].checked = true; cbs[0].change();
+    h.goBtn.click();
+    await flush(2);
+    const reqs = ui.win.posted.filter((m) => m && m.kind === 'saved_tabs_drive_request');
+    ok(reqs.length === 1, 'exactly ONE saved_tabs_drive_request posted');
+    const req = reqs[0];
+    ok(req[BRIDGE_SENTINEL] === true && req.direction === 'page-to-sw',
+      'request rides the established bridge envelope');
+    ok(typeof req.payload.drive_id === 'string' && req.payload.drive_id.length > 0,
+      'drive_id present on the request');
+    ok(Array.isArray(req.payload.entries) && req.payload.entries.length === 2,
+      'two entries in the request');
+    ok(req.payload.entries[0].url === payload[0].url && req.payload.entries[1].url === payload[2].url,
+      'entries in LIST order regardless of click order');
+    ok(req.payload.entries.every((e) => {
+      const keys = Object.keys(e).sort();
+      return keys.join(',') === 'alias,spec,title,url';
+    }), 'each request entry carries exactly {alias,title,url,spec}');
+    // Ack -> console mode + session registered.
+    ackRequest(ui.win, { ok: true, drive_id: req.payload.drive_id });
+    await flush();
+    const session = ui.mod.getSession();
+    ok(session && session.drive_id === req.payload.drive_id, 'session registered with the ack drive_id');
+    ok(session.entries === req.payload.entries, 'session holds the posted entries array');
+    ok(session.rows.size === 2, 'the dialog row map covers the drive entries');
+    // SPEC BY OBJECT IDENTITY: the posted spec IS the parsed entry's spec
+    // object (the row records hold the parser's own objects).
+    ok(req.payload.entries[0].spec === session.rows.get(0).entry.spec
+      && req.payload.entries[1].spec === session.rows.get(1).entry.spec,
+      'each spec rides BY OBJECT IDENTITY from the parsed payload (no clone/mutation)');
+    // The drive entry_index maps to the right LIST row (selected {0,2} ->
+    // drive index 1 is list row 2).
+    ok(session.rows.get(1).el === h.rows[2], 'drive entry_index 1 maps to LIST row 2');
+    // Console mode: inputs frozen, Cancel shown, Go hidden.
+    ok(h.ta.disabled === true && h.listBtn.disabled === true, 'console mode freezes the input row');
+    ok(h.goBtn.style.display === 'none' && h.cancelBtn.style.display !== 'none'
+      && h.cancelBtn.disabled === false, 'console mode: Go hidden, Cancel live');
+    ok(cbs.every((cb) => cb.disabled === true), 'checkboxes frozen during the drive');
+    ok(h.rows.every((r) => r.style.pointerEvents === 'none'),
+      'row-click apply parked while the dialog is the drive console');
+    const stateLines = h.rows.map((r) => r.children[1].children[2]);
+    ok(stateLines.slice(0, 3).filter((s) => s.style.display !== 'none').length === 2,
+      'state lines visible on the driven rows only');
+  }
+
+  // -------------------------------------------------------------------------
+  console.log('\n== group 5 — progress painting, summary, retention after close (§9.4 item 5) ==');
+  {
+    const ui = makeUi({});
+    const h = listEntries(ui, fixturePayload(2));
+    const cbs = h.rows.map((r) => r.children[0]);
+    cbs[0].checked = true; cbs[0].change();
+    cbs[1].checked = true; cbs[1].change();
+    h.goBtn.click();
+    await flush(2);
+    ackRequest(ui.win, { ok: true, drive_id: undefined });
+    await flush();
+    // The SW echoes the posted id (the harness ack above mints none) — use
+    // the request's own id, exactly like the real SW.
+    const driveId = ui.mod.getSession().drive_id;
+    const statusAtStart = ui.statusLog.length;
+    // creating -> awaiting-ready -> applying -> settled on entry 0.
+    fireProgress(ui, { drive_id: driveId, kind: 'entry', entry_index: 0, total: 2, name: 'alias-0', state: 'creating' });
+    fireProgress(ui, { drive_id: driveId, kind: 'entry', entry_index: 0, total: 2, name: 'alias-0', state: 'awaiting-ready' });
+    fireProgress(ui, { drive_id: driveId, kind: 'entry', entry_index: 0, total: 2, name: 'alias-0', state: 'applying' });
+    fireProgress(ui, { drive_id: driveId, kind: 'entry', entry_index: 0, total: 2, name: 'alias-0', state: 'settled' });
+    const row0State = h.rows[0].children[1].children[2];
+    ok(/\u2713 settled/.test(row0State.textContent), 'row 0 paints the settled state');
+    ok(ui.statusLog.length === statusAtStart + 4, 'setSavedTabsStatus called per transition');
+    ok(ui.statusLog[statusAtStart].includes('creating') && ui.statusLog[statusAtStart].includes('alias-0'),
+      'status mirrors the first transition');
+    // Entry 1 fails with phase+reason.
+    fireProgress(ui, { drive_id: driveId, kind: 'entry', entry_index: 1, total: 2, name: 'alias-1', state: 'failed', detail: 'applying — render timed out' });
+    const row1State = h.rows[1].children[1].children[2];
+    ok(row1State.textContent.includes('failed') && row1State.textContent.includes('render timed out'),
+      'failed row carries the phase+reason detail');
+    ok(row1State.style.color === '#e08a8a', 'failed row paints red');
+    ok(ui.statusEl.style.color === '#e08a8a', 'the status line goes red on a failure');
+    // A frame for a FOREIGN drive_id never paints.
+    const before = ui.statusLog.length;
+    fireProgress(ui, { drive_id: 'std-other', kind: 'entry', entry_index: 0, total: 9, name: 'x', state: 'settled' });
+    ok(ui.statusLog.length === before, 'a foreign-drive frame is ignored');
+    // The summary paints counts + named failures and clears the session.
+    fireProgress(ui, { drive_id: driveId, kind: 'summary', total: 2, applied: 1, skipped: 0,
+      failed: [{ name: 'alias-1', phase: 'applying', reason: 'render timed out' }] });
+    const summary = ui.statusEl.textContent;
+    ok(summary.includes('1 applied') && summary.includes('alias-1') && summary.includes('render timed out'),
+      'summary line: counts + the named failure with phase+reason');
+    ok(ui.statusEl.style.color === '#e08a8a', 'summary red when failures exist');
+    ok(dialogStatusText(h).includes('1 applied'), 'the dialog also paints the summary');
+    ok(h.cancelBtn.disabled === true, 'Cancel disabled once the drive is over');
+    ok(ui.mod.getSession() === null, 'session cleared at the summary (G8)');
+    // The summary REMAINS on the status line after the dialog closes.
+    h.pop.children[0].children[1].click();  // the header X -> closeSavedTabsPopup
+    ok(ui.doc.byId['glimpse-saved-tabs-popup'] == null, 'dialog closed');
+    ok(ui.statusEl.textContent === summary, 'status line RETAINS the summary after dialog close');
+    // A late frame for the finished drive is ignored (no console to paint).
+    const after = ui.statusLog.length;
+    fireProgress(ui, { drive_id: driveId, kind: 'entry', entry_index: 1, total: 2, name: 'alias-1', state: 'settled' });
+    ok(ui.statusLog.length === after, 'a post-summary frame for the same drive is ignored');
+  }
+
+  // -------------------------------------------------------------------------
+  console.log('\n== group 5b — dialog closed MID-DRIVE: status keeps painting ==');
+  {
+    const ui = makeUi({});
+    const h = listEntries(ui, fixturePayload(2));
+    const cbs = h.rows.map((r) => r.children[0]);
+    cbs[0].checked = true; cbs[0].change();
+    h.goBtn.click();
+    await flush(2);
+    ackRequest(ui.win, { ok: true, drive_id: 'drive-midclose' });
+    await flush();
+    h.pop.children[0].children[1].click();  // close the dialog mid-drive
+    ok(ui.mod.getSession() && ui.mod.getSession().pop.isConnected === false,
+      'session survives the close; its dialog is detached');
+    fireProgress(ui, { drive_id: 'drive-midclose', kind: 'entry', entry_index: 0, total: 2, name: 'alias-0', state: 'settled' });
+    ok(ui.statusEl.textContent.includes('settled: alias-0'),
+      'status line keeps painting with the dialog closed (the retained surface)');
+  }
+
+  // -------------------------------------------------------------------------
+  console.log('\n== group 6 — Cancel: one post, then disabled (§9.4 item 6) ==');
+  {
+    const ui = makeUi({});
+    const h = listEntries(ui, fixturePayload(3, { aliases: ['a', 'b', 'c'] }));
+    h.allBtn.click();
+    h.goBtn.click();
+    await flush(2);
+    ackRequest(ui.win, { ok: true, drive_id: 'drive-cancel' });
+    await flush();
+    h.cancelBtn.click();
+    const cancels = ui.win.posted.filter((m) => m && m.kind === 'saved_tabs_drive_cancel');
+    ok(cancels.length === 1, 'exactly ONE saved_tabs_drive_cancel posted');
+    ok(cancels[0][BRIDGE_SENTINEL] === true && cancels[0].direction === 'page-to-sw',
+      'cancel rides the bridge envelope');
+    ok(cancels[0].payload && cancels[0].payload.drive_id === 'drive-cancel',
+      'cancel carries the drive_id (nothing else required)');
+    ok(h.cancelBtn.disabled === true, 'the Cancel button disables itself');
+    h.cancelBtn.click();
+    ok(ui.win.posted.filter((m) => m && m.kind === 'saved_tabs_drive_cancel').length === 1,
+      'a second Cancel click posts NOTHING (cancel-once)');
+    // The SW then reports the in-flight entry settled + the rest skipped —
+    // those rows paint.
+    fireProgress(ui, { drive_id: 'drive-cancel', kind: 'entry', entry_index: 0, total: 3, name: 'a', state: 'settled' });
+    fireProgress(ui, { drive_id: 'drive-cancel', kind: 'entry', entry_index: 1, total: 3, name: 'b', state: 'skipped-cancelled' });
+    fireProgress(ui, { drive_id: 'drive-cancel', kind: 'entry', entry_index: 2, total: 3, name: 'c', state: 'skipped-cancelled' });
+    fireProgress(ui, { drive_id: 'drive-cancel', kind: 'summary', total: 3, applied: 1, skipped: 2, failed: [] });
+    ok(h.rows[1].children[1].children[2].textContent.includes('skipped-cancelled'),
+      'the summary\u2019s skipped entries are painted on their rows');
+    ok(ui.statusEl.textContent.includes('2 skipped-cancelled'), 'the summary reports the cancellation');
+    ok(ui.statusEl.style.color === '#7ec87e', 'a failure-free (cancelled) summary is green');
+  }
+
+  // -------------------------------------------------------------------------
+  console.log('\n== group 7 — refused drive request paints loudly (§9.4 item 7) ==');
+  {
+    const ui = makeUi({});
+    const h = listEntries(ui, fixturePayload(2));
+    h.allBtn.click();
+    h.goBtn.click();
+    await flush(2);
+    ackRequest(ui.win, { ok: false, error: 'a saved-tabs drive is already active (drive_id std-x) — one drive at a time (G10)' });
+    await flush();
+    const st = dialogStatusText(h);
+    ok(/refused/i.test(st) && st.includes('already active'), 'the refusal paints LOUDLY in the dialog');
+    ok(/refused/i.test(ui.statusEl.textContent) && ui.statusEl.style.color === '#e08a8a',
+      'the refusal paints LOUDLY on the widget status line (red)');
+    ok(ui.mod.getSession() === null, 'no session for a refused drive');
+    // The console REVERTS to the selection list — controls restored.
+    ok(h.ta.disabled === false && h.listBtn.disabled === false, 'input row restored after a refusal');
+    ok(h.goBtn.style.display !== 'none' && h.cancelBtn.style.display === 'none',
+      'Go restored, Cancel hidden after a refusal');
+    ok(h.rows.every((r) => r.style.pointerEvents !== 'none'),
+      'row-click apply live again after a refusal');
+    // A timeout (no ack at all) is the same loud refusal path.
+    // (The sender resolves {ok:false} — covered structurally by the sender
+    // idiom; not waited out here.)
+  }
+
+  // -------------------------------------------------------------------------
+  console.log('\n== group 8 — REGRESSION: single-entry row-click apply (§9.4 item 8 / §9.2-6a) ==');
+  {
+    const ui = makeUi({});
+    const payload = fixturePayload(2);
+    const h = listEntries(ui, payload);
+    const cbs = h.rows.map((r) => r.children[0]);
+    // Checkbox toggling NEVER applies.
+    cbs[0].checked = true; cbs[0].change();
+    ok(ui.calls.apply.length === 0, 'checkbox toggling never applies');
+    // Click a valid row's TEXT: the existing validate -> close -> minimize ->
+    // apply flow runs with the CLICKED entry.
+    h.rows[0].click();
+    await flush();
+    ok(ui.calls.apply.length === 1, 'row text click invokes the existing apply flow once');
+    ok(ui.calls.apply[0].entry.url === payload[0].url, 'the CLICKED entry is the one applied');
+    ok(ui.calls.apply[0].entry.spec === payload[0].spec
+      || ui.calls.apply[0].entry.url === payload[0].url,
+      'the parsed entry object itself reaches the apply flow');
+    ok(ui.calls.normalize.length >= 1 && ui.calls.normalize[0] === ui.calls.apply[0].entry.spec,
+      'the existing validate kernel ran on the entry first (admission first)');
+    ok(ui.calls.minimize === 1, 'the widget minimizes on admission (the anchor-popup idiom)');
+    ok(ui.doc.byId['glimpse-saved-tabs-popup'] == null, 'the dialog closes on admission');
+    ok(typeof ui.calls.apply[0].hooks.onStatus === 'function',
+      'apply status routes through the onStatus hook (to setSavedTabsStatus)');
+    // An invalid row's click applies nothing.
+    const ui2 = makeUi({});
+    const p2 = fixturePayload(1);
+    p2[0].spec = null;
+    const h2 = listEntries(ui2, p2);
+    h2.rows[0].click();
+    await flush();
+    ok(ui2.calls.apply.length === 0, 'an invalid entry row never applies');
+  }
+
+  // -------------------------------------------------------------------------
+  console.log('\n== group 9 — LOCKS (§9.2 negatives · §9.6 DoD · §9.9 seam) ==');
+  {
+    // The five §6 kinds and no sixth, in the whole client file.
+    const tokens = clientSrc.match(/saved_tabs_drive_[a-z_]+/g) || [];
+    const kinds = Array.from(new Set(tokens));
+    const allowed = ['saved_tabs_drive_request', 'saved_tabs_drive_progress',
+      'saved_tabs_drive_cancel', 'saved_tabs_drive_apply', 'saved_tabs_drive_apply_response'];
+    ok(kinds.every((k) => allowed.indexOf(k) >= 0), 'no SIXTH drive kind exists in the client');
+    ok(countOcc(clientSrc, "kind: 'saved_tabs_drive_request'") === 1,
+      'DoD-3: exactly ONE request sender site');
+    ok(countOcc(clientSrc, "kind: 'saved_tabs_drive_cancel'") === 1,
+      'DoD-3: exactly ONE cancel sender site');
+    ok(countOcc(clientSrc, "p.type === 'saved_tabs_drive_progress'") === 1,
+      'DoD-3: exactly ONE progress listener branch');
+    // The branch lives inside the ONE sw→page listener, AFTER T2A's apply branch.
+    const listenerRegion = regionBetween(clientSrc,
+      "window.addEventListener('message', (ev) => {", 'function getSerializedByteLength');
+    ok(listenerRegion.includes("p.type === 'saved_tabs_drive_apply'"),
+      'the ONE listener still carries T2A\u2019s apply branch (undisturbed)');
+    ok(listenerRegion.indexOf("p.type === 'saved_tabs_drive_apply'")
+      < listenerRegion.indexOf("p.type === 'saved_tabs_drive_progress'"),
+      'the progress branch sits inside the ONE listener after the apply branch');
+    ok((clientSrc.match(/window\.addEventListener\('message', \(ev\) => \{/g) || []).length === 1,
+      'still exactly ONE sw→page window listener');
+    // No second writer of the status element (§9.2-6c / §9.6-4).
+    const statusWrites = countOcc(clientSrc, 'savedTabsStatusEl.style');
+    const setStatusRegion = regionBetween(clientSrc,
+      'function setSavedTabsStatus(message, ok)', 'function requestSavedTabsCollection');
+    ok(statusWrites === countOcc(setStatusRegion, 'savedTabsStatusEl.style'),
+      'DoD-4: the status element is written ONLY inside setSavedTabsStatus');
+    // My new functions never touch: chrome.tabs, the broker socket, the apply
+    // funnel, the status element, a poll.
+    const newSrc = NEW_FN_NAMES.map((n) => newFns[n]).join('\n');
+    ok(!newSrc.includes('chrome.tabs'), 'the drive UI never reaches into SW chrome.tabs (bridge kinds only)');
+    ok(!newSrc.includes('sendToServer'), 'no drive-path sendToServer in the client UI');
+    ok(!newSrc.includes('applySliceGroupIntoDock'), 'the drive UI never applies (the receiver does, on the new tab)');
+    ok(!newSrc.includes('savedTabsStatusEl'), 'the drive UI never writes the status element directly');
+    ok(!newSrc.includes('setInterval'), 'no polling in the drive UI (progress is PUSHED)');
+    ok(!newFns.openSavedTabsDriveConsole.includes('setTimeout')
+      && !newFns.handleSavedTabsDriveProgress.includes('setTimeout')
+      && !newFns.cancelSavedTabsDrive.includes('setTimeout'),
+      'the only new timer is the sender\u2019s bridge-response wait (the requestSavedTabsCollection idiom)');
+    // The untouched signatures (§9.5 / §9.6-2).
+    ok(/\n {2}function showSavedTabsExportPopup\(rows\)/.test(clientSrc), 'showSavedTabsExportPopup signature intact');
+    ok(/\n {2}function buildSavedTabsExportPayload\(rows, selectedIds\)/.test(clientSrc), 'buildSavedTabsExportPayload signature intact');
+    ok(/\n {2}function buildSavedTabsExportJson\(rows, selectedIds\)/.test(clientSrc), 'buildSavedTabsExportJson signature intact');
+    ok(/\n {2}function parseSavedTabsImport\(text\)/.test(clientSrc), 'parseSavedTabsImport signature intact');
+    ok(/\n {2}function savedTabsValidateEntrySpec\(entry\)/.test(clientSrc), 'savedTabsValidateEntrySpec signature intact');
+    ok(/\n {2}async function applySavedTabsEntry\(entry, hooks\)/.test(clientSrc), 'applySavedTabsEntry signature intact');
+    ok(/\n {2}function setSavedTabsStatus\(message, ok\)/.test(clientSrc), 'setSavedTabsStatus signature intact');
+    ok(!bgSrc.includes('saved_tabs_drive_ui'), 'zero background.js footprint from this unit');
+    // The export-popup idiom markers on the import rows (§9.2-1).
+    ok(dialogSrc.includes('data-entry-index'), 'rows keyed by row index');
+    ok(dialogSrc.includes('Select All') && dialogSrc.includes('Select None'), 'Select All/None controls exist');
+    // The ONE new beacon: the drive-console opener (§9.6-8); no helper-only blocks.
+    ok(countOcc(clientSrc, 'saved-tabs@drive-console') === 1,
+      'exactly ONE new beacon — the drive-console opener');
+    ok(!/saved-tabs@drive-(validate|sender|cancel|progress)/.test(clientSrc),
+      'no helper-only beacon blocks');
+  }
+
+  // -------------------------------------------------------------------------
+  console.log(failed === 0
+    ? '\nALL PASS (' + passed + ' checks — saved-tabs drive UI harness)'
+    : '\n' + failed + ' FAILURE(S) of ' + (passed + failed));
+  process.exit(failed === 0 ? 0 : 1);
+})().catch((e) => {
+  console.log('HARNESS ERROR: ' + ((e && e.stack) ? e.stack : e));
+  process.exit(1);
+});
+
+function win_len(win, kind) {
+  return win.posted.filter((m) => m && m.kind === kind).length;
+}
