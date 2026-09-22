@@ -465,6 +465,17 @@
       try { handleSavedTabsSpecRequest(p); } catch (e) {
         console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] saved_tabs_spec_request failed:`, e);
       }
+    } else if (p.type === 'saved_tabs_drive_apply') {
+      // Saved Tabs (Tier-2) DRIVE apply (spec [ap:7S217K] §6 receiver): the
+      // SW delivered ONE entry (alias + spec) to this freshly created tab.
+      // Apply through the ONE shared funnel and post the terminal
+      // saved_tabs_drive_apply_response over the page-to-sw bridge —
+      // extension-internal plumbing, never the server wire. The receiver
+      // ALWAYS answers (bounded by the apply's own long render timeout plus
+      // the socket-death settle, P7); this .catch is a last-resort breadcrumb.
+      handleSavedTabsDriveApply(p).catch((e) => {
+        console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] saved_tabs_drive_apply failed:`, e);
+      });
     }
   });
   
@@ -18944,6 +18955,128 @@
       }, '*');
     } catch (e) {
       console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] saved-tabs spec response failed:`, e);
+    }
+  }
+
+  // Saved Tabs (Tier-2) DRIVE receiver — this new tab's half of the §6
+  // protocol (spec [ap:7S217K], unit T2A). One combined frame from the SW
+  // drive: alias + spec. The normative steps: (1) a non-empty alias →
+  // setEndpointAlias FIRST — it re-registers with the broker immediately and
+  // retitles the tab (P4/G3); an EMPTY alias skips the alias-set (D3).
+  // (2) Admission through savedTabsValidateEntrySpec — the SAME kernel as
+  // single-entry import (exact group_id pre-validation against this tab's
+  // chrome.storage.local mirror); a refusal responds {ok:false} and surfaces
+  // locally. (3) Apply through the ONE shared funnel applySliceGroupIntoDock
+  // with applySavedTabsEntry's receiver-identical opts (P5) — the spec rides
+  // by OBJECT IDENTITY and is never mutated or re-keyed here (A1/G4; the
+  // funnel's own normalization is going THROUGH the protected system,
+  // [ap:HVAWAF]); the render generation is deliberately NOT claimed here —
+  // displaySliceInDock claims at paint and force-freezes the modal by
+  // construction (G5), a full-document paint with any saved row-focus
+  // dropped. (4) On settle: respond {ok:true} iff res.success === true, else
+  // {ok:false, error} — render failures already routed through the funnel's
+  // ONE loud sink exactly as in the single-entry import. (5) The response
+  // rides the page→SW bridge (the saved_tabs_spec_response precedent) and is
+  // ALWAYS sent — bounded by the apply's own long render timeout plus the
+  // socket-death settle (P7); the SW's apply cap backstops this tab dying.
+  // @beacon[
+  //   id=saved-tabs@drive-apply-receiver,
+  //   role=handleSavedTabsDriveApply(payload): apply ONE drive-delivered entry (alias + spec) in this freshly created tab,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=Saved-Tabs Tier-2 drive receiver (page world, spec [ap:7S217K] §6): non-empty alias -> setEndpointAlias FIRST (re-registers + retitles immediately, P4/G3); admission via savedTabsValidateEntrySpec (the SAME kernel as single-entry import — exact group_id pre-validation); apply through the ONE shared funnel applySliceGroupIntoDock with applySavedTabsEntry's receiver-identical opts (spec untouched by object identity — A1/G4, [ap:HVAWAF]; generation unclaimed — displaySliceInDock claims at paint and force-freezes, G5); the terminal saved_tabs_drive_apply_response rides the page-to-sw bridge and is ALWAYS sent (bounded by the long render timeout + the socket-death settle, P7); failures loud via the funnel's ONE sink + the Saved-Tabs status line,
+  // ]
+  async function handleSavedTabsDriveApply(payload) {
+    const p = (payload && typeof payload === 'object') ? payload : {};
+    const driveId = (p.drive_id != null) ? p.drive_id : null;
+    const entryIndex = (p.entry_index != null) ? p.entry_index : null;
+    let responded = false;
+    const respond = (isOk, error) => {
+      if (responded) return;
+      responded = true;
+      try {
+        window.postMessage({
+          [BRIDGE_SENTINEL]: true,
+          direction: 'page-to-sw',
+          kind: 'saved_tabs_drive_apply_response',
+          payload: (error != null)
+            ? { drive_id: driveId, entry_index: entryIndex, ok: isOk, error: String(error) }
+            : { drive_id: driveId, entry_index: entryIndex, ok: isOk },
+        }, '*');
+      } catch (e) {
+        console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] saved-tabs drive apply response failed:`, e);
+      }
+    };
+    try {
+      // STEP 1 — alias FIRST (G3): a non-empty alias is set before the apply
+      // begins; setEndpointAlias re-registers with the broker immediately
+      // (P4). An EMPTY alias skips the alias-set — the tab stays unnamed
+      // (D3; the drive's progress row is labeled by the fallback).
+      if (typeof p.alias === 'string' && p.alias.length > 0) {
+        try {
+          setEndpointAlias(p.alias);
+        } catch (e) {
+          // A failed alias-set must not silently drop the entry: surface it
+          // locally and CONTINUE — the render is the entry's substance (the
+          // tab lands unnamed, T3-class; never a false success — A9).
+          console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] saved-tabs drive alias set failed:`, e);
+          setSavedTabsStatus('\u26A0 drive: alias set failed ('
+            + ((e && e.message) ? e.message : String(e)) + ') — applying anyway', false);
+        }
+      }
+      // STEP 2 — admission: the SAME kernel as single-entry import (exact
+      // group_id pre-validation against this tab's chrome.storage.local
+      // mirror). The payload spec rides BY OBJECT IDENTITY into it (A1/G4).
+      const check = savedTabsValidateEntrySpec({ spec: p.spec });
+      if (!check.ok) {
+        setSavedTabsStatus('\u26A0 ' + check.error, false);
+        respond(false, check.error);
+        return;
+      }
+      const spec = check.spec;
+      // STEP 3 — the ONE shared apply funnel with the receiver-identical opts
+      // of the single-entry import (P5): the view knobs come from the spec
+      // itself, the generous long-render timeout applies, and the generation
+      // stays unclaimed (the paint claims it and force-freezes — G5).
+      const res = await applySliceGroupIntoDock(check.gid, {
+        sortBy: (spec.sort_by === null || spec.sort_by === undefined)
+          ? null
+          : ((typeof spec.sort_by === 'string' && spec.sort_by) ? spec.sort_by : 'none'),
+        sortDir: (typeof spec.sort_direction === 'string' && spec.sort_direction)
+          ? spec.sort_direction : 'asc',
+        since: (spec.since != null ? sinceFromWire(spec.since) : null),
+        headingsOnly: !!spec.headings_only,
+        descendPolicy: (String(spec.descend_policy || '').trim().toLowerCase() === 'stop_at_child_anchors')
+          ? 'stop_at_child_anchors' : 'all',
+        rootUuid: check.rid,
+        matchScope: (typeof spec.match_scope === 'string') ? spec.match_scope : 'name',
+        lightning: check.lightning,
+        renderTimeoutMs: CACHE_RENDER_LONG_TIMEOUT_MS,
+        fallbackMessage: 'Saved-tabs drive apply failed (server unavailable or error).',
+      });
+      // STEP 4 — the terminal answer on settle (A9: the response only ever
+      // echoes what the apply reported). Render failures already surfaced
+      // through the funnel's ONE loud sink, exactly as in the single-entry
+      // import.
+      if (res && res.success === true) {
+        setSavedTabsStatus('\u2713 Applied from the saved-tabs drive — the '
+          + 'modal shows the FULL document (any saved row-focus is '
+          + 'deliberately dropped).', true);
+        respond(true);
+      } else {
+        const detail = (res && res.error)
+          ? String(res.error)
+          : 'render timed out or returned no result (try Refresh, or check the MCP server log).';
+        setSavedTabsStatus('\u26A0 Drive apply failed: ' + detail, false);
+        respond(false, detail);
+      }
+    } catch (e) {
+      // STEP 4 (throw path) — the response is ALWAYS sent (§6 step 4).
+      const detail = (e && e.message) ? e.message : String(e);
+      try {
+        setSavedTabsStatus('\u26A0 Drive apply failed: ' + detail, false);
+      } catch (e2) { /* the status line is best-effort; the response is not */ }
+      respond(false, detail);
     }
   }
 

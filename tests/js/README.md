@@ -9,6 +9,7 @@ The repo's dependency-free JavaScript harnesses live here:
 - `test_saved_tabs_tier1.js` — Saved Tabs (Tier-1) file + Anchor-Dock routes: timestamped export filename, dock-run name identification (emoji/AP-ID strip, prefix match), created-date recency pick, ```json payload extraction from composed markdown, last-used-dock localStorage round-trip, and static one-serializer / read-only-dock-route wiring locks.
 - `test_f12_force_override_popup.js` — U5 fail-closed override row: `dispatchF12RefreshAction` carries `force:true` only on an explicit force; `executeF12PopupAction`'s two-step in-popup confirm arms before dispatching; source-shape locks for the row's key/alwaysLast/confirmFirst wiring and the widened 0-9 key gates.
 - `test_slice_group_durable_read.js` — U7 durable read for slice-group state: the `get_slice_group_config` branch answers `expand_groups`/`active_group` from chrome.storage via the SW `get_expand_groups` bridge kind (behavioral round trip with a getter-trapped stale mirror), the sync→local migration fallback rides the one merge authority, bridge failure is a loud `success:false` with no mirror fallback, the sync-blob vocab still comes from the mirror, plus §14 wiring locks (no third copy, write protocol unchanged).
+- `test_saved_tabs_drive.js` — Saved Tabs (Tier-2, unit T2A): the SW multi-tab drive (sequential create→await-ready→deliver→settle state machine with injected caps, one-drive mutex, cancel at entry boundaries, the eviction marker + restart abort report, origin-death cancellation semantics) and the new-tab apply receiver (alias-first, the shared admission kernel, the ONE apply funnel with receiver-identical opts, spec by object identity, the always-sent terminal response), plus the static wiring / negative-postcondition locks of spec `[ap:7S217K]` §8 (five bridge kinds, ONE readiness notification site, no polling/sendToServer/tab-close on any drive path).
 
 ## Run
 
@@ -20,6 +21,7 @@ node tests/js/test_saved_tabs_export_import.js
 node tests/js/test_saved_tabs_tier1.js
 node tests/js/test_f12_force_override_popup.js
 node tests/js/test_slice_group_durable_read.js
+node tests/js/test_saved_tabs_drive.js
 ```
 
 Exit code 0 = all pass, 1 = failure. **Zero dependencies** — no npm install, no

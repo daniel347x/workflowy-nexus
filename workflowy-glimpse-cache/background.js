@@ -757,6 +757,525 @@ async function collectSavedTabsSpecs(sendResponse) {
 }
 
 // ---------------------------------------------------------------------------
+// Saved Tabs (Tier-2) — the multi-tab DRIVE (spec [ap:7S217K] §6/§8, unit
+// T2A). Sequential estate restore: per entry, create a tab (the FIRST into a
+// single NEW window dedicated to the drive, later ones into that same
+// window), await THAT tab's endpoint_register observation (the readiness hook
+// in the ONE frame-inspection branch below — event-true, never a timer or a
+// poll; the two caps here are liveness hygiene only), deliver alias+spec in
+// ONE saved_tabs_drive_apply frame, await the correlated terminal response,
+// then move on to the next entry. EXTENSION-INTERNAL kinds only (A2): the
+// five saved_tabs_drive_* kinds ride the page<->SW bridge and never reach the
+// broker WebSocket; the spec payload travels by object identity, never
+// mutated or re-keyed by the drive (A1/G4, [ap:HVAWAF]). One drive at a time
+// (A7/G10); strictly sequential (A5/G6); a failing entry never aborts the
+// rest (D7); nothing ever closes a tab; MV3 eviction mid-drive aborts LOUDLY
+// via the chrome.storage.session marker (D1 — no resume machinery, U1).
+// ---------------------------------------------------------------------------
+const SAVED_TABS_DRIVE_READY_TIMEOUT_MS = 180000;
+// Apply cap = the receiver's own renderTimeoutMs (CACHE_RENDER_LONG_TIMEOUT_MS
+// = 180s in the page client) + a 30s bridge margin (spec §6).
+const SAVED_TABS_DRIVE_APPLY_TIMEOUT_MS = 210000;
+const SAVED_TABS_DRIVE_SESSION_KEY = 'glimpse_saved_tabs_drive_active';
+
+// The single in-flight drive (singleton or null). Core fields per spec §6:
+// drive_id / origin_tab_id / entries / index / cancel_requested; plus the
+// transient per-drive state the §6 state machine itself requires: window_id
+// (the NEW drive window, G1/D5), pending_apply (the correlated response
+// waiter for the in-flight entry) and origin_dead (D8).
+let activeSavedTabsDrive = null;
+
+// tabId -> readiness waiter. The ONLY drive-readiness mechanism (spec §8.2
+// postcondition 2): armed by the driver right after create, notified by the
+// ONE hook inside the frame-inspection branch, rejected by the per-entry
+// onRemoved listener or the ready cap. Never polled.
+const pendingTabReadiness = new Map();
+
+// Display name for progress frames: the alias→title→url fallback (§6). A
+// degenerate hand-authored entry with none of the three is still NAMEABLE in
+// the summary (A9 — failures are always loud). Thin helper; no beacon.
+function savedTabsDriveEntryName(entry, index) {
+  const e = (entry && typeof entry === 'object') ? entry : {};
+  const alias = (typeof e.alias === 'string') ? e.alias.trim() : '';
+  if (alias) return alias;
+  const title = (typeof e.title === 'string') ? e.title.trim() : '';
+  if (title) return title;
+  const url = (typeof e.url === 'string') ? e.url.trim() : '';
+  if (url) return url;
+  return 'entry ' + (Number.isFinite(index) ? index + 1 : '?');
+}
+
+// Step-2 url admission (T5): a non-empty https URL on workflowy.com or a
+// *.workflowy.com host. An invalid entry fails loudly AT THAT ENTRY (phase
+// creating); the drive continues. Thin helper; no beacon.
+function savedTabsDriveUrlIsValid(url) {
+  if (typeof url !== 'string' || !url.trim()) return false;
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch (e) {
+    return false;
+  }
+  if (parsed.protocol !== 'https:') return false;
+  const host = parsed.hostname;
+  return host === 'workflowy.com' || host.endsWith('.workflowy.com');
+}
+
+// The eviction marker (D1): drive_id / origin_tab_id / total / next_index
+// under the ONE chrome.storage.session key. Written at drive start, updated
+// at each entry boundary, cleared when the drive ends. Awaited so marker
+// writes cannot invert order; a failed write is logged loudly and NEVER
+// fails the drive (the marker is abort-reporting hygiene, not correctness).
+async function savedTabsDriveMarkerWrite(drive, nextIndex) {
+  try {
+    await chrome.storage.session.set({
+      [SAVED_TABS_DRIVE_SESSION_KEY]: {
+        drive_id: drive.drive_id,
+        origin_tab_id: drive.origin_tab_id,
+        total: drive.entries.length,
+        next_index: nextIndex,
+      },
+    });
+  } catch (e) {
+    logSw('saved-tabs drive: eviction-marker write failed (drive continues):', e);
+  }
+}
+
+// Step-4 readiness waiter (D2): the correlated-waiter idiom of
+// pendingSavedTabsCollections. Resolved by the ONE notification hook in the
+// frame-inspection branch (endpoint_register / endpoint_update observed for
+// THIS tab.id); rejected immediately by a one-shot onRemoved listener if the
+// created tab dies first, or by the ready cap as liveness hygiene. The
+// arm-time map check is a one-shot race guard (a frame observed between the
+// create resolving and this arm), NOT a poll: the hook remains the mechanism.
+function armSavedTabsDriveTabReadiness(tabId) {
+  return new Promise((resolve, reject) => {
+    const waiter = {
+      settled: false, timer: null, removedListener: null, resolve: null, reject: null,
+    };
+    const settle = (fn, arg) => {
+      if (waiter.settled) return;
+      waiter.settled = true;
+      if (waiter.timer != null) {
+        try { clearTimeout(waiter.timer); } catch (e) { /* ignore */ }
+        waiter.timer = null;
+      }
+      if (waiter.removedListener) {
+        try { chrome.tabs.onRemoved.removeListener(waiter.removedListener); } catch (e) { /* ignore */ }
+        waiter.removedListener = null;
+      }
+      if (pendingTabReadiness.get(tabId) === waiter) pendingTabReadiness.delete(tabId);
+      fn(arg);
+    };
+    waiter.resolve = (epId) => settle(resolve, epId);
+    waiter.reject = (err) => settle(reject, err);
+    waiter.timer = setTimeout(() => {
+      waiter.reject(new Error('tab did not announce its endpoint within '
+        + SAVED_TABS_DRIVE_READY_TIMEOUT_MS + 'ms (ready cap — liveness hygiene, D2)'));
+    }, SAVED_TABS_DRIVE_READY_TIMEOUT_MS);
+    waiter.removedListener = (removedTabId) => {
+      if (removedTabId !== tabId) return;
+      waiter.reject(new Error('created tab was closed before it became ready'));
+    };
+    try {
+      chrome.tabs.onRemoved.addListener(waiter.removedListener);
+    } catch (e) { /* no listener support here — the cap still bounds the wait */ }
+    pendingTabReadiness.set(tabId, waiter);
+    const already = tabToEndpoint.get(tabId);
+    if (already) waiter.resolve(already);
+  });
+}
+
+// Step-6 response waiter: the same correlated-waiter idiom, stored on the
+// drive singleton (one drive, one in-flight entry ⇒ at most one waiter);
+// settled by the saved_tabs_drive_apply_response branch through
+// handleSavedTabsDriveApplyResponse, or rejected by the apply cap.
+function armSavedTabsDriveApplyResponse(drive, entryIndex) {
+  return new Promise((resolve, reject) => {
+    const waiter = {
+      drive_id: drive.drive_id,
+      entry_index: entryIndex,
+      settled: false,
+      timer: null,
+      resolve: null,
+      reject: null,
+    };
+    const settle = (fn, arg) => {
+      if (waiter.settled) return;
+      waiter.settled = true;
+      if (waiter.timer != null) {
+        try { clearTimeout(waiter.timer); } catch (e) { /* ignore */ }
+        waiter.timer = null;
+      }
+      if (drive.pending_apply === waiter) drive.pending_apply = null;
+      fn(arg);
+    };
+    waiter.resolve = (resp) => settle(resolve, resp);
+    waiter.reject = (err) => settle(reject, err);
+    waiter.timer = setTimeout(() => {
+      waiter.reject(new Error('no saved_tabs_drive_apply_response within '
+        + SAVED_TABS_DRIVE_APPLY_TIMEOUT_MS + 'ms (apply cap — liveness hygiene, D2)'));
+    }, SAVED_TABS_DRIVE_APPLY_TIMEOUT_MS);
+    drive.pending_apply = waiter;
+  });
+}
+
+// Progress emission (D4): ONE frame per state transition to the ORIGIN tab
+// through sendToTab (the ONE targeted-delivery primitive). A failed send
+// means the origin tab is gone (D8): behave as if cancelled — the in-flight
+// entry completes, the rest are skipped, the summary goes to the SW console.
+// Later emits short-circuit (there is nothing left to paint to).
+async function emitSavedTabsDriveProgress(drive, frame) {
+  if (drive.origin_dead) return false;
+  const payload = Object.assign({
+    type: 'saved_tabs_drive_progress',
+    drive_id: drive.drive_id,
+    total: drive.entries.length,
+  }, frame);
+  const delivered = await sendToTab(drive.origin_tab_id, payload);
+  if (!delivered) {
+    drive.origin_dead = true;
+    drive.cancel_requested = true;
+    logSw('saved-tabs drive ' + drive.drive_id + ': origin tab unreachable '
+      + '(progress send failed) — completing the in-flight entry, skipping '
+      + 'the rest (D8 cancellation semantics); summary goes to the SW console.');
+  }
+  return delivered;
+}
+
+// The request branch's handler: acceptance ack ONLY, answered IMMEDIATELY
+// (§6) — the mutex (G10) and the entries validation are synchronous; every
+// outcome of the drive itself rides saved_tabs_drive_progress frames.
+function handleSavedTabsDriveRequest(message, sender, sendResponse) {
+  const p = (message && message.payload && typeof message.payload === 'object') ? message.payload : {};
+  const entries = Array.isArray(p.entries) ? p.entries : [];
+  if (activeSavedTabsDrive) {
+    sendResponse({
+      __glimpse_bridge__: true,
+      ok: false,
+      error: 'a saved-tabs drive is already active (drive_id '
+        + activeSavedTabsDrive.drive_id + ') — one drive at a time (G10); '
+        + 'wait for its summary or cancel it',
+    });
+    return;
+  }
+  if (entries.length === 0) {
+    sendResponse({
+      __glimpse_bridge__: true,
+      ok: false,
+      error: 'saved_tabs_drive_request carries no entries — nothing to drive',
+    });
+    return;
+  }
+  const originTabId = (sender && sender.tab && sender.tab.id != null) ? sender.tab.id : null;
+  if (originTabId == null) {
+    sendResponse({
+      __glimpse_bridge__: true,
+      ok: false,
+      error: 'saved_tabs_drive_request must come from a Workflowy tab (no '
+        + 'sender tab id) — the origin tab is the drive progress console (A7)',
+    });
+    return;
+  }
+  // A missing drive_id is minted here (a console-posted request works, §7);
+  // the ack echoes whichever id the drive carries.
+  const driveId = (typeof p.drive_id === 'string' && p.drive_id)
+    ? p.drive_id
+    : ('std-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8));
+  activeSavedTabsDrive = {
+    drive_id: driveId,
+    origin_tab_id: originTabId,
+    entries,
+    index: 0,
+    cancel_requested: false,
+    window_id: null,
+    pending_apply: null,
+    origin_dead: false,
+  };
+  sendResponse({ __glimpse_bridge__: true, ok: true, drive_id: driveId });
+  // The drive runs DETACHED — the ack is an acceptance receipt only (§6).
+  runSavedTabsDrive(activeSavedTabsDrive).catch((e) => {
+    logSw('saved-tabs drive crashed:', e);
+  });
+}
+
+// @beacon[
+//   id=saved-tabs@drive-orchestrator,
+//   role=runSavedTabsDrive(drive): the sequential per-entry create → await-ready → deliver → settle state machine,
+//   slice_labels=nexus--glimpse-extension,nexus--broker,
+//   kind=ast,
+//   comment=Saved-Tabs Tier-2 DRIVE orchestrator (SW half, spec [ap:7S217K] §6/§8): strictly sequential (A5/G6) — per entry: cancel check (D6, between entries only), url admission (T5), create into the ONE new drive window (first entry chrome.windows.create unfocused, later entries chrome.tabs.create in that window, active:false — G1/D5 rev-2), await THAT tab's endpoint_register observation via pendingTabReadiness (the ONE hook in the frame-inspection branch — never a timer/poll, G2/D2; the ready cap is liveness hygiene), deliver alias+spec in ONE saved_tabs_drive_apply frame via sendToTab (spec by object identity — A1/G4), await the correlated saved_tabs_drive_apply_response (apply cap); a failing entry never aborts the rest (D7 — every failure named with phase+reason); progress frames per transition to the ORIGIN tab (D4; origin death = cancellation semantics, D8); terminal summary (G7/G8), then singleton + eviction marker cleared; entered via the saved_tabs_drive_request branch (handleSavedTabsDriveRequest — immediate acceptance ack, one-drive mutex G10); extension-INTERNAL kinds only — never the broker wire (A2),
+// ]
+async function runSavedTabsDrive(drive) {
+  // One terminal record per entry: name / state / phase / reason (G7).
+  const results = [];
+  try {
+    for (let i = 0; i < drive.entries.length; i++) {
+      drive.index = i;
+      const entry = (drive.entries[i] && typeof drive.entries[i] === 'object') ? drive.entries[i] : {};
+      const name = savedTabsDriveEntryName(entry, i);
+      // STEP 1 — cancel check (D6): between entries only; an in-flight entry
+      // always completes. This and all remaining entries are reported
+      // skipped-cancelled, then the summary.
+      if (drive.cancel_requested) {
+        for (let j = i; j < drive.entries.length; j++) {
+          const skipName = savedTabsDriveEntryName(drive.entries[j], j);
+          results.push({ name: skipName, state: 'skipped-cancelled' });
+          await emitSavedTabsDriveProgress(drive, {
+            kind: 'entry', entry_index: j, name: skipName, state: 'skipped-cancelled',
+          });
+        }
+        break;
+      }
+      // Entry boundary: the eviction marker advances BEFORE any create (D1).
+      await savedTabsDriveMarkerWrite(drive, i);
+      // STEP 2 — url admission (T5): an invalid entry fails loudly AT THAT
+      // entry with phase creating; the drive continues.
+      if (!savedTabsDriveUrlIsValid(entry.url)) {
+        const reason = 'invalid or missing url — expected an https URL on '
+          + 'workflowy.com or a *.workflowy.com host';
+        results.push({ name, state: 'failed', phase: 'creating', reason });
+        await emitSavedTabsDriveProgress(drive, {
+          kind: 'entry', entry_index: i, name, state: 'failed',
+          detail: 'creating — ' + reason,
+        });
+        continue;
+      }
+      // STEP 3 — create (G1/D5 rev-2): the drive's FIRST successful create
+      // opens ONE new window (unfocused — the restored estate lands together
+      // and never steals focus); later entries are tabs in that same window.
+      // The originating tab is never a drive target (it stays the progress
+      // console). Throw → failed (creating); next entry.
+      await emitSavedTabsDriveProgress(drive, {
+        kind: 'entry', entry_index: i, name, state: 'creating',
+      });
+      let tabId = null;
+      try {
+        if (drive.window_id == null) {
+          const win = await chrome.windows.create({ url: entry.url, focused: false });
+          if (!win || win.id == null || !Array.isArray(win.tabs)
+              || !win.tabs[0] || win.tabs[0].id == null) {
+            throw new Error('chrome.windows.create returned no usable window/tab');
+          }
+          drive.window_id = win.id;
+          tabId = win.tabs[0].id;
+        } else {
+          const tab = await chrome.tabs.create({ url: entry.url, windowId: drive.window_id, active: false });
+          if (!tab || tab.id == null) {
+            throw new Error('chrome.tabs.create returned no tab id');
+          }
+          tabId = tab.id;
+        }
+      } catch (e) {
+        const reason = (e && e.message) ? e.message : String(e);
+        results.push({ name, state: 'failed', phase: 'creating', reason });
+        await emitSavedTabsDriveProgress(drive, {
+          kind: 'entry', entry_index: i, name, state: 'failed',
+          detail: 'creating — ' + reason,
+        });
+        continue;
+      }
+      // STEP 4 — await readiness (G2/D2): arm the waiter on the created
+      // tab.id FIRST — synchronously after the create resolves, so no frame
+      // can slip between — then announce the transition. The
+      // endpoint_register / endpoint_update observation resolves it (the ONE
+      // hook); a removed tab rejects immediately; the cap is liveness hygiene
+      // only, never correctness-by-timer.
+      const readyPromise = armSavedTabsDriveTabReadiness(tabId);
+      await emitSavedTabsDriveProgress(drive, {
+        kind: 'entry', entry_index: i, name, state: 'awaiting-ready',
+      });
+      try {
+        await readyPromise;
+      } catch (e) {
+        const reason = (e && e.message) ? e.message : String(e);
+        results.push({ name, state: 'failed', phase: 'awaiting-ready', reason });
+        await emitSavedTabsDriveProgress(drive, {
+          kind: 'entry', entry_index: i, name, state: 'failed',
+          detail: 'awaiting-ready — ' + reason,
+        });
+        continue;
+      }
+      // STEP 5 — deliver alias + spec in ONE combined frame (A3/G3/G4): the
+      // spec rides BY OBJECT IDENTITY — nothing on this path reads,
+      // transforms or re-keys it (A1). sendToTab false = tab dead = failed
+      // entry (applying — tab unreachable).
+      await emitSavedTabsDriveProgress(drive, {
+        kind: 'entry', entry_index: i, name, state: 'applying',
+      });
+      const delivered = await sendToTab(tabId, {
+        type: 'saved_tabs_drive_apply',
+        drive_id: drive.drive_id,
+        entry_index: i,
+        alias: (typeof entry.alias === 'string') ? entry.alias : '',
+        spec: entry.spec,
+      });
+      if (!delivered) {
+        const reason = 'tab unreachable (saved_tabs_drive_apply delivery failed)';
+        results.push({ name, state: 'failed', phase: 'applying', reason });
+        await emitSavedTabsDriveProgress(drive, {
+          kind: 'entry', entry_index: i, name, state: 'failed',
+          detail: 'applying — ' + reason,
+        });
+        continue;
+      }
+      // STEP 6 — await the correlated terminal answer (§6): ok:true →
+      // settled; ok:false / cap timeout → failed (applying, detail). The
+      // receiver ALWAYS answers (bounded by its own long render timeout plus
+      // the socket-death settle, P7); the cap backstops a silently dead tab.
+      let response = null;
+      try {
+        response = await armSavedTabsDriveApplyResponse(drive, i);
+      } catch (e) {
+        const reason = (e && e.message) ? e.message : String(e);
+        results.push({ name, state: 'failed', phase: 'applying', reason });
+        await emitSavedTabsDriveProgress(drive, {
+          kind: 'entry', entry_index: i, name, state: 'failed',
+          detail: 'applying — ' + reason,
+        });
+        continue;
+      }
+      if (response && response.ok === true) {
+        results.push({ name, state: 'settled' });
+        await emitSavedTabsDriveProgress(drive, {
+          kind: 'entry', entry_index: i, name, state: 'settled',
+        });
+      } else {
+        const reason = (response && response.error)
+          ? response.error
+          : 'apply reported failure with no detail';
+        results.push({ name, state: 'failed', phase: 'applying', reason });
+        await emitSavedTabsDriveProgress(drive, {
+          kind: 'entry', entry_index: i, name, state: 'failed',
+          detail: 'applying — ' + reason,
+        });
+      }
+    }
+    // STEP 7 — terminal summary (G7/G8/A9): counts + every failure named
+    // with phase+reason. The summary only ever echoes what the apply
+    // responses reported — never a success the receiver did not confirm.
+    const applied = results.filter((r) => r.state === 'settled').length;
+    const skipped = results.filter((r) => r.state === 'skipped-cancelled').length;
+    const failedList = results.filter((r) => r.state === 'failed')
+      .map((r) => ({ name: r.name, phase: r.phase, reason: r.reason }));
+    if (drive.origin_dead) {
+      // D8: the origin tab is gone — the summary goes to the SW console,
+      // plus ONE best-effort aborted frame (§6 kinds table).
+      logSw('saved-tabs drive ' + drive.drive_id + ' summary (origin tab '
+        + 'gone): applied ' + applied + ', failed ' + failedList.length
+        + ', skipped ' + skipped + ' — ' + JSON.stringify(failedList));
+      await sendToTab(drive.origin_tab_id, {
+        type: 'saved_tabs_drive_progress',
+        drive_id: drive.drive_id,
+        kind: 'aborted',
+        entry_index: drive.index,
+        total: drive.entries.length,
+        detail: 'origin tab became unreachable mid-drive; the in-flight '
+          + 'entry completed, the rest were skipped (D8)',
+      });
+    } else {
+      await emitSavedTabsDriveProgress(drive, {
+        kind: 'summary', applied, failed: failedList, skipped,
+      });
+    }
+  } finally {
+    // G8: no drive state remains in the SW — singleton cleared, eviction
+    // marker cleared, whatever happened above.
+    if (activeSavedTabsDrive === drive) activeSavedTabsDrive = null;
+    try {
+      await chrome.storage.session.remove(SAVED_TABS_DRIVE_SESSION_KEY);
+    } catch (e) {
+      logSw('saved-tabs drive: eviction-marker clear failed:', e);
+    }
+  }
+}
+
+// D6: cancellation at the NEXT entry boundary; no page-side waiter (the
+// summary reports the cancellation). The drive_id must match the active
+// drive — a stale dialog can never cancel a newer drive (G10 family).
+function handleSavedTabsDriveCancel(message) {
+  const p = (message && message.payload && typeof message.payload === 'object') ? message.payload : {};
+  const drive = activeSavedTabsDrive;
+  if (!drive) {
+    logSw('saved-tabs drive cancel ignored: no active drive.');
+    return;
+  }
+  if (p.drive_id !== drive.drive_id) {
+    logSw('saved-tabs drive cancel ignored: drive_id mismatch (got '
+      + String(p.drive_id) + ', active ' + drive.drive_id + ').');
+    return;
+  }
+  if (!drive.cancel_requested) {
+    drive.cancel_requested = true;
+    logSw('saved-tabs drive ' + drive.drive_id + ': cancellation requested — '
+      + 'stopping at the next entry boundary (the in-flight entry completes).');
+  }
+}
+
+// The created tab's terminal answer for ONE entry (§6 step 6): matched to the
+// in-flight entry by drive_id + entry_index — the correlated-waiter idiom. A
+// late / duplicate / foreign response is ignored loudly (its entry already
+// settled or timed out; there is nothing to answer).
+function handleSavedTabsDriveApplyResponse(message) {
+  const p = (message && message.payload && typeof message.payload === 'object') ? message.payload : {};
+  const drive = activeSavedTabsDrive;
+  const waiter = drive ? drive.pending_apply : null;
+  if (!waiter || waiter.drive_id !== p.drive_id || waiter.entry_index !== p.entry_index) {
+    logSw('saved-tabs drive: apply response ignored (no pending entry matches '
+      + 'drive_id/entry_index)', p.drive_id, p.entry_index);
+    return;
+  }
+  waiter.resolve({
+    ok: p.ok === true,
+    error: (p.error != null) ? String(p.error) : undefined,
+  });
+}
+
+// Runs at top level on EVERY SW wake (bootstrap tail below). A marker
+// surviving into a fresh SW lifetime means the previous drive died with the
+// evicted worker — its in-memory state cannot exist here (D1). Report the
+// interruption LOUDLY to the origin tab (best effort — the tab may be gone),
+// clear the marker, and NEVER resume (U1: a rebuild-on-wake resume cannot
+// distinguish created-but-unready from delivered-but-unsettled across process
+// death; a wrong resume would duplicate a tab against the 1:1 invariant A3 —
+// a loud stop is the sanctioned behavior). Tabs already opened are
+// unaffected; the remainder is re-runnable by hand.
+async function checkSavedTabsDriveEvictionMarker() {
+  let marker = null;
+  try {
+    const stored = await chrome.storage.session.get(SAVED_TABS_DRIVE_SESSION_KEY);
+    marker = (stored && typeof stored === 'object') ? stored[SAVED_TABS_DRIVE_SESSION_KEY] : null;
+  } catch (e) {
+    logSw('saved-tabs drive: eviction-marker read failed:', e);
+    return;
+  }
+  if (!marker || typeof marker !== 'object') return;
+  const total = Number.isFinite(marker.total) ? marker.total : 0;
+  const nextIndex = Number.isFinite(marker.next_index) ? marker.next_index : 0;
+  logSw('saved-tabs drive ' + marker.drive_id + ' was INTERRUPTED: the '
+    + 'service worker was reclaimed mid-drive (entry ' + (nextIndex + 1)
+    + ' of ' + total + ' was next). Reporting to the origin tab and clearing '
+    + 'the marker; re-run the remaining entries by hand (no resume by '
+    + 'design, D1/U1).');
+  await sendToTab(marker.origin_tab_id, {
+    type: 'saved_tabs_drive_progress',
+    drive_id: marker.drive_id,
+    kind: 'aborted',
+    entry_index: nextIndex,
+    total: total,
+    detail: 'the extension service worker was reclaimed mid-drive; '
+      + 'interrupted before entry ' + (nextIndex + 1) + ' of ' + total
+      + '. Tabs already opened are unaffected; re-run the remaining '
+      + 'entries (no resume by design).',
+  });
+  try {
+    await chrome.storage.session.remove(SAVED_TABS_DRIVE_SESSION_KEY);
+  } catch (e) {
+    logSw('saved-tabs drive: eviction-marker clear failed:', e);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Outbound queue — cold-service-worker / not-yet-OPEN-socket race fix.
 //
 // MV3 evicts this service worker after ~30s idle; the only real WebSocket to
@@ -1080,6 +1599,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               if (prior && prior !== epId) endpointToTab.delete(prior);
               endpointToTab.set(epId, tabId);
               tabToEndpoint.set(tabId, epId);
+              // Saved-Tabs Tier-2 drive readiness (spec [ap:7S217K] G2/D2):
+              // the ONE notification site — a drive-created tab's
+              // endpoint_register / endpoint_update observation resolves its
+              // pendingTabReadiness waiter here, immediately after the routing
+              // map gains the endpoint. Event-true by construction: never a
+              // timer, never a poll (the ready cap is liveness hygiene only).
+              // browser_endpoint_register is deliberately NOT a readiness
+              // signal (G2 names register/update).
+              if (act === 'endpoint_register' || act === 'endpoint_update') {
+                const readyWaiter = pendingTabReadiness.get(tabId);
+                if (readyWaiter) readyWaiter.resolve(epId);
+              }
             }
           } else if (act === 'endpoint_unregister'
               || act === 'browser_endpoint_unregister') {
@@ -1332,6 +1863,31 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       return true;
     }
+    if (message.kind === 'saved_tabs_drive_request') {
+      // Saved Tabs (Tier-2) DRIVE start (spec [ap:7S217K] §6): the ack is
+      // IMMEDIATE — acceptance only (the one-drive mutex G10 + the entries
+      // validation are synchronous); every outcome of the drive itself rides
+      // saved_tabs_drive_progress frames to the origin tab.
+      // Extension-INTERNAL kind — never the broker wire (A2).
+      handleSavedTabsDriveRequest(message, sender, sendResponse);
+      return true;
+    }
+    if (message.kind === 'saved_tabs_drive_cancel') {
+      // D6: cancel at the next entry boundary; the summary reports it. No
+      // page-side waiter — the bridge-level ack mirrors the
+      // saved_tabs_spec_response idiom.
+      handleSavedTabsDriveCancel(message);
+      sendResponse({ __glimpse_bridge__: true, ok: true });
+      return true;
+    }
+    if (message.kind === 'saved_tabs_drive_apply_response') {
+      // The created tab's terminal answer for ONE entry (§6 step 6): matched
+      // to the in-flight entry by drive_id + entry_index (the
+      // correlated-waiter idiom of saved_tabs_spec_response).
+      handleSavedTabsDriveApplyResponse(message);
+      sendResponse({ __glimpse_bridge__: true, ok: true });
+      return true;
+    }
   }
   return false;
 });
@@ -1409,3 +1965,8 @@ chrome.runtime.onInstalled.addListener(() => {
 // just updates the schedule).
 ensureKeepaliveAlarm();
 connectWebSocket();
+// Saved-Tabs Tier-2 (spec [ap:7S217K] D1): runs on EVERY SW wake (top level)
+// — a drive marker surviving into a fresh SW lifetime means the previous
+// drive died with the evicted worker: report the interruption loudly to the
+// origin tab (best effort) and clear the marker. Never resumes (U1).
+checkSavedTabsDriveEvictionMarker();
