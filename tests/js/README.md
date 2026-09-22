@@ -8,6 +8,7 @@ The repo's dependency-free JavaScript harnesses live here:
 - `test_saved_tabs_export_import.js` — Saved Tabs (Tier-0) export/import pure functions: the one-payload-format assembly byte-diffed against the 10 harvested tab specs, the 4-way row classification, tolerant import parse, label derivation, and the exact-match group_id pre-validation.
 - `test_saved_tabs_tier1.js` — Saved Tabs (Tier-1) file + Anchor-Dock routes: timestamped export filename, dock-run name identification (emoji/AP-ID strip, prefix match), created-date recency pick, ```json payload extraction from composed markdown, last-used-dock localStorage round-trip, and static one-serializer / read-only-dock-route wiring locks.
 - `test_f12_force_override_popup.js` — U5 fail-closed override row: `dispatchF12RefreshAction` carries `force:true` only on an explicit force; `executeF12PopupAction`'s two-step in-popup confirm arms before dispatching; source-shape locks for the row's key/alwaysLast/confirmFirst wiring and the widened 0-9 key gates.
+- `test_slice_group_durable_read.js` — U7 durable read for slice-group state: the `get_slice_group_config` branch answers `expand_groups`/`active_group` from chrome.storage via the SW `get_expand_groups` bridge kind (behavioral round trip with a getter-trapped stale mirror), the sync→local migration fallback rides the one merge authority, bridge failure is a loud `success:false` with no mirror fallback, the sync-blob vocab still comes from the mirror, plus §14 wiring locks (no third copy, write protocol unchanged).
 
 ## Run
 
@@ -18,6 +19,7 @@ node tests/js/test_carto_heartbeat_widget.js
 node tests/js/test_saved_tabs_export_import.js
 node tests/js/test_saved_tabs_tier1.js
 node tests/js/test_f12_force_override_popup.js
+node tests/js/test_slice_group_durable_read.js
 ```
 
 Exit code 0 = all pass, 1 = failure. **Zero dependencies** — no npm install, no

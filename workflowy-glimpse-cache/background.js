@@ -1035,8 +1035,10 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
     // (see EXPAND_GROUPS_LOCAL_KEY). A change here -- a widget edit, an MCP
     // create/update_slice_group, a sibling tab, or the one-time migration --
     // must re-broadcast the MERGED settings so every tab's in-memory mirror
-    // (and the F8 / server slice-group config reads that source from it) stays
-    // current.
+    // stays current. Since U7 ([ap:256S33]) the mirror is the DISPLAY cache
+    // (F8, the widget table); the server's slice-group config reads go to the
+    // durable store via get_expand_groups and never consult it, so a late
+    // echo can no longer feed a stale merge base.
     if (changes[EXPAND_GROUPS_LOCAL_KEY]) {
       logSw('Slice-group defs changed in local storage; broadcasting to tabs.');
       broadcastExtensionSettings();
@@ -1195,6 +1197,41 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             sendResponse({ __glimpse_bridge__: true, ok: !chrome.runtime.lastError,
               error: chrome.runtime.lastError ? String(chrome.runtime.lastError) : undefined });
           });
+        });
+      } catch (e) {
+        sendResponse({ __glimpse_bridge__: true, ok: false, error: String(e) });
+      }
+      return true; // async response
+    }
+    if (message.kind === 'get_expand_groups') {
+      // U7 ([ap:256S33]): the durable READ twin of set_expand_groups. Answers
+      // the CURRENT expand_groups/active_group from chrome.storage via the ONE
+      // merge authority loadExtensionSettings() (sync blob + local key + the
+      // one-time migration fallback — no new merge logic here, and no new copy
+      // of the settings anywhere). Deliberately NOT sourced from any tab's
+      // in-memory mirror: the page-world get_slice_group_config handler asks
+      // for this so the server's read-modify-write merge base is the durable
+      // store every writer completes into — a late broadcast echo (which can
+      // revert a tab's mirror) or a broker route to a lagging tab can no
+      // longer feed a stale base. The content-bridge forwards
+      // expand_groups/active_group transparently into the page's
+      // bridge_response payload; ok:false makes the page handler fail loudly
+      // (never fall back to the mirror for group state).
+      try {
+        loadExtensionSettings().then((settings) => {
+          sendResponse({
+            __glimpse_bridge__: true,
+            ok: true,
+            expand_groups: Array.isArray(settings && settings.expand_groups)
+              ? settings.expand_groups
+              : [],
+            active_group: (settings && settings.active_group != null)
+              ? settings.active_group
+              : null,
+          });
+        }).catch((e) => {
+          sendResponse({ __glimpse_bridge__: true, ok: false,
+            error: (e && e.message) ? e.message : String(e) });
         });
       } catch (e) {
         sendResponse({ __glimpse_bridge__: true, ok: false, error: String(e) });

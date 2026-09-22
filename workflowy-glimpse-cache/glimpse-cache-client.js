@@ -2595,70 +2595,115 @@
             // button's NESTED settings read). The server asks THIS tab for its
             // LIVE slice-group + postfix config so it — the SINGLE settings
             // reader — can compile the Workflowy membership search string
-            // server-side. We answer from the in-memory extensionSettings
-            // mirror (kept fresh by adoptExtensionSettings on every broadcast),
-            // echoing request_id so the broker routes the reply back to ONLY
-            // the originating MCP server (generic request_id rail). The server
-            // never trusts the client to compile; it only reads config here.
-            let _sliceGroups = [];
-            let _sliceActive = null;
-            try {
-              if (typeof GlimpseHotkeys !== 'undefined'
-                  && GlimpseHotkeys.normalizeExpandGroups
-                  && GlimpseHotkeys.resolveActiveGroupId) {
-                _sliceGroups = GlimpseHotkeys.normalizeExpandGroups(
-                  extensionSettings.expand_groups,
-                );
-                _sliceActive = GlimpseHotkeys.resolveActiveGroupId(
-                  extensionSettings.active_group, _sliceGroups,
-                );
-              } else {
-                _sliceGroups = Array.isArray(extensionSettings.expand_groups)
-                  ? extensionSettings.expand_groups : [];
-                _sliceActive = extensionSettings.active_group || null;
+            // server-side. U7 ([ap:256S33]): the GROUP state (expand_groups /
+            // active_group) is answered from the DURABLE STORE —
+            // chrome.storage via the SW's get_expand_groups bridge kind — NOT
+            // from the in-memory extensionSettings mirror. The mirror has two
+            // unsequenced write paths (persistExpandGroups' synchronous
+            // self-update + the late storage.onChanged broadcast echo adopted
+            // by adoptExtensionSettings), so it can be transiently REVERTED;
+            // answering from it fed the server's read-modify-write a stale
+            // merge base, and sequential single-field updates reverted each
+            // other (the [-N] order-index flicker rode inside the reverted
+            // stored name). The mirror remains the source for the sync-blob
+            // VOCABULARY below (postfix words, global-never list, note-session
+            // vocab — race-free data classes that never ride the local
+            // expand_groups key). A failed durable read is a LOUD failure
+            // (success:false) — NEVER a silent mirror fallback for group
+            // state. Echoing request_id so the broker routes the reply back to
+            // ONLY the originating MCP server (generic request_id rail). The
+            // server never trusts the client to compile; it only reads config
+            // here.
+            requestDurableExpandGroups().then((durable) => {
+              if (!durable || durable.ok !== true) {
+                ws.send(JSON.stringify({
+                  action: 'get_slice_group_config_result',
+                  success: false,
+                  error: 'durable expand_groups read via the service worker failed: '
+                    + ((durable && durable.error) || 'unknown bridge error')
+                    + ' (no in-memory mirror fallback for group state)',
+                  request_id: request.request_id,
+                }));
+                return;
               }
-            } catch (e) { /* fall through to raw */ }
-            const _cfgReply = {
-              action: 'get_slice_group_config_result',
-              success: true,
-              // Canonical groups (each { id, name, prefixes, root_uuid }).
-              expand_groups: _sliceGroups,
-              active_group: _sliceActive,
-              // Postfix words + global-never-expand list (server joins/uses).
-              // S05 render_lens Stage-0 context needs both slice policy and
-              // Anchor Dock boundary vocabulary from this ONE config read.
-              // These are tiny shared-settings lists, not document content.
-              note_session_tags: GlimpseHotkeys.parseExpandTagPrefixes(
-                extensionSettings.note_session_tags
-              ).map((tag) => tag.startsWith('#') ? tag : `#${tag}`),
-              note_session_local_postfixes:
-                Array.isArray(extensionSettings.note_session_local_postfixes)
-                && extensionSettings.note_session_local_postfixes.length
-                  ? extensionSettings.note_session_local_postfixes.filter(
-                      (x) => typeof x === 'string' && x.trim()
-                    )
-                  : ['local'],
-              // FAVORITE-ANCHOR postfix words: the same bare-word filter +
-              // ['fav'] fallback idiom as the local list. The LensSpec
-              // Stage-0 Dock boundary classifies with the FULL family
-              // vocabulary from this ONE config read, so a --fav-only Dock
-              // must be recognised here too (a missing key would leave that
-              // boundary on the shipped default words).
-              note_session_favorite_postfixes:
-                Array.isArray(extensionSettings.note_session_favorite_postfixes)
-                && extensionSettings.note_session_favorite_postfixes.length
-                  ? extensionSettings.note_session_favorite_postfixes.filter(
-                      (x) => typeof x === 'string' && x.trim()
-                    )
-                  : ['fav'],
-              f8_postfix_auto_expand: extensionSettings.f8_postfix_auto_expand || 'expand',
-              f8_postfix_suppress: extensionSettings.f8_postfix_suppress || 'suppress',
-              f8_postfix_deprecated: extensionSettings.f8_postfix_deprecated || 'deprecated',
-              f8_global_never_expand_tags: Array.isArray(extensionSettings.f8_global_never_expand_tags)
-                ? extensionSettings.f8_global_never_expand_tags : [],
-              request_id: request.request_id,
-            };
-            ws.send(JSON.stringify(_cfgReply));
+              let _sliceGroups = [];
+              let _sliceActive = null;
+              try {
+                if (typeof GlimpseHotkeys !== 'undefined'
+                    && GlimpseHotkeys.normalizeExpandGroups
+                    && GlimpseHotkeys.resolveActiveGroupId) {
+                  _sliceGroups = GlimpseHotkeys.normalizeExpandGroups(
+                    durable.expand_groups,
+                  );
+                  _sliceActive = GlimpseHotkeys.resolveActiveGroupId(
+                    durable.active_group, _sliceGroups,
+                  );
+                } else {
+                  _sliceGroups = Array.isArray(durable.expand_groups)
+                    ? durable.expand_groups : [];
+                  _sliceActive = durable.active_group || null;
+                }
+              } catch (e) { /* fall through to raw */ }
+              const _cfgReply = {
+                action: 'get_slice_group_config_result',
+                success: true,
+                // Canonical groups (each { id, name, prefixes, root_uuid }) —
+                // sourced from the durable store (U7), normalized exactly as
+                // the mirror-sourced reply always was.
+                expand_groups: _sliceGroups,
+                active_group: _sliceActive,
+                // Postfix words + global-never-expand list (server joins/uses).
+                // S05 render_lens Stage-0 context needs both slice policy and
+                // Anchor Dock boundary vocabulary from this ONE config read.
+                // These are tiny shared-settings lists, not document content.
+                // Still sourced from the in-memory mirror: sync-blob data
+                // classes, race-free — U7 changes ONLY the group-state source.
+                note_session_tags: GlimpseHotkeys.parseExpandTagPrefixes(
+                  extensionSettings.note_session_tags
+                ).map((tag) => tag.startsWith('#') ? tag : `#${tag}`),
+                note_session_local_postfixes:
+                  Array.isArray(extensionSettings.note_session_local_postfixes)
+                  && extensionSettings.note_session_local_postfixes.length
+                    ? extensionSettings.note_session_local_postfixes.filter(
+                        (x) => typeof x === 'string' && x.trim()
+                      )
+                    : ['local'],
+                // FAVORITE-ANCHOR postfix words: the same bare-word filter +
+                // ['fav'] fallback idiom as the local list. The LensSpec
+                // Stage-0 Dock boundary classifies with the FULL family
+                // vocabulary from this ONE config read, so a --fav-only Dock
+                // must be recognised here too (a missing key would leave that
+                // boundary on the shipped default words).
+                note_session_favorite_postfixes:
+                  Array.isArray(extensionSettings.note_session_favorite_postfixes)
+                  && extensionSettings.note_session_favorite_postfixes.length
+                    ? extensionSettings.note_session_favorite_postfixes.filter(
+                        (x) => typeof x === 'string' && x.trim()
+                      )
+                    : ['fav'],
+                f8_postfix_auto_expand: extensionSettings.f8_postfix_auto_expand || 'expand',
+                f8_postfix_suppress: extensionSettings.f8_postfix_suppress || 'suppress',
+                f8_postfix_deprecated: extensionSettings.f8_postfix_deprecated || 'deprecated',
+                f8_global_never_expand_tags: Array.isArray(extensionSettings.f8_global_never_expand_tags)
+                  ? extensionSettings.f8_global_never_expand_tags : [],
+                request_id: request.request_id,
+              };
+              ws.send(JSON.stringify(_cfgReply));
+            }).catch((e) => {
+              // The async branch runs OUTSIDE the dispatch's synchronous
+              // try/catch — any handler exception must still produce a LOUD
+              // shaped reply so the server never hangs until its transport
+              // timeout (and never silently answers from the mirror).
+              try {
+                ws.send(JSON.stringify({
+                  action: 'get_slice_group_config_result',
+                  success: false,
+                  error: 'get_slice_group_config handler failed: '
+                    + ((e && e.message) ? e.message : String(e)),
+                  request_id: request.request_id,
+                }));
+              } catch (e2) { /* socket already gone; server times out loudly */ }
+            });
           } else if (request.action === 'get_current_modal_render_spec') {
             // @beacon[
             //   id=glimpse-md-dock@ws-get-current-modal-render-spec,
@@ -10277,8 +10322,9 @@
   // id flavors (grp-dashed · grp-hex-nodash · bare 32-hex) are distinct strings
   // and must never cross-match. PURE (groups injected) for testability; the
   // caller sources `groups` from currentExpandGroupsCopy() — the in-memory
-  // mirror of chrome.storage.local that the server's own get_slice_group_config
-  // query reads.
+  // mirror of chrome.storage.local (a DISPLAY cache since U7, [ap:256S33]:
+  // the server's own get_slice_group_config query reads the durable store via
+  // the SW, not this mirror).
   // @beacon[
   //   id=saved-tabs@group-id-exists,
   //   role=function savedTabsGroupIdExists(groupId, groups),
@@ -10937,7 +10983,8 @@
   // server normalizers) and run the MANDATORY group pre-validation
   // ([ap:HIH414] ruling 5): a slice/slice_override spec's group_id must exist
   // EXACTLY in the stored slice-group defs (chrome.storage.local mirror — the
-  // same source the server's get_slice_group_config query reads) BEFORE
+  // same store the server's get_slice_group_config query reads durably via the
+  // SW since U7, [ap:256S33]) BEFORE
   // anything is applied, so a stale/foreign id can never reach the server's
   // silent active/first-group fallback. raw_root needs no group check (the
   // server resolves the root against the nodes cache; misses fail loudly);
@@ -12195,6 +12242,69 @@
       try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ }
       try { document.body.removeChild(a); } catch (e) { /* ignore */ }
     }, 0);
+  }
+
+  // U7 ([ap:256S33]): the durable READ twin of persistExpandGroups — a
+  // Promise wrapper over the same bridge idiom (postMessage with a
+  // correlationId + a transient sw-to-page listener + a timeout, exactly like
+  // requestSavedTabsCollection). Asks the SW's 'get_expand_groups' handler for
+  // the CURRENT expand_groups/active_group from chrome.storage via
+  // loadExtensionSettings() (the ONE merge authority, incl. its sync-migration
+  // fallback — no new merge logic anywhere). Deliberately NOT sourced from the
+  // in-memory extensionSettings mirror: the mirror is written by two
+  // unsequenced paths (persistExpandGroups' synchronous self-update and the
+  // late storage.onChanged broadcast echo adopted by adoptExtensionSettings),
+  // so it can be transiently REVERTED — and the server's
+  // get_slice_group_config read-modify-write merge base must be the durable
+  // store every writer completes into, no matter which tab the broker routes
+  // the read to. Resolves the bridge response payload
+  // { ok, expand_groups?, active_group?, error? } — never throws; ok:false
+  // means the caller fails loudly (NEVER a mirror fallback for group state).
+  // The 10s timeout stays below the server's own 15s get_slice_group_config
+  // transport timeout so the loud failure reply arrives before the server
+  // gives up.
+  function requestDurableExpandGroups() {
+    return new Promise((resolve) => {
+      const corr = 'getexp-' + Date.now().toString(36) + '-'
+        + Math.random().toString(36).slice(2, 8);
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { window.removeEventListener('message', onResp); } catch (e) { /* ignore */ }
+        resolve({ ok: false, error: 'no response from the extension (timed out)' });
+      }, 10000);
+      function onResp(ev) {
+        if (ev.source !== window) return;
+        const m = ev.data;
+        if (!m || m[BRIDGE_SENTINEL] !== true || m.direction !== 'sw-to-page') return;
+        if (m.correlationId !== corr) return;
+        const p = m.payload || {};
+        if (p.type !== 'bridge_response') return;
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try { window.removeEventListener('message', onResp); } catch (e) { /* ignore */ }
+        resolve(p);
+      }
+      try {
+        window.addEventListener('message', onResp);
+        window.postMessage({
+          [BRIDGE_SENTINEL]: true,
+          direction: 'page-to-sw',
+          kind: 'get_expand_groups',
+          correlationId: corr,
+          payload: {},
+        }, '*');
+      } catch (e) {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          try { window.removeEventListener('message', onResp); } catch (e2) { /* ignore */ }
+          resolve({ ok: false, error: String(e) });
+        }
+      }
+    });
   }
 
   // Persist the canonical expand_groups array + active_group id. Normalizes

@@ -26670,6 +26670,24 @@ def _unpersistable_global_never_leaves(
     return affected
 
 
+# U7 ([ap:256S33] postcondition 2) — the ONE server-side serializer for the
+# slice-group config read-modify-write. Every server RMW over the whole
+# expand_groups array holds this lock from BEFORE its _resolve_slice_group_config
+# read until the set_slice_groups ack returns, so two parallel tool calls
+# serialize (the second reads only after the first's write completed) instead of
+# interleaving read-read-write-write and silently dropping a field. The four —
+# and ONLY four — sites: _slice_group_update_core, _slice_group_create_core,
+# _slice_group_delete_impl, and _merge_persist_lens_impl's T2 identity-check +
+# atomic create/reuse commit. Server-local by design (this process is the single
+# slice-group policy owner); it is NOT a distributed lock and guards no data of
+# its own — it is synchronization, not a third copy of the settings (the merge
+# base is the durable chrome.storage.local state the tab answers from, per U7
+# postcondition 1). Never re-entered: none of the four sites calls another while
+# holding it (merge.persist commits through _write_slice_group_config directly,
+# NOT through the create/update cores).
+_SLICE_GROUP_CONFIG_LOCK: asyncio.Lock = asyncio.Lock()
+
+
 async def _write_slice_group_config(
     groups: list[dict[str, Any]],
     active_group_id: str | None,
@@ -26697,21 +26715,24 @@ async def _write_slice_group_config(
 async def _slice_group_delete_impl(
     group_handle: str, target_tab: str | None = None
 ) -> dict[str, Any]:
-    groups, active_id, _postfixes, _global_never, _reply = (
-        await _resolve_slice_group_config(target_tab)
-    )
-    chosen, error = _resolve_slice_group_handle(groups, group_handle)
-    if error is not None or chosen is None:
-        raise _S07OperationError(
-            "group_resolution_failed",
-            str((error or {}).get("error") or "Slice group did not resolve."),
-            error,
+    # U7 ([ap:256S33]): RMW site 3/4 — serialized by _SLICE_GROUP_CONFIG_LOCK
+    # from the config read until the write ack (see the lock's definition).
+    async with _SLICE_GROUP_CONFIG_LOCK:
+        groups, active_id, _postfixes, _global_never, _reply = (
+            await _resolve_slice_group_config(target_tab)
         )
-    deleted_id = str(chosen.get("id") or "")
-    next_groups = [dict(group) for group in groups if str(group.get("id") or "") != deleted_id]
-    active_cleared = bool(deleted_id and active_id == deleted_id)
-    next_active = None if active_cleared else active_id
-    ack = await _write_slice_group_config(next_groups, next_active, target_tab)
+        chosen, error = _resolve_slice_group_handle(groups, group_handle)
+        if error is not None or chosen is None:
+            raise _S07OperationError(
+                "group_resolution_failed",
+                str((error or {}).get("error") or "Slice group did not resolve."),
+                error,
+            )
+        deleted_id = str(chosen.get("id") or "")
+        next_groups = [dict(group) for group in groups if str(group.get("id") or "") != deleted_id]
+        active_cleared = bool(deleted_id and active_id == deleted_id)
+        next_active = None if active_cleared else active_id
+        ack = await _write_slice_group_config(next_groups, next_active, target_tab)
     return {
         "success": True,
         "deleted": _slice_group_public_view(dict(chosen), active_id),
@@ -26936,92 +26957,99 @@ async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
         )
 
     try:
-        groups_t2, active_t2, pf_t2, gn_t2, _reply_t2 = (
-            await _resolve_slice_group_config(target_tab)
-        )
-        t2_postfix_words = (
-            str(pf_t2.get("auto_expand") or DEFAULT_AUTO_EXPAND_POSTFIX),
-            str(pf_t2.get("suppress") or DEFAULT_SUPPRESS_POSTFIX),
-            str(pf_t2.get("deprecated") or DEFAULT_DEPRECATED_POSTFIX),
-        )
-        if t2_postfix_words != postfix_words:
-            raise _S07OperationError(
-                "generated_group_conflict",
-                "Slice postfix configuration changed between the T1 materialization and T2 commit; verified tags remain, but persistence was refused. Retry after reconciling the residue.",
-                {"t1_postfixes": postfix_words, "t2_postfixes": t2_postfix_words},
+        # U7 ([ap:256S33]): RMW site 4/4 — the fresh T2 identity check + atomic
+        # create/reuse commit is this orchestrator's config read-modify-write;
+        # _SLICE_GROUP_CONFIG_LOCK serializes it against the other three sites
+        # from the T2 read until the write ack. The T1 snapshot / lens
+        # evaluation / tag mutation above stay OUTSIDE the lock (it is never
+        # held across any other await chain).
+        async with _SLICE_GROUP_CONFIG_LOCK:
+            groups_t2, active_t2, pf_t2, gn_t2, _reply_t2 = (
+                await _resolve_slice_group_config(target_tab)
             )
-        groups_t2 = [dict(group) for group in groups_t2]
-        exact_t2, identity_t2 = _generated_group_identity(
-            groups_t2,
-            group_name=group_name,
-            root_uuid=root_uuid,
-            tag=target_tag,
-        )
-        report["identity"]["t2"] = identity_t2
-        _merge_target_family_safety(
-            groups=groups_t2,
-            parsed_lens=parsed,
-            tag=target_tag,
-            postfix_words=postfix_words,
-            global_never=tuple(gn_t2 or ()),
-            exempt_group_id=(str(exact_t2.get("id") or "") if exact_t2 else None),
-        )
-
-        auto_description = (
-            "Generated from recursive LensSpec: "
-            + json.dumps(
-                lens_spec_to_wire(evaluation.canonical_lens),
-                sort_keys=True,
-                separators=(",", ":"),
+            t2_postfix_words = (
+                str(pf_t2.get("auto_expand") or DEFAULT_AUTO_EXPAND_POSTFIX),
+                str(pf_t2.get("suppress") or DEFAULT_SUPPRESS_POSTFIX),
+                str(pf_t2.get("deprecated") or DEFAULT_DEPRECATED_POSTFIX),
             )
-        )
-        config_changed = False
-        description_preserved = False
-        if exact_t2 is None:
-            import uuid as _uuid
+            if t2_postfix_words != postfix_words:
+                raise _S07OperationError(
+                    "generated_group_conflict",
+                    "Slice postfix configuration changed between the T1 materialization and T2 commit; verified tags remain, but persistence was refused. Retry after reconciling the residue.",
+                    {"t1_postfixes": postfix_words, "t2_postfixes": t2_postfix_words},
+                )
+            groups_t2 = [dict(group) for group in groups_t2]
+            exact_t2, identity_t2 = _generated_group_identity(
+                groups_t2,
+                group_name=group_name,
+                root_uuid=root_uuid,
+                tag=target_tag,
+            )
+            report["identity"]["t2"] = identity_t2
+            _merge_target_family_safety(
+                groups=groups_t2,
+                parsed_lens=parsed,
+                tag=target_tag,
+                postfix_words=postfix_words,
+                global_never=tuple(gn_t2 or ()),
+                exempt_group_id=(str(exact_t2.get("id") or "") if exact_t2 else None),
+            )
 
-            record = {
-                "id": _uuid.uuid4().hex,
-                "name": group_name,
-                "prefixes": [target_tag],
-                "root_uuid": root_uuid,
-                "description": (
-                    requested_description
-                    if description_supplied
-                    else auto_description
-                ),
-                "default_sort_by": "none",
-                "default_sort_direction": "asc",
-            }
-            groups_t2.append(record)
-            config_changed = True
-        else:
-            record = exact_t2
-            if description_supplied:
-                if str(record.get("description") or "") != requested_description:
-                    record["description"] = requested_description
-                    config_changed = True
+            auto_description = (
+                "Generated from recursive LensSpec: "
+                + json.dumps(
+                    lens_spec_to_wire(evaluation.canonical_lens),
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+            )
+            config_changed = False
+            description_preserved = False
+            if exact_t2 is None:
+                import uuid as _uuid
+
+                record = {
+                    "id": _uuid.uuid4().hex,
+                    "name": group_name,
+                    "prefixes": [target_tag],
+                    "root_uuid": root_uuid,
+                    "description": (
+                        requested_description
+                        if description_supplied
+                        else auto_description
+                    ),
+                    "default_sort_by": "none",
+                    "default_sort_direction": "asc",
+                }
+                groups_t2.append(record)
+                config_changed = True
             else:
-                description_preserved = True
-        next_active = active_t2
-        if make_active and str(active_t2 or "") != str(record.get("id") or ""):
-            next_active = str(record.get("id") or "")
-            config_changed = True
-        if config_changed:
-            ack = await _write_slice_group_config(groups_t2, next_active, target_tab)
-            persisted_groups = list(ack.get("expand_groups") or groups_t2)
-            persisted_active = ack.get("active_group", next_active)
-            record = next(
-                (
-                    group
-                    for group in persisted_groups
-                    if str(group.get("id") or "") == str(record.get("id") or "")
-                ),
-                record,
-            )
-        else:
-            persisted_groups = groups_t2
-            persisted_active = active_t2
+                record = exact_t2
+                if description_supplied:
+                    if str(record.get("description") or "") != requested_description:
+                        record["description"] = requested_description
+                        config_changed = True
+                else:
+                    description_preserved = True
+            next_active = active_t2
+            if make_active and str(active_t2 or "") != str(record.get("id") or ""):
+                next_active = str(record.get("id") or "")
+                config_changed = True
+            if config_changed:
+                ack = await _write_slice_group_config(groups_t2, next_active, target_tab)
+                persisted_groups = list(ack.get("expand_groups") or groups_t2)
+                persisted_active = ack.get("active_group", next_active)
+                record = next(
+                    (
+                        group
+                        for group in persisted_groups
+                        if str(group.get("id") or "") == str(record.get("id") or "")
+                    ),
+                    record,
+                )
+            else:
+                persisted_groups = groups_t2
+                persisted_active = active_t2
         changed = changed or config_changed
         report["slice_group"] = {
             "success": True,
@@ -32323,7 +32351,14 @@ def build_slice_group_registry() -> OperationRegistry:
         OperationSpec(
             family="slice_group", verb="update",
             cache_backed=False,
-            summary="Update one persisted slice group resolved separately from its new name.",
+            summary=(
+                "Update one persisted slice group resolved separately from its new name. "
+                "Durable read-modify-write: every update merges onto the CURRENT persisted "
+                "config (chrome.storage.local, read through the extension's service worker - "
+                "never a tab's in-memory mirror) under the server's one slice-group config "
+                "lock, so sequential single-field updates never revert each other; a rename "
+                "that omits the stored [n] order index preserves it."
+            ),
             side_effects=("config_mutation",), async_mode="never",
             params_schema={"type":"object","properties":{"group_handle":group_handle,"name":string_null,"description":string_null,"tags":{"type":["string","array","null"],"items":{"type":"string"}},"root_handle":string_null,"default_sort_by":sort_by,"default_sort_direction":sort_direction,"make_active":{"type":"boolean"},"target_tab":string_null},"required":["group_handle"],"additionalProperties":False},
             returns={"description":"Standardized mutation acknowledgement preserving normalization reports."},
@@ -35231,43 +35266,48 @@ async def _slice_group_create_core(
             return {"success": False, "error": "name is required (non-empty)."}
         if not (isinstance(root_uuid, str) and root_uuid.strip()):
             return {"success": False, "error": "root_uuid is required (non-empty)."}
-        groups, active_id, postfixes, _gn, _reply = (
-            await _resolve_slice_group_config(target_tab)
-        )
-        norm = normalize_slice_group_tags(
-            tags,
-            auto_expand_postfix=postfixes["auto_expand"],
-            suppress_postfix=postfixes["suppress"],
-            deprecated_postfix=postfixes["deprecated"],
-        )
-        _default_sort_by, _default_sort_direction = _slice_group_default_sort_fields(
-            {
-                "default_sort_by": default_sort_by,
-                "default_sort_direction": default_sort_direction,
+        # U7 ([ap:256S33]): RMW site 2/4 — serialized by
+        # _SLICE_GROUP_CONFIG_LOCK from the config read until the write ack
+        # (see the lock's definition), so parallel writers append to the
+        # CURRENT array instead of each other's stale bases.
+        async with _SLICE_GROUP_CONFIG_LOCK:
+            groups, active_id, postfixes, _gn, _reply = (
+                await _resolve_slice_group_config(target_tab)
+            )
+            norm = normalize_slice_group_tags(
+                tags,
+                auto_expand_postfix=postfixes["auto_expand"],
+                suppress_postfix=postfixes["suppress"],
+                deprecated_postfix=postfixes["deprecated"],
+            )
+            _default_sort_by, _default_sort_direction = _slice_group_default_sort_fields(
+                {
+                    "default_sort_by": default_sort_by,
+                    "default_sort_direction": default_sort_direction,
+                }
+            )
+            new_group = {
+                "id": _uuid.uuid4().hex,
+                "name": name.strip(),
+                "prefixes": norm["bases"],
+                "root_uuid": root_uuid.strip(),
+                "description": (description or "").strip(),
+                "default_sort_by": _default_sort_by,
+                "default_sort_direction": _default_sort_direction,
             }
-        )
-        new_group = {
-            "id": _uuid.uuid4().hex,
-            "name": name.strip(),
-            "prefixes": norm["bases"],
-            "root_uuid": root_uuid.strip(),
-            "description": (description or "").strip(),
-            "default_sort_by": _default_sort_by,
-            "default_sort_direction": _default_sort_direction,
-        }
-        next_groups = list(groups) + [new_group]
-        next_active = new_group["id"] if make_active else active_id
-        ws_conn, ws_queue = await get_ws_connection_with_grace_wait(max_wait_seconds=6.0)
-        if not (ws_conn and ws_queue):
-            return {"success": False, "error": "No live Workflowy tab to persist the slice group."}
-        client = get_client()
-        ack = await client.set_slice_groups(
-            ws_connection=ws_conn,
-            ws_queue=ws_queue,
-            expand_groups=next_groups,
-            active_group=next_active,
-            target_tab=target_tab,
-        )
+            next_groups = list(groups) + [new_group]
+            next_active = new_group["id"] if make_active else active_id
+            ws_conn, ws_queue = await get_ws_connection_with_grace_wait(max_wait_seconds=6.0)
+            if not (ws_conn and ws_queue):
+                return {"success": False, "error": "No live Workflowy tab to persist the slice group."}
+            client = get_client()
+            ack = await client.set_slice_groups(
+                ws_connection=ws_conn,
+                ws_queue=ws_queue,
+                expand_groups=next_groups,
+                active_group=next_active,
+                target_tab=target_tab,
+            )
         persisted = list(ack.get("expand_groups") or next_groups)
         persisted_active = ack.get("active_group") or next_active
         created = next(
@@ -35334,6 +35374,30 @@ async def create_slice_group(
     )
 
 
+def _reattach_stored_order_index(stored_name: str, new_name: str) -> str:
+    """Preserve the stored ``[n]`` order index when a rename omits it (U7).
+
+    [ap:256S33] postcondition 3: the trailing ``[-N]`` leaf index and the
+    leading ``[n]`` expander index are DATA of the stored name's grammar.
+    Both names are parsed with the ONE grammar authority
+    (:func:`parse_slice_group_name` in f8_slice_policy — no hand-rolled
+    suffix parsing). When the supplied new name carries NO order index and
+    the stored name carried one, the stored index is re-attached in the
+    stored form: ``… [N]`` on the last segment for a leaf, or the ``[n]``
+    prefix for an expander. An explicitly supplied index is honored
+    verbatim (that is how an index changes). Explicit REMOVAL of an index
+    by rename is not supported (recorded, Tier 3 — no caller has ever had
+    that path). Pure; no I/O.
+    """
+    stored_parts = parse_slice_group_name(stored_name)
+    new_parts = parse_slice_group_name(new_name)
+    if new_parts["index"] is not None or stored_parts["index"] is None:
+        return new_name
+    if stored_parts["is_expander"]:
+        return f"[{stored_parts['index']}]{new_name}"
+    return f"{new_name} [{stored_parts['index']}]"
+
+
 @_legacy_tool(
     name="update_slice_group",
     description=(
@@ -35386,72 +35450,83 @@ async def _slice_group_update_core(
     try:
         if not isinstance(group_handle, str) or not group_handle.strip():
             return {"success": False, "error": "Provide group_handle to identify the group."}
-        groups, active_id, postfixes, _gn, _reply = (
-            await _resolve_slice_group_config(target_tab)
-        )
-        resolved, error = _resolve_slice_group_handle(groups, group_handle)
-        if error:
-            return error
-        idx = next(
-            (
-                i
-                for i, group in enumerate(groups)
-                if str(group.get("id")) == str(resolved.get("id"))
-            ),
-            -1,
-        )
-        if idx < 0:
-            return {"success": False, "error": f"Slice group {group_handle!r} disappeared during resolution."}
-
-        next_groups = [dict(g) for g in groups]
-        target = next_groups[idx]
-        collapsed: list = []
-        dropped: list = []
-        if isinstance(canonical_name, str) and canonical_name.strip():
-            target["name"] = canonical_name.strip()
-        if description is not None:
-            target["description"] = str(description).strip()
-        if root_handle is not None:
-            target["root_uuid"] = str(root_handle).strip()
-        if default_sort_by is not None or default_sort_direction is not None:
-            existing_sort_by, existing_sort_direction = _slice_group_default_sort_fields(target)
-            next_sort_by, next_sort_direction = _slice_group_default_sort_fields(
-                {
-                    "default_sort_by": (
-                        default_sort_by if default_sort_by is not None else existing_sort_by
-                    ),
-                    "default_sort_direction": (
-                        default_sort_direction
-                        if default_sort_direction is not None
-                        else existing_sort_direction
-                    ),
-                }
+        # U7 ([ap:256S33]): RMW site 1/4 — serialized by
+        # _SLICE_GROUP_CONFIG_LOCK from the config read until the write ack
+        # (see the lock's definition), so a parallel create/update/delete/
+        # merge.persist can never interleave a stale base into this merge.
+        async with _SLICE_GROUP_CONFIG_LOCK:
+            groups, active_id, postfixes, _gn, _reply = (
+                await _resolve_slice_group_config(target_tab)
             )
-            target["default_sort_by"] = next_sort_by
-            target["default_sort_direction"] = next_sort_direction
-        if tags is not None:
-            norm = normalize_slice_group_tags(
-                tags,
-                auto_expand_postfix=postfixes["auto_expand"],
-                suppress_postfix=postfixes["suppress"],
-                deprecated_postfix=postfixes["deprecated"],
+            resolved, error = _resolve_slice_group_handle(groups, group_handle)
+            if error:
+                return error
+            idx = next(
+                (
+                    i
+                    for i, group in enumerate(groups)
+                    if str(group.get("id")) == str(resolved.get("id"))
+                ),
+                -1,
             )
-            target["prefixes"] = norm["bases"]
-            collapsed = norm["collapsed"]
-            dropped = norm["dropped"]
+            if idx < 0:
+                return {"success": False, "error": f"Slice group {group_handle!r} disappeared during resolution."}
 
-        next_active = str(target.get("id")) if make_active else active_id
-        ws_conn, ws_queue = await get_ws_connection_with_grace_wait(max_wait_seconds=6.0)
-        if not (ws_conn and ws_queue):
-            return {"success": False, "error": "No live Workflowy tab to persist the slice group."}
-        client = get_client()
-        ack = await client.set_slice_groups(
-            ws_connection=ws_conn,
-            ws_queue=ws_queue,
-            expand_groups=next_groups,
-            active_group=next_active,
-            target_tab=target_tab,
-        )
+            next_groups = [dict(g) for g in groups]
+            target = next_groups[idx]
+            collapsed: list = []
+            dropped: list = []
+            if isinstance(canonical_name, str) and canonical_name.strip():
+                # U7 postcondition 3: the [n] order index rides INSIDE the
+                # stored name and is data, not decoration — a rename that
+                # omits it preserves the stored one (ONE grammar parser, no
+                # hand-rolled suffix logic); an explicit index is honored.
+                target["name"] = _reattach_stored_order_index(
+                    str(target.get("name") or ""), canonical_name.strip()
+                )
+            if description is not None:
+                target["description"] = str(description).strip()
+            if root_handle is not None:
+                target["root_uuid"] = str(root_handle).strip()
+            if default_sort_by is not None or default_sort_direction is not None:
+                existing_sort_by, existing_sort_direction = _slice_group_default_sort_fields(target)
+                next_sort_by, next_sort_direction = _slice_group_default_sort_fields(
+                    {
+                        "default_sort_by": (
+                            default_sort_by if default_sort_by is not None else existing_sort_by
+                        ),
+                        "default_sort_direction": (
+                            default_sort_direction
+                            if default_sort_direction is not None
+                            else existing_sort_direction
+                        ),
+                    }
+                )
+                target["default_sort_by"] = next_sort_by
+                target["default_sort_direction"] = next_sort_direction
+            if tags is not None:
+                norm = normalize_slice_group_tags(
+                    tags,
+                    auto_expand_postfix=postfixes["auto_expand"],
+                    suppress_postfix=postfixes["suppress"],
+                    deprecated_postfix=postfixes["deprecated"],
+                )
+                target["prefixes"] = norm["bases"]
+                collapsed = norm["collapsed"]
+                dropped = norm["dropped"]
+
+            next_active = str(target.get("id")) if make_active else active_id
+            ws_conn, ws_queue = await get_ws_connection_with_grace_wait(max_wait_seconds=6.0)
+            if not (ws_conn and ws_queue):
+                return {"success": False, "error": "No live Workflowy tab to persist the slice group."}
+            client = get_client()
+            ack = await client.set_slice_groups(
+                ws_connection=ws_conn,
+                ws_queue=ws_queue,
+                expand_groups=next_groups,
+                active_group=next_active,
+                target_tab=target_tab,
+            )
         persisted = list(ack.get("expand_groups") or next_groups)
         persisted_active = ack.get("active_group") or next_active
         updated = next(
@@ -35465,7 +35540,12 @@ async def _slice_group_update_core(
             "short_name_collisions": (
                 _short_name_collisions(
                     groups,
-                    canonical_name.strip(),
+                    # U7: advise on the ACTUAL stored name (post order-index
+                    # preservation), not the raw supplied string — identical
+                    # for leaves (the parser strips the trailing index from
+                    # short_name) and truthful for an expander re-attachment
+                    # (an expander candidate yields no rows by design).
+                    str(target.get("name") or ""),
                     exclude_id=str(target.get("id") or ""),
                 )
                 if isinstance(canonical_name, str) and canonical_name.strip()
