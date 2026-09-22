@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 
@@ -368,6 +369,79 @@ def test_param_alias_registration_validation(aliases):
             },
             param_aliases=aliases,
         )
+
+
+def test_harmless_ignored_params_drop_before_validation_and_stay_out_of_describe():
+    """Unit B mechanism pair-mirror of the alias test above: registered keys
+    pass the gate and are dropped -- never forwarded, whatever their value."""
+    registry = OperationRegistry("demo", "Demo operations.")
+    registry.register(
+        _spec(
+            params_schema={
+                "type": "object",
+                "properties": {"dock_handle": {"type": "string"}},
+                "required": ["dock_handle"],
+                "additionalProperties": False,
+            },
+            param_harmless_ignored=("headings_only",),
+        )
+    )
+
+    # The echo handler returns exactly the params it received, so each result
+    # proves the harmless key never reached the handler -- for ANY value.
+    for value in (True, False, None, "nonsense", 0, {"nested": True}):
+        assert asyncio.run(
+            dispatch_operation(
+                registry, "run", {"dock_handle": "D", "headings_only": value}
+            )
+        ) == {"dock_handle": "D"}
+
+    # An unrelated unknown key is still rejected by the same gate.
+    forbidden = asyncio.run(
+        dispatch_operation(registry, "run", {"dock_handle": "D", "bogus": 1})
+    )
+    assert forbidden["error"]["code"] == "forbidden_parameter"
+
+    # Invisible on every describe surface -- and a harmless-only registry gets
+    # NO legacy_field_aliases index note (the slips discipline, not the
+    # legacy aliases' one: silent acceptance is the feature).
+    full = registry.describe_full("run")
+    assert "headings_only" not in full["params_schema"]["properties"]
+    assert "headings_only" not in json.dumps(full, default=str)
+    index = registry.describe_index()
+    assert "headings_only" not in json.dumps(index, default=str)
+    assert "legacy_field_aliases" not in index
+
+
+@pytest.mark.parametrize(
+    "harmless",
+    [
+        ("dock_handle",),                    # collides with a canonical property
+        ("node_id",),                         # collides with a param alias key
+        ("headings_only", "headings_only"),   # duplicate entry
+        ("",),                                # empty name
+        (None,),                              # non-string entry
+        None,                                 # not iterable
+        42,                                   # not iterable
+    ],
+)
+def test_harmless_ignored_registration_validation(harmless):
+    with pytest.raises(OperationSpecError):
+        _spec(
+            params_schema={
+                "type": "object",
+                "properties": {"dock_handle": {"type": "string"}},
+                "additionalProperties": False,
+            },
+            param_aliases={"node_id": "dock_handle"},
+            param_harmless_ignored=harmless,
+        )
+
+
+def test_harmless_ignored_default_is_empty_and_entries_normalize_to_tuple():
+    assert _spec().param_harmless_ignored == ()
+    spec = _spec(param_harmless_ignored=["headings_only"])
+    assert spec.param_harmless_ignored == ("headings_only",)
 
 
 def test_job_and_mutation_ack_helpers_preserve_normalized_shapes():

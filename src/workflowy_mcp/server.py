@@ -31156,6 +31156,10 @@ def build_anchor_registry() -> OperationRegistry:
             ),
             related=("anchor.dock.render",), handler=_peek,
             param_aliases={"max_chars":"max_name_chars"},
+            # A peek is headings-only by construction -- agents habitually
+            # pass the render-pipeline knob anyway, so it is registered
+            # harmless and dropped at the gate (silent; Unit B, [ap:4HF09K]).
+            param_harmless_ignored=("headings_only",),
         ),
         OperationSpec(
             family="anchor", verb="dock.render",

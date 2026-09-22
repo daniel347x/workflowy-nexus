@@ -302,6 +302,10 @@ def test_b_slips_absent_from_every_describe_surface():
             properties = full["params_schema"].get("properties") or {}
             assert not set(properties).intersection(SLIPS), (name, spec.verb)
             assert not set(spec.param_aliases).intersection(SLIPS), (name, spec.verb)
+            assert not set(spec.param_harmless_ignored).intersection(SLIPS), (
+                name,
+                spec.verb,
+            )
             assert not _COMPOUND_SLIP_RE.search(json.dumps(full, default=str)), (
                 name,
                 spec.verb,
@@ -327,13 +331,37 @@ def test_b_no_slip_is_a_published_key_or_alias_of_any_verb():
     If a slip were a schema property or a legacy alias of any verb, tolerating
     it would put the slip spelling on that published surface -- so the table
     must not contain such a spelling (``node_id``, ``tag``, ``symbol``, ... are
-    deliberately absent for exactly this reason).
+    deliberately absent for exactly this reason).  The same holds for the
+    per-verb harmless-ignored registry (Unit B): a slip spelling registered
+    harmless would be silently dropped instead of mapped, so no slip may be a
+    registered harmless argument of any verb either.
     """
     for name, registry in _all_registries().items():
         for spec in registry.operations():
             properties = set(spec.params_schema.get("properties") or {})
             assert not properties.intersection(SLIPS), (name, spec.verb)
             assert not set(spec.param_aliases).intersection(SLIPS), (name, spec.verb)
+            assert not set(spec.param_harmless_ignored).intersection(SLIPS), (
+                name,
+                spec.verb,
+            )
+
+
+def test_harmless_ignored_registration_is_bounded_to_dock_peek_headings_only():
+    """Unit B bound: the first and ONLY harmless-ignored registration is
+    anchor.dock.peek -> headings_only, across every family registry; the key
+    is not advertised in the published anchor tool schema (the fixed
+    {verb, params} envelope cannot carry per-verb keys)."""
+    registered = {
+        (registry.family, spec.verb): tuple(spec.param_harmless_ignored)
+        for registry in _all_registries().values()
+        for spec in registry.operations()
+        if spec.param_harmless_ignored
+    }
+    assert registered == {("anchor", "dock.peek"): ("headings_only",)}
+    tools = _run(server.mcp.list_tools())
+    anchor_tool = next(tool for tool in tools if tool.name == "anchor")
+    assert "headings_only" not in json.dumps(anchor_tool.parameters, default=str)
 
 
 # ---------------------------------------------------------------------------

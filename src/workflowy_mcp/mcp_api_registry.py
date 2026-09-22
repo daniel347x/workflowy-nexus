@@ -124,7 +124,7 @@ def _is_read_safe_verb(verb: str) -> bool:
 #   role=📦 OperationSpec,
 #   slice_labels=nexus--mcp-api,nexus--architecture,
 #   kind=ast,
-#   comment=Frozen single-source contract for one public family operation: canonical identity, aliases, real params JSON Schema, effects, async metadata, describe mini-skill metadata, declared domain error vocabulary, and async handler. Registration metadata is deep-frozen so executable behavior cannot drift through caller mutation.
+#   comment=Frozen single-source contract for one public family operation: canonical identity, aliases, harmless-ignored params, real params JSON Schema, effects, async metadata, describe mini-skill metadata, declared domain error vocabulary, and async handler. Registration metadata is deep-frozen so executable behavior cannot drift through caller mutation.
 # ]
 @dataclass(frozen=True)
 class OperationSpec:
@@ -142,6 +142,13 @@ class OperationSpec:
     handler: Callable[[dict[str, Any]], Awaitable[Any]]
     cache_backed: bool
     param_aliases: Mapping[str, str] = field(default_factory=dict)
+    # Harmless-ignored arguments: the drop-sibling of ``param_aliases``,
+    # registered per verb in exactly the same way.  A registered key passes
+    # the validation gate and is then DROPPED before the handler runs --
+    # never mapped, never forwarded, whatever its value.  Deliberately
+    # advertised on no published surface (the tolerated-slips discipline,
+    # not the legacy-alias index note); silent acceptance is the feature.
+    param_harmless_ignored: tuple[str, ...] = ()
     aliases: tuple[str, ...] = ()
     domain_error_codes: tuple[str, ...] = ()
 
@@ -227,6 +234,36 @@ class OperationSpec:
                 )
             param_aliases[legacy_name] = canonical_name
 
+        # Harmless-ignored registration, validated exactly like the alias
+        # registry above: a harmless key must not be a canonical property
+        # (then it is a real parameter, not harmless) and must not be one of
+        # this verb's alias keys (a key cannot be both mapped and dropped).
+        try:
+            param_harmless_ignored = tuple(self.param_harmless_ignored)
+        except TypeError as exc:
+            raise OperationSpecError(
+                "param_harmless_ignored must be an iterable of strings"
+            ) from exc
+        for harmless_name in param_harmless_ignored:
+            if not isinstance(harmless_name, str) or not harmless_name:
+                raise OperationSpecError(
+                    "param_harmless_ignored entries must be non-empty parameter names"
+                )
+            if harmless_name in canonical_properties:
+                raise OperationSpecError(
+                    f"harmless-ignored parameter {harmless_name!r} collides "
+                    f"with a canonical property"
+                )
+            if harmless_name in param_aliases:
+                raise OperationSpecError(
+                    f"harmless-ignored parameter {harmless_name!r} collides "
+                    f"with a param alias"
+                )
+        if len(set(param_harmless_ignored)) != len(param_harmless_ignored):
+            raise OperationSpecError(
+                "param_harmless_ignored must not contain duplicates"
+            )
+
         try:
             aliases = tuple(self.aliases)
         except TypeError as exc:
@@ -280,6 +317,7 @@ class OperationSpec:
         object.__setattr__(self, "side_effects", effects)
         object.__setattr__(self, "params_schema", _deep_freeze(schema))
         object.__setattr__(self, "param_aliases", _deep_freeze(param_aliases))
+        object.__setattr__(self, "param_harmless_ignored", param_harmless_ignored)
         object.__setattr__(self, "returns", _deep_freeze(dict(self.returns)))
         object.__setattr__(self, "examples", _deep_freeze(examples))
         object.__setattr__(self, "related", related)
@@ -839,6 +877,30 @@ def _apply_param_aliases(
     return normalized
 
 
+def _apply_harmless_param_drop(
+    spec: OperationSpec, params: dict[str, Any]
+) -> dict[str, Any]:
+    """Drop registered harmless-ignored keys before canonical validation.
+
+    Sibling of ``_apply_param_aliases`` on the same normalization seam: a
+    key registered in ``spec.param_harmless_ignored`` passes the validation
+    gate without invalidating the call and is then dropped -- never mapped,
+    never forwarded to the handler, whatever its value.  Silent by design
+    (no warning, no informational output); advertised on no published
+    surface.  Registration discipline lives with the field's validation in
+    ``OperationSpec.__post_init__`` and the developer documentation.
+    """
+
+    if not spec.param_harmless_ignored:
+        return params
+    if not any(key in params for key in spec.param_harmless_ignored):
+        return params
+    normalized = dict(params)
+    for harmless_name in spec.param_harmless_ignored:
+        normalized.pop(harmless_name, None)
+    return normalized
+
+
 # @beacon[
 #   id=mcp-api@dispatch-operation,
 #   role=⚡ dispatch_operation(registry, verb, params, error_logger, operation_boundary),
@@ -987,6 +1049,7 @@ async def _dispatch_operation_core(
 
     try:
         normalized_params = _apply_param_aliases(spec, normalized_params)
+        normalized_params = _apply_harmless_param_drop(spec, normalized_params)
         normalized_params = _apply_tolerated_key_slips(spec, normalized_params)
         validate_params(spec, normalized_params)
     except OperationValidationError as exc:

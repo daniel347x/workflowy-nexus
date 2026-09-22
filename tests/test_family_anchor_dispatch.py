@@ -176,6 +176,12 @@ def test_anchor_registry_metadata_aliases_domain_codes_and_registration():
     assert "dock_family_not_on_node" in registry.resolve("dock.update").domain_error_codes
     assert registry.resolve("dock.render").param_aliases == {"since": "recent", "tail": "recent"}
     assert registry.resolve("dock.peek").param_aliases == {"max_chars": "max_name_chars"}
+    # Unit B: the one harmless-ignored registration; every other anchor verb
+    # keeps the empty default.
+    assert registry.resolve("dock.peek").param_harmless_ignored == ("headings_only",)
+    assert [
+        spec.verb for spec in registry.operations() if spec.param_harmless_ignored
+    ] == ["dock.peek"]
     assert registry.resolve("dock.list").param_aliases == {"max_chars": "max_name_chars"}
     assert registry.resolve("point.remove_id").param_aliases == {"node_id": "node_handle"}
     assert "ap_id_exists" in registry.resolve("point.assign_id").domain_error_codes
@@ -199,6 +205,85 @@ def test_anchor_registry_metadata_aliases_domain_codes_and_registration():
     names = {tool.name for tool in asyncio.run(server.mcp.list_tools())}
     assert "anchor" in names
     assert {"list_anchors", "create_anchor", "update_anchor", "add_to_anchor"}.isdisjoint(names)
+
+
+def test_dock_peek_harmless_headings_only_is_dropped_at_the_gate(monkeypatch):
+    """Unit B verb-level contract: dock.peek accepts headings_only with ANY
+    value and returns the normal peek; everything else at the gate is
+    unchanged. On the pre-fix tree every headings_only call below failed with
+    forbidden_parameter (verified on 0feac7a)."""
+    calls = []
+
+    async def peek(handle, tab, **kwargs):
+        calls.append((handle, tab, kwargs))
+        return {"success": True, "rows": []}
+
+    monkeypatch.setattr(server, "_anchor_dock_peek_impl", peek)
+    registry = server.build_anchor_registry()
+
+    baseline = asyncio.run(
+        dispatch_operation(registry, "dock.peek", {"dock_handle": "D"})
+    )
+    assert baseline["rows"] == []
+
+    with_true = asyncio.run(
+        dispatch_operation(
+            registry, "dock.peek", {"dock_handle": "D", "headings_only": True}
+        )
+    )
+    with_false = asyncio.run(
+        dispatch_operation(
+            registry, "dock.peek", {"dock_handle": "D", "headings_only": False}
+        )
+    )
+    # Both succeed, both return the normal peek, and the results AND the impl
+    # calls are identical -- the value is ignored, the key is dropped.
+    assert with_true == baseline
+    assert with_false == baseline
+    assert calls[0] == calls[1] == calls[2]
+
+    # An unrelated forbidden parameter is still rejected.
+    bogus = asyncio.run(
+        dispatch_operation(registry, "dock.peek", {"dock_handle": "D", "bogus": 1})
+    )
+    assert bogus["error"]["code"] == "forbidden_parameter"
+    assert len(calls) == 3  # rejected at the gate; the impl was never reached
+
+    # Existing alias behaviour unchanged, including composition with the
+    # harmless key in one envelope.
+    aliased = asyncio.run(
+        dispatch_operation(
+            registry, "dock.peek", {"dock_handle": "D", "max_chars": 12}
+        )
+    )
+    assert aliased == baseline
+    assert calls[3][2]["max_chars"] == 12
+    both = asyncio.run(
+        dispatch_operation(
+            registry,
+            "dock.peek",
+            {"dock_handle": "D", "max_chars": 12, "headings_only": True},
+        )
+    )
+    assert both == baseline
+    assert calls[4][2]["max_chars"] == 12
+    conflict = asyncio.run(
+        dispatch_operation(
+            registry,
+            "dock.peek",
+            {"dock_handle": "D", "max_chars": 12, "max_name_chars": 20},
+        )
+    )
+    assert conflict["error"]["code"] == "forbidden_parameter"
+
+    # Documented Unit B bound (out of scope, recorded for Dan): the tolerated
+    # slip spelling `headings` is still rejected on dock.peek -- only the
+    # exact `headings_only` key is registered harmless, and the slips mapper
+    # only maps onto real schema properties.
+    slip = asyncio.run(
+        dispatch_operation(registry, "dock.peek", {"dock_handle": "D", "headings": True})
+    )
+    assert slip["error"]["code"] == "forbidden_parameter"
 
 
 def test_dock_list_include_local_and_canonical_rows(monkeypatch):
