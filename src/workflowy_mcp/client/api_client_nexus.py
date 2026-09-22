@@ -4616,7 +4616,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=carto-rev-md-preview@materialize-from-document-forest,
     #   slice_labels=nexus--glimpse-extension,nexus--md-preview,core-v1-keep,build-v1,
     #   kind=ast,
-    #   comment=Phase 0.5 Step 5 (ap:EXECLDG) the SHARED MATERIALIZER CORE: build a MaterializedRenderDocument from a concrete document_forest + a (canonical or None) focus. This is the ONE place row construction, focus resolution (exact-or-error), render_forest construction, and render-forest-keyed policy live -- the producers (render_stage2_filter_sort, _render_slice_row_view, compose_markdown_modal_view, the DOM-capture dispatch) differ ONLY in how they obtain document_forest and converge here. OWNS: (1) document_rows via _iter_markdown_focus_rows over the UNPRUNED document_forest (focus never shrinks the top-half list); (2) focus resolution via _resolve_focus_index_path + _node_uuid_at_index_path round-trip -- a canonical focus that fails to resolve raises FocusResolutionError (exact-or-error §5-Correction#3/§9; NO whole-document / first-occurrence / uuid-set degrade), a root-row focus (top-level node, empty ancestor_path) is treated as the whole rooted document, and None renders the whole document; (3) render_forest via a NOTE-PRESERVING option-Y builder (_focused_render_forest_with_origin) that keeps every retained note INTACT (v3.1 hazard-a) and records each render node's ORIGIN document index_path so policy can be re-keyed exactly; (4) policy_by_occurrence: rebase VALUES computed from the UNPRUNED document_forest (hazard-b immune) then RE-KEYED to render-forest coords via the origin map (v3.3 #2) -- NOT recomputed over the pruned tree (which would lose an off-path sibling's shallower depth) -- PLUS the cause-labeled body-suppression sets: breadcrumb (focus spine, occurrence-keyed), deprecated (uuid-keyed), and, when the producer passes chronological=True, the U6 CHRONOLOGICAL-ANCESTOR cause (ap:E03BN3, Dan's ruling 'any chronological sort of any form never displays ancestor notes'): the occurrence/index-path-keyed STRICT PREFIXES of collect_leaf_branches(render_forest) -- every non-leaf of the FINAL forest (root included when non-leaf) renders heading-only, leaf notes print, computed ONLY here (never uuid-keyed, never producer-side; the ancestor_notes teaching opt-out is folded into the boolean by the producer); (5) focused node_count/depth over render_forest. Pure: builds shadow dicts; the input document_forest is never mutated. WIRED since Phase 0.5 Steps 6-12b (ap:S12BREMAIN / ap:S12BSURG): every production render path materializes through it, and the composer (_build_markdown_preview_from_tree) is focus-agnostic, consuming render_forest + policy_by_occurrence.
+    #   comment=Phase 0.5 Step 5 (ap:EXECLDG) the SHARED MATERIALIZER CORE: build a MaterializedRenderDocument from a concrete document_forest + a (canonical or None) focus. This is the ONE place row construction, focus resolution (exact-or-error), render_forest construction, and render-forest-keyed policy live -- the producers (render_stage2_filter_sort, _render_slice_row_view, compose_markdown_modal_view, the DOM-capture dispatch, and -- Unit C, ap:W53A69 -- the bare live-DOM GLIMPSE compose in workflowy_glimpse, BOTH its in-memory and output_file-fallback sites) differ ONLY in how they obtain document_forest and converge here. OWNS: (1) document_rows via _iter_markdown_focus_rows over the UNPRUNED document_forest (focus never shrinks the top-half list); (2) focus resolution via _resolve_focus_index_path + _node_uuid_at_index_path round-trip -- a canonical focus that fails to resolve raises FocusResolutionError (exact-or-error §5-Correction#3/§9; NO whole-document / first-occurrence / uuid-set degrade), a root-row focus (top-level node, empty ancestor_path) is treated as the whole rooted document, and None renders the whole document; (3) render_forest via a NOTE-PRESERVING option-Y builder (_focused_render_forest_with_origin) that keeps every retained note INTACT (v3.1 hazard-a) and records each render node's ORIGIN document index_path so policy can be re-keyed exactly; (4) policy_by_occurrence: rebase VALUES computed from the UNPRUNED document_forest (hazard-b immune) then RE-KEYED to render-forest coords via the origin map (v3.3 #2) -- NOT recomputed over the pruned tree (which would lose an off-path sibling's shallower depth) -- PLUS the cause-labeled body-suppression sets: breadcrumb (focus spine, occurrence-keyed), deprecated (uuid-keyed), and, when the producer passes chronological=True, the U6 CHRONOLOGICAL-ANCESTOR cause (ap:E03BN3, Dan's ruling 'any chronological sort of any form never displays ancestor notes'): the occurrence/index-path-keyed STRICT PREFIXES of collect_leaf_branches(render_forest) -- every non-leaf of the FINAL forest (root included when non-leaf) renders heading-only, leaf notes print, computed ONLY here (never uuid-keyed, never producer-side; the ancestor_notes teaching opt-out is folded into the boolean by the producer); (5) focused node_count/depth over render_forest. Pure: builds shadow dicts; the input document_forest is never mutated. WIRED since Phase 0.5 Steps 6-12b (ap:S12BREMAIN / ap:S12BSURG): every production render path materializes through it, and the composer (_build_markdown_preview_from_tree) is focus-agnostic, consuming render_forest + policy_by_occurrence.
     # ]
     def materialize_from_document_forest(
         cls,
@@ -5434,8 +5434,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         keyed :class:`RenderPolicy`. Breadcrumb body-suppression then comes from
         that policy's OCCURRENCE / index-path-keyed set (consulted per node via
         ``render_policy.emit_body_false_for``), NOT from any tree mutation or
-        in-walk sibling skipping. With ``render_policy=None`` (an unfocused
-        caller) every body renders -- the plain whole-tree GLIMPSE.
+        in-walk sibling skipping. With ``render_policy=None`` every body
+        renders -- a legacy/test-only shape: since Unit C (ap:W53A69) EVERY
+        production caller, the bare live-DOM GLIMPSE included, materializes
+        and passes the policy (unfocused producers get empty suppression sets,
+        so the whole-document render is unchanged; a chronological one carries
+        the occurrence-keyed chronological-ancestor cause).
 
         HISTORY: the legacy in-composer focus machinery (the focus_* params, the
         uuid-SET focus fallback, the index-path positional prune, and the
@@ -8563,6 +8567,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         if _sort_dir not in ("asc", "desc"):
             _sort_dir = "asc"
 
+        # UNIT C (ap:E03BN3 / ap:W53A69, ledger CF-7): THE chronological-render
+        # signal for the bare live-DOM compose, computed ONCE from the SAME
+        # normalized sort + SinceSpec the reorder/since steps below consume --
+        # exactly like every other producer (mirrors producer 3,
+        # _glimpse_dispatch_dom_capture). A window-form since is chronological
+        # on its OWN axis even without a presentation sort (apply_since_to_forest
+        # Forms A/B: no 'requires a sort' rejection exists there); an item-count
+        # tail alone is a document-order presentation and stays inert. The
+        # live-DOM surface carries no RenderProjectionSpec, so there is no
+        # ancestor_notes opt-out to fold in here.
+        _chronological_gl = _since_render_is_chronological(_sort_by, since)
+
         logger = _ClientLogger()
 
         # Max time we wait for the Chrome/Electron extension to extract + return DOM.
@@ -8693,13 +8709,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             preview_nodes = children
 
                         _ho_policy = None
+                        _ho_counts = None
                         if headings_only:
                             from ..cache_render_spec import RenderPolicy
                             from ..node_child_counts import build_direct_child_counts
 
-                            _ho_policy = RenderPolicy(direct_child_counts=build_direct_child_counts(
+                            # Computed ONCE (Unit C): the full/UUID branch below
+                            # keeps consuming _ho_policy unchanged; the markdown
+                            # branch feeds the SAME index to the materializer.
+                            _ho_counts = build_direct_child_counts(
                                 self._modal_cache_nodes_by_id()
-                            ))
+                            )
+                            _ho_policy = RenderPolicy(direct_child_counts=_ho_counts)
                         if as_markdown:
                             # ROOT REGIME SEED (zoom-inside-source-file fix),
                             # shared with the docked modal so GLIMPSE==modal
@@ -8779,12 +8800,34 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                     _sorted_preview_nodes = (
                                         _pruned2 if _pruned2 is not None else []
                                     )
-                            preview_markdown = self._build_markdown_preview_from_tree(
+                            # UNIT C (ap:E03BN3 / ap:W53A69, ledger CF-7): the
+                            # bare live-DOM compose routes through the ONE shared
+                            # materializer like every other producer (mirrors
+                            # _glimpse_dispatch_dom_capture / compose_markdown_
+                            # modal_view): the chronological-ancestor cause set
+                            # is computed ONLY inside the materializer -- no
+                            # producer-side ancestor set, no second suppression
+                            # path. focus is always None on this surface (no
+                            # RenderProjectionSpec), so render_forest is the
+                            # whole note-preserving clone of the sorted+since-
+                            # pruned forest and the policy's rebase entries
+                            # equal the composer's inline fallback by
+                            # construction (Step-4 unfocused parity): document
+                            # order stays byte-identical, while a chronological
+                            # render withholds every non-leaf note body
+                            # (headings, rows, counts, order unchanged).
+                            _mrd_gl = self.materialize_from_document_forest(
                                 _sorted_preview_nodes,
+                                direct_child_counts=_ho_counts,
+                                deprecated_ids=None,  # live DOM has no Phase-2 DEPBOD set
+                                chronological=_chronological_gl,
+                            )
+                            preview_markdown = self._build_markdown_preview_from_tree(
+                                _mrd_gl.render_forest,
                                 suppress_metadata=suppress_metadata,
                                 root_in_non_md_file=_glimpse_root_seed,
                                 headings_only=headings_only,
-                                render_policy=_ho_policy,
+                                render_policy=_mrd_gl.policy_by_occurrence,
                             )
                         else:
                             # FULL (UUID/JSON) mode — Task C: surface the
@@ -8897,17 +8940,29 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                         _of_sorted_nodes = (
                                             _of_pruned2 if _of_pruned2 is not None else []
                                         )
-                                from ..cache_render_spec import RenderPolicy
                                 from ..node_child_counts import build_direct_child_counts
 
-                                preview_md = self._build_markdown_preview_from_tree(
+                                # UNIT C: the fallback re-render routes through
+                                # the materializer EXACTLY like the in-memory
+                                # compose above, so the on-disk .md keeps
+                                # matching the returned preview byte-for-byte --
+                                # chronological ancestor-note suppression
+                                # included (the same _chronological_gl flag).
+                                _mrd_of = self.materialize_from_document_forest(
                                     _of_sorted_nodes,
+                                    direct_child_counts=(
+                                        build_direct_child_counts(_of_since_cache)
+                                        if headings_only else None
+                                    ),
+                                    deprecated_ids=None,
+                                    chronological=_chronological_gl,
+                                )
+                                preview_md = self._build_markdown_preview_from_tree(
+                                    _mrd_of.render_forest,
                                     suppress_metadata=suppress_metadata,
                                     root_in_non_md_file=_of_root_seed,
                                     headings_only=headings_only,
-                                    render_policy=(RenderPolicy(direct_child_counts=build_direct_child_counts(
-                                        _of_since_cache
-                                    )) if headings_only else None),
+                                    render_policy=_mrd_of.policy_by_occurrence,
                                 )
 
                             # S04 Remediation Chain 5 (work-order item 4):
