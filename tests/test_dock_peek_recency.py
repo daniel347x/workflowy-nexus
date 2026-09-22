@@ -7,6 +7,13 @@ the recency knobs did not exist (schema `additionalProperties: False` rejects
 them), rows stored the tag-stripped title as `name`, the compact default
 budget was 256, and the public property was `tail` with `since` as its only
 alias.
+
+U3 ([ap:SSVIC9] / [ap:BSDRR0]) moved the direction pins: ``recent=N`` no
+longer implies ``sort_direction='desc'`` -- ascending is the default
+EVERYWHERE and descending is an explicit opt-in; ``recent=N`` still SELECTS
+the N newest. The order assertions below lock the new behaviour and are
+mutation-sensitive against the pre-U3 code (d6f5b38), where a bare ``recent``
+flipped the presentation newest-first.
 """
 from __future__ import annotations
 
@@ -127,24 +134,34 @@ def test_neither_knob_is_identity_in_document_order():
     assert describe_dock_peek_selection(selection, sort, recursive=False) == ""
 
 
-def test_recent_defaults_to_modified_newest_first_and_sinks_missing():
+def test_recent_defaults_to_modified_selects_newest_presents_ascending_and_sinks_missing():
     rows, selection, sort = apply_dock_peek_recency(
         _rows(), recent=2, recent_by=None, sort_by=None, sort_direction=None
     )
-    assert [r["uuid"] for r in rows] == ["c", "a"]
+    # U3 (SSVIC9): the SELECTION is still the N newest by modified (c, a);
+    # the PRESENTATION is ascending -- a(500) before c(900).
+    assert [r["uuid"] for r in rows] == ["a", "c"]
     assert selection == {"recent": 2, "recent_by": "modified", "candidates": 5, "selected": 2, "completed_excluded": 0}
-    assert sort == {"by": "modified", "direction": "desc"}
+    assert sort == {"by": "modified", "direction": "asc"}
     # The newest N by MODIFIED is not the newest N by CREATED.
-    by_created, sel2, _ = apply_dock_peek_recency(
+    by_created, sel2, sort2 = apply_dock_peek_recency(
         _rows(), recent=2, recent_by="created", sort_by=None, sort_direction=None
     )
-    assert [r["uuid"] for r in by_created] == ["b", "c"]
+    # Selected {b(400), c(300)} on created; presented ascending: c then b.
+    assert [r["uuid"] for r in by_created] == ["c", "b"]
     assert sel2["recent_by"] == "created"
-    # N larger than the pool: every timestamped row first, the unknown one last.
+    assert sort2 == {"by": "created", "direction": "asc"}
+    # N larger than the pool: ascending by modified, the unknown one last.
     everything, _, _ = apply_dock_peek_recency(
         _rows(), recent=10, recent_by=None, sort_by=None, sort_direction=None
     )
-    assert [r["uuid"] for r in everything] == ["c", "a", "b", "d", "e"]
+    assert [r["uuid"] for r in everything] == ["d", "b", "a", "c", "e"]
+    # Descending stays available as an explicit opt-in, never implied.
+    newest_first, _, sort3 = apply_dock_peek_recency(
+        _rows(), recent=2, recent_by=None, sort_by=None, sort_direction="desc"
+    )
+    assert [r["uuid"] for r in newest_first] == ["c", "a"]
+    assert sort3 == {"by": "modified", "direction": "desc"}
 
 
 def test_recent_sort_override_keeps_selection_but_changes_presentation():
@@ -161,9 +178,10 @@ def test_recent_sort_override_keeps_selection_but_changes_presentation():
     cross_axis, _, sort3 = apply_dock_peek_recency(
         _rows(), recent=3, recent_by="modified", sort_by="created", sort_direction=None
     )
-    # Selected on modified (a, b, c) but displayed newest-created first.
-    assert [r["uuid"] for r in cross_axis] == ["b", "c", "a"]
-    assert sort3 == {"by": "created", "direction": "desc"}
+    # Selected on modified (a, b, c) but displayed oldest-created first
+    # (U3: the cross-axis default direction is asc too).
+    assert [r["uuid"] for r in cross_axis] == ["a", "c", "b"]
+    assert sort3 == {"by": "created", "direction": "asc"}
 
 
 def test_whole_inventory_sort_without_recent_defaults_ascending():
@@ -191,10 +209,11 @@ def test_ties_keep_document_order_and_inputs_are_not_mutated():
     rows, _, _ = apply_dock_peek_recency(
         source, recent=3, recent_by="modified", sort_by=None, sort_direction=None
     )
-    assert [r["uuid"] for r in rows] == ["z", "x", "y"]
+    # U3: ascending presentation; equal timestamps keep document order.
+    assert [r["uuid"] for r in rows] == ["x", "y", "z"]
     assert source == before
     rows[0]["uuid"] = "mutated"
-    assert source[2]["uuid"] == "z"
+    assert source[0]["uuid"] == "x"
 
 
 def test_selection_phrase_names_basis_direction_and_pool():
@@ -221,11 +240,13 @@ def test_selection_phrase_names_basis_direction_and_pool():
 def test_direct_children_recent_by_modified_full_json(monkeypatch):
     _setup(monkeypatch)
     result = _peek(detail="full", recent=2)
-    assert [row["uuid"] for row in result["rows"]] == ["C", "A"]
+    # U3: selection unchanged (the two newest by modified: C, A);
+    # presentation ascending: A(500) then C(900).
+    assert [row["uuid"] for row in result["rows"]] == ["A", "C"]
     assert result["count"] == 2
     assert result["selection"] == {"recent": 2, "recent_by": "modified", "candidates": 5, "selected": 2, "completed_excluded": 0}
-    assert result["sort"] == {"by": "modified", "direction": "desc"}
-    charlie = result["rows"][0]
+    assert result["sort"] == {"by": "modified", "direction": "asc"}
+    charlie = result["rows"][1]
     assert charlie["created_at"] == 300 and charlie["modified_at"] == 900
     assert charlie["name"] == "Charlie #later"
     assert charlie["title"] == "Charlie" and charlie["tags"] == ["#later"]
@@ -237,7 +258,8 @@ def test_direct_children_recent_by_modified_full_json(monkeypatch):
 def test_direct_children_recent_by_created_is_a_different_set(monkeypatch):
     _setup(monkeypatch)
     result = _peek(detail="full", recent=2, recent_by="created")
-    assert [row["uuid"] for row in result["rows"]] == ["B", "C"]
+    # Selected {B(400), C(300)} on created; U3 presents ascending: C then B.
+    assert [row["uuid"] for row in result["rows"]] == ["C", "B"]
     assert result["selection"]["recent_by"] == "created"
 
 
@@ -246,14 +268,14 @@ def test_compact_and_full_select_identical_items_and_header_names_selection(monk
     full = _peek(detail="full", recent=3)
     compact = _peek(detail="compact", recent=3, show_counts=False)
     header = compact.splitlines()[0]
-    assert header.startswith("TODO Dock #wfy-ns — 3 most recent by modified of 5 children (newest first) · ")
+    assert header.startswith("TODO Dock #wfy-ns — 3 most recent by modified of 5 children (oldest first) · ")
     body = _body(compact)
     assert len(body) == 3 == full["count"]
-    assert [row["uuid"] for row in full["rows"]] == ["C", "A", "B"]
-    # Same items, same order, full names with their tags.
-    assert body[0].endswith("Charlie #later")
+    assert [row["uuid"] for row in full["rows"]] == ["B", "A", "C"]
+    # Same items, ascending order, full names with their tags.
+    assert body[0].endswith("Bravo")
     assert body[1] == "[ap:AAAAAA] Alpha #topic-x #due"
-    assert body[2].endswith("Bravo")
+    assert body[2].endswith("Charlie #later")
     assert "Delta" not in compact and "Echo" not in compact
 
 
@@ -262,15 +284,16 @@ def test_recursive_recent_selects_from_all_walked_rows_flat_with_depth_as_data(m
     # stop_at_child_anchors: BB (depth 1, modified 960) is walked; DD is behind
     # the local Dock D and is NOT a candidate.
     result = _peek(detail="full", recursive=True, recent=2)
-    assert [(row["uuid"], row["depth"]) for row in result["rows"]] == [("BB", 1), ("C", 0)]
+    # U3: selection unchanged (BB 960, C 900); presentation ascending.
+    assert [(row["uuid"], row["depth"]) for row in result["rows"]] == [("C", 0), ("BB", 1)]
     assert result["selection"]["candidates"] == 6  # A B BB C D E -- ancestors never re-injected
     # Ancestors are not counted: B (BB's parent) is not in the result.
     assert "B" not in {row["uuid"] for row in result["rows"]}
     compact = _peek(detail="compact", recursive=True, recent=2, show_counts=False)
     body = _body(compact)
     # Flat: no four-space indentation even though BB has depth 1.
-    assert body[0] == "Bravo child"
-    assert body[1] == "Charlie #later"
+    assert body[0] == "Charlie #later"
+    assert body[1] == "Bravo child"
     assert "flat, depth in JSON" in compact.splitlines()[0]
     assert "2 most recent by modified of 6 descendants" in compact.splitlines()[0]
 
@@ -278,7 +301,8 @@ def test_recursive_recent_selects_from_all_walked_rows_flat_with_depth_as_data(m
 def test_recursive_recent_respects_descend_policy_all(monkeypatch):
     _setup(monkeypatch)
     result = _peek(detail="full", recursive=True, descend_policy="all", recent=2)
-    assert [(row["uuid"], row["depth"]) for row in result["rows"]] == [("DD", 1), ("BB", 1)]
+    # U3: selection unchanged (DD 995, BB 960); presentation ascending.
+    assert [(row["uuid"], row["depth"]) for row in result["rows"]] == [("BB", 1), ("DD", 1)]
     assert result["selection"]["candidates"] == 7
 
 

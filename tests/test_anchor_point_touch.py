@@ -175,22 +175,35 @@ def test_reverse_order_writes_make_first_handle_newest(monkeypatch, tmp_path):
     assert result["detail"]["order_convention"].startswith("handles[0] = highest priority")
 
 
-def test_peek_recent_by_modified_returns_the_touched_set_in_input_order(monkeypatch, tmp_path):
+def test_peek_recent_by_modified_selects_the_touched_set_and_desc_reads_input_order(monkeypatch, tmp_path):
     """End-to-end with the Unit 1 recency policy: the cache the next peek reads
     carries the server's post-write modifiedAt (update_node patches it), so a
-    recent_by='modified' selection yields the touch order."""
+    recent_by='modified' selection yields exactly the touched set. U3
+    ([ap:SSVIC9]): the DEFAULT presentation is ascending (the reverse of the
+    touch priority); the explicit sort_direction='desc' opt-in reads the set
+    back in input order."""
     from workflowy_mcp.dock_peek_metrics import apply_dock_peek_recency
 
     client, fake, *_ = setup(monkeypatch, tmp_path)
-    touch([C, A, B])   # desired display order: C, A, B
+    touch([C, A, B])   # priority order: C, A, B (C touched last = newest)
     rows = [
         {"uuid": uuid, "created_at": fake.state[uuid]["createdAt"],
          "modified_at": fake.state[uuid]["modifiedAt"]} for uuid in (A, B, C)
     ]
-    selected, _selection, _sort = apply_dock_peek_recency(
+    selected, _selection, sort = apply_dock_peek_recency(
         rows, recent=3, recent_by="modified", sort_by=None, sort_direction=None,
     )
-    assert [row["uuid"] for row in selected] == [C, A, B]
+    # The selection IS the touched set; the ascending default shows it in
+    # reverse priority order (B touched first = oldest, C last = newest).
+    assert {row["uuid"] for row in selected} == {A, B, C}
+    assert [row["uuid"] for row in selected] == [B, A, C]
+    assert sort == {"by": "modified", "direction": "asc"}
+    # The explicit opt-in restores the priority reading.
+    newest_first, _sel2, sort2 = apply_dock_peek_recency(
+        rows, recent=3, recent_by="modified", sort_by=None, sort_direction="desc",
+    )
+    assert [row["uuid"] for row in newest_first] == [C, A, B]
+    assert sort2 == {"by": "modified", "direction": "desc"}
 
 
 # ---------------------------------------------------------------------------
@@ -522,4 +535,5 @@ def test_registry_describe_examples_and_top_level_description_teach_the_order():
     assert "coming" not in description
     assert "point.touch" in description
     assert "first handle = highest priority = newest afterwards" in description
-    assert "dock.peek recent=N brings it back in that order" in description
+    assert "dock.peek recent=N brings the set back" in description
+    assert "sort_direction='desc' to read it in priority order" in description

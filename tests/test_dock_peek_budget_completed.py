@@ -13,6 +13,12 @@ kwarg, completed rows consumed recent slots, and ``selection`` had no
 as invariant guards in their docstrings. The U6 document-order tests are
 mutation-sensitive against the U5 code (e560542): the plain inventory listed
 completed rows with their ✓ marker there.
+
+U3 ([ap:SSVIC9]) moved the direction pins: ``recent=N`` presents ascending
+(oldest first) by default -- descending is an explicit ``sort_direction``
+opt-in; the selection of the N newest is unchanged. The recency-order
+assertions below lock the new behaviour and are mutation-sensitive against
+the pre-U3 code (d6f5b38).
 """
 from __future__ import annotations
 
@@ -221,12 +227,12 @@ def test_pure_policy_excludes_completed_from_recency_by_default():
     rows, selection, sort = apply_dock_peek_recency(
         _policy_rows(), recent=2, recent_by=None, sort_by=None, sort_direction=None,
     )
-    assert [row["uuid"] for row in rows] == ["b", "d"]
+    assert [row["uuid"] for row in rows] == ["d", "b"]
     assert selection == {
         "recent": 2, "recent_by": "modified", "candidates": 3, "selected": 2,
         "completed_excluded": 2,
     }
-    assert sort == {"by": "modified", "direction": "desc"}
+    assert sort == {"by": "modified", "direction": "asc"}
 
 
 def test_pure_policy_include_completed_restores_the_pre_change_pool():
@@ -234,7 +240,8 @@ def test_pure_policy_include_completed_restores_the_pre_change_pool():
         _policy_rows(), recent=2, recent_by=None, sort_by=None, sort_direction=None,
         include_completed=True,
     )
-    assert [row["uuid"] for row in rows] == ["a", "c"]
+    # Selected {a(990), c(980)}; U3 presents ascending: c then a.
+    assert [row["uuid"] for row in rows] == ["c", "a"]
     assert selection["candidates"] == 5 and selection["completed_excluded"] == 0
 
 
@@ -303,7 +310,8 @@ def test_pure_policy_does_not_mutate_inputs():
 def test_recent_excludes_completed_by_default_and_never_gives_them_slots(monkeypatch):
     _setup(monkeypatch)
     result = _peek(detail="full", recent=2)
-    assert [row["uuid"] for row in result["rows"]] == ["B", "D"]
+    # Selected {B(500), D(450)}; U3 presents ascending: D then B.
+    assert [row["uuid"] for row in result["rows"]] == ["D", "B"]
     assert result["selection"] == {
         "recent": 2, "recent_by": "modified", "candidates": 4, "selected": 2,
         "completed_excluded": 2,
@@ -315,7 +323,8 @@ def test_recent_excludes_completed_by_default_and_never_gives_them_slots(monkeyp
 def test_include_completed_true_lets_completed_consume_slots(monkeypatch):
     _setup(monkeypatch)
     result = _peek(detail="full", recent=2, include_completed=True)
-    assert [row["uuid"] for row in result["rows"]] == ["A", "C"]
+    # Selected {A(990), C(980)}; U3 presents ascending: C then A.
+    assert [row["uuid"] for row in result["rows"]] == ["C", "A"]
     assert _row(result["rows"], "A")["completed"] is True
     assert result["selection"]["completed_excluded"] == 0
     assert result["selection"]["candidates"] == 6
@@ -324,9 +333,9 @@ def test_include_completed_true_lets_completed_consume_slots(monkeypatch):
 def test_recent_by_created_excludes_completed_too(monkeypatch):
     _setup(monkeypatch)
     # Newest created overall are A(900)/C(850), both completed; the eligible
-    # newest-created pair is E(300)/D(200).
+    # newest-created pair is E(300)/D(200); U3 presents ascending: D then E.
     result = _peek(detail="full", recent=2, recent_by="created")
-    assert [row["uuid"] for row in result["rows"]] == ["E", "D"]
+    assert [row["uuid"] for row in result["rows"]] == ["D", "E"]
     assert result["selection"]["recent_by"] == "created"
     assert result["selection"]["completed_excluded"] == 2
 
@@ -346,14 +355,15 @@ def test_recursive_recent_excludes_completed_descendants_from_the_pool(monkeypat
     _setup(monkeypatch)
     # Walked (stop_at_child_anchors): A B BB C D E S -- SB/SC sit behind the
     # nested Dock and are not candidates. Completed walked: A, C.
+    # Selected {BB(970), B(500), D(450)}; U3 presents ascending.
     result = _peek(detail="full", recursive=True, recent=3)
-    assert [row["uuid"] for row in result["rows"]] == ["BB", "B", "D"]
+    assert [row["uuid"] for row in result["rows"]] == ["D", "B", "BB"]
     assert result["selection"]["candidates"] == 5
     assert result["selection"]["completed_excluded"] == 2
     # descend_policy='all' admits SC (completed, mod 995) to the pool too --
     # still excluded by default.
     result = _peek(detail="full", recursive=True, descend_policy="all", recent=3)
-    assert [row["uuid"] for row in result["rows"]] == ["BB", "B", "D"]
+    assert [row["uuid"] for row in result["rows"]] == ["D", "B", "BB"]
     assert result["selection"]["candidates"] == 6  # + SB
     assert result["selection"]["completed_excluded"] == 3  # + SC
 
@@ -424,15 +434,16 @@ def test_compact_and_full_select_identical_items_under_completed_exclusion(monke
     full = _peek(detail="full", recent=3)
     compact = _peek(recent=3, show_counts=False)
     names = [line.strip() for line in _body(compact)]
-    assert names == ["Bravo", "Delta", "Echo"]
-    assert [row["uuid"] for row in full["rows"]] == ["B", "D", "E"]
+    # Selected {B(500), D(450), E(400)}; U3 presents ascending.
+    assert names == ["Echo", "Delta", "Bravo"]
+    assert [row["uuid"] for row in full["rows"]] == ["E", "D", "B"]
 
 
 def test_header_names_the_hidden_completed_count(monkeypatch):
     _setup(monkeypatch)
     out = _peek(recent=2, show_counts=False)
     header = out.splitlines()[0]
-    assert "2 most recent by modified of 4 children (newest first)" in header
+    assert "2 most recent by modified of 4 children (oldest first)" in header
     assert "2 completed hidden" in header
     # include_completed=true: nothing hidden, no phrase.
     out = _peek(recent=2, include_completed=True, show_counts=False)

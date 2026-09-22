@@ -28442,9 +28442,11 @@ async def _anchor_dock_peek_impl(
 
     ``recent=N`` keeps the N newest rows by ``recent_by`` (``created`` |
     ``modified``, default ``modified`` -- the item's OWN timestamp) and
-    implies ``sort_by=recent_by, sort_direction='desc'`` unless overridden;
-    ``sort_by`` alone reorders the whole inventory (``sort_direction`` default
-    ``asc``); neither given = document order. Completed rows are hidden by
+    implies ``sort_by=recent_by`` unless overridden; the presentation is
+    ascending (oldest first) like every default -- ``sort_direction='desc'``
+    (newest first) is an explicit opt-in, never implied. ``sort_by`` alone
+    reorders the whole inventory (same ascending default); neither given =
+    document order. Completed rows are hidden by
     default on EVERY view -- they neither consume ``recent`` slots nor
     appear in a timestamp sort nor appear in the plain document-order
     inventory (U6/J11) -- unless ``include_completed=true`` lists them
@@ -30423,8 +30425,9 @@ def build_anchor_registry() -> OperationRegistry:
             "recently; peek views hide completed items by default, the plain "
             "inventory included (include_completed=true shows them). To choose that view, anchor.point.touch an ordered working set "
             "(first handle = highest priority = newest afterwards; ~1 s per "
-            "item) and dock.peek recent=N brings it back in that order without "
-            "moving bullets. Names are shown in full, tags included. Curation pass: "
+            "item) and dock.peek recent=N brings the set back without moving "
+            "bullets -- ascending (oldest first) by default, so add "
+            "sort_direction='desc' to read it in priority order. Names are shown in full, tags included. Curation pass: "
             "capture everything into a session Dock, then anchor.point.promote the "
             "durable items into their topic Docks in one batch -- each moved node "
             "gains a grep-able '↩ moved from <origin> (<uuid8>) · <date>' trail line "
@@ -30824,10 +30827,10 @@ def build_anchor_registry() -> OperationRegistry:
                     "dock_handle": handle,
                     "recursive": {"type": "boolean", "default": False, "description": "List descendants in actual node hierarchy/document order (four spaces per level), not compressed Dock-only ancestry. Default false lists direct children only, regardless of descend_policy. Both compact/full; no pagination. Combined with recent/sort_by the output is FLAT in timestamp order (depth kept as JSON data; ancestors never injected or counted)."},
                     "descend_policy": {"type": "string", "enum": ["all", "stop_at_child_anchors"], "default": "stop_at_child_anchors", "description": "With recursive=true: default stop_at_child_anchors emits nested Docks as marked leaf signposts; all explicitly enters them, global and local alike. Same traversal vocabulary as glimpse; local condition on the existing peek walk, not a separate renderer."},
-                    "recent": {"type": ["integer", "null"], "description": "Most-recent N: keep only the N newest walked rows by recent_by. Implies sort_by=recent_by, sort_direction='desc' (newest first) unless overridden. Same items in compact and full. Completed children never consume slots by default -- see include_completed. Ad-hoc to-do use: recent=20 (attention) or recent=20, recent_by='created' (arrivals)."},
+                    "recent": {"type": ["integer", "null"], "description": "Most-recent N: keep only the N newest walked rows by recent_by -- a SELECTION that never reorders by itself: the presentation stays ascending (oldest first) like every default. Implies sort_by=recent_by unless overridden; pass sort_direction='desc' for a newest-first feed. Same items in compact and full. Completed children never consume slots by default -- see include_completed. Ad-hoc to-do use: recent=20 (attention) or recent=20, recent_by='created' (arrivals); add sort_direction='desc' to read either newest-first."},
                     "recent_by": {"type": ["string", "null"], "enum": ["created", "modified", None], "description": "Recency basis for recent=N: the item's OWN created_at or modified_at (int epoch seconds). Default 'modified'. Requires recent."},
                     "sort_by": {"type": ["string", "null"], "enum": ["none", "created", "modified", None], "description": "Order the WHOLE inventory by the item's own timestamp; 'none' (default without recent) = document order. A timestamp order also hides completed rows by default (include_completed to include). Pass sort_by='none' with recent=N to keep the N newest in document order."},
-                    "sort_direction": {"type": ["string", "null"], "enum": ["asc", "desc", None], "description": "asc = oldest first (default for a bare sort_by); desc = newest first (default when recent is given). The header always states which."},
+                    "sort_direction": {"type": ["string", "null"], "enum": ["asc", "desc", None], "description": "asc = oldest first (the default EVERYWHERE -- a bare sort_by and recent=N alike); desc = newest first (explicit opt-in only, never implied). The header always states which."},
                     "include_completed": {"type": "boolean", "default": False, "description": "Applies to EVERY view -- the plain document-order inventory as well as recency views (recent=N or a timestamp sort_by). Default false hides completed children everywhere: they consume no recency slots and no longer appear in the document-order inventory either -- completing a to-do modifies it, so time-ordered views would otherwise fill with ✓ rows and the inventory would hide what is left to do. selection.completed_excluded counts the hidden ones and the compact header says 'N completed hidden'. true lists them again with their ✓ marker (the escape hatch)."},
                     "detail": {"type": ["string", "null"], "enum": ["compact", "full", None], "description": "compact (default): raw-text inventory; full: structured rows, recursion flag, root_metrics, selection and sort."},
                     "show_ids": {"type": "boolean", "description": "Compact-mode: add bracketed 8-char UUID prefixes to the indented body. The globally aligned left column ALWAYS contains only intact AP-IDs, blank when absent; if no displayed row has an AP-ID the column disappears. Default false: no UUID fallback."},
