@@ -136,7 +136,13 @@ def test_default_and_false_keep_exact_ack_and_no_new_get(monkeypatch, tmp_path, 
     implicit = dispatch(**params)
     explicit = dispatch(return_diff=False, **params)
     assert implicit == explicit
-    assert set(implicit) == {"success", "operation", "changed", "warnings", "detail"}
+    # Host-aware file paths ([ap:1T7JZ0]): the ack key-set is EXTENDED by
+    # exactly one admitted key — path_record — when a note_file was consumed;
+    # every other source keeps the established key-set (9.5(e) update).
+    expected_keys = {"success", "operation", "changed", "warnings", "detail"}
+    if source == "note_file":
+        expected_keys.add("path_record")
+    assert set(implicit) == expected_keys
     assert implicit["success"] and implicit["changed"]
     assert implicit["detail"].note is None
     client.get_node.assert_not_awaited()
@@ -233,7 +239,12 @@ def test_file_failure_with_diff_has_no_live_io(monkeypatch, tmp_path, kind):
         path.write_bytes(b"\xff\xfe")
     elif kind == "unreadable":
         path.write_text("body", encoding="utf-8")
-        monkeypatch.setattr(nx, "open", Mock(side_effect=PermissionError("denied")), raising=False)
+        # Host-aware file paths ([ap:1T7JZ0]): the note_file read's open()
+        # now lives in the ONE resolver module, so the permission failure is
+        # simulated there (9.5(e) update — same intent, new home).
+        from workflowy_mcp import tool_path_resolution as tpr
+
+        monkeypatch.setattr(tpr, "open", Mock(side_effect=PermissionError("denied")), raising=False)
     result = dispatch(note_file=value, return_diff=True)
     assert result["success"] is False and "note_file" in result["error"]["message"]
     client.get_node.assert_not_awaited()

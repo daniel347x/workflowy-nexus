@@ -6,10 +6,15 @@ import os
 import re
 import hashlib
 from collections.abc import Mapping
-from typing import Any, Callable, Literal
+from typing import TYPE_CHECKING, Any, Callable, Literal
 from datetime import datetime
 from pathlib import Path
 from dataclasses import dataclass
+
+if TYPE_CHECKING:
+    # Host-aware tool-path resolution (the ONE authority); imported lazily at
+    # the call sites to keep the client's import graph unchanged at runtime.
+    from ..tool_path_resolution import PathResolution
 
 from ..config import (
     get_cartographer_file_refresh_dir,
@@ -2662,35 +2667,28 @@ def _anchor_uuid_cache_miss_error(
     )
 
 
-def _read_note_file_text(note_file: str, *, context: str) -> tuple[str, str]:
-    """Shared capture/edit file reader: absolute path, strict UTF-8, LF newlines.
+def _read_note_file_text(note_file: str, *, context: str) -> tuple["PathResolution", str]:
+    """Shared capture/edit file reader: host-aware path resolution, strict
+    UTF-8, LF newlines.
 
-    Returns the normalized path and semantic note text, including empty text.
-    Does not derive a title, parse Markdown, decode entities, or touch Workflowy.
-    ``context`` supplies the calling operation's teaching-error prefix only.
+    Returns the :class:`~workflowy_mcp.tool_path_resolution.PathResolution`
+    (the caller's ``path_record`` source; ``resolution.requested`` echoes the
+    supplied path) and the semantic note text, including empty text. The
+    path half — blank/form refusal, host translation, and the isfile check —
+    is delegated to the ONE host-aware authority
+    (:func:`~workflowy_mcp.tool_path_resolution.read_tool_text_file`); a
+    ``ToolPathError`` is re-raised as ``NetworkError`` with the verbatim
+    teaching message (today's exact surface class). Does not derive a title,
+    parse Markdown, decode entities, or touch Workflowy. ``context`` supplies
+    the calling operation's teaching-error prefix only.
     """
+    from ..tool_path_resolution import ToolPathError, read_tool_text_file
+
     raw = str(note_file or "").strip()
-    if not raw:
-        raise NetworkError(
-            f"{context} note_file: empty path. Pass an ABSOLUTE path to a "
-            "UTF-8 text file on the MCP server host."
-        )
-    if not _looks_absolute_path(raw):
-        raise NetworkError(
-            f"{context} note_file must be an ABSOLUTE path (got {raw!r}). "
-            "The MCP server's working directory is host-dependent, so a "
-            "relative path would resolve unpredictably."
-        )
-    if not os.path.isfile(raw):
-        raise NetworkError(
-            f"{context} note_file {raw!r} is not an existing file on the "
-            "MCP server host (missing, or a directory)."
-        )
     try:
-        # Preserve the established capture contract: strict UTF-8 and
-        # universal-newlines conversion, no replacement decode or Markdown parsing.
-        with open(raw, "r", encoding="utf-8", newline=None) as f:
-            text = f.read()
+        return read_tool_text_file(note_file, param="note_file", context=context)
+    except ToolPathError as e:
+        raise NetworkError(str(e)) from e
     except UnicodeDecodeError as e:
         raise NetworkError(
             f"{context} note_file {raw!r} is not valid UTF-8 text ({e}). "
@@ -2702,7 +2700,6 @@ def _read_note_file_text(note_file: str, *, context: str) -> tuple[str, str]:
         raise NetworkError(
             f"{context} note_file {raw!r} could not be read: {e}"
         ) from e
-    return raw, text
 
 
 # @beacon[
@@ -2710,7 +2707,7 @@ def _read_note_file_text(note_file: str, *, context: str) -> tuple[str, str]:
 #   role=_node_payload_from_note_file(note_file, name_override=None),
 #   slice_labels=nexus--note-sessions,nexus--capture-curation,nexus-path-resolution-logic,core-v1-keep,
 #   kind=ast,
-#   comment=note_file ingestion for add_to_anchor: read an ABSOLUTE-path UTF-8 text file on the MCP server host and normalize it into the standard single-node ETCH payload [{name: file STEM (extension deliberately dropped so the node is never mistaken for a Cartographer-mapped file), note: raw text}] -- the guarded capture funnel downstream (resolver -> guard -> parse-peek -> etch -> tags) then runs byte-for-byte unchanged. LOUD failures (NetworkError): empty/relative path, missing file, directory, non-UTF-8 (never errors='replace' -- the note is ingested verbatim). Newlines normalized CRLF/CR -> LF via universal-newlines read (the system's pure-LF note convention). A Workflowy trailing-#tag region in the STEM is REJECTED via the canonical split_name_and_tags (note_file tags MUST go through tags=, never the filename -- enforced, not advisory). AP-ID FILENAME CONVENTION (Dan, 2026): a leading '[ap_CORE]' handle in the stem -- the colon of '[ap:CORE]' is illegal in Windows filenames -- is canonicalized to '[ap:CORE]' (lowercase ap + uppercased core, matching _AP_ID_LEADING_RE so the handle resolves); echoed via meta['ap_id_transformed']. OPTIONAL name_override (Dan, 2026): when supplied, the override (stripped, non-empty) is used as the node name VERBATIM, and the stem-derived behaviors that exist ONLY to produce a name (tag-region rejection + AP-ID transform) are SKIPPED -- the name comes from the caller, not the filename. meta gains name_override=True (False when absent).
+#   comment=note_file ingestion for add_to_anchor: read a UTF-8 text file through the ONE host-aware path resolver (tool_path_resolution: translated where a mapping exists, refused loudly where none does) and normalize it into the standard single-node ETCH payload [{name: file STEM (extension deliberately dropped so the node is never mistaken for a Cartographer-mapped file), note: raw text}] -- the guarded capture funnel downstream (resolver -> guard -> parse-peek -> etch -> tags) then runs byte-for-byte unchanged. LOUD failures (NetworkError): empty/relative path, missing file, directory, non-UTF-8 (never errors='replace' -- the note is ingested verbatim). Newlines normalized CRLF/CR -> LF via universal-newlines read (the system's pure-LF note convention). A Workflowy trailing-#tag region in the STEM is REJECTED via the canonical split_name_and_tags (note_file tags MUST go through tags=, never the filename -- enforced, not advisory). AP-ID FILENAME CONVENTION (Dan, 2026): a leading '[ap_CORE]' handle in the stem -- the colon of '[ap:CORE]' is illegal in Windows filenames -- is canonicalized to '[ap:CORE]' (lowercase ap + uppercased core, matching _AP_ID_LEADING_RE so the handle resolves); echoed via meta['ap_id_transformed']. OPTIONAL name_override (Dan, 2026): when supplied, the override (stripped, non-empty) is used as the node name VERBATIM, and the stem-derived behaviors that exist ONLY to produce a name (tag-region rejection + AP-ID transform) are SKIPPED -- the name comes from the caller, not the filename. meta gains name_override=True (False when absent).
 # ]
 def _node_payload_from_note_file(
     note_file: str,
@@ -2741,8 +2738,10 @@ def _node_payload_from_note_file(
     ``_source.note_file`` block.
 
     Contract (ALL violations raise NetworkError -- loud, never guessed):
-      * ``note_file`` must be a non-empty ABSOLUTE path (the MCP server's
-        working directory is host-dependent, so a relative path is ambiguous);
+      * ``note_file`` must be a non-empty path the DAEMON'S host can resolve
+        -- host-aware translation or loud teaching refusal via the ONE
+        authority (``tool_path_resolution``); relative paths are refused
+        everywhere (the daemon's working directory is host-dependent);
       * the path must name an existing regular file (not a directory);
       * the file must decode as UTF-8 (no silent ``errors='replace'``);
       * when ``name_override`` is None, the STEM must not embed a Workflowy
@@ -2760,7 +2759,7 @@ def _node_payload_from_note_file(
     node name. A stem that does not match is just a filename (pass-through).
     This transform is SKIPPED when ``name_override`` is supplied.
     """
-    raw, text = _read_note_file_text(note_file, context="add_to_anchor")
+    resolution, text = _read_note_file_text(note_file, context="add_to_anchor")
 
     # ---- name_override branch (Dan, 2026) ----
     # When name_override is supplied, the name comes from the caller -- not
@@ -2778,19 +2777,26 @@ def _node_payload_from_note_file(
                 "`note_file`, it must be non-empty."
             )
         meta: dict[str, Any] = {
-            "path": raw,
+            # P3 argument echo: `path` carries the REQUESTED string; the
+            # RESOLVED string rides the path_record (surfaced by the capture
+            # ack) and the derived stem below.
+            "path": resolution.requested,
             "node_name": nm,
             "note_chars": len(text),
             "ap_id_transformed": False,
             "name_override": True,
+            "path_record": resolution.as_dict(),
         }
         return [{"name": nm, "note": text}], meta
 
-    stem = os.path.splitext(os.path.basename(raw))[0].strip()
+    # The stem derives from the RESOLVED path (a derived value): on a
+    # translating host the requested form's basename may be meaningless on
+    # the daemon's OS (e.g. 'E:\\x.md' under a POSIX basename).
+    stem = os.path.splitext(os.path.basename(resolution.resolved))[0].strip()
     if not stem:
         raise NetworkError(
-            f"add_to_anchor note_file {raw!r} has no usable filename stem for "
-            "the node name."
+            f"add_to_anchor note_file {resolution.resolved!r} has no usable "
+            "filename stem for the node name."
         )
 
     # Reject a filename-embedded trailing #tag region via the ONE canonical
@@ -2817,11 +2823,14 @@ def _node_payload_from_note_file(
         ap_id_transformed = True
 
     meta = {
-        "path": raw,
+        # P3 argument echo: `path` carries the REQUESTED string; the RESOLVED
+        # string rides the path_record (surfaced by the capture ack).
+        "path": resolution.requested,
         "node_name": stem,
         "note_chars": len(text),
         "ap_id_transformed": ap_id_transformed,
         "name_override": False,
+        "path_record": resolution.as_dict(),
     }
     return [{"name": stem, "note": text}], meta
 
@@ -8542,6 +8551,22 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         if not node_id:
             node_id = "__current_zoom__"
 
+        # Host-aware resolution ONCE, before ANY side effect (the WebSocket
+        # query included — a refused output_file fails here with zero browser
+        # work and zero bytes written; spec [ap:1T7JZ0] P1, §13 row 12).
+        # Raised OUTSIDE the WS try/except ladder below, so the teaching
+        # ToolPathError propagates as today's client-layer errors do (§6.7),
+        # never laundered into a "WebSocket error". The RESOLVED string flows
+        # into both disk branches (Markdown write and terrain fan-out).
+        _gl_path_res = None
+        if output_file is not None:
+            from ..tool_path_resolution import resolve_tool_path
+
+            _gl_path_res = resolve_tool_path(
+                output_file, param="output_file",
+                context="glimpse.run", direction="write",
+            )
+
         # Public API surface exposes a single user-facing flag (as_markdown).
         # The two flags are always coupled in practice: markdown rendering is
         # only readable when generated Cartographer metadata blocks are
@@ -8974,18 +8999,28 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             _md_final = preview_md
                             if preview_md and not preview_md.endswith("\n"):
                                 _md_final = preview_md + "\n"
-                            with open(output_file, "w", encoding="utf-8", newline="") as f:
-                                f.write(_md_final)
+                            from ..tool_path_resolution import (
+                                _write_resolved_text_file,
+                            )
+
+                            _gl_bytes = _write_resolved_text_file(
+                                _gl_path_res.resolved, _md_final
+                            )
                             return {
                                 "success": True,
                                 "_source": response.get("_source"),
                                 "node_count": response.get("node_count"),
                                 "depth": response.get("depth"),
+                                # P3 argument echo: the REQUESTED string,
+                                # byte-identical; RESOLVED rides path_record.
                                 "output_file": output_file,
-                                "bytes_written": len(_md_final.encode("utf-8")) if isinstance(preview_md, str) else 0,
+                                "bytes_written": _gl_bytes,
+                                "path_record": _gl_path_res.as_dict(),
                             }
 
-                        return await self._write_glimpse_as_terrain(node_id, response, output_file)
+                        return await self._write_glimpse_as_terrain(
+                            node_id, response, output_file, _gl_path_res
+                        )
 
                     return response
                 else:
@@ -10189,9 +10224,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         result = await self.workflowy_etch(parent_uuid, nodes)
         if isinstance(result, dict) and _note_file_meta is not None:
+            # I5/§5: the ONE path_record is a uniform TOP-LEVEL key on every
+            # ack that consumed a path; `_source.note_file` keeps exactly its
+            # established provenance fields (P3: its `path` echoes the
+            # REQUESTED string byte-identically).
+            _note_file_record = _note_file_meta.pop("path_record", None)
             # Provenance echo under the established _source namespace (mirrors
             # the workflowy_etch wrapper's _source.nodes_file annotation).
             result.setdefault("_source", {})["note_file"] = _note_file_meta
+            if isinstance(_note_file_record, dict):
+                result["path_record"] = _note_file_record
         if isinstance(result, dict) and _content_meta is not None:
             result.setdefault("_source", {})["content"] = _content_meta
         if isinstance(result, dict) and parent_verdict["state"] in ("file", "inside_file"):
@@ -10711,12 +10753,20 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             summary = {
                 "success": True,
                 "mode": "file",
+                # P3: terrain_file is the ARGUMENT ECHO (the REQUESTED string,
+                # byte-identical); markdown_file is DERIVED from the resolution
+                # (RESOLVED form, copied from bulk_export).
                 "terrain_file": output_file,
                 "markdown_file": result.get("markdown_file"),
                 "node_count": result.get("node_count"),
                 "depth": result.get("depth"),
                 "_source": "api",
             }
+            # §6.6: forward bulk_export's path_record into the file-mode
+            # summary — this summary, not bulk_export's dict, is the node.scry
+            # ack — attached BEFORE the coherence advisory (spec [ap:1T7JZ0]).
+            if isinstance(result.get("path_record"), dict):
+                summary["path_record"] = result["path_record"]
             # S04 §7.5 (Remediation Chain 1, item 4): the returned file
             # summary carries the structured advisory through the ONE
             # authority — idempotent with the dispatch finalizer, and
@@ -10950,8 +11000,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         node_id: str,
         ws_glimpse: dict[str, Any],
         output_file: str,
+        path_resolution: "PathResolution",
     ) -> dict[str, Any]:
-        """Write WebSocket GLIMPSE as TERRAIN export file."""
+        """Write WebSocket GLIMPSE as TERRAIN export file.
+
+        ``output_file`` is the REQUESTED argument string (the ack's
+        ``terrain_file`` echo); ``path_resolution`` is the host-aware
+        resolution performed once by the caller (``workflowy_glimpse``) —
+        every disk write and the derived companion path use its RESOLVED
+        string, and its record rides the ack's ``path_record``.
+        """
         logger = _ClientLogger()
 
         # Fetch API for complete structure
@@ -10990,11 +11048,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             original_ids_seen=original_ids_seen,
         )
 
-        # Write files
-        with open(output_file, 'w', encoding='utf-8') as f:
+        # Write files — on the RESOLVED path; the companion Markdown is
+        # derived from the resolved string (spec [ap:1T7JZ0] §13 row 12).
+        _resolved_out = path_resolution.resolved
+        with open(_resolved_out, 'w', encoding='utf-8') as f:
             json.dump(terrain_data, f, ensure_ascii=False, indent=2)
 
-        markdown_file = output_file.replace('.json', '.md')
+        markdown_file = _resolved_out.replace('.json', '.md')
         ws_root = ws_glimpse.get("root") or {}
         root_node_info = {
             'id': node_id,
@@ -11011,12 +11071,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         return {
             "success": True,
             "mode": "file",
+            # P3: terrain_file is the argument echo (REQUESTED, byte-identical);
+            # markdown_file is derived (RESOLVED); the record carries both.
             "terrain_file": output_file,
             "markdown_file": markdown_file,
             "node_count": ws_glimpse.get("node_count", 0),
             "depth": ws_glimpse.get("depth", 0),
             "_source": "glimpse_merged",
             "_api_merge_performed": api_merge_performed,
+            "path_record": path_resolution.as_dict(),
         }
 
     # @beacon[

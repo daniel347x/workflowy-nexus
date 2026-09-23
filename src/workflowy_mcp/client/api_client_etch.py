@@ -803,11 +803,16 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
         logger = _ClientLogger()
 
         # Optional file-based payload: if nodes_file is provided, it wins
-        # over the inline "nodes" argument.
+        # over the inline "nodes" argument. The read routes through the ONE
+        # host-aware read shape (tool_path_resolution.read_tool_text_file);
+        # a ToolPathError lands in the established error dict below (§6.7).
         if nodes_file:
             try:
-                with open(nodes_file, "r", encoding="utf-8") as f:
-                    file_text = f.read()
+                from ..tool_path_resolution import read_tool_text_file
+
+                _nodes_res, file_text = read_tool_text_file(
+                    nodes_file, param="nodes_file", context="workflowy_etch"
+                )
                 # Try JSON object with top-level "nodes" first
                 try:
                     maybe_json = json.loads(file_text)
@@ -1412,7 +1417,18 @@ async def bulk_export_to_file_impl(
     # Full implementation from original
     # [Lines ~800-1100 from original api_client.py]
     # Delegated to standalone function to avoid circular imports
-    
+
+    # Host-aware resolution FIRST — before the fetch (P1: a refused scry
+    # path fails with zero API calls and zero bytes written anywhere) and
+    # before every derived companion path is computed (§13 row 7). The
+    # ToolPathError propagates as today's client-layer errors do (§6.7).
+    from ..tool_path_resolution import resolve_tool_path
+
+    path_resolution = resolve_tool_path(
+        output_file, param="output_file", context="node.scry", direction="write"
+    )
+    resolved_file = path_resolution.resolved
+
     # Efficient traversal or full export
     total_nodes_fetched = 0
     api_calls_made = 0
@@ -1466,9 +1482,11 @@ async def bulk_export_to_file_impl(
     if not flat_nodes:
         return {
             "success": True,
+            # P3 argument echo: REQUESTED string; RESOLVED rides path_record.
             "file_path": output_file,
             "node_count": 0,
-            "depth": 0
+            "depth": 0,
+            "path_record": path_resolution.as_dict(),
         }
     
     # Build hierarchy (delegate to client method through type cast)
@@ -1537,8 +1555,9 @@ async def bulk_export_to_file_impl(
     # Build ledger
     original_ids_seen = sorted({n.get('id') for n in flat_nodes if n.get('id')})
     
-    # Compute preview
-    prefix = client._infer_preview_prefix_from_path(output_file)
+    # Compute preview (companions and derived identities use the RESOLVED
+    # string — spec [ap:1T7JZ0] §13 row 7).
+    prefix = client._infer_preview_prefix_from_path(resolved_file)
     preview_tree = None
     if prefix:
         preview_tree = client._annotate_preview_ids_and_build_tree(hierarchical_tree, prefix)
@@ -1558,7 +1577,7 @@ async def bulk_export_to_file_impl(
         "original_ids_seen": original_ids_seen
     }
 
-    markdown_file = output_file.replace('.json', '.md')
+    markdown_file = resolved_file.replace('.json', '.md')
     markdown_content = client._generate_markdown(hierarchical_tree, root_node_info=root_node_info)
 
     # S04 Remediation Chain 1 (work-order item 4): under a CAPTURED
@@ -1583,18 +1602,20 @@ async def bulk_export_to_file_impl(
             markdown_content, status=_scry_boundary_status
         )
 
-    # Write files
-    with open(output_file, 'w', encoding='utf-8') as f:
+    # Write files — every destination on the RESOLVED string (the fan-out
+    # keeps its per-site json.dump/text shapes; only the path authority
+    # changed — spec [ap:1T7JZ0] §6.0 Q1).
+    with open(resolved_file, 'w', encoding='utf-8') as f:
         json.dump(export_package, f, indent=2, ensure_ascii=False)
 
-    json_backup = output_file.replace('.json', '.original.json')
+    json_backup = resolved_file.replace('.json', '.original.json')
     with open(json_backup, 'w', encoding='utf-8') as f:
         json.dump(export_package, f, indent=2, ensure_ascii=False)
 
     with open(markdown_file, 'w', encoding='utf-8') as f:
         f.write(markdown_content)
     
-    markdown_backup = output_file.replace('.json', '.original.md')
+    markdown_backup = resolved_file.replace('.json', '.original.md')
     with open(markdown_backup, 'w', encoding='utf-8') as f:
         f.write(markdown_content)
 
@@ -1614,12 +1635,16 @@ async def bulk_export_to_file_impl(
         keystone_filename = f"{timestamp}-{node_name_slug}-{short_uuid}.json"
         keystone_path = os.path.join(backup_dir, keystone_filename)
 
-        shutil.copy2(output_file, keystone_path)
+        shutil.copy2(resolved_file, keystone_path)
     except Exception as e:
         print(f"Keystone backup failed: {e}")
 
     return {
         "success": True,
+        # P3: file_path is the argument echo (REQUESTED, byte-identical);
+        # markdown_file is derived (RESOLVED). keystone_backup_path is a
+        # runtime-directory path (neither an argument echo nor derived from
+        # the argument). path_record carries the resolution structure.
         "file_path": output_file,
         "markdown_file": markdown_file,
         "keystone_backup_path": keystone_path,
@@ -1627,5 +1652,6 @@ async def bulk_export_to_file_impl(
         "depth": tree_depth,
         "total_nodes_fetched": total_nodes_fetched,
         "api_calls_made": api_calls_made,
-        "efficient_traversal": use_efficient_traversal
+        "efficient_traversal": use_efficient_traversal,
+        "path_record": path_resolution.as_dict(),
     }

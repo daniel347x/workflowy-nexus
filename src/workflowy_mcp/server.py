@@ -238,6 +238,31 @@ from .glimpse_since_policy import (
 # rides the EXISTING spec funnel; the parser never renders or resolves.
 from .glimpse_estate_payload import EstateEntry, parse_estate_note
 
+# Host-aware file paths ([ap:1T7JZ0]): the ONE path authority every tool
+# file-path parameter passes through BEFORE any open()/existence check/temp
+# destination — runtime host detection (windows|wsl|linux), prefix-mechanical
+# translation where a mapping exists (/mnt/<drive>/… ⇄ <DRIVE>:\…), loud
+# teaching refusals where none does, and the structured path_record echo.
+from .tool_path_resolution import (
+    ToolPathError,
+    _write_resolved_text_file,
+    read_tool_text_file,
+    resolve_tool_path,
+    write_tool_text_file,
+)
+
+# §5: the ONE canonical definition site of the host-rule description fragment
+# interpolated into every path parameter's schema description, so `describe`
+# teaches the rule. Defined at import top (before the legacy decorators that
+# interpolate it at decoration time).
+_TOOL_PATH_HOST_RULE = (
+    "Resolved on the daemon's own host: on a Windows daemon '/mnt/<drive>/…' "
+    "maps to '<DRIVE>:\\…' and any other POSIX-absolute path is refused with "
+    "a teaching error; on a WSL daemon 'X:\\…' maps to '/mnt/<drive>/…'; "
+    "relative paths are refused everywhere. The result's path_record echoes "
+    "requested/resolved/translated/host."
+)
+
 
 class _ClientLogger:
     """Lightweight logger that delegates to _log / log_event.
@@ -14147,6 +14172,7 @@ async def _node_read_impl(
             "invalid_parameter_combination",
             "Line options require as_raw_node=true and cannot be combined with output_file",
         )
+    path_resolution = None
     if output_file is not None:
         if not isinstance(output_file, str) or not output_file.strip():
             raise OperationValidationError(
@@ -14157,6 +14183,14 @@ async def _node_read_impl(
                 "invalid_parameter_combination",
                 "output_file exports the Markdown note only; it requires as_raw_node=true",
             )
+        # Host-aware resolution AFTER the existing validation and BEFORE
+        # client.get_node (§13 row 1 — a refused output_file fails with zero
+        # API calls). ToolPathError propagates → the kernel's operation_failed
+        # envelope carries the teaching message, as its OSErrors surface today
+        # (§6.7).
+        path_resolution = resolve_tool_path(
+            output_file, param="output_file", context="node.read", direction="write"
+        )
 
     client = get_client()
 
@@ -14193,7 +14227,10 @@ async def _node_read_impl(
                 # characters, ignored errors, or surrogatepass: invalid Unicode
                 # fails loudly rather than exporting corrupt UTF-8 or losing text.
                 payload = note.encode("utf-8")
-                destination = Path(output_file)
+                # The atomic temp+os.replace contract is preserved byte for
+                # byte (I6) — only on the RESOLVED destination; the temp-file
+                # naming derives from the resolved path (P-permitted internal).
+                destination = Path(path_resolution.resolved)
                 temporary = None
                 try:
                     # Same-directory temp + replace is an artifact delivery only,
@@ -14213,9 +14250,12 @@ async def _node_read_impl(
                 return {
                     "success": True,
                     "node_id": node_id,
+                    # P3 argument echo: REQUESTED byte-identical; the RESOLVED
+                    # string rides the path_record only.
                     "output_file": output_file,
                     "bytes_written": len(payload),
                     "encoding": "utf-8",
+                    "path_record": path_resolution.as_dict(),
                 }
             if windowed or with_line_numbers:
                 lines = split_note_lines(note)
@@ -15723,21 +15763,28 @@ def render_stage2_filter_sort(
             # S04 Remediation Chain 5 (work-order item 4): exact-byte write
             # (newline="" suppresses Windows CRLF translation) so the file
             # holds the EXACT composed bytes and bytes_written equals
-            # len(Path(output_file).read_bytes()) on every platform — the
-            # _render_lens_empty_result precedent (Remediation Chain 4).
-            with open(output_file, "w", encoding="utf-8", newline="") as f:
-                # One composer string, three surfaces: write the exact bytes
-                # returned to the agent and painted in the modal. Do not append
-                # a file-only newline that would break byte identity.
-                f.write(preview_markdown)
+            # len(Path(resolved).read_bytes()) on every platform — through the
+            # ONE host-aware write shape (write_tool_text_file): resolution
+            # precedes the open, and a refused path is caught into the
+            # established write-failure dict below (§6.7) having written ZERO
+            # bytes anywhere (P4). One composer string, three surfaces: the
+            # exact bytes returned to the agent and painted in the modal — no
+            # file-only newline that would break byte identity.
+            _path_res, _bytes_written = write_tool_text_file(
+                output_file, preview_markdown,
+                param="output_file", context="render",
+            )
         except Exception as e:  # noqa: BLE001
             return {"success": False, "error": f"Failed to write output_file: {e}"}
         written: dict[str, Any] = {
             "success": True,
             "node_count": node_count,
             "depth": depth,
+            # P3 argument echo: REQUESTED byte-identical; RESOLVED rides the
+            # path_record, attached BEFORE the coherence advisory (§6.6).
             "output_file": output_file,
-            "bytes_written": len(preview_markdown.encode("utf-8")),
+            "bytes_written": _bytes_written,
+            "path_record": _path_res.as_dict(),
         }
         written.update(source_meta)
         if _since_applied is not None:
@@ -16752,18 +16799,25 @@ async def _lightning_rod_render_symbols(
             # string ONCE (including the conditional trailing-newline append),
             # write those EXACT bytes (newline="" suppresses Windows CRLF
             # translation), and report the actual artifact size —
-            # bytes_written == len(Path(output_file).read_bytes()).
+            # bytes_written == len(Path(resolved).read_bytes()) — through the
+            # ONE host-aware write shape: a refused path lands in the
+            # established write-failure dict (§6.7), zero bytes written (P4).
             _md_final = _md_out if _md_out.endswith("\n") else _md_out + "\n"
-            with open(output_file, "w", encoding="utf-8", newline="") as f:
-                f.write(_md_final)
+            _path_res, _bytes_written = write_tool_text_file(
+                output_file, _md_final,
+                param="output_file", context="lightning_rod.render_symbols",
+            )
         except Exception as e:  # noqa: BLE001
             return {"success": False, "error": f"Failed to write output_file: {e}"}
         written: dict[str, Any] = {
             "success": True,
             "node_count": result.get("node_count", 0),
             "depth": result.get("depth", 0),
+            # P3 argument echo: REQUESTED byte-identical; RESOLVED rides the
+            # path_record, attached BEFORE the coherence advisory (§6.6).
             "output_file": output_file,
-            "bytes_written": len(_md_final.encode("utf-8")),
+            "bytes_written": _bytes_written,
+            "path_record": _path_res.as_dict(),
         }
         written.update(source_meta)
         if result.get("since_applied") is not None:
@@ -21699,20 +21753,26 @@ async def _glimpse_dispatch_dom_capture(
             # S04 Remediation Chain 5 (work-order item 4): exact-byte write
             # (newline="" suppresses Windows CRLF translation) so the file
             # holds the EXACT composed bytes and bytes_written equals
-            # len(Path(output_file).read_bytes()) on every platform.
-            with open(output_file, "w", encoding="utf-8", newline="") as f:
-                # One composer string, three surfaces: write the exact bytes
-                # returned to the agent and painted in the modal. Do not append
-                # a file-only newline that would break byte identity.
-                f.write(preview_markdown)
+            # len(Path(resolved).read_bytes()) on every platform — through the
+            # ONE host-aware write shape: a refused path lands in the
+            # established write-failure dict (§6.7), zero bytes written (P4).
+            # One composer string, three surfaces: the exact bytes returned to
+            # the agent and painted in the modal — no file-only newline.
+            _path_res, _bytes_written = write_tool_text_file(
+                output_file, preview_markdown,
+                param="output_file", context="glimpse.run",
+            )
         except Exception as e:  # noqa: BLE001
             return {"success": False, "error": f"Failed to write output_file: {e}"}
         written: dict = {
             "success": True,
             "node_count": node_count,
             "depth": depth,
+            # P3 argument echo: REQUESTED byte-identical; RESOLVED rides the
+            # path_record, attached BEFORE the coherence advisory (§6.6).
             "output_file": output_file,
-            "bytes_written": len(preview_markdown.encode("utf-8")),
+            "bytes_written": _bytes_written,
+            "path_record": _path_res.as_dict(),
         }
         written.update(source_meta)
         if _since_applied is not None:
@@ -22305,11 +22365,10 @@ def _glimpse_estate_entry_path(out_form: str, output_file: str, rec: dict) -> st
     )
 
 
-def _glimpse_estate_write_bytes(path: str, content: str) -> int:
-    """Exact-byte disk write (the Stage-2 writer's contract: newline='')."""
-    with open(path, "w", encoding="utf-8", newline="") as f:
-        f.write(content)
-    return len(content.encode("utf-8"))
+# _glimpse_estate_write_bytes was REHOMED (moved, not copied) into
+# tool_path_resolution as _write_resolved_text_file — the ONE exact-byte text
+# writer (spec [ap:1T7JZ0] §5, postcondition P2c). Its two estate call sites
+# use the module function directly.
 
 
 def _glimpse_estate_entry_section(rec: dict) -> str:
@@ -22570,10 +22629,24 @@ async def _glimpse_estate_impl(
     # rule: a direction with no sort_by is meaningless/undecidable).
     _ov_sort_direction = sort_direction if sort_by is not None else None
 
-    # ── output_file classification + fail-fast pre-checks ───────────────
+    # ── output_file resolution + classification + fail-fast pre-checks ───
     out_form: str | None = None
+    _estate_path_res = None
     if output_file is not None:
-        out_form, _out_err = _glimpse_estate_output_form(output_file)
+        # Resolve the ARGUMENT first — before any entry renders (P1: a
+        # refused estate argument fails before any side effect). The
+        # classification + existence pre-checks and every derived per-entry
+        # path apply to the RESOLVED string; the grammar and the never-mkdirs
+        # rule are unchanged (§10). Refusals surface through the established
+        # {success: false, error} dict (§6.7).
+        try:
+            _estate_path_res = resolve_tool_path(
+                output_file, param="output_file", context="glimpse.estate",
+                direction="write",
+            )
+        except ToolPathError as exc:
+            return {"success": False, "error": str(exc)}
+        out_form, _out_err = _glimpse_estate_output_form(_estate_path_res.resolved)
         if _out_err:
             return {"success": False, "error": _out_err}
 
@@ -22697,7 +22770,7 @@ async def _glimpse_estate_impl(
         ]
         if out_form == "file":
             try:
-                nbytes = _glimpse_estate_write_bytes(output_file, assembled)
+                nbytes = _write_resolved_text_file(_estate_path_res.resolved, assembled)
             except Exception as exc:  # noqa: BLE001
                 return {
                     "success": False,
@@ -22709,7 +22782,9 @@ async def _glimpse_estate_impl(
                 {
                     "index": None,
                     "display": "(assembled estate document)",
-                    "path": output_file,
+                    # §6.6: output_files[].path carries the RESOLVED derived
+                    # path (identical to the request when no translation).
+                    "path": _estate_path_res.resolved,
                     "bytes_written": nbytes,
                 }
             )
@@ -22717,10 +22792,12 @@ async def _glimpse_estate_impl(
             for r in records:
                 if not r["ok"]:
                     continue
-                path = _glimpse_estate_entry_path(out_form, output_file, r)
+                # Per-entry paths derive from the RESOLVED argument (one
+                # translation, at the argument — never per entry).
+                path = _glimpse_estate_entry_path(out_form, _estate_path_res.resolved, r)
                 content = _glimpse_estate_entry_section(r) + "\n"
                 try:
-                    nbytes = _glimpse_estate_write_bytes(path, content)
+                    nbytes = _write_resolved_text_file(path, content)
                 except Exception as exc:  # noqa: BLE001 — per-entry isolation
                     failed_entries.append(
                         {
@@ -22755,6 +22832,9 @@ async def _glimpse_estate_impl(
             "estate": estate_meta,
             "output_files": written,
             "failed_entries": failed_entries,
+            # §6.6: ONE path_record for the consumed argument; the derived
+            # per-entry paths ride output_files[].path in resolved form (P3).
+            "path_record": _estate_path_res.as_dict(),
         }
 
     # ── 9) in-memory result: ONE string when every rendered entry is
@@ -24805,7 +24885,7 @@ async def update_anchor(
         "postfix (don't-clobber). Applying `tags` reads the live postfix config from "
         "a connected Workflowy tab and FAILS LOUDLY if none is reachable (it never "
         "guesses a postfix). Omit `tags` for a plain capture. "
-        "ALTERNATIVE PAYLOAD `note_file` (mutually exclusive with `nodes` and `content` -- pass EXACTLY ONE; any pair or none is a loud error): an ABSOLUTE path to a UTF-8 text file on the MCP server host. The file becomes exactly ONE node: the file's STEM (basename WITHOUT extension -- deliberately extension-free so the node is never mistaken for a Cartographer-mapped file) does double duty as the node NAME (the capture's subject), and the file's raw text (newlines normalized to LF) becomes the node NOTE verbatim. TAGS DISCIPLINE: in general do NOT hand-embed #tags in a captured node's name -- the `tags` argument exists precisely so you never splice tags into names (name-embedded tags dedup cleanly, but `tags=` is the canonical path). With `note_file` this is ENFORCED, not advisory: a file stem carrying a trailing #tag region is REJECTED, so any tags MUST go through `tags=`. AP-ID BY FILENAME: to give the capture an anchor-point handle, begin the filename stem with `[ap_CORE]` -- underscore, because ':' is illegal in Windows filenames; CORE = 3+ alphanumerics (6 recommended) -- and it is canonicalized to `[ap:CORE]` in the node name. DISTINCT from workflowy_etch's `nodes_file` (a JSON PAYLOAD file): `note_file` is a RAW-TEXT NOTE file. Same parent resolution (UUID / unique prefix / [ap:CORE]) and same placement guard as a `nodes` capture. "
+        "ALTERNATIVE PAYLOAD `note_file` (mutually exclusive with `nodes` and `content` -- pass EXACTLY ONE; any pair or none is a loud error): a path to a UTF-8 text file, RESOLVED ON THE DAEMON'S OWN HOST: on a Windows daemon '/mnt/<drive>/…' maps to '<DRIVE>:\…' and any other POSIX-absolute path is refused with a teaching error; on a WSL daemon 'X:\…' maps to '/mnt/<drive>/…'; relative paths are refused everywhere; the result's path_record echoes requested/resolved/translated/host. The file becomes exactly ONE node: the file's STEM (basename WITHOUT extension -- deliberately extension-free so the node is never mistaken for a Cartographer-mapped file) does double duty as the node NAME (the capture's subject), and the file's raw text (newlines normalized to LF) becomes the node NOTE verbatim. TAGS DISCIPLINE: in general do NOT hand-embed #tags in a captured node's name -- the `tags` argument exists precisely so you never splice tags into names (name-embedded tags dedup cleanly, but `tags=` is the canonical path). With `note_file` this is ENFORCED, not advisory: a file stem carrying a trailing #tag region is REJECTED, so any tags MUST go through `tags=`. AP-ID BY FILENAME: to give the capture an anchor-point handle, begin the filename stem with `[ap_CORE]` -- underscore, because ':' is illegal in Windows filenames; CORE = 3+ alphanumerics (6 recommended) -- and it is canonicalized to `[ap:CORE]` in the node name. DISTINCT from workflowy_etch's `nodes_file` (a JSON PAYLOAD file): `note_file` is a RAW-TEXT NOTE file. Same parent resolution (UUID / unique prefix / [ap:CORE]) and same placement guard as a `nodes` capture. "
         "ALTERNATIVE PAYLOAD `content` (mutually exclusive with `nodes` and `note_file` -- pass EXACTLY ONE; any pair or none is a loud error): a raw string -- deliberately mirroring the `content` argument of the `write_file` MCP tool (same field name, same plain-string ergonomics). The string becomes exactly ONE node: `name` (REQUIRED -- there is no filename to derive a name from) is the node NAME verbatim, and `content` is the node NOTE verbatim (newlines normalized to LF). A trailing #tag region in `name` is ALLOWED (it is a directly-authored string, unlike a filename); `tags=` remains the canonical path for slice-group tags. `content=\"\"` is legal (a subject-only capture with an empty note). "
         "OPTIONAL `name` with `note_file`: when `name` is supplied alongside `note_file`, it overrides the file stem as the node name VERBATIM (the stem-derived tag-region check and AP-ID transform are SKIPPED; the note body still comes from the file)."
     ),
@@ -24835,8 +24915,12 @@ async def add_to_anchor(
             exclusive with note_file and content (pass EXACTLY ONE payload
             source). `name` MUST NOT be supplied with `nodes` (a forest carries
             its own per-node names).
-        note_file: Optional ABSOLUTE path to a UTF-8 text file on the MCP
-            server host. When given, the file becomes exactly ONE node: the
+        note_file: Optional path to a UTF-8 text file, resolved on the
+            DAEMON'S OWN HOST (a Windows daemon maps '/mnt/<drive>/…' to
+            '<DRIVE>:\…' and refuses any other POSIX-absolute path with a
+            teaching error; a WSL daemon maps 'X:\…' to '/mnt/<drive>/…';
+            relative paths are refused everywhere). When given, the file
+            becomes exactly ONE node: the
             file's STEM (basename WITHOUT extension) does double duty as the
             node NAME (the capture's subject), and the file's raw text
             (newlines normalized to LF) becomes the node NOTE verbatim.
@@ -25852,11 +25936,16 @@ async def _node_etch_sync_impl(
     # Resolve nodes source: direct value or file-based
     payload_nodes: list[dict] | str | None = nodes
     used_nodes_file = False
+    path_resolution = None
 
     if nodes_file:
         try:
-            with open(nodes_file, "r", encoding="utf-8") as f:
-                payload_nodes = f.read()
+            # The ONE host-aware read shape (§13 row 4): resolution precedes
+            # the open; a refusal lands in the established error dict (§6.7)
+            # with zero side effects.
+            path_resolution, payload_nodes = read_tool_text_file(
+                nodes_file, param="nodes_file", context="node.etch"
+            )
             used_nodes_file = True
         except Exception as e:
             return {
@@ -25874,12 +25963,28 @@ async def _node_etch_sync_impl(
     elif isinstance(payload_nodes, str):
         # Agent convenience: if 'nodes' looks like a real JSON file path, try it as such.
         candidate = payload_nodes.strip()
-        if os.path.exists(candidate) and candidate.lower().endswith(".json"):
+        # §13 row 5: the candidate passes the ONE resolver FIRST — a
+        # ToolPathError means the string is NOT a path, so the fallback is
+        # skipped SILENTLY and the string proceeds to JSON parsing exactly as
+        # today. Only a SUCCESSFUL resolution may reach the existence probe
+        # and the .json check, and the open() is on the RESOLVED string.
+        try:
+            candidate_resolution = resolve_tool_path(
+                candidate, param="nodes", context="node.etch", direction="read"
+            )
+        except ToolPathError:
+            candidate_resolution = None
+        if (
+            candidate_resolution is not None
+            and os.path.exists(candidate_resolution.resolved)
+            and candidate_resolution.resolved.lower().endswith(".json")
+        ):
             try:
-                with open(candidate, "r", encoding="utf-8") as f:
+                with open(candidate_resolution.resolved, "r", encoding="utf-8") as f:
                     payload_nodes = f.read()
                 used_nodes_file = True
                 nodes_file = candidate
+                path_resolution = candidate_resolution
                 log_event(
                     f"workflowy_etch: treating 'nodes' string as nodes_file path -> {candidate}",
                     "ETCH",
@@ -25910,7 +26015,11 @@ async def _node_etch_sync_impl(
         result = await client.workflowy_etch(parent_id, payload_nodes)
         # Annotate result to show where nodes came from (helps debugging real-world agent usage)
         if used_nodes_file:
+            # P3 argument echo: _source.nodes_file carries the REQUESTED
+            # string; §6.6: the sync stats dict gains the ONE path_record.
             result.setdefault("_source", {})["nodes_file"] = nodes_file
+            if path_resolution is not None:
+                result["path_record"] = path_resolution.as_dict()
         return result
     except Exception as e:
         # Top-level exception capture
@@ -25953,24 +26062,50 @@ async def _node_etch_async_impl(
 
     # Resolve nodes source for the background job
     payload_nodes: list[dict] | str | None = nodes
+    path_resolution = None
 
     if nodes_file:
         try:
-            with open(nodes_file, "r", encoding="utf-8") as f:
-                payload_nodes = f.read()
+            # The ONE host-aware read shape (§13 row 4); a refusal lands in
+            # the established error dict (§6.7) with zero side effects.
+            path_resolution, payload_nodes = read_tool_text_file(
+                nodes_file, param="nodes_file", context="node.etch_async"
+            )
         except Exception as e:
             return {
                 "success": False,
                 "error": f"Failed to read nodes_file '{nodes_file}': {str(e)}",
             }
+        # §13 row 4: forward the RESOLVED string to the client — whose own
+        # read_tool_text_file re-resolution is then the identity pass-through
+        # (translated: false) on every host — and record it in the job
+        # payload: the ONE named exception to the requested-echo rule (P3),
+        # because the payload's nodes_file is the job-INPUT record, the
+        # argument the client actually opens.
+        nodes_file = path_resolution.resolved
     elif isinstance(payload_nodes, str):
         # Agent convenience: if 'nodes' looks like a real JSON file path, try it as such.
         candidate = payload_nodes.strip()
-        if os.path.exists(candidate) and candidate.lower().endswith(".json"):
+        # §13 row 5: resolver FIRST; a ToolPathError means "not a path" and
+        # the fallback is skipped silently (the string proceeds to JSON
+        # parsing exactly as today). Only a successful resolution may reach
+        # os.path.exists(resolved) / the .json check / the open(resolved).
+        try:
+            candidate_resolution = resolve_tool_path(
+                candidate, param="nodes", context="node.etch_async", direction="read"
+            )
+        except ToolPathError:
+            candidate_resolution = None
+        if (
+            candidate_resolution is not None
+            and os.path.exists(candidate_resolution.resolved)
+            and candidate_resolution.resolved.lower().endswith(".json")
+        ):
             try:
-                with open(candidate, "r", encoding="utf-8") as f:
+                with open(candidate_resolution.resolved, "r", encoding="utf-8") as f:
                     payload_nodes = f.read()
-                nodes_file = candidate
+                nodes_file = candidate_resolution.resolved
+                path_resolution = candidate_resolution
                 log_event(
                     f"workflowy_etch_async: treating 'nodes' string as nodes_file path -> {candidate}",
                     "ETCH_ASYNC",
@@ -26002,10 +26137,17 @@ async def _node_etch_async_impl(
 
     payload = {
         "parent_id": parent_id,
+        # The RESOLVED string when a nodes_file was consumed (the argument
+        # the client actually opens — §13 row 4); None otherwise.
         "nodes_file": nodes_file,
     }
 
-    return await _start_background_job("etch", payload, run_etch)
+    envelope = await _start_background_job("etch", payload, run_etch)
+    # §6.6: the async ack's path_record rides the job envelope's top level
+    # (the family front hoists it beside `job` in the public job record).
+    if path_resolution is not None and isinstance(envelope, dict):
+        envelope["path_record"] = path_resolution.as_dict()
+    return envelope
 
 
 # ---------------------------------------------------------------------------
@@ -26132,12 +26274,17 @@ async def _node_etch_impl(
         legacy = await _node_etch_async_impl(parent_handle, nodes, nodes_file)
         job_id = legacy.get("job_id") if isinstance(legacy, dict) else None
         if job_id:
-            return make_job_record(
+            record = make_job_record(
                 operation="node.etch",
                 job_id=str(job_id),
                 state=str(legacy.get("status") or "queued"),
                 extra={"kind": legacy.get("kind") or "etch"},
             )
+            # §6.6: the nodes_file path_record rides the job envelope's TOP
+            # LEVEL, beside `job` (carried up by _node_etch_async_impl).
+            if isinstance(legacy.get("path_record"), dict):
+                record["path_record"] = legacy["path_record"]
+            return record
         return make_mutation_ack(
             operation="node.etch", result=legacy, changed=False
         )
@@ -26362,6 +26509,7 @@ def build_node_registry() -> OperationRegistry:
         # new writer, identity resolver, cache publication or capture path.
         note = params.get("note")
         note_file = params.get("note_file")
+        _note_file_path_record = None
         if note_file is not None:
             conflicts = [
                 key for key in ("note", "note_search", "note_replace", "note_edits")
@@ -26382,7 +26530,12 @@ def build_node_registry() -> OperationRegistry:
                 )
             from .client.api_client_nexus import _read_note_file_text
 
-            _path, note = _read_note_file_text(note_file, context="node.edit")
+            # §13 row 2: the reader's path half is delegated to the ONE
+            # host-aware resolver; a refusal surfaces as NetworkError → the
+            # kernel's operation_failed envelope (today's exact class, §6.7).
+            # The resolution's record rides the ack below (§6.6).
+            _note_file_resolution, note = _read_note_file_text(note_file, context="node.edit")
+            _note_file_path_record = _note_file_resolution.as_dict()
         try:
             result = await _node_edit_impl(
                 params["node_handle"],
@@ -26399,12 +26552,17 @@ def build_node_registry() -> OperationRegistry:
             return _error("edit", exc)
         if isinstance(result, str):
             return result
-        return make_mutation_ack(
+        _edit_ack = make_mutation_ack(
             operation="node.edit",
             result=result,
             changed=True,
             warnings=_result_warnings(result),
         )
+        if _note_file_path_record is not None:
+            # §6.6: the edit ack gains the ONE path_record key (uniform
+            # top-level; the detail result is untouched).
+            _edit_ack["path_record"] = _note_file_path_record
+        return _edit_ack
 
     async def _update_emoji(params: dict[str, Any]) -> dict:
         try:
@@ -26549,7 +26707,8 @@ def build_node_registry() -> OperationRegistry:
                             "or reformatting. Parent directory must exist. Replaces "
                             "an existing file only on success. Requires "
                             "as_raw_node=true (default). Returns a small "
-                            "acknowledgement, not the document."
+                            "acknowledgement, not the document. "
+                            + _TOOL_PATH_HOST_RULE
                         ),
                     },
                 },
@@ -26575,7 +26734,7 @@ def build_node_registry() -> OperationRegistry:
             },
             examples=(
                 {"call": {"verb": "read", "params": {"node_handle": "[ap:K7M2QF]"}}},
-                {"call": {"verb": "read", "params": {"node_handle": "[ap:K7M2QF]", "output_file": "specification.md"}}},
+                {"call": {"verb": "read", "params": {"node_handle": "[ap:K7M2QF]", "output_file": "/mnt/c/tmp/specification.md"}}},
                 {"call": {"verb": "read", "params": {"node_handle": "[ap:K7M2QF]", "offset": 119, "limit": 61, "with_line_numbers": True}}},
             ),
             related=("node.edit", "node.search"),
@@ -26683,8 +26842,9 @@ def build_node_registry() -> OperationRegistry:
                     "note_file": {
                         "type": ["string", "null"],
                         "description": (
-                            "Replace this existing node's ENTIRE note from a non-blank absolute "
-                            "path on the MCP server host. Same strict UTF-8 and CRLF/CR-to-LF "
+                            "Replace this existing node's ENTIRE note from a non-blank "
+                            "path on the MCP server host. " + _TOOL_PATH_HOST_RULE + " "
+                            "Same strict UTF-8 and CRLF/CR-to-LF "
                             "reader as point.capture(note_file=...). File contents are semantic "
                             "text, not an ETCH payload; no Markdown parsing or entity decoding. "
                             "An empty file clears the note. Filename never changes the title, "
@@ -26892,7 +27052,14 @@ def build_node_registry() -> OperationRegistry:
                 "properties": {
                     "parent_handle": node_handle_property,
                     "nodes": {"type": ["array", "string", "null"]},
-                    "nodes_file": string_or_null,
+                    "nodes_file": {
+                        "type": ["string", "null"],
+                        "description": (
+                            "Disk alternative to `nodes`: a path to a file holding the "
+                            "ETCH payload (a JSON node array, or an object with a "
+                            "top-level 'nodes' key). " + _TOOL_PATH_HOST_RULE
+                        ),
+                    },
                     "execution": {
                         "type": "string",
                         "enum": ["sync", "async"],
@@ -27018,7 +27185,14 @@ def build_node_registry() -> OperationRegistry:
                     "root_handle": node_handle_property,
                     "depth": {"type": ["integer", "null"]},
                     "size_limit": {"type": "integer"},
-                    "output_file": string_or_null,
+                    "output_file": {
+                        "type": ["string", "null"],
+                        "description": (
+                            "Write the export to this file (terrain JSON + companion "
+                            "Markdown + '.original' twins derived beside it; a keystone "
+                            "backup rides the runtime dir). " + _TOOL_PATH_HOST_RULE
+                        ),
+                    },
                     "allow_anchor_dock": {
                         "type": "boolean",
                         "description": (
@@ -29723,11 +29897,17 @@ async def _anchor_point_capture_impl(
 
     note_meta: dict[str, Any] | None = None
     content_meta: dict[str, Any] | None = None
+    note_path_record: dict[str, Any] | None = None
     payload: list[dict] | str
     if note_file is not None:
         payload, note_meta = _node_payload_from_note_file(
             note_file, name_override=name
         )
+        # §6.6/§13 row 3: the path_record rides meta out of the reader and
+        # surfaces as the ack's ONE top-level key; `_source.note_file` keeps
+        # exactly its established provenance fields (P3: its `path` echoes the
+        # REQUESTED string byte-identically).
+        note_path_record = note_meta.pop("path_record", None)
     elif content is not None:
         payload, content_meta = _node_payload_from_content(name, content)
     else:
@@ -29807,6 +29987,8 @@ async def _anchor_point_capture_impl(
             result.setdefault("_source", {})["note_file"] = note_meta
         if isinstance(result, dict) and content_meta is not None:
             result.setdefault("_source", {})["content"] = content_meta
+        if isinstance(result, dict) and note_path_record is not None:
+            result["path_record"] = note_path_record
         committed = bool(isinstance(result, dict) and result.get("success"))
         if reserved_core is not None and isinstance(result, dict):
             root_ids = list(result.get("root_node_ids") or [])
@@ -31869,7 +32051,7 @@ def build_anchor_registry() -> OperationRegistry:
             cache_backed=True,
             summary="Render a Dock fully while stopping at every child Dock. Markdown mode (as_markdown, default true) returns the rendered document as a raw Markdown string. recent='last N' | 'newest N' | '1w' | 'curated' keeps only the most recent part. Chronological renders (a sort_by date basis in either direction, or a date-form recent) suppress ancestor notes automatically; ancestor_notes=true includes them.",
             side_effects=("render","modal_push","artifact_write"), async_mode="never",
-            params_schema={"type":"object","properties":{"dock_handle":handle,"sort_by":{"type":["string","null"],"enum":["none","created","modified",None]},"sort_direction":{"type":"string","enum":["asc","desc"]},"recent":{"type":["string","null"],"description":_RECENT_TOKEN_DESCRIPTION},"headings_only":{"type":"boolean","description":_HEADINGS_ONLY_DESCRIPTION},"as_markdown":{"type":"boolean","description":"true (default): return the rendered document as a raw Markdown string; false: return the established structured render result with preview_tree and metadata."},"output_file":string_null,"push_to_modal":{"type":"boolean"},"target_tab":string_null,"ancestor_notes":{"type":"boolean","description":_ANCESTOR_NOTES_DESCRIPTION}},"required":["dock_handle"],"additionalProperties":False},
+            params_schema={"type":"object","properties":{"dock_handle":handle,"sort_by":{"type":["string","null"],"enum":["none","created","modified",None]},"sort_direction":{"type":"string","enum":["asc","desc"]},"recent":{"type":["string","null"],"description":_RECENT_TOKEN_DESCRIPTION},"headings_only":{"type":"boolean","description":_HEADINGS_ONLY_DESCRIPTION},"as_markdown":{"type":"boolean","description":"true (default): return the rendered document as a raw Markdown string; false: return the established structured render result with preview_tree and metadata."},"output_file":{"type":["string","null"],"description":"Write the rendered Dock document to this Markdown file; a compact file-write summary is returned instead of the content. " + _TOOL_PATH_HOST_RULE},"push_to_modal":{"type":"boolean"},"target_tab":string_null,"ancestor_notes":{"type":"boolean","description":_ANCESTOR_NOTES_DESCRIPTION}},"required":["dock_handle"],"additionalProperties":False},
             returns={"description":"Raw Markdown string (as_markdown=true, the default); the established structured render result when as_markdown=false; a file-write summary when output_file is set; or a modal acknowledgement when push_to_modal is set."},
             examples=({"call":{"verb":"dock.render","params":{"dock_handle":"UUID","headings_only":True}}},{"call":{"verb":"dock.render","params":{"dock_handle":"UUID","recent":"newest 10","headings_only":True}}},),
             related=("anchor.dock.peek","glimpse.run"), handler=_render,
@@ -31886,7 +32068,7 @@ def build_anchor_registry() -> OperationRegistry:
                 "slice tags to created roots."
             ),
             side_effects=("workflowy_mutation",), async_mode="never",
-            params_schema={"type":"object","properties":{"parent_handle":handle,"nodes":{"type":["array","string","null"]},"note_file":string_null,"content":string_null,"name":string_null,"tags":tags,"ap_id":string_null,"target_tab":string_null},"required":["parent_handle"],"additionalProperties":False},
+            params_schema={"type":"object","properties":{"parent_handle":handle,"nodes":{"type":["array","string","null"]},"note_file":{"type":["string","null"],"description":"Payload form: a UTF-8 text file whose stem becomes the node name and whose text becomes the note. " + _TOOL_PATH_HOST_RULE},"content":string_null,"name":string_null,"tags":tags,"ap_id":string_null,"target_tab":string_null},"required":["parent_handle"],"additionalProperties":False},
             returns={"description":"Standardized capture acknowledgement; generated/supplied AP-ID returns AP-ID and UUID."},
             examples=({"call":{"verb":"point.capture","params":{"parent_handle":"UUID","content":"Body","name":"Point","ap_id":"auto"}}},),
             related=("anchor.point.assign_id",), handler=_capture,
@@ -32499,15 +32681,27 @@ def _render_lens_empty_result(
         # than the reported len(final_text.encode("utf-8")), re-breaking the
         # required bytes_written == actual-file-bytes equality.
         final_text = apply_coherence_advisory_to_text(placeholder)
-        with open(output_file, "w", encoding="utf-8", newline="") as handle:
-            handle.write(final_text)
+        # The ONE host-aware write shape. A refusal surfaces through the
+        # established {success: false, error} dict (§6.7) with zero bytes
+        # written (P4); today's OSError behaviour for the open itself is
+        # unchanged (it propagates, as before).
+        try:
+            _path_res, _bytes_written = write_tool_text_file(
+                output_file, final_text,
+                param="output_file", context="render",
+            )
+        except ToolPathError as e:
+            return {"success": False, "error": f"Failed to write output_file: {e}"}
         payload = {
             "success": True,
             "node_count": 0,
             "depth": 0,
             "empty_selection": True,
+            # P3 argument echo: REQUESTED byte-identical; RESOLVED rides the
+            # path_record, attached BEFORE the coherence advisory (§6.6).
             "output_file": output_file,
-            "bytes_written": len(final_text.encode("utf-8")),
+            "bytes_written": _bytes_written,
+            "path_record": _path_res.as_dict(),
         }
         payload.update(source_meta)
         from .coherence.read_advisory import apply_coherence_read_advisory
@@ -33127,7 +33321,14 @@ def build_slice_group_registry() -> OperationRegistry:
             ),
         },
         "as_markdown": {"type":"boolean"},
-        "output_file": string_null,
+        "output_file": {
+            "type": ["string", "null"],
+            "description": (
+                "Write the rendered document to this Markdown file; a compact "
+                "file-write summary is returned instead of the content. "
+                + _TOOL_PATH_HOST_RULE
+            ),
+        },
         "push_to_modal": {"type":"boolean"},
         "target_tab": string_null,
     }
@@ -34171,7 +34372,14 @@ def _render_view_properties() -> dict[str, Any]:
             "type": "string",
             "description": _RECENT_TOKEN_DESCRIPTION,
         },
-        "output_file": {"type": "string"},
+        "output_file": {
+            "type": "string",
+            "description": (
+                "Write the render output to this file; a compact file-write "
+                "summary is returned instead of the content. "
+                + _TOOL_PATH_HOST_RULE
+            ),
+        },
         "push_to_modal": {"type": "boolean"},
         "target_tab": {"type": "string"},
     }
@@ -34423,6 +34631,7 @@ def build_glimpse_registry() -> OperationRegistry:
                     "Saved focus is HONORED: {mode:'row'} renders that row's option-Y view and {mode:'rows'} the minimal covering-subtree selection, exactly as the modal readback does; a saved focus that cannot be resolved fails that entry LOUDLY (focus_intent_lost / slice_row_stale), never a silent whole-scope fallback. A raw_root entry at an Anchor Dock passes through with NO teaching error (every entry is treated as allow_anchor_dock=true). "
                     "Per-call view overrides (as_markdown / headings_only / sort_by / sort_direction / recent) are TRI-STATE — unset inherits each entry's own saved view — and apply to every entry via the one normalized override path (with_view_overrides + the loud focus guards; sort_direction counts only alongside sort_by). "
                     "RESULT: one document per entry, payload order, each with its alias/title heading + a one-line render_scope echo — assembled into ONE Markdown string when every rendered entry is Markdown, else a structured dict with per-entry documents/results. output_file writes to disk with a COMPACT ACK: an existing DIRECTORY (one estate-NN-<name>.md per entry), a PATTERN with {index}/{alias}/{title} placeholders (per-entry files), or a PLAIN PATH (the assembled document); estate never creates directories and its disk writes are Markdown-only. "
+                    + _TOOL_PATH_HOST_RULE + " "
                     "PER-ENTRY LOUD FAILURES: an unresolvable group handle, a root not in cache, a stale focus or a rejected override combination produces an error block for that entry while the others still render; only a zero-render run returns a top-level error. "
                     "RECORDED DEPENDENCY: slice/slice_override entries (and lenses with group atoms) resolve their slice-group definitions from browser storage through a connected tab (any tab; target_tab optional) — exactly as an agent group_handle GLIMPSE does today. "
                     "mode='tabs' (the agent-triggered drive that would open the entries as real browser tabs) is RESERVED and refused with a teaching error — Tier 3 of the Saved Tabs program ([ap:DNMYMZ]): it needs a server→extension wire kind that does not exist; the human-side equivalent is the widget's Saved-Tabs import multi-select → Go."
@@ -34450,7 +34659,7 @@ def build_glimpse_registry() -> OperationRegistry:
                 {
                     "call": {
                         "verb": "estate",
-                        "params": {"handle": "[ap:K7M2QF]", "output_file": "/tmp/estate/"},
+                        "params": {"handle": "[ap:K7M2QF]", "output_file": "/mnt/c/tmp/estate/"},
                     },
                     "note": "Per-entry .md files into an existing directory; compact ack.",
                 },
@@ -34459,7 +34668,7 @@ def build_glimpse_registry() -> OperationRegistry:
                         "verb": "estate",
                         "params": {
                             "handle": "[ap:K7M2QF]",
-                            "output_file": "/tmp/estate-{index}-{alias}.md",
+                            "output_file": "/mnt/c/tmp/estate-{index}-{alias}.md",
                         },
                     },
                     "note": "Per-entry filename pattern.",

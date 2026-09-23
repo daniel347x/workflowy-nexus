@@ -165,7 +165,12 @@ def test_file_failures_leave_existing_note_untouched(monkeypatch, tmp_path, kind
         path.write_bytes(b"\xff\xfe\x00")
     elif kind == "unreadable":
         path.write_text("not read", encoding="utf-8")
-        monkeypatch.setattr(nx, "open", Mock(side_effect=PermissionError("denied")), raising=False)
+        # Host-aware file paths ([ap:1T7JZ0]): the note_file read's open()
+        # now lives in the ONE resolver module, so the permission failure is
+        # simulated there (9.5(e) update — same intent, new home).
+        from workflowy_mcp import tool_path_resolution as tpr
+
+        monkeypatch.setattr(tpr, "open", Mock(side_effect=PermissionError("denied")), raising=False)
     result = dispatch({"note_file": value})
     assert result["success"] is False
     assert "node.edit note_file" in result["error"]["message"]

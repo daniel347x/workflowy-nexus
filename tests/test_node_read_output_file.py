@@ -64,10 +64,20 @@ def test_note_only_exact_utf8_through_real_resolver_and_dispatch(monkeypatch, tm
     path = tmp_path / "specification 📊.md"
     path.write_bytes(b"OLD CONTENT")
     result = _dispatch({"node_handle": handle, "output_file": str(path)})
+    # Host-aware file paths ([ap:1T7JZ0]): the ack key-set is EXTENDED by the
+    # ONE path_record; every established key is unchanged (9.5(e) update).
+    record = result.pop("path_record")
     assert result == {
         "success": True, "node_id": UUID, "output_file": str(path),
         "bytes_written": len(note.encode("utf-8")), "encoding": "utf-8",
     }
+    # P3 argument echo: output_file above carries the REQUESTED string
+    # byte-identically; the record's requested/resolved agree (an
+    # already-correct path passes through untranslated on every host).
+    assert record["requested"] == str(path)
+    assert record["resolved"] == str(path)
+    assert record["translated"] is False
+    assert record["host"] in ("windows", "wsl", "linux")
     assert path.read_bytes() == note.encode("utf-8")
     assert path.read_bytes().decode("utf-8", errors="strict") == note
     client.get_node.assert_awaited_once_with(UUID)
@@ -194,16 +204,32 @@ def test_missing_parent_is_loud_and_not_created(monkeypatch, tmp_path):
 
 
 def test_relative_path_and_python_delegate(monkeypatch, tmp_path):
+    """A relative output_file is REFUSED on every host (spec [ap:1T7JZ0]
+    §6.3 C7 — the legacy silent cwd-relative write is retired), and the
+    Python delegate shares exactly the same read/file implementation for an
+    already-correct absolute path."""
+    from workflowy_mcp.tool_path_resolution import ToolPathError
+
     _client(monkeypatch, "# note\n")
     monkeypatch.chdir(tmp_path)
 
-    async def run():
-        # Python delegate shares exactly the same read/file implementation.
+    async def run_relative():
         async with server._mcp_operation_boundary("node.read"):
             return await server.read_node(UUID, output_file="note.md")
 
-    result = asyncio.run(run())
-    assert result["output_file"] == "note.md"
+    # The teaching refusal propagates (the kernel maps it to its
+    # operation_failed envelope on the family route — §6.7); zero bytes.
+    with pytest.raises(ToolPathError, match="ABSOLUTE"):
+        asyncio.run(run_relative())
+    assert not (tmp_path / "note.md").exists()
+
+    async def run_absolute():
+        async with server._mcp_operation_boundary("node.read"):
+            return await server.read_node(UUID, output_file=str(tmp_path / "note.md"))
+
+    result = asyncio.run(run_absolute())
+    assert result["output_file"] == str(tmp_path / "note.md")
+    assert result["path_record"]["translated"] is False
     assert (tmp_path / "note.md").read_bytes() == b"# note\n"
 
 
