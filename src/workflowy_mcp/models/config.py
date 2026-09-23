@@ -295,6 +295,21 @@ class ServerConfig(BaseSettings):
         3, description="Maximum retry attempts", alias="WORKFLOWY_MAX_RETRIES"
     )
 
+    # U01 same-node mutation sequencing (spec [ap:XKQQUO] §5/§6.6): the
+    # bounded wait for per-node mutation-lock acquisition. On expiry the call
+    # fails typed (mutation_serialization_timeout with retry_after) — refuse,
+    # never queue (I3). Sized above p99(hold) × realistic contention depth.
+    mutation_lock_acquire_timeout_seconds: float = Field(
+        60.0,
+        description=(
+            "Bounded wait in seconds for per-node mutation lock acquisition "
+            "(same-node mutation sequencing); a contended acquisition that "
+            "exceeds it fails typed and retryable"
+        ),
+        alias="mutationLockAcquireTimeoutSeconds",
+        gt=0,
+    )
+
     # Server settings
     debug: bool = Field(False, description="Enable debug mode", alias="DEBUG")
     log_level: str = Field("INFO", description="Logging level", alias="LOG_LEVEL")

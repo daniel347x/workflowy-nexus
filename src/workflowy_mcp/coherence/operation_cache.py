@@ -335,6 +335,12 @@ def create_isolated_context_task(coro: Any, *, name: str | None = None) -> async
 
     ctx = contextvars.copy_context()
     ctx.run(_OPERATION_CACHE_SNAPSHOT.set, None)
+    # U01 §6.5 (A6 — the ONE permitted external write to mutation-lock state):
+    # a NEW-operation spawn must never inherit its submitter's held-key set,
+    # or a background job would skip acquisitions it does not actually hold.
+    from ..mutation_locks import MUTATION_LOCK_STATE
+
+    ctx.run(MUTATION_LOCK_STATE.set, None)
     kwargs: dict[str, Any] = {"name": name} if name is not None else {}
     return ctx.run(asyncio.create_task, coro, **kwargs)
 

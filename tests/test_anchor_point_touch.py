@@ -528,7 +528,11 @@ def test_registry_describe_examples_and_top_level_description_teach_the_order():
                   "mapped_node_refused", "anchor_dock_refused", "HIGHER-priority",
                   "sealed program evidence"):
         assert token in returns, token
-    assert set(spec.domain_error_codes) == {"duplicate_handles", "invalid_parameter_value"}
+    # U01 (spec [ap:XKQQUO] §5/DoD 4): the bounded-wait refusal code is declared
+    # on every affected mutation verb — the ONE vocabulary addition.
+    assert set(spec.domain_error_codes) == {
+        "duplicate_handles", "invalid_parameter_value", "mutation_serialization_timeout",
+    }
     index_line = next(line for line in registry.index_lines() if line.startswith("point.touch"))
     assert "workflowy_mutation" in index_line
     description = server._ANCHOR_TOOL_DESCRIPTION

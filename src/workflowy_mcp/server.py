@@ -164,6 +164,16 @@ from .lightning_rod_search import (
 )
 from .lightning_rod_mutation_spec import LightningRodMutationSpec
 
+# U01 same-node mutation sequencing (spec [ap:XKQQUO]): the per-node keyed
+# lock helper acquired at every §6.3 mutating seam, the typed bounded-wait
+# refusal mapped by _mcp_exception_mapper, and the per-task lock-state
+# ContextVar whose wait record feeds the §6.7 `serialization` honesty field.
+from .mutation_locks import (
+    MUTATION_LOCK_STATE,
+    MutationSerializationTimeoutError,
+    mutation_node_locks,
+)
+
 # Q4 (mutate_node_tags): the Workflowy-NODE tag mutation spec family --
 # deliberately a SEPARATE module/spec from the Q3 disk-beacon family above
 # (post-audit ruling: the two share only the boundary guard + dispatch shape).
@@ -12709,6 +12719,66 @@ def _render_note_unified_diff(before: str, after: str, *, context_lines: int = 3
     )
 
 
+# ---------------------------------------------------------------------------
+# U01 same-node mutation sequencing (spec [ap:XKQQUO]) — seam-side helpers.
+# The mechanism lives in mutation_locks.py; these three read its per-task
+# state through the public MUTATION_LOCK_STATE ContextVar (§6.7) or derive a
+# lock key from the pinned operation cache (§6.3's ruled parent keys).
+# ---------------------------------------------------------------------------
+
+
+def _mutation_serialization_field(since: int = 0) -> dict[str, Any] | None:
+    """U01 §6.7: this task's mutation-lock wait record as the honesty field.
+
+    Returns ``{"waited_seconds": <total, ms-rounded>, "waited_on": [uuid8…]}``
+    built from the wait events at index ``since`` onward, or ``None`` when the
+    operation never contended (the uncontended wire shape stays byte-identical,
+    §10). Batch seams pass a per-item ``since`` snapshot for attribution; the
+    MCP finalizer, the node.edit report header and the WS replies read the
+    whole-operation record.
+    """
+    state = MUTATION_LOCK_STATE.get()
+    if state is None:
+        return None
+    return state.serialization(since)
+
+
+def _mutation_wait_mark() -> int:
+    """U01 §6.7: current length of this task's wait record (batch snapshot).
+
+    Taken BEFORE a per-item write; ``_mutation_serialization_field(since=mark)``
+    afterwards attributes exactly that item's waits to its ledger row.
+    """
+    state = MUTATION_LOCK_STATE.get()
+    return len(state.waits) if state is not None else 0
+
+
+def _pinned_parent_id_for_lock(node_id: str) -> str | None:
+    """U01 §6.3 ruled parent keys: the node's parent_id in the pinned cache.
+
+    An IDENTITY read from the pinned operation snapshot (never a live GET,
+    never content): ``node.complete``/``uncomplete``/``delete`` add the parent
+    key when it is present so an etch/capture under that parent serializes
+    cleanly against its move/delete, and ``node.move``'s old-parent key is
+    this same derivation (A2/A8). ``None`` when no boundary/pin is active or
+    the node is absent from it — the ruled "node alone otherwise" branch.
+    """
+    try:
+        from .coherence.operation_cache import current_operation_cache
+
+        snapshot = current_operation_cache(required=False)
+        if snapshot is None:
+            return None
+        node = snapshot.view.nodes_by_id.get(str(node_id))
+        if not isinstance(node, Mapping):
+            return None
+        parent = node.get("parent_id") if "parent_id" in node else node.get("parentId")
+        parent = str(parent).strip() if parent is not None else ""
+        return parent or None
+    except Exception:  # noqa: BLE001 — identity best-effort; node-alone keys
+        return None
+
+
 # @beacon[
 #   id=server@_render_note_edit_report,
 #   role=ƒ _render_note_edit_report(metadata, diff),
@@ -13250,116 +13320,123 @@ async def _node_edit_core(
     # ambiguous/unresolved rather than posting a raw id to a zero-tolerance
     # endpoint.
     node_id = await _resolve_mutator_node_id(node_id, label="workflowy_edit_node")
+    # U01 §6.2/§6.3 seam: {node} — acquired AFTER handle resolution and
+    # BEFORE the first live _fetch_current_node() below, held through the
+    # final update_node write. Every caller that already holds the key (the
+    # emoji front, dock.update, assign_id/remove_id, touch, extract, promote
+    # — every _current_node injector) makes this a no-op grant (§6.5).
+    async with mutation_node_locks(node_id):
 
-    # --- TOUCH channel (anchor.point.touch): choose the content-preserving
-    # mechanism from the live node and route it through the EXISTING fields
-    # below -- either a layoutMode echo (zero text bytes on the wire) or an
-    # identity _tag_transform (the protected-name composer recomposes the
-    # same semantic name). Nothing else in this function changes for a touch;
-    # the request still goes through the ONE update funnel + write governor.
-    if _touch:
-        touch_node = await _fetch_current_node()
-        if _touch_mechanism_for(touch_node) == "layout_mode_echo":
-            layout_mode = touch_node.layoutMode
-        else:
-            _tag_transform = _touch_identity_tag_transform
+        # --- TOUCH channel (anchor.point.touch): choose the content-preserving
+        # mechanism from the live node and route it through the EXISTING fields
+        # below -- either a layoutMode echo (zero text bytes on the wire) or an
+        # identity _tag_transform (the protected-name composer recomposes the
+        # same semantic name). Nothing else in this function changes for a touch;
+        # the request still goes through the ONE update funnel + write governor.
+        if _touch:
+            touch_node = await _fetch_current_node()
+            if _touch_mechanism_for(touch_node) == "layout_mode_echo":
+                layout_mode = touch_node.layoutMode
+            else:
+                _tag_transform = _touch_identity_tag_transform
 
-    # Note report state: search/replace always reports; whole-note replacement
-    # reports only with return_diff. note_before is live semantic text; the
-    # compact per-entry ledger remains exclusive to search/replace.
-    search_replace_used = note_search is not None or normalized_edits is not None
-    note_before: str | None = None
-    edit_results: list[dict] = []
-    edits_applied = 0
+        # Note report state: search/replace always reports; whole-note replacement
+        # reports only with return_diff. note_before is live semantic text; the
+        # compact per-entry ledger remains exclusive to search/replace.
+        search_replace_used = note_search is not None or normalized_edits is not None
+        note_before: str | None = None
+        edit_results: list[dict] = []
+        edits_applied = 0
 
-    if return_diff and not search_replace_used:
-        # Whole-note input is already semantic (file input was loaded at the
-        # family edge). Decode ONLY the old wire note, sharing this snapshot
-        # with protected-name composition. Do not normalize either string for
-        # display: inline newlines and the file reader's LF behavior stay intact.
-        current_node = await _fetch_current_node()
-        note_before = _note_wire_to_semantic(current_node.note or "")
+        if return_diff and not search_replace_used:
+            # Whole-note input is already semantic (file input was loaded at the
+            # family edge). Decode ONLY the old wire note, sharing this snapshot
+            # with protected-name composition. Do not normalize either string for
+            # display: inline newlines and the file reader's LF behavior stay intact.
+            current_node = await _fetch_current_node()
+            note_before = _note_wire_to_semantic(current_node.note or "")
 
-    # --- NOTE SEARCH-AND-REPLACE modes (single + multi) ---
-    # When a search-and-replace form is provided, fetch the node's current
-    # note via read_node (a live API read — NOT a cache read — so we operate
-    # on the freshest text, the same text the agent sees in
-    # workflowy_read_node output), apply the edit(s), and use the result as
-    # the note for the existing update path. This mirrors the proven
-    # get->modify->update pattern already used by the tag tools
-    # (workflowy_add_tag et al.). MULTI-EDIT applies every edit IN MEMORY
-    # against the evolving text, so the whole batch costs ONE live read +
-    # ONE write total (not one API round trip per edit).
-    if note_search is not None or normalized_edits is not None:
+        # --- NOTE SEARCH-AND-REPLACE modes (single + multi) ---
+        # When a search-and-replace form is provided, fetch the node's current
+        # note via read_node (a live API read — NOT a cache read — so we operate
+        # on the freshest text, the same text the agent sees in
+        # workflowy_read_node output), apply the edit(s), and use the result as
+        # the note for the existing update path. This mirrors the proven
+        # get->modify->update pattern already used by the tag tools
+        # (workflowy_add_tag et al.). MULTI-EDIT applies every edit IN MEMORY
+        # against the evolving text, so the whole batch costs ONE live read +
+        # ONE write total (not one API round trip per edit).
+        if note_search is not None or normalized_edits is not None:
 
-        # Fetch the current node to get its authoritative note. We use
-        # get_node here (live API) rather than the cache, so we never risk
-        # operating on a stale note (the user may have edited the node in
-        # the Workflowy GUI between cache refreshes). The fetch is the ONE
-        # memoized live snapshot shared with the protected-name composition
-        # below; it uses the SAME rate-limiter bookkeeping pattern as every
-        # other client call in this module.
-        current_node = await _fetch_current_node()
+            # Fetch the current node to get its authoritative note. We use
+            # get_node here (live API) rather than the cache, so we never risk
+            # operating on a stale note (the user may have edited the node in
+            # the Workflowy GUI between cache refreshes). The fetch is the ONE
+            # memoized live snapshot shared with the protected-name composition
+            # below; it uses the SAME rate-limiter bookkeeping pattern as every
+            # other client call in this module.
+            current_node = await _fetch_current_node()
 
-        # Decode wire form -> semantic form (ONE entity layer + Workflowy
-        # auto-link unwrap; see _note_wire_to_semantic) and normalize
-        # newlines (CRLF/CR -> LF) — ONCE, up front. This is the SAME
-        # semantic domain the agent sees in the GUI and in
-        # read_node output, and the agent can pass
-        # \n-delimited strings that match regardless of Workflowy's
-        # line-ending convention. The existing encode step inside
-        # client.update_node re-encodes the spliced result exactly once. The
-        # untouched content round-trips DISPLAY-identically; recognized HTML
-        # entities may canonicalize to their decoded Unicode codepoint
-        # (e.g. '&nbsp;' -> U+00A0) and a bare '&amp;' may become '&'. That
-        # wire-byte normalization is intentional and pre-existing. The evolving
-        # text STAYS pure LF across a multi-edit loop because
-        # _apply_note_search_replace normalizes every spliced replacement
-        # before splicing.
-        working_note = _note_wire_to_semantic(current_node.note or "")
-        working_note = working_note.replace("\r\n", "\n").replace("\r", "\n")
-        # Snapshot the BEFORE text for the diff report (search-and-replace modes).
-        note_before = working_note
+            # Decode wire form -> semantic form (ONE entity layer + Workflowy
+            # auto-link unwrap; see _note_wire_to_semantic) and normalize
+            # newlines (CRLF/CR -> LF) — ONCE, up front. This is the SAME
+            # semantic domain the agent sees in the GUI and in
+            # read_node output, and the agent can pass
+            # \n-delimited strings that match regardless of Workflowy's
+            # line-ending convention. The existing encode step inside
+            # client.update_node re-encodes the spliced result exactly once. The
+            # untouched content round-trips DISPLAY-identically; recognized HTML
+            # entities may canonicalize to their decoded Unicode codepoint
+            # (e.g. '&nbsp;' -> U+00A0) and a bare '&amp;' may become '&'. That
+            # wire-byte normalization is intentional and pre-existing. The evolving
+            # text STAYS pure LF across a multi-edit loop because
+            # _apply_note_search_replace normalizes every spliced replacement
+            # before splicing.
+            working_note = _note_wire_to_semantic(current_node.note or "")
+            working_note = working_note.replace("\r\n", "\n").replace("\r", "\n")
+            # Snapshot the BEFORE text for the diff report (search-and-replace modes).
+            note_before = working_note
 
-        def _edit_result_row(
-            ordinal: int, idx: int, match_info: dict[str, Any]
-        ) -> dict[str, Any]:
-            """Build the compact ledger row, adding only non-default diagnostics."""
-            row: dict[str, Any] = {
-                "ordinal": ordinal,
-                "matched": idx != -1,
-                "index": idx,
-            }
-            if match_info.get("replace_all"):
-                row["replace_all"] = True
-                row["replacement_count"] = match_info["replacement_count"]
-            if match_info.get("tier"):
-                row["tier"] = match_info["tier"]
-            if match_info.get("near_miss"):
-                row["near_miss"] = match_info["near_miss"]
-            return row
+            def _edit_result_row(
+                ordinal: int, idx: int, match_info: dict[str, Any]
+            ) -> dict[str, Any]:
+                """Build the compact ledger row, adding only non-default diagnostics."""
+                row: dict[str, Any] = {
+                    "ordinal": ordinal,
+                    "matched": idx != -1,
+                    "index": idx,
+                }
+                if match_info.get("replace_all"):
+                    row["replace_all"] = True
+                    row["replacement_count"] = match_info["replacement_count"]
+                if match_info.get("tier"):
+                    row["tier"] = match_info["tier"]
+                if match_info.get("near_miss"):
+                    row["near_miss"] = match_info["near_miss"]
+                return row
 
-        if normalized_edits is not None:
-            # --- MULTI-EDIT: sequential application over the evolving text.
-            # Each edit sees the post-edit text of the previous ones (a later
-            # edit CAN match text an earlier edit just inserted — chained
-            # transforms are deterministic by design). A miss is a per-edit
-            # no-op (skipped + reported), NOT an error. The ledger remains
-            # compact on exact matches (ordinal/matched/index only); a
-            # space-fold match adds tier=space_fold, while a miss may add one
-            # actionable near_miss with the exact suggested retry text.
-            edit_results = []
-            for i, item in enumerate(normalized_edits):
-                working_note, idx, match_info = _apply_note_search_replace(
-                    working_note, item["search"], item["replace"], replace_all=item["replace_all"],
-                )
-                edit_results.append(_edit_result_row(i, idx, match_info))
-            edits_applied = sum(1 for row in edit_results if row["matched"])
-            if edits_applied == 0 and name is None and layout_mode is None:
-                # Every edit missed AND nothing else to write -> true no-op
-                # fast path (no API write at all).
-                return _render_note_edit_report(
-                    {
+            if normalized_edits is not None:
+                # --- MULTI-EDIT: sequential application over the evolving text.
+                # Each edit sees the post-edit text of the previous ones (a later
+                # edit CAN match text an earlier edit just inserted — chained
+                # transforms are deterministic by design). A miss is a per-edit
+                # no-op (skipped + reported), NOT an error. The ledger remains
+                # compact on exact matches (ordinal/matched/index only); a
+                # space-fold match adds tier=space_fold, while a miss may add one
+                # actionable near_miss with the exact suggested retry text.
+                edit_results = []
+                for i, item in enumerate(normalized_edits):
+                    working_note, idx, match_info = _apply_note_search_replace(
+                        working_note, item["search"], item["replace"], replace_all=item["replace_all"],
+                    )
+                    edit_results.append(_edit_result_row(i, idx, match_info))
+                edits_applied = sum(1 for row in edit_results if row["matched"])
+                if edits_applied == 0 and name is None and layout_mode is None:
+                    # Every edit missed AND nothing else to write -> true no-op
+                    # fast path (no API write at all).
+                    # CF-03: the §6.7 honesty field rides ALL THREE report sites —
+                    # a contended no-op still waited, and says so (P5).
+                    _noop_metadata: dict[str, Any] = {
                         "success": True,
                         "no_op": True,
                         "note_changed": False,
@@ -13368,26 +13445,28 @@ async def _node_edit_core(
                         "edits_applied": 0,
                         "edits_noop": len(edit_results),
                         "edit_results": edit_results,
-                    },
-                    "",
+                    }
+                    _noop_serialization = _mutation_serialization_field()
+                    if _noop_serialization is not None:
+                        _noop_metadata["serialization"] = _noop_serialization
+                    return _render_note_edit_report(_noop_metadata, "")
+                if edits_applied > 0:
+                    note = working_note
+            else:
+                # --- SINGLE EDIT: identical semantics to the pre-multi-edit
+                # implementation, now via the ONE shared per-edit primitive. The
+                # single edit rides the SAME compact report + diff shape as the
+                # multi-edit mode (a one-row ledger) so the two search-and-replace
+                # modes share ONE response contract.
+                new_note, idx, match_info = _apply_note_search_replace(
+                    working_note, note_search, note_replace, replace_all=replace_all,
                 )
-            if edits_applied > 0:
-                note = working_note
-        else:
-            # --- SINGLE EDIT: identical semantics to the pre-multi-edit
-            # implementation, now via the ONE shared per-edit primitive. The
-            # single edit rides the SAME compact report + diff shape as the
-            # multi-edit mode (a one-row ledger) so the two search-and-replace
-            # modes share ONE response contract.
-            new_note, idx, match_info = _apply_note_search_replace(
-                working_note, note_search, note_replace, replace_all=replace_all,
-            )
-            edit_results = [_edit_result_row(0, idx, match_info)]
-            edits_applied = 1 if idx != -1 else 0
-            if idx == -1 and name is None and layout_mode is None:
-                # Search text not found AND nothing else to write -> true no-op.
-                return _render_note_edit_report(
-                    {
+                edit_results = [_edit_result_row(0, idx, match_info)]
+                edits_applied = 1 if idx != -1 else 0
+                if idx == -1 and name is None and layout_mode is None:
+                    # Search text not found AND nothing else to write -> true no-op.
+                    # CF-03: the §6.7 honesty field rides this no-op site too (P5).
+                    _noop_metadata_single: dict[str, Any] = {
                         "success": True,
                         "no_op": True,
                         "note_changed": False,
@@ -13396,88 +13475,97 @@ async def _node_edit_core(
                         "edits_applied": 0,
                         "edits_noop": 1,
                         "edit_results": edit_results,
-                    },
-                    "",
-                )
-            if idx != -1:
-                note = new_note
+                    }
+                    _noop_serialization_single = _mutation_serialization_field()
+                    if _noop_serialization_single is not None:
+                        _noop_metadata_single["serialization"] = _noop_serialization_single
+                    return _render_note_edit_report(_noop_metadata_single, "")
+                if idx != -1:
+                    note = new_note
 
-    # --- PROTECTED-NAME COMPOSITION (trailing #tags + leading [ap:] handle) ---
-    # Every name write is composed from the ONE live snapshot via the pure
-    # _compose_protected_name policy: a caller-supplied name carrying trailing
-    # #tags or an added/changed leading [ap:] handle raises
-    # ProtectedNameViolation (loud; zero mutation); the existing tags and
-    # AP-ID are preserved automatically. The raw GET name is decoded ONE
-    # non-cascading entity layer first (the tag tools' double-encode fix).
-    # The narrow internal channels are _tag_transform (anchor.dock.update's
-    # Dock-locality rewrite), _assign_ap_core (anchor.point.assign_id's
-    # reserved-core assignment), _remove_ap_id (anchor.point.remove_id's
-    # leading AP-token removal), and _leading_emoji_mutation
-    # (the node emoji verbs' ordinary-name-section mutation) --
-    # never a generic infrastructure bypass.
-    if (
-        name is not None
-        or _tag_transform is not None
-        or _assign_ap_core is not None
-        or _remove_ap_id
-        or _leading_emoji_mutation is not None
-    ):
-        node_for_name = await _fetch_current_node()
-        current_semantic_name = _semantic_name_for_tag_merge(node_for_name.name or "")
-        name = _compose_protected_name(
-            current_semantic_name=current_semantic_name,
-            requested_name=name,
-            tag_transform=_tag_transform,
-            assign_ap_core=_assign_ap_core,
-            remove_ap_id=_remove_ap_id,
-            leading_emoji_mutation=_leading_emoji_mutation,
-        )["name"]
+        # --- PROTECTED-NAME COMPOSITION (trailing #tags + leading [ap:] handle) ---
+        # Every name write is composed from the ONE live snapshot via the pure
+        # _compose_protected_name policy: a caller-supplied name carrying trailing
+        # #tags or an added/changed leading [ap:] handle raises
+        # ProtectedNameViolation (loud; zero mutation); the existing tags and
+        # AP-ID are preserved automatically. The raw GET name is decoded ONE
+        # non-cascading entity layer first (the tag tools' double-encode fix).
+        # The narrow internal channels are _tag_transform (anchor.dock.update's
+        # Dock-locality rewrite), _assign_ap_core (anchor.point.assign_id's
+        # reserved-core assignment), _remove_ap_id (anchor.point.remove_id's
+        # leading AP-token removal), and _leading_emoji_mutation
+        # (the node emoji verbs' ordinary-name-section mutation) --
+        # never a generic infrastructure bypass.
+        if (
+            name is not None
+            or _tag_transform is not None
+            or _assign_ap_core is not None
+            or _remove_ap_id
+            or _leading_emoji_mutation is not None
+        ):
+            node_for_name = await _fetch_current_node()
+            current_semantic_name = _semantic_name_for_tag_merge(node_for_name.name or "")
+            name = _compose_protected_name(
+                current_semantic_name=current_semantic_name,
+                requested_name=name,
+                tag_transform=_tag_transform,
+                assign_ap_core=_assign_ap_core,
+                remove_ap_id=_remove_ap_id,
+                leading_emoji_mutation=_leading_emoji_mutation,
+            )["name"]
 
-    request = NodeUpdateRequest(  # type: ignore[call-arg]
-        name=name,
-        note=note,
-        layoutMode=layout_mode,
-    )
+        request = NodeUpdateRequest(  # type: ignore[call-arg]
+            name=name,
+            note=note,
+            layoutMode=layout_mode,
+        )
 
-    if _rate_limiter:
-        await _rate_limiter.acquire()
-
-    try:
-        node = await client.update_node(node_id, request)
         if _rate_limiter:
-            _rate_limiter.on_success()
-        if search_replace_used or return_diff:
-            # The existing report contract also serves opt-in whole-note
-            # replacements, without inventing search/replace ledger rows.
-            # Identical replacement still invoked update_node: no_op is false,
-            # independently of note_changed and the (possibly empty) diff.
-            note_changed = note is not None and note != note_before
-            metadata = {
-                "success": True,
-                "no_op": False,
-                "note_changed": note_changed,
-                "node_id": node_id,
-            }
-            if search_replace_used:
-                metadata.update({
-                    "edits_requested": len(edit_results),
-                    "edits_applied": edits_applied,
-                    "edits_noop": len(edit_results) - edits_applied,
-                    "edit_results": edit_results,
-                })
-            diff = _render_note_unified_diff(note_before, note) if note_changed else ""
-            return _render_note_edit_report(metadata, diff)
-        if _touch:
-            # The touch caller verifies byte preservation (name, note, position,
-            # completion) against its pre-write snapshot: hand back the server's
-            # post-write GET node unredacted. This is an internal channel, never
-            # an agent-facing node.edit response.
-            return node
-        return _redacted_response_node(node)
-    except Exception as e:
-        if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
-            _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
-        raise
+            await _rate_limiter.acquire()
+
+        try:
+            node = await client.update_node(node_id, request)
+            if _rate_limiter:
+                _rate_limiter.on_success()
+            if search_replace_used or return_diff:
+                # The existing report contract also serves opt-in whole-note
+                # replacements, without inventing search/replace ledger rows.
+                # Identical replacement still invoked update_node: no_op is false,
+                # independently of note_changed and the (possibly empty) diff.
+                note_changed = note is not None and note != note_before
+                metadata = {
+                    "success": True,
+                    "no_op": False,
+                    "note_changed": note_changed,
+                    "node_id": node_id,
+                }
+                if search_replace_used:
+                    metadata.update({
+                        "edits_requested": len(edit_results),
+                        "edits_applied": edits_applied,
+                        "edits_noop": len(edit_results) - edits_applied,
+                        "edit_results": edit_results,
+                    })
+                # U01 §6.7/A3: the note-edit report is a STRING — its
+                # honesty field rides INSIDE the JSON metadata header
+                # (CF-03: the third of the three report sites). Absent
+                # when uncontended — the header is byte-identical (§10).
+                _serialization = _mutation_serialization_field()
+                if _serialization is not None:
+                    metadata["serialization"] = _serialization
+                diff = _render_note_unified_diff(note_before, note) if note_changed else ""
+                return _render_note_edit_report(metadata, diff)
+            if _touch:
+                # The touch caller verifies byte preservation (name, note, position,
+                # completion) against its pre-write snapshot: hand back the server's
+                # post-write GET node unredacted. This is an internal channel, never
+                # an agent-facing node.edit response.
+                return node
+            return _redacted_response_node(node)
+        except Exception as e:
+            if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
+                _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
+            raise
 
 
 # Layout modes NodeUpdateRequest.layoutMode accepts (its Literal), i.e. the
@@ -13530,49 +13618,52 @@ async def _node_mutate_leading_emoji_impl(
     resolved = await _resolve_mutator_node_id(
         node_handle, label=f"node.{verb} (node_handle)"
     )
-    client = get_client()
-    if _rate_limiter:
-        await _rate_limiter.acquire()
-    try:
-        node = await client.get_node(resolved)
+    # U01 §6.3 seam: {node} — after resolution, before the ONE authoritative
+    # live read below; _node_edit_core's own acquisition then no-ops (§6.5).
+    async with mutation_node_locks(resolved):
+        client = get_client()
         if _rate_limiter:
-            _rate_limiter.on_success()
-    except Exception as exc:
-        if (
-            _rate_limiter
-            and hasattr(exc, "__class__")
-            and exc.__class__.__name__ == "RateLimitError"
-        ):
-            _rate_limiter.on_rate_limit(getattr(exc, "retry_after", None))
-        raise
+            await _rate_limiter.acquire()
+        try:
+            node = await client.get_node(resolved)
+            if _rate_limiter:
+                _rate_limiter.on_success()
+        except Exception as exc:
+            if (
+                _rate_limiter
+                and hasattr(exc, "__class__")
+                and exc.__class__.__name__ == "RateLimitError"
+            ):
+                _rate_limiter.on_rate_limit(getattr(exc, "retry_after", None))
+            raise
 
-    old_name = _semantic_name_for_tag_merge(node.name or "")
-    mutation = LeadingEmojiMutation(mode=mode, emoji=emoji)
-    composed = _compose_protected_name(
-        current_semantic_name=old_name,
-        leading_emoji_mutation=mutation,
-    )
-    new_name = composed["name"]
-    result = {
-        "success": True,
-        "node_id": resolved,
-        "no_op": new_name == old_name,
-        "old_name": old_name,
-        "new_name": new_name,
-        "emoji": composed.get("emoji") or "",
-        "warnings": [],
-    }
-    if mode != "replace":
-        result["added_emoji"] = composed.get("added_emoji") or ""
-    if new_name == old_name:
+        old_name = _semantic_name_for_tag_merge(node.name or "")
+        mutation = LeadingEmojiMutation(mode=mode, emoji=emoji)
+        composed = _compose_protected_name(
+            current_semantic_name=old_name,
+            leading_emoji_mutation=mutation,
+        )
+        new_name = composed["name"]
+        result = {
+            "success": True,
+            "node_id": resolved,
+            "no_op": new_name == old_name,
+            "old_name": old_name,
+            "new_name": new_name,
+            "emoji": composed.get("emoji") or "",
+            "warnings": [],
+        }
+        if mode != "replace":
+            result["added_emoji"] = composed.get("added_emoji") or ""
+        if new_name == old_name:
+            return result
+
+        await _node_edit_core(
+            resolved,
+            _leading_emoji_mutation=mutation,
+            _current_node=node,
+        )
         return result
-
-    await _node_edit_core(
-        resolved,
-        _leading_emoji_mutation=mutation,
-        _current_node=node,
-    )
-    return result
 
 
 async def _node_update_emoji_impl(node_handle: str, emoji: str) -> dict:
@@ -14386,19 +14477,24 @@ async def _node_delete_impl(node_id: str) -> dict:
     client = get_client()
 
     node_id = await _resolve_mutator_node_id(node_id, label="workflowy_delete_node")
+    # U01 §6.3 seam: {node, parent-if-known} — the ruled parent key (A8) lets
+    # an etch/capture under the same parent serialize cleanly against this
+    # delete. No subtree keys: the cascade is ONE atomic API call (H5).
+    _delete_parent_key = _pinned_parent_id_for_lock(node_id)
+    async with mutation_node_locks(*[k for k in (node_id, _delete_parent_key) if k]):
 
-    if _rate_limiter:
-        await _rate_limiter.acquire()
-
-    try:
-        success = await client.delete_node(node_id)
         if _rate_limiter:
-            _rate_limiter.on_success()
-        return {"success": success, "deleted_id": node_id}
-    except Exception as e:
-        if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
-            _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
-        raise
+            await _rate_limiter.acquire()
+
+        try:
+            success = await client.delete_node(node_id)
+            if _rate_limiter:
+                _rate_limiter.on_success()
+            return {"success": success, "deleted_id": node_id}
+        except Exception as e:
+            if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
+                _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
+            raise
 
 
 # @beacon[
@@ -14420,24 +14516,29 @@ async def _node_set_completion_impl(node_id: str, *, completed: bool) -> dict[st
     client = get_client()
     label = "workflowy_complete_node" if completed else "workflowy_uncomplete_node"
     node_id = await _resolve_mutator_node_id(node_id, label=label)
-    child_count = build_direct_child_counts(current_operation_cache().view.nodes_by_id).get(node_id)
-    if _rate_limiter:
-        await _rate_limiter.acquire()
-    try:
-        node = await (client.complete_node(node_id) if completed else client.uncomplete_node(node_id))
+    # U01 §6.3 seam: {node, parent-if-known} (the ruled parent keys, A8). The
+    # child_count snapshot below is an informational pin read; it rides
+    # inside the hold. No subtree keys (H5).
+    _completion_parent_key = _pinned_parent_id_for_lock(node_id)
+    async with mutation_node_locks(*[k for k in (node_id, _completion_parent_key) if k]):
+        child_count = build_direct_child_counts(current_operation_cache().view.nodes_by_id).get(node_id)
         if _rate_limiter:
-            _rate_limiter.on_success()
-        # Closed acknowledgement shape: even nested `data`, `children` or
-        # legacy aliases cannot smuggle a giant note back into the response.
-        return {
-            "id": node.id, "name": node.name, "completed": node.cp,
-            "completedAt": node.completedAt, "modifiedAt": node.modifiedAt,
-            "child_count": child_count, "child_count_source": "operation_cache",
-        }
-    except Exception as e:
-        if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
-            _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
-        raise
+            await _rate_limiter.acquire()
+        try:
+            node = await (client.complete_node(node_id) if completed else client.uncomplete_node(node_id))
+            if _rate_limiter:
+                _rate_limiter.on_success()
+            # Closed acknowledgement shape: even nested `data`, `children` or
+            # legacy aliases cannot smuggle a giant note back into the response.
+            return {
+                "id": node.id, "name": node.name, "completed": node.cp,
+                "completedAt": node.completedAt, "modifiedAt": node.modifiedAt,
+                "child_count": child_count, "child_count_source": "operation_cache",
+            }
+        except Exception as e:
+            if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
+                _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
+            raise
 
 
 # Tool: Complete Node
@@ -14524,19 +14625,33 @@ async def _node_move_impl(
         parent_id = await _resolve_mutator_node_id(
             parent_id, label="workflowy_move_node (parent_id)", required=False
         )
+    # U01 §6.3 seam: {node, old-parent, new-parent} sorted (the helper sorts
+    # and dedupes). Old-parent = the node's parent_id in the pinned cache
+    # (node + new-parent alone if absent — A8); None / root / 'inbox'
+    # destinations contribute no key. Never descendants — the subtree
+    # travels as ONE unit in the API (H5).
+    _move_old_parent_key = _pinned_parent_id_for_lock(node_id)
+    _move_new_parent_key = (
+        parent_id
+        if isinstance(parent_id, str) and parent_id.strip() and parent_id != "inbox"
+        else None
+    )
+    async with mutation_node_locks(
+        *[k for k in (node_id, _move_old_parent_key, _move_new_parent_key) if k]
+    ):
 
-    if _rate_limiter:
-        await _rate_limiter.acquire()
-
-    try:
-        success = await client.move_node(node_id, parent_id, position)
         if _rate_limiter:
-            _rate_limiter.on_success()
-        return success
-    except Exception as e:
-        if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
-            _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
-        raise
+            await _rate_limiter.acquire()
+
+        try:
+            success = await client.move_node(node_id, parent_id, position)
+            if _rate_limiter:
+                _rate_limiter.on_success()
+            return success
+        except Exception as e:
+            if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
+                _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
+            raise
 
 # @beacon-close[
 #   id=svcv1@compat-warning-layer,
@@ -17613,6 +17728,11 @@ async def _lightning_rod_mutate_tags(*, spec) -> dict:
                              error_kind="internal_error"))
             commit_failures += 1
             continue
+        # U01 §6.7 per-item wait attribution: the tag primitive below acquires
+        # {node} inside itself (per-write locks, never a whole-batch lock —
+        # I7/§6.8); snapshot the task's wait record around each primitive call
+        # so this item's waits ride THIS row.
+        wait_mark = _mutation_wait_mark()
         try:
             if op.operation == "add":
                 res = await client.workflowy_add_tag(uid, list(op.tags))
@@ -17620,18 +17740,35 @@ async def _lightning_rod_mutate_tags(*, spec) -> dict:
                 res = await client.workflowy_remove_tag(uid, list(op.tags))
             else:  # rename
                 res = await client.workflowy_rename_tag(uid, str(op.old_tag), str(op.new_tag))
-        except Exception as e:  # noqa: BLE001
+        except MutationSerializationTimeoutError as exc:
+            # CF-04: a per-item bounded-wait refusal is recorded ON that item —
+            # timed out BEFORE any write (never write_outcome_unknown), and the
+            # batch CONTINUES (I7).
             rows.append(_row(op, uuid=uid, status="error",
-                             error=f"{op.operation} failed: {e}",
-                             error_kind="commit_error"))
+                             error=f"{op.operation} refused: {exc}",
+                             error_kind=MutationSerializationTimeoutError.code))
             commit_failures += 1
             continue
+        except Exception as e:  # noqa: BLE001
+            row = _row(op, uuid=uid, status="error",
+                       error=f"{op.operation} failed: {e}",
+                       error_kind="commit_error")
+            item_serialization = _mutation_serialization_field(since=wait_mark)
+            if item_serialization is not None:
+                row["serialization"] = item_serialization
+            rows.append(row)
+            commit_failures += 1
+            continue
+        item_serialization = _mutation_serialization_field(since=wait_mark)
         if not isinstance(res, dict) or not res.get("success"):
-            rows.append(_row(
+            row = _row(
                 op, uuid=uid, status="error",
                 error=(res.get("error") if isinstance(res, dict) else None) or f"{op.operation} failed",
                 error_kind=(res.get("error_kind") if isinstance(res, dict) else None),
-            ))
+            )
+            if item_serialization is not None:
+                row["serialization"] = item_serialization
+            rows.append(row)
             commit_failures += 1
             continue
         # Map the primitive's return into the op-specific ledger detail.
@@ -17656,10 +17793,13 @@ async def _lightning_rod_mutate_tags(*, spec) -> dict:
         detail["old_name"] = res.get("old_name")
         detail["new_name"] = res.get("new_name")
         if res.get("no_op"):
-            rows.append(_row(op, uuid=uid, status="noop", detail=detail))
+            row = _row(op, uuid=uid, status="noop", detail=detail)
         else:
             nodes_changed.add(uid)
-            rows.append(_row(op, uuid=uid, status="committed", detail=detail))
+            row = _row(op, uuid=uid, status="committed", detail=detail)
+        if item_serialization is not None:
+            row["serialization"] = item_serialization
+        rows.append(row)
 
     return _finish(
         rows,
@@ -17734,6 +17874,19 @@ async def _handle_mutate_node_tags(data: dict[str, Any], websocket) -> None:
             await _reply({"success": False, "error": _wire_err})
             return
         result = await _lightning_rod_mutate_tags(spec=spec)
+        # U01 §6.7: the WS reply carries the SAME honesty field the MCP
+        # finalizer would attach (per-item rows already carry their own
+        # attribution from the batch ledger). Absent when nothing waited —
+        # the uncontended wire shape is unchanged (§10). This handler task is
+        # spawned through create_isolated_context_task, so the wait record it
+        # reads is exactly this operation's.
+        serialization = _mutation_serialization_field()
+        if (
+            isinstance(result, dict)
+            and serialization is not None
+            and "serialization" not in result
+        ):
+            result = {**result, "serialization": serialization}
         await _reply(result)
     except Exception as e:  # noqa: BLE001
         log_event(f"mutate_node_tags handler error: {e}", "WS_HANDLER")
@@ -18558,7 +18711,32 @@ async def _handle_anchor_dock_update(data: dict[str, Any], websocket) -> None:
             families=list(spec.families) if spec.families is not None else None,
             target_tab=str(endpoint_id) if endpoint_id else None,
         )
+        # U01 §6.7: the WS reply carries the SAME honesty field the MCP
+        # finalizer would attach. Absent when nothing waited (§10).
+        serialization = _mutation_serialization_field()
+        if (
+            isinstance(result, dict)
+            and serialization is not None
+            and "serialization" not in result
+        ):
+            result = {**result, "serialization": serialization}
         await _reply(result)
+    except MutationSerializationTimeoutError as exc:
+        # U01 §6.6/A4 on the wire: the typed bounded-wait refusal keeps its
+        # code + recovery extra (the WS analogue of the make_error envelope;
+        # the coherence refusal branch above is the pattern).
+        await _reply(
+            {
+                "success": False,
+                "error": str(exc),
+                "error_code": exc.code,
+                "extra": {
+                    "retry_after": exc.retry_after,
+                    "contended_keys": list(exc.contended_keys),
+                    "timeout_seconds": exc.timeout_seconds,
+                },
+            }
+        )
     except ProtectedNameViolation as exc:
         # K2: keep error_code + extra so the client can offer the family
         # chooser (extra.families_present) instead of an opaque string.
@@ -25932,22 +26110,76 @@ async def _node_etch_sync_impl(
     # client.workflowy_etch stays exact-UUID-only. (add_to_anchor already does
     # this for its guarded-capture parent; this brings raw ETCH to parity.)
     parent_id = await _resolve_generic_node_handle(parent_id, label="workflowy_etch")
+    # U01 §6.3 seam: {parent} — after resolution; the whole forest create
+    # (ONE governed client.workflowy_etch operation) runs under the parent's
+    # key. The ASYNC path acquires inside the job body instead, never in the
+    # submitting call (§6.3).
+    async with mutation_node_locks(parent_id):
 
-    # Resolve nodes source: direct value or file-based
-    payload_nodes: list[dict] | str | None = nodes
-    used_nodes_file = False
-    path_resolution = None
+        # Resolve nodes source: direct value or file-based
+        payload_nodes: list[dict] | str | None = nodes
+        used_nodes_file = False
+        path_resolution = None
 
-    if nodes_file:
-        try:
-            # The ONE host-aware read shape (§13 row 4): resolution precedes
-            # the open; a refusal lands in the established error dict (§6.7)
-            # with zero side effects.
-            path_resolution, payload_nodes = read_tool_text_file(
-                nodes_file, param="nodes_file", context="node.etch"
-            )
-            used_nodes_file = True
-        except Exception as e:
+        if nodes_file:
+            try:
+                # The ONE host-aware read shape (§13 row 4): resolution precedes
+                # the open; a refusal lands in the established error dict (§6.7)
+                # with zero side effects.
+                path_resolution, payload_nodes = read_tool_text_file(
+                    nodes_file, param="nodes_file", context="node.etch"
+                )
+                used_nodes_file = True
+            except Exception as e:
+                return {
+                    "success": False,
+                    "nodes_created": 0,
+                    "root_node_ids": [],
+                    "api_calls": 0,
+                    "retries": 0,
+                    "rate_limit_hits": 0,
+                    "errors": [
+                        f"Failed to read nodes_file '{nodes_file}': {str(e)}",
+                        "Hint: Ensure the path is correct and accessible from the MCP server",
+                    ],
+                }
+        elif isinstance(payload_nodes, str):
+            # Agent convenience: if 'nodes' looks like a real JSON file path, try it as such.
+            candidate = payload_nodes.strip()
+            # §13 row 5: the candidate passes the ONE resolver FIRST — a
+            # ToolPathError means the string is NOT a path, so the fallback is
+            # skipped SILENTLY and the string proceeds to JSON parsing exactly as
+            # today. Only a SUCCESSFUL resolution may reach the existence probe
+            # and the .json check, and the open() is on the RESOLVED string.
+            try:
+                candidate_resolution = resolve_tool_path(
+                    candidate, param="nodes", context="node.etch", direction="read"
+                )
+            except ToolPathError:
+                candidate_resolution = None
+            if (
+                candidate_resolution is not None
+                and os.path.exists(candidate_resolution.resolved)
+                and candidate_resolution.resolved.lower().endswith(".json")
+            ):
+                try:
+                    with open(candidate_resolution.resolved, "r", encoding="utf-8") as f:
+                        payload_nodes = f.read()
+                    used_nodes_file = True
+                    nodes_file = candidate
+                    path_resolution = candidate_resolution
+                    log_event(
+                        f"workflowy_etch: treating 'nodes' string as nodes_file path -> {candidate}",
+                        "ETCH",
+                    )
+                except Exception as e:
+                    # Fall back to treating it as JSON; let the ETCH parser report a clear error
+                    log_event(
+                        f"workflowy_etch: failed to read candidate nodes file '{candidate}': {e}",
+                        "ETCH",
+                    )
+
+        if payload_nodes is None:
             return {
                 "success": False,
                 "nodes_created": 0,
@@ -25956,82 +26188,33 @@ async def _node_etch_sync_impl(
                 "retries": 0,
                 "rate_limit_hits": 0,
                 "errors": [
-                    f"Failed to read nodes_file '{nodes_file}': {str(e)}",
-                    "Hint: Ensure the path is correct and accessible from the MCP server",
+                    "Missing ETCH payload: provide either 'nodes' (list or stringified JSON) or 'nodes_file' (path to JSON file)",
                 ],
             }
-    elif isinstance(payload_nodes, str):
-        # Agent convenience: if 'nodes' looks like a real JSON file path, try it as such.
-        candidate = payload_nodes.strip()
-        # §13 row 5: the candidate passes the ONE resolver FIRST — a
-        # ToolPathError means the string is NOT a path, so the fallback is
-        # skipped SILENTLY and the string proceeds to JSON parsing exactly as
-        # today. Only a SUCCESSFUL resolution may reach the existence probe
-        # and the .json check, and the open() is on the RESOLVED string.
+
+        # Rate limiter handled within workflowy_etch method due to recursive operations
+
         try:
-            candidate_resolution = resolve_tool_path(
-                candidate, param="nodes", context="node.etch", direction="read"
-            )
-        except ToolPathError:
-            candidate_resolution = None
-        if (
-            candidate_resolution is not None
-            and os.path.exists(candidate_resolution.resolved)
-            and candidate_resolution.resolved.lower().endswith(".json")
-        ):
-            try:
-                with open(candidate_resolution.resolved, "r", encoding="utf-8") as f:
-                    payload_nodes = f.read()
-                used_nodes_file = True
-                nodes_file = candidate
-                path_resolution = candidate_resolution
-                log_event(
-                    f"workflowy_etch: treating 'nodes' string as nodes_file path -> {candidate}",
-                    "ETCH",
-                )
-            except Exception as e:
-                # Fall back to treating it as JSON; let the ETCH parser report a clear error
-                log_event(
-                    f"workflowy_etch: failed to read candidate nodes file '{candidate}': {e}",
-                    "ETCH",
-                )
-
-    if payload_nodes is None:
-        return {
-            "success": False,
-            "nodes_created": 0,
-            "root_node_ids": [],
-            "api_calls": 0,
-            "retries": 0,
-            "rate_limit_hits": 0,
-            "errors": [
-                "Missing ETCH payload: provide either 'nodes' (list or stringified JSON) or 'nodes_file' (path to JSON file)",
-            ],
-        }
-
-    # Rate limiter handled within workflowy_etch method due to recursive operations
-
-    try:
-        result = await client.workflowy_etch(parent_id, payload_nodes)
-        # Annotate result to show where nodes came from (helps debugging real-world agent usage)
-        if used_nodes_file:
-            # P3 argument echo: _source.nodes_file carries the REQUESTED
-            # string; §6.6: the sync stats dict gains the ONE path_record.
-            result.setdefault("_source", {})["nodes_file"] = nodes_file
-            if path_resolution is not None:
-                result["path_record"] = path_resolution.as_dict()
-        return result
-    except Exception as e:
-        # Top-level exception capture
-        return {
-            "success": False,
-            "nodes_created": 0,
-            "root_node_ids": [],
-            "api_calls": 0,
-            "retries": 0,
-            "rate_limit_hits": 0,
-            "errors": [f"An unexpected error occurred: {str(e)}"]
-        }
+            result = await client.workflowy_etch(parent_id, payload_nodes)
+            # Annotate result to show where nodes came from (helps debugging real-world agent usage)
+            if used_nodes_file:
+                # P3 argument echo: _source.nodes_file carries the REQUESTED
+                # string; §6.6: the sync stats dict gains the ONE path_record.
+                result.setdefault("_source", {})["nodes_file"] = nodes_file
+                if path_resolution is not None:
+                    result["path_record"] = path_resolution.as_dict()
+            return result
+        except Exception as e:
+            # Top-level exception capture
+            return {
+                "success": False,
+                "nodes_created": 0,
+                "root_node_ids": [],
+                "api_calls": 0,
+                "retries": 0,
+                "rate_limit_hits": 0,
+                "errors": [f"An unexpected error occurred: {str(e)}"]
+            }
 
 
 @_legacy_tool(
@@ -26124,16 +26307,21 @@ async def _node_etch_async_impl(
         }
 
     async def run_etch(job_id: str) -> dict:  # job_id reserved for future logging
-        # Forward both the resolved payload_nodes and the optional nodes_file
-        # into the client. workflowy_etch itself knows how to handle:
-        #   - list[dict] (already-parsed nodes)
-        #   - stringified JSON
-        #   - nodes_file path (object-with-nodes or raw string)
-        return await client.workflowy_etch(
-            parent_id=parent_id,
-            nodes=payload_nodes,
-            nodes_file=nodes_file,
-        )
+        # U01 §6.3: the async etch acquires {parent} INSIDE the job body —
+        # never in the submitting call. The job is a NEW operation spawned
+        # through create_isolated_context_task, so it starts with an empty
+        # held set (§6.5) and takes its own key here.
+        async with mutation_node_locks(parent_id):
+            # Forward both the resolved payload_nodes and the optional nodes_file
+            # into the client. workflowy_etch itself knows how to handle:
+            #   - list[dict] (already-parsed nodes)
+            #   - stringified JSON
+            #   - nodes_file path (object-with-nodes or raw string)
+            return await client.workflowy_etch(
+                parent_id=parent_id,
+                nodes=payload_nodes,
+                nodes_file=nodes_file,
+            )
 
     payload = {
         "parent_id": parent_id,
@@ -26912,7 +27100,7 @@ def build_node_registry() -> OperationRegistry:
             handler=_edit,
             param_aliases={"node_id": "node_handle"},
             aliases=("edit.node",),
-            domain_error_codes=("tags_in_name_rejected", "ap_id_mutation_rejected"),
+            domain_error_codes=("tags_in_name_rejected", "ap_id_mutation_rejected", "mutation_serialization_timeout"),
         )
     )
     registry.register(
@@ -26949,7 +27137,7 @@ def build_node_registry() -> OperationRegistry:
             related=("node.edit", "anchor.point.assign_id", "anchor.point.remove_id"),
             handler=_update_emoji,
             param_aliases={"node_id": "node_handle"},
-            domain_error_codes=("invalid_emoji_value",),
+            domain_error_codes=("invalid_emoji_value", "mutation_serialization_timeout"),
         )
     )
     registry.register(
@@ -26988,7 +27176,7 @@ def build_node_registry() -> OperationRegistry:
             related=("node.update_emoji", "node.append_emoji", "node.edit"),
             handler=_prepend_emoji,
             param_aliases={"node_id": "node_handle"},
-            domain_error_codes=("invalid_emoji_value",),
+            domain_error_codes=("invalid_emoji_value", "mutation_serialization_timeout"),
         )
     )
     registry.register(
@@ -27027,7 +27215,7 @@ def build_node_registry() -> OperationRegistry:
             related=("node.update_emoji", "node.prepend_emoji", "node.edit"),
             handler=_append_emoji,
             param_aliases={"node_id": "node_handle"},
-            domain_error_codes=("invalid_emoji_value",),
+            domain_error_codes=("invalid_emoji_value", "mutation_serialization_timeout"),
         )
     )
     registry.register(
@@ -27079,6 +27267,7 @@ def build_node_registry() -> OperationRegistry:
                 "parent_id": "parent_handle",
                 "parent_uuid": "parent_handle",
             },
+            domain_error_codes=("mutation_serialization_timeout",),
         )
     )
     registry.register(
@@ -27108,6 +27297,7 @@ def build_node_registry() -> OperationRegistry:
                 "parent_id": "parent_handle",
                 "parent_uuid": "parent_handle",
             },
+            domain_error_codes=("mutation_serialization_timeout",),
         )
     )
     for verb, summary, handler in (
@@ -27141,6 +27331,7 @@ def build_node_registry() -> OperationRegistry:
                 related=("node.read",),
                 handler=handler,
                 param_aliases={"node_id": "node_handle"},
+                domain_error_codes=("mutation_serialization_timeout",),
             )
         )
     registry.register(
@@ -28296,6 +28487,7 @@ def build_tag_registry() -> OperationRegistry:
             related=("tag.remove", "tag.batch"),
             handler=_add,
             param_aliases={"node_id": "node_handle", "tag": "tags"},
+            domain_error_codes=("mutation_serialization_timeout",),
         )
     )
     registry.register(
@@ -28320,6 +28512,7 @@ def build_tag_registry() -> OperationRegistry:
             related=("tag.add", "tag.batch"),
             handler=_remove,
             param_aliases={"node_id": "node_handle", "tag": "tags"},
+            domain_error_codes=("mutation_serialization_timeout",),
         )
     )
     registry.register(
@@ -28345,6 +28538,7 @@ def build_tag_registry() -> OperationRegistry:
             related=("tag.add", "tag.remove"),
             handler=_rename,
             param_aliases={"node_id": "node_handle"},
+            domain_error_codes=("mutation_serialization_timeout",),
         )
     )
     registry.register(
@@ -28371,6 +28565,7 @@ def build_tag_registry() -> OperationRegistry:
             examples=({"call": {"verb": "batch", "params": {"operations": [{"handle": "UUID", "operation": "add", "tags": ["topic-a"]}]}}},),
             related=("tag.add", "tag.remove", "tag.rename"),
             handler=_batch,
+            domain_error_codes=("mutation_serialization_timeout",),
         )
     )
     purge_codes = (
@@ -28405,7 +28600,7 @@ def build_tag_registry() -> OperationRegistry:
             examples=({"call":{"verb":"purge.apply","params":{"family":"topic-a","root_handle":"UUID","fingerprint":"sha256"}}},),
             related=("tag.purge.preview",), handler=_purge_apply,
             param_aliases={"root_uuid":"root_handle"},
-            domain_error_codes=purge_codes,
+            domain_error_codes=purge_codes + ("mutation_serialization_timeout",),
         )
     )
     return registry
@@ -29094,30 +29289,37 @@ async def _anchor_dock_create_impl(
         raise RuntimeError(
             "No parent_handle was supplied and no default Anchor Dock parent is configured."
         )
-    session_tags = list(cfg_tags[:1])
-    if not session_tags:
-        raise RuntimeError("No Anchor Dock tag is configured on the target tab.")
-    if "note session" in str(topic or "").lower():
-        raise ValueError(
-            "topic must not contain the words 'note session'; the Dock tag supplies identity."
+    # U01 §6.3/A5 seam: dock.create's own {parent} key — the client-layer
+    # create_note_session path does NOT flow through _node_etch_sync_impl and
+    # has no separate tag write (the Dock tags are composed into the NAME).
+    # The new node's UUID is fresh and needs no key. Key = the resolved
+    # parent on the explicit-handle path; the configured default parent on
+    # the default path (an exact Dock UUID in practice).
+    async with mutation_node_locks(resolved_parent):
+        session_tags = list(cfg_tags[:1])
+        if not session_tags:
+            raise RuntimeError("No Anchor Dock tag is configured on the target tab.")
+        if "note session" in str(topic or "").lower():
+            raise ValueError(
+                "topic must not contain the words 'note session'; the Dock tag supplies identity."
+            )
+        if isinstance(extra_tags, str):
+            extra_tags = [extra_tags]
+        local_postfix = (
+            postfix_kwargs["local_postfixes"][0] if local else None
         )
-    if isinstance(extra_tags, str):
-        extra_tags = [extra_tags]
-    local_postfix = (
-        postfix_kwargs["local_postfixes"][0] if local else None
-    )
-    favorite_postfix = (
-        postfix_kwargs["favorite_postfixes"][0] if favorite else None
-    )
-    return await client.create_note_session(
-        parent_uuid=resolved_parent,
-        description=topic,
-        detail=description,
-        session_tags=session_tags,
-        extra_tags=list(extra_tags or []),
-        local_postfix=local_postfix,
-        favorite_postfix=favorite_postfix,
-    )
+        favorite_postfix = (
+            postfix_kwargs["favorite_postfixes"][0] if favorite else None
+        )
+        return await client.create_note_session(
+            parent_uuid=resolved_parent,
+            description=topic,
+            detail=description,
+            session_tags=session_tags,
+            extra_tags=list(extra_tags or []),
+            local_postfix=local_postfix,
+            favorite_postfix=favorite_postfix,
+        )
 
 
 # @beacon[
@@ -29199,226 +29401,229 @@ async def _anchor_dock_update_impl(
     resolved = await _resolve_generic_node_handle(
         dock_handle, label="anchor.dock.update (dock_handle)"
     )
-    nodes_by_id = _anchor_cache_by_id()
-    node = nodes_by_id.get(resolved)
-    if not node:
-        raise RuntimeError(
-            f"Anchor Dock {resolved} is absent from the nodes-export cache; refresh and retry."
-        )
-
-    map_verdict = _classify_node_map_state(resolved, nodes_by_id)
-    if map_verdict.get("state") == "folder":
-        raise RuntimeError(
-            "Refused: an Anchor Dock cannot be updated at/under a Cartographer FOLDER node."
-        )
-
-    # ONE-SNAPSHOT RULE (protected-name policy): the topic title, the leading
-    # [ap:] handle, AND the tag list the locality transform rewrites ALL come
-    # from the SAME authoritative live GET -- never a cache/live mix (a stale
-    # cache tag set must not overwrite a tag the user just added in the GUI).
-    # The raw GET name is decoded ONE non-cascading entity layer so the
-    # re-composed name re-encodes exactly once on write.
-    client = get_client()
-    if _rate_limiter:
-        await _rate_limiter.acquire()
-    try:
-        live_node = await client.get_node(resolved)
-        if _rate_limiter:
-            _rate_limiter.on_success()
-    except Exception as e:
-        if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
-            _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
-        raise
-    current_name = _semantic_name_for_tag_merge(live_node.name or "")
-    base_name, name_tags = _resolve_split_name_and_tags(current_name)
-    # Anchor-hood revalidated against the LIVE tags (cache drift fails safely).
-    verdict = classify_anchor_tags(
-        name_tags, base_tags, **postfix_kwargs
-    )
-    if not verdict.get("is_anchor"):
-        raise RuntimeError(f"Node {resolved} is not an Anchor Dock; refusing to update it.")
-
-    # ---- Family selection (§6.6.3) — on the LIVE tags, before any write ----
-    # present = the families that have at least one PROPER tag on the node
-    # (a family present only via --deprecated is NOT "on the node").
-    present = list(verdict.get("matched_bases") or ())
-    targets: list[str] = []
-    if local is not None or favorite is not None:
-        if normalized_families is None:
-            if len(present) == 1:
-                targets = [present[0]]
-            else:
-                # NEVER pick base_tags[0]: two or more families on the node is
-                # a choice only the caller may make.
-                raise _AnchorOperationError(
-                    "dock_families_ambiguous",
-                    (
-                        f"Dock carries tags from {len(present)} families "
-                        f"({', '.join('#' + fam for fam in present)}); pass "
-                        "families='‹one›' or families=[…] to say which to update"
-                    ),
-                    extra={"families_present": present},
-                )
-        else:
-            for fam in normalized_families:
-                if fam not in present:
-                    raise _AnchorOperationError(
-                        "dock_family_not_on_node",
-                        (
-                            f"family #{fam} has no proper Dock tag on this node; "
-                            f"present: {', '.join('#' + f for f in present) or '(none)'} "
-                            "(a family carried only via a --deprecated tag does not count)"
-                        ),
-                        extra={"requested": fam, "families_present": present},
-                    )
-                targets.append(fam)
-
-    # The NARROW dedicated tag channel: this transform is the ONLY tag rewrite
-    # anchor.dock.update may perform. Per targeted family it removes ONLY that
-    # family's PROPER tags and re-inserts one canonical tag per remaining
-    # attribute at the first removed position (§6.6.4). Left in place,
-    # untouched and in position: --deprecated tags of the family,
-    # unknown-postfix tags (#F--expand), every tag of every other family,
-    # every unrelated tag. The named anti-pattern -- "remove every recognised
-    # form, insert one canonical tag" -- is exactly what this is NOT.
-    def _attribute_transform(tags: list[str]) -> list[str]:
-        working = list(tags)
-        for fam in targets:
-            # 1. Collect the family's PROPER tags (ALL occurrences, duplicates
-            #    included): (index, attribute, postfix).
-            found: list[tuple[int, str | None, str]] = []
-            for idx, tag in enumerate(working):
-                m = match_anchor_tag(str(tag), fam, **postfix_kwargs)
-                if m is None or m["attribute"] == "deprecated":
-                    continue
-                found.append((idx, m["attribute"], m["postfix"]))
-            first_index = found[0][0] if found else None
-            # existing_word[a] = the postfix of the FIRST proper tag carrying a.
-            existing_word: dict[str, str] = {}
-            # 2. attrs asserted by the proper tags (a bare base asserts none).
-            attrs: set[str] = set()
-            for _idx, attr, word in found:
-                if attr is not None:
-                    attrs.add(attr)
-                    existing_word.setdefault(attr, word)
-            # 3. Apply the requested set/unset, ONE attribute at a time.
-            if local is not None:
-                attrs = (attrs | {"local"}) if local else (attrs - {"local"})
-            if favorite is not None:
-                attrs = (attrs | {"favorite"}) if favorite else (attrs - {"favorite"})
-            # 4. Remove every proper tag of THIS family; everything else stays
-            #    in place, untouched and in position.
-            remove_idx = {idx for idx, _attr, _word in found}
-            kept = [tag for idx, tag in enumerate(working) if idx not in remove_idx]
-            insert_at = (
-                len(kept)
-                if first_index is None
-                else sum(
-                    1 for idx in range(len(working))
-                    if idx < first_index and idx not in remove_idx
-                )
+    # U01 §6.3 seam: {node} — after resolution, before the ONE authoritative
+    # live GET below; _node_edit_core's acquisition then no-ops (§6.5).
+    async with mutation_node_locks(resolved):
+        nodes_by_id = _anchor_cache_by_id()
+        node = nodes_by_id.get(resolved)
+        if not node:
+            raise RuntimeError(
+                f"Anchor Dock {resolved} is absent from the nodes-export cache; refresh and retry."
             )
-            # 5. Build the canonical block: bare base when no attribute
-            #    remains (identity is never deleted, I7); else one tag per
-            #    attribute in the FIXED order local, favorite, preserving the
-            #    word already on the node and falling back to the FIRST
-            #    configured word for a newly-set attribute.
-            block: list[str] = []
-            if not attrs:
-                block = [f"#{fam}"]
-            else:
-                for attr in ("local", "favorite"):
-                    if attr not in attrs:
-                        continue
-                    if attr in existing_word:
-                        word = existing_word[attr]
-                    elif attr == "local":
-                        word = postfix_kwargs["local_postfixes"][0]
-                    else:
-                        word = postfix_kwargs["favorite_postfixes"][0]
-                    block.append(f"#{fam}{POSTFIX_SEP}{word}")
-            # 6. Insert the block at the first removed position (append if none).
-            kept[insert_at:insert_at] = block
-            working = kept
-        return working
 
-    tag_transform = (
-        _attribute_transform if (local is not None or favorite is not None) else None
-    )
-    if topic is None and local is None and favorite is None:
-        # Description-only update: the name is NOT being edited, so do NOT
-        # recompose it. Recomposing would normalize the trailing region
-        # (trident / presentation markup peeled, canonical tag re-join) and
-        # could make name_changed True while the core is invoked with
-        # name=None -- misreporting a rename that never happened.
-        final_name = current_name
-        final_tags = name_tags
-        name_changed = False
-    else:
-        # The ONE protected-name composer validates the topic (supplied trailing
-        # #tags or an added/changed leading [ap:] handle are loud errors) and
-        # composes: preserved AP-ID + new topic + (transformed) tags. NOTE: when
-        # locality is omitted, a topic rename now re-joins the trailing tag region
-        # in canonical bare-token form (single-spaced, presentation markup
-        # stripped) -- the SAME normalization the tag tools already apply;
-        # Workflowy re-renders pill/underline styling on display.
-        composed = _compose_protected_name(
-            current_semantic_name=current_name,
-            requested_name=topic,
-            tag_transform=tag_transform,
+        map_verdict = _classify_node_map_state(resolved, nodes_by_id)
+        if map_verdict.get("state") == "folder":
+            raise RuntimeError(
+                "Refused: an Anchor Dock cannot be updated at/under a Cartographer FOLDER node."
+            )
+
+        # ONE-SNAPSHOT RULE (protected-name policy): the topic title, the leading
+        # [ap:] handle, AND the tag list the locality transform rewrites ALL come
+        # from the SAME authoritative live GET -- never a cache/live mix (a stale
+        # cache tag set must not overwrite a tag the user just added in the GUI).
+        # The raw GET name is decoded ONE non-cascading entity layer so the
+        # re-composed name re-encodes exactly once on write.
+        client = get_client()
+        if _rate_limiter:
+            await _rate_limiter.acquire()
+        try:
+            live_node = await client.get_node(resolved)
+            if _rate_limiter:
+                _rate_limiter.on_success()
+        except Exception as e:
+            if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
+                _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
+            raise
+        current_name = _semantic_name_for_tag_merge(live_node.name or "")
+        base_name, name_tags = _resolve_split_name_and_tags(current_name)
+        # Anchor-hood revalidated against the LIVE tags (cache drift fails safely).
+        verdict = classify_anchor_tags(
+            name_tags, base_tags, **postfix_kwargs
         )
-        final_name = composed["name"]
-        final_tags = composed["tags"]
-        name_changed = final_name != current_name
-    note_changed = description is not None
-    if not name_changed and not note_changed:
-        no_op_verdict = classify_anchor_tags(final_tags, base_tags, **postfix_kwargs)
-        return {
+        if not verdict.get("is_anchor"):
+            raise RuntimeError(f"Node {resolved} is not an Anchor Dock; refusing to update it.")
+
+        # ---- Family selection (§6.6.3) — on the LIVE tags, before any write ----
+        # present = the families that have at least one PROPER tag on the node
+        # (a family present only via --deprecated is NOT "on the node").
+        present = list(verdict.get("matched_bases") or ())
+        targets: list[str] = []
+        if local is not None or favorite is not None:
+            if normalized_families is None:
+                if len(present) == 1:
+                    targets = [present[0]]
+                else:
+                    # NEVER pick base_tags[0]: two or more families on the node is
+                    # a choice only the caller may make.
+                    raise _AnchorOperationError(
+                        "dock_families_ambiguous",
+                        (
+                            f"Dock carries tags from {len(present)} families "
+                            f"({', '.join('#' + fam for fam in present)}); pass "
+                            "families='‹one›' or families=[…] to say which to update"
+                        ),
+                        extra={"families_present": present},
+                    )
+            else:
+                for fam in normalized_families:
+                    if fam not in present:
+                        raise _AnchorOperationError(
+                            "dock_family_not_on_node",
+                            (
+                                f"family #{fam} has no proper Dock tag on this node; "
+                                f"present: {', '.join('#' + f for f in present) or '(none)'} "
+                                "(a family carried only via a --deprecated tag does not count)"
+                            ),
+                            extra={"requested": fam, "families_present": present},
+                        )
+                    targets.append(fam)
+
+        # The NARROW dedicated tag channel: this transform is the ONLY tag rewrite
+        # anchor.dock.update may perform. Per targeted family it removes ONLY that
+        # family's PROPER tags and re-inserts one canonical tag per remaining
+        # attribute at the first removed position (§6.6.4). Left in place,
+        # untouched and in position: --deprecated tags of the family,
+        # unknown-postfix tags (#F--expand), every tag of every other family,
+        # every unrelated tag. The named anti-pattern -- "remove every recognised
+        # form, insert one canonical tag" -- is exactly what this is NOT.
+        def _attribute_transform(tags: list[str]) -> list[str]:
+            working = list(tags)
+            for fam in targets:
+                # 1. Collect the family's PROPER tags (ALL occurrences, duplicates
+                #    included): (index, attribute, postfix).
+                found: list[tuple[int, str | None, str]] = []
+                for idx, tag in enumerate(working):
+                    m = match_anchor_tag(str(tag), fam, **postfix_kwargs)
+                    if m is None or m["attribute"] == "deprecated":
+                        continue
+                    found.append((idx, m["attribute"], m["postfix"]))
+                first_index = found[0][0] if found else None
+                # existing_word[a] = the postfix of the FIRST proper tag carrying a.
+                existing_word: dict[str, str] = {}
+                # 2. attrs asserted by the proper tags (a bare base asserts none).
+                attrs: set[str] = set()
+                for _idx, attr, word in found:
+                    if attr is not None:
+                        attrs.add(attr)
+                        existing_word.setdefault(attr, word)
+                # 3. Apply the requested set/unset, ONE attribute at a time.
+                if local is not None:
+                    attrs = (attrs | {"local"}) if local else (attrs - {"local"})
+                if favorite is not None:
+                    attrs = (attrs | {"favorite"}) if favorite else (attrs - {"favorite"})
+                # 4. Remove every proper tag of THIS family; everything else stays
+                #    in place, untouched and in position.
+                remove_idx = {idx for idx, _attr, _word in found}
+                kept = [tag for idx, tag in enumerate(working) if idx not in remove_idx]
+                insert_at = (
+                    len(kept)
+                    if first_index is None
+                    else sum(
+                        1 for idx in range(len(working))
+                        if idx < first_index and idx not in remove_idx
+                    )
+                )
+                # 5. Build the canonical block: bare base when no attribute
+                #    remains (identity is never deleted, I7); else one tag per
+                #    attribute in the FIXED order local, favorite, preserving the
+                #    word already on the node and falling back to the FIRST
+                #    configured word for a newly-set attribute.
+                block: list[str] = []
+                if not attrs:
+                    block = [f"#{fam}"]
+                else:
+                    for attr in ("local", "favorite"):
+                        if attr not in attrs:
+                            continue
+                        if attr in existing_word:
+                            word = existing_word[attr]
+                        elif attr == "local":
+                            word = postfix_kwargs["local_postfixes"][0]
+                        else:
+                            word = postfix_kwargs["favorite_postfixes"][0]
+                        block.append(f"#{fam}{POSTFIX_SEP}{word}")
+                # 6. Insert the block at the first removed position (append if none).
+                kept[insert_at:insert_at] = block
+                working = kept
+            return working
+
+        tag_transform = (
+            _attribute_transform if (local is not None or favorite is not None) else None
+        )
+        if topic is None and local is None and favorite is None:
+            # Description-only update: the name is NOT being edited, so do NOT
+            # recompose it. Recomposing would normalize the trailing region
+            # (trident / presentation markup peeled, canonical tag re-join) and
+            # could make name_changed True while the core is invoked with
+            # name=None -- misreporting a rename that never happened.
+            final_name = current_name
+            final_tags = name_tags
+            name_changed = False
+        else:
+            # The ONE protected-name composer validates the topic (supplied trailing
+            # #tags or an added/changed leading [ap:] handle are loud errors) and
+            # composes: preserved AP-ID + new topic + (transformed) tags. NOTE: when
+            # locality is omitted, a topic rename now re-joins the trailing tag region
+            # in canonical bare-token form (single-spaced, presentation markup
+            # stripped) -- the SAME normalization the tag tools already apply;
+            # Workflowy re-renders pill/underline styling on display.
+            composed = _compose_protected_name(
+                current_semantic_name=current_name,
+                requested_name=topic,
+                tag_transform=tag_transform,
+            )
+            final_name = composed["name"]
+            final_tags = composed["tags"]
+            name_changed = final_name != current_name
+        note_changed = description is not None
+        if not name_changed and not note_changed:
+            no_op_verdict = classify_anchor_tags(final_tags, base_tags, **postfix_kwargs)
+            return {
+                "success": True,
+                "node_id": resolved,
+                "no_op": True,
+                "old_name": current_name,
+                "new_name": current_name,
+                "local": bool(no_op_verdict.get("is_local")),
+                "favorite": bool(no_op_verdict.get("is_favorite")),
+                "attributes": sorted(no_op_verdict.get("attributes") or ()),
+                "families_updated": list(targets),
+                "tags": final_tags,
+                "warnings": [],
+            }
+
+        await _node_edit_core(
+            resolved,
+            name=topic if name_changed else None,
+            note=description if description is not None else None,
+            _tag_transform=tag_transform if name_changed else None,
+            _current_node=live_node,
+        )
+        # §6.6.5: recompute the classifier verdict on the FINAL tags and echo it.
+        final_verdict = classify_anchor_tags(final_tags, base_tags, **postfix_kwargs)
+        result: dict[str, Any] = {
             "success": True,
             "node_id": resolved,
-            "no_op": True,
+            "no_op": False,
             "old_name": current_name,
-            "new_name": current_name,
-            "local": bool(no_op_verdict.get("is_local")),
-            "favorite": bool(no_op_verdict.get("is_favorite")),
-            "attributes": sorted(no_op_verdict.get("attributes") or ()),
+            "new_name": final_name,
+            "renamed": name_changed,
+            "description_updated": description is not None,
+            "local": bool(final_verdict.get("is_local")),
+            "favorite": bool(final_verdict.get("is_favorite")),
+            "attributes": sorted(final_verdict.get("attributes") or ()),
             "families_updated": list(targets),
             "tags": final_tags,
             "warnings": [],
         }
-
-    await _node_edit_core(
-        resolved,
-        name=topic if name_changed else None,
-        note=description if description is not None else None,
-        _tag_transform=tag_transform if name_changed else None,
-        _current_node=live_node,
-    )
-    # §6.6.5: recompute the classifier verdict on the FINAL tags and echo it.
-    final_verdict = classify_anchor_tags(final_tags, base_tags, **postfix_kwargs)
-    result: dict[str, Any] = {
-        "success": True,
-        "node_id": resolved,
-        "no_op": False,
-        "old_name": current_name,
-        "new_name": final_name,
-        "renamed": name_changed,
-        "description_updated": description is not None,
-        "local": bool(final_verdict.get("is_local")),
-        "favorite": bool(final_verdict.get("is_favorite")),
-        "attributes": sorted(final_verdict.get("attributes") or ()),
-        "families_updated": list(targets),
-        "tags": final_tags,
-        "warnings": [],
-    }
-    if map_verdict.get("state") in ("file", "inside_file"):
-        warning = (
-            "This Anchor Dock lives in a Cartographer-mapped Markdown subtree "
-            f"({map_verdict.get('file_path')}). Run F12+3 to persist the Workflowy edit."
-        )
-        result["mapped_subtree_warning"] = warning
-        result["warnings"].append(warning)
-    return result
+        if map_verdict.get("state") in ("file", "inside_file"):
+            warning = (
+                "This Anchor Dock lives in a Cartographer-mapped Markdown subtree "
+                f"({map_verdict.get('file_path')}). Run F12+3 to persist the Workflowy edit."
+            )
+            result["mapped_subtree_warning"] = warning
+            result["warnings"].append(warning)
+        return result
 
 
 # @beacon[
@@ -29976,25 +30181,39 @@ async def _anchor_point_capture_impl(
 
     committed = False
     try:
-        result = await get_client().add_to_anchor(
-            parent_uuid=parent_handle,
-            nodes=payload,
-            tags=want_tags,
-            auto_expand_postfix=auto_expand_postfix,
-            postfix_words=postfix_words,
-        )
-        if isinstance(result, dict) and note_meta is not None:
-            result.setdefault("_source", {})["note_file"] = note_meta
-        if isinstance(result, dict) and content_meta is not None:
-            result.setdefault("_source", {})["content"] = content_meta
-        if isinstance(result, dict) and note_path_record is not None:
-            result["path_record"] = note_path_record
-        committed = bool(isinstance(result, dict) and result.get("success"))
-        if reserved_core is not None and isinstance(result, dict):
-            root_ids = list(result.get("root_node_ids") or [])
-            result["ap_id"] = f"[ap:{reserved_core}]"
-            result["uuid"] = root_ids[0] if root_ids else None
-        return result
+        # U01 §6.3 seam: capture's own {parent} key. The impl resolves the
+        # parent FIRST to learn the exact UUID (add_to_anchor re-resolves
+        # internally — an identity pin read — and still owns every refusal
+        # surface: a resolution failure here falls back to the raw handle as
+        # the key, so the client's established guard produces the identical
+        # error with zero writes either way). The AP-ID reservation ledger
+        # above is unchanged and outside this lock's scope (§6.3).
+        try:
+            _capture_parent_key = await _resolve_generic_node_handle(
+                parent_handle, label="anchor.point.capture (parent_handle)"
+            )
+        except Exception:  # noqa: BLE001 — best-effort key discovery
+            _capture_parent_key = str(parent_handle or "")
+        async with mutation_node_locks(_capture_parent_key):
+            result = await get_client().add_to_anchor(
+                parent_uuid=parent_handle,
+                nodes=payload,
+                tags=want_tags,
+                auto_expand_postfix=auto_expand_postfix,
+                postfix_words=postfix_words,
+            )
+            if isinstance(result, dict) and note_meta is not None:
+                result.setdefault("_source", {})["note_file"] = note_meta
+            if isinstance(result, dict) and content_meta is not None:
+                result.setdefault("_source", {})["content"] = content_meta
+            if isinstance(result, dict) and note_path_record is not None:
+                result["path_record"] = note_path_record
+            committed = bool(isinstance(result, dict) and result.get("success"))
+            if reserved_core is not None and isinstance(result, dict):
+                root_ids = list(result.get("root_node_ids") or [])
+                result["ap_id"] = f"[ap:{reserved_core}]"
+                result["uuid"] = root_ids[0] if root_ids else None
+            return result
     finally:
         if reserved_core is not None:
             await _anchor_finish_ap_reservation(
@@ -30028,118 +30247,138 @@ async def _anchor_point_extract_impl(
     batch, normalized = normalize_extract_ranges(
         start_line=start_line, end_line=end_line, name=name, ranges=ranges, ap_id=ap_id,
     )
-    # This already uses the generic UUID/prefix/AP-ID resolver and ONE live GET.
-    current = await _node_read_impl(node_handle, as_raw_node=False)
-    source_id = str(current.id)
-    planned, replacement, counts = plan_note_extraction(
-        _note_wire_to_semantic(current.note or ""), normalized,
-    )
-    rows = [
-        {
-            "name": item["name"], "start_line": item["start_line"], "end_line": item["end_line"],
-            "line_count": item["line_count"], "char_count": item["char_count"],
-            "requested_ap_id": item["ap_id"], "uuid": None, "ap_id": None,
-            "status": "not_attempted",
-        }
-        for item in planned
-    ]
-    warnings: list[Any] = []
-    verified_ids: set[str] = set()
-
-    def failure(phase: str, cause: Any, *, exception: Exception | None = None) -> dict:
-        # A failed POST/readback is NOT proof that the POST didn't commit.
-        # Never tell an agent to blindly replay the original line deletion.
-        untouched = phase == "capture"
-        recovery = (
-            "The source note was not written by extraction. Inspect the destination "
-            "parent and the per-range ledger before retrying: captures may already "
-            "exist (including a failed capture whose transport outcome is unknown). "
-            "Keep them and re-read before removing source text with node.edit, or "
-            "complete unwanted new points. Do not blindly repeat the batch."
-            if untouched else
-            "All captures were acknowledged before the source update, but its outcome "
-            "is unknown (an update can commit before readback fails). Use node.read "
-            "on the source and inspect the created points before any retry or cleanup. "
-            "Never repeat the original line deletion without re-reading."
-        )
-        source = {
-            "uuid": source_id, "lines_before": counts["lines_before"],
-            "lines_after": counts["lines_before"] if untouched else None,
-            "deleted_line_count": 0 if untouched else None,
-            "note_state": "not_written_by_extract" if untouched else "unknown",
-            "planned_deleted_line_count": counts["deleted_line_count"],
-        }
-        ledger = {
-            "source": source, "parent_handle": parent_handle,
-            "extracted": rows if batch else rows[0], "warnings": warnings,
-            "partial_failure": {"phase": phase, "ranges": rows, "cause": cause, "recovery": recovery},
-        }
-        spec = ANCHOR_REGISTRY.resolve("point.extract")
-        # Reuse the ONE mapper: a mid-operation hard-barrier refusal retains
-        # its universal code/recovery metadata, with the partial ledger added.
-        mapped = _mcp_exception_mapper(spec, exception) if exception is not None else None
-        if mapped is not None:
-            mapped["error"].setdefault("extra", {})["extraction"] = ledger
-            return mapped
-        return make_error(
-            family="anchor", operation="anchor.point.extract",
-            code="partial_failure_source_unchanged" if untouched else "partial_failure_source_unknown",
-            message=recovery, extra=ledger, operation_spec=spec,
-        )
-
-    for item, row in zip(planned, rows):
-        try:
-            result = await _anchor_point_capture_impl(
-                parent_handle, content=item["content"], name=item["name"],
-                ap_id=item["ap_id"], tags=tags, target_tab=target_tab,
-            )
-        except Exception as exc:
-            row["status"] = "capture_outcome_unknown"
-            cause = {"exception_type": type(exc).__name__, "message": str(exc)}
-            if isinstance(exc, _AnchorOperationError):
-                cause.update(code=exc.code, extra=exc.extra)
-            row["capture_error"] = cause
-            return failure("capture", cause, exception=exc)
-        # Retain the capture authority's full result (including warnings/tags)
-        # even on failure; never launder success:false through a mutation ack.
-        row["capture_result"] = result
-        roots = result.get("root_node_ids") if isinstance(result, dict) else None
-        root_id = roots[0] if isinstance(roots, (list, tuple)) and len(roots) == 1 else None
-        if isinstance(result, dict):
-            row["ap_id"] = result.get("ap_id")
-            warnings.extend(_anchor_result_warnings(result))
-        if isinstance(root_id, str) and root_id.strip():
-            row["uuid"] = root_id
-        valid = (
-            isinstance(result, dict) and result.get("success") is True
-            and isinstance(root_id, str) and bool(root_id.strip())
-            and root_id != source_id and root_id not in verified_ids
-            and (result.get("uuid") is None or result.get("uuid") == root_id)
-        )
-        if not valid:
-            row["status"] = "capture_unverified"
-            return failure("capture", result)
-        row["status"] = "created_verified"
-        verified_ids.add(root_id)
-
-    # The sole deletion gate: EVERY capture above was acknowledged. Exact
-    # whole-note replacement through the existing core; no direct client/cache
-    # write and no second source-read path. The core owns all encoding/redaction.
+    # U01 §6.3 seam: {source, destination parent} sorted (the helper sorts
+    # and dedupes), acquired BEFORE the ONE live source snapshot below.
+    # Resolution here is best-effort KEY DISCOVERY: _node_read_impl (source)
+    # and the captures' client guard (parent) still own their established
+    # refusal surfaces — a resolution failure falls back to the raw handle
+    # as the key, with zero writes either way. Inner captures ({parent}) and
+    # the final _node_edit_core ({source}) are no-op grants (§6.5).
     try:
-        edited = await _node_edit_core(source_id, note=replacement, _current_node=current)
-        if not isinstance(edited, WorkFlowyNode) or str(edited.id) != source_id:
-            raise RuntimeError("Source edit did not return the expected node acknowledgement")
-    except Exception as exc:
-        return failure(
-            "source_update", {"exception_type": type(exc).__name__, "message": str(exc)},
-            exception=exc,
+        _extract_source_key = await _resolve_generic_node_handle(
+            node_handle, label="anchor.point.extract (node_handle)"
         )
-    return {
-        "success": True, "operation": "anchor.point.extract", "changed": True,
-        "extracted": rows if batch else rows[0],
-        "source": {"uuid": source_id, **counts},
-        "partial_failure": None, "warnings": warnings,
-    }
+    except Exception:  # noqa: BLE001 — best-effort; the read owns refusal
+        _extract_source_key = str(node_handle or "")
+    try:
+        _extract_parent_key = await _resolve_generic_node_handle(
+            parent_handle, label="anchor.point.extract (parent_handle)"
+        )
+    except Exception:  # noqa: BLE001 — best-effort; the capture owns refusal
+        _extract_parent_key = str(parent_handle or "")
+    async with mutation_node_locks(_extract_source_key, _extract_parent_key):
+        # This already uses the generic UUID/prefix/AP-ID resolver and ONE live GET.
+        current = await _node_read_impl(node_handle, as_raw_node=False)
+        source_id = str(current.id)
+        planned, replacement, counts = plan_note_extraction(
+            _note_wire_to_semantic(current.note or ""), normalized,
+        )
+        rows = [
+            {
+                "name": item["name"], "start_line": item["start_line"], "end_line": item["end_line"],
+                "line_count": item["line_count"], "char_count": item["char_count"],
+                "requested_ap_id": item["ap_id"], "uuid": None, "ap_id": None,
+                "status": "not_attempted",
+            }
+            for item in planned
+        ]
+        warnings: list[Any] = []
+        verified_ids: set[str] = set()
+
+        def failure(phase: str, cause: Any, *, exception: Exception | None = None) -> dict:
+            # A failed POST/readback is NOT proof that the POST didn't commit.
+            # Never tell an agent to blindly replay the original line deletion.
+            untouched = phase == "capture"
+            recovery = (
+                "The source note was not written by extraction. Inspect the destination "
+                "parent and the per-range ledger before retrying: captures may already "
+                "exist (including a failed capture whose transport outcome is unknown). "
+                "Keep them and re-read before removing source text with node.edit, or "
+                "complete unwanted new points. Do not blindly repeat the batch."
+                if untouched else
+                "All captures were acknowledged before the source update, but its outcome "
+                "is unknown (an update can commit before readback fails). Use node.read "
+                "on the source and inspect the created points before any retry or cleanup. "
+                "Never repeat the original line deletion without re-reading."
+            )
+            source = {
+                "uuid": source_id, "lines_before": counts["lines_before"],
+                "lines_after": counts["lines_before"] if untouched else None,
+                "deleted_line_count": 0 if untouched else None,
+                "note_state": "not_written_by_extract" if untouched else "unknown",
+                "planned_deleted_line_count": counts["deleted_line_count"],
+            }
+            ledger = {
+                "source": source, "parent_handle": parent_handle,
+                "extracted": rows if batch else rows[0], "warnings": warnings,
+                "partial_failure": {"phase": phase, "ranges": rows, "cause": cause, "recovery": recovery},
+            }
+            spec = ANCHOR_REGISTRY.resolve("point.extract")
+            # Reuse the ONE mapper: a mid-operation hard-barrier refusal retains
+            # its universal code/recovery metadata, with the partial ledger added.
+            mapped = _mcp_exception_mapper(spec, exception) if exception is not None else None
+            if mapped is not None:
+                mapped["error"].setdefault("extra", {})["extraction"] = ledger
+                return mapped
+            return make_error(
+                family="anchor", operation="anchor.point.extract",
+                code="partial_failure_source_unchanged" if untouched else "partial_failure_source_unknown",
+                message=recovery, extra=ledger, operation_spec=spec,
+            )
+
+        for item, row in zip(planned, rows):
+            try:
+                result = await _anchor_point_capture_impl(
+                    parent_handle, content=item["content"], name=item["name"],
+                    ap_id=item["ap_id"], tags=tags, target_tab=target_tab,
+                )
+            except Exception as exc:
+                row["status"] = "capture_outcome_unknown"
+                cause = {"exception_type": type(exc).__name__, "message": str(exc)}
+                if isinstance(exc, _AnchorOperationError):
+                    cause.update(code=exc.code, extra=exc.extra)
+                row["capture_error"] = cause
+                return failure("capture", cause, exception=exc)
+            # Retain the capture authority's full result (including warnings/tags)
+            # even on failure; never launder success:false through a mutation ack.
+            row["capture_result"] = result
+            roots = result.get("root_node_ids") if isinstance(result, dict) else None
+            root_id = roots[0] if isinstance(roots, (list, tuple)) and len(roots) == 1 else None
+            if isinstance(result, dict):
+                row["ap_id"] = result.get("ap_id")
+                warnings.extend(_anchor_result_warnings(result))
+            if isinstance(root_id, str) and root_id.strip():
+                row["uuid"] = root_id
+            valid = (
+                isinstance(result, dict) and result.get("success") is True
+                and isinstance(root_id, str) and bool(root_id.strip())
+                and root_id != source_id and root_id not in verified_ids
+                and (result.get("uuid") is None or result.get("uuid") == root_id)
+            )
+            if not valid:
+                row["status"] = "capture_unverified"
+                return failure("capture", result)
+            row["status"] = "created_verified"
+            verified_ids.add(root_id)
+
+        # The sole deletion gate: EVERY capture above was acknowledged. Exact
+        # whole-note replacement through the existing core; no direct client/cache
+        # write and no second source-read path. The core owns all encoding/redaction.
+        try:
+            edited = await _node_edit_core(source_id, note=replacement, _current_node=current)
+            if not isinstance(edited, WorkFlowyNode) or str(edited.id) != source_id:
+                raise RuntimeError("Source edit did not return the expected node acknowledgement")
+        except Exception as exc:
+            return failure(
+                "source_update", {"exception_type": type(exc).__name__, "message": str(exc)},
+                exception=exc,
+            )
+        return {
+            "success": True, "operation": "anchor.point.extract", "changed": True,
+            "extracted": rows if batch else rows[0],
+            "source": {"uuid": source_id, **counts},
+            "partial_failure": None, "warnings": warnings,
+        }
 
 
 # @beacon[
@@ -30158,41 +30397,47 @@ async def _anchor_point_assign_id_impl(
     resolved = await _resolve_generic_node_handle(
         node_handle, label="anchor.point.assign_id (node_handle)"
     )
-    node = await _node_read_impl(resolved, as_raw_node=False)
-    current_name = str(getattr(node, "name", "") or "")
-    existing = _anchor_leading_ap_core(current_name)
-    if existing:
-        raise _AnchorOperationError(
-            "ap_id_exists",
-            f"Node {resolved} already carries [ap:{existing}]; refusing to replace it.",
+    # U01 §6.3/A1 seam: {node} — immediately after resolution and BEFORE the
+    # live _node_read_impl snapshot below. The reservation (under its own
+    # _ANCHOR_AP_ID_ALLOCATION_LOCK) and the final
+    # _node_edit_core(_current_node=node) run inside the hold; the core's
+    # acquisition no-ops (§6.5).
+    async with mutation_node_locks(resolved):
+        node = await _node_read_impl(resolved, as_raw_node=False)
+        current_name = str(getattr(node, "name", "") or "")
+        existing = _anchor_leading_ap_core(current_name)
+        if existing:
+            raise _AnchorOperationError(
+                "ap_id_exists",
+                f"Node {resolved} already carries [ap:{existing}]; refusing to replace it.",
+            )
+        core = await _anchor_reserve_ap_core(
+            ap_id, nodes_by_id=_anchor_cache_by_id()
         )
-    core = await _anchor_reserve_ap_core(
-        ap_id, nodes_by_id=_anchor_cache_by_id()
-    )
-    committed = False
-    try:
-        # The NARROW dedicated AP channel: the reserved core is assigned by the
-        # shared edit core through _compose_protected_name's assign leg -- the
-        # existing title and trailing tags are preserved automatically (and
-        # the wire-form name is decoded one entity layer first). This is NOT
-        # a generic infrastructure bypass: the channel can only ADD the one
-        # reserved core to an AP-less node.
-        new_name = _compose_protected_name(
-            current_semantic_name=_semantic_name_for_tag_merge(current_name),
-            assign_ap_core=core,
-        )["name"]
-        await _node_edit_core(resolved, _assign_ap_core=core, _current_node=node)
-        committed = True
-        return {
-            "success": True,
-            "node_id": resolved,
-            "uuid": resolved,
-            "ap_id": f"[ap:{core}]",
-            "old_name": current_name,
-            "new_name": new_name,
-        }
-    finally:
-        await _anchor_finish_ap_reservation(core, committed=committed)
+        committed = False
+        try:
+            # The NARROW dedicated AP channel: the reserved core is assigned by the
+            # shared edit core through _compose_protected_name's assign leg -- the
+            # existing title and trailing tags are preserved automatically (and
+            # the wire-form name is decoded one entity layer first). This is NOT
+            # a generic infrastructure bypass: the channel can only ADD the one
+            # reserved core to an AP-less node.
+            new_name = _compose_protected_name(
+                current_semantic_name=_semantic_name_for_tag_merge(current_name),
+                assign_ap_core=core,
+            )["name"]
+            await _node_edit_core(resolved, _assign_ap_core=core, _current_node=node)
+            committed = True
+            return {
+                "success": True,
+                "node_id": resolved,
+                "uuid": resolved,
+                "ap_id": f"[ap:{core}]",
+                "old_name": current_name,
+                "new_name": new_name,
+            }
+        finally:
+            await _anchor_finish_ap_reservation(core, committed=committed)
 
 
 # @beacon[
@@ -30212,55 +30457,58 @@ async def _anchor_point_remove_id_impl(node_handle: str) -> dict:
     resolved = await _resolve_generic_node_handle(
         node_handle, label="anchor.point.remove_id (node_handle)"
     )
-    # A live structured read is authoritative and also allows the caller to
-    # target the node BY the AP-ID being removed: resolution completes first,
-    # then this exact node snapshot is injected into the shared edit core.
-    node = await _node_read_impl(resolved, as_raw_node=False)
-    current_name = str(getattr(node, "name", "") or "")
-    existing = _anchor_leading_ap_core(current_name)
-    if existing is None:
+    # U01 §6.3 seam: {node} — after resolution, before the live structured
+    # read below; the core's acquisition no-ops (§6.5).
+    async with mutation_node_locks(resolved):
+        # A live structured read is authoritative and also allows the caller to
+        # target the node BY the AP-ID being removed: resolution completes first,
+        # then this exact node snapshot is injected into the shared edit core.
+        node = await _node_read_impl(resolved, as_raw_node=False)
+        current_name = str(getattr(node, "name", "") or "")
+        existing = _anchor_leading_ap_core(current_name)
+        if existing is None:
+            return {
+                "success": True,
+                "node_id": resolved,
+                "uuid": resolved,
+                "no_op": True,
+                "removed_ap_id": None,
+                "old_name": current_name,
+                "new_name": current_name,
+                "warnings": [],
+            }
+
+        current_semantic_name = _semantic_name_for_tag_merge(current_name)
+        composed = _compose_protected_name(
+            current_semantic_name=current_semantic_name,
+            remove_ap_id=True,
+        )
+        await _node_edit_core(
+            resolved,
+            _remove_ap_id=True,
+            _current_node=node,
+        )
+        removed = f"[ap:{existing}]"
+        warning = (
+            f"Removed {removed}. Existing citations or stored references to this "
+            "AP-ID will no longer resolve to this node."
+        )
+        # Tombstone the removed core in the process-local allocation ledger even
+        # when it predated this process. Otherwise an immediate explicit
+        # assign_id of the same core to another node could silently retarget old
+        # citations. (The ledger is process-local; the public warning remains the
+        # durable statement that removal invalidates citation stability.)
+        _ANCHOR_AP_ID_ALLOCATED_CORES.add(existing)
         return {
             "success": True,
             "node_id": resolved,
             "uuid": resolved,
-            "no_op": True,
-            "removed_ap_id": None,
+            "no_op": False,
+            "removed_ap_id": removed,
             "old_name": current_name,
-            "new_name": current_name,
-            "warnings": [],
+            "new_name": composed["name"],
+            "warnings": [warning],
         }
-
-    current_semantic_name = _semantic_name_for_tag_merge(current_name)
-    composed = _compose_protected_name(
-        current_semantic_name=current_semantic_name,
-        remove_ap_id=True,
-    )
-    await _node_edit_core(
-        resolved,
-        _remove_ap_id=True,
-        _current_node=node,
-    )
-    removed = f"[ap:{existing}]"
-    warning = (
-        f"Removed {removed}. Existing citations or stored references to this "
-        "AP-ID will no longer resolve to this node."
-    )
-    # Tombstone the removed core in the process-local allocation ledger even
-    # when it predated this process. Otherwise an immediate explicit
-    # assign_id of the same core to another node could silently retarget old
-    # citations. (The ledger is process-local; the public warning remains the
-    # durable statement that removal invalidates citation stability.)
-    _ANCHOR_AP_ID_ALLOCATED_CORES.add(existing)
-    return {
-        "success": True,
-        "node_id": resolved,
-        "uuid": resolved,
-        "no_op": False,
-        "removed_ap_id": removed,
-        "old_name": current_name,
-        "new_name": composed["name"],
-        "warnings": [warning],
-    }
 
 
 # @beacon[
@@ -30542,112 +30790,129 @@ async def _anchor_point_touch_impl(
     for row in reversed(rows):
         if row["status"] != "eligible":
             continue
-        # Live GET: authoritative pre-write snapshot (timestamp + mechanism +
-        # the preservation fingerprint). Injected into the write so the touch
-        # costs ONE governed POST (+ update_node's own post-write GET).
+        # U01 §6.3 seam: {node} per item — after that item's resolution
+        # (preflight A), BEFORE its live GET; the core's _touch-channel
+        # acquisition no-ops (§6.5). §6.7: this item's waits ride its row.
+        wait_mark = _mutation_wait_mark()
         try:
-            before = await _node_read_impl(row["uuid"], as_raw_node=False)
-        except Exception as exc:  # noqa: BLE001 -- no write was attempted
-            row["status"] = "failed"
-            row["reason"] = "pre_read_failed"
-            row["detail"] = f"{type(exc).__name__}: {exc}"
-            continue
-        before_ts = getattr(before, "modifiedAt", None)
-        row["modified_before"] = before_ts
-        row["mechanism"] = _touch_mechanism_for(before)
-        fingerprint_before = _touch_content_fingerprint(before)
+            async with mutation_node_locks(row["uuid"]):
+                # Live GET: authoritative pre-write snapshot (timestamp + mechanism +
+                # the preservation fingerprint). Injected into the write so the touch
+                # costs ONE governed POST (+ update_node's own post-write GET).
+                try:
+                    before = await _node_read_impl(row["uuid"], as_raw_node=False)
+                except Exception as exc:  # noqa: BLE001 -- no write was attempted
+                    row["status"] = "failed"
+                    row["reason"] = "pre_read_failed"
+                    row["detail"] = f"{type(exc).__name__}: {exc}"
+                    continue
+                before_ts = getattr(before, "modifiedAt", None)
+                row["modified_before"] = before_ts
+                row["mechanism"] = _touch_mechanism_for(before)
+                fingerprint_before = _touch_content_fingerprint(before)
 
-        try:
-            after = await _one_touch(row, before)
-        except CoherenceBarrierActiveError as exc:
-            row["status"] = "failed"
-            row["reason"] = "coherence_barrier_active"
-            row["detail"] = str(exc)
-            stopped, stop_reason = True, "coherence_barrier_active"
-            spec = ANCHOR_REGISTRY.resolve("point.touch")
-            mapped_refusal = _mcp_exception_mapper(spec, exc)
-            break
-        except Exception as exc:  # noqa: BLE001 -- outcome UNKNOWN: never re-send
-            row["status"] = "failed"
-            row["reason"] = "write_outcome_unknown"
-            row["detail"] = (
-                f"{type(exc).__name__}: {exc}. The POST may or may not have committed; "
-                "the batch stopped and nothing was re-sent."
-            )
-            stopped, stop_reason = True, "write_outcome_unknown"
-            break
+                try:
+                    after = await _one_touch(row, before)
+                except CoherenceBarrierActiveError as exc:
+                    row["status"] = "failed"
+                    row["reason"] = "coherence_barrier_active"
+                    row["detail"] = str(exc)
+                    stopped, stop_reason = True, "coherence_barrier_active"
+                    spec = ANCHOR_REGISTRY.resolve("point.touch")
+                    mapped_refusal = _mcp_exception_mapper(spec, exc)
+                    break
+                except Exception as exc:  # noqa: BLE001 -- outcome UNKNOWN: never re-send
+                    row["status"] = "failed"
+                    row["reason"] = "write_outcome_unknown"
+                    row["detail"] = (
+                        f"{type(exc).__name__}: {exc}. The POST may or may not have committed; "
+                        "the batch stopped and nothing was re-sent."
+                    )
+                    stopped, stop_reason = True, "write_outcome_unknown"
+                    break
 
-        retried = False
-        after_ts = getattr(after, "modifiedAt", None)
-        if not _touch_order_ok(before_ts, after_ts, last_after):
-            # Tie / same-second landing: wait for the next wall-clock second
-            # and re-touch this item exactly once.
-            retried = True
-            await _anchor_touch_sleep(_ANCHOR_TOUCH_TIE_SLEEP_SECONDS)
-            try:
-                after = await _one_touch(row, after)
-            except CoherenceBarrierActiveError as exc:
-                row["status"] = "failed"
-                row["reason"] = "coherence_barrier_active"
-                row["detail"] = str(exc)
+                retried = False
+                after_ts = getattr(after, "modifiedAt", None)
+                if not _touch_order_ok(before_ts, after_ts, last_after):
+                    # Tie / same-second landing: wait for the next wall-clock second
+                    # and re-touch this item exactly once.
+                    retried = True
+                    await _anchor_touch_sleep(_ANCHOR_TOUCH_TIE_SLEEP_SECONDS)
+                    try:
+                        after = await _one_touch(row, after)
+                    except CoherenceBarrierActiveError as exc:
+                        row["status"] = "failed"
+                        row["reason"] = "coherence_barrier_active"
+                        row["detail"] = str(exc)
+                        row["modified_after"] = after_ts
+                        stopped, stop_reason = True, "coherence_barrier_active"
+                        spec = ANCHOR_REGISTRY.resolve("point.touch")
+                        mapped_refusal = _mcp_exception_mapper(spec, exc)
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        row["status"] = "failed"
+                        row["reason"] = "write_outcome_unknown"
+                        row["modified_after"] = after_ts
+                        row["detail"] = (
+                            f"re-touch: {type(exc).__name__}: {exc}. The first touch committed "
+                            f"(modifiedAt {after_ts}); the re-touch outcome is unknown. Stopped."
+                        )
+                        stopped, stop_reason = True, "write_outcome_unknown"
+                        break
+                    after_ts = getattr(after, "modifiedAt", None)
+
                 row["modified_after"] = after_ts
-                stopped, stop_reason = True, "coherence_barrier_active"
-                spec = ANCHOR_REGISTRY.resolve("point.touch")
-                mapped_refusal = _mcp_exception_mapper(spec, exc)
-                break
-            except Exception as exc:  # noqa: BLE001
-                row["status"] = "failed"
-                row["reason"] = "write_outcome_unknown"
-                row["modified_after"] = after_ts
-                row["detail"] = (
-                    f"re-touch: {type(exc).__name__}: {exc}. The first touch committed "
-                    f"(modifiedAt {after_ts}); the re-touch outcome is unknown. Stopped."
+                row["retried"] = retried
+
+                fingerprint_after = _touch_content_fingerprint(after)
+                changed_fields = sorted(
+                    key for key in fingerprint_before if fingerprint_before[key] != fingerprint_after[key]
                 )
-                stopped, stop_reason = True, "write_outcome_unknown"
-                break
-            after_ts = getattr(after, "modifiedAt", None)
+                if changed_fields:
+                    row["status"] = "failed"
+                    row["reason"] = "content_changed"
+                    row["detail"] = (
+                        f"fields differ after the touch: {changed_fields}. Either the write altered "
+                        "content (a defect -- report it) or the node was edited concurrently. Stopped."
+                    )
+                    row["changed_fields"] = changed_fields
+                    stopped, stop_reason = True, "content_changed"
+                    break
 
-        row["modified_after"] = after_ts
-        row["retried"] = retried
-
-        fingerprint_after = _touch_content_fingerprint(after)
-        changed_fields = sorted(
-            key for key in fingerprint_before if fingerprint_before[key] != fingerprint_after[key]
-        )
-        if changed_fields:
+                if _touch_order_ok(before_ts, after_ts, last_after):
+                    row["status"] = "touched"
+                    row["order_verified"] = True
+                    row["reason"] = None
+                    last_after = after_ts
+                    continue
+                if not isinstance(after_ts, int) or (isinstance(before_ts, int) and after_ts <= before_ts):
+                    # The server did not advance modifiedAt even after a spaced
+                    # re-touch: the mechanism is not working -- stop, do not hammer.
+                    row["status"] = "failed"
+                    row["reason"] = "timestamp_not_advanced"
+                    row["detail"] = (
+                        f"modifiedAt {before_ts} -> {after_ts} after two spaced writes; the API "
+                        "did not advance the timestamp. Stopped rather than retrying further."
+                    )
+                    stopped, stop_reason = True, "timestamp_not_advanced"
+                    break
+                # Advanced past its own pre-write value but tied with the previous
+                # item: the item IS at the top; only the intra-batch order is unproven.
+                row["status"] = "touched"
+                row["order_verified"] = False
+                row["reason"] = "tie_unresolved"
+                last_after = after_ts
+        except MutationSerializationTimeoutError as exc:
+            # CF-04: recorded ON the item as timed-out-before-any-write —
+            # never write_outcome_unknown, and it never stops the batch (I7).
             row["status"] = "failed"
-            row["reason"] = "content_changed"
-            row["detail"] = (
-                f"fields differ after the touch: {changed_fields}. Either the write altered "
-                "content (a defect -- report it) or the node was edited concurrently. Stopped."
-            )
-            row["changed_fields"] = changed_fields
-            stopped, stop_reason = True, "content_changed"
-            break
-
-        if _touch_order_ok(before_ts, after_ts, last_after):
-            row["status"] = "touched"
-            row["order_verified"] = True
-            row["reason"] = None
-            last_after = after_ts
+            row["reason"] = "mutation_serialization_timeout"
+            row["detail"] = str(exc)
             continue
-        if not isinstance(after_ts, int) or (isinstance(before_ts, int) and after_ts <= before_ts):
-            # The server did not advance modifiedAt even after a spaced
-            # re-touch: the mechanism is not working -- stop, do not hammer.
-            row["status"] = "failed"
-            row["reason"] = "timestamp_not_advanced"
-            row["detail"] = (
-                f"modifiedAt {before_ts} -> {after_ts} after two spaced writes; the API "
-                "did not advance the timestamp. Stopped rather than retrying further."
-            )
-            stopped, stop_reason = True, "timestamp_not_advanced"
-            break
-        # Advanced past its own pre-write value but tied with the previous
-        # item: the item IS at the top; only the intra-batch order is unproven.
-        row["status"] = "touched"
-        row["order_verified"] = False
-        row["reason"] = "tie_unresolved"
-        last_after = after_ts
+        finally:
+            _item_serialization = _mutation_serialization_field(since=wait_mark)
+            if _item_serialization is not None:
+                row["serialization"] = _item_serialization
 
     ledger = _finish()
     if mapped_refusal is not None:
@@ -31545,10 +31810,47 @@ async def _anchor_point_promote_impl(
             break
         if row["status"] != "eligible":
             continue
+        # U01 §6.3/A2 seam: per-item keys, acquired before the item's first
+        # write. MOVE → {node, immediate parent (the node's parent_id in the
+        # pinned cache — the same old-parent _node_move_impl derives; node +
+        # destination alone if absent), destination} sorted; DERIVATIVE →
+        # {destination}. `origin` (the nearest Dock ancestor) is trail text,
+        # NEVER a key — it is not written. The MOVE set is a superset of the
+        # inner move's {node, old-parent, new-parent} and of the inner edit's
+        # {node}; the destination covers the inner etch's {parent} — every
+        # inner acquisition is a no-op grant (§6.5).
         if row["mode"] == "derivative":
-            await _run_derivative(row, item)
+            item_keys = [str(item["dest_uuid"])]
         else:
-            await _run_move(row, item)
+            item_keys = [str(row["uuid"]), str(item["dest_uuid"])]
+            cached_src = nodes_by_id.get(str(row["uuid"]))
+            if isinstance(cached_src, Mapping):
+                immediate_parent = (
+                    cached_src.get("parent_id")
+                    if "parent_id" in cached_src
+                    else cached_src.get("parentId")
+                )
+                if immediate_parent:
+                    item_keys.append(str(immediate_parent))
+        # §6.7 per-item wait attribution (snapshot around the item's writes).
+        wait_mark = _mutation_wait_mark()
+        try:
+            try:
+                async with mutation_node_locks(*item_keys):
+                    if row["mode"] == "derivative":
+                        await _run_derivative(row, item)
+                    else:
+                        await _run_move(row, item)
+            except MutationSerializationTimeoutError as exc:
+                # CF-04: recorded ON the item as timed-out-before-any-write —
+                # never write_outcome_unknown, and it never stops the batch (I7).
+                row["status"], row["reason"] = "failed", "mutation_serialization_timeout"
+                row["detail"] = str(exc)
+                continue
+        finally:
+            item_serialization = _mutation_serialization_field(since=wait_mark)
+            if item_serialization is not None:
+                row["serialization"] = item_serialization
 
     ledger = _finish()
     if mapped_refusal is not None:
@@ -31931,6 +32233,7 @@ def build_anchor_registry() -> OperationRegistry:
             examples=({"call":{"verb":"dock.create","params":{"topic":"Project notes","description":"Working context."}}},),
             related=("anchor.dock.promote",), handler=_create,
             param_aliases={"parent_uuid":"parent_handle"},
+            domain_error_codes=("mutation_serialization_timeout",),
         ),
         OperationSpec(
             family="anchor", verb="dock.update",
@@ -31942,7 +32245,7 @@ def build_anchor_registry() -> OperationRegistry:
             examples=({"call":{"verb":"dock.update","params":{"dock_handle":"UUID","local":True}}},{"call":{"verb":"dock.update","params":{"dock_handle":"UUID","favorite":True}}},),
             related=("anchor.dock.demote","anchor.point.assign_id","anchor.point.remove_id"), handler=_update,
             param_aliases={"node_id":"dock_handle"},
-            domain_error_codes=("tags_in_name_rejected","ap_id_mutation_rejected","dock_families_ambiguous","dock_family_not_on_node"),
+            domain_error_codes=("tags_in_name_rejected","ap_id_mutation_rejected","dock_families_ambiguous","dock_family_not_on_node", "mutation_serialization_timeout"),
         ),
         OperationSpec(
             family="anchor", verb="dock.promote",
@@ -31954,6 +32257,7 @@ def build_anchor_registry() -> OperationRegistry:
             examples=({"call":{"verb":"dock.promote","params":{"node_handle":"UUID"}}},),
             related=("anchor.dock.demote",), handler=_promote,
             param_aliases={"node_id":"node_handle"},
+            domain_error_codes=("mutation_serialization_timeout",),
         ),
         OperationSpec(
             family="anchor", verb="dock.demote",
@@ -31964,6 +32268,7 @@ def build_anchor_registry() -> OperationRegistry:
             returns={"description":"Idempotent acknowledgement; use node.delete only for destructive deletion."},
             examples=({"call":{"verb":"dock.demote","params":{"dock_handle":"UUID"}}},),
             related=("anchor.dock.promote","node.delete"), handler=_demote,
+            domain_error_codes=("mutation_serialization_timeout",),
         ),
         OperationSpec(
             family="anchor", verb="dock.peek",
@@ -32073,7 +32378,7 @@ def build_anchor_registry() -> OperationRegistry:
             examples=({"call":{"verb":"point.capture","params":{"parent_handle":"UUID","content":"Body","name":"Point","ap_id":"auto"}}},),
             related=("anchor.point.assign_id",), handler=_capture,
             param_aliases={"parent_uuid":"parent_handle"},
-            domain_error_codes=("ap_id_collision","ap_id_allocation_exhausted"),
+            domain_error_codes=("ap_id_collision","ap_id_allocation_exhausted", "mutation_serialization_timeout"),
         ),
         OperationSpec(
             family="anchor", verb="point.extract",
@@ -32133,7 +32438,7 @@ def build_anchor_registry() -> OperationRegistry:
             ),
             related=("node.search", "node.read", "node.edit", "anchor.point.capture"),
             handler=_extract,
-            domain_error_codes=("invalid_parameter_value", "line_range_out_of_bounds", "partial_failure_source_unchanged", "partial_failure_source_unknown"),
+            domain_error_codes=("invalid_parameter_value", "line_range_out_of_bounds", "partial_failure_source_unchanged", "partial_failure_source_unknown", "mutation_serialization_timeout"),
         ),
         OperationSpec(
             family="anchor", verb="point.assign_id",
@@ -32145,7 +32450,7 @@ def build_anchor_registry() -> OperationRegistry:
             examples=({"call":{"verb":"point.assign_id","params":{"node_handle":"UUID","ap_id":"auto"}}},),
             related=("anchor.point.remove_id","anchor.point.resolve"), handler=_assign,
             param_aliases={"node_id":"node_handle"},
-            domain_error_codes=("ap_id_exists","ap_id_collision","ap_id_allocation_exhausted"),
+            domain_error_codes=("ap_id_exists","ap_id_collision","ap_id_allocation_exhausted", "mutation_serialization_timeout"),
         ),
         OperationSpec(
             family="anchor", verb="point.remove_id",
@@ -32157,6 +32462,7 @@ def build_anchor_registry() -> OperationRegistry:
             examples=({"call":{"verb":"point.remove_id","params":{"node_handle":"[ap:K7M2QF]"}}},),
             related=("anchor.point.assign_id","anchor.point.resolve"), handler=_remove_id,
             param_aliases={"node_id":"node_handle"},
+            domain_error_codes=("mutation_serialization_timeout",),
         ),
         OperationSpec(
             family="anchor", verb="point.resolve",
@@ -32226,7 +32532,7 @@ def build_anchor_registry() -> OperationRegistry:
             ),
             related=("anchor.dock.peek", "anchor.point.resolve", "node.edit"),
             handler=_touch,
-            domain_error_codes=("duplicate_handles", "invalid_parameter_value"),
+            domain_error_codes=("duplicate_handles", "invalid_parameter_value", "mutation_serialization_timeout"),
         ),
         OperationSpec(
             family="anchor", verb="point.promote",
@@ -32315,7 +32621,7 @@ def build_anchor_registry() -> OperationRegistry:
             ),
             related=("anchor.point.capture", "anchor.dock.peek", "node.move", "node.search", "tag.batch"),
             handler=_promote_points,
-            domain_error_codes=("duplicate_handles", "invalid_parameter_value", "promote_cycle_refused"),
+            domain_error_codes=("duplicate_handles", "invalid_parameter_value", "promote_cycle_refused", "mutation_serialization_timeout"),
         ),
     )
     for spec in specs:
@@ -33431,7 +33737,7 @@ def build_slice_group_registry() -> OperationRegistry:
             returns={"description":"Job envelope or standardized acknowledgement with complete plan, Q4 ledger, verification, and T1/T2 identity reports."},
             examples=({"call":{"verb":"merge.persist","params":{"lens":{"kind":"merge","operation":"union","inputs":[{"kind":"group","group_handle":"A"},{"kind":"group","group_handle":"B"}]},"tag":"combined"}}},),
             related=("slice_group.merge.render","slice_group.purge.preview"), handler=_merge_persist,
-            domain_error_codes=merge_persist_codes,
+            domain_error_codes=merge_persist_codes + ("mutation_serialization_timeout",),
         )
     )
     group_purge_codes = (
@@ -33467,7 +33773,7 @@ def build_slice_group_registry() -> OperationRegistry:
             examples=({"call":{"verb":"purge.apply","params":{"group_handle":"Architecture","fingerprint":"sha256"}}},),
             related=("slice_group.purge.preview","slice_group.delete"), handler=_group_purge_apply,
             param_aliases={"group_id":"group_handle","name":"group_handle"},
-            domain_error_codes=group_purge_codes,
+            domain_error_codes=group_purge_codes + ("mutation_serialization_timeout",),
         )
     )
     return registry
@@ -34979,8 +35285,19 @@ def _mcp_operation_result_finalizer(spec: Any, result: Any) -> Any:
     internal cache-render seams — which also covers modal delivery and
     output-file writing — so the live-DOM GLIMPSE (a pure live read) is
     never mis-advised.  Mutation results, error envelopes, and cache-free
-    operations are untouched.  The advisory consumes ONLY the operation's
-    captured boundary status (H4) and is byte-identical when clean.
+    operations are untouched by the advisory.  The advisory consumes ONLY the
+    operation's captured boundary status (H4) and is byte-identical when clean.
+
+    U01 §6.7 mutation branch: a mutation result whose task WAITED on a
+    contended node lock says so — top-level ``serialization:
+    {waited_seconds, waited_on}`` on dict results (every make_mutation_ack
+    result and every batch reply). String results (node.edit's note-edit
+    report) are left byte-identical here; that path carries the field inside
+    its JSON metadata header, emitted where the report metadata is built in
+    _node_edit_core. Absent when uncontended — the uncontended wire shape is
+    byte-identical to before this unit (§10). The wait record lives on this
+    task's MUTATION_LOCK_STATE and the finalizer runs in-boundary on the same
+    task, so it sees exactly this operation's waits.
     """
 
     if spec.family in ("glimpse", "lightning_rod"):
@@ -34988,6 +35305,10 @@ def _mcp_operation_result_finalizer(spec: Any, result: Any) -> Any:
     if not spec.cache_backed:
         return result
     if set(spec.side_effects) - {"pure_read", "render", "modal_push", "artifact_write"}:
+        if "workflowy_mutation" in spec.side_effects and isinstance(result, dict):
+            serialization = _mutation_serialization_field()
+            if serialization is not None and "serialization" not in result:
+                result = {**result, "serialization": serialization}
         return result
     from .coherence.read_advisory import apply_coherence_read_advisory
 
@@ -35046,6 +35367,24 @@ def _mcp_exception_mapper(spec: Any, exc: BaseException) -> Any:
 
     if isinstance(exc, CoherenceBarrierActiveError):
         return _coherence_refusal_envelope(spec, exc)
+    # U01 §5/§6.6 (A4): the bounded-wait refusal rides the SAME make_error
+    # envelope as every other domain error — never a bespoke dict in an impl.
+    # Consumers read error.code and error.extra.retry_after; the code is
+    # declared in every affected verb's domain_error_codes (an undeclared
+    # code would raise OperationSpecError right here — the mechanical check).
+    if isinstance(exc, MutationSerializationTimeoutError):
+        return make_error(
+            family=spec.family,
+            operation=spec.canonical_name,
+            code=MutationSerializationTimeoutError.code,
+            message=str(exc),
+            extra={
+                "retry_after": exc.retry_after,
+                "contended_keys": list(exc.contended_keys),
+                "timeout_seconds": exc.timeout_seconds,
+            },
+            operation_spec=spec,
+        )
     return None
 
 

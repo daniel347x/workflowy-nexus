@@ -49,6 +49,12 @@ from ..models import (
 from ..models.config import GovernanceConfiguration, WriteGovernorConfiguration
 from ..models.errors import AccountWriteBlockedError
 
+# U01 same-node mutation sequencing (spec [ap:XKQQUO] §6.3): the three tag
+# primitives below own their whole live-read → compose → write window under
+# the {node} key — the client-primitive seam (NOT the transport: update_node
+# itself stays unlocked; the read it must serialize with lives above it).
+from ..mutation_locks import mutation_node_locks
+
 # Rate limit protection: delay between API operations (seconds)
 # Workflowy's rate limits are generous but undefined.
 #
@@ -3045,69 +3051,76 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         # get_node here rather than the cache so we never risk operating
         # on a stale name (the user may have edited the node in the
         # Workflowy GUI between cache refreshes).
-        current_node = await self.get_node(node_id, max_retries=max_retries)
-        # Raw wire form -> semantic (ONE non-cascading entity layer) BEFORE
-        # the merge, so update_node's single encode re-encodes exactly once
-        # (the double-encode fix; see _semantic_name_for_tag_merge).
-        old_name = _semantic_name_for_tag_merge(current_node.name or "")
+        # U01 §6.3 seam: {node} — each tag primitive owns its WHOLE
+        # live-read → compose → write window under the node's key (the
+        # client-primitive seam; tag.batch / tag.purge.apply and the WS tag
+        # front inherit it per item). The legacy _tag_*_impl fronts take
+        # _rate_limiter BEFORE calling in, so only pacing runs outside this
+        # hold (§6.2/A8) — pacing waits are sized into the acquire budget.
+        async with mutation_node_locks(node_id):
+            current_node = await self.get_node(node_id, max_retries=max_retries)
+            # Raw wire form -> semantic (ONE non-cascading entity layer) BEFORE
+            # the merge, so update_node's single encode re-encodes exactly once
+            # (the double-encode fix; see _semantic_name_for_tag_merge).
+            old_name = _semantic_name_for_tag_merge(current_node.name or "")
 
-        base, existing_tags = _resolve_split_name_and_tags(old_name)
-        existing_set = set(existing_tags)
+            base, existing_tags = _resolve_split_name_and_tags(old_name)
+            existing_set = set(existing_tags)
 
-        tags_added: list[str] = []
-        tags_already_present: list[str] = []
-        for t in requested:
-            if t in existing_set:
-                tags_already_present.append(t)
+            tags_added: list[str] = []
+            tags_already_present: list[str] = []
+            for t in requested:
+                if t in existing_set:
+                    tags_already_present.append(t)
+                else:
+                    tags_added.append(t)
+                    existing_set.add(t)  # protect against caller-side dupes
+
+            # If nothing to add, skip the API call entirely (no-op fast path).
+            if not tags_added:
+                return {
+                    "success": True,
+                    "node_id": node_id,
+                    "old_name": old_name,
+                    "new_name": old_name,
+                    "tags_added": [],
+                    "tags_already_present": tags_already_present,
+                    "no_op": True,
+                }
+
+            # Reconstruct the new name. We deliberately reconstruct as
+            # "<base> <existing_tags...> <new_tags...>" to keep tag ordering
+            # predictable and stable. The base text comes from split which
+            # already strips outer whitespace; existing tag tokens come from
+            # split which preserves their canonical "#foo" form.
+            all_tags = existing_tags + tags_added
+            if base:
+                new_name = base + " " + " ".join(all_tags)
             else:
-                tags_added.append(t)
-                existing_set.add(t)  # protect against caller-side dupes
+                new_name = " ".join(all_tags)
 
-        # If nothing to add, skip the API call entirely (no-op fast path).
-        if not tags_added:
+            request = NodeUpdateRequest(name=new_name)  # type: ignore[call-arg]
+            updated = await self.update_node(node_id, request, max_retries=max_retries)
+
+            # updated.name is the raw wire form (post-update GET); normalize it
+            # into the same semantic domain as old_name so the response is
+            # coherent. The computed new_name fallback is ALREADY semantic --
+            # never re-decode it (a visible literal '&lt;' must not become '<').
+            updated_name = (
+                _semantic_name_for_tag_merge(updated.name)
+                if updated.name is not None
+                else new_name
+            )
+
             return {
                 "success": True,
                 "node_id": node_id,
                 "old_name": old_name,
-                "new_name": old_name,
-                "tags_added": [],
+                "new_name": updated_name,
+                "tags_added": tags_added,
                 "tags_already_present": tags_already_present,
-                "no_op": True,
+                "no_op": False,
             }
-
-        # Reconstruct the new name. We deliberately reconstruct as
-        # "<base> <existing_tags...> <new_tags...>" to keep tag ordering
-        # predictable and stable. The base text comes from split which
-        # already strips outer whitespace; existing tag tokens come from
-        # split which preserves their canonical "#foo" form.
-        all_tags = existing_tags + tags_added
-        if base:
-            new_name = base + " " + " ".join(all_tags)
-        else:
-            new_name = " ".join(all_tags)
-
-        request = NodeUpdateRequest(name=new_name)  # type: ignore[call-arg]
-        updated = await self.update_node(node_id, request, max_retries=max_retries)
-
-        # updated.name is the raw wire form (post-update GET); normalize it
-        # into the same semantic domain as old_name so the response is
-        # coherent. The computed new_name fallback is ALREADY semantic --
-        # never re-decode it (a visible literal '&lt;' must not become '<').
-        updated_name = (
-            _semantic_name_for_tag_merge(updated.name)
-            if updated.name is not None
-            else new_name
-        )
-
-        return {
-            "success": True,
-            "node_id": node_id,
-            "old_name": old_name,
-            "new_name": updated_name,
-            "tags_added": tags_added,
-            "tags_already_present": tags_already_present,
-            "no_op": False,
-        }
 
     # @beacon[
     #   id=core-crud@workflowy_remove_tag,
@@ -3181,68 +3194,75 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 seen_requested.add(normalized)
                 requested.append(normalized)
 
-        current_node = await self.get_node(node_id, max_retries=max_retries)
-        # Raw wire form -> semantic (ONE non-cascading entity layer) BEFORE
-        # the merge; see _semantic_name_for_tag_merge.
-        old_name = _semantic_name_for_tag_merge(current_node.name or "")
+        # U01 §6.3 seam: {node} — each tag primitive owns its WHOLE
+        # live-read → compose → write window under the node's key (the
+        # client-primitive seam; tag.batch / tag.purge.apply and the WS tag
+        # front inherit it per item). The legacy _tag_*_impl fronts take
+        # _rate_limiter BEFORE calling in, so only pacing runs outside this
+        # hold (§6.2/A8) — pacing waits are sized into the acquire budget.
+        async with mutation_node_locks(node_id):
+            current_node = await self.get_node(node_id, max_retries=max_retries)
+            # Raw wire form -> semantic (ONE non-cascading entity layer) BEFORE
+            # the merge; see _semantic_name_for_tag_merge.
+            old_name = _semantic_name_for_tag_merge(current_node.name or "")
 
-        base, existing_tags = _resolve_split_name_and_tags(old_name)
-        existing_set = set(existing_tags)
+            base, existing_tags = _resolve_split_name_and_tags(old_name)
+            existing_set = set(existing_tags)
 
-        tags_removed: list[str] = []
-        tags_not_present: list[str] = []
-        for t in requested:
-            if t in existing_set:
-                tags_removed.append(t)
+            tags_removed: list[str] = []
+            tags_not_present: list[str] = []
+            for t in requested:
+                if t in existing_set:
+                    tags_removed.append(t)
+                else:
+                    tags_not_present.append(t)
+
+            # If nothing to remove, skip the API call entirely.
+            if not tags_removed:
+                return {
+                    "success": True,
+                    "node_id": node_id,
+                    "old_name": old_name,
+                    "new_name": old_name,
+                    "tags_removed": [],
+                    "tags_not_present": tags_not_present,
+                    "no_op": True,
+                }
+
+            # Filter the existing trailing tag list, preserving the order of
+            # surviving tags. Set-membership is the canonical "is this tag
+            # present" check; preservation of order is purely cosmetic.
+            removed_set = set(tags_removed)
+            surviving_tags = [t for t in existing_tags if t not in removed_set]
+
+            if surviving_tags:
+                if base:
+                    new_name = base + " " + " ".join(surviving_tags)
+                else:
+                    new_name = " ".join(surviving_tags)
             else:
-                tags_not_present.append(t)
+                # All tags removed — leave the base alone, no trailing space.
+                new_name = base
 
-        # If nothing to remove, skip the API call entirely.
-        if not tags_removed:
+            request = NodeUpdateRequest(name=new_name)  # type: ignore[call-arg]
+            updated = await self.update_node(node_id, request, max_retries=max_retries)
+
+            # updated.name is raw wire form -> semantic (see add_tag).
+            updated_name = (
+                _semantic_name_for_tag_merge(updated.name)
+                if updated.name is not None
+                else new_name
+            )
+
             return {
                 "success": True,
                 "node_id": node_id,
                 "old_name": old_name,
-                "new_name": old_name,
-                "tags_removed": [],
+                "new_name": updated_name,
+                "tags_removed": tags_removed,
                 "tags_not_present": tags_not_present,
-                "no_op": True,
+                "no_op": False,
             }
-
-        # Filter the existing trailing tag list, preserving the order of
-        # surviving tags. Set-membership is the canonical "is this tag
-        # present" check; preservation of order is purely cosmetic.
-        removed_set = set(tags_removed)
-        surviving_tags = [t for t in existing_tags if t not in removed_set]
-
-        if surviving_tags:
-            if base:
-                new_name = base + " " + " ".join(surviving_tags)
-            else:
-                new_name = " ".join(surviving_tags)
-        else:
-            # All tags removed — leave the base alone, no trailing space.
-            new_name = base
-
-        request = NodeUpdateRequest(name=new_name)  # type: ignore[call-arg]
-        updated = await self.update_node(node_id, request, max_retries=max_retries)
-
-        # updated.name is raw wire form -> semantic (see add_tag).
-        updated_name = (
-            _semantic_name_for_tag_merge(updated.name)
-            if updated.name is not None
-            else new_name
-        )
-
-        return {
-            "success": True,
-            "node_id": node_id,
-            "old_name": old_name,
-            "new_name": updated_name,
-            "tags_removed": tags_removed,
-            "tags_not_present": tags_not_present,
-            "no_op": False,
-        }
 
     # @beacon[
     #   id=core-crud@workflowy_rename_tag,
@@ -3328,87 +3348,94 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         old_norm = self._normalize_tag(old_tag)
         new_norm = self._normalize_tag(new_tag)
 
-        current_node = await self.get_node(node_id, max_retries=max_retries)
-        # Raw wire form -> semantic (ONE non-cascading entity layer) BEFORE
-        # the merge; see _semantic_name_for_tag_merge.
-        old_name = _semantic_name_for_tag_merge(current_node.name or "")
-        base, existing_tags = _resolve_split_name_and_tags(old_name)
+        # U01 §6.3 seam: {node} — each tag primitive owns its WHOLE
+        # live-read → compose → write window under the node's key (the
+        # client-primitive seam; tag.batch / tag.purge.apply and the WS tag
+        # front inherit it per item). The legacy _tag_*_impl fronts take
+        # _rate_limiter BEFORE calling in, so only pacing runs outside this
+        # hold (§6.2/A8) — pacing waits are sized into the acquire budget.
+        async with mutation_node_locks(node_id):
+            current_node = await self.get_node(node_id, max_retries=max_retries)
+            # Raw wire form -> semantic (ONE non-cascading entity layer) BEFORE
+            # the merge; see _semantic_name_for_tag_merge.
+            old_name = _semantic_name_for_tag_merge(current_node.name or "")
+            base, existing_tags = _resolve_split_name_and_tags(old_name)
 
-        old_occurrences = sum(1 for t in existing_tags if t == old_norm)
-        new_already_present = new_norm in existing_tags
+            old_occurrences = sum(1 for t in existing_tags if t == old_norm)
+            new_already_present = new_norm in existing_tags
 
-        def _noop_result() -> dict[str, Any]:
+            def _noop_result() -> dict[str, Any]:
+                return {
+                    "success": True,
+                    "node_id": node_id,
+                    "old_name": old_name,
+                    "new_name": old_name,
+                    "old_tag": old_norm,
+                    "new_tag": new_norm,
+                    "renamed": False,
+                    "old_occurrences_removed": 0,
+                    "new_tag_already_present": new_already_present,
+                    "no_op": True,
+                }
+
+            # No-op fast paths: nothing to rename, or rename to itself.
+            if old_occurrences == 0:
+                return _noop_result()
+            if old_norm == new_norm:
+                return _noop_result()
+
+            # Rebuild the trailing tag list:
+            #   - Replace the FIRST occurrence of old_norm with new_norm,
+            #     UNLESS new_norm already exists somewhere (then just drop old).
+            #   - Drop every ADDITIONAL occurrence of old_norm (collapse dupes).
+            #   - Never allow new_norm to appear more than once.
+            new_tags: list[str] = []
+            replaced_once = False
+            for t in existing_tags:
+                if t == old_norm:
+                    if not replaced_once and not new_already_present and new_norm not in new_tags:
+                        new_tags.append(new_norm)
+                    # else: drop this old occurrence entirely.
+                    replaced_once = True
+                    continue
+                new_tags.append(t)
+
+            # Reconstruct the name (mirror add/remove_tag reconstruction).
+            if new_tags:
+                if base:
+                    new_name = base + " " + " ".join(new_tags)
+                else:
+                    new_name = " ".join(new_tags)
+            else:
+                new_name = base
+
+            # Defensive: if reconstruction yielded an identical name (should
+            # not happen given the guards above), skip the API call.
+            if new_name == old_name:
+                return _noop_result()
+
+            request = NodeUpdateRequest(name=new_name)  # type: ignore[call-arg]
+            updated = await self.update_node(node_id, request, max_retries=max_retries)
+
+            # updated.name is raw wire form -> semantic (see add_tag).
+            updated_name = (
+                _semantic_name_for_tag_merge(updated.name)
+                if updated.name is not None
+                else new_name
+            )
+
             return {
                 "success": True,
                 "node_id": node_id,
                 "old_name": old_name,
-                "new_name": old_name,
+                "new_name": updated_name,
                 "old_tag": old_norm,
                 "new_tag": new_norm,
-                "renamed": False,
-                "old_occurrences_removed": 0,
+                "renamed": True,
+                "old_occurrences_removed": old_occurrences,
                 "new_tag_already_present": new_already_present,
-                "no_op": True,
+                "no_op": False,
             }
-
-        # No-op fast paths: nothing to rename, or rename to itself.
-        if old_occurrences == 0:
-            return _noop_result()
-        if old_norm == new_norm:
-            return _noop_result()
-
-        # Rebuild the trailing tag list:
-        #   - Replace the FIRST occurrence of old_norm with new_norm,
-        #     UNLESS new_norm already exists somewhere (then just drop old).
-        #   - Drop every ADDITIONAL occurrence of old_norm (collapse dupes).
-        #   - Never allow new_norm to appear more than once.
-        new_tags: list[str] = []
-        replaced_once = False
-        for t in existing_tags:
-            if t == old_norm:
-                if not replaced_once and not new_already_present and new_norm not in new_tags:
-                    new_tags.append(new_norm)
-                # else: drop this old occurrence entirely.
-                replaced_once = True
-                continue
-            new_tags.append(t)
-
-        # Reconstruct the name (mirror add/remove_tag reconstruction).
-        if new_tags:
-            if base:
-                new_name = base + " " + " ".join(new_tags)
-            else:
-                new_name = " ".join(new_tags)
-        else:
-            new_name = base
-
-        # Defensive: if reconstruction yielded an identical name (should
-        # not happen given the guards above), skip the API call.
-        if new_name == old_name:
-            return _noop_result()
-
-        request = NodeUpdateRequest(name=new_name)  # type: ignore[call-arg]
-        updated = await self.update_node(node_id, request, max_retries=max_retries)
-
-        # updated.name is raw wire form -> semantic (see add_tag).
-        updated_name = (
-            _semantic_name_for_tag_merge(updated.name)
-            if updated.name is not None
-            else new_name
-        )
-
-        return {
-            "success": True,
-            "node_id": node_id,
-            "old_name": old_name,
-            "new_name": updated_name,
-            "old_tag": old_norm,
-            "new_tag": new_norm,
-            "renamed": True,
-            "old_occurrences_removed": old_occurrences,
-            "new_tag_already_present": new_already_present,
-            "no_op": False,
-        }
 
     async def get_node(self, node_id: str, max_retries: int = 10) -> WorkFlowyNode:
         """Retrieve a specific node by ID with exponential backoff retry.

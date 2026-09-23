@@ -801,7 +801,12 @@ def test_registry_describe_examples_and_top_level_description():
     for token in ("promoted|skipped|failed|not_run", "mapped_node_refused", "promote_cycle_refused",
                   "write_outcome_unknown", "copy_incomplete", "disk is truth", "never a new live dispatch"):
         assert token in spec.returns["description"], token
-    assert set(spec.domain_error_codes) == {"duplicate_handles", "invalid_parameter_value", "promote_cycle_refused"}
+    # U01 (spec [ap:XKQQUO] §5/DoD 4): the bounded-wait refusal code is declared
+    # on every affected mutation verb — the ONE vocabulary addition.
+    assert set(spec.domain_error_codes) == {
+        "duplicate_handles", "invalid_parameter_value", "promote_cycle_refused",
+        "mutation_serialization_timeout",
+    }
     index = "\n".join(registry.index_lines())
     assert "point.promote — Batch move-with-provenance" in index
     assert [s.verb for s in registry.operations()][-2:] == ["point.touch", "point.promote"]
