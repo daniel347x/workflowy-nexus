@@ -822,6 +822,54 @@ def test_batch_per_item_timeout_recorded_on_item_and_batch_continues(monkeypatch
 
 
 # ---------------------------------------------------------------------------
+# P4 end-to-end — the typed refusal through the FULL dispatch kernel
+# ---------------------------------------------------------------------------
+
+
+def test_dispatch_timeout_produces_the_typed_envelope_end_to_end(monkeypatch, tmp_path):
+    """P4/A4 end-to-end: a node.edit whose acquisition exceeds the budget
+    fails through the real dispatch kernel with the standard make_error
+    envelope (error.code + extra.retry_after/contended_keys/timeout_seconds +
+    describe_hint), performs ZERO writes, and leaves the registry consistent
+    — refuse, never queue."""
+    client, fake, _ = setup_env(monkeypatch, tmp_path, _incident_nodes())
+    monkeypatch.setattr(ml, "_acquire_timeout_seconds", lambda: 0.05)
+    monkeypatch.setattr(ml, "_governor_interval_seconds", lambda: 1.0)
+
+    async def main():
+        release = asyncio.Event()
+
+        async def squatter():
+            async with mutation_node_locks(NODE):
+                await release.wait()
+
+        th = create_isolated_context_task(squatter())
+        await asyncio.sleep(0.01)
+        try:
+            return await dispatch(
+                server.build_node_registry(), "edit",
+                edit_params(NODE, "alpha", "ALPHA"),
+            )
+        finally:
+            release.set()
+            await th
+
+    result = asyncio.run(main())
+    assert result["success"] is False
+    assert result["operation"] == "node.edit"
+    err = result["error"]
+    assert err["code"] == "mutation_serialization_timeout"
+    assert err["extra"]["retry_after"] == 2.0
+    assert err["extra"]["contended_keys"] == [NODE[:8]]
+    assert err["extra"]["timeout_seconds"] == 0.05
+    assert err["describe_hint"] == {"tool": "node", "verb": "describe", "of": "edit"}
+    assert "budget" in err["message"] or "timed out" in err["message"]
+    # ZERO writes, ZERO reads of the note — refused BEFORE the live read
+    assert fake.posts == [] and fake.gets == []
+    assert ml._LOCKS == {}
+
+
+# ---------------------------------------------------------------------------
 # Test 16 — the WS front inherits the per-item locks
 # ---------------------------------------------------------------------------
 
