@@ -14,8 +14,10 @@
 //     route), DIRECT-children-only, created-date recency (preferred over
 //     modified), ~10 newest-first cap.
 //   • savedTabsExtractPayloadFromMarkdown — payload recovery from the
-//     COMPOSED markdown of a dock-run AP (first ```json fence, inner bytes
-//     verbatim; fence-aware closing rules).
+//     COMPOSED markdown of a dock-run AP (the E3 tolerant grammar: first
+//     ```json fence verbatim, ELSE the first bare JSON value the ONE
+//     existing parseSavedTabsImport accepts — strict, then the ST-007
+//     NBSP→space retry; null when nothing parseable exists).
 //   • ONE-SERIALIZER property — the file route and the dock route carry the
 //     EXACT bytes buildSavedTabsExportJson produces (COMPACT single-line
 //     since R4; fixture round-trip through the canonical note format +
@@ -107,6 +109,7 @@ const body = [
   extractFunction('savedTabsExportFilename'),
   extractFunction('savedTabsStripNameDecoration'),
   extractFunction('savedTabsPickRecentDockRuns'),
+  extractFunction('savedTabsBareJsonCandidates'),
   extractFunction('savedTabsExtractPayloadFromMarkdown'),
   extractFunction('savedTabsClassifyRow'),
   extractFunction('buildSavedTabsExportPayload'),
@@ -125,6 +128,7 @@ const api = new Function(`
     savedTabsExportFilename,
     savedTabsStripNameDecoration,
     savedTabsPickRecentDockRuns,
+    savedTabsBareJsonCandidates,
     savedTabsExtractPayloadFromMarkdown,
     savedTabsClassifyRow,
     buildSavedTabsExportPayload,
@@ -278,6 +282,7 @@ check('const: localStorage key', api.SAVED_TABS_LAST_DOCK_KEY === 'glimpse_saved
 
 // ---------------------------------------------------------------------------
 // 5 · savedTabsExtractPayloadFromMarkdown — the ```json fence recovery
+//    (the E3 bare rescue lives in 5b; fence-first order is pinned here)
 // ---------------------------------------------------------------------------
 {
   const extract = api.savedTabsExtractPayloadFromMarkdown;
@@ -293,7 +298,8 @@ check('const: localStorage key', api.SAVED_TABS_LAST_DOCK_KEY === 'glimpse_saved
   check('extract: shorter closing run does NOT close (unterminated → null)',
     extract('````json\nA\n```') === null);
   check('extract: no fence → null', extract('# title\n\nplain note text\n') === null);
-  check('extract: unterminated fence → null', extract('```json\n[1,2,3]') === null);
+  check('extract: unterminated fence → the E3 bare rescue recovers the bare array inside',
+    extract('```json\n[1,2,3]') === '[1,2,3]');
   check('extract: empty / non-string → null',
     extract('') === null && extract(null) === null && extract(undefined) === null && extract(42) === null);
   check('extract: FIRST json block wins',
@@ -308,6 +314,90 @@ check('const: localStorage key', api.SAVED_TABS_LAST_DOCK_KEY === 'glimpse_saved
     extract('```json  \nx\n```') === 'x');
   check('extract: payload with blank lines and quotes survives byte-exact',
     extract('```json\n{\n\n  "a": "b\\nc"\n}\n```') === '{\n\n  "a": "b\\nc"\n}');
+}
+
+// ---------------------------------------------------------------------------
+// 5b · E3 — the dock reader accepts the BARE JSON too ([ap:DW0GV8] §3):
+// fenced block if present, ELSE the note's bare payload routed through the
+// ONE existing parseSavedTabsImport (strict, then the ST-007 NBSP retry);
+// nothing parseable → null (the caller's loud message fires unchanged).
+// ---------------------------------------------------------------------------
+{
+  const extract = api.savedTabsExtractPayloadFromMarkdown;
+
+  // Dan's click-through case: a hand-made run whose note is the bare
+  // one-line COMPACT array, no fence at all.
+  const compact = api.buildSavedTabsExportJson(
+    [collectedRow('ep-1', 'A', 'WFY - A', 'https://workflowy.com/#/a', FIXTURE_GRP_DASHED)],
+    ['ep-1']);
+  const bareComposed = '# Saved Tabs Export — 2026-09-23 10:15 — 1 tab\n\n' + compact + '\n';
+  check('E3: bare one-line array (NO fence — Dan\'s hand-made run) → the payload bytes verbatim',
+    extract(bareComposed) === compact);
+  check('E3: the rescued bare array re-parses to a valid entry',
+    api.parseSavedTabsImport(extract(bareComposed)).entries[0].valid === true);
+
+  // A bare PRETTY multi-line array (plain-space indents) survives verbatim.
+  const prettyBare = '[\n  {\n    "alias": "P",\n    "spec": {"kind": "raw_root", "root_uuid": "p"}\n  }\n]';
+  check('E3: bare PRETTY multi-line array (plain spaces) → verbatim + valid',
+    extract('# Run\n\n' + prettyBare + '\n') === prettyBare
+      && api.parseSavedTabsImport(prettyBare).entries[0].valid === true);
+
+  // The single-entry {spec} wrapper form (the paste import's grammar).
+  const single = '{"alias":"Solo","title":"WFY - Solo","url":"https://workflowy.com/","spec":{"kind":"raw_root","root_uuid":"f9882ac6-9883-4295-a304-391db426172a"}}';
+  check('E3: bare single-entry {spec} wrapper → verbatim + parses to 1 valid entry',
+    extract('# Run\n\n' + single + '\n') === single
+      && api.parseSavedTabsImport(single).entries.length === 1
+      && api.parseSavedTabsImport(single).entries[0].alias === 'Solo');
+
+  // A bare render_spec blob (the ⚡ focus button's single-tab shape).
+  const blob = '{"kind":"raw_root","root_uuid":"f9882ac6-9883-4295-a304-391db426172a"}';
+  check('E3: bare render_spec blob → wrapped as one anonymous entry',
+    extract('# Run\n\n' + blob + '\n') === blob
+      && api.parseSavedTabsImport(blob).entries[0].spec.kind === 'raw_root');
+
+  // ST-007: a pretty payload whose leading indents the Workflowy note
+  // editor mangled to U+00A0 — strict parse fails, the ONE NBSP→space
+  // retry fires, and the REPAIRED text is what comes back (so the listing
+  // path's own parse succeeds byte-cleanly).
+  const NB = '\u00A0';
+  const prettyNbsp = '[\n' + NB + NB + '{\n' + NB + NB + NB + NB
+    + '"alias": "N",\n' + NB + NB + NB + NB
+    + '"spec": {"kind": "raw_root", "root_uuid": "abc"}\n' + NB + NB + '}\n]';
+  const nbspExtracted = extract('# Run\n\n' + prettyNbsp + '\n');
+  check('E3: NBSP-mangled bare payload → the REPAIRED text (ST-007 retry)',
+    nbspExtracted === prettyNbsp.replace(/\u00A0/g, ' '));
+  check('E3: the repaired text re-parses to a valid entry',
+    nbspExtracted !== null && api.parseSavedTabsImport(nbspExtracted).entries[0].valid === true);
+
+  // Grammar order: a fenced block WINS over a bare array elsewhere in the
+  // note (the fence scan runs first and is never parse-gated).
+  check('E3: fenced block WINS over a bare array elsewhere (grammar order)',
+    extract('# t\n\n[{"alias":"bare","spec":{"kind":"raw_root","root_uuid":"x"}}]\n\n```json\nfenced-bytes\n```')
+      === 'fenced-bytes');
+
+  // Candidate order: the FIRST parseable bare value wins — prose brackets
+  // ([ap:…]-style) are tried, rejected by the parser, and skipped.
+  check('E3: first PARSEABLE bare candidate wins (prose brackets skipped)',
+    extract('# t\n\nsee [ap:X] then [{"alias":"ok","spec":{"kind":"raw_root","root_uuid":"r"}}]\n')
+      === '[{"alias":"ok","spec":{"kind":"raw_root","root_uuid":"r"}}]');
+
+  // The scan is string-aware: brackets inside JSON strings never unbalance.
+  check('E3: brackets inside JSON strings do not break the scan',
+    extract('# t\n\n[{"alias":"a [b] {c}","spec":{"kind":"raw_root","root_uuid":"r"}}]\n')
+      === '[{"alias":"a [b] {c}","spec":{"kind":"raw_root","root_uuid":"r"}}]');
+
+  // Nothing parseable → null → the caller's loud message (unchanged).
+  check('E3: prose with only [ap:…] brackets → null (unparseable → loud)',
+    extract('# title\n\nsee [ap:R5CQID] and [ap:DW0GV8] for the ruling\n') === null);
+  check('E3: NBSP garbage that stays unparseable → null',
+    extract('# t\n\n[' + NB + 'not json' + NB + ']\n') === null);
+  check('E3: a candidate past the 24-candidate bound is never tried → null',
+    extract('# t\n\n' + '[x]'.repeat(25) + ' [{"alias":"q","spec":{"kind":"raw_root","root_uuid":"r"}}]\n') === null);
+
+  // The adapter helper itself: document order, balanced, top-level only.
+  check('E3: savedTabsBareJsonCandidates — document order, skips unbalanced openers',
+    JSON.stringify(api.savedTabsBareJsonCandidates('a [1,{ "x": "]" }] b { "k": [2] } c [unbalanced'))
+      === JSON.stringify(['[1,{ "x": "]" }]', '{ "k": [2] }']));
 }
 
 // ---------------------------------------------------------------------------
@@ -582,6 +672,16 @@ function blockBetween(startMarker, endMarker, label) {
       && !fetchRun.includes('applySliceGroupIntoDock') && !fetchRun.includes('displaySliceInDock'));
   check('lock: run payload extraction via savedTabsExtractPayloadFromMarkdown',
     fetchRun.includes('savedTabsExtractPayloadFromMarkdown(res.markdown)'));
+  // E3 ([ap:DW0GV8] §3): the dock route's tolerant grammar rides the ONE
+  // existing parser — a second/parallel grammar is the named anti-pattern.
+  check('lock: the dock extractor routes through parseSavedTabsImport (NO second/parallel parser)',
+    extractFunction('savedTabsExtractPayloadFromMarkdown').includes('parseSavedTabsImport('));
+  check('lock: exactly one savedTabsBareJsonCandidates definition (the ONE bare-scan adapter)',
+    (src.match(/\n {2}function savedTabsBareJsonCandidates\(/g) || []).length === 1);
+  check('lock: the dock-route loud message survives and names BOTH accepted forms',
+    fetchRun.includes('no parseable saved-tabs payload')
+      && fetchRun.includes('or the bare JSON array')
+      && fetchRun.includes('nothing was applied.'));
   check('lock: dialog dock route hands the payload to the frozen listing path',
     dialog.includes('requestSavedTabsRecentDockRuns()') && dialog.includes('ta.value = got.text;'));
 

@@ -12166,12 +12166,51 @@
     return matches.slice(0, max);
   }
 
+  // E3 adapter for the dock route's BARE-payload rescue ([ap:DW0GV8] §3):
+  // the candidate top-level bare JSON values ([...] or {...}) inside a
+  // dock-run AP's COMPOSED markdown, in document order — the client port of
+  // the E1 estate parser's bare-value scan (glimpse_estate_payload
+  // ._scan_bare_json_values), bounded at the same 24 candidates.
+  // String-aware balanced scan: a bracket inside a JSON string never moves
+  // the depth; an opener whose value never balances is skipped (the scan
+  // resumes one char later). PURE — it only LOCATES candidate bytes; the
+  // GRAMMAR they must satisfy lives in the ONE tolerant parser
+  // (parseSavedTabsImport), never here.
+  function savedTabsBareJsonCandidates(text) {
+    const out = [];
+    const n = text.length;
+    for (let i = 0; i < n && out.length < 24; i++) {
+      const open = text[i];
+      if (open !== '[' && open !== '{') continue;
+      const close = (open === '[') ? ']' : '}';
+      let depth = 0;
+      let inStr = false;
+      let esc = false;
+      for (let j = i; j < n; j++) {
+        const ch = text[j];
+        if (inStr) {
+          if (esc) esc = false;
+          else if (ch === '\\') esc = true;
+          else if (ch === '"') inStr = false;
+          continue;
+        }
+        if (ch === '"') { inStr = true; continue; }
+        if (ch === open) depth++;
+        else if (ch === close) {
+          depth--;
+          if (depth === 0) { out.push(text.slice(i, j + 1)); i = j; break; }
+        }
+      }
+    }
+    return out;
+  }
+
   // @beacon[
   //   id=saved-tabs@extract-payload-from-markdown,
   //   role=function savedTabsExtractPayloadFromMarkdown(markdown),
   //   slice_labels=nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
-  //   comment=Extract the canonical saved-tabs payload from a dock-run AP's COMPOSED markdown (the raw_root render the cache path returns): the FIRST ```json fenced block, inner bytes verbatim (fence-aware CommonMark-ish scan mirroring the server's hazard-fencer: closing fence = same char, length >= opening). null when no well-formed block exists — the caller surfaces an actionable message and applies NOTHING. The composer passes existing fences through verbatim (hazard-fencing is fence-aware; heading-rewrite only touches #-lines outside fences), so the payload bytes survive the round trip.,
+  //   comment=Extract the canonical saved-tabs payload from a dock-run AP's COMPOSED markdown (the raw_root render the cache path returns) — the TOLERANT grammar (E3, [ap:DW0GV8] §3 — the SAME grammar the paste import and the E1 estate parser glimpse_estate_payload use): (1) the FIRST ```json fenced block, inner bytes verbatim (fence-aware CommonMark-ish scan mirroring the server's hazard-fencer: closing fence = same char, length >= opening; the composer passes existing fences through verbatim — hazard-fencing is fence-aware, heading-rewrite only touches #-lines outside fences — so the payload bytes survive the round trip); (2) ELSE the note's text as a BARE payload — the first balanced bare JSON value (savedTabsBareJsonCandidates) that the ONE existing tolerant parser (parseSavedTabsImport) ACCEPTS, strict parse first then ONE U+00A0→space retry (the Workflowy note-editor paste mangling, Ledger ST-007), returned in the form that parses so the listing path re-parses byte-cleanly; (3) null when NOTHING parseable exists — the caller surfaces an actionable message and applies NOTHING.,
   // ]
   function savedTabsExtractPayloadFromMarkdown(markdown) {
     if (typeof markdown !== 'string' || !markdown) return null;
@@ -12191,7 +12230,31 @@
         }
         inner.push(lines[j]);
       }
-      return null;  // unterminated fence — not a well-formed payload block
+      // Unterminated fence — not a well-formed payload block. E3: fall
+      // THROUGH to the bare rescue below instead of giving up here.
+    }
+    // (2) BARE rescue (E3) — no well-formed fenced block exists, so the
+    // note's own text is tried as the payload: each balanced bare JSON
+    // candidate rides the EXISTING tolerant parser (parseSavedTabsImport —
+    // the ONE grammar, no second parser), strict first, then ONE
+    // U+00A0→space retry (ST-007). The first candidate it ACCEPTS wins and
+    // is returned in the form that parses (verbatim when strict succeeds,
+    // the repaired text when the retry fired) so the listing path's own
+    // parseSavedTabsImport re-parses byte-cleanly.
+    const candidates = savedTabsBareJsonCandidates(markdown);
+    for (let k = 0; k < candidates.length; k++) {
+      const candidate = candidates[k];
+      try {
+        parseSavedTabsImport(candidate);
+        return candidate;
+      } catch (e) { /* not a saved-tabs payload — try the ST-007 repair */ }
+      if (candidate.indexOf('\u00A0') !== -1) {
+        const repaired = candidate.replace(/\u00A0/g, ' ');
+        try {
+          parseSavedTabsImport(repaired);
+          return repaired;
+        } catch (e) { /* still not a payload — move to the next candidate */ }
+      }
     }
     return null;
   }
@@ -12243,8 +12306,9 @@
   }
 
   // Fetch ONE dock run's payload bytes: a raw_root cache render of the AP
-  // (full document — the note carries the ```json payload block), then
-  // savedTabsExtractPayloadFromMarkdown. Read-only; nothing painted.
+  // (full document — the note carries the payload as a ```json block or a
+  // bare JSON array), then savedTabsExtractPayloadFromMarkdown (the E3
+  // tolerant grammar). Read-only; nothing painted.
   async function requestSavedTabsDockRunPayload(runUuid) {
     let res = null;
     try {
@@ -12269,8 +12333,9 @@
     if (text == null) {
       return {
         ok: false,
-        error: 'that Anchor Point carries no ```json saved-tabs payload block '
-          + '(expected the canonical dock-run format) \u2014 nothing was applied.',
+        error: 'that Anchor Point carries no parseable saved-tabs payload '
+          + '(expected the canonical dock-run format \u2014 a ```json block '
+          + 'or the bare JSON array) \u2014 nothing was applied.',
       };
     }
     return { ok: true, text: text };
