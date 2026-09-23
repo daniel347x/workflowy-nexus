@@ -9117,7 +9117,7 @@ async def connect_to_broker():
 # @beacon[
 #   id=auto-beacon@lifespan-30n8,
 #   role=⚡ lifespan(_app: FastMCP),
-#   slice_labels=f9-f12-handlers,ra-carto-jobs,ra-websocket,core-v1-keep,
+#   slice_labels=f9-f12-handlers,ra-carto-jobs,ra-websocket,core-v1-keep,ra-workflowy-cache,
 #   kind=ast,
 # ]
 async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
