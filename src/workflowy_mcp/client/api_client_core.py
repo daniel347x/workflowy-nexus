@@ -2428,6 +2428,7 @@ class WorkFlowyClientCore:
         from ..coherence.refresh_authority import run_full_refresh
         from .api_client_etch import fetch_nodes_export_uncached
 
+        _refresh_started = datetime.now()
         paths = self._coherence_paths()
         outcome = await run_full_refresh(
             paths=paths,
@@ -2456,7 +2457,23 @@ class WorkFlowyClientCore:
         except Exception as exc:  # pragma: no cover - defensive logging only
             self._log_debug(f"_gc_nodes_export_snapshots failed: {exc}")
 
-        return outcome.to_result_dict()
+        result = outcome.to_result_dict()
+        # Console visibility for a completed refresh (Dan, Manager-Session-036): the
+        # warm-start path logs 'Loaded ... from manifest base ... (epoch N)', but a
+        # refresh adopts its new epoch in memory and used to log nothing, so the
+        # daemon window never showed that a refresh landed. Same channel, same shape.
+        try:
+            elapsed = (datetime.now() - _refresh_started).total_seconds()
+            self._log_debug(
+                f"Refreshed /nodes-export cache ({refresh_kind}): adopted epoch "
+                f"{outcome.epoch_number} (adopted seq {outcome.adopted_sequence}), "
+                f"{result.get('node_count')} nodes, base {result.get('base_snapshot_path')}"
+                f"{' [joined an in-flight refresh]' if result.get('deduplicated') else ''}"
+                f" in {elapsed:.1f}s"
+            )
+        except Exception:  # noqa: BLE001 - logging must never fail a refresh
+            pass
+        return result
 
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientCore.save_nodes_export_cache-vwv9,
