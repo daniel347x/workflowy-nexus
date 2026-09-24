@@ -53,3 +53,15 @@ def test_decisions():
     assert "node1" in result.error_message and "group1" in result.error_message
     assert decide_node_role(is_anchor=True, note_parses_as_estate=True, inside_note=False).role == "dock"
     assert decide_node_role(is_anchor=False, note_parses_as_estate=True, inside_note=True).error_code == "simple_form_nesting_refused"
+
+
+def test_descend_alias_and_unchanged_defaults():
+    from workflowy_mcp.cache_render_spec import RenderProjectionSpec as Spec
+    from workflowy_mcp.lens_spec import parse_lens_spec
+    assert Spec.normalize_from_glimpse_args(descend_policy="stop_at_child_docks").descend_policy == "stop_at_child_anchors"
+    assert Spec.from_render_spec_blob({"descend_policy": "stop_at_child_docks"}).descend_policy == "stop_at_child_anchors"
+    assert Spec.from_render_spec_blob({}).descend_policy == "all"
+    assert Spec.normalize_from_glimpse_args().descend_policy == "all"
+    assert parse_lens_spec({"kind": "subtree", "root_handle": "c5e51af5"}).descend == "all"
+    assert parse_lens_spec({"kind": "subtree", "root_handle": "c5e51af5", "descend": "stop_at_child_anchors"}).descend == "stop_at_child_docks"
+    assert normalize_simple_form({"dock": "c5e51af5"}, surface="slice_group").lens["descend"] == "stop_at_child_anchors"

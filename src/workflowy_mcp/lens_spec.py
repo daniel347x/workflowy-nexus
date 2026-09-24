@@ -97,7 +97,7 @@ def _reject_unknown_keys(
 #   role=ƒ parse_lens_spec(raw),
 #   slice_labels=nexus--mcp-api,nexus--architecture,
 #   kind=ast,
-#   comment=The one pure closed-key parser for the recursive LensSpec grammar. Accepts a mapping or JSON string, constructs frozen typed nodes, enforces depth and atomic-input guardrails, and reports every failure against the exact nested recipe path.
+#   comment=The one pure closed-key LensSpec parser. Accepts either Dock-stop spelling at subtree ingress, storing the historical stop_at_child_docks engine token; no default change. Frozen nodes, depth/atom budgets and exact-path failures remain unchanged.
 # ]
 def parse_lens_spec(raw: Mapping[str, Any] | str) -> LensNode:
     """Parse and validate a recursive LensSpec mapping or JSON string."""
@@ -221,6 +221,8 @@ def parse_lens_spec(raw: Mapping[str, Any] | str) -> LensNode:
             value.get("root_handle"), "root_handle", path
         )
         descend = value.get("descend", "all")
+        if descend == "stop_at_child_anchors":
+            descend = "stop_at_child_docks"
         if descend not in DESCEND_POLICIES:
             raise _error(
                 "invalid_descend_policy",

@@ -34865,10 +34865,11 @@ def _render_selection_properties() -> dict[str, Any]:
         },
         "descend_policy": {
             "type": "string",
-            "enum": ["all", "stop_at_child_anchors"],
+            "enum": ["all", "stop_at_child_anchors", "stop_at_child_docks"],
             "description": (
                 "Low-level wire vocabulary: stop_at_child_anchors means stop at "
-                "child Anchor Docks."
+                "child Anchor Docks; stop_at_child_docks is an accepted alias. "
+                "The canonical wire spelling is stop_at_child_anchors; omitted still means all."
             ),
         },
     }
@@ -34916,7 +34917,9 @@ def build_glimpse_registry() -> OperationRegistry:
                 "match_scope",
                 "name" if params.get("group_handle") else "name_and_note",
             ),
-            descend_policy=params.get("descend_policy", "all"),
+            descend_policy=RenderProjectionSpec.normalize_from_glimpse_args(
+                descend_policy=params.get("descend_policy", "all")
+            ).descend_policy,
             render_spec=params.get("render_spec"),
             allow_anchor_dock=params.get("allow_anchor_dock", False),
             ancestor_notes=bool(params.get("ancestor_notes", False)),
@@ -35098,7 +35101,7 @@ def build_glimpse_registry() -> OperationRegistry:
                     "INPUT: handle takes a Dock/estate AP-ID or UUID/prefix, a plain name Recruiting, a quoted JSON name \"Recruiting\", {group:'Recruiting'}, {dock:'[ap:DOCK01]'}, {dock:'[ap:DOCK01]',descend:true}, {tags:['x','y'],root:'[ap:ROOT01]'}, {symbols:['fn_a'],root:'[ap:MAP001]'}, or formal JSON (arrays must be JSON strings on handle). The same entries work in a note, singly or in an array, fenced or bare. Aliases are optional: new Dock/tag/symbol entries default to their handle or comma-joined list; existing Saved-Tabs alias/title/url remain untouched. "
                     "RESOLUTION: bare handles resolve against BOTH nodes and slice groups; ambiguity within either or across both refuses with candidates, never a guess. A resolved node is checked for Dock tags first: a Dock renders without reading its description; otherwise its LIVE note must parse as an estate. Inside a note, a bare node handle may only name a Dock: estates do not nest. An explicit {dock} must actually name a Dock, never a plain-subtree fallback. "
                     "HOW VS WHAT: view flags are saved per entry; a flag on the call overrides EVERY entry because the call never looks inside the estate to choose which view to override. Descend is saved in the view and never overridden by the call. Dock descend is a JSON boolean inline, default false/stop_at_child_anchors; true means all. It is the one-entry equivalent of a traversal choice; no call-level descend parameter exists. Descend on any other simple form is a teaching error. "
-                    "FORMAL JSON: [{alias?,title?,url?,spec:{...}}, ...], a single {spec:{...}} wrapper or one bare render_spec blob. The spec fields are kind, root_uuid, group_id, group_name, lightning, focus, match_scope, descend_policy, sort_by, sort_direction, since, headings_only, ancestor_notes, as_markdown, content_format, tree_mode. Rich lenses use {spec:{lightning:{mode:'render_lens',lens:LensSpec}}}; see slice_group.render describe for the separate recursive LensSpec grammar. No new wire kind; formal raw scopes still default to all. "
+                    "FORMAL JSON: [{alias?,title?,url?,spec:{...}}, ...], a single {spec:{...}} wrapper or one bare render_spec blob. The spec fields are kind, root_uuid, group_id, group_name, lightning, focus, match_scope, descend_policy, sort_by, sort_direction, since, headings_only, ancestor_notes, as_markdown, content_format, tree_mode. Rich lenses use {spec:{lightning:{mode:'render_lens',lens:LensSpec}}}; see slice_group.render describe for the separate recursive LensSpec grammar. Both parsers accept stop_at_child_anchors (canonical wire spelling) and stop_at_child_docks (historical lens spelling); formal raw scopes still default to all. No new wire kind. "
                     "OUTPUT mode (the only implemented mode) reads an estate Anchor Point's note LIVE through the one node-read core (direct views skip the note read), extracts the payload from fenced ```json or bare JSON, and renders EVERY entry through the EXISTING server render funnel. An entry may also be a NAMED SLICE GROUP, normalized to a slice spec at its stored root with saved sort/policy, via the same resolution glimpse(group_handle=…) uses. No new render kind, composer path or wire change. "
                     "Saved focus is HONORED: {mode:'row'} renders that row's option-Y view and {mode:'rows'} the minimal covering-subtree selection, exactly as the modal readback does; a saved focus that cannot be resolved fails that entry LOUDLY (focus_intent_lost / slice_row_stale), never a silent whole-scope fallback. A raw_root entry at an Anchor Dock passes through with NO teaching error (every entry is treated as allow_anchor_dock=true). "
                     "Per-call view overrides (as_markdown / headings_only / sort_by / sort_direction / recent) are TRI-STATE — unset inherits each entry's own saved view — and apply to every entry via the one normalized override path (with_view_overrides + the loud focus guards; sort_direction counts only alongside sort_by). "
@@ -35191,7 +35194,9 @@ def build_lightning_rod_registry() -> OperationRegistry:
             "mode": mode,
             "root_uuid": params.get("root_handle"),
             "match_scope": params.get("match_scope", _default_match_scope),
-            "descend_policy": params.get("descend_policy", "all"),
+            "descend_policy": RenderProjectionSpec.normalize_from_glimpse_args(
+                descend_policy=params.get("descend_policy", "all")
+            ).descend_policy,
             "push_to_modal": params.get("push_to_modal", False),
             "target_tab": params.get("target_tab"),
         }

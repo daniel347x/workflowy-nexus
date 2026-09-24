@@ -872,6 +872,10 @@ class RenderProjectionSpec:
             ms = "name_and_note"
 
         dp = str(descend_policy or "all").strip().lower()
+        # Public spelling alias only; absent/unknown values keep the old
+        # default, and the normalized wire vocabulary stays unchanged.
+        if dp == "stop_at_child_docks":
+            dp = "stop_at_child_anchors"
         if dp not in DESCEND_POLICIES:
             dp = "all"
 

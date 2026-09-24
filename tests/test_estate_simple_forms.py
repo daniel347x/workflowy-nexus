@@ -257,3 +257,23 @@ def test_describe_is_the_documentation():
         assert field in estate_doc
     assert "stop_at_child_anchors" in estate_doc
     assert tuple(glimpse.resolve("estate").params_schema["properties"]["handle"]["type"]) == ("string", "object")
+
+
+@pytest.mark.parametrize("spelling", ["stop_at_child_docks", "stop_at_child_anchors"])
+def test_descend_alias_in_real_blob_and_lens(env, spelling):
+    result = asyncio.run(srv._glimpse_run_impl(render_spec={"root_uuid": DOCK, "descend_policy": spelling}))
+    assert isinstance(result, str) and "Outer A" in result and "inner body" not in result
+    result = asyncio.run(dispatch_operation(srv.build_slice_group_registry(), "render", {"lens": {"kind": "subtree", "root_handle": DOCK, "descend": spelling}}))
+    assert result["success"] and "inner body" not in result["preview_markdown"]
+
+
+def test_public_render_parameter_alias_reaches_normalizer(env, monkeypatch):
+    calls = []
+    async def run(**kw):
+        calls.append(kw)
+        return "rendered"
+    monkeypatch.setattr(srv, "_glimpse_run_impl", run)
+    monkeypatch.setattr(srv, "_lightning_rod_legacy_impl", run)
+    assert asyncio.run(dispatch_operation(srv.build_glimpse_registry(), "run", {"root_handle": DOCK, "descend_policy": "stop_at_child_docks"})) == "rendered"
+    assert asyncio.run(dispatch_operation(srv.build_lightning_rod_registry(), "gather", {"root_handle": DOCK, "descend_policy": "stop_at_child_docks"})) == "rendered"
+    assert [kw["descend_policy"] for kw in calls] == ["stop_at_child_anchors"] * 2

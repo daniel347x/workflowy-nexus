@@ -133,8 +133,9 @@ def normalize_simple_form(raw: Any, *, surface: str) -> SimpleFormResult:
         root = text = value.strip()
         policy = "all" if data.get("descend", False) else "stop_at_child_anchors"
         spec = {"root_uuid": root, "descend_policy": policy}
-        # The engine token is historical; U5 adds its public alias.
-        lens = {"kind": "subtree", "root_handle": root, "descend": "all" if policy == "all" else "stop_at_child_docks"}
+        # The public token is canonical; parse_lens_spec owns conversion to
+        # the historical engine token. No engine comparison changes.
+        lens = {"kind": "subtree", "root_handle": root, "descend": policy}
     else:
         if not isinstance(value, list) or not value or not all(isinstance(v, str) and v.strip() for v in value):
             return invalid(f"{form} must be a non-empty list of strings")
