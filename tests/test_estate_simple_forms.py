@@ -240,3 +240,20 @@ def test_dock_form_never_uses_raw_dump_guard(env, monkeypatch):
 def test_direct_array_and_view_override(env):
     result = estate(json.dumps([{"dock": DOCK}, {"dock": DOCK, "descend": True}]), headings_only=True)
     assert "2 rendered" in result and "Inner C" in result and "outer body" not in result
+
+
+def test_describe_is_the_documentation():
+    glimpse = srv.build_glimpse_registry()
+    lenses = srv.build_slice_group_registry()
+    estate_doc = json.dumps(glimpse.describe_full("estate")).lower()
+    run_doc = json.dumps(glimpse.describe_full("run")).lower()
+    lens_doc = json.dumps(lenses.describe_full("render")).lower()
+    assert "estates do not nest" in estate_doc and "never overridden by the call" in estate_doc
+    assert "a render specification is exactly one entry of an estate" in run_doc
+    assert "a lens is more general than a slice group" in lens_doc
+    for doc in (estate_doc, run_doc, lens_doc):
+        assert "slice groups (and also lenses)" in doc and "decoupl" not in doc
+    for field in ("kind", "root_uuid", "group_id", "group_name", "lightning", "focus", "match_scope", "descend_policy", "sort_by", "sort_direction", "since", "headings_only", "ancestor_notes", "as_markdown", "content_format", "tree_mode"):
+        assert field in estate_doc
+    assert "stop_at_child_anchors" in estate_doc
+    assert tuple(glimpse.resolve("estate").params_schema["properties"]["handle"]["type"]) == ("string", "object")

@@ -22831,7 +22831,7 @@ async def _glimpse_estate_render_entry(
 #   id=saved-tabs@estate-verb,
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--glimpse-extension,nexus--md-preview,
 #   kind=ast,
-#   comment=THE estate verb orchestrator (glimpse verb='estate', Saved Tabs unit E1, ap:ARDOF6 §E1): reads the Anchor Point's note LIVE through the ONE node-read core (_node_read_impl as_raw_node=False — the _node_search_impl precedent, governor path, never a private read), parses the saved-tabs payload with the PURE estate parser (the widget's tolerant grammar + named-group entries), and funnels EVERY entry through the EXISTING render pipeline (_glimpse_estate_render_entry → _glimpse_dispatch_spec) — no new render kind, no new composer path, no wire change; Dock-rooted raw_root entries pass with no teaching error (the spec-dispatch path never runs the in-band guard). OUTPUT contract: one document per entry in payload order, each with its alias/title heading + a one-line render_scope echo — ONE assembled Markdown string when every rendered entry is Markdown, else a structured per-entry dict; output_file (existing directory / {index}{alias}{title} pattern / plain path) writes per-entry .md files or the assembled document with a COMPACT ACK (estate never creates directories; disk writes are Markdown-only). Per-entry loud failures; a zero-render run is the only top-level failure. Per-call view overrides are tri-state (unset = inherit each entry's saved view) and ride the ONE with_view_overrides seam; sort_direction counts only alongside sort_by (the run-path rule). entries = alias/1-based-index subset filter, loud on any miss. mode='tabs' is RESERVED — a teaching error pointing at Tier 3 (ap:DNMYMZ); mode has exactly one implemented value, 'output' (default).
+#   comment=Estate OUTPUT origin: simple forms/full JSON directly or a Dock/estate handle, interpreted by the pure grammar and injected-snapshot resolver. Dock first (no note read), else ONE live _node_read_impl; entries never nest. Lowered entries use the same TWO-branch _glimpse_estate_render_entry and _glimpse_dispatch_spec. Existing alias/title headings, scope echoes, per-entry isolation, view overrides, output_file and reserved tabs semantics remain; no renderer, wire, cache writer or transport fork.
 # ]
 async def _glimpse_estate_impl(
     *,
@@ -22846,7 +22846,7 @@ async def _glimpse_estate_impl(
     since: str | None = None,
     target_tab: str | None = None,
 ) -> Any:
-    """Render an ESTATE — the saved-tabs payload held in an AP's note.
+    """Render an estate note, Dock handle, simple form or direct full JSON.
 
     ``glimpse(verb='estate')``. OUTPUT mode only; ``mode='tabs'`` is the
     reserved Tier-3 drive ([ap:DNMYMZ]) and is refused with a teaching error.
@@ -33343,7 +33343,7 @@ _SLICE_GROUP_HANDLE_GRAMMAR = (
 #   role=ƒ build_slice_group_registry(),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--config,
 #   kind=ast,
-#   comment=Assembly point for the S07 public Slice Group family. Re-fronts persisted CRUD including config-only delete, exposes render/sift and merge.render over the opaque render_lens projector, and adds verified merge.persist plus group-aware purge preview/apply; the registry remains the sole schema/effects/error/describe authority. render/merge.render expose match_scope (default name-only; the default for atoms that omit their own), while sift keeps match_scope as the QUERY-field scope (default name_and_note) with its tag atoms defaulting name-only.
+#   comment=Slice Group registry and existing render-recipe origin. Render/sift/merge.render lower simple forms through ONE pure grammar and snapshot interpretation before the unchanged render_lens pipeline; formal lens requests and merge.persist retain their grammar. Schemas/describe/errors remain registry-owned; recipe match_scope defaults name, sift query defaults name_and_note.
 # ]
 def build_slice_group_registry() -> OperationRegistry:
     """Build the S07 ``slice_group`` registry, including merge and purge."""
@@ -33803,12 +33803,19 @@ def build_slice_group_registry() -> OperationRegistry:
                 "them. Simple forms on lens: group name/{group} → group atom; "
                 "{tags,root} → tags atom; {dock[,descend]} or bare Dock handle → "
                 "subtree atom (default stop). Symbols use lightning_rod.render_symbols; "
-                "estate Anchor Points use glimpse estate."
+                "estate Anchor Points use glimpse estate. A lens is more general than a slice group: "
+                "it can also include Anchor Docks and plain subtrees, combined by set operations. "
+                "Render slice groups (and also lenses) here."
             ),
             side_effects=("render","modal_push","artifact_write"), async_mode="never",
             params_schema={"type":"object","properties":render_properties,"required":["lens"],"additionalProperties":False},
-            returns={"description":"Structured GLIMPSE-family render payload with canonical lens and render_scope echo."},
-            examples=({"call":{"verb":"render","params":{"lens":{"kind":"group","group_handle":"Architecture"}}}},),
+            returns={"description":"Structured GLIMPSE-family render payload with canonical lens and render_scope echo. Simple forms: Recruiting or {group:'Recruiting'} → group atom; {tags:['x'],root:'UUID'} → tags atom (name-only, full slice postfix policy); {dock:'UUID'} or a bare Dock handle → subtree atom stopping at child Docks; {dock:'UUID',descend:true} traverses them. A symbol list is not a lens atom: use lightning_rod.render_symbols. An estate AP is multiple views: use glimpse estate. Formal LensSpec remains {kind:'group',group_handle,root_handle?,match_scope?}, {kind:'tags',root_handle,tags,match_scope?}, {kind:'subtree',root_handle,descend?}, or {kind:'merge',operation:'union'|'intersection'|'difference',inputs:[LensSpec,...]}. Simple forms are top-level alternatives, not new recursive atom kinds. Descend is semantic, not a view override; formal subtrees still default all."},
+            examples=(
+                {"call":{"verb":"render","params":{"lens":{"kind":"group","group_handle":"Architecture"}}}},
+                {"call":{"verb":"render","params":{"lens":"Recruiting"}}},
+                {"call":{"verb":"render","params":{"lens":{"dock":"[ap:DOCK01]"}}}},
+                {"call":{"verb":"render","params":{"lens":{"tags":["x"],"root":"[ap:ROOT01]"}}}},
+            ),
             related=("slice_group.sift","glimpse.run"), handler=_render,
             param_aliases={"since":"recent","tail":"recent"},
             domain_error_codes=lens_domain_codes + SIMPLE_FORM_ERROR_CODES,
@@ -34742,7 +34749,7 @@ def build_beacon_registry() -> OperationRegistry:
 #   role=_render_family_result_or_error(registry, verb, result),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--glimpse-extension,
 #   kind=ast,
-#   comment=Shared S09 compatibility boundary for the two render families. Successful raw strings/dicts pass through byte-identically; mature legacy success:false payloads become one declared family error while the complete original payload is preserved losslessly under error.extra.legacy_result.
+#   comment=Shared render-family error boundary. Successes pass through byte-identically; success:false retains the whole payload under error.extra.legacy_result and honors a string code only when that operation declares it, otherwise the historical family failure code. No changed execution/admission path.
 # ]
 def _render_family_result_or_error(
     registry: OperationRegistry, verb: str, result: Any
@@ -34872,7 +34879,7 @@ def _render_selection_properties() -> dict[str, Any]:
 #   role=build_glimpse_registry(),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--glimpse-extension,nexus--md-preview,
 #   kind=ast,
-#   comment=Assembly point for the progressive-disclosure GLIMPSE family. The run handler translates role-named public fields to the unchanged legacy render authority; the zero-argument default belongs only to glimpse_family_tool. match_scope default is name-only (trailing tag region) for a slice-group scope and the harmless name_and_note no-op for live-DOM / bare raw-dump scopes the match_scope guard rejects an explicit 'name' on. Second operation (Saved Tabs E1): estate — renders the saved-tabs payload held in an Anchor Point's note entry-by-entry through the same funnel (_glimpse_estate_impl); mode='tabs' reserved (Tier 3).
+#   comment=GLIMPSE registry: run keeps the explicit-scope truth table and modal readback, with simple forms on render_spec; estate accepts simple forms/full JSON or Dock/estate handles on handle. ONE pure grammar, unchanged render funnel. Registry owns schema/describe/errors and the output-only reserved-tabs contract; default tag scope remains name-only.
 # ]
 def build_glimpse_registry() -> OperationRegistry:
     """Build the public ``glimpse`` family registry (run + estate)."""
@@ -34965,7 +34972,11 @@ def build_glimpse_registry() -> OperationRegistry:
                 "= that lens at an override root; neither = live DOM. "
                 "render_spec='modal' re-projects what the dock shows with no "
                 "UUIDs. A raw dump rooted AT an Anchor Dock is refused "
-                "(anchor.dock.peek/render, or allow_anchor_dock=true)."
+                "(anchor.dock.peek/render, or allow_anchor_dock=true). "
+                "A render specification is exactly one entry of an estate; see estate. "
+                "render_spec also accepts a group name/{group}, {dock}, {tags,root}, "
+                "{symbols,root}, or a bare Dock handle. Read slice groups (and also lenses) "
+                "through the same funnel; 'modal' remains the readback token."
             ),
             side_effects=("render", "modal_push", "artifact_write"),
             async_mode="never",
@@ -34990,6 +35001,7 @@ def build_glimpse_registry() -> OperationRegistry:
                 {"call": {"verb": "run", "params": {"root_handle": "[ap:K7M2QF]"}}},
                 {"call": {"verb": "run", "params": {"group_handle": "Architecture", "root_handle": "UUID"}}},
                 {"call": {"verb": "run", "params": {"render_spec": "modal"}}},
+                {"call": {"verb": "run", "params": {"render_spec": {"dock": "[ap:DOCK01]"}}}},
                 {"call": {"verb": "run", "params": {"root_handle": "UUID", "push_to_modal": True}}},
             ),
             related=("slice_group.render", "lightning_rod.render_search"),
@@ -35062,9 +35074,9 @@ def build_glimpse_registry() -> OperationRegistry:
             verb="estate",
             cache_backed=True,
             summary=(
-                "Render an ESTATE — the saved-tabs payload held in an Anchor "
-                "Point's note: every entry (a render_spec blob or a NAMED "
-                "SLICE GROUP) re-projected server-side through the ONE "
+                "Render an ESTATE — a saved set of views, or one simple form directly: "
+                "slice groups (and also lenses), Anchor Docks, tag or symbol selections, "
+                "and full render_spec blobs re-projected server-side through the ONE "
                 "render funnel, saved focus honored, one document per entry "
                 "with its alias/title heading + render_scope echo; "
                 "mode='tabs' is reserved (Tier 3)."
@@ -35083,7 +35095,11 @@ def build_glimpse_registry() -> OperationRegistry:
             },
             returns={
                 "description": (
-                    "OUTPUT mode (the only implemented mode) reads the Anchor Point's note LIVE through the one node-read core, extracts the estate payload — a fenced ```json block or bare JSON: the canonical [{alias,title,url,spec},...] Saved-Tabs export array (the widget's tolerant grammar: a single such entry, or one bare render_spec blob, also parse); an entry may also be a NAMED SLICE GROUP — a bare string or {group, alias}, whatever group_handle accepts (exact id, unique prefix, full name, or the short name after the last '|') — normalized to a slice spec at the group's stored root with its saved default sort/policy, via the same resolution glimpse(group_handle=…) uses — and renders EVERY entry through the EXISTING server render funnel (RenderProjectionSpec.from_render_spec_blob → the one normalizer → projection → the one composer; no new render kind, no new composer path, no wire change). "
+                    "INPUT: handle takes a Dock/estate AP-ID or UUID/prefix, a plain name Recruiting, a quoted JSON name \"Recruiting\", {group:'Recruiting'}, {dock:'[ap:DOCK01]'}, {dock:'[ap:DOCK01]',descend:true}, {tags:['x','y'],root:'[ap:ROOT01]'}, {symbols:['fn_a'],root:'[ap:MAP001]'}, or formal JSON (arrays must be JSON strings on handle). The same entries work in a note, singly or in an array, fenced or bare. Aliases are optional: new Dock/tag/symbol entries default to their handle or comma-joined list; existing Saved-Tabs alias/title/url remain untouched. "
+                    "RESOLUTION: bare handles resolve against BOTH nodes and slice groups; ambiguity within either or across both refuses with candidates, never a guess. A resolved node is checked for Dock tags first: a Dock renders without reading its description; otherwise its LIVE note must parse as an estate. Inside a note, a bare node handle may only name a Dock: estates do not nest. An explicit {dock} must actually name a Dock, never a plain-subtree fallback. "
+                    "HOW VS WHAT: view flags are saved per entry; a flag on the call overrides EVERY entry because the call never looks inside the estate to choose which view to override. Descend is saved in the view and never overridden by the call. Dock descend is a JSON boolean inline, default false/stop_at_child_anchors; true means all. It is the one-entry equivalent of a traversal choice; no call-level descend parameter exists. Descend on any other simple form is a teaching error. "
+                    "FORMAL JSON: [{alias?,title?,url?,spec:{...}}, ...], a single {spec:{...}} wrapper or one bare render_spec blob. The spec fields are kind, root_uuid, group_id, group_name, lightning, focus, match_scope, descend_policy, sort_by, sort_direction, since, headings_only, ancestor_notes, as_markdown, content_format, tree_mode. Rich lenses use {spec:{lightning:{mode:'render_lens',lens:LensSpec}}}; see slice_group.render describe for the separate recursive LensSpec grammar. No new wire kind; formal raw scopes still default to all. "
+                    "OUTPUT mode (the only implemented mode) reads an estate Anchor Point's note LIVE through the one node-read core (direct views skip the note read), extracts the payload from fenced ```json or bare JSON, and renders EVERY entry through the EXISTING server render funnel. An entry may also be a NAMED SLICE GROUP, normalized to a slice spec at its stored root with saved sort/policy, via the same resolution glimpse(group_handle=…) uses. No new render kind, composer path or wire change. "
                     "Saved focus is HONORED: {mode:'row'} renders that row's option-Y view and {mode:'rows'} the minimal covering-subtree selection, exactly as the modal readback does; a saved focus that cannot be resolved fails that entry LOUDLY (focus_intent_lost / slice_row_stale), never a silent whole-scope fallback. A raw_root entry at an Anchor Dock passes through with NO teaching error (every entry is treated as allow_anchor_dock=true). "
                     "Per-call view overrides (as_markdown / headings_only / sort_by / sort_direction / recent) are TRI-STATE — unset inherits each entry's own saved view — and apply to every entry via the one normalized override path (with_view_overrides + the loud focus guards; sort_direction counts only alongside sort_by). "
                     "RESULT: one document per entry, payload order, each with its alias/title heading + a one-line render_scope echo — assembled into ONE Markdown string when every rendered entry is Markdown, else a structured dict with per-entry documents/results. output_file writes to disk with a COMPACT ACK: an existing DIRECTORY (one estate-NN-<name>.md per entry), a PATTERN with {index}/{alias}/{title} placeholders (per-entry files), or a PLAIN PATH (the assembled document); estate never creates directories and its disk writes are Markdown-only. "
@@ -35094,6 +35110,12 @@ def build_glimpse_registry() -> OperationRegistry:
                 )
             },
             examples=(
+                {"call": {"verb": "estate", "params": {"handle": "Recruiting"}}},
+                {"call": {"verb": "estate", "params": {"handle": {"group": "Recruiting"}}}},
+                {"call": {"verb": "estate", "params": {"handle": {"dock": "[ap:DOCK01]"}}}},
+                {"call": {"verb": "estate", "params": {"handle": {"dock": "[ap:DOCK01]", "descend": True}}}},
+                {"call": {"verb": "estate", "params": {"handle": {"tags": ["x"], "root": "[ap:ROOT01]"}}}},
+                {"call": {"verb": "estate", "params": {"handle": {"symbols": ["parse_estate_note"], "root": "7834ca3d"}}}},
                 {
                     "call": {"verb": "estate", "params": {"handle": "[ap:K7M2QF]"}},
                     "note": "Render every entry of the estate into this tool's result.",
