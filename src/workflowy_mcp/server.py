@@ -34922,6 +34922,9 @@ def build_glimpse_registry() -> OperationRegistry:
                 "render funnel, saved focus honored, one document per entry "
                 "with its alias/title heading + render_scope echo; "
                 "mode='tabs' is reserved (Tier 3)."
+                ' Estate notes also accept simple forms: {"dock": "UUID"} '
+                '(default stop; descend:true opens child Docks), {"tags":["x"],"root":"UUID"}, '
+                '{"symbols":["fn"],"root":"UUID"}, or an unquoted group name.'
             ),
             side_effects=("render", "artifact_write"),
             async_mode="never",

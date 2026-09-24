@@ -1,0 +1,55 @@
+"""Estate Simple Forms [ap:XFW9YD]: pure interpretation, no runtime state."""
+import pytest
+
+from workflowy_mcp.simple_form import normalize_simple_form, resolve_bare_string_decision, decide_node_role
+from workflowy_mcp.glimpse_estate_payload import parse_estate_note
+
+
+@pytest.mark.parametrize("raw,form", [("Estate Test", "named_group"), ("[ap:K7M2QF]", "bare_handle"), ("c5e51af5", "bare_handle")])
+def test_text(raw, form):
+    assert normalize_simple_form(raw, surface="estate_note").form == form
+    entries, err = parse_estate_note(raw)
+    assert err is None and entries[0].valid
+
+
+@pytest.mark.parametrize("descend,policy", [(None, "stop_at_child_anchors"), (False, "stop_at_child_anchors"), (True, "all")])
+def test_dock(descend, policy):
+    raw = {"dock": "c5e51af5"}
+    if descend is not None:
+        raw["descend"] = descend
+    form = normalize_simple_form(raw, surface="estate_note")
+    assert form.spec["descend_policy"] == policy and form.alias == "c5e51af5"
+    entries, err = parse_estate_note(__import__("json").dumps(raw))
+    assert err is None and entries[0].spec == form.spec
+
+
+def test_tags_symbols():
+    tags = normalize_simple_form({"tags": ["estate-test"], "root": "c5e51af5"}, surface="estate_note")
+    assert tags.spec["lightning"] == {"mode": "render_tags", "tags": ["estate-test"], "postfix_policy": "slice", "match_scope": "name"}
+    assert tags.lens["match_scope"] == "name"
+    raw = {"symbols": ["parse_estate_note"], "root": "7834ca3d"}
+    symbols = normalize_simple_form(raw, surface="estate_note")
+    assert symbols.spec["lightning"]["root_uuids"] == ["7834ca3d"]
+    refused = normalize_simple_form(raw, surface="slice_group")
+    assert refused.error_code == "simple_form_wrong_surface" and "lightning_rod.render_symbols" in refused.error_message
+
+
+@pytest.mark.parametrize("raw,code", [
+    ({"group": "Estate Test", "descend": True}, "simple_form_descend_refused"),
+    ({"dock": "c5e51af5", "root_uuid": "c5e51af5"}, "simple_form_unresolved"),
+    ({"dock": "c5e51af5", "descend": "true"}, "simple_form_unresolved"),
+    ({"tags": [], "root": "r"}, "simple_form_unresolved"),
+    ({"symbols": ["f"]}, "simple_form_unresolved"),
+    ({"dock": "r", "typo": True}, "simple_form_unresolved"),
+])
+def test_refusals(raw, code):
+    result = normalize_simple_form(raw, surface="estate_note")
+    assert not result.ok and result.error_code == code and "describe" in result.error_message
+
+
+def test_decisions():
+    result = resolve_bare_string_decision("c5e51af5", node_hits=["node1"], group_hits=["group1"])
+    assert result.error_code == "simple_form_double_match"
+    assert "node1" in result.error_message and "group1" in result.error_message
+    assert decide_node_role(is_anchor=True, note_parses_as_estate=True, inside_note=False).role == "dock"
+    assert decide_node_role(is_anchor=False, note_parses_as_estate=True, inside_note=True).error_code == "simple_form_nesting_refused"

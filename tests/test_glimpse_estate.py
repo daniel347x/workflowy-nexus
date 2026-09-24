@@ -224,8 +224,10 @@ def test_parse_wrong_file_redirects():
 
 
 def test_parse_loud_failures():
+    # UnitSpec [ap:XFW9YD] §9: a single unquoted line is now a group.
+    entries, err = parse_estate_note("prose only — no payload anywhere")
+    assert err is None and entries[0].group == "prose only — no payload anywhere"
     for note, frag in (
-        ("prose only — no payload anywhere", "no JSON payload found"),
         ("```json\n{not json at all}\n```", "could not parse"),
         ("```json\n[]\n```", "EMPTY array"),
         ("```json\n42\n```", "could not parse"),
@@ -537,9 +539,10 @@ def test_estate_unresolvable_handle_is_loud(monkeypatch):
 
 
 def test_estate_note_without_payload_is_loud(monkeypatch):
-    out = _estate(monkeypatch, "this note holds no estate payload at all")
+    out = _estate(monkeypatch, "this note holds no estate payload at all", groups=[])
     assert isinstance(out, dict) and out["success"] is False
-    assert "no JSON payload found" in out["error"] and "[ap:ESTATE]" in out["error"]
+    # UnitSpec [ap:XFW9YD] §9: parsed name fails as an unknown group entry.
+    assert "every entry" in out["error"] and "this note holds no estate payload at all" in str(out["failed_entries"])
 
 
 def test_estate_all_entries_failed_is_a_top_level_error(monkeypatch):

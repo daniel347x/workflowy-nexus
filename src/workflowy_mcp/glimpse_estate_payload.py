@@ -33,6 +33,8 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from .simple_form import SimpleFormResult, normalize_simple_form
+
 __all__ = [
     "EstateEntry",
     "extract_estate_json_candidates",
@@ -82,6 +84,8 @@ class EstateEntry:
     group: str | None = None
     valid: bool = False
     invalid_reason: str = ""
+    simple_form: SimpleFormResult | None = None
+    error_code: str = ""
 
     @property
     def is_group(self) -> bool:
@@ -126,6 +130,14 @@ def _coerce_entry(raw: Any, index: int) -> EstateEntry:
     top-level bare-blob form — an array element that IS a bare spec blob.
     Anything else is kept as an INVALID entry with an actionable reason.
     """
+    form = normalize_simple_form(raw, surface="estate_note")
+    if not form.ok:
+        return EstateEntry(index=index, valid=False, invalid_reason=form.error_message,
+                           error_code=form.error_code,
+                           alias=raw.get("alias", "") if isinstance(raw, dict) else "")
+    if form.form in {"dock", "tags", "symbols", "bare_handle"}:
+        return EstateEntry(index=index, alias=form.alias, spec=form.spec, valid=True,
+                           simple_form=form)
     if isinstance(raw, str):
         group = raw.strip()
         if group:
@@ -202,6 +214,11 @@ def parse_estate_payload(data: Any) -> "tuple[list[EstateEntry] | None, str | No
     ones (kept for loud per-entry failure at render time) — or ``(None,
     error)`` with an actionable message. PURE; never raises.
     """
+    form = normalize_simple_form(data, surface="estate_note")
+    if not form.ok:
+        return None, form.error_message
+    if form.form in {"dock", "tags", "symbols", "bare_handle"}:
+        return [_coerce_entry(data, 1)], None
     if isinstance(data, str):
         group = data.strip()
         if group:
@@ -401,7 +418,7 @@ def _json_loads_tolerant(text: str) -> Any:
 #   id=saved-tabs@estate-payload-parser,
 #   slice_labels=nexus--mcp-api,nexus--glimpse-extension,nexus--md-preview,
 #   kind=ast,
-#   comment=THE estate note parser (glimpse verb='estate', [ap:ARDOF6] §E1 item 1): extract JSON candidates from an Anchor Point's note (fenced ```json first, then other fences, then balanced bare values), run the tolerant saved-tabs grammar ported from the widget's parseSavedTabsImport (canonical array / single {spec} wrapper / bare render_spec blob / wrong-file redirects) EXTENDED with named-slice-group entries (a bare handle string or {group, alias}), first-parseable candidate wins, with an all-invalid fallback so a genuine estate of broken entries still reports per-entry rather than as a parse miss. PURE: no I/O, no rendering, no live-config or cache resolution.
+#   comment=Pure estate note extraction: fenced/bare JSON retains the Saved-Tabs grammar; single-line names and handles plus simple-form items use normalize_simple_form, the ONE grammar authority. No I/O or Dock classification; resolution happens before rendering.
 # ]
 def parse_estate_note(note_text: str) -> "tuple[list[EstateEntry] | None, str | None]":
     """Extract + parse the estate payload from a note's Markdown text.
@@ -415,8 +432,18 @@ def parse_estate_note(note_text: str) -> "tuple[list[EstateEntry] | None, str | 
     earlier in the note must not shadow the real payload).
     """
     text = note_text or ""
+    stripped = text.strip()
+    # AP handles contain brackets which the JSON extractor also sees.
+    # Classify the whole single line FIRST so [ap:X] is not mistaken for a
+    # malformed JSON array. Bracketed prose still goes to the old extractor.
+    if stripped and "\n" not in stripped and "\r" not in stripped:
+        simple = normalize_simple_form(stripped, surface="estate_note")
+        if simple.form == "bare_handle":
+            return parse_estate_payload(stripped)
     candidates = extract_estate_json_candidates(text)
     if not candidates:
+        if stripped and "\n" not in stripped and "\r" not in stripped and not any(c in stripped for c in '{["'):
+            return parse_estate_payload(stripped)
         return None, (
             "no JSON payload found in the note: expected a fenced ```json block "
             "or a bare JSON array of { alias, title, url, spec } entries (a "
