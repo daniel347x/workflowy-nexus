@@ -216,6 +216,8 @@ def parse_estate_payload(data: Any) -> "tuple[list[EstateEntry] | None, str | No
     """
     form = normalize_simple_form(data, surface="estate_note")
     if not form.ok:
+        if form.is_simple:
+            return [_coerce_entry(data, 1)], None
         return None, form.error_message
     if form.form in {"dock", "tags", "symbols", "bare_handle"}:
         return [_coerce_entry(data, 1)], None

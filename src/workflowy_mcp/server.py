@@ -22835,7 +22835,7 @@ async def _glimpse_estate_render_entry(
 # ]
 async def _glimpse_estate_impl(
     *,
-    handle: str | None,
+    handle: str | dict | None,
     mode: str | None = None,
     entries: list | None = None,
     output_file: str | None = None,
@@ -22873,13 +22873,12 @@ async def _glimpse_estate_impl(
                 "program ([ap:DNMYMZ]), not built."
             ),
         }
-    if not isinstance(handle, str) or not handle.strip():
+    if not isinstance(handle, (str, dict)) or (isinstance(handle, str) and not handle.strip()):
         return {
             "success": False,
             "error": (
-                "glimpse estate requires 'handle': the [ap:CORE] handle or "
-                "UUID of the Anchor Point whose note holds the estate (the "
-                "saved-tabs payload)."
+                "glimpse estate requires 'handle': a non-empty group name, "
+                "Dock/estate handle, simple-form object or full JSON string; see describe."
             ),
         }
 
@@ -22928,10 +22927,12 @@ async def _glimpse_estate_impl(
     node_uuid = node_name = ""
     parsed = None
     form = normalize_simple_form(handle, surface="estate_call")
-    if form.form == "bare_handle":
+    if not form.ok:
+        return _simple_form_failure(form)
+    if form.form == "bare_handle" or form.root is not None:
         try:
-            groups, *_ = await _resolve_slice_group_config(target_tab)
-            vocabulary = await _read_anchor_dock_vocabulary(target_tab)
+            groups = (await _resolve_slice_group_config(target_tab))[0] if form.form == "bare_handle" else []
+            vocabulary = await _read_anchor_dock_vocabulary(target_tab) if form.form == "bare_handle" or form.requires_dock else None
             form, role = _resolve_simple_form_from_snapshot(
                 form, cache_by_id, groups, vocabulary, inside_note=False,
             )
@@ -22941,6 +22942,10 @@ async def _glimpse_estate_impl(
             return _simple_form_failure(form)
         if role != "read_note":
             parsed = [_estate_entry_from_simple_form(form, 1)]
+    else:
+        parsed, parse_err = parse_estate_payload(form.raw)
+        if parse_err or not parsed:
+            return {"success": False, "code": "simple_form_unresolved", "error": f"{parse_err}; see describe"}
 
     # ── 1) LIVE note read through the ONE node-read core ────────────────
     try:
@@ -23166,6 +23171,7 @@ _GLIMPSE_LEGACY_TOOL_DECORATOR = _legacy_tool(
 #   role=glimpse(output_file, as_markdown: bool, target_tab, sort_by, sort_direction, slice_group, root_uuid, headings_only, render_spec, allow_anchor_dock),
 #   slice_labels=nexus--glimpse-extension,core-v1-keep,nexus--md-preview,f8-expand,nexus--architecture,
 #   kind=ast,
+#   comment=GLIMPSE ingress: modal sentinel first; simple forms use the pure grammar and snapshot resolver before the existing spec/grace/view-override/push/render path. Explicit scope truth table and low-level defaults remain unchanged.
 # ]
 async def _glimpse_run_impl(
     output_file: str | None = None,
@@ -23644,33 +23650,34 @@ async def _glimpse_run_impl(
                 ov_since=_since_obj_for_guard,
             )
             return _shape_glimpse_family_return(_mr, output_file=output_file, headings_only=headings_only)
-        # Otherwise it is a full spec blob: a dict, or a JSON string of one
-        # (an agent paste most naturally arrives as a JSON string). Parse a
-        # string into a dict; a non-"modal" string that is not valid JSON is a
-        # loud, actionable error rather than a silent mis-route.
-        _blob = render_spec
-        if isinstance(_blob, str):
+        # New surface spellings are interpreted once, before the unchanged
+        # blob/grace/override/render path. The modal sentinel stays first.
+        form = normalize_simple_form(render_spec, surface="glimpse_run")
+        if not form.ok:
+            return _simple_form_failure(form)
+        if form.form == "formal_array":
+            return {"success": False, "code": "simple_form_wrong_surface",
+                    "error": "render_spec is one view, not an array; use glimpse estate for multiple entries; see describe"}
+        if form.form == "bare_handle" or form.root is not None:
             try:
-                _blob = json.loads(_blob)
-            except Exception:
-                return {
-                    "success": False,
-                    "error": (
-                        "render_spec must be the literal string 'modal' (read the "
-                        "docked modal's current view), or a render-spec object / "
-                        "JSON string of one (a pasted full spec). The value given "
-                        "is neither 'modal' nor valid JSON."
-                    ),
-                }
-        if not isinstance(_blob, dict):
-            return {
-                "success": False,
-                "error": (
-                    "render_spec must be 'modal', a render-spec object, or a JSON "
-                    f"string of one; got {type(render_spec).__name__}."
-                ),
-            }
-        _spec = RenderProjectionSpec.from_render_spec_blob(_blob)
+                nodes = _anchor_cache_by_id()
+                groups = (await _resolve_slice_group_config(target_tab))[0] if form.form == "bare_handle" else []
+                vocabulary = await _read_anchor_dock_vocabulary(target_tab) if form.form == "bare_handle" or form.requires_dock else None
+                form, role = _resolve_simple_form_from_snapshot(form, nodes, groups, vocabulary, inside_note=False)
+                if not form.ok:
+                    return _simple_form_failure(form)
+                if role == "read_note":
+                    node = await _node_read_impl(form.root, False)
+                    entries, err = parse_estate_note(_note_wire_to_semantic(getattr(node, "note", "") or ""))
+                    decision = decide_node_role(is_anchor=False, note_parses_as_estate=bool(entries) and err is None, inside_note=False)
+                    return {"success": False, "code": decision.error_code or "simple_form_wrong_surface",
+                            "error": decision.error_message or "render_spec is one view; use glimpse estate for an estate Anchor Point, never its first entry; see describe"}
+            except Exception as exc:
+                return {"success": False, "error": str(exc)}
+        _blob = form.spec or {}
+        _spec = (RenderProjectionSpec.normalize_from_glimpse_args(group_id=form.text, match_scope="name")
+                 if form.form in {"named_group", "passthrough_group"}
+                 else RenderProjectionSpec.from_render_spec_blob(_blob))
         # UUID prefix-grace over the pasted spec's UUIDs (root + focus triple)
         # BEFORE the exact occurrence-match downstream -- the real hallucination
         # net for the paste path. Best-effort on a cache miss (downstream
@@ -33448,6 +33455,35 @@ def build_slice_group_registry() -> OperationRegistry:
                 message=since_error,
                 operation_spec=operation_spec,
             )
+        # This is the existing render-only origin, not the mutation ingress.
+        # Acquisition remains here; grammar and snapshot interpretation are
+        # pure shared functions, never a second per-surface parser.
+        try:
+            form = normalize_simple_form(params["lens"], surface="slice_group")
+            if not form.ok:
+                raise LensSpecError(form.error_code, form.error_message, "$.lens")
+            if form.form == "bare_handle" or form.root is not None:
+                nodes = _anchor_cache_by_id()
+                groups = (await _resolve_slice_group_config(params.get("target_tab")))[0] if form.form == "bare_handle" else []
+                vocabulary = await _read_anchor_dock_vocabulary(params.get("target_tab")) if form.form == "bare_handle" or form.requires_dock else None
+                form, role = _resolve_simple_form_from_snapshot(form, nodes, groups, vocabulary, inside_note=False)
+                if not form.ok:
+                    raise LensSpecError(form.error_code, form.error_message, "$.lens")
+                if role == "read_note":
+                    node = await _node_read_impl(form.root, False)
+                    entries, err = parse_estate_note(_note_wire_to_semantic(getattr(node, "note", "") or ""))
+                    decision = decide_node_role(is_anchor=False, note_parses_as_estate=bool(entries) and err is None, inside_note=False)
+                    raise LensSpecError(decision.error_code or "simple_form_wrong_surface",
+                                        decision.error_message or "an estate is multiple views, not a lens atom; use glimpse estate; see describe", "$.lens")
+            lens = form.lens if form.lens is not None else form.raw
+            # Formal merge.render keeps its top-level-merge contract. A new
+            # simple form is a single atom, not an invented merge wrapper.
+            if resolved_verb == "merge.render" and form.form == "formal_spec":
+                lens = lens_spec_to_wire(_require_top_level_merge_lens(lens))
+            elif form.form != "formal_spec":
+                lens = lens_spec_to_wire(parse_lens_spec(lens))
+        except LensSpecError as exc:
+            return _s07_lens_error_result(registry, resolved_verb, exc)
         headings_only = params.get("headings_only", True if sift else False)
         match_scope = (
             str(params.get("match_scope") or "name_and_note")
@@ -33456,7 +33492,7 @@ def build_slice_group_registry() -> OperationRegistry:
         )
         selection = {
             "mode": "render_lens",
-            "lens": params["lens"],
+            "lens": lens,
             "query": query,
             "query_mode": str(params.get("query_mode") or "smart"),
             "match_scope": match_scope,
@@ -33500,12 +33536,8 @@ def build_slice_group_registry() -> OperationRegistry:
         return await _render_recipe(params, sift=True)
 
     async def _merge_render(params: dict[str, Any]) -> dict[str, Any]:
-        try:
-            parsed = _require_top_level_merge_lens(params["lens"])
-        except LensSpecError as exc:
-            return _s07_lens_error_result(registry, "merge.render", exc)
         return await _render_recipe(
-            {**params, "lens": lens_spec_to_wire(parsed)},
+            params,
             sift=False,
             operation_verb="merge.render",
         )
@@ -33768,7 +33800,10 @@ def build_slice_group_registry() -> OperationRegistry:
                 "inherit that group's saved sort. Chronological renders "
                 "(sort_by created/modified, or a date-form recent) suppress "
                 "ancestor notes automatically; ancestor_notes=true includes "
-                "them."
+                "them. Simple forms on lens: group name/{group} → group atom; "
+                "{tags,root} → tags atom; {dock[,descend]} or bare Dock handle → "
+                "subtree atom (default stop). Symbols use lightning_rod.render_symbols; "
+                "estate Anchor Points use glimpse estate."
             ),
             side_effects=("render","modal_push","artifact_write"), async_mode="never",
             params_schema={"type":"object","properties":render_properties,"required":["lens"],"additionalProperties":False},
@@ -33776,7 +33811,7 @@ def build_slice_group_registry() -> OperationRegistry:
             examples=({"call":{"verb":"render","params":{"lens":{"kind":"group","group_handle":"Architecture"}}}},),
             related=("slice_group.sift","glimpse.run"), handler=_render,
             param_aliases={"since":"recent","tail":"recent"},
-            domain_error_codes=lens_domain_codes,
+            domain_error_codes=lens_domain_codes + SIMPLE_FORM_ERROR_CODES,
         )
     )
     sift_properties = dict(common_view_properties)
@@ -33809,21 +33844,21 @@ def build_slice_group_registry() -> OperationRegistry:
             examples=({"call":{"verb":"sift","params":{"lens":{"kind":"group","group_handle":"Architecture"},"query":"resolver OR normalization"}}},),
             related=("slice_group.render","lightning_rod.render_search"), handler=_sift,
             param_aliases={"since":"recent","tail":"recent"},
-            domain_error_codes=lens_domain_codes,
+            domain_error_codes=lens_domain_codes + SIMPLE_FORM_ERROR_CODES,
         )
     )
     registry.register(
         OperationSpec(
             family="slice_group", verb="merge.render",
             cache_backed=True,
-            summary="Render a top-level recursive union, intersection, or ordered-difference recipe without writing tags or configuration.",
+            summary="Render a top-level recursive union, intersection, or ordered-difference recipe, or one simple form as on slice_group.render, without writing tags or configuration.",
             side_effects=("render","modal_push","artifact_write"), async_mode="never",
             params_schema={"type":"object","properties":dict(common_view_properties),"required":["lens"],"additionalProperties":False},
             returns={"description":"The same canonical render_lens result and modal lifecycle as slice_group.render."},
             examples=({"call":{"verb":"merge.render","params":{"lens":{"kind":"merge","operation":"union","inputs":[{"kind":"group","group_handle":"A"},{"kind":"group","group_handle":"B"}]}}}},),
             related=("slice_group.merge.persist","slice_group.render"), handler=_merge_render,
             param_aliases={"since":"recent","tail":"recent"},
-            domain_error_codes=lens_domain_codes,
+            domain_error_codes=lens_domain_codes + SIMPLE_FORM_ERROR_CODES,
         )
     )
     merge_persist_codes = lens_domain_codes + (
@@ -34896,7 +34931,7 @@ def build_glimpse_registry() -> OperationRegistry:
         },
         "render_spec": {
             "type": ["string", "object"],
-            "description": "Literal 'modal' or a full render-spec object; short-circuits explicit scope fields.",
+            "description": "Literal 'modal', one simple form (group name, {group}, {dock}, {tags,root}, {symbols,root}, bare Dock handle), or a full render-spec object/JSON string; short-circuits explicit scope fields. Estate APs use estate, not run.",
         },
         "allow_anchor_dock": {
             "type": "boolean",
@@ -34991,10 +35026,10 @@ def build_glimpse_registry() -> OperationRegistry:
 
     estate_properties = {
         "handle": {
-            "type": "string",
+            "type": ["string", "object"],
             "description": (
-                "The [ap:CORE] handle or UUID of the Anchor Point whose note "
-                "holds the estate (the saved-tabs payload)."
+                "A Dock/estate [ap:CORE] or UUID, plain/quoted group name, simple-form object, "
+                "or formal JSON string (including an array). Dock first; estates do not nest."
             ),
         },
         "mode": {

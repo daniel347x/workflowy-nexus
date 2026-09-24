@@ -33,6 +33,7 @@ class SimpleFormResult:
     raw: Any = None
     error_code: str = ""
     error_message: str = ""
+    is_simple: bool = False
 
 
 @dataclass(frozen=True)
@@ -52,7 +53,7 @@ class NodeRoleDecision:
 
 def _error(message: str, code: str = "simple_form_unresolved") -> SimpleFormResult:
     return SimpleFormResult(False, "error", error_code=code,
-                            error_message=f"{message}; see describe for the accepted simple forms or full spec.")
+                            error_message=f"{message}; see describe for the accepted simple forms or full render_spec.")
 
 
 # @beacon[
@@ -69,6 +70,8 @@ def normalize_simple_form(raw: Any, *, surface: str) -> SimpleFormResult:
     # accept JSON strings; never mistake malformed JSON for a group name.
     if isinstance(raw, str) and surface != "estate_note":
         encoded = raw.strip()
+        if "{" in encoded and not encoded.startswith(('{', '[', '"')):
+            return _error("unquoted text with a JSON brace is not a group-name simple form")
         if encoded and encoded[0] in '{["' and not _HANDLE.fullmatch(encoded):
             try:
                 raw = json.loads(encoded)
@@ -87,41 +90,46 @@ def normalize_simple_form(raw: Any, *, surface: str) -> SimpleFormResult:
     if not isinstance(raw, dict):
         return _error(f"entry is {type(raw).__name__}; expected a group name, simple-form object or render_spec")
     data = deepcopy(raw)
+    kind = str(data.get("kind") or "").strip().lower()
     # A formal LensSpec has its own closed-key parser. Its 'tags' key and
     # subtree 'descend' are NOT shorthand keys. Keep that grammar separate.
-    if surface == "slice_group" and data.get("kind") in {"group", "tags", "subtree", "merge"}:
+    if surface == "slice_group" and "kind" in data and not {"dock", "symbols", "group"}.intersection(data):
         return SimpleFormResult(True, "formal_spec", lens=data, raw=data)
+    def invalid(message, code="simple_form_unresolved"):
+        from dataclasses import replace
+        return replace(_error(message, code), is_simple=bool(_FORMS.intersection(data)))
+
     if "descend" in data and "dock" not in data:
-        return _error("descend is legal only on the Dock form, not a group/tags/symbols or formal spec", "simple_form_descend_refused")
+        return invalid("descend is legal only on the Dock form, not a group/tags/symbols or formal spec", "simple_form_descend_refused")
     form_keys = _FORMS.intersection(data)
     if form_keys and _BLOB_KEYS.intersection(data):
-        return _error("both simple-form and render_spec keys supplied; choose one form or a full spec")
+        return invalid("both simple-form and render_spec keys supplied; choose one form or a full spec")
     # Preserve the established spec-first Saved-Tabs wrapper contract.
     if isinstance(data.get("spec"), dict):
         return SimpleFormResult(True, "formal_spec", spec=data["spec"], raw=data)
-    if data.get("kind") in {"glimpse-slice-groups-export", "glimpse_anchor_views_export"} or isinstance(data.get("expand_groups"), list) or isinstance(data.get("anchor_views"), list):
+    if kind in {"glimpse-slice-groups-export", "glimpse_anchor_views_export"} or isinstance(data.get("expand_groups"), list) or isinstance(data.get("anchor_views"), list):
         return SimpleFormResult(True, "formal_spec", raw=data)
     if len(form_keys) > 1:
-        return _error("multiple simple-form keys supplied; choose group, dock, tags or symbols")
+        return invalid("multiple simple-form keys supplied; choose group, dock, tags or symbols")
     if not form_keys:
-        if data.get("kind") in {"raw_root", "slice", "slice_override", "lightning_rod"} or any(data.get(k) is not None for k in _BLOB_KEYS - {"kind"}):
+        if kind in {"raw_root", "slice", "slice_override", "lightning_rod"} or any(data.get(k) is not None for k in _BLOB_KEYS - {"kind"}):
             return SimpleFormResult(True, "formal_spec", spec=data, raw=data)
         return _error('no "spec" object or simple form; expected a JSON array, group name or render_spec blob')
     form = next(iter(form_keys))
     allowed = {"group", "alias", "title", "url"} if form == "group" else {form, "alias", "descend" if form == "dock" else "root"}
     if set(data) - allowed:
-        return _error(f"unknown keys on {form} form: {sorted(set(data) - allowed)}")
+        return invalid(f"unknown keys on {form} form: {sorted(map(str, set(data) - allowed))}")
     value = data[form]
     if form == "group":
         if not isinstance(value, str) or not value.strip():
-            return _error("group must be a non-empty name or group id")
+            return invalid("group must be a non-empty name or group id")
         return SimpleFormResult(True, "passthrough_group", text=value.strip(), raw=data,
                                 lens={"kind": "group", "group_handle": value.strip(), "match_scope": "name"})
     if form == "dock":
         if not isinstance(value, str) or not value.strip():
-            return _error("dock must be a non-empty node handle")
+            return invalid("dock must be a non-empty node handle")
         if "descend" in data and not isinstance(data["descend"], bool):
-            return _error("Dock descend must be a JSON boolean (true or false)")
+            return invalid("Dock descend must be a JSON boolean (true or false)")
         root = text = value.strip()
         policy = "all" if data.get("descend", False) else "stop_at_child_anchors"
         spec = {"root_uuid": root, "descend_policy": policy}
@@ -129,10 +137,10 @@ def normalize_simple_form(raw: Any, *, surface: str) -> SimpleFormResult:
         lens = {"kind": "subtree", "root_handle": root, "descend": "all" if policy == "all" else "stop_at_child_docks"}
     else:
         if not isinstance(value, list) or not value or not all(isinstance(v, str) and v.strip() for v in value):
-            return _error(f"{form} must be a non-empty list of strings")
+            return invalid(f"{form} must be a non-empty list of strings")
         root = data.get("root")
         if not isinstance(root, str) or not root.strip():
-            return _error(f"{form} requires a non-empty root handle")
+            return invalid(f"{form} requires a non-empty root handle")
         root = root.strip()
         value = [v.strip() for v in value]
         text = ",".join(value)
@@ -141,7 +149,7 @@ def normalize_simple_form(raw: Any, *, surface: str) -> SimpleFormResult:
             lens = {"kind": "tags", "root_handle": root, "tags": value, "match_scope": "name"}
         else:
             if surface == "slice_group":
-                return _error("symbols are not a LensSpec atom; use lightning_rod.render_symbols", "simple_form_wrong_surface")
+                return invalid("symbols are not a LensSpec atom; use lightning_rod.render_symbols", "simple_form_wrong_surface")
             spec = {"lightning": {"mode": "render_symbols", "symbols": value, "root_uuids": [root]}}
             lens = None
     alias = data["alias"] if isinstance(data.get("alias"), str) else text

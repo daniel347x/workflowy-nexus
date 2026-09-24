@@ -6,6 +6,7 @@ import types
 import pytest
 from workflowy_mcp import server as srv
 from workflowy_mcp.client.api_client_nexus import WorkFlowyClientNexus
+from workflowy_mcp.mcp_api_registry import dispatch_operation
 
 DOCK = "c5e51af5-1111-2222-3333-444444444444"
 INNER = "b5cb2d0b-1111-2222-3333-444444444444"
@@ -27,6 +28,7 @@ def env(monkeypatch):
     client = WorkFlowyClientNexus.__new__(WorkFlowyClientNexus)
     client._get_nodes_export_cache_nodes = lambda: state["nodes"]
     monkeypatch.setattr(srv, "get_client", lambda: client)
+    monkeypatch.setattr(srv, "_anchor_cache_by_id", lambda: {n["id"]: n for n in state["nodes"]})
 
     async def cfg(target_tab):
         return state["groups"], None, {"auto_expand": "expand", "suppress": "suppress", "deprecated": "deprecated"}, ["wfy-suppress"], {"note_session_tags": ["wfy-ns"], "local_anchor_postfixes": ["local"]}
@@ -41,10 +43,17 @@ def env(monkeypatch):
         state["reads"].append(handle)
         return types.SimpleNamespace(id=ESTATE, name="T2 estate", note=state["note"])
 
+    async def snapshot(target_tab=None, exclude_completed=None):
+        return srv._build_lens_stage0_snapshot_from_config(
+            {"expand_groups": state["groups"], "note_session_tags": ["wfy-ns"], "local_anchor_postfixes": ["local"]},
+            cache_by_id={n["id"]: n for n in state["nodes"]}, exclude_completed=exclude_completed,
+        )
+
     monkeypatch.setattr(srv, "_resolve_slice_group_config", cfg)
     monkeypatch.setattr(srv, "_read_anchor_dock_vocabulary", vocab)
     monkeypatch.setattr(srv, "_resolve_note_session_config", note_cfg)
     monkeypatch.setattr(srv, "_node_read_impl", note)
+    monkeypatch.setattr(srv, "_build_lens_stage0_snapshot", snapshot)
     return state
 
 
@@ -109,3 +118,125 @@ def test_declared_code_and_legacy_boundary():
                           ({"success": False, "code": "simple_form_double_match", "error": "collision"}, "simple_form_double_match")]:
         out = srv._render_family_result_or_error(registry, "run", payload)
         assert out["error"]["code"] == code and out["error"]["extra"]["legacy_result"] == payload
+
+
+@pytest.mark.parametrize("form", ["Estate Test", '"Estate Test"', {"group": "Estate Test"}, {"dock": "c5e51af5"}, '{"dock":"c5e51af5"}'])
+def test_direct_estate_forms(env, form):
+    result = asyncio.run(dispatch_operation(srv.build_glimpse_registry(), "estate", {"handle": form}))
+    assert isinstance(result, str) and "Outer A" in result
+    assert not env["reads"]
+
+
+@pytest.mark.parametrize("form", ["Estate Test", {"group": "Estate Test"}, "[ap:DOCK01]", {"dock": "c5e51af5"}])
+def test_run_simple_form(env, form):
+    result = asyncio.run(srv._glimpse_run_impl(render_spec=form))
+    assert isinstance(result, str) and "Outer A" in result
+    if form != "Estate Test" and form != {"group": "Estate Test"}:
+        assert "inner body" not in result
+
+
+def test_modal_is_first(env, monkeypatch):
+    async def modal(**kw):
+        return {"success": True, "preview_markdown": "MODAL"}
+    monkeypatch.setattr(srv, "_glimpse_read_modal", modal)
+    assert asyncio.run(srv._glimpse_run_impl(render_spec="modal")) == "MODAL"
+
+
+@pytest.mark.parametrize("handle", ["97a26cce", '"97a26cce"', "[ap:EST001]"])
+def test_run_estate_refused(env, handle):
+    result = asyncio.run(dispatch_operation(srv.build_glimpse_registry(), "run", {"render_spec": handle}))
+    assert result["error"]["code"] == "simple_form_wrong_surface" and "estate" in result["error"]["message"]
+
+
+@pytest.mark.parametrize("verb", ["render", "sift", "merge.render"])
+@pytest.mark.parametrize("form", ["Scratch | Estate Test", {"dock": "c5e51af5"}, {"tags": ["estate-test"], "root": "c5e51af5"}, "[ap:DOCK01]"])
+def test_lens_simple_forms(env, verb, form):
+    params = {"lens": form}
+    if verb == "sift":
+        params.update(query="Outer", headings_only=False)
+    out = asyncio.run(dispatch_operation(srv.build_slice_group_registry(), verb, params))
+    assert out["success"], out
+    assert "Outer A" in out["preview_markdown"]
+    if form in ({"dock": "c5e51af5"}, "[ap:DOCK01]"):
+        assert "inner body" not in out["preview_markdown"]
+
+
+@pytest.mark.parametrize("verb", ["render", "sift", "merge.render"])
+@pytest.mark.parametrize("form", [{"symbols": ["parse_estate_note"], "root": "c5e51af5"}, "97a26cce"])
+def test_lens_wrong_surface(env, verb, form):
+    params = {"lens": form, **({"query": "Outer"} if verb == "sift" else {})}
+    out = asyncio.run(dispatch_operation(srv.build_slice_group_registry(), verb, params))
+    assert out["error"]["code"] == "simple_form_wrong_surface"
+
+
+def test_mutating_merge_does_not_gain_simple_forms(env):
+    out = asyncio.run(dispatch_operation(srv.build_slice_group_registry(), "merge.persist", {"lens": "Estate Test", "tag": "test"}))
+    assert out["success"] is False and out["error"]["code"] == "invalid_lens_shape"
+
+
+@pytest.mark.parametrize("surface", ["note", "estate", "run"])
+def test_tags_reach_existing_funnel(env, monkeypatch, surface):
+    form = {"tags": ["estate-test"], "root": "[ap:DOCK01]"}
+    calls = []
+    async def tags(**kw):
+        calls.append(kw)
+        return {"success": True, "preview_markdown": "TAGS"}
+    monkeypatch.setattr(srv, "_lightning_rod_from_cache", tags)
+    if surface == "note":
+        env["note"] = json.dumps(form)
+        result = estate()
+    elif surface == "estate":
+        result = estate(form)
+    else:
+        result = asyncio.run(srv._glimpse_run_impl(render_spec=form))
+    assert "TAGS" in result and len(calls) == 1
+    assert calls[0]["root_uuid"] == DOCK and calls[0]["postfix_policy"] == "slice" and calls[0]["match_scope"] == "name"
+
+
+@pytest.mark.parametrize("surface", ["note", "estate", "run"])
+def test_symbols_reach_existing_funnel(env, monkeypatch, surface):
+    form = {"symbols": ["parse_estate_note"], "root": "[ap:DOCK01]"}
+    calls = []
+    async def symbols(**kw):
+        calls.append(kw)
+        return {"success": True, "preview_markdown": "SYMBOLS"}
+    monkeypatch.setattr(srv, "_lightning_rod_render_symbols", symbols)
+    if surface == "note":
+        env["note"] = json.dumps(form)
+        result = estate()
+    elif surface == "estate":
+        result = estate(form)
+    else:
+        result = asyncio.run(srv._glimpse_run_impl(render_spec=form))
+    assert "SYMBOLS" in result and len(calls) == 1
+    assert calls[0]["root_uuids"] == [DOCK] and calls[0]["symbols"] == ["parse_estate_note"]
+
+
+def test_error_codes_survive_note_and_top_level(env):
+    form = {"group": "Estate Test", "descend": True}
+    assert estate(form)["code"] == "simple_form_descend_refused"
+    env["note"] = json.dumps(form)
+    assert "simple_form_descend_refused" in str(estate())
+    assert not estate({"dock": ESTATE})["success"]
+    assert "simple_form_unresolved" in str(estate({"dock": ESTATE}))
+
+
+def test_all_collision_shapes_and_non_docks(env):
+    env["groups"] = [{**GROUP, "name": "[ap:DOCK01]"}]
+    assert estate("[ap:DOCK01]")["code"] == "simple_form_double_match"
+    env["groups"] = [{**GROUP, "id": "grp-fc6ec7c3aaaa22223333444444444444"}, GROUP]
+    assert estate("fc6ec7c3")["code"] == "simple_form_double_match"
+    env["nodes"].append({**NODES[0], "id": "c5e51af5-9999-2222-3333-444444444444"})
+    assert estate("c5e51af5")["code"] == "simple_form_double_match"
+
+
+def test_dock_form_never_uses_raw_dump_guard(env, monkeypatch):
+    async def forbidden(*args, **kwargs):
+        pytest.fail("simple form routed to in-band raw dump guard")
+    monkeypatch.setattr(srv, "_anchor_dock_root_guard", forbidden)
+    assert "Outer A" in asyncio.run(srv._glimpse_run_impl(render_spec={"dock": DOCK}))
+
+
+def test_direct_array_and_view_override(env):
+    result = estate(json.dumps([{"dock": DOCK}, {"dock": DOCK, "descend": True}]), headings_only=True)
+    assert "2 rendered" in result and "Inner C" in result and "outer body" not in result
