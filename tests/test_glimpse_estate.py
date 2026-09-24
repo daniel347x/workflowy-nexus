@@ -75,7 +75,8 @@ _CACHE_NODES = [
     {"id": _DOCK_CHILD, "name": "Dock child", "note": "dock child body", "parent_id": _DOCK, "priority": 0},
     {"id": _T1, "name": "Tagged one #est-tag", "note": "t1 body", "parent_id": _ROOT, "priority": 2},
     {"id": _T2, "name": "Tagged two #est-tag", "note": "t2 body", "parent_id": _ROOT, "priority": 3},
-    {"id": _AP, "name": "Estate AP", "note": "", "parent_id": None, "priority": 0},
+    {"id": _AP, "name": "[ap:ESTATE] Estate AP", "note": "", "parent_id": None, "priority": 0},
+    {"id": "55555555-aaaa-bbbb-cccc-00000000eeee", "name": "[ap:ESTTST1] Estate AP", "note": "", "parent_id": None, "priority": 0},
 ]
 
 _GROUPS = [
@@ -116,11 +117,14 @@ def _install_env(monkeypatch, note: str, *, groups: list | None = None):
     """Client + note + (optionally) slice-group config fakes."""
     monkeypatch.setattr(srv, "get_client", _make_client)
     seen = _install_note(monkeypatch, note)
-    if groups is not None:
-        async def fake_cfg(target_tab):
-            return (groups, None, dict(_POSTFIXES), ["wfy-suppress"], {})
+    async def fake_cfg(target_tab):
+        return (groups or [], None, dict(_POSTFIXES), ["wfy-suppress"], {})
 
-        monkeypatch.setattr(srv, "_resolve_slice_group_config", fake_cfg)
+    async def fake_vocab(target_tab):
+        return ["wfy-ns"], {"local_postfixes": ["local"]}
+
+    monkeypatch.setattr(srv, "_resolve_slice_group_config", fake_cfg)
+    monkeypatch.setattr(srv, "_read_anchor_dock_vocabulary", fake_vocab)
     return seen
 
 
@@ -524,7 +528,7 @@ def test_estate_missing_or_blank_handle_is_loud(monkeypatch):
 
 
 def test_estate_unresolvable_handle_is_loud(monkeypatch):
-    monkeypatch.setattr(srv, "get_client", _make_client)
+    _install_env(monkeypatch, "", groups=[])
 
     async def fake_read(node_id, as_raw_node=True, **kw):
         raise RuntimeError(
@@ -534,7 +538,8 @@ def test_estate_unresolvable_handle_is_loud(monkeypatch):
     monkeypatch.setattr(srv, "_node_read_impl", fake_read)
     out = _run(srv._glimpse_estate_impl(handle="[ap:NOPE12]"))
     assert isinstance(out, dict) and out["success"] is False
-    assert "could not read the estate Anchor Point" in out["error"]
+    # UnitSpec [ap:XFW9YD] §9: fail at the shared identity decision, before read.
+    assert out["code"] == "simple_form_unresolved"
     assert "did not resolve" in out["error"]
 
 
@@ -712,7 +717,8 @@ def test_estate_registered_in_the_glimpse_family():
     assert spec.side_effects == ("render", "artifact_write")
     assert spec.async_mode == "never"
     assert spec.param_aliases == {"since": "recent", "tail": "recent"}
-    assert spec.domain_error_codes == ("glimpse_request_failed",)
+    # U01 adds declared simple-form failures; retain the exact vocabulary lock.
+    assert spec.domain_error_codes == ("glimpse_request_failed", *srv.SIMPLE_FORM_ERROR_CODES)
     props = spec.params_schema["properties"]
     assert tuple(spec.params_schema["required"]) == ("handle",)
     assert spec.params_schema["additionalProperties"] is False

@@ -607,6 +607,7 @@ def test_scry_refusal_propagates_before_the_fetch(monkeypatch, host, tmp_path):
 _EST_ROOT = "33333333-aaaa-bbbb-cccc-000000000001"
 _EST_A = "33333333-aaaa-bbbb-cccc-000000000002"
 _EST_CACHE = [
+    {"id": "eeeeeeee-aaaa-bbbb-cccc-000000000001", "name": "[ap:ESTATE] Estate AP", "note": "", "parent_id": None},
     {"id": _EST_ROOT, "name": "Estate Root", "note": "root body", "parent_id": None, "priority": 0},
     {"id": _EST_A, "name": "Estate Child", "note": "child body", "parent_id": _EST_ROOT, "priority": 0},
 ]
@@ -623,6 +624,14 @@ def _install_estate_env(monkeypatch, note: str):
         return types.SimpleNamespace(id=node_id, name="Estate AP", note=note)
 
     monkeypatch.setattr(server, "_node_read_impl", fake_read)
+    async def fake_groups(target_tab):
+        return [], None, {}, [], {}
+
+    async def fake_vocab(target_tab):
+        return ["wfy-ns"], {"local_postfixes": ["local"]}
+
+    monkeypatch.setattr(server, "_resolve_slice_group_config", fake_groups)
+    monkeypatch.setattr(server, "_read_anchor_dock_vocabulary", fake_vocab)
     return seen
 
 

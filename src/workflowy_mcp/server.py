@@ -246,7 +246,11 @@ from .glimpse_since_policy import (
 # widget's tolerant saved-tabs import grammar, ported + the named-slice-group
 # entry form). The render half is _glimpse_estate_impl below — every entry
 # rides the EXISTING spec funnel; the parser never renders or resolves.
-from .glimpse_estate_payload import EstateEntry, parse_estate_note
+from .glimpse_estate_payload import EstateEntry, parse_estate_note, parse_estate_payload
+from .simple_form import (
+    SIMPLE_FORM_ERROR_CODES, SimpleFormResult, normalize_simple_form,
+    resolve_bare_string_decision, decide_node_role,
+)
 
 # Host-aware file paths ([ap:1T7JZ0]): the ONE path authority every tool
 # file-path parameter passes through BEFORE any open()/existence check/temp
@@ -22582,6 +22586,83 @@ def _glimpse_estate_entry_section(rec: dict) -> str:
     return "\n\n".join(lines)
 
 
+def _simple_form_failure(form):
+    return {"success": False, "code": form.error_code, "error": form.error_message}
+
+
+def _estate_entry_from_simple_form(form, index, *, original=None):
+    entry = original or EstateEntry(index=index, alias=form.alias)
+    if not form.ok:
+        return replace(entry, valid=False, invalid_reason=form.error_message, error_code=form.error_code)
+    return replace(entry, valid=True, spec=form.spec,
+                   group=form.text if form.form in {"named_group", "passthrough_group"} else None,
+                   simple_form=None)
+
+
+# @beacon[
+#   id=simple-form@resolve-snapshot,
+#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   kind=ast,
+#   comment=Pure simple-form identity interpretation over caller-injected cache/config operands. Reuses the existing node/group resolvers and Dock classifier, and the two pure decisions; returns a lowering or read_note intent, never acquires state or renders. Transport and note-read control flow stay per origin.
+# ]
+def _resolve_simple_form_from_snapshot(form, nodes, groups, vocabulary, *, inside_note):
+    """Resolve operands, not grammar; never parse a note or acquire a snapshot."""
+    from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
+    from nexus_map_codebase import split_name_and_tags
+
+    def fail(code, message):
+        return replace(form, ok=False, error_code=code, error_message=message), "error"
+
+    if not form.ok:
+        return form, "error"
+    if form.form != "bare_handle" and form.root is None:
+        return form, "ready"
+    text = form.text if form.form == "bare_handle" else form.root
+    outcome = resolve_uuid_or_anchor_point_handle(text, nodes)
+    node_hits = ([{"uuid": outcome["resolved_uuid"]}] if outcome.get("resolved_uuid") else outcome.get("candidates", []))
+    group_hits = []
+    if form.form == "bare_handle":
+        group, error = _resolve_slice_group_handle(groups, text)
+        group_hits = [group] if group else (error or {}).get("colliding_ids", [])
+        if not group_hits:
+            # The existing handle front drops an ambiguous id-prefix miss
+            # while trying names. Keep the kernel's candidates for the new
+            # cross-domain ambiguity decision; no new matching algorithm.
+            _index, id_error = _resolve_slice_group_id(groups, text)
+            group_hits = (id_error or {}).get("colliding_ids", [])
+    decision = resolve_bare_string_decision(text, node_hits=node_hits, group_hits=group_hits)
+    if decision.error_code:
+        return fail(decision.error_code, decision.error_message)
+    if decision.role == "group":
+        ready = normalize_simple_form({"group": decision.hit["id"]}, surface="estate_note")
+        return replace(ready, alias=form.alias), "ready"
+    uuid = decision.hit["uuid"]
+    node = nodes.get(uuid)
+    if node is None:
+        return fail("simple_form_unresolved", f"node {uuid} is absent from the cache; use system.cache.refresh then check the handle; see describe")
+    if form.form == "bare_handle" or form.requires_dock:
+        base_tags, postfix_kwargs = vocabulary
+        _, tags = split_name_and_tags(str(node.get("name") or node.get("nm") or ""))
+        is_anchor = bool(classify_anchor_tags(tags, base_tags, **postfix_kwargs).get("is_anchor"))
+        role = decide_node_role(is_anchor=is_anchor, note_parses_as_estate=None, inside_note=inside_note)
+        if form.requires_dock and role.role != "dock":
+            return fail("simple_form_unresolved", f"node {uuid} is not an Anchor Dock; use a formal subtree spec for a plain node; see describe")
+        if role.error_code:
+            return fail(role.error_code, role.error_message)
+        if role.role == "read_note":
+            return replace(form, root=uuid), "read_note"
+        if form.form == "bare_handle":
+            ready = normalize_simple_form({"dock": uuid}, surface="estate_note")
+            return replace(ready, alias=form.alias), "ready"
+    spec = dict(form.spec or {})
+    if "root_uuid" in spec:
+        spec["root_uuid"] = uuid
+    elif "lightning" in spec:
+        spec["lightning"] = {**spec["lightning"], "root_uuids": [uuid]}
+    lens = {**form.lens, "root_handle": uuid} if form.lens is not None else None
+    return replace(form, spec=spec, lens=lens, root=uuid), "ready"
+
+
 # @beacon[
 #   id=saved-tabs@estate-entry-render,
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--glimpse-extension,nexus--md-preview,
@@ -22618,6 +22699,9 @@ async def _glimpse_estate_render_entry(
     }
     if not entry.valid:
         rec["error"] = f"invalid estate entry: {entry.invalid_reason}"
+        if entry.error_code:
+            rec["error"] = f"{entry.error_code}: {rec['error']}"
+            rec["error_extra"] = {"code": entry.error_code}
         return rec
     try:
         if entry.is_group:
@@ -22828,9 +22912,39 @@ async def _glimpse_estate_impl(
         if _out_err:
             return {"success": False, "error": _out_err}
 
+    # One operation-owned map, also used for entry resolution and UUID grace.
+    cache_by_id: dict[str, dict[str, Any]] = {}
+    try:
+        _client = get_client()
+        _all_nodes = _client._get_nodes_export_cache_nodes() or []
+        cache_by_id = {
+            str(n["id"]): n for n in _all_nodes
+            if isinstance(n, dict) and n.get("id")
+        }
+    except Exception:
+        cache_by_id = {}
+    groups = None
+    vocabulary = None
+    node_uuid = node_name = ""
+    parsed = None
+    form = normalize_simple_form(handle, surface="estate_call")
+    if form.form == "bare_handle":
+        try:
+            groups, *_ = await _resolve_slice_group_config(target_tab)
+            vocabulary = await _read_anchor_dock_vocabulary(target_tab)
+            form, role = _resolve_simple_form_from_snapshot(
+                form, cache_by_id, groups, vocabulary, inside_note=False,
+            )
+        except Exception as exc:
+            return {"success": False, "error": str(exc)}
+        if not form.ok:
+            return _simple_form_failure(form)
+        if role != "read_note":
+            parsed = [_estate_entry_from_simple_form(form, 1)]
+
     # ── 1) LIVE note read through the ONE node-read core ────────────────
     try:
-        node = await _node_read_impl(handle, False)
+        node = await _node_read_impl(handle, False) if parsed is None else None
     except Exception as exc:  # noqa: BLE001 — actionable resolve/read errors
         return {
             "success": False,
@@ -22838,21 +22952,15 @@ async def _glimpse_estate_impl(
                 f"could not read the estate Anchor Point {handle!r}: {exc}"
             ),
         }
-    node_uuid = str(getattr(node, "id", "") or "")
-    node_name = str(getattr(node, "name", "") or "")
-    note = _note_wire_to_semantic(getattr(node, "note", "") or "")
-
-    # ── 2) parse the saved-tabs payload (tolerant grammar) ──────────────
-    parsed, parse_err = parse_estate_note(note)
-    if parse_err is not None or not parsed:
-        return {
-            "success": False,
-            "error": (
-                f"estate {handle!r}"
-                + (f" ({node_name})" if node_name else "")
-                + f": {parse_err or 'the note carries no estate entries.'}"
-            ),
-        }
+    if node is not None:
+        node_uuid = str(getattr(node, "id", "") or "")
+        node_name = str(getattr(node, "name", "") or "")
+        note = _note_wire_to_semantic(getattr(node, "note", "") or "")
+        parsed, parse_err = parse_estate_note(note)
+        role = decide_node_role(is_anchor=False, note_parses_as_estate=bool(parsed) and parse_err is None, inside_note=False)
+        if role.error_code:
+            return {"success": False, "code": role.error_code,
+                    "error": f"{role.error_message} ({parse_err})"}
 
     # ── 3) optional subset filter ────────────────────────────────────────
     selected, filter_err = _estate_apply_entries_filter(parsed, entries)
@@ -22863,22 +22971,22 @@ async def _glimpse_estate_impl(
             + (filter_err or "the entries filter selected no entry."),
         }
 
-    # ── 4) one best-effort cache map for the per-entry UUID grace ───────
-    cache_by_id: dict[str, dict[str, Any]] = {}
-    try:
-        _client = get_client()
-        _all_nodes = _client._get_nodes_export_cache_nodes() or []
-        cache_by_id = {
-            str(n["id"]): n
-            for n in _all_nodes
-            if isinstance(n, dict) and n.get("id")
-        }
-    except Exception:  # noqa: BLE001 — grace is best-effort by contract
-        cache_by_id = {}
-
     # ── 5) render every selected entry, in payload order ────────────────
     records: list[dict] = []
     for entry in selected:
+        if entry.simple_form is not None:
+            try:
+                pending = entry.simple_form
+                if pending.form == "bare_handle" and groups is None:
+                    groups, *_ = await _resolve_slice_group_config(target_tab)
+                if (pending.form == "bare_handle" or pending.requires_dock) and vocabulary is None:
+                    vocabulary = await _read_anchor_dock_vocabulary(target_tab)
+                ready, _role = _resolve_simple_form_from_snapshot(
+                    pending, cache_by_id, groups or [], vocabulary, inside_note=True,
+                )
+                entry = _estate_entry_from_simple_form(ready, entry.index, original=entry)
+            except Exception as exc:
+                entry = replace(entry, valid=False, invalid_reason=str(exc))
         rec = await _glimpse_estate_render_entry(
             entry,
             ov_as_markdown=as_markdown,
@@ -34615,6 +34723,9 @@ def _render_family_result_or_error(
         else "lightning_request_failed"
     )
     legacy_error = result.get("error")
+    declared = result.get("code")
+    if isinstance(declared, str) and spec is not None and declared in spec.domain_error_codes:
+        code = declared
     if isinstance(legacy_error, dict):
         message = str(legacy_error.get("message") or legacy_error)
     else:
@@ -34854,7 +34965,7 @@ def build_glimpse_registry() -> OperationRegistry:
                 "since": "recent",
                 "tail": "recent",
             },
-            domain_error_codes=("glimpse_request_failed",),
+            domain_error_codes=("glimpse_request_failed", *SIMPLE_FORM_ERROR_CODES),
         )
     )
 
@@ -34925,6 +35036,7 @@ def build_glimpse_registry() -> OperationRegistry:
                 ' Estate notes also accept simple forms: {"dock": "UUID"} '
                 '(default stop; descend:true opens child Docks), {"tags":["x"],"root":"UUID"}, '
                 '{"symbols":["fn"],"root":"UUID"}, or an unquoted group name.'
+                ' Bare handles check Dock tags first, then the estate note; estates do not nest.'
             ),
             side_effects=("render", "artifact_write"),
             async_mode="never",
@@ -34986,7 +35098,7 @@ def build_glimpse_registry() -> OperationRegistry:
             related=("glimpse.run", "slice_group.render", "anchor.dock.render"),
             handler=_estate,
             param_aliases={"since": "recent", "tail": "recent"},
-            domain_error_codes=("glimpse_request_failed",),
+            domain_error_codes=("glimpse_request_failed", *SIMPLE_FORM_ERROR_CODES),
         )
     )
     return registry

@@ -36,7 +36,7 @@ def test_glimpse_registry_inventory_describe_and_schema_examples():
         "since": "recent",
         "tail": "recent",
     }
-    assert spec.domain_error_codes == ("glimpse_request_failed",)
+    assert spec.domain_error_codes == ("glimpse_request_failed", *server.SIMPLE_FORM_ERROR_CODES)
 
     index = registry.describe_index()
     assert [row["verb"] for row in index["operations"]] == ["run", "estate", "describe"]
