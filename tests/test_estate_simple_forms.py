@@ -94,6 +94,7 @@ def test_nesting_refused(env):
     env["note"] = '"97a26cce"'
     result = estate()
     assert result["success"] is False and "simple_form_nesting_refused" in str(result)
+    assert result["failed_entries"][0]["error_extra"]["code"] == "simple_form_nesting_refused"
     assert len(env["reads"]) == 1
 
 

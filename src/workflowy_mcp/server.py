@@ -23030,7 +23030,8 @@ async def _glimpse_estate_impl(
             "mode": _mode,
             "estate": estate_meta,
             "failed_entries": [
-                {"index": r["index"], "display": r["display"], "error": r["error"]}
+                {"index": r["index"], "display": r["display"], "error": r["error"],
+                 **({"error_extra": r["error_extra"]} if (r.get("error_extra") or {}).get("code") in SIMPLE_FORM_ERROR_CODES else {})}
                 for r in records
             ],
         }
@@ -23055,7 +23056,8 @@ async def _glimpse_estate_impl(
     if out_form is not None:
         written: list[dict] = []
         failed_entries: list[dict] = [
-            {"index": r["index"], "display": r["display"], "error": r["error"]}
+            {"index": r["index"], "display": r["display"], "error": r["error"],
+             **({"error_extra": r["error_extra"]} if (r.get("error_extra") or {}).get("code") in SIMPLE_FORM_ERROR_CODES else {})}
             for r in records
             if not r["ok"]
         ]
