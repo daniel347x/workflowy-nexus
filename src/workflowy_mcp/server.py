@@ -34574,7 +34574,12 @@ def build_beacon_registry() -> OperationRegistry:
                 "Read one mapped symbol live from disk, numbered like node.read "
                 "(file line numbers); spans over 64 lines show head and tail with "
                 "an elision row; start_line/end_line/limit read any window, in "
-                "file or symbol-relative lines."
+                "file or symbol-relative lines. size_only=true returns just the "
+                "header (size, line range, token estimate) with no body. "
+                "EFFICIENCY: IF YOU KNOW THE NODE, PASS THE UUID SEGMENT (the first "
+                "8-hex segment of its UUID, e.g. '1edcc8a4') - NEAR-INSTANT; "
+                "SYMBOL-NAME RESOLUTION IS SLOWER. (Try render_symbols for the "
+                "batch equivalent.)"
             ),
             side_effects=("pure_read",),
             async_mode="never",
