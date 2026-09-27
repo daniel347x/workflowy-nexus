@@ -176,17 +176,17 @@ LEGACY_TOOL_MAPPING = (
     _mapped(
         "read_text_snippet",
         "beacon.snippet",
-        "One source_handle replaces auto-detected legacy input; canonical context defaults to 20.",
+        "One source_handle replaces auto-detected legacy input; canonical beacon.snippet numbers and length-guards its output (context defaults to 0); pass numbering='none', max_lines=0, context=20 for the legacy raw text.",
     ),
     _mapped(
         "read_text_snippet_by_uuid",
         "beacon.snippet",
-        "Mapped-node UUID is supplied as source_handle; canonical context defaults to 20.",
+        "Mapped-node UUID is supplied as source_handle; canonical beacon.snippet numbers and length-guards its output (context defaults to 0); pass numbering='none', max_lines=0, context=20 for the legacy raw text.",
     ),
     _mapped(
         "read_text_snippet_by_symbol",
         "beacon.snippet",
-        "Mapped source symbol is supplied as source_handle; canonical context defaults to 20.",
+        "Mapped source symbol is supplied as source_handle; canonical beacon.snippet numbers and length-guards its output (context defaults to 0); pass numbering='none', max_lines=0, context=20 for the legacy raw text.",
     ),
     _mapped("read_uuid_from_symbol", "beacon.resolve"),
     _mapped("read_uuid_from_anchor_point", "anchor.point.resolve"),

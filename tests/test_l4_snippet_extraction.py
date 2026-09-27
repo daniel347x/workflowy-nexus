@@ -76,6 +76,57 @@ def test_l4_extracts_python_ast_qualname_snippet():
     # provenance: the original handle is echoed back
     assert result["beacon_node_id"] == AST_UUID
     assert result["start_line"] >= 1 and result["end_line"] >= result["start_line"]
+    # U01 §9.1 item 23: the builder carries the WHOLE file it read, and the
+    # snippet view numbers the def line with its TRUE file line number.
+    with open(MAPPED_FILE, "r", encoding="utf-8") as handle:
+        disk_lines = handle.read().splitlines()
+    assert result["file_lines"] == disk_lines
+    from workflowy_mcp.snippet_view import (
+        normalize_snippet_view_params,
+        render_snippet_view,
+    )
+
+    view = render_snippet_view(result, normalize_snippet_view_params({}))
+    def_line_number = result["core_start_line"]
+    assert disk_lines[def_line_number - 1].lstrip().startswith("def ")
+    assert f"{def_line_number} | " in view
+
+
+def test_l4_file_top_text_node_spans_the_whole_file(tmp_path):
+    """U01 §9.1 item 24 — a text-like file node with no metadata reads file_top:
+    core_end_line is len(lines) while start_line/end_line/snippet equal today's
+    values for the same context (the anchored-search values when a needle
+    matches, file_top's own window when it does not)."""
+    file_path = tmp_path / "note.txt"
+    file_path.write_text("\n".join(f"L{i}" for i in range(1, 51)) + "\n", encoding="utf-8")
+    client = _L4Client()
+    file_node = {"id": FILE_UUID, "name": "note.txt", "note": f"Path: {file_path}"}
+    # A name whose search token matches NOTHING in the file -> file_top branch.
+    text_node = {"id": AST_UUID, "name": "missing needle xyz", "parent_id": FILE_UUID}
+    nodes = {FILE_UUID: file_node, AST_UUID: text_node}
+    result = asyncio.run(
+        client.get_code_snippet_for_resolved_node(AST_UUID, text_node, nodes, 2)
+    )
+    assert result["success"] is True
+    assert result["resolution_strategy"] == "file_top"
+    assert result["core_end_line"] == len(result["file_lines"]) == 50
+    assert result["start_line"] == 1 and result["end_line"] == 4
+    assert result["snippet"] == "\n".join(result["file_lines"][0:4])
+
+    # The anchored-search branch keeps its discovered span; only core_end_line
+    # widens to the whole file.
+    anchored = {"id": AST_UUID, "name": "L25", "parent_id": FILE_UUID}
+    result2 = asyncio.run(
+        client.get_code_snippet_for_resolved_node(AST_UUID, anchored, nodes, 2)
+    )
+    assert result2["resolution_strategy"] == "file_anchor_search"
+    # The anchored branch keeps its discovered core span unchanged.
+    assert result2["core_end_line"] == 27
+    assert result2["start_line"] == 23 and result2["end_line"] == 27
+    assert result2["core_start_line"] == 23
+    assert result2["snippet"] == "\n".join(
+        result2["file_lines"][22:27]
+    )
 
 
 def test_l4_missing_file_ancestor_raises():

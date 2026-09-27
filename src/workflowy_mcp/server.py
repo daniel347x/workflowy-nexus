@@ -211,10 +211,16 @@ from .lens_spec import (
 from .mcp_api_registry import (
     OperationRegistry,
     OperationSpec,
+    OperationValidationError,
     dispatch_operation,
     make_error,
     make_job_record,
     make_mutation_ack,
+)
+from .snippet_view import (
+    SnippetViewOptions,
+    normalize_snippet_view_params,
+    render_snippet_view,
 )
 from .merge_slice_groups_policy import (
     collect_effective_slice_leaf_ids,
@@ -33991,18 +33997,21 @@ def _looks_like_uuid_source_handle(value: str) -> bool:
 
 # @beacon[
 #   id=mcp-api@beacon-snippet-impl,
-#   role=async _beacon_snippet_impl(source_handle, file_path, symbol_kind, context),
+#   role=async _beacon_snippet_impl(source_handle, file_path, symbol_kind, view),
 #   slice_labels=nexus--mcp-api,nexus--architecture,ra-read-text-snippet,
 #   kind=ast,
-#   comment=Unified S08 live source reader behind beacon.snippet. UUID-shaped handles keep the forgiving UUID-first/symbol-fallback posture; source symbols use the existing client resolver with retry-without-file_path. Returns raw source text.
+#   comment=Unified S08 live source reader behind beacon.snippet. UUID-shaped handles keep the forgiving UUID-first/symbol-fallback posture; source symbols use the existing client resolver with retry-without-file_path. Resolves live with context=0 (no engine padding — context is a render-layer knob), then returns the numbered, length-guarded snippet view from snippet_view.render_snippet_view.
 # ]
 async def _beacon_snippet_impl(
     source_handle: str,
     file_path: str | None = None,
     symbol_kind: str = "auto",
-    context: int = 20,
+    view: SnippetViewOptions | None = None,
 ) -> str:
     """Read live mapped source by UUID-shaped handle or source symbol."""
+
+    if view is None:
+        view = normalize_snippet_view_params({})
 
     candidate = str(source_handle or "").strip()
     if not candidate:
@@ -34013,9 +34022,9 @@ async def _beacon_snippet_impl(
 
     if _looks_like_uuid_source_handle(candidate):
         try:
-            return await _read_text_snippet_impl(
+            result = await _read_text_snippet_result_impl(
                 input_str=candidate,
-                context=context,
+                context=0,
                 explicit_uuid=True,
             )
         except Exception as exc:  # noqa: BLE001
@@ -34023,6 +34032,14 @@ async def _beacon_snippet_impl(
                 "source_read_failed",
                 f"Could not read mapped source for {candidate!r}: {exc}",
                 _beacon_source_error_extra(exc),
+            ) from exc
+        try:
+            return render_snippet_view(result, view)
+        except (KeyError, TypeError) as exc:
+            raise _BeaconOperationError(
+                "source_read_failed",
+                f"Snippet result for {candidate!r} lacks the line data needed "
+                f"to render it: {exc}",
             ) from exc
 
     client = get_client()
@@ -34035,7 +34052,7 @@ async def _beacon_snippet_impl(
                 file_path=path_arg,
                 symbol=candidate,
                 symbol_kind=symbol_kind,
-                context=context,
+                context=0,
             )
             if _rate_limiter:
                 _rate_limiter.on_success()
@@ -34076,8 +34093,14 @@ async def _beacon_snippet_impl(
                 _beacon_source_error_extra(original),
             ) from original
 
-    snippet = result.get("snippet", "")
-    return snippet if isinstance(snippet, str) else str(snippet)
+    try:
+        return render_snippet_view(result, view)
+    except (KeyError, TypeError) as exc:
+        raise _BeaconOperationError(
+            "source_read_failed",
+            f"Snippet result for {candidate!r} lacks the line data needed "
+            f"to render it: {exc}",
+        ) from exc
 
 
 # @beacon[
@@ -34433,14 +34456,23 @@ def build_beacon_registry() -> OperationRegistry:
 
     async def _snippet(params: dict[str, Any]) -> Any:
         try:
+            view = normalize_snippet_view_params(params)
             return await _beacon_snippet_impl(
                 params["source_handle"],
                 params.get("file_path"),
                 str(params.get("symbol_kind") or "auto"),
-                int(params.get("context", 20)),
+                view,
             )
         except _BeaconOperationError as exc:
             return _beacon_error_result(registry, "snippet", exc)
+        except OperationValidationError as exc:
+            return make_error(
+                family="beacon",
+                operation="beacon.snippet",
+                code=exc.code,
+                message=exc.message,
+                operation_spec=registry.resolve("snippet"),
+            )
 
     async def _resolve(params: dict[str, Any]) -> Any:
         if not str(params["source_handle"] or "").strip():
@@ -34538,7 +34570,12 @@ def build_beacon_registry() -> OperationRegistry:
             family="beacon",
             verb="snippet",
             cache_backed=True,
-            summary="Read live mapped source text by source symbol or mapped-node UUID.",
+            summary=(
+                "Read one mapped symbol live from disk, numbered like node.read "
+                "(file line numbers); spans over 64 lines show head and tail with "
+                "an elision row; start_line/end_line/limit read any window, in "
+                "file or symbol-relative lines."
+            ),
             side_effects=("pure_read",),
             async_mode="never",
             params_schema={
@@ -34547,14 +34584,32 @@ def build_beacon_registry() -> OperationRegistry:
                     "source_handle": source_handle,
                     "file_path": string_null,
                     "symbol_kind": symbol_kind,
-                    "context": {"type": "integer"},
+                    "context": {"type": "integer", "description": "Extra lines before and after what is shown, outside the guard. Default 0."},
+                    "numbering": {"type": "string", "enum": ["file", "relative", "none"], "description": "file: rows carry file line numbers; relative: rows carry symbol-relative numbers (1 = the span's first line; 0, -1, ... above it); none: raw lines, no header, no gutter. Default file."},
+                    "coordinates": {"type": "string", "enum": ["file", "relative"], "description": "The coordinate system of start_line/end_line; defaults to relative when numbering='relative', else file."},
+                    "start_line": {"type": ["integer", "null"], "description": "First line of an explicit window, inclusive, in coordinates. Default none."},
+                    "end_line": {"type": ["integer", "null"], "description": "Last line of an explicit window, inclusive, in coordinates. Default none."},
+                    "limit": {"type": ["integer", "null"], "description": "Number of lines of an explicit window (with start_line: from it; alone: from the span's first line). Default none."},
+                    "max_lines": {"type": "integer", "description": "The guard threshold, measured on the span; 0 disables the guard. Default 64."},
+                    "size_only": {"type": "boolean", "description": "Return only the header line (a size preview). Default false."},
                 },
                 "required": ["source_handle"],
                 "additionalProperties": False,
             },
             returns={
                 "description": (
-                    "Raw live source text, not an envelope. source_handle accepts a mapped source symbol or mapped-node UUID. "
+                    "Live source text of one mapped symbol, read from disk at call time (the nodes cache only locates the file). "
+                    "DEFAULT: a header line \"[snippet: <file> | lines S-E of N | L lines, B bytes, ~T tokens]\" (T estimated at 3 bytes per token), "
+                    "then the symbol's lines numbered like node.read (\"123 | code\", file line numbers). Copy code from the rows WITHOUT the \"N | \" prefixes, as with node.read. "
+                    "numbering=\"relative\" numbers from the symbol's first line (1; 0 and negatives are the lines above it); numbering=\"none\" returns raw lines with no header and no numbers "
+                    "(numbering=\"none\", max_lines=0, context=20 reproduces the pre-2026-09-27 output). "
+                    "THE SPAN is what the Cartographer parser reports for the symbol: a beaconed symbol starts at the top of its beacon comment block; "
+                    "an unbeaconed Python/JS/TS/Vue symbol starts at its def/class line (decorators above it lie outside the span: add context, or pass a start_line of 0 or below with coordinates=\"relative\"); "
+                    "a span beacon runs from its open block to its close block; a Markdown heading runs to the next heading of the same or higher level; a file node spans the whole file. "
+                    "GUARD: when the span is longer than max_lines (default 64; 0 turns the guard off) and no start_line, end_line or limit is given, the first 3/4 and last 1/4 of max_lines are shown with ONE \"...\" row naming the lines left out and the start_line/end_line that read them. "
+                    "start_line/end_line (inclusive) or limit ALWAYS override the guard; they are read in the coordinates named by coordinates (default: relative when numbering=\"relative\", else file) and may reach outside the span, clamped to the file. "
+                    "context adds lines before and after, never counted by the guard (default 0). size_only=true returns only the header (a size preview). "
+                    "source_handle accepts a mapped source symbol or mapped-node UUID. "
                     "Markdown is reliably addressable by mapped-node UUID; Markdown heading-symbol resolution is not advertised. "
                     "ADVISORY FRAMING (system-state conditions): the top of the returned text may carry ONE advisory line "
                     "per active system-state warning/error condition (e.g. a coherence failure notice); these lines are "
@@ -34562,11 +34617,14 @@ def build_beacon_registry() -> OperationRegistry:
                     "whenever they appear."
                 )
             },
-            examples=({"call": {"verb": "snippet", "params": {"source_handle": "build_beacon_registry"}}},),
+            examples=(
+                {"call": {"verb": "snippet", "params": {"source_handle": "build_beacon_registry"}}},
+                {"call": {"verb": "snippet", "params": {"source_handle": "build_beacon_registry", "coordinates": "relative", "start_line": 1, "end_line": 5, "context": 2}}},
+            ),
             related=("beacon.resolve",),
             handler=_snippet,
             param_aliases={"beacon_node_id": "source_handle", "symbol": "source_handle"},
-            domain_error_codes=("source_read_failed",),
+            domain_error_codes=("source_read_failed", "invalid_parameter_value"),
         )
     )
     registry.register(
@@ -35793,18 +35851,19 @@ async def beacon(verb: str, params: dict | str | None = None):  # type: ignore[n
 
 
 # @beacon[
-#   id=auto-beacon@_read_text_snippet_impl-lsln,
-#   role=⚡ _read_text_snippet_impl(input_str: str, context: int),
+#   id=auto-beacon@_read_text_snippet_result_impl-x7qa,
+#   role=⚡ _read_text_snippet_result_impl(input_str: str, context: int),
 #   slice_labels=nexus-md-header-path,ra-snippet-range,f9-f12-handlers,ra-reconcile,ra-read-text-snippet,core-v1-keep,
 #   kind=ast,
+#   comment=THE ONE snippet-resolution body (auto/UUID routing, rate-limiter handling, UUID-first with symbol fallback, ambiguity and not-found errors) behind beacon.snippet, read_text_snippet and read_text_snippet_by_uuid. Returns the CLIENT RESULT DICT (file_path, start/end/core lines, snippet, and since U01 file_lines) so the caller can render the numbered, length-guarded view or extract the legacy raw text.
 # ]
-async def _read_text_snippet_impl(
+async def _read_text_snippet_result_impl(
     input_str: str,
     context: int,
     *,
     explicit_uuid: bool = False,
-) -> str:
-    """Shared implementation for read_text_snippet and read_text_snippet_by_uuid.
+) -> dict[str, Any]:
+    """Shared resolution body for beacon.snippet and the legacy snippet tools.
 
     Routing:
     - explicit_uuid=False (read_text_snippet, auto mode): UUID-looking input
@@ -35834,14 +35893,15 @@ async def _read_text_snippet_impl(
         and all(c in "0123456789abcdefABCDEF-" for c in candidate)
     )
 
-    async def _snippet_by_symbol(sym: str) -> str:
-        """Resolve ``sym`` to a snippet through the SHARED symbol pipeline.
+    async def _snippet_by_symbol(sym: str) -> dict[str, Any]:
+        """Resolve ``sym`` through the SHARED symbol pipeline.
 
         Delegates to the client-level ``read_text_snippet_by_symbol`` helper
         (NOT another MCP tool -- FunctionTool objects are not directly
-        awaitable) and returns its ``snippet`` field. This is the auto-mode
-        non-UUID path; on zero/multiple matches it raises exactly what
-        read_text_snippet_by_symbol raises.
+        awaitable) and returns its client result dict (U01: the dict, with
+        file_lines, so the caller can render the numbered view). This is the
+        auto-mode non-UUID path; on zero/multiple matches it raises exactly
+        what read_text_snippet_by_symbol raises.
         """
         if _rate_limiter:
             await _rate_limiter.acquire()
@@ -35864,10 +35924,7 @@ async def _read_text_snippet_impl(
             raise
         if not isinstance(result_local, dict):
             raise RuntimeError("Unexpected result from read_text_snippet_by_symbol")
-        snippet_local = result_local.get("snippet", "")
-        if not isinstance(snippet_local, str):
-            snippet_local = str(snippet_local)
-        return snippet_local
+        return result_local
 
     if not explicit_uuid and not is_likely_uuid:
         # Auto mode, non-UUID-looking input: treat as symbol.
@@ -35907,10 +35964,9 @@ async def _read_text_snippet_impl(
         if not isinstance(result, dict):
             raise RuntimeError("Unexpected result from beacon_get_code_snippet")
         if result.get("success", False):
-            snippet = result.get("snippet", "")
-            if not isinstance(snippet, str):
-                snippet = str(snippet)
-            return snippet
+            # U01: return the client result DICT (with file_lines) — the
+            # legacy raw-text wrapper extracts the snippet field from it.
+            return result
         # success=False is also a UUID-resolution failure -> fall back below.
         uuid_error = RuntimeError(
             result.get("error", "Unknown error from beacon_get_code_snippet")
@@ -36003,10 +36059,8 @@ async def _read_text_snippet_impl(
                     f"but reading its snippet failed: "
                     f"{result2.get('error') if isinstance(result2, dict) else result2!r}"
                 )
-            snippet2 = result2.get("snippet", "")
-            if not isinstance(snippet2, str):
-                snippet2 = str(snippet2)
-            return snippet2
+            # U01: return the client result DICT (with file_lines).
+            return result2
 
     if match_count > 1:
         # AMBIGUOUS: surface the SAME disambiguation the symbol tool would,
@@ -36033,6 +36087,28 @@ async def _read_text_snippet_impl(
         f"(UUID lookup failed: {uuid_error}) and no symbol matched it either. "
         f"Check the UUID, or pass a valid function/class/beacon symbol."
     )
+
+
+# @beacon[
+#   id=auto-beacon@_read_text_snippet_impl-lsln,
+#   role=⚡ _read_text_snippet_impl(input_str: str, context: int),
+#   slice_labels=nexus-md-header-path,ra-snippet-range,f9-f12-handlers,ra-reconcile,ra-read-text-snippet,core-v1-keep,
+#   kind=ast,
+#   comment=Legacy raw-text delegate of _read_text_snippet_result_impl: resolves through the one shared body, then returns only the snippet field as plain text (the pre-2026-09-27 output, byte-identical).
+# ]
+async def _read_text_snippet_impl(
+    input_str: str,
+    context: int,
+    *,
+    explicit_uuid: bool = False,
+) -> str:
+    """Legacy raw-text wrapper: resolve through the one shared resolution
+    body, then return only the snippet field as plain text."""
+    result = await _read_text_snippet_result_impl(
+        input_str, context, explicit_uuid=explicit_uuid
+    )
+    snippet = result.get("snippet", "")
+    return snippet if isinstance(snippet, str) else str(snippet)
 
 
 # Tool: Beacon-based text snippet (read_text_file twin)

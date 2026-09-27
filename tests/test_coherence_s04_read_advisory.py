@@ -143,13 +143,14 @@ def test_node_read_advisory_and_tier2_disclosure(monkeypatch):
 
 def test_beacon_snippet_proceeds_with_advisory_and_disclosure(monkeypatch):
     async def _snippet_impl(*_a, **_kw):
-        return "SOURCE BYTES"
+        # U01 §9.1 item 21: the advisory precedes the snippet HEADER row.
+        return "[snippet: X.py | lines 1-1 of 1 | 1 lines, 13 bytes, ~5 tokens]"
 
     monkeypatch.setattr(server, "_beacon_snippet_impl", _snippet_impl)
     monkeypatch.setattr(server, "get_client", lambda: _double(status=HARD))
     registry = server.build_beacon_registry()
     result = _dispatch(registry, "snippet", {"source_handle": "foo"})
-    assert result.startswith(COHERENCE_READ_ADVISORY_LINE + "\n\nSOURCE BYTES")
+    assert result.startswith(COHERENCE_READ_ADVISORY_LINE + "\n\n[snippet: ")
     spec = registry.resolve("snippet")
     assert "ADVISORY FRAMING" in spec.returns["description"]
 

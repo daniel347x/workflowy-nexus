@@ -110,8 +110,10 @@ def test_beacon_registry_inventory_effects_errors_examples_and_registration():
 def test_beacon_registry_routes_all_six_verbs_with_exact_unpack(monkeypatch):
     calls = []
 
-    async def snippet(handle, file_path=None, symbol_kind="auto", context=20):
-        calls.append(("snippet", handle, file_path, symbol_kind, context))
+    async def snippet(handle, file_path=None, symbol_kind="auto", view=None):
+        # U01: the registry normalizes params into a SnippetViewOptions and
+        # passes it as the fourth argument; context rides inside the view.
+        calls.append(("snippet", handle, file_path, symbol_kind, view))
         return "RAW SOURCE"
 
     async def resolve(handle, file_path=None, symbol_kind="auto"):
@@ -210,8 +212,12 @@ def test_beacon_registry_routes_all_six_verbs_with_exact_unpack(monkeypatch):
         == "J"
     )
 
-    assert calls == [
-        ("snippet", "fn", "server.py", "ast", 31),
+    assert calls[0][:4] == ("snippet", "fn", "server.py", "ast")
+    from workflowy_mcp.snippet_view import SnippetViewOptions
+
+    assert isinstance(calls[0][4], SnippetViewOptions)
+    assert calls[0][4].context == 31
+    assert calls[1:] == [
         ("resolve", "fn", None, "name"),
         (
             "mutate",
@@ -283,28 +289,51 @@ def test_beacon_snippet_uuid_and_symbol_postures_and_standardized_failure(monkey
 
     async def shared_reader(input_str, context, *, explicit_uuid=False):
         uuid_calls.append((input_str, context, explicit_uuid))
-        return "UUID SOURCE"
+        return {
+            "success": True,
+            "snippet": "UUID SOURCE",
+            "file_path": "X.py",
+            "file_lines": ["UUID SOURCE"],
+            "core_start_line": 1,
+            "core_end_line": 1,
+        }
 
-    monkeypatch.setattr(server, "_read_text_snippet_impl", shared_reader)
+    # U01: the UUID leg resolves through _read_text_snippet_result_impl and
+    # renders the returned dict as the numbered view.
+    monkeypatch.setattr(server, "_read_text_snippet_result_impl", shared_reader)
     uuid = "12345678-1234-1234-1234-123456789abc"
-    assert asyncio.run(server._beacon_snippet_impl(uuid, context=22)) == "UUID SOURCE"
-    assert uuid_calls == [(uuid, 22, True)]
+    out = asyncio.run(server._beacon_snippet_impl(uuid))
+    assert uuid_calls == [(uuid, 0, True)]
+    assert out.startswith("[snippet: X.py | lines 1-1 of 1 |")
+    assert "1 | UUID SOURCE" in out
 
     class Client:
         def __init__(self):
             self.paths = []
+            self.contexts = []
 
         async def read_text_snippet_by_symbol(self, *, file_path, symbol, symbol_kind, context):
             self.paths.append(file_path)
+            self.contexts.append(context)
             if file_path:
                 raise RuntimeError("bad path")
-            return {"success": True, "snippet": "SYMBOL SOURCE"}
+            return {
+                "success": True,
+                "snippet": "SYMBOL SOURCE",
+                "file_path": "X.py",
+                "file_lines": ["SYMBOL SOURCE"],
+                "core_start_line": 1,
+                "core_end_line": 1,
+            }
 
     client = Client()
     monkeypatch.setattr(server, "get_client", lambda: client)
     monkeypatch.setattr(server, "_rate_limiter", None)
-    assert asyncio.run(server._beacon_snippet_impl("fn", "wrong.py", "ast", 17)) == "SYMBOL SOURCE"
+    out = asyncio.run(server._beacon_snippet_impl("fn", "wrong.py", "ast", None))
     assert client.paths == ["wrong.py", None]
+    assert client.contexts == [0, 0]
+    assert out.startswith("[snippet: X.py | lines 1-1 of 1 |")
+    assert "1 | SYMBOL SOURCE" in out
 
     async def fail(*_args, **_kwargs):
         raise server._BeaconOperationError(

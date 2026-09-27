@@ -260,3 +260,176 @@ def test_numbered_rows_come_from_the_one_formatter(monkeypatch):
     assert calls, "numbered output must reuse format_note_lines"
     assert calls[0][1]["start_line"] == 51 and calls[0][1]["width"] == 2
     assert "51 | L51" in out
+
+
+# ---------------------------------------------------------------------------
+# Integration: beacon.snippet through the registry (§9.1 items 17–20, 22)
+# ---------------------------------------------------------------------------
+
+import asyncio  # noqa: E402
+
+from workflowy_mcp import server  # noqa: E402
+from workflowy_mcp.mcp_api_registry import dispatch_operation  # noqa: E402
+
+
+_UUID = "12345678-1234-1234-1234-123456789abc"
+
+
+def _client_dict(context_width=0):
+    lines = _lines()
+    return {
+        "success": True,
+        "snippet": "\n".join(lines[99:110]),
+        "file_path": "X.py",
+        "file_lines": lines,
+        "core_start_line": 100,
+        "core_end_line": 110,
+        "start_line": max(1, 100 - context_width),
+        "end_line": min(200, 110 + context_width),
+        "beacon_line": 100,
+    }
+
+
+def _snippet_client(calls):
+    class Client:
+        async def read_text_snippet_by_symbol(self, *, file_path, symbol, symbol_kind, context):
+            calls.append(
+                {
+                    "file_path": file_path,
+                    "symbol": symbol,
+                    "symbol_kind": symbol_kind,
+                    "context": context,
+                }
+            )
+            return _client_dict()
+
+    return Client()
+
+
+def test_symbol_leg_default_numbered_with_render_context(monkeypatch):
+    """§9.1 item 17 — defaults number rows; context moves to the render layer."""
+    calls = []
+    monkeypatch.setattr(server, "get_client", lambda: _snippet_client(calls))
+    monkeypatch.setattr(server, "_rate_limiter", None)
+    registry = server.build_beacon_registry()
+
+    out = asyncio.run(
+        dispatch_operation(
+            registry, "snippet", {"source_handle": "my_func", "context": 7}
+        )
+    )
+
+    assert out.startswith("[snippet: X.py | lines")
+    assert "100 | L100" in out and "110 | L110" in out
+    # The client was called with context=0 even though the caller passed 7...
+    assert calls[0]["context"] == 0
+    # ...and the 7 context lines are rendered around the span instead.
+    assert " 93 | L93" in out and "117 | L117" in out
+
+
+def test_uuid_leg_uses_zero_context_and_explicit_uuid(monkeypatch):
+    """§9.1 item 18 — the UUID leg resolves through the shared result impl."""
+    calls = []
+
+    async def reader(input_str, context, *, explicit_uuid=False):
+        calls.append((input_str, context, explicit_uuid))
+        return _client_dict()
+
+    monkeypatch.setattr(server, "_read_text_snippet_result_impl", reader)
+    registry = server.build_beacon_registry()
+
+    out = asyncio.run(
+        dispatch_operation(registry, "snippet", {"source_handle": _UUID})
+    )
+
+    assert calls == [(_UUID, 0, True)]
+    assert out.startswith("[snippet: X.py | lines")
+    assert "100 | L100" in out
+
+
+def test_missing_line_data_is_a_source_read_failure(monkeypatch):
+    """§9.1 item 19 — an old fake without line data fails loudly, no traceback."""
+
+    class OldClient:
+        async def read_text_snippet_by_symbol(self, *, file_path, symbol, symbol_kind, context):
+            return {"success": True, "snippet": "x"}
+
+    monkeypatch.setattr(server, "get_client", lambda: OldClient())
+    monkeypatch.setattr(server, "_rate_limiter", None)
+    registry = server.build_beacon_registry()
+
+    result = asyncio.run(
+        dispatch_operation(registry, "snippet", {"source_handle": "my_func"})
+    )
+    assert result["error"]["code"] == "source_read_failed"
+    assert "lacks the line data" in result["error"]["message"]
+
+
+def test_parameter_errors_reach_the_agent_as_envelopes(monkeypatch):
+    """§9.1 item 20 — invalid windows/enums return typed error envelopes."""
+    monkeypatch.setattr(server, "get_client", lambda: _snippet_client([]))
+    monkeypatch.setattr(server, "_rate_limiter", None)
+    registry = server.build_beacon_registry()
+
+    past = asyncio.run(
+        dispatch_operation(
+            registry, "snippet", {"source_handle": "fn", "start_line": 0}
+        )
+    )
+    assert past["error"]["code"] == "invalid_parameter_value"
+
+    combo = asyncio.run(
+        dispatch_operation(
+            registry,
+            "snippet",
+            {"source_handle": "fn", "end_line": 5, "limit": 5},
+        )
+    )
+    assert combo["error"]["code"] == "invalid_parameter_combination"
+
+    bogus = asyncio.run(
+        dispatch_operation(
+            registry, "snippet", {"source_handle": "fn", "numbering": "bogus"}
+        )
+    )
+    assert bogus["error"]["code"] == "invalid_enum_value"
+
+
+def test_legacy_raw_text_wrapper_paths_unchanged(monkeypatch):
+    """§9.1 item 22 (compat) — _read_text_snippet_impl still returns raw text."""
+    class Client:
+        def __init__(self):
+            self.candidates_called = 0
+
+        async def read_text_snippet_by_symbol(self, *, file_path=None, symbol=None, symbol_kind="auto", context=10, return_candidates_only=False):
+            if return_candidates_only:
+                self.candidates_called += 1
+                return {
+                    "success": True,
+                    "match_count": 1,
+                    "candidates": [{"uuid": _UUID, "name": "fn"}],
+                }
+            return {"success": True, "snippet": "SYMBOL RAW"}
+
+        async def beacon_get_code_snippet(self, *, beacon_node_id, context=10):
+            if beacon_node_id == _UUID and self.candidates_called:
+                return {"success": True, "snippet": "FALLBACK RAW"}
+            raise RuntimeError("uuid miss")
+
+    client = Client()
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    monkeypatch.setattr(server, "_rate_limiter", None)
+
+    # Auto-symbol path.
+    assert asyncio.run(server._read_text_snippet_impl("fn", 10)) == "SYMBOL RAW"
+    # UUID success path.
+    assert (
+        asyncio.run(server._read_text_snippet_impl(_UUID, 10, explicit_uuid=True))
+        == "FALLBACK RAW"
+    )
+    # Unique-fallback path: UUID miss -> candidates -> resolved UUID read.
+    client.candidates_called = 0
+    assert (
+        asyncio.run(server._read_text_snippet_impl(_UUID, 10, explicit_uuid=True))
+        == "FALLBACK RAW"
+    )
