@@ -314,8 +314,10 @@ def test_mcp_file_and_modal_markdown_are_byte_identical(monkeypatch, tmp_path):
     )
     assert written["success"] is True
     modal = _run_modal(monkeypatch, cache=cache, config=config)
-    assert agent["preview_markdown"] == path.read_text(encoding="utf-8")
-    assert agent["preview_markdown"] == modal["markdown"]
+    # U01 §9.2 item 30: the agent leg receives the raw Markdown string, and it
+    # is byte-identical to the file bytes and to the modal's Markdown.
+    assert isinstance(agent, str)
+    assert agent == path.read_text(encoding="utf-8") == modal["markdown"]
 
 
 def test_render_spec_modal_readback_reprojects_lens_exactly(monkeypatch):

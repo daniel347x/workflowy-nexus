@@ -22283,7 +22283,7 @@ async def _glimpse_read_modal(
 #   id=slice-groups@_shape_glimpse_family_return,
 #   slice_labels=nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=THE ONE agent-facing output-contract finalizer for the GLIMPSE FAMILY of MCP tools (workflowy_glimpse + lightning_rod). Given the rich internal result dict every render helper builds, it delivers to the AGENT exactly what the human wants to see -- and nothing redundant. Rule: (1) output_file set -> pass the file-write summary through unchanged (the disk write is the deliverable, not the string). (2) result is not a dict -> already a bare value, pass through. (3) MARKDOWN / RAW-TEXT mode -- a RENDERED TEXT STRING is present -> return it RAW (real newlines, like read_text_file), NOTHING ELSE: preview_markdown (every Markdown-mode render across GLIMPSE live-DOM / slice_group / raw root_uuid / render_spec modal+blob / dom_capture, AND Lightning Rod render_tags/render_search/render_symbols) OR preview_text (the Lightning Rod gather raw-text tag outline, byte-identical to the modal's Gather). The rendered string IS the whole semantic payload in this mode, so no envelope is wanted. This is the single future-proof seam: ANY future raw-text mode just fills preview_text (or preview_markdown) and is delivered raw with ZERO further change here. (4) FULL / UUID mode -- a preview_tree is present -> return the STRUCTURED DICT, preserving preview_tree AND all the genuinely-useful metadata (node_count, depth, _source, render_scope, since_applied, ...), but STRIPPING ONLY the redundant CONTENT twins: `rows` (modal tree-view metadata that duplicates preview_tree) and any stray preview_markdown/preview_text; additionally, when headings_only=True (the compact UUID-harvest pass), strip bulky live-DOM raw `root`/`children` to keep the payload small. Full mode is for structural / UUID work, so the stats ARE wanted here -- only the duplicative rows/markdown clutter is dropped. (5) everything else (errors success:false, push_to_modal acks, gather's structured tag list when preview_text is somehow absent, empty payloads with neither field) -> pass the structured dict through unchanged so failures/acks still signal correctly. The rich internal payloads (rows, render_scope, since_applied, node_count) are LEFT INTACT on the helper returns -- they still flow to the browser/modal WS reply handlers that need them; this finalizer only shapes the AGENT-facing tool return. preview_markdown is checked before preview_text before preview_tree: at most one is ever populated on a given result, so order is belt-and-suspenders.
+#   comment=THE ONE agent-facing output-contract finalizer for the GLIMPSE FAMILY of MCP tools -- its consumers are the glimpse family (workflowy_glimpse), lightning_rod, anchor.dock.render, and slice_group render/sift/merge.render. Given the rich internal result dict every render helper builds, it delivers to the AGENT exactly what the human wants to see -- and nothing redundant. Rule: (1) output_file set -> pass the file-write summary through unchanged (the disk write is the deliverable, not the string). (2) result is not a dict -> already a bare value, pass through. (3) MARKDOWN / RAW-TEXT mode -- a RENDERED TEXT STRING is present -> return it RAW (real newlines, like read_text_file), NOTHING ELSE: preview_markdown (every Markdown-mode render across GLIMPSE live-DOM / slice_group / raw root_uuid / render_spec modal+blob / dom_capture, AND Lightning Rod render_tags/render_search/render_symbols) OR preview_text (the Lightning Rod gather raw-text tag outline, byte-identical to the modal's Gather). The rendered string IS the whole semantic payload in this mode, so no envelope is wanted. This is the single future-proof seam: ANY future raw-text mode just fills preview_text (or preview_markdown) and is delivered raw with ZERO further change here. (4) FULL / UUID mode -- a preview_tree is present -> return the STRUCTURED DICT, preserving preview_tree AND all the genuinely-useful metadata (node_count, depth, _source, render_scope, since_applied, ...), but STRIPPING ONLY the redundant CONTENT twins: `rows` (modal tree-view metadata that duplicates preview_tree) and any stray preview_markdown/preview_text; additionally, when headings_only=True (the compact UUID-harvest pass), strip bulky live-DOM raw `root`/`children` to keep the payload small. Full mode is for structural / UUID work, so the stats ARE wanted here -- only the duplicative rows/markdown clutter is dropped. (5) everything else (errors success:false, push_to_modal acks, gather's structured tag list when preview_text is somehow absent, empty payloads with neither field) -> pass the structured dict through unchanged so failures/acks still signal correctly. The rich internal payloads (rows, render_scope, since_applied, node_count) are LEFT INTACT on the helper returns -- they still flow to the browser/modal WS reply handlers that need them; this finalizer only shapes the AGENT-facing tool return. preview_markdown is checked before preview_text before preview_tree: at most one is ever populated on a given result, so order is belt-and-suspenders.
 # ]
 # @carto-group id=server-group-5 label="Server group five"
 
@@ -33345,7 +33345,7 @@ _SLICE_GROUP_HANDLE_GRAMMAR = (
 #   role=ƒ build_slice_group_registry(),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--config,
 #   kind=ast,
-#   comment=Slice Group registry and existing render-recipe origin. Render/sift/merge.render lower simple forms through ONE pure grammar and snapshot interpretation before the unchanged render_lens pipeline; formal lens requests and merge.persist retain their grammar. Schemas/describe/errors remain registry-owned; recipe match_scope defaults name, sift query defaults name_and_note.
+#   comment=Slice Group registry and existing render-recipe origin. Render/sift/merge.render lower simple forms through ONE pure grammar and snapshot interpretation before the unchanged render_lens pipeline; formal lens requests and merge.persist retain their grammar. Schemas/describe/errors remain registry-owned; recipe match_scope defaults name, sift query defaults name_and_note. Render/sift/merge.render return through _shape_glimpse_family_return: raw Markdown by default, the structured result without rows when as_markdown=false.
 # ]
 def build_slice_group_registry() -> OperationRegistry:
     """Build the S07 ``slice_group`` registry, including merge and purge."""
@@ -33429,7 +33429,7 @@ def build_slice_group_registry() -> OperationRegistry:
 
     async def _render_recipe(
         params: dict[str, Any], *, sift: bool, operation_verb: str | None = None
-    ) -> dict[str, Any]:
+    ) -> Any:
         resolved_verb = operation_verb or ("sift" if sift else "render")
         operation_spec = registry.resolve(resolved_verb)
         if operation_spec is None:  # pragma: no cover - registry construction invariant
@@ -33524,20 +33524,25 @@ def build_slice_group_registry() -> OperationRegistry:
                 headings_only=bool(headings_only),
                 ancestor_notes=bool(params.get("ancestor_notes") or False),
             )
-        return await _lightning_rod_render_lens(
+        result = await _lightning_rod_render_lens(
             render_spec,
             output_file=params.get("output_file"),
             target_tab=params.get("target_tab"),
             operation_spec=operation_spec,
         )
+        return _shape_glimpse_family_return(
+            result,
+            output_file=params.get("output_file"),
+            headings_only=bool(headings_only),
+        )
 
-    async def _render(params: dict[str, Any]) -> dict[str, Any]:
+    async def _render(params: dict[str, Any]) -> Any:
         return await _render_recipe(params, sift=False)
 
-    async def _sift(params: dict[str, Any]) -> dict[str, Any]:
+    async def _sift(params: dict[str, Any]) -> Any:
         return await _render_recipe(params, sift=True)
 
-    async def _merge_render(params: dict[str, Any]) -> dict[str, Any]:
+    async def _merge_render(params: dict[str, Any]) -> Any:
         return await _render_recipe(
             params,
             sift=False,
@@ -33768,7 +33773,7 @@ def build_slice_group_registry() -> OperationRegistry:
                 "'name' independently."
             ),
         },
-        "as_markdown": {"type":"boolean"},
+        "as_markdown": {"type":"boolean","description":"true (default): return the rendered document as a raw Markdown string; false: return the established structured render result with preview_tree and metadata."},
         "output_file": {
             "type": ["string", "null"],
             "description": (
@@ -33811,7 +33816,7 @@ def build_slice_group_registry() -> OperationRegistry:
             ),
             side_effects=("render","modal_push","artifact_write"), async_mode="never",
             params_schema={"type":"object","properties":render_properties,"required":["lens"],"additionalProperties":False},
-            returns={"description":"Structured GLIMPSE-family render payload with canonical lens and render_scope echo. Simple forms: Recruiting or {group:'Recruiting'} → group atom; {tags:['x'],root:'UUID'} → tags atom (name-only, full slice postfix policy); {dock:'UUID'} or a bare Dock handle → subtree atom stopping at child Docks; {dock:'UUID',descend:true} traverses them. A symbol list is not a lens atom: use lightning_rod.render_symbols. An estate AP is multiple views: use glimpse estate. Formal LensSpec remains {kind:'group',group_handle,root_handle?,match_scope?}, {kind:'tags',root_handle,tags,match_scope?}, {kind:'subtree',root_handle,descend?}, or {kind:'merge',operation:'union'|'intersection'|'difference',inputs:[LensSpec,...]}. Simple forms are top-level alternatives, not new recursive atom kinds. Descend is semantic, not a view override; formal subtrees still default all."},
+            returns={"description":"Raw Markdown string (as_markdown=true, the default); the structured render result (preview_tree, canonical lens, render_scope echo and metadata) when as_markdown=false; a file-write summary when output_file is set; or a modal acknowledgement when push_to_modal is set. Simple forms: Recruiting or {group:'Recruiting'} → group atom; {tags:['x'],root:'UUID'} → tags atom (name-only, full slice postfix policy); {dock:'UUID'} or a bare Dock handle → subtree atom stopping at child Docks; {dock:'UUID',descend:true} traverses them. A symbol list is not a lens atom: use lightning_rod.render_symbols. An estate AP is multiple views: use glimpse estate. Formal LensSpec remains {kind:'group',group_handle,root_handle?,match_scope?}, {kind:'tags',root_handle,tags,match_scope?}, {kind:'subtree',root_handle,descend?}, or {kind:'merge',operation:'union'|'intersection'|'difference',inputs:[LensSpec,...]}. Simple forms are top-level alternatives, not new recursive atom kinds. Descend is semantic, not a view override; formal subtrees still default all."},
             examples=(
                 {"call":{"verb":"render","params":{"lens":{"kind":"group","group_handle":"Architecture"}}}},
                 {"call":{"verb":"render","params":{"lens":"Recruiting"}}},
@@ -33849,7 +33854,7 @@ def build_slice_group_registry() -> OperationRegistry:
             ),
             side_effects=("render","modal_push","artifact_write"), async_mode="never",
             params_schema={"type":"object","properties":sift_properties,"required":["lens","query"],"additionalProperties":False},
-            returns={"description":"Structured compact render; headings_only defaults true and zero matches succeed explicitly."},
+            returns={"description":"Raw Markdown string by default (headings_only defaults true; zero matches return \"No matches.\"); the structured result when as_markdown=false; a file-write summary with output_file; a modal acknowledgement with push_to_modal."},
             examples=({"call":{"verb":"sift","params":{"lens":{"kind":"group","group_handle":"Architecture"},"query":"resolver OR normalization"}}},),
             related=("slice_group.render","lightning_rod.render_search"), handler=_sift,
             param_aliases={"since":"recent","tail":"recent"},
@@ -33863,7 +33868,7 @@ def build_slice_group_registry() -> OperationRegistry:
             summary="Render a top-level recursive union, intersection, or ordered-difference recipe, or one simple form as on slice_group.render, without writing tags or configuration.",
             side_effects=("render","modal_push","artifact_write"), async_mode="never",
             params_schema={"type":"object","properties":dict(common_view_properties),"required":["lens"],"additionalProperties":False},
-            returns={"description":"The same canonical render_lens result and modal lifecycle as slice_group.render."},
+            returns={"description":"The same return shapes and modal lifecycle as slice_group.render: raw Markdown by default, the structured result when as_markdown=false."},
             examples=({"call":{"verb":"merge.render","params":{"lens":{"kind":"merge","operation":"union","inputs":[{"kind":"group","group_handle":"A"},{"kind":"group","group_handle":"B"}]}}}},),
             related=("slice_group.merge.persist","slice_group.render"), handler=_merge_render,
             param_aliases={"since":"recent","tail":"recent"},

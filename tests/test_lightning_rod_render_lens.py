@@ -115,10 +115,16 @@ def _install_context_and_tail(monkeypatch, cache, groups):
             "success": True,
             "node_count": 1,
             "depth": 1,
-            "preview_markdown": "rendered\n",
             "_test_tree": kwargs["final_subtree"],
             "_test_spec": kwargs["spec"],
         }
+        # U01: mirror the real Stage-2 contract — Markdown mode fills
+        # preview_markdown, full mode fills preview_tree — so the dispatch
+        # leg exercises the same finalizer seam the agent sees.
+        if kwargs["spec"].as_markdown:
+            payload["preview_markdown"] = "rendered\n"
+        else:
+            payload["preview_tree"] = [{"id": "R"}]
         payload.update(kwargs["source_meta"])
         return payload
 
@@ -143,8 +149,12 @@ def test_render_canonicalizes_recipe_materializes_lca_and_ignores_saved_sort(mon
     calls = _install_context_and_tail(monkeypatch, cache, groups)
     registry = server.build_slice_group_registry()
 
+    # U01: as_markdown=false so the structured dict (with _test_tree/_test_spec)
+    # still reaches the test; the Markdown-default leg returns the raw string.
     result = asyncio.run(
-        dispatch_operation(registry, "render", {"lens": _union_lens()})
+        dispatch_operation(
+            registry, "render", {"lens": _union_lens(), "as_markdown": False}
+        )
     )
 
     assert result["success"] is True
@@ -165,6 +175,11 @@ def test_render_canonicalizes_recipe_materializes_lca_and_ignores_saved_sort(mon
     assert result["render_scope"]["leaf_count"] == 2
     assert calls[0]["spec"].root_uuid == "R"
 
+    markdown = asyncio.run(
+        dispatch_operation(registry, "render", {"lens": _union_lens()})
+    )
+    assert markdown == "rendered\n"
+
 
 def test_sift_never_admits_outside_lens_and_defaults_headings_only(monkeypatch):
     cache, groups = _fixture_state()
@@ -175,7 +190,7 @@ def test_sift_never_admits_outside_lens_and_defaults_headings_only(monkeypatch):
         dispatch_operation(
             registry,
             "sift",
-            {"lens": _union_lens(), "query": "deploy"},
+            {"lens": _union_lens(), "query": "deploy", "as_markdown": False},
         )
     )
     assert hit["success"] is True
@@ -190,11 +205,8 @@ def test_sift_never_admits_outside_lens_and_defaults_headings_only(monkeypatch):
             {"lens": _union_lens(), "query": "outside-only"},
         )
     )
-    assert miss["success"] is True
-    assert miss["empty_selection"] is True
-    assert miss["root_uuid"] == "R"
-    assert miss["preview_markdown"] == "No matches.\n"
-    assert miss["rows"] == []
+    # U01: the zero-match empty result reaches the agent as its raw Markdown.
+    assert miss == "No matches.\n"
     assert len(calls) == 1
 
 
@@ -205,11 +217,10 @@ def test_empty_lens_shapes_markdown_and_full_mode_without_connective_root(monkey
     lens = {"kind": "group", "group_handle": "Empty"}
 
     markdown = asyncio.run(dispatch_operation(registry, "render", {"lens": lens}))
-    assert markdown["success"] is True
-    assert markdown["root_uuid"] is None
-    assert markdown["empty_selection"] is True
-    assert markdown["node_count"] == 0
-    assert markdown["preview_markdown"] == "No matches.\n"
+    # U01: the Markdown-default render returns the raw string; the empty
+    # payload's own shape (empty_selection, root_uuid, node_count) is pinned
+    # by the full-mode leg below and by test_slice_group_markdown_return.
+    assert markdown == "No matches.\n"
 
     full = asyncio.run(
         dispatch_operation(
@@ -287,7 +298,11 @@ def test_dynamic_reprojection_and_global_never_raw_subtree_lock(monkeypatch):
     registry = server.build_slice_group_registry()
     arch = {"kind": "group", "group_handle": "Architecture"}
 
-    first = asyncio.run(dispatch_operation(registry, "render", {"lens": arch}))
+    first = asyncio.run(
+        dispatch_operation(
+            registry, "render", {"lens": arch, "as_markdown": False}
+        )
+    )
     assert first["render_scope"]["leaf_count"] == 1
     # The adopted recipe stores the stable group id, so a later name change
     # cannot break Refresh/readback re-projection.
@@ -315,7 +330,10 @@ def test_dynamic_reprojection_and_global_never_raw_subtree_lock(monkeypatch):
         dispatch_operation(
             registry,
             "render",
-            {"lens": {"kind": "subtree", "root_handle": "S", "descend": "all"}},
+            {
+                "lens": {"kind": "subtree", "root_handle": "S", "descend": "all"},
+                "as_markdown": False,
+            },
         )
     )
     assert raw["success"] is True
@@ -336,6 +354,7 @@ def test_tail_alias_explicit_sort_and_adopted_blob_round_trip(monkeypatch):
                 "since": "last 1",
                 "sort_by": "created",
                 "sort_direction": "desc",
+                "as_markdown": False,
             },
         )
     )

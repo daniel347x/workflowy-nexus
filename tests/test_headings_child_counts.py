@@ -176,9 +176,8 @@ def test_public_family_paths_disclose_hidden_descendants(monkeypatch, family, ve
         exception_mapper=server._mcp_exception_mapper,
         result_finalizer=server._mcp_operation_result_finalizer,
     ))
-    if family == "slice_group":
-        assert result["success"] is True
-        result = result["preview_markdown"]
+    # U01: slice_group render/sift/merge.render return the Markdown string
+    # directly now, like the other families in this table.
     assert isinstance(result, str), result
     assert "Alpha #view ▸1" in result
 

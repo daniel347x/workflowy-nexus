@@ -155,11 +155,12 @@ def test_lens_simple_forms(env, verb, form):
     params = {"lens": form}
     if verb == "sift":
         params.update(query="Outer", headings_only=False)
+    # U01: render/sift/merge.render return the raw Markdown string by default.
     out = asyncio.run(dispatch_operation(srv.build_slice_group_registry(), verb, params))
-    assert out["success"], out
-    assert "Outer A" in out["preview_markdown"]
+    assert isinstance(out, str), out
+    assert "Outer A" in out
     if form in ({"dock": "c5e51af5"}, "[ap:DOCK01]"):
-        assert "inner body" not in out["preview_markdown"]
+        assert "inner body" not in out
 
 
 @pytest.mark.parametrize("verb", ["render", "sift", "merge.render"])
@@ -264,8 +265,9 @@ def test_describe_is_the_documentation():
 def test_descend_alias_in_real_blob_and_lens(env, spelling):
     result = asyncio.run(srv._glimpse_run_impl(render_spec={"root_uuid": DOCK, "descend_policy": spelling}))
     assert isinstance(result, str) and "Outer A" in result and "inner body" not in result
+    # U01: the lens leg returns the raw Markdown string by default.
     result = asyncio.run(dispatch_operation(srv.build_slice_group_registry(), "render", {"lens": {"kind": "subtree", "root_handle": DOCK, "descend": spelling}}))
-    assert result["success"] and "inner body" not in result["preview_markdown"]
+    assert isinstance(result, str) and "Outer A" in result and "inner body" not in result
 
 
 def test_public_render_parameter_alias_reaches_normalizer(env, monkeypatch):
