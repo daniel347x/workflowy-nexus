@@ -1906,12 +1906,53 @@ async def _sweep_carto_governance(trigger: str) -> None:
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,f9-f12-handlers,core-v1-keep,
 #   kind=ast,
 # ]
+_CARTO_JOB_GC_INTERVAL_S = 600.0
+_carto_job_gc_last_started = float("-inf")
+_carto_job_gc_task: asyncio.Task | None = None
+
+
+def _maybe_start_carto_job_gc() -> bool:
+    """Start the age-based CARTO job GC at startup, then every 10 minutes.
+
+    ``_gc_carto_jobs`` lost its only callers on 2026-08-22 (6acbea9 moved the
+    launch bodies into the shared launch authority and dropped the
+    "opportunistic GC" lines), so terminal jobs piled up for a month.  The
+    watcher is now its one trigger.  The pass runs as its own single-flight
+    background task, in a worker thread: it reads every job JSON, its
+    claim-aware deleter takes ``admission.mutex`` with blocking polls, and a
+    first pass over a month of history removes thousands of files -- none of
+    which may hold the event loop or delay the watcher's 1 s cadence.
+    Returns whether a pass was started.
+    """
+    global _carto_job_gc_last_started, _carto_job_gc_task
+
+    if _carto_job_gc_task is not None and not _carto_job_gc_task.done():
+        return False
+    now = time.monotonic()
+    if now - _carto_job_gc_last_started < _CARTO_JOB_GC_INTERVAL_S:
+        return False
+    from .coherence.operation_cache import create_isolated_context_task
+
+    _carto_job_gc_last_started = now
+    _carto_job_gc_task = create_isolated_context_task(_run_carto_job_gc_pass())
+    return True
+
+
+async def _run_carto_job_gc_pass() -> None:
+    """One GC pass off the event loop; failures are logged, never raised."""
+    try:
+        await asyncio.to_thread(_gc_carto_jobs, _get_carto_jobs_base_dir())
+    except Exception as e:  # noqa: BLE001
+        log_event(f"CARTO job GC pass failed: {e}", "CARTO")
+
+
 async def _carto_jobs_watcher_loop() -> None:
     """Poll detached CARTO job JSON state and aggregate completion events."""
     while True:
         try:
             await _sweep_carto_governance("watcher sweep")
             await _refresh_carto_job_tracker_once()
+            _maybe_start_carto_job_gc()
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
@@ -9795,6 +9836,26 @@ async def _start_background_job(
     }
 
 
+def _parse_carto_job_timestamp_utc_naive(value: Any):
+    """Parse a job JSON timestamp to a naive UTC datetime (None if unparseable).
+
+    Job writers disagree on the form: most write a naive UTC ISO string
+    (``datetime.utcnow().isoformat()``), the cancellation path writes an
+    aware one (``...+00:00``).  Comparing an aware value with the GC's naive
+    cutoff raised TypeError and silently ended the whole GC pass, so aware
+    values are converted to UTC and made naive here.
+    """
+    from datetime import timezone
+
+    try:
+        ts = datetime.fromisoformat(str(value))
+    except Exception:  # noqa: BLE001
+        return None
+    if ts.tzinfo is not None:
+        ts = ts.astimezone(timezone.utc).replace(tzinfo=None)
+    return ts
+
+
 # @beacon[
 #   id=auto-beacon@_gc_carto_jobs-0oga,
 #   role=ƒ _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int),
@@ -9890,9 +9951,8 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600) -> None:
                 if not ts_str:
                     continue
 
-                try:
-                    ts = datetime.fromisoformat(str(ts_str))
-                except Exception:  # noqa: BLE001
+                ts = _parse_carto_job_timestamp_utc_naive(ts_str)
+                if ts is None:
                     continue
 
                 if ts > cutoff:

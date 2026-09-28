@@ -73,6 +73,7 @@
     "src/workflowy_mcp/server.py::_request_nodes_export_cache_refresh_async(refresh worker spawn)": "new_operation_fresh_context (cache_free: the S02 refresh authority worker)",
     "src/workflowy_mcp/server.py::lifespan(connect_to_broker spawn)": "new_operation_fresh_context (the WS pump itself)",
     "src/workflowy_mcp/server.py::lifespan(_carto_jobs_watcher_loop spawn)": "new_operation_fresh_context (job-file watcher; cache_free)",
+    "src/workflowy_mcp/server.py::_maybe_start_carto_job_gc(age-based job GC pass spawn)": "new_operation_fresh_context (CARTO job GC follow-up: the watcher's single-flight startup + 10-minute _gc_carto_jobs pass, run in a worker thread; job-file GC only, cache_free, no boundary)",
     "src/workflowy_mcp/server.py::_carto_list_jobs_poll(carto_list_jobs poll spawn)": "new_operation_fresh_context (APPLY-Timeout fix: the widget's coalesced job-list poll, spawned off the WS pump; job-file scan in a worker thread; cache_free, no boundary -- exactly as the inline clause it replaced)",
     "src/workflowy_mcp/server.py::_start_background_job(runner spawn)": "new_operation_fresh_context + boundary inside the runner (job:<kind>)",
     "src/workflowy_mcp/server.py::_start_carto_bulk_visible_apply_job(runner spawn)": "new_operation_fresh_context + boundary inside the runner (carto-bulk-apply:<job_id>)",
