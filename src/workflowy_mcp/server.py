@@ -1740,7 +1740,10 @@ async def _refresh_carto_job_tracker_once() -> None:
     global _carto_active_cache_jobs
     global _carto_pending_terminal_cache_jobs
 
-    jobs = _scan_carto_job_files()
+    # Off the event loop (APPLY-Timeout fix, [ap:7125X0]): the scan reads and
+    # liveness-classifies every job JSON (~0.25 s with a long history) and this
+    # runs once a second.
+    jobs = await asyncio.to_thread(_scan_carto_job_files)
     current_states: dict[str, str] = {}
     current_active: set[str] = set()
 
@@ -8167,6 +8170,96 @@ async def _spawn_ws_result_handler(
             pass
 
 
+# APPLY-Timeout fix ([ap:7125X0]): the widget in EVERY Workflowy tab polls
+# carto_list_jobs once a second.  The poll used to run INLINE in the pump
+# (a synchronous 0.25 s scan of every job JSON plus an awaited multi-MB send),
+# so with several tabs open the pump fell behind without bound and every
+# interactive reply (APPLY's nested get_slice_group_config read) queued behind
+# the backlog until it timed out.  Polls are now coalesced and answered off the
+# pump.  The reply is untargeted, so the broker broadcasts it to every tab:
+# a dropped poll loses nothing.
+_CARTO_LIST_JOBS_MIN_SPACING_S = 0.5
+# Statuses the widget hides on arrival (handleCartoJobsResult: exactly
+# 'completed' and 'cancelled', lowercased); every other status is sent.
+_CARTO_LIST_JOBS_HIDDEN_STATUSES = frozenset({"completed", "cancelled"})
+_carto_list_jobs_in_flight = False
+_carto_list_jobs_last_started = float("-inf")
+
+
+def _carto_list_jobs_poll(websocket) -> bool:
+    """Pump-side admission for one carto_list_jobs poll (never blocks).
+
+    Spawns ``_handle_carto_list_jobs`` unless a scan is already running or
+    one started less than ``_CARTO_LIST_JOBS_MIN_SPACING_S`` ago; returns
+    whether it spawned.  All state changes happen synchronously on the event
+    loop thread, so no lock is needed.
+    """
+    global _carto_list_jobs_in_flight, _carto_list_jobs_last_started
+
+    now = time.monotonic()
+    if _carto_list_jobs_in_flight:
+        return False
+    if now - _carto_list_jobs_last_started < _CARTO_LIST_JOBS_MIN_SPACING_S:
+        return False
+    from .coherence.operation_cache import create_isolated_context_task
+
+    _carto_list_jobs_in_flight = True
+    _carto_list_jobs_last_started = now
+    create_isolated_context_task(_handle_carto_list_jobs(websocket))
+    return True
+
+
+# @beacon[
+#   id=ws@handle-carto-list-jobs,
+#   role=⚡ _handle_carto_list_jobs(websocket),
+#   slice_labels=ra-websocket,ra-carto-jobs,f9-f12-handlers,core-v1-keep,
+#   kind=ast,
+#   comment=WebSocket handler for the widget's once-a-second CARTO jobs poll (action=carto_list_jobs), spawned by the pump through _carto_list_jobs_poll (single-flight + 0.5 s spacing: the reply is untargeted, so the broker broadcasts it to every tab and a coalesced poll loses nothing). Scans the job JSONs in a worker thread (asyncio.to_thread(_scan_carto_job_files)) so the pump never stalls, and sends only the rows the widget shows (drops exactly completed/cancelled, the widget's own filter). APPLY-Timeout fix: the old inline clause (0.25 s scan + multi-MB send per poll per tab) backlogged the pump until APPLY's nested config read timed out. Cache-free (tests/coherence_s03b_registry.json); same carto_list_jobs_result wire shapes and error log line as before,
+# ]
+async def _handle_carto_list_jobs(websocket) -> None:
+    """Answer one coalesced carto_list_jobs poll off the pump (see above)."""
+    global _carto_list_jobs_in_flight
+
+    try:
+        try:
+            jobs = await asyncio.to_thread(_scan_carto_job_files)
+            visible = [
+                job
+                for job in jobs
+                if str(job.get("status") or "unknown").lower()
+                not in _CARTO_LIST_JOBS_HIDDEN_STATUSES
+            ]
+            await websocket.send(
+                json.dumps(
+                    {
+                        "action": "carto_list_jobs_result",
+                        "success": True,
+                        "jobs": visible,
+                    }
+                )
+            )
+        except Exception as e:
+            log_event(
+                f"carto_list_jobs handler error: {e}",
+                "WS_HANDLER",
+            )
+            try:
+                await websocket.send(
+                    json.dumps(
+                        {
+                            "action": "carto_list_jobs_result",
+                            "success": False,
+                            "error": str(e),
+                        }
+                    )
+                )
+            except Exception:
+                # Best-effort only; do not crash the task on error reporting
+                pass
+    finally:
+        _carto_list_jobs_in_flight = False
+
+
 # @beacon[
 #   id=ws@handle-carto-clear-job-history,
 #   role=⚡ _handle_carto_clear_job_history(data, websocket),
@@ -8849,38 +8942,14 @@ async def websocket_handler(websocket):
                     create_isolated_context_task(_handle_anchor_dock_update(data, websocket))
                     continue
 
-                # List CARTO_REFRESH jobs (for async F12 status in the GLIMPSE widget)
+                # List CARTO_REFRESH jobs (for async F12 status in the GLIMPSE widget).
+                # NEVER inline (APPLY-Timeout fix, [ap:7125X0]): every tab polls
+                # this once a second; _carto_list_jobs_poll coalesces the polls
+                # and spawns ONE off-pump scan whose untargeted reply the broker
+                # broadcasts to every tab, so the pump goes straight back to
+                # reading frames (APPLY's nested config reply included).
                 if action == 'carto_list_jobs':
-                    try:
-                        jobs = _scan_carto_job_files()
-
-                        await websocket.send(
-                            json.dumps(
-                                {
-                                    "action": "carto_list_jobs_result",
-                                    "success": True,
-                                    "jobs": jobs,
-                                }
-                            )
-                        )
-                    except Exception as e:
-                        log_event(
-                            f"carto_list_jobs handler error: {e}",
-                            "WS_HANDLER",
-                        )
-                        try:
-                            await websocket.send(
-                                json.dumps(
-                                    {
-                                        "action": "carto_list_jobs_result",
-                                        "success": False,
-                                        "error": str(e),
-                                    }
-                                )
-                            )
-                        except Exception:
-                            # Best-effort only; do not crash the handler on error reporting
-                            pass
+                    _carto_list_jobs_poll(websocket)
                     continue
 
                 # Manual cleanup: clear terminal CARTO job history from the Workflowy widget.
