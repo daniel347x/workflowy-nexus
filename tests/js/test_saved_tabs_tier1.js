@@ -423,6 +423,11 @@ check('const: localStorage key', api.SAVED_TABS_LAST_DOCK_KEY === 'glimpse_saved
     clipboardBytes.indexOf('\n') === -1 && clipboardBytes.indexOf('\r') === -1);
   check('round-trip: extracted bytes re-parse to the same entries',
     JSON.stringify(JSON.parse(recovered)) === JSON.stringify(JSON.parse(clipboardBytes)));
+  // U02 ([ap:DLGU66]): the page url (here a zoom+search deep-link) is no
+  // longer exported — every medium's bytes carry {alias,title,spec} only.
+  check('U02: the serializer bytes carry NO page url (rows had a zoom+search url)',
+    clipboardBytes.indexOf('"url"') === -1 && clipboardBytes.indexOf('ad9b881285e2?q=') === -1
+      && JSON.parse(clipboardBytes).every((e) => JSON.stringify(Object.keys(e)) === '["alias","title","spec"]'));
   check('round-trip: both group_id flavors survive verbatim (compact byte form)',
     recovered.indexOf('"group_id":"grp-210a3249-589c-4f20-8312-847ea1315169"') !== -1
       && recovered.indexOf('"group_id":"47967a42c31241589a64e321668a1691"') !== -1);

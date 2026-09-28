@@ -137,7 +137,8 @@ function countOcc(hay, needle) {
 // --- TOP-LEVEL EXTRACTION (throws loudly pre-implementation) -----------------
 const SW_FN_NAMES = [
   'savedTabsDriveEntryName',
-  'savedTabsDriveUrlIsValid',
+  // U02: savedTabsDriveUrlIsValid is GONE (the drive ignores the saved url);
+  // its absence is locked in the static group below.
   'savedTabsDriveMarkerWrite',
   'savedTabsDriveCancelSignal',
   'stopSavedTabsDrive',
@@ -157,6 +158,8 @@ for (const n of SW_FN_NAMES) swFns[n] = extractFlatFunction(bgSrc, n);
 const READY_MS_REAL = extractConstNumber(bgSrc, 'SAVED_TABS_DRIVE_READY_TIMEOUT_MS');
 const APPLY_MS_REAL = extractConstNumber(bgSrc, 'SAVED_TABS_DRIVE_APPLY_TIMEOUT_MS');
 const SESSION_KEY_REAL = extractConstString(bgSrc, 'SAVED_TABS_DRIVE_SESSION_KEY');
+// U02: the ONE url every drive tab opens at (extraction fails loudly if gone).
+const TAB_URL_REAL = extractConstString(bgSrc, 'SAVED_TABS_DRIVE_TAB_URL');
 
 // The readiness hook: extracted from the ONE frame-inspection branch and
 // rebuilt as notifyReady(tabId, epId, act) so the HAPPY-PATH tests fire the
@@ -268,6 +271,7 @@ function makeSwModule(cfg) {
     'chrome', 'sendToTab', 'tabToEndpoint', 'logSw',
     'SAVED_TABS_DRIVE_READY_TIMEOUT_MS', 'SAVED_TABS_DRIVE_APPLY_TIMEOUT_MS',
     'SAVED_TABS_DRIVE_SESSION_KEY', 'loadExtensionSettings',
+    'SAVED_TABS_DRIVE_TAB_URL',
     'let activeSavedTabsDrive = null;\n'
     + 'let savedTabsDriveLastWindowId = null;\n'
     + 'const pendingTabReadiness = new Map();\n'
@@ -283,7 +287,8 @@ function makeSwModule(cfg) {
     // U01: the merged-settings reader the delay reads per gap — mocked over
     // state.delaySeconds so existing tests run with 0 (no delaying frames)
     // and delay tests can shrink/flip the value like the caps.
-    async () => ({ saved_tabs_drive_delay_seconds: state.delaySeconds }));
+    async () => ({ saved_tabs_drive_delay_seconds: state.delaySeconds }),
+    TAB_URL_REAL);
   mod.state = state;
   mod.chrome = chrome;
   mod.seq = seq;
@@ -321,9 +326,10 @@ function responseCollector() {
   return { responses, sendResponse: (r) => responses.push(r) };
 }
 
-// Fixture entries: the payload shape buildSavedTabsExportPayload emits
-// ({alias, title, url, spec}); specs are plain objects standing in for the
-// verbatim render_spec blobs (the drive never reads them — A1).
+// Fixture entries: the LEGACY (pre-U02) payload shape ({alias, title, url,
+// spec}) — every url a zoom deep-link the drive must IGNORE (U02); specs
+// are plain objects standing in for the verbatim render_spec blobs (the
+// drive never reads them — A1).
 const GID_A = 'grp-11111111-2222-4333-8444-555555555555';
 function fixtureSpec(gid) {
   return {
@@ -511,12 +517,16 @@ function lastResponse(posted) {
     // entries tabs.create in that window (active:false).
     const creates = mod.creates();
     eqJson(creates.length, 2, 'exactly one create per entry');
+    // U02: both opens go to PLAIN https://workflowy.com/ — never the entry's
+    // saved zoom url (the fixtures carry '#/…' deep-links on purpose).
     ok(creates[0].ev === 'windows.create' && creates[0].opts.focused === false
-      && creates[0].opts.url === entries[0].url,
-      'entry 0: chrome.windows.create(url, focused:false) — the NEW drive window');
+      && creates[0].opts.url === 'https://workflowy.com/'
+      && creates[0].opts.url !== entries[0].url,
+      'entry 0: chrome.windows.create(plain workflowy.com, focused:false) — the NEW drive window; saved url ignored (U02)');
     ok(creates[1].ev === 'tabs.create' && creates[1].opts.windowId === 500
-      && creates[1].opts.active === false && creates[1].opts.url === entries[1].url,
-      'entry 1: chrome.tabs.create(url, windowId:<driveWindow>, active:false)');
+      && creates[1].opts.active === false && creates[1].opts.url === 'https://workflowy.com/'
+      && creates[1].opts.url !== entries[1].url,
+      'entry 1: chrome.tabs.create(plain workflowy.com, windowId:<driveWindow>, active:false); saved url ignored (U02)');
     // Progress frames: the full per-entry transition sequence + summary.
     const pf = mod.progressFrames().map((e) => e._raw);
     const seqStr = pf.map((f) => (f.kind === 'summary' ? 'summary' : f.entry_index + ':' + f.state)).join(',');
@@ -669,28 +679,31 @@ function lastResponse(posted) {
     ok(mod.getDrive() === null, 'singleton cleared (G8)');
   }
   {
-    // Step-2 url admission (T5): a hand-authored entry with a missing /
-    // non-Workflowy url fails loudly AT THAT ENTRY (phase creating); the drive
-    // continues; no tab is created for it.
+    // U02 (fix note [ap:DLGU66]): the saved page url is IGNORED — there is no
+    // url admission any more. An empty, a foreign, a zoom+search, a missing and
+    // a non-string url each open a tab at PLAIN https://workflowy.com/, and the
+    // entry applies and settles like any other (old sets keep importing).
     const entries = [
-      { alias: 'bad1', title: 'x', url: '', spec: fixtureSpec() },
-      { alias: 'bad2', title: 'x', url: 'https://evil.example.com/workflowy', spec: fixtureSpec() },
-      { alias: 'good', title: 'x', url: 'https://sub.workflowy.com/?q=x#/abc', spec: fixtureSpec() },
+      { alias: 'u-empty', title: 'x', url: '', spec: fixtureSpec() },
+      { alias: 'u-foreign', title: 'x', url: 'https://evil.example.com/workflowy', spec: fixtureSpec() },
+      { alias: 'u-zoom', title: 'x', url: 'https://workflowy.com/#/73ec9b6621a3?q=%23opc-basic', spec: fixtureSpec() },
+      { alias: 'u-missing', title: 'x', spec: fixtureSpec() },
+      { alias: 'u-odd', title: 'x', url: 42, spec: fixtureSpec() },
     ];
     const mod = makeSwModule({});
-    autoPilot(mod, { originTabId: 1, tabIds: [101] });
+    autoPilot(mod, { originTabId: 1, tabIds: [101, 102, 103, 104, 105] });
     startDrive(mod, entries, 'drive-urls', 1);
-    await flush(40);
+    await flush(60);
     const pf = mod.progressFrames().map((e) => e._raw);
-    const failed = pf.filter((f) => f.state === 'failed');
-    eqJson(failed.length, 2, 'both invalid urls failed');
-    ok(failed.every((f) => /creating/.test(f.detail)) && failed[0].entry_index === 0
-      && failed[1].entry_index === 1,
-      'invalid-url failures carry phase creating (T5)');
-    eqJson(mod.creates().length, 1, 'no tab created for an invalid url');
-    ok(pf.some((f) => f.entry_index === 2 && f.state === 'settled'),
-      'the *.workflowy.com entry settled (host rule)');
-    eqJson(pf[pf.length - 1].applied, 1, 'summary applied=1');
+    eqJson(pf.filter((f) => f.state === 'failed').length, 0,
+      'no entry fails over its url (U02 — url admission is gone)');
+    eqJson(mod.creates().length, 5, 'every entry got its tab');
+    ok(mod.creates().every((c) => c.opts.url === 'https://workflowy.com/'),
+      'every tab opened at plain https://workflowy.com/ whatever the saved url (U02)');
+    eqJson(mod.applyFrames().length, 5, 'every entry was delivered its apply frame');
+    ok(mod.applyFrames().every((e) => e._raw.spec === entries[e._raw.entry_index].spec),
+      'the spec still rides by object identity (A1/G4)');
+    eqJson(pf[pf.length - 1].applied, 5, 'summary applied=5');
   }
 
   // -------------------------------------------------------------------------
@@ -1347,10 +1360,18 @@ function lastResponse(posted) {
 
     // G1 create shapes: the NEW window + same-window tabs, unfocused/inactive.
     const runSrc = swFns.runSavedTabsDrive;
-    ok(runSrc.indexOf('chrome.windows.create({ url: entry.url, focused: false })') >= 0,
-      'first entry: chrome.windows.create({url, focused:false}) — ONE new window (G1 rev-2)');
-    ok(runSrc.indexOf('chrome.tabs.create({ url: entry.url, windowId: drive.window_id, active: false })') >= 0,
-      'later entries: chrome.tabs.create({url, windowId:<driveWindowId>, active:false}) (G1 rev-2)');
+    ok(runSrc.indexOf('chrome.windows.create({ url: SAVED_TABS_DRIVE_TAB_URL, focused: false })') >= 0,
+      'first entry: chrome.windows.create({url: SAVED_TABS_DRIVE_TAB_URL, focused:false}) — ONE new window (G1 rev-2, U02)');
+    ok(runSrc.indexOf('chrome.tabs.create({ url: SAVED_TABS_DRIVE_TAB_URL, windowId: drive.window_id, active: false })') >= 0,
+      'later entries: chrome.tabs.create({url: SAVED_TABS_DRIVE_TAB_URL, windowId:<driveWindowId>, active:false}) (G1 rev-2, U02)');
+    // U02 locks (fix note [ap:DLGU66]): the drive never navigates to the
+    // saved url; the ONE tab url is plain Workflowy, defined once; the old
+    // url-admission helper is gone (no dead second site).
+    eqJson(TAB_URL_REAL, 'https://workflowy.com/', "SAVED_TABS_DRIVE_TAB_URL = 'https://workflowy.com/' (U02)");
+    eqJson(countOcc(bgSrc, 'const SAVED_TABS_DRIVE_TAB_URL = '), 1, 'the drive tab url is defined exactly once (U02)');
+    eqJson(countOcc(runSrc, 'entry.url'), 0, 'runSavedTabsDrive never reads entry.url (U02)');
+    eqJson(countOcc(bgSrc, 'savedTabsDriveUrlIsValid'), 0, 'the url-admission helper is gone from background.js (U02)');
+    eqJson(countOcc(runSrc, 'url: SAVED_TABS_DRIVE_TAB_URL'), 2, 'both create calls (and only they) open the drive tab url (U02)');
     eqJson(countOcc(bgSrc, 'chrome.windows.create('), 1, 'windows.create appears exactly once (the driver)');
     eqJson(countOcc(bgSrc, 'chrome.tabs.create('), 1, 'tabs.create appears exactly once (the driver)');
     ok(runSrc.indexOf('sendToTab(tabId, {') >= 0

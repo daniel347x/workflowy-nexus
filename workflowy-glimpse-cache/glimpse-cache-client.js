@@ -10245,13 +10245,16 @@
   // blob) so the ~15-tab estate survives a browser exit. ONE payload format
   // everywhere (clipboard tonight; file and Anchor-Dock routes in later tiers
   // MUST reuse buildSavedTabsExportPayload/buildSavedTabsExportJson so the
-  // bytes are identical): a JSON array of { alias, title, url, spec }.
+  // bytes are identical): a JSON array of { alias, title, spec } (U02
+  // [ap:DLGU66]: the page url is no longer exported — older payloads that
+  // carry { alias, title, url, spec } still import, their url ignored).
   //   • spec is the tab's STORED render_spec blob VERBATIM — the exact object
   //     currentDockRenderSpecWithSelectedFocus() returns (the ⚡/⌖ button's
   //     own builder), never re-minted, re-prefixed or normalized (all three
   //     group_id flavors round-trip byte-exact).
-  //   • url/title are LIVE from chrome.tabs (SW side) — the broker roster's
-  //     urls are register-time and go stale under SPA navigation.
+  //   • title (and the url the export popup displays) are LIVE from
+  //     chrome.tabs (SW side) — the broker roster's urls are register-time
+  //     and go stale under SPA navigation.
   //   • Import applies IN-PAGE through the shared apply funnel
   //     (normalizeRenderScopeToSpec → applySliceGroupIntoDock) — no MCP, no
   //     broker, no command frame — and DROPS the saved `focus` deliberately
@@ -10374,7 +10377,7 @@
   }
 
   // Build the canonical Saved-Tabs EXPORT payload: a JSON-ready array of
-  // { alias, title, url, spec } rows — ONE format everywhere (the clipboard
+  // { alias, title, spec } rows — ONE format everywhere (the clipboard
   // tonight; Tier-1 file/Anchor-Dock routes MUST reuse this so the bytes are
   // identical). `rows` are the SW collection's rows; only EXPORTABLE rows
   // (savedTabsClassifyRow) contribute, and when `selectedIds` is given
@@ -10382,13 +10385,16 @@
   // selected rows contribute; null/undefined selects every exportable row.
   // The `spec` field is the stored render_spec blob VERBATIM — passed through
   // by object identity, never copied field-by-field, re-minted or normalized.
+  // The page url is deliberately NOT written (U02, Dan's ruling
+  // [ap:DLGU66]): a restore opens plain workflowy.com and applies the spec, and
+  // replaying a saved zoom/search url is what made entries fail.
   // PURE — unit-tested byte-exact against the 10 harvested tab specs.
   // @beacon[
   //   id=saved-tabs@build-export-payload,
   //   role=function buildSavedTabsExportPayload(rows, selectedIds),
   //   slice_labels=nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
-  //   comment=THE Saved-Tabs payload assembly (pure, Tier-1-reusable): collected SW rows + endpoint_id selection -> the canonical [{alias,title,url,spec}] array with the stored render_spec blob VERBATIM (all three group_id flavors round-trip byte-exact; never re-minted/re-prefixed); not-exportable rows never contribute,
+  //   comment=THE Saved-Tabs payload assembly (pure, Tier-1-reusable): collected SW rows + endpoint_id selection -> the canonical [{alias,title,spec}] array (no page url since U02 — older url-carrying payloads still import, url ignored) with the stored render_spec blob VERBATIM (all three group_id flavors round-trip byte-exact; never re-minted/re-prefixed); not-exportable rows never contribute,
   // ]
   function buildSavedTabsExportPayload(rows, selectedIds) {
     const list = Array.isArray(rows) ? rows : [];
@@ -10414,7 +10420,6 @@
       out.push({
         alias: (typeof row.alias === 'string') ? row.alias : '',
         title: (typeof row.title === 'string') ? row.title : '',
-        url: (typeof row.url === 'string') ? row.url : '',
         spec: row.result.render_spec,  // VERBATIM — the stored blob, unmodified
       });
     }
@@ -11276,7 +11281,7 @@
   //   role=function openSavedTabsImportDialog(opts),
   //   slice_labels=nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
-  //   comment=Saved-Tabs IMPORT entry point: paste dialog -> parseSavedTabsImport (tolerant; actionable throws) -> labeled entry list (savedTabsEntryLabel; url shown, never applied) -> click -> savedTabsValidateEntrySpec pre-validation (exact group_id, refusal keeps the dialog open) -> close/minimize -> applySavedTabsEntry into THIS tab's modal. Tier-1 additions: opts prefill/auto-list (file route), the From-file button (openSavedTabsFileImport inline), and Latest-from-dock (cache-render scan of the last-used dock's newest 'Saved Tabs Export' runs -> payload -> the SAME listing path). U01 additions (contract [ap:08ZEAO]): the header DELAY STEPPER — the saved_tabs_drive_delay_seconds extension option read from the page's merged mirror and written through the ONE writer persistMdPreviewSetting, clamped by the ONE authority GlimpseHotkeys.mergeExtensionSettings, usable during a drive — and endDriveConsole: after any drive's summary/aborted frame the dialog returns to its editable selection list with the SETTLED entries unticked (failed/cancelled/skipped stay ticked, so Go (N) re-drives the rest),
+  //   comment=Saved-Tabs IMPORT entry point: paste dialog -> parseSavedTabsImport (tolerant; actionable throws) -> labeled entry list (savedTabsEntryLabel; an older payload's url shown, never applied — the drive opens plain workflowy.com, U02) -> click -> savedTabsValidateEntrySpec pre-validation (exact group_id, refusal keeps the dialog open) -> close/minimize -> applySavedTabsEntry into THIS tab's modal. Tier-1 additions: opts prefill/auto-list (file route), the From-file button (openSavedTabsFileImport inline), and Latest-from-dock (cache-render scan of the last-used dock's newest 'Saved Tabs Export' runs -> payload -> the SAME listing path). U01 additions (contract [ap:08ZEAO]): the header DELAY STEPPER — the saved_tabs_drive_delay_seconds extension option read from the page's merged mirror and written through the ONE writer persistMdPreviewSetting, clamped by the ONE authority GlimpseHotkeys.mergeExtensionSettings, usable during a drive — and endDriveConsole: after any drive's summary/aborted frame the dialog returns to its editable selection list with the SETTLED entries unticked (failed/cancelled/skipped stay ticked, so Go (N) re-drives the rest),
   // ]
   function openSavedTabsImportDialog(opts) {
     closeSavedTabsPopup();
@@ -11407,7 +11412,8 @@
       + 'unticked so Go re-drives the rest. The Delay stepper at the top sets the pause '
       + 'between tab opens. Applying renders the FULL document, then RE-SELECTS any saved '
       + 'row-focus \u2014 a saved row that no longer exists falls back to the full document, '
-      + 'never fails the import. The saved url is NOT applied (navigate manually if needed); '
+      + 'never fails the import. A saved page url (older exports carry one) is IGNORED \u2014 '
+      + 'driven tabs open at plain workflowy.com and then load the saved render; '
       + 'slice entries are pre-validated against this browser\u2019s slice-group definitions.';
     help.style.color = '#aaa';
     help.style.fontSize = '11px';
@@ -11498,7 +11504,7 @@
     const driveSpacer = document.createElement('span');
     driveSpacer.style.flex = '1 1 auto';
     const driveCancelBtn = mkBtn('Cancel', 'Stop the drive NOW: the entry in flight is interrupted (its tab stays open) and the rest are reported skipped-cancelled; the list then becomes editable again. Posts saved_tabs_drive_cancel ONCE, then disables.');
-    const driveGoBtn = mkBtn('Go (0)', 'Drive the ticked entries: one NEW tab per entry, sequential, each named by its saved alias and loading its saved render — this tab stays the progress console. Tabs open in the drive window — the previous drive\u2019s window when it is still open, otherwise a new one. Duplicate non-empty aliases inside the selection refuse the drive.');
+    const driveGoBtn = mkBtn('Go (0)', 'Drive the ticked entries: one NEW tab per entry, sequential, each named by its saved alias and loading its saved render — this tab stays the progress console. Tabs open at plain workflowy.com (any saved page url is ignored) in the drive window — the previous drive\u2019s window when it is still open, otherwise a new one. Duplicate non-empty aliases inside the selection refuse the drive.');
     driveCancelBtn.style.display = 'none';
     driveCancelBtn.disabled = true;
     driveFooter.appendChild(driveAllBtn);

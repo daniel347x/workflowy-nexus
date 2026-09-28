@@ -4,7 +4,7 @@
 // Covers the PURE functions of the widget's Saved-Tabs render-state
 // export/import feature (glimpse-cache-client.js):
 //   • buildSavedTabsExportPayload / buildSavedTabsExportJson — the ONE
-//     payload-format assembly ({alias,title,url,spec}; spec VERBATIM),
+//     payload-format assembly ({alias,title,spec} — no url since U02; spec VERBATIM),
 //     COMPACT single-line JSON since R4 (paste-safe: the Workflowy UI note
 //     editor NBSP-mangles the leading indent spaces of multi-line pastes —
 //     Ledger ST-007 / ruling [ap:K6IJS0]), byte-diffed against the 10 real
@@ -161,8 +161,13 @@ check('all 10 harvest fixtures classify exportable', allExportable);
 
 const payload = api.buildSavedTabsExportPayload(rows, null);
 check('payload has one row per fixture', payload.length === FIXTURES.length);
-check('payload row keys are exactly {alias,title,url,spec} in order',
-  payload.every((p) => JSON.stringify(Object.keys(p)) === '["alias","title","url","spec"]'));
+// U02 ([ap:DLGU66], Dan's ruling): the export no longer writes the page url
+// — the rows still CARRY one (live from chrome.tabs), the payload drops it.
+check('payload row keys are exactly {alias,title,spec} in order (U02: no url)',
+  payload.every((p) => JSON.stringify(Object.keys(p)) === '["alias","title","spec"]'));
+check('U02: no payload row carries a url even though every collected row has one',
+  rows.every((r) => typeof r.url === 'string' && r.url.length > 0)
+  && payload.every((p) => !Object.prototype.hasOwnProperty.call(p, 'url')));
 
 let byteExact = true;
 payload.forEach((p, i) => {
@@ -176,9 +181,9 @@ payload.forEach((p, i) => {
 });
 check('every fixture spec round-trips BYTE-EXACT through the payload', byteExact);
 
-check('alias/title/url ride alongside every spec',
+check('alias/title ride alongside every spec (no url, U02)',
   payload[0].alias === 'TAB0' && payload[0].title === 'WFY - TAB0'
-  && payload[0].url === 'https://workflowy.com/#/fixture0');
+  && payload[0].url === undefined);
 
 // The three group_id flavors: bare 32-hex (fixture 1/5/6), grp-dashed
 // (fixture 2 etc.), grp-hex-nodash (synthesized) — all VERBATIM, never
@@ -271,19 +276,28 @@ check('cache_render_spec without a render_spec object -> not exportable',
 let parsed = api.parseSavedTabsImport(json);
 check('canonical COMPACT array parses to the same entry count',
   parsed.entries.length === payload.length);
-check('canonical COMPACT entries are valid and carry wrapper fields',
+check('canonical COMPACT entries are valid and carry wrapper fields (url absent → \'\', U02)',
   parsed.entries[0].valid === true && parsed.entries[0].alias === 'TAB0'
-  && parsed.entries[0].url === 'https://workflowy.com/#/fixture0'
+  && parsed.entries[0].url === ''
   && JSON.stringify(parsed.entries[0].spec) === FIXTURES[0]);
 
-const legacyPretty = JSON.stringify(payload, null, 2);
+// LEGACY payloads carry the pre-U02 {alias,title,url,spec} shape (every
+// run already in dock 0d53381d): they must keep importing — the url parses
+// as before and is simply never used for navigation (U02).
+const legacyPayload = payload.map((p, i) => ({
+  alias: p.alias, title: p.title, url: 'https://workflowy.com/#/fixture' + i, spec: p.spec,
+}));
+const legacyPretty = JSON.stringify(legacyPayload, null, 2);
 parsed = api.parseSavedTabsImport(legacyPretty);
 check('legacy PRETTY array parses to the same entry count',
   parsed.entries.length === payload.length);
-check('legacy PRETTY entries are valid and re-compact byte-equal',
+check('legacy PRETTY (url-carrying, pre-U02) entries are valid and re-compact byte-equal',
   parsed.entries[0].valid === true && parsed.entries[0].alias === 'TAB0'
   && parsed.entries[0].url === 'https://workflowy.com/#/fixture0'
   && JSON.stringify(parsed.entries[0].spec) === FIXTURES[0]);
+parsed = api.parseSavedTabsImport(JSON.stringify(legacyPayload));
+check('legacy COMPACT url-carrying payload (pre-U02) still imports, every entry valid',
+  parsed.entries.length === payload.length && parsed.entries.every((e) => e.valid === true));
 
 parsed = api.parseSavedTabsImport(JSON.stringify(payload[0]));
 check('single {alias,title,url,spec} object parses as one entry',

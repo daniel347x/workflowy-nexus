@@ -758,8 +758,11 @@ async function collectSavedTabsSpecs(sendResponse) {
 
 // ---------------------------------------------------------------------------
 // Saved Tabs (Tier-2) — the multi-tab DRIVE (spec [ap:7S217K] §6/§8, unit
-// T2A; U01 amendments per contract [ap:08ZEAO]). Sequential estate restore:
-// per entry, open a tab — REUSING the previous drive's window when it still
+// T2A; U01 amendments per contract [ap:08ZEAO]; U02 per its fix note
+// [ap:DLGU66]). Sequential estate restore: per entry, open a tab at PLAIN
+// https://workflowy.com/ (SAVED_TABS_DRIVE_TAB_URL — an entry's saved page
+// url, zoom/search included, is IGNORED: cold deep-links to zoomed nodes were
+// what failed, U02) — REUSING the previous drive's window when it still
 // exists, otherwise ONE new window (never refused because a window exists) —
 // await THAT tab's endpoint_register observation (the readiness hook in the
 // ONE frame-inspection branch below — event-true, never a timer or a poll;
@@ -784,6 +787,10 @@ const SAVED_TABS_DRIVE_READY_TIMEOUT_MS = 180000;
 // = 180s in the page client) + a 30s bridge margin (spec §6).
 const SAVED_TABS_DRIVE_APPLY_TIMEOUT_MS = 210000;
 const SAVED_TABS_DRIVE_SESSION_KEY = 'glimpse_saved_tabs_drive_active';
+// The ONE url every drive tab is opened at (U02, Dan's ruling): plain
+// Workflowy, never the entry's saved page url. The tab quiesces (the readiness
+// hook) and the saved projection is then applied into its modal as before.
+const SAVED_TABS_DRIVE_TAB_URL = 'https://workflowy.com/';
 
 // The single in-flight drive (singleton or null). Core fields per spec §6:
 // drive_id / origin_tab_id / entries / index / cancel_requested; plus the
@@ -811,7 +818,9 @@ let savedTabsDriveLastWindowId = null;
 // onRemoved listener or the ready cap. Never polled.
 const pendingTabReadiness = new Map();
 
-// Display name for progress frames: the alias→title→url fallback (§6). A
+// Display name for progress frames: the alias→title→url fallback (§6; since
+// U02 an old entry's saved url is a last-resort DISPLAY name only — the drive
+// never navigates to it). A
 // degenerate hand-authored entry with none of the three is still NAMEABLE in
 // the summary (A9 — failures are always loud). Thin helper; no beacon.
 function savedTabsDriveEntryName(entry, index) {
@@ -823,22 +832,6 @@ function savedTabsDriveEntryName(entry, index) {
   const url = (typeof e.url === 'string') ? e.url.trim() : '';
   if (url) return url;
   return 'entry ' + (Number.isFinite(index) ? index + 1 : '?');
-}
-
-// Step-2 url admission (T5): a non-empty https URL on workflowy.com or a
-// *.workflowy.com host. An invalid entry fails loudly AT THAT ENTRY (phase
-// creating); the drive continues. Thin helper; no beacon.
-function savedTabsDriveUrlIsValid(url) {
-  if (typeof url !== 'string' || !url.trim()) return false;
-  let parsed;
-  try {
-    parsed = new URL(url);
-  } catch (e) {
-    return false;
-  }
-  if (parsed.protocol !== 'https:') return false;
-  const host = parsed.hostname;
-  return host === 'workflowy.com' || host.endsWith('.workflowy.com');
 }
 
 // The eviction marker (D1): drive_id / origin_tab_id / total / next_index
@@ -1075,7 +1068,7 @@ function handleSavedTabsDriveRequest(message, sender, sendResponse) {
 //   role=runSavedTabsDrive(drive): the sequential per-entry create → await-ready → deliver → settle state machine,
 //   slice_labels=nexus--glimpse-extension,nexus--broker,
 //   kind=ast,
-//   comment=Saved-Tabs Tier-2 DRIVE orchestrator (SW half, spec [ap:7S217K] §6/§8; U01 per contract [ap:08ZEAO]): strictly sequential (A5/G6) — per entry: STEP 0 the configurable inter-tab delay (saved_tabs_drive_delay_seconds re-read per gap via loadExtensionSettings — a mid-drive change takes effect at the next tab; interruptible; never before this drive's first create), the cancel check (a stopped drive reports this and every remaining entry skipped-cancelled, then the summary), url admission (T5), STEP 3 create — REUSING the previous drive's window when it still exists (savedTabsDriveLastWindowId via chrome.windows.get; otherwise ONE new window: first entry chrome.windows.create unfocused, later entries chrome.tabs.create in that window, active:false — G1/D5 rev-2 as amended; a failed create unbinds and the next entry re-resolves), STEP 4 await THAT tab's endpoint_register observation via pendingTabReadiness RACED against the drive's cancel signal (the ONE hook in the frame-inspection branch — never a timer/poll, G2/D2; the caps are liveness hygiene; a stop tears the waiter down and reports the entry failed with a cancelled reason — its tab stays open), deliver alias+spec in ONE saved_tabs_drive_apply frame via sendToTab (spec by object identity — A1/G4), STEP 6 await the correlated saved_tabs_drive_apply_response raced against the cancel signal the same way; a failing entry never aborts the rest (D7 — every failure named with phase+reason); progress frames per transition to the ORIGIN tab (D4; origin death now STOPS the drive at once via stopSavedTabsDrive — cancellation semantics, D8 amended); a delaying progress frame announces each inter-tab gap; terminal summary (G7/G8), then singleton + eviction marker cleared; entered via the saved_tabs_drive_request branch (handleSavedTabsDriveRequest — acceptance ack; a concurrent request SUPERSEDES the running drive instead of being refused); extension-INTERNAL kinds only — never the broker wire (A2),
+//   comment=Saved-Tabs Tier-2 DRIVE orchestrator (SW half, spec [ap:7S217K] §6/§8; U01 per contract [ap:08ZEAO]): strictly sequential (A5/G6) — per entry: STEP 0 the configurable inter-tab delay (saved_tabs_drive_delay_seconds re-read per gap via loadExtensionSettings — a mid-drive change takes effect at the next tab; interruptible; never before this drive's first create), the cancel check (a stopped drive reports this and every remaining entry skipped-cancelled, then the summary), STEP 3 create at PLAIN https://workflowy.com/ (SAVED_TABS_DRIVE_TAB_URL — the entry's saved page url is IGNORED since U02 [ap:DLGU66]; no url admission, no entry ever fails over its url) — REUSING the previous drive's window when it still exists (savedTabsDriveLastWindowId via chrome.windows.get; otherwise ONE new window: first entry chrome.windows.create unfocused, later entries chrome.tabs.create in that window, active:false — G1/D5 rev-2 as amended; a failed create unbinds and the next entry re-resolves), STEP 4 await THAT tab's endpoint_register observation via pendingTabReadiness RACED against the drive's cancel signal (the ONE hook in the frame-inspection branch — never a timer/poll, G2/D2; the caps are liveness hygiene; a stop tears the waiter down and reports the entry failed with a cancelled reason — its tab stays open), deliver alias+spec in ONE saved_tabs_drive_apply frame via sendToTab (spec by object identity — A1/G4), STEP 6 await the correlated saved_tabs_drive_apply_response raced against the cancel signal the same way; a failing entry never aborts the rest (D7 — every failure named with phase+reason); progress frames per transition to the ORIGIN tab (D4; origin death now STOPS the drive at once via stopSavedTabsDrive — cancellation semantics, D8 amended); a delaying progress frame announces each inter-tab gap; terminal summary (G7/G8), then singleton + eviction marker cleared; entered via the saved_tabs_drive_request branch (handleSavedTabsDriveRequest — acceptance ack; a concurrent request SUPERSEDES the running drive instead of being refused); extension-INTERNAL kinds only — never the broker wire (A2),
 // ]
 async function runSavedTabsDrive(drive) {
   // One terminal record per entry: name / state / phase / reason (G7).
@@ -1126,19 +1119,13 @@ async function runSavedTabsDrive(drive) {
       }
       // Entry boundary: the eviction marker advances BEFORE any create (D1).
       await savedTabsDriveMarkerWrite(drive, i);
-      // STEP 2 — url admission (T5): an invalid entry fails loudly AT THAT
-      // entry with phase creating; the drive continues.
-      if (!savedTabsDriveUrlIsValid(entry.url)) {
-        const reason = 'invalid or missing url — expected an https URL on '
-          + 'workflowy.com or a *.workflowy.com host';
-        results.push({ name, state: 'failed', phase: 'creating', reason });
-        await emitSavedTabsDriveProgress(drive, {
-          kind: 'entry', entry_index: i, name, state: 'failed',
-          detail: 'creating — ' + reason,
-        });
-        continue;
-      }
-      // STEP 3 — create (G1/D5 rev-2, amended by U01): the drive REUSES the
+      // (STEP 2, the old url admission, is gone — U02: the entry's saved
+      // page url is IGNORED, so an absent, empty or odd url never fails an
+      // entry; every tab opens at SAVED_TABS_DRIVE_TAB_URL.)
+      // STEP 3 — create (G1/D5 rev-2, amended by U01 and U02): every tab
+      // opens at PLAIN https://workflowy.com/ (SAVED_TABS_DRIVE_TAB_URL) —
+      // never the saved page url (U02: cold deep-links to a zoomed node were
+      // the entries that failed); the drive REUSES the
       // previous drive's window when it still exists (Dan's ruling — never
       // refuse because a drive window exists; USE it); its FIRST create
       // otherwise opens ONE new window (unfocused — the restored estate lands
@@ -1162,7 +1149,7 @@ async function runSavedTabsDrive(drive) {
           }
         }
         if (drive.window_id == null) {
-          const win = await chrome.windows.create({ url: entry.url, focused: false });
+          const win = await chrome.windows.create({ url: SAVED_TABS_DRIVE_TAB_URL, focused: false });
           if (!win || win.id == null || !Array.isArray(win.tabs)
               || !win.tabs[0] || win.tabs[0].id == null) {
             throw new Error('chrome.windows.create returned no usable window/tab');
@@ -1171,7 +1158,7 @@ async function runSavedTabsDrive(drive) {
           savedTabsDriveLastWindowId = win.id;
           tabId = win.tabs[0].id;
         } else {
-          const tab = await chrome.tabs.create({ url: entry.url, windowId: drive.window_id, active: false });
+          const tab = await chrome.tabs.create({ url: SAVED_TABS_DRIVE_TAB_URL, windowId: drive.window_id, active: false });
           if (!tab || tab.id == null) {
             throw new Error('chrome.tabs.create returned no tab id');
           }
