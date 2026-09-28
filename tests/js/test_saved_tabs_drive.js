@@ -730,6 +730,34 @@ function lastResponse(posted) {
     eqJson(rx.calls.find((c) => c.fn === 'alias').alias, 'beta', 'alias passed verbatim');
   }
   {
+    // Follow-up 2 ([ap:DLGU66]): a NAME-ONLY frame (spec null + a saved name)
+    // sets the alias and answers ok:true with NOTHING applied — no admission,
+    // no render, no focus restore.
+    const rx = makeReceiver({});
+    await rx.receiver({ drive_id: 'd', entry_index: 4, alias: 'Jim chats', spec: null });
+    eqJson(rx.calls.filter((c) => c.fn === 'alias').map((c) => c.alias), ['Jim chats'],
+      'name-only: the saved name is set (setEndpointAlias, once)');
+    eqJson(rx.calls.filter((c) => c.fn === 'apply' || c.fn === 'normalize' || c.fn === 'sel'
+      || c.fn === 'multi' || c.fn === 'markers').length, 0,
+      'name-only: nothing applied — no normalize/admission, no apply, no focus paint');
+    const r1 = lastResponse(rx.posted);
+    ok(r1 && r1.ok === true && r1.drive_id === 'd' && r1.entry_index === 4 && r1.error === undefined,
+      'name-only: the terminal response is {ok:true} for that entry');
+    ok(rx.calls.some((c) => c.fn === 'status' && c.ok === true && /no saved specification/.test(c.msg)),
+      'name-only: a green status says it was named and nothing was applied');
+  }
+  {
+    // Follow-up 2: a spec-less frame WITHOUT a name still fails admission
+    // (unchanged) — it would do nothing, and never reports a false success.
+    const rx = makeReceiver({});
+    await rx.receiver({ drive_id: 'd', entry_index: 5, alias: '', spec: null });
+    eqJson(rx.calls.filter((c) => c.fn === 'alias' || c.fn === 'apply').length, 0,
+      'spec-less + unnamed: no alias-set, no apply');
+    const r2 = lastResponse(rx.posted);
+    ok(r2 && r2.ok === false && /no spec object/.test(r2.error),
+      'spec-less + unnamed: {ok:false} from the admission kernel, as before');
+  }
+  {
     // Item 8: admission failure → {ok:false} response; apply NEVER called;
     // refusal surfaced locally through the ONE status writer.
     const spec = fixtureSpec('grp-doesnotexist-on-this-browser');

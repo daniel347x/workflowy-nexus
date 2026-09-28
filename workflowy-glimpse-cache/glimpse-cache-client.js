@@ -10394,7 +10394,7 @@
   //   role=function buildSavedTabsExportPayload(rows, selectedIds),
   //   slice_labels=nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
-  //   comment=THE Saved-Tabs payload assembly (pure, Tier-1-reusable): collected SW rows + endpoint_id selection -> the canonical [{alias,title,spec}] array (no page url since U02 — older url-carrying payloads still import, url ignored) with the stored render_spec blob VERBATIM (all three group_id flavors round-trip byte-exact; never re-minted/re-prefixed); not-exportable rows never contribute,
+  //   comment=THE Saved-Tabs payload assembly (pure, Tier-1-reusable): collected SW rows + endpoint_id selection -> the canonical [{alias,title,spec}] array (no page url since U02 — older url-carrying payloads still import, url ignored) with the stored render_spec blob VERBATIM (all three group_id flavors round-trip byte-exact; never re-minted/re-prefixed); a not-exportable row contributes only NAME-ONLY ({alias,title,spec:null}) and only when its tab has an alias (follow-up 2),
   // ]
   function buildSavedTabsExportPayload(rows, selectedIds) {
     const list = Array.isArray(rows) ? rows : [];
@@ -10409,7 +10409,14 @@
     }
     const out = [];
     for (const row of list) {
-      if (!savedTabsClassifyRow(row).exportable) continue;
+      // Follow-up 2 (Dan, [ap:DLGU66]): a NOT-exportable row whose tab reported
+      // a non-empty alias still contributes, NAME-ONLY — {alias, title,
+      // spec: null} — so the import can reopen it just to set its target tab
+      // name. A refused row with no alias never contributes (it would do
+      // nothing).
+      const exportable = savedTabsClassifyRow(row).exportable;
+      const nameOnly = !exportable && !!row && typeof row.alias === 'string' && !!row.alias.trim();
+      if (!exportable && !nameOnly) continue;
       // Row key = endpoint_id (the contract's row key); the 'tab-<id>'
       // fallback mirrors showSavedTabsExportPopup's key derivation so the
       // checkbox selection and this filter can never disagree.
@@ -10420,7 +10427,8 @@
       out.push({
         alias: (typeof row.alias === 'string') ? row.alias : '',
         title: (typeof row.title === 'string') ? row.title : '',
-        spec: row.result.render_spec,  // VERBATIM — the stored blob, unmodified
+        // VERBATIM — the stored blob, unmodified; null for a name-only row.
+        spec: exportable ? row.result.render_spec : null,
       });
     }
     return out;
@@ -10698,7 +10706,7 @@
   //   role=async function openSavedTabsExportPopup(),
   //   slice_labels=nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
-  //   comment=Saved-Tabs EXPORT entry point: requestSavedTabsCollection (widget -> SW -> chrome.tabs.query + per-tab page-world builder round-trip) -> status line naming every could-NOT-export tab -> multi-select popup (Select All/None, rows keyed by endpoint_id) -> clipboard JSON array of {alias,title,url,spec} with each spec VERBATIM; Shift+click on Copy JSON downloads the SAME built bytes as a timestamped .json file (savedTabsExportFilename + downloadTextFile — the Tier-1 file route, one serializer everywhere),
+  //   comment=Saved-Tabs EXPORT entry point: requestSavedTabsCollection (widget -> SW -> chrome.tabs.query + per-tab page-world builder round-trip) -> status line naming every could-NOT-export tab -> multi-select popup (Select All/None, rows keyed by endpoint_id; a not-exportable tab WITH an alias is a selectable NAME-ONLY row, exported as {alias,title,spec:null} — follow-up 2) -> clipboard JSON array of {alias,title,spec} with each spec VERBATIM; Shift+click on Copy JSON downloads the SAME built bytes as a timestamped .json file (savedTabsExportFilename + downloadTextFile — the Tier-1 file route, one serializer everywhere),
   // ]
   async function openSavedTabsExportPopup() {
     setSavedTabsStatus('Collecting render specs from every Workflowy tab\u2026', true);
@@ -10720,8 +10728,13 @@
     let msg = 'Collected ' + rows.length + ' tab' + (rows.length === 1 ? '' : 's')
       + ' \u00B7 ' + exportable.length + ' exportable';
     if (refused.length) {
-      msg += ' \u00B7 could NOT export: '
-        + refused.map((c) => savedTabsRowDisplayName(c.row) + ' (' + c.cls.reason + ')').join('; ');
+      // Follow-up 2: a refused tab WITH an alias still exports name-only (🏷️).
+      msg += ' \u00B7 could NOT export a render spec: '
+        + refused.map((c) => {
+          const named = typeof c.row.alias === 'string' && !!c.row.alias.trim();
+          return (named ? '\uD83C\uDFF7\uFE0F ' : '') + savedTabsRowDisplayName(c.row)
+            + ' (' + c.cls.reason + (named ? ' \u2014 exported by name only' : '') + ')';
+        }).join('; ');
     }
     setSavedTabsStatus(msg, refused.length === 0);
     showSavedTabsExportPopup(rows);
@@ -10731,7 +10744,8 @@
   // per collected tab KEYED BY endpoint_id (duplicates share selection state —
   // harmless per the contract), exportable rows checkable and checked by
   // default, not-exportable rows LISTED and clearly marked with their reason
-  // but never selectable. Copy JSON assembles the ONE payload format via
+  // — selectable (and checked) only when the tab has an alias: those export
+  // NAME-ONLY (🏷️, spec null; follow-up 2), the rest are never selectable. Copy JSON assembles the ONE payload format via
   // buildSavedTabsExportJson and rides the shared navigator.clipboard →
   // fallbackCopy idiom.
   function showSavedTabsExportPopup(rows) {
@@ -10797,9 +10811,10 @@
     const hint = document.createElement('div');
     hint.textContent = 'Select the tabs to include, then Copy JSON (Shift+click = download '
       + 'the SAME bytes as a timestamped .json file). The payload is a '
-      + 'JSON array of { alias, title, url, spec } — each spec is the tab\u2019s stored '
-      + 'render spec VERBATIM (the \u26A1 button\u2019s own blob). Tabs that cannot export '
-      + 'are listed and marked, never silently dropped.';
+      + 'JSON array of { alias, title, spec } — each spec is the tab\u2019s stored '
+      + 'render spec VERBATIM (the \u26A1 button\u2019s own blob). A named tab with no render '
+      + 'spec exports \uD83C\uDFF7\uFE0F NAME ONLY (spec null \u2014 the import just sets its tab '
+      + 'name); unnamed tabs that cannot export are listed and marked, never silently dropped.';
     hint.style.color = '#aaa';
     hint.style.fontSize = '11px';
     hint.style.marginBottom = '6px';
@@ -10825,9 +10840,16 @@
     // Selection state keyed by endpoint_id (the contract's row key). Every
     // exportable row starts CHECKED so the common flow is Export → Copy.
     const selected = new Set();
-    const classified = list.map((row) => ({ row, cls: savedTabsClassifyRow(row) }));
+    // Follow-up 2: a not-exportable row whose tab has an alias is NAME-ONLY
+    // (🏷️) — selectable and checked by default too; it exports as
+    // {alias, title, spec: null} so the import can restore just the tab name.
+    const classified = list.map((row) => {
+      const cls = savedTabsClassifyRow(row);
+      const nameOnly = !cls.exportable && !!row && typeof row.alias === 'string' && !!row.alias.trim();
+      return { row, cls, nameOnly, selectable: cls.exportable || nameOnly };
+    });
     classified.forEach((c) => {
-      if (c.cls.exportable && typeof c.row.endpoint_id === 'string' && c.row.endpoint_id) {
+      if (c.selectable && typeof c.row.endpoint_id === 'string' && c.row.endpoint_id) {
         selected.add(c.row.endpoint_id);
       }
     });
@@ -10879,13 +10901,13 @@
       el.style.gap = '6px';
       el.style.padding = '3px 2px';
       el.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
-      if (!c.cls.exportable) el.style.opacity = '0.62';
+      if (!c.selectable) el.style.opacity = '0.62';
 
       const cb = document.createElement('input');
       cb.type = 'checkbox';
       cb.style.marginTop = '2px';
-      cb.disabled = !c.cls.exportable;
-      cb.checked = c.cls.exportable && selected.has(key);
+      cb.disabled = !c.selectable;
+      cb.checked = c.selectable && selected.has(key);
       cb.addEventListener('change', () => {
         if (cb.checked) selected.add(key);
         else selected.delete(key);
@@ -10907,10 +10929,12 @@
         ? savedTabsSpecKind(c.row.result.render_spec) : '';
       detailLine.textContent = (c.cls.exportable
         ? ('\u2713 exportable' + (specKind ? ' \u00B7 ' + specKind : ''))
-        : ('\u26A0 NOT exportable \u2014 ' + c.cls.reason))
+        : (c.nameOnly
+          ? ('\uD83C\uDFF7\uFE0F name only (no render spec \u2014 the import just sets its tab name) \u2014 ' + c.cls.reason)
+          : ('\u26A0 NOT exportable \u2014 ' + c.cls.reason)))
         + (c.row.url ? '  \u00B7  ' + c.row.url : '');
       detailLine.style.fontSize = '10px';
-      detailLine.style.color = c.cls.exportable ? '#8a9' : '#e0a060';
+      detailLine.style.color = c.cls.exportable ? '#8a9' : (c.nameOnly ? '#d8c690' : '#e0a060');
       detailLine.style.whiteSpace = 'nowrap';
       detailLine.style.overflow = 'hidden';
       detailLine.style.textOverflow = 'ellipsis';
@@ -10920,7 +10944,7 @@
       el.appendChild(cb);
       el.appendChild(textCol);
       body.appendChild(el);
-      rowEls.push({ el, cb, key, exportable: c.cls.exportable });
+      rowEls.push({ el, cb, key, exportable: c.selectable });
     });
     if (!rowEls.length) {
       const empty = document.createElement('div');
@@ -11281,7 +11305,7 @@
   //   role=function openSavedTabsImportDialog(opts),
   //   slice_labels=nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
-  //   comment=Saved-Tabs IMPORT entry point: paste dialog -> parseSavedTabsImport (tolerant; actionable throws) -> labeled entry list (savedTabsEntryLabel, followed in parentheses by the tab's saved name — its alias — when that differs; an older payload's url shown, never applied — the drive opens plain workflowy.com, U02) -> click -> savedTabsValidateEntrySpec pre-validation (exact group_id, refusal keeps the dialog open) -> close/minimize -> applySavedTabsEntry into THIS tab's modal. Tier-1 additions: opts prefill/auto-list (file route), the From-file button (openSavedTabsFileImport inline), and Latest-from-dock (cache-render scan of the last-used dock's newest 'Saved Tabs Export' runs -> payload -> the SAME listing path). U01 additions (contract [ap:08ZEAO]): the header DELAY STEPPER — the saved_tabs_drive_delay_seconds extension option read from the page's merged mirror and written through the ONE writer persistMdPreviewSetting, clamped by the ONE authority GlimpseHotkeys.mergeExtensionSettings, usable during a drive — and endDriveConsole: after any drive's summary/aborted frame the dialog returns to its editable selection list with the SETTLED entries unticked (failed/cancelled/skipped stay ticked, so Go (N) re-drives the rest),
+  //   comment=Saved-Tabs IMPORT entry point: paste dialog -> parseSavedTabsImport (tolerant; actionable throws) -> labeled entry list (savedTabsEntryLabel, followed in parentheses by the tab's saved name — its alias — when that differs; a spec-less entry WITH a saved name is a drivable 🏷️ NAME-ONLY row under an info bar at the top of the list — Go opens a plain workflowy.com tab and only sets its name, never a row-click apply, follow-up 2; an older payload's url shown, never applied — the drive opens plain workflowy.com, U02) -> click -> savedTabsValidateEntrySpec pre-validation (exact group_id, refusal keeps the dialog open) -> close/minimize -> applySavedTabsEntry into THIS tab's modal. Tier-1 additions: opts prefill/auto-list (file route), the From-file button (openSavedTabsFileImport inline), and Latest-from-dock (cache-render scan of the last-used dock's newest 'Saved Tabs Export' runs -> payload -> the SAME listing path). U01 additions (contract [ap:08ZEAO]): the header DELAY STEPPER — the saved_tabs_drive_delay_seconds extension option read from the page's merged mirror and written through the ONE writer persistMdPreviewSetting, clamped by the ONE authority GlimpseHotkeys.mergeExtensionSettings, usable during a drive — and endDriveConsole: after any drive's summary/aborted frame the dialog returns to its editable selection list with the SETTLED entries unticked (failed/cancelled/skipped stay ticked, so Go (N) re-drives the rest),
   // ]
   function openSavedTabsImportDialog(opts) {
     closeSavedTabsPopup();
@@ -11499,7 +11523,7 @@
     driveFooter.style.marginTop = '8px';
     driveFooter.style.flex = '0 0 auto';
     pop.appendChild(driveFooter);
-    const driveAllBtn = mkBtn('Select All', 'Tick every valid entry (invalid rows can never be driven).');
+    const driveAllBtn = mkBtn('Select All', 'Tick every drivable entry \u2014 full-spec and \uD83C\uDFF7\uFE0F name-only (greyed rows can never be driven).');
     const driveNoneBtn = mkBtn('Select None', 'Untick every entry.');
     const driveSpacer = document.createElement('span');
     driveSpacer.style.flex = '1 1 auto';
@@ -11528,7 +11552,7 @@
       const s = driveListState;
       if (s) {
         s.rowRecs.forEach((r, i) => {
-          r.cb.disabled = active ? true : !r.entry.valid;
+          r.cb.disabled = active ? true : !r.drivable;
           r.el.style.pointerEvents = active ? 'none' : '';
           // U01: while driving, a row in this drive's set starts with a CLEAN
           // state line; otherwise the line is LEFT EXACTLY AS IT IS — so the
@@ -11559,7 +11583,7 @@
       const s = driveListState;
       if (!s) return;
       s.rowRecs.forEach((r, i) => {
-        if (r.entry.valid) { s.driveSelected.add(i); r.cb.checked = true; }
+        if (r.drivable) { s.driveSelected.add(i); r.cb.checked = true; }
       });
       s.refreshGoLabel();
     });
@@ -11742,7 +11766,29 @@
         driveGoBtn.style.opacity = driveSelected.size ? '1' : '0.5';
       };
       driveListState = { entries, rowRecs, driveSelected, refreshGoLabel };
+      // Follow-up 2 (Dan, [ap:DLGU66]): an entry with NO spec object but a
+      // saved name (alias) is NAME-ONLY (🏷️): drivable — the drive opens plain
+      // workflowy.com and only sets the tab name — never applied in THIS tab.
+      // A spec-less entry with no name stays greyed (it would do nothing).
+      const isNameOnly = (e) => !!e && !e.valid
+        && typeof e.alias === 'string' && !!e.alias.trim();
+      if (entries.some(isNameOnly)) {
+        // The info bar at the TOP of the checklist, only when one is present.
+        const info = document.createElement('div');
+        info.textContent = '\uD83C\uDFF7\uFE0F These don\u2019t have a saved specification, so they will be '
+          + 'imported simply to set the target tab name.';
+        info.style.fontSize = '11px';
+        info.style.color = '#d8c690';
+        info.style.background = 'rgba(216,198,144,0.08)';
+        info.style.border = '1px solid rgba(216,198,144,0.30)';
+        info.style.borderRadius = '3px';
+        info.style.padding = '3px 6px';
+        info.style.marginBottom = '4px';
+        body.appendChild(info);
+      }
       entries.forEach((entry, entryIndex) => {
+        const nameOnly = isNameOnly(entry);
+        const drivable = entry.valid || nameOnly;
         const el = document.createElement('div');
         el.setAttribute('data-entry-index', String(entryIndex));
         el.style.display = 'flex';
@@ -11757,11 +11803,13 @@
         const cb = document.createElement('input');
         cb.type = 'checkbox';
         cb.style.marginTop = '2px';
-        cb.disabled = !entry.valid;
+        cb.disabled = !drivable;
         cb.checked = false;
         cb.title = entry.valid
           ? 'Tick to include this entry in a drive (Go opens one NEW tab per ticked entry).'
-          : 'This entry has no spec object - it cannot be applied or driven.';
+          : (nameOnly
+            ? 'Name only: tick and Go to open a NEW plain workflowy.com tab with this saved name (there is no render to apply).'
+            : 'This entry has no spec object - it cannot be applied or driven.');
         cb.addEventListener('click', (ev) => { ev.stopPropagation(); });
         cb.addEventListener('change', () => {
           if (cb.checked) driveSelected.add(entryIndex);
@@ -11772,16 +11820,18 @@
         textCol.style.flex = '1 1 auto';
         textCol.style.minWidth = '0';
         const labelLine = document.createElement('div');
-        labelLine.textContent = (entry.valid ? '\u25B8 ' : '\u2715 ') + savedTabsEntryLabel(entry);
+        labelLine.textContent = nameOnly
+          ? ('\uD83C\uDFF7\uFE0F ' + entry.alias.trim())
+          : ((entry.valid ? '\u25B8 ' : '\u2715 ') + savedTabsEntryLabel(entry));
         labelLine.style.fontSize = '12px';
-        labelLine.style.color = entry.valid ? '#eee' : '#e0a060';
+        labelLine.style.color = entry.valid ? '#eee' : (nameOnly ? '#d8c690' : '#e0a060');
         // U02 follow-up (Dan): the tab's SAVED NAME — its alias, the name the
         // drive gives the new tab — in parentheses to the RIGHT of the label
         // (the label itself stays exactly as it was). Shown only when it adds
         // something: non-empty and different from the label (a raw_root
         // entry's label already is its alias). Display only.
         const savedName = (typeof entry.alias === 'string') ? entry.alias.trim() : '';
-        if (savedName && savedName !== savedTabsEntryLabel(entry)) {
+        if (!nameOnly && savedName && savedName !== savedTabsEntryLabel(entry)) {
           const nameSpan = document.createElement('span');
           nameSpan.textContent = '  (' + savedName + ')';
           nameSpan.style.color = '#9ecbff';
@@ -11790,7 +11840,8 @@
         }
         const detailBits = [];
         if (entry.valid && entry.spec) detailBits.push(savedTabsSpecKind(entry.spec));
-        if (!entry.valid) detailBits.push(entry.invalid_reason);
+        if (nameOnly) detailBits.push('name only \u2014 no saved specification; Go opens a plain workflowy.com tab with this name');
+        else if (!entry.valid) detailBits.push(entry.invalid_reason);
         if (entry.alias) detailBits.push('alias: ' + entry.alias);
         else if (entry.title) detailBits.push('title: ' + entry.title);
         if (entry.url) detailBits.push(entry.url);
@@ -11835,18 +11886,24 @@
               onStatus: (msg, ok) => setSavedTabsStatus(msg, ok),
             });
           });
+        } else if (nameOnly) {
+          // Name-only: no row-click apply (nothing to apply to THIS tab).
+          el.title = 'Name only \u2014 tick it and Go: a NEW plain workflowy.com tab opens with this name.';
         } else {
           el.style.opacity = '0.62';
         }
         body.appendChild(el);
-        rowRecs.push({ el, cb, textCol, stateEl, entry, label: savedTabsEntryLabel(entry) });
+        rowRecs.push({ el, cb, textCol, stateEl, entry, drivable,
+          label: nameOnly ? entry.alias.trim() : savedTabsEntryLabel(entry) });
       });
       body.style.display = 'block';
       driveFooter.style.display = 'flex';
       refreshGoLabel();
       const validCount = entries.filter((e) => e.valid).length;
+      const nameOnlyCount = entries.filter(isNameOnly).length;
       dialogStatus('Parsed ' + entries.length + ' entr' + (entries.length === 1 ? 'y' : 'ies')
-        + ' (' + validCount + ' applicable) — click one to apply it to THIS tab, or tick several and Go (N) to drive them into NEW tabs.', true);
+        + ' (' + validCount + ' applicable'
+        + (nameOnlyCount ? (', ' + nameOnlyCount + ' \uD83C\uDFF7\uFE0F name-only') : '') + ') — click one to apply it to THIS tab, or tick several and Go (N) to drive them into NEW tabs.', true);
     });
 
     document.body.appendChild(backdrop);
@@ -19724,7 +19781,7 @@
   //   role=handleSavedTabsDriveApply(payload): apply ONE drive-delivered entry (alias + spec) in this freshly created tab,
   //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
   //   kind=ast,
-  //   comment=Saved-Tabs Tier-2 drive receiver (page world, spec [ap:7S217K] §6): non-empty alias -> setEndpointAlias FIRST (re-registers + retitles immediately, P4/G3); admission via savedTabsValidateEntrySpec (the SAME kernel as single-entry import — exact group_id pre-validation); apply through the ONE shared funnel applySliceGroupIntoDock with applySavedTabsEntry's receiver-identical opts (spec untouched by object identity — A1/G4, [ap:HVAWAF]; generation unclaimed — displaySliceInDock claims at paint and force-freezes, G5); the terminal saved_tabs_drive_apply_response rides the page-to-sw bridge and is ALWAYS sent (bounded by the long render timeout + the socket-death settle, P7); failures loud via the funnel's ONE sink + the Saved-Tabs status line,
+  //   comment=Saved-Tabs Tier-2 drive receiver (page world, spec [ap:7S217K] §6): non-empty alias -> setEndpointAlias FIRST (re-registers + retitles immediately, P4/G3); admission via savedTabsValidateEntrySpec (the SAME kernel as single-entry import — exact group_id pre-validation); apply through the ONE shared funnel applySliceGroupIntoDock with applySavedTabsEntry's receiver-identical opts (spec untouched by object identity — A1/G4, [ap:HVAWAF]; generation unclaimed — displaySliceInDock claims at paint and force-freezes, G5); a NAME-ONLY frame (spec null + non-empty alias, follow-up 2) stops after the alias-set and answers ok:true with nothing applied; the terminal saved_tabs_drive_apply_response rides the page-to-sw bridge and is ALWAYS sent (bounded by the long render timeout + the socket-death settle, P7); failures loud via the funnel's ONE sink + the Saved-Tabs status line,
   // ]
   async function handleSavedTabsDriveApply(payload) {
     const p = (payload && typeof payload === 'object') ? payload : {};
@@ -19763,6 +19820,17 @@
           setSavedTabsStatus('\u26A0 drive: alias set failed ('
             + ((e && e.message) ? e.message : String(e)) + ') — applying anyway', false);
         }
+      }
+      // NAME-ONLY entry (follow-up 2, Dan, [ap:DLGU66]): no spec object, but a
+      // saved name — the alias step above WAS the whole job. Apply nothing
+      // (no render, no admission, no focus) and answer ok:true. A spec-less
+      // entry WITHOUT a name falls through to admission and fails as before.
+      if ((!p.spec || typeof p.spec !== 'object')
+          && typeof p.alias === 'string' && p.alias.length > 0) {
+        setSavedTabsStatus('\uD83C\uDFF7\uFE0F Named this tab "' + p.alias + '" from the saved-tabs '
+          + 'drive \u2014 it has no saved specification, so nothing was applied.', true);
+        respond(true);
+        return;
       }
       // STEP 2 — admission: the SAME kernel as single-entry import (exact
       // group_id pre-validation against this tab's chrome.storage.local

@@ -144,6 +144,13 @@ const validateSrc = extractIifeFunction(clientSrc, 'savedTabsValidateEntrySpec')
 const setStatusSrc = extractIifeFunction(clientSrc, 'setSavedTabsStatus');
 const closePopupSrc = extractIifeFunction(clientSrc, 'closeSavedTabsPopup');
 const dialogSrc = extractIifeFunction(clientSrc, 'openSavedTabsImportDialog');
+// Follow-up 2 ([ap:DLGU66]): the EXPORT popup + payload builder, evaluated
+// behaviourally for the name-only rows.
+const exportPopupSrc = extractIifeFunction(clientSrc, 'showSavedTabsExportPopup');
+const classifySrc = extractIifeFunction(clientSrc, 'savedTabsClassifyRow');
+const rowDisplayNameSrc = extractIifeFunction(clientSrc, 'savedTabsRowDisplayName');
+const buildPayloadSrc = extractIifeFunction(clientSrc, 'buildSavedTabsExportPayload');
+const buildJsonSrc = extractIifeFunction(clientSrc, 'buildSavedTabsExportJson');
 
 // E2 ([ap:ARDOF6] §E2): the focus-restore machinery — the ONE shared helper
 // + the PURE triple matcher + the TWO real call sites. On the pre-E2 tree
@@ -538,9 +545,11 @@ function lastStatus(calls) {
   console.log('\n== group 1 — selection model (§9.4 item 1) ==');
   {
     const ui = makeUi({});
-    // 3 entries: index 1 invalid (no spec object), index 2 empty alias.
+    // 3 entries: index 1 invalid (no spec object AND no saved name — so not
+    // name-only, follow-up 2), index 2 empty alias.
     const payload = fixturePayload(3);
     payload[1].spec = null;
+    payload[1].alias = '';
     const h = listEntries(ui, payload);
     ok(h.rows.length === 3, 'one checkbox row per parsed entry');
     const cbs = h.rows.map((r) => r.children[0]);
@@ -1049,6 +1058,120 @@ function lastStatus(calls) {
     await flush();
     ok(ui.calls.apply.length === 1 && ui.calls.apply[0].entry.alias === 'Jim chats',
       'row click still applies that entry; its alias unchanged (display only)');
+  }
+
+  // -------------------------------------------------------------------------
+  console.log('\n== group F2-1 — spec-less saved tabs: NAME-ONLY rows in the import list (follow-up 2) ==');
+  {
+    const TAG = '\uD83C\uDFF7\uFE0F';
+    const INFO = TAG + ' These don\u2019t have a saved specification, so they will be imported simply to set the target tab name.';
+    const ui = makeUi({});
+    // 0 full-spec · 1 NAME-ONLY (spec null + alias) · 2 full-spec · 3 spec-less UNNAMED
+    const payload = fixturePayload(4, { aliases: ['a0', 'Jim chats', 'a2', ''] });
+    payload[1].spec = null;
+    payload[3].spec = null;
+    const h = listEntries(ui, payload);
+    const list = h.rows[0].parentNode;
+    eqJson(list.children[0].textContent, INFO, 'the info bar is the FIRST child of the checklist, with the emoji + Dan\u2019s sentence');
+    ok(list.children[0].getAttribute('data-entry-index') == null, 'the info bar is not an entry row');
+    const cbs = h.rows.map((r) => r.children[0]);
+    const labelOf = (i) => h.rows[i].children[1].children[0];
+    eqJson(labelOf(1).textContent, TAG + ' Jim chats', 'name-only row: 🏷️ marker + its saved name as the label');
+    eqJson(labelOf(1).children.length, 0, 'name-only row: no "(name)" suffix (the label already is the name)');
+    ok(cbs[1].disabled === false, 'name-only row: SELECTABLE');
+    ok(h.rows[1].style.opacity !== '0.62', 'name-only row: not greyed');
+    ok(cbs[3].disabled === true && h.rows[3].style.opacity === '0.62',
+      'spec-less row with NO saved name stays greyed and unselectable');
+    ok(/\u2715 /.test(labelOf(3).textContent), 'the unnamed spec-less row keeps its old \u2715 label');
+    eqJson(labelOf(0).textContent, '\u25B8 Harness|Fixture Group[-10]', 'full-spec rows unchanged');
+    ok(/name-only/.test(dialogStatusText(h)), 'the parse status counts the name-only entries');
+    // Select All includes the name-only row, never the unnamed one.
+    h.allBtn.click();
+    eqJson(h.goBtn.textContent, 'Go (3)', 'Select All ticks full-spec + name-only (3), never the unnamed row');
+    ok(cbs[0].checked && cbs[1].checked && cbs[2].checked && !cbs[3].checked, 'Select All flipped the right boxes');
+    // A name-only row click applies NOTHING to this tab.
+    h.rows[1].click();
+    await flush();
+    eqJson(ui.calls.apply.length, 0, 'name-only row click: no single-entry apply');
+    ok(!!ui.doc.byId['glimpse-saved-tabs-popup'], 'name-only row click: the dialog stays open');
+    // Go: the name-only entry rides the drive request with spec null, in list order.
+    h.goBtn.click();
+    await flush(2);
+    const req = ui.win.posted.filter((m) => m && m.kind === 'saved_tabs_drive_request').slice(-1)[0];
+    ok(!!req, 'Go posted one drive request');
+    const ents = req.payload.entries;
+    eqJson(ents.map((e) => e.alias), ['a0', 'Jim chats', 'a2'], 'entries in list order, name-only included');
+    ok(ents[1].spec === null && ents[0].spec && ents[0].spec.group_id === GID_A,
+      'the name-only entry carries spec null; the full-spec entries keep their spec');
+    ackRequest(ui.win, { ok: true, drive_id: req.payload.drive_id });
+    await flush();
+    ok(cbs[1].disabled === true, 'console mode locks the name-only checkbox too');
+    const did = req.payload.drive_id;
+    fireProgress(ui, { drive_id: did, kind: 'entry', entry_index: 1, total: 3, name: 'Jim chats', state: 'settled' });
+    fireProgress(ui, { drive_id: did, kind: 'summary', applied: 1, failed: [], skipped: 0 });
+    await flush();
+    ok(cbs[1].checked === false && cbs[1].disabled === false,
+      'after the drive: the settled name-only entry is unticked and editable again (drivable)');
+    ok(cbs[3].disabled === true, 'after the drive: the unnamed spec-less row is still greyed');
+  }
+  {
+    // No name-only entry → no info bar.
+    const ui = makeUi({});
+    const h = listEntries(ui, fixturePayload(2));
+    const list = h.rows[0].parentNode;
+    ok(list.children[0].getAttribute('data-entry-index') === '0',
+      'no name-only entry → no info bar (the first child is row 0)');
+    const ui2 = makeUi({});
+    const p2 = fixturePayload(2, { aliases: ['a0', ''] });
+    p2[1].spec = null;
+    const h2 = listEntries(ui2, p2);
+    ok(h2.rows[0].parentNode.children[0].getAttribute('data-entry-index') === '0',
+      'an UNNAMED spec-less entry alone does not raise the info bar');
+  }
+
+  // -------------------------------------------------------------------------
+  console.log('\n== group F2-2 — the EXPORT popup writes named spec-less tabs NAME-ONLY (follow-up 2) ==');
+  {
+    const doc = makeDocument();
+    const statusLog = [];
+    const downloads = [];
+    const spec0 = fixtureSpec();
+    const rows = [
+      { tab_id: 1, endpoint_id: 'ep-1', alias: 'Full', title: 'WFY - Full', url: 'https://workflowy.com/', responded: true,
+        result: { ok: true, modal_payload_kind: 'cache_render_spec', render_spec: spec0 } },
+      { tab_id: 2, endpoint_id: 'ep-2', alias: 'Jim chats', title: 'WFY - Jim chats', url: 'https://workflowy.com/', responded: true,
+        result: { ok: false, error: 'The docked Markdown modal is DOM-sourced but NOT frozen, so its current tree is not reproducible.' } },
+      { tab_id: 3, endpoint_id: 'ep-3', alias: '', title: 'WorkFlowy', url: 'https://workflowy.com/', responded: true,
+        result: { ok: false, error: 'The docked Markdown modal is not currently showing a cache-sourced render or a frozen DOM view.' } },
+      { tab_id: 4, endpoint_id: 'tab-4', alias: '', title: 'Old tab', url: 'https://workflowy.com/', responded: false, result: null },
+    ];
+    const exp = new Function(
+      'document', 'navigator', 'console', 'GLIMPSE_VERSION', 'setSavedTabsStatus',
+      'savedTabsSpecKind', 'savedTabsExportFilename', 'downloadTextFile', 'fallbackCopy',
+      'let savedTabsPopupEscHandler = null;\n' + closePopupSrc + '\n' + classifySrc + '\n'
+      + rowDisplayNameSrc + '\n' + buildPayloadSrc + '\n' + buildJsonSrc + '\n' + exportPopupSrc
+      + '\nreturn { showSavedTabsExportPopup };'
+    )(doc, { clipboard: undefined }, quietConsole, 'harness', (m) => statusLog.push(m),
+      (sp) => (sp && sp.kind) || 'raw_root', () => 'saved-tabs.json',
+      (text, fname) => downloads.push({ text, fname }), (text, done) => done(true));
+    exp.showSavedTabsExportPopup(rows);
+    const pop = doc.byId['glimpse-saved-tabs-popup'];
+    const rowEls = findAll(pop, (c) => c.getAttribute && c.getAttribute('data-endpoint-id') != null);
+    eqJson(rowEls.length, 4, 'every collected tab is listed');
+    const cb = (i) => rowEls[i].children[0];
+    ok(!cb(0).disabled && cb(0).checked, 'full-spec tab: selectable + checked (unchanged)');
+    ok(!cb(1).disabled && cb(1).checked, 'named spec-less tab: selectable + checked (NAME-ONLY)');
+    ok(rowEls[1].style.opacity !== '0.62', 'named spec-less tab: not greyed');
+    ok(/name only/.test(rowEls[1].children[1].children[1].textContent), 'named spec-less tab: its detail says name only');
+    ok(cb(2).disabled && !cb(2).checked && rowEls[2].style.opacity === '0.62', 'unnamed spec-less tab: greyed + unselectable (unchanged)');
+    ok(cb(3).disabled && !cb(3).checked, 'non-responding tab: greyed + unselectable (unchanged)');
+    const copyBtn = findAll(pop, (c) => /^Copy JSON/.test(c.textContent))[0];
+    (copyBtn.listeners.click || []).forEach((fn) => fn({ shiftKey: true }));
+    eqJson(downloads.length, 1, 'Shift+Copy downloads the built bytes once');
+    const out = JSON.parse(downloads[0].text);
+    eqJson(out.map((e) => e.alias), ['Full', 'Jim chats'], 'the payload holds the full-spec tab and the NAME-ONLY tab only');
+    ok(JSON.stringify(out[0].spec) === JSON.stringify(spec0), 'the full-spec entry keeps its spec verbatim');
+    eqJson(out[1], { alias: 'Jim chats', title: 'WFY - Jim chats', spec: null }, 'the name-only entry is {alias, title, spec: null}');
   }
 
   // -------------------------------------------------------------------------

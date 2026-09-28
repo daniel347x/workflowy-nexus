@@ -221,10 +221,32 @@ const refusedRow = makeRow(99, FIXTURES[0], {
   responded: true,
   result: { ok: false, error: 'The docked Markdown modal is DOM-sourced but NOT frozen, so its current tree is not reproducible. Freeze the dock first (the 🔒 Freeze button) to pin the current view, then retry render_spec="modal".' },
 });
+// Follow-up 2 ([ap:DLGU66]): a NOT-exportable row enters ONLY name-only, and
+// only when its tab has an alias. An unnamed refused row never enters.
+const refusedUnnamed = Object.assign({}, refusedRow, { alias: '', endpoint_id: 'tab-refused-unnamed' });
 const selWithRefused = api.buildSavedTabsExportPayload(
-  rows.concat([refusedRow]), sel.concat(['tab-refused']));
-check('a selected but NOT-exportable row never enters the payload',
+  rows.concat([refusedUnnamed]), sel.concat(['tab-refused-unnamed']));
+check('a selected, NOT-exportable, UNNAMED row never enters the payload',
   selWithRefused.length === 2);
+const selWithNamed = api.buildSavedTabsExportPayload(
+  rows.concat([refusedRow]), sel.concat(['tab-refused']));
+check('follow-up 2: a selected, NOT-exportable row WITH an alias enters NAME-ONLY',
+  selWithNamed.length === 3
+  && JSON.stringify(selWithNamed[2]) === JSON.stringify({ alias: 'TAB99', title: 'WFY - TAB99', spec: null }));
+check('follow-up 2: the name-only row keeps the {alias,title,spec} key order',
+  JSON.stringify(Object.keys(selWithNamed[2])) === '["alias","title","spec"]');
+check('follow-up 2: a whitespace-only alias is not a name (row stays out)',
+  api.buildSavedTabsExportPayload([Object.assign({}, refusedRow, { alias: '   ' })], null).length === 0);
+check('follow-up 2: a NON-RESPONDING tab (alias never reported) stays out',
+  api.buildSavedTabsExportPayload([makeRow(95, FIXTURES[0], { alias: '', responded: false, result: null })], null).length === 0);
+check('follow-up 2: full-spec rows are untouched by the name-only rule (byte-equal specs)',
+  JSON.stringify(selWithNamed[0].spec) === FIXTURES[1] && JSON.stringify(selWithNamed[1].spec) === FIXTURES[3]);
+// The import side still parses a name-only entry as spec-less (invalid) with
+// its alias intact — the dialog derives name-only from exactly that.
+const noParse = api.parseSavedTabsImport(JSON.stringify([selWithNamed[2]]));
+check('follow-up 2: a name-only payload entry parses as spec-less (valid:false) with its alias',
+  noParse.entries.length === 1 && noParse.entries[0].valid === false
+  && noParse.entries[0].spec === null && noParse.entries[0].alias === 'TAB99');
 
 // A row with no endpoint_id at all is keyed by the 'tab-<tab_id>' fallback
 // (the same derivation the popup's checkboxes use) — selection must agree.
