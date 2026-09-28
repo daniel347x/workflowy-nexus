@@ -1979,6 +1979,11 @@
       if (alias) sessionStorage.setItem(ENDPOINT_ALIAS_KEY, alias);
       else sessionStorage.removeItem(ENDPOINT_ALIAS_KEY);
     } catch (e) { /* ignore */ }
+    // Keep the widget's Tab alias box in step with EVERY alias change (Saved
+    // Tabs follow-up 3, [ap:DLGU66]): a drive import names the tab long after
+    // the widget was built, and a stale empty box used to be written back on
+    // blur, wiping the alias.
+    syncEndpointAliasBox();
     registerBrokerEndpoint();  // push the change to the broker immediately
     // Reflect the alias change in the browser tab title (if the feature is
     // enabled). Setting the alias renames the tab to 'Workflowy - <alias>';
@@ -1987,6 +1992,40 @@
   }
   // Expose alias setter for the options/UI layer.
   try { self.glimpseSetEndpointAlias = setEndpointAlias; } catch (e) { /* ignore */ }
+
+  // The widget's Tab alias box (UUID Explorer, second UUID-tools row) and
+  // whether the user has typed in it since it last showed the stored alias
+  // (Saved Tabs follow-up 3, [ap:DLGU66]). One box per page.
+  let endpointAliasInputEl = null;
+  let endpointAliasBoxEdited = false;
+
+  // Show the tab's CURRENT alias in the box — called by setEndpointAlias on
+  // every change, at widget build and when the alias row opens. Never
+  // overwrites a box the user is typing in (focused); clears the edited flag.
+  function syncEndpointAliasBox() {
+    const el = endpointAliasInputEl;
+    if (!el) return;
+    try {
+      if (typeof document !== 'undefined' && document.activeElement === el) return;
+    } catch (e) { /* ignore */ }
+    el.value = getEndpointAlias() || '';
+    endpointAliasBoxEdited = false;
+  }
+
+  // Commit the box to this tab's alias. `explicit` = Enter or the Set alias
+  // button; otherwise (blur — clicking away, closing the widget) it commits
+  // ONLY when the user actually typed in the box, so closing the widget can
+  // never write back an alias it did not change. Always a no-op when the
+  // trimmed value equals the stored alias. Returns true iff it wrote.
+  function commitEndpointAliasBox(inputEl, explicit) {
+    if (!inputEl) return false;
+    if (!explicit && !endpointAliasBoxEdited) return false;
+    const value = String(inputEl.value || '').trim();
+    endpointAliasBoxEdited = false;
+    if (value === (getEndpointAlias() || '')) return false;
+    setEndpointAlias(value || null);
+    return true;
+  }
 
   // ─────────────────────────────────────────────────────────────────────────
   // Default GLIMPSE tab (Dan, June 2026)
@@ -6190,7 +6229,9 @@
     // splitting it into tokens, so internal spaces are fine. Only leading/
     // trailing whitespace is trimmed on commit. setEndpointAlias() writes
     // sessionStorage and re-registers the endpoint immediately; the box is
-    // pre-populated from getEndpointAlias() so the current alias shows.
+    // pre-populated from getEndpointAlias() so the current alias shows, and
+    // kept in step by setEndpointAlias (syncEndpointAliasBox); a blur commits
+    // only a real edit (commitEndpointAliasBox) — Saved Tabs follow-up 3.
     // ---------------------------------------------------------------------
     const aliasInput = document.createElement('input');
     aliasInput.type = 'text';
@@ -6209,18 +6250,21 @@
     // container's color:#fff would otherwise make it white-on-white).
     aliasInput.style.color = '#000';
     aliasInput.style.background = '#fff';
-    try {
-      const _currentAlias = getEndpointAlias();
-      if (_currentAlias) aliasInput.value = _currentAlias;
-    } catch (e) { /* ignore */ }
+    // The box is registered so setEndpointAlias keeps it in step with every
+    // alias change (a drive import names the tab AFTER this build — Saved Tabs
+    // follow-up 3), and filled from the stored alias now.
+    endpointAliasInputEl = aliasInput;
+    try { syncEndpointAliasBox(); } catch (e) { /* ignore */ }
+    aliasInput.addEventListener('input', () => { endpointAliasBoxEdited = true; });
 
     // Commit the alias (trimmed) to this tab's endpoint. Empty string clears
     // it. setEndpointAlias() handles the sessionStorage write AND the broker
-    // re-registration, so there's nothing else to do here.
-    function commitAliasFromInput() {
-      const value = aliasInput.value.trim();
+    // re-registration. `explicit` = Enter / Set alias; a blur commits only a
+    // real edit (commitEndpointAliasBox) so closing the widget never wipes an
+    // alias the user did not change.
+    function commitAliasFromInput(explicit) {
       try {
-        setEndpointAlias(value || null);
+        commitEndpointAliasBox(aliasInput, explicit === true);
       } catch (e) {
         console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] setEndpointAlias failed:`, e);
       }
@@ -6229,7 +6273,7 @@
     const aliasSetBtn = document.createElement('button');
     aliasSetBtn.textContent = 'Set alias';
     aliasSetBtn.style.fontSize = '11px';
-    aliasSetBtn.addEventListener('click', commitAliasFromInput);
+    aliasSetBtn.addEventListener('click', () => commitAliasFromInput(true));
 
     // 'Set default' / 'Default tab ✓' toggle button. Makes THIS tab the
     // default target for GLIMPSEs that omit target_tab (even with several tabs
@@ -6246,11 +6290,11 @@
     // Enter commits; blur commits too, so the user never has to click Set.
     aliasInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
-        commitAliasFromInput();
+        commitAliasFromInput(true);
         aliasInput.blur();
       }
     });
-    aliasInput.addEventListener('blur', commitAliasFromInput);
+    aliasInput.addEventListener('blur', () => commitAliasFromInput(false));
 
     row.appendChild(input);
     row.appendChild(pasteBtn);
@@ -6619,6 +6663,9 @@
         // The alias field is the high-frequency reason to open this section.
         // Wait one paint so the newly-visible row is focusable, then focus and
         // select the existing alias for immediate replace-or-type behavior.
+        // Saved Tabs follow-up 3: refresh the box from the stored alias first
+        // (unless an edit is in progress), so it never shows a stale value.
+        if (!endpointAliasBoxEdited) syncEndpointAliasBox();
         window.requestAnimationFrame(() => {
           if (!areUuidInputRowsActuallyShown()) return;
           try {

@@ -151,6 +151,12 @@ const classifySrc = extractIifeFunction(clientSrc, 'savedTabsClassifyRow');
 const rowDisplayNameSrc = extractIifeFunction(clientSrc, 'savedTabsRowDisplayName');
 const buildPayloadSrc = extractIifeFunction(clientSrc, 'buildSavedTabsExportPayload');
 const buildJsonSrc = extractIifeFunction(clientSrc, 'buildSavedTabsExportJson');
+// Follow-up 3 ([ap:DLGU66]): the widget's Tab alias box — the ONE alias writer
+// and the two box helpers, evaluated with injected storage / broker / title.
+const getAliasSrc = extractIifeFunction(clientSrc, 'getEndpointAlias');
+const setAliasSrc = extractIifeFunction(clientSrc, 'setEndpointAlias');
+const syncAliasBoxSrc = extractIifeFunction(clientSrc, 'syncEndpointAliasBox');
+const commitAliasBoxSrc = extractIifeFunction(clientSrc, 'commitEndpointAliasBox');
 
 // E2 ([ap:ARDOF6] §E2): the focus-restore machinery — the ONE shared helper
 // + the PURE triple matcher + the TWO real call sites. On the pre-E2 tree
@@ -1172,6 +1178,93 @@ function lastStatus(calls) {
     eqJson(out.map((e) => e.alias), ['Full', 'Jim chats'], 'the payload holds the full-spec tab and the NAME-ONLY tab only');
     ok(JSON.stringify(out[0].spec) === JSON.stringify(spec0), 'the full-spec entry keeps its spec verbatim');
     eqJson(out[1], { alias: 'Jim chats', title: 'WFY - Jim chats', spec: null }, 'the name-only entry is {alias, title, spec: null}');
+  }
+
+  // -------------------------------------------------------------------------
+  console.log('\n== group F3 — the widget\u2019s Tab alias box follows every alias change; a blur never wipes it (follow-up 3) ==');
+  {
+    function makeAliasWorld() {
+      const store = {};
+      const log = [];
+      const doc = { activeElement: null };
+      const sessionStorage = {
+        getItem: (k) => (k in store ? store[k] : null),
+        setItem: (k, v) => { store[k] = String(v); log.push({ fn: 'set', v: String(v) }); },
+        removeItem: (k) => { delete store[k]; log.push({ fn: 'remove' }); },
+      };
+      const w = new Function(
+        'sessionStorage', 'document', 'registerBrokerEndpoint', 'applyTabTitleFromAlias', 'self',
+        "const ENDPOINT_ALIAS_KEY = 'glimpse_endpoint_alias';\n"
+        + 'let endpointAliasInputEl = null;\nlet endpointAliasBoxEdited = false;\n'
+        + getAliasSrc + '\n' + setAliasSrc + '\n' + syncAliasBoxSrc + '\n' + commitAliasBoxSrc
+        + '\nreturn { getEndpointAlias, setEndpointAlias, syncEndpointAliasBox, commitEndpointAliasBox,'
+        + ' register: (el) => { endpointAliasInputEl = el; syncEndpointAliasBox(); },'
+        + ' typed: () => { endpointAliasBoxEdited = true; }, edited: () => endpointAliasBoxEdited };'
+      )(sessionStorage, doc, () => log.push({ fn: 'register' }), () => log.push({ fn: 'title' }), {});
+      return { w, store, log, doc };
+    }
+    // The field case: widget built BEFORE the drive names the tab.
+    const A = makeAliasWorld();
+    const box = { value: 'junk' };
+    A.w.register(box);
+    eqJson(box.value, '', 'widget built on an unnamed tab: the box shows the (empty) stored alias');
+    A.w.setEndpointAlias('CARTOGRAPHER DOCS');   // the drive receiver's naming step
+    eqJson(box.value, 'CARTOGRAPHER DOCS', 'the drive\u2019s setEndpointAlias updates the already-built box');
+    eqJson(A.store.glimpse_endpoint_alias, 'CARTOGRAPHER DOCS', 'alias stored (sessionStorage — survives reload)');
+    ok(A.log.some((e) => e.fn === 'register') && A.log.some((e) => e.fn === 'title'),
+      'broker re-register + title update unchanged');
+    // Closing the widget = blur with no edit: nothing is written.
+    const before = A.log.length;
+    eqJson(A.w.commitEndpointAliasBox(box, false), false, 'blur without an edit writes nothing');
+    eqJson(A.log.length, before, 'no storage/broker/title call on an unedited blur');
+    // Even a STALE empty box (the pre-fix state) is never written back on blur.
+    const B = makeAliasWorld();
+    B.store.glimpse_endpoint_alias = 'Jim chats';
+    const stale = { value: '' };
+    B.w.register(stale);
+    stale.value = '';   // force the stale state
+    eqJson(B.w.commitEndpointAliasBox(stale, false), false, 'a stale empty box is NOT committed on blur');
+    eqJson(B.store.glimpse_endpoint_alias, 'Jim chats', 'the alias survives closing the widget');
+    // A real edit + blur still commits.
+    box.value = '  New name  '; A.w.typed();
+    eqJson(A.w.commitEndpointAliasBox(box, false), true, 'edit + blur commits');
+    eqJson(A.store.glimpse_endpoint_alias, 'New name', 'the trimmed edit is stored');
+    ok(A.w.edited() === false, 'the edited flag clears after a commit');
+    // Deliberately clearing + Enter clears the alias.
+    box.value = ''; A.w.typed();
+    eqJson(A.w.commitEndpointAliasBox(box, true), true, 'clear + Enter commits the clear');
+    ok(!('glimpse_endpoint_alias' in A.store), 'the alias was removed on a deliberate clear');
+    // An unchanged explicit commit is a no-op.
+    A.w.setEndpointAlias('Same');
+    const n2 = A.log.length;
+    eqJson(A.w.commitEndpointAliasBox(box, true), false, 'Enter with the value already stored is a no-op');
+    eqJson(A.log.length, n2, 'no re-register churn on a no-op commit');
+    // A focused box (user mid-edit) is never overwritten by a background change.
+    box.value = 'typing\u2026'; A.w.typed(); A.doc.activeElement = box;
+    A.w.setEndpointAlias('from the drive');
+    eqJson(box.value, 'typing\u2026', 'a focused box keeps the user\u2019s in-progress text');
+    A.doc.activeElement = null;
+
+    // Wiring locks (the widget): the box is registered + filled by sync, its
+    // input event marks an edit, blur commits NON-explicitly, Enter / Set
+    // explicitly, the row-open path re-syncs, setEndpointAlias calls the sync.
+    const nav = clientSrc.slice(clientSrc.indexOf("const aliasInput = document.createElement('input');"),
+      clientSrc.indexOf('row.appendChild(pasteBtn);'));
+    ok(nav.indexOf('endpointAliasInputEl = aliasInput;') >= 0 && nav.indexOf('syncEndpointAliasBox();') >= 0,
+      'widget: the box is registered and filled through syncEndpointAliasBox');
+    ok(nav.indexOf("aliasInput.addEventListener('input', () => { endpointAliasBoxEdited = true; });") >= 0,
+      'widget: typing marks the box edited');
+    ok(nav.indexOf("aliasInput.addEventListener('blur', () => commitAliasFromInput(false));") >= 0,
+      'widget: blur commits non-explicitly (only a real edit)');
+    ok(nav.indexOf("aliasSetBtn.addEventListener('click', () => commitAliasFromInput(true));") >= 0
+      && nav.indexOf('commitAliasFromInput(true);\n        aliasInput.blur();') >= 0,
+      'widget: Set alias and Enter commit explicitly');
+    ok(nav.indexOf('commitEndpointAliasBox(aliasInput, explicit === true)') >= 0
+      && nav.indexOf('setEndpointAlias(value || null)') < 0,
+      'widget: the commit delegates to commitEndpointAliasBox (no direct unconditional write)');
+    ok(clientSrc.indexOf('if (!endpointAliasBoxEdited) syncEndpointAliasBox();') >= 0,
+      'widget: opening the alias row re-syncs the box first');
+    ok(setAliasSrc.indexOf('syncEndpointAliasBox();') >= 0, 'setEndpointAlias keeps the box in step');
   }
 
   // -------------------------------------------------------------------------
