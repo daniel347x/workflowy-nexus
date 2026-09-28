@@ -17272,7 +17272,7 @@ def _check_disk_target_uniqueness(preflighted: "list[dict[str, Any]]") -> "list[
 #   role=async _lightning_rod_mutate_beacons(*, spec),
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--tags,carto-rev-markdown-quick,core-v1-keep,beacon-writeback,
 #   kind=ast,
-#   comment=Shared Q3 beacon batch orchestrator for ensure/remove. Ordinary per-item resolution and returned preflight failures are ledger rows, not batch vetoes; valid items continue through the existing JIT/CAS writer. Scope/cache/infrastructure failures and duplicate/disk-target collisions still abort. The ONE all-target lease acquisition, ownership, cancellation, and cleanup paths are unchanged; any lease refusal still blocks all eligible writes. Disk-only with complete partial-success ledger. Policy addendum: docs/BEACON-BATCH-PARTIAL-SUCCESS.md.,
+#   comment=Shared Q3 beacon batch orchestrator for ensure/remove. Ordinary per-item resolution and returned preflight failures are ledger rows, not batch vetoes; valid items continue through the existing JIT/CAS writer. Scope/cache/infrastructure failures and duplicate/disk-target collisions still abort. The ONE all-target lease acquisition, ownership, cancellation, and cleanup paths are unchanged; any lease refusal still blocks all eligible writes. Disk-only with complete partial-success ledger. Policy addendum: docs/BEACON-BATCH-PARTIAL-SUCCESS.md. NON-BLOCKING (NBBW): Phase B resolution runs in a worker thread (private loop, cache-only) and the client preflight/plan/commit bodies run in worker threads -- the commit thread is never abandoned on cancellation, so the lease release in finally still follows the last disk write. GLOBAL SUPPRESSION: symbol resolution honours #wfy-suppress via _beacon_symbol_suppress_tags (fail-loud read); a suppressed-only item is an item-local all_suppressed row, never written.,
 # ]
 async def _lightning_rod_mutate_beacons(*, spec) -> dict:
     """Preflight-all-then-JIT-commit, with item-local domain failures.
@@ -17408,12 +17408,34 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
     resolved_roots = list(dict.fromkeys(resolved_roots))
 
     # ---- Phase B RESOLVE (shared one-pass resolver; records unchanged) ------
-    core = await _resolve_lightning_rod_symbol_items_from_cache(
-        cache_by_id=cache_by_id,
-        symbols=ordered_handles,
-        resolved_roots=resolved_roots,
-        suppress_tags=[],  # mutation is allowed to reach suppressed nodes
-        favor=spec.favor,
+    # GLOBAL SUPPRESSION (Dan's ruling [ap:7ORCPL]): symbol resolution ignores
+    # #wfy-suppress'd subtrees here too -- a suppressed-only item becomes an
+    # item-local 'all_suppressed' row and is never written. The list comes
+    # from the ONE config read render_symbols uses, fail-loud without a tab.
+    try:
+        suppress_tags = await _beacon_symbol_suppress_tags()
+    except Exception as e:  # noqa: BLE001
+        return _abort_all(
+            resolution_report=None,
+            preflight_failures=1,
+            top_error=(
+                "global suppression config (#wfy-suppress list) unavailable, so "
+                f"symbol resolution cannot run: {e}"
+            ),
+        )
+    # OFF THE EVENT LOOP (NBBW): the per-symbol resolver passes walk the whole
+    # nodes cache synchronously; run them in a worker thread (its own private
+    # loop; cache-only -- the pinned operation snapshot rides the copied
+    # context, no network/WebSocket inside) so the daemon keeps serving.
+    core = await asyncio.to_thread(
+        asyncio.run,
+        _resolve_lightning_rod_symbol_items_from_cache(
+            cache_by_id=cache_by_id,
+            symbols=ordered_handles,
+            resolved_roots=resolved_roots,
+            suppress_tags=suppress_tags,
+            favor=spec.favor,
+        ),
     )
     if not core.get("ok"):
         return _abort_all(
@@ -17725,7 +17747,7 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
 #   role=async _lightning_rod_mutate_tags(*, spec),
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--tags,core-v1-keep,
 #   kind=ast,
-#   comment=Q4 Lightning Rod: batch Workflowy #tag mutation (add/remove/rename) on NODES by UUID/[ap:CORE] handle -- the Workflowy-nodes mutation cell of the 2x2 (Q3 = disk beacons). THIN LEDGER WRAPPER over the three client tag primitives (workflowy_add_tag/remove_tag/rename_tag) -- ZERO tag-region surgery of its own (the no-cracks core). Preflight-all-then-commit, mirroring _lightning_rod_mutate_beacons: resolve EVERY handle ONCE via the Layer-3 universal resolver (client.resolve_node_handle; allow_uuid + allow_anchor_point, NO symbols -- symbols are Q3's quadrant) -> ANY unresolved/ambiguous handle ABORTS the batch (complete ledger, zero mutations) -> duplicate-resolved-UUID preflight (batch abort, Q3 parity -- also makes intra-batch substrate drift impossible: each node is read-modify-written exactly once) -> sequential commit in input order delegating to the primitives (per-item failure recorded, batch CONTINUES). Complete ledger: exactly one row per normalized operation, in input order, under EVERY outcome, carrying the primitives' per-op detail (tags_added/tags_already_present, tags_removed/tags_not_present, renamed/old_occurrences_removed/new_tag_already_present, old_name/new_name). CACHE COHERENCE: update_node eagerly patches the /nodes-export cache for THIS server instance (best-effort; other processes refresh separately) -- NO files_changed (no disk touched); disk sync (F12+2) stays the user's standing orthogonal responsibility, same contract as the per-node tag tools. Render knobs (exclude_completed et al.) do NOT apply: mutation may reach suppressed/completed nodes (mirrors Q3's suppress_tags=[]).
+#   comment=Q4 Lightning Rod: batch Workflowy #tag mutation (add/remove/rename) on NODES by UUID/[ap:CORE] handle -- the Workflowy-nodes mutation cell of the 2x2 (Q3 = disk beacons). THIN LEDGER WRAPPER over the three client tag primitives (workflowy_add_tag/remove_tag/rename_tag) -- ZERO tag-region surgery of its own (the no-cracks core). Preflight-all-then-commit, mirroring _lightning_rod_mutate_beacons: resolve EVERY handle ONCE via the Layer-3 universal resolver (client.resolve_node_handle; allow_uuid + allow_anchor_point, NO symbols -- symbols are Q3's quadrant) -> ANY unresolved/ambiguous handle ABORTS the batch (complete ledger, zero mutations) -> duplicate-resolved-UUID preflight (batch abort, Q3 parity -- also makes intra-batch substrate drift impossible: each node is read-modify-written exactly once) -> sequential commit in input order delegating to the primitives (per-item failure recorded, batch CONTINUES). Complete ledger: exactly one row per normalized operation, in input order, under EVERY outcome, carrying the primitives' per-op detail (tags_added/tags_already_present, tags_removed/tags_not_present, renamed/old_occurrences_removed/new_tag_already_present, old_name/new_name). CACHE COHERENCE: update_node eagerly patches the /nodes-export cache for THIS server instance (best-effort; other processes refresh separately) -- NO files_changed (no disk touched); disk sync (F12+2) stays the user's standing orthogonal responsibility, same contract as the per-node tag tools. Render knobs (exclude_completed et al.) do NOT apply: mutation may reach suppressed/completed nodes -- Q4 targets NODES by handle (UUID/AP-ID), never by symbol, so global #wfy-suppress (which filters SYMBOL resolution, incl. Q3) does not apply here.
 # ]
 async def _lightning_rod_mutate_tags(*, spec) -> dict:
     """Preflight-all-then-commit Workflowy #tag mutation orchestrator (Q4).
@@ -34283,6 +34305,19 @@ def _beacon_error_result(
 
 
 # @beacon[
+#   id=handle-resolution@beacon-symbol-suppress-tags,
+#   role=async _beacon_symbol_suppress_tags(),
+#   slice_labels=handle-resolution,beacon-writeback,
+#   kind=ast,
+#   comment=The ONE global-suppression list read for every beacon SYMBOL resolution (beacon.resolve, beacon.snippet symbol leg, legacy snippet tools, beacon.tags.ensure/remove). Reuses the tab-agnostic _resolve_slice_group_config(None) read that render_symbols uses and returns its f8_global_never_expand_tags list (e.g. ['wfy-suppress']); fail-loud (raises) when no Workflowy tab is connected, because suppression is resolution semantics. Dan's ruling [ap:7ORCPL].,
+# ]
+async def _beacon_symbol_suppress_tags() -> list[str]:
+    """Return the live ``#wfy-suppress`` list for beacon symbol resolution."""
+    _groups, _active, _postfixes, suppress_tags, _raw = await _resolve_slice_group_config(None)
+    return [str(t) for t in (suppress_tags or []) if str(t).strip()]
+
+
+# @beacon[
 #   id=auto-beacon@_beacon_source_error_extra-e007,
 #   role=_beacon_source_error_extra,
 #   slice_labels=handle-resolution,
@@ -34364,6 +34399,16 @@ async def _beacon_snippet_impl(
             ) from exc
 
     client = get_client()
+    try:
+        # Dan's ruling [ap:7ORCPL]: suppressed candidates never count.
+        suppress_tags = await _beacon_symbol_suppress_tags()
+    except Exception as exc:  # noqa: BLE001
+        raise _BeaconOperationError(
+            "source_read_failed",
+            "Could not read the global suppression list (#wfy-suppress) that "
+            f"symbol resolution needs: {exc}",
+            _beacon_source_error_extra(exc),
+        ) from exc
 
     async def _call(path_arg: str | None) -> dict[str, Any]:
         if _rate_limiter:
@@ -34374,6 +34419,7 @@ async def _beacon_snippet_impl(
                 symbol=candidate,
                 symbol_kind=symbol_kind,
                 context=0,
+                suppress_tags=suppress_tags,
             )
             if _rate_limiter:
                 _rate_limiter.on_success()
@@ -34442,6 +34488,8 @@ async def _beacon_resolve_impl(
     if not candidate:
         raise ValueError("beacon.resolve requires a non-blank source_handle")
     client = get_client()
+    # Dan's ruling [ap:7ORCPL]: suppressed candidates never count.
+    suppress_tags = await _beacon_symbol_suppress_tags()
 
     async def _call(path_arg: str | None) -> dict[str, Any]:
         if _rate_limiter:
@@ -34451,6 +34499,7 @@ async def _beacon_resolve_impl(
                 file_path=path_arg,
                 symbol=candidate,
                 symbol_kind=symbol_kind,
+                suppress_tags=suppress_tags,
             )
             if _rate_limiter:
                 _rate_limiter.on_success()
@@ -34777,10 +34826,17 @@ async def _beacon_map_refresh_impl(
 def build_beacon_registry() -> OperationRegistry:
     """Build the six-operation public ``beacon`` family registry."""
 
+    SUP = (
+        "SUPPRESSION: symbol resolution ignores subtrees under a global-suppress tag "
+        "(#wfy-suppress, the extension option f8_global_never_expand_tags); such candidates "
+        "are dropped before the 0/1/N decision, so a suppressed duplicate never makes a symbol ambiguous. "
+    )
+
     registry = OperationRegistry(
         "beacon",
         "Disk-backed Cartographer source-map reads, mapping, and beacon metadata mutation; a mapped symbol needs no beacon block merely to be read.\n\n"
-        "⚠️ DANGER — map.refresh launches a detached, bulk Workflowy-rewriting job whose write volume multiplies (one inserted symbol ≈ up to N sequential move calls). Over-use HAS CAUSED a full account-level write-lockout (403 WFB(3)). NEVER loop it, NEVER launch overlapping refreshes, and NEVER re-fire because the cache still looks stale — poll system.job.status instead (a stale cache is NOT a failed refresh). Prefer ONE whole-repository refresh over many per-file refreshes; non-overlapping repositories MAY run concurrently (all writes are globally paced account-wide), but you rarely need to.",
+        "⚠️ DANGER — map.refresh launches a detached, bulk Workflowy-rewriting job whose write volume multiplies (one inserted symbol ≈ up to N sequential move calls). Over-use HAS CAUSED a full account-level write-lockout (403 WFB(3)). NEVER loop it, NEVER launch overlapping refreshes, and NEVER re-fire because the cache still looks stale — poll system.job.status instead (a stale cache is NOT a failed refresh). Prefer ONE whole-repository refresh over many per-file refreshes; non-overlapping repositories MAY run concurrently (all writes are globally paced account-wide), but you rarely need to.\n\n"
+        "🙈 SUPPRESSION — symbol resolution (snippet, resolve, tags.ensure, tags.remove) ignores every subtree under a global-suppress tag (#wfy-suppress, the extension option f8_global_never_expand_tags): suppressed candidates are dropped before the 0/1/N decision, so a suppressed duplicate never makes a symbol ambiguous. To hide a repository or a file copy from resolution, put #wfy-suppress on an ancestor and refresh the cache once; to change beacons inside a suppressed subtree, unsuppress it first (or rename the tag, e.g. #wfy-suppress-old). The list is read from the connected Workflowy tab; symbol resolution fails loudly when no tab is connected. Other disambiguators: file_path (one file) and root_handles (batch writes). sync_node and map.refresh target node handles, not symbols, and are unaffected.",
         handle_grammar=(
             "source_handle = mapped source symbol | mapped-node UUID (operation-specific); "
             "node_handle = exact UUID | unique UUID prefix | [ap:CORE]"
@@ -34949,6 +35005,8 @@ def build_beacon_registry() -> OperationRegistry:
                     "context adds lines before and after, never counted by the guard (default 0). size_only=true returns only the header (a size preview). "
                     "source_handle accepts a mapped source symbol or mapped-node UUID. "
                     "Markdown is reliably addressable by mapped-node UUID; Markdown heading-symbol resolution is not advertised. "
+                    + SUP +
+                    "An explicit UUID is read as given; only the symbol leg (including the symbol fallback of a UUID-shaped handle) is filtered, and it needs a connected Workflowy tab for the suppress list. "
                     "ADVISORY FRAMING (system-state conditions): the top of the returned text may carry ONE advisory line "
                     "per active system-state warning/error condition (e.g. a coherence failure notice); these lines are "
                     "framing, NOT part of the returned source content — take them seriously and report them to the user "
@@ -34983,7 +35041,14 @@ def build_beacon_registry() -> OperationRegistry:
                 "required": ["source_handle"],
                 "additionalProperties": False,
             },
-            returns={"description": "Existing structured non-raising 0/1/N candidate record."},
+            returns={
+                "description": (
+                    "Existing structured non-raising 0/1/N candidate record. "
+                    + SUP +
+                    "To hide a repository from resolution, suppress an ancestor and refresh the cache once. "
+                    "Needs a connected Workflowy tab for the suppress list; fails loudly without one."
+                )
+            },
             examples=({"call": {"verb": "resolve", "params": {"source_handle": "build_beacon_registry"}}},),
             related=("beacon.snippet", "anchor.point.resolve"),
             handler=_resolve,
@@ -35017,7 +35082,11 @@ def build_beacon_registry() -> OperationRegistry:
                     "Performs zero Workflowy API mutations and no cache patch. Workflowy/cache visibility requires the orthogonal beacon.map.refresh/F12+1 path over files_changed. "
                     "Workflowy-side tag state is invisible here; run F12+2 first when GUI-side tags must be merged to disk. "
                     "Capability matrix: update/delete supports python, js_ts, markdown, vue-script, sql, shell, and yaml except Vue template/style spans; create supports python, js_ts, markdown, and vue-script only. "
-                    "Acquires transient Q3 file-region leases before the first disk write: an overlapping active CARTO job or another Q3 mutation refuses symmetrically with overlap_conflict; no cooldown is left behind, and an immediate follow-up beacon.map.refresh/F12+1 is the expected workflow."
+                    "Acquires transient Q3 file-region leases before the first disk write: an overlapping active CARTO job or another Q3 mutation refuses symmetrically with overlap_conflict; no cooldown is left behind, and an immediate follow-up beacon.map.refresh/F12+1 is the expected workflow. "
+                    + SUP +
+                    "An item (symbol or UUID) whose only candidates sit under a suppressed ancestor is an item-local all_suppressed row and is never written: unsuppress the subtree first to change its beacons. "
+                    "The suppress list is read from the connected Workflowy tab; without one the batch refuses with zero writes. "
+                    "The batch's resolution, parsing and writing run in worker threads, off the daemon's event loop, so other requests keep being served while a large batch runs."
                 )
             },
             examples=({"call": {"verb": "tags.ensure", "params": {"symbols": ["handler"], "tags": ["topic-a"], "root_handles": ["UUID"]}}},),
@@ -35052,7 +35121,11 @@ def build_beacon_registry() -> OperationRegistry:
                     "Performs zero Workflowy API mutations and no cache patch. Workflowy/cache visibility requires the orthogonal beacon.map.refresh/F12+1 path over files_changed. "
                     "Workflowy-side tag state is invisible here; run F12+2 first when GUI-side tags must be merged to disk. "
                     "Capability matrix: update/delete supports python, js_ts, markdown, vue-script, sql, shell, and yaml except Vue template/style spans; create supports python, js_ts, markdown, and vue-script only; removing the final label deletes the empty beacon. "
-                    "Acquires transient Q3 file-region leases before the first disk write: an overlapping active CARTO job or another Q3 mutation refuses symmetrically with overlap_conflict; no cooldown is left behind, and an immediate follow-up beacon.map.refresh/F12+1 is the expected workflow."
+                    "Acquires transient Q3 file-region leases before the first disk write: an overlapping active CARTO job or another Q3 mutation refuses symmetrically with overlap_conflict; no cooldown is left behind, and an immediate follow-up beacon.map.refresh/F12+1 is the expected workflow. "
+                    + SUP +
+                    "An item (symbol or UUID) whose only candidates sit under a suppressed ancestor is an item-local all_suppressed row and is never written: unsuppress the subtree first to change its beacons. "
+                    "The suppress list is read from the connected Workflowy tab; without one the batch refuses with zero writes. "
+                    "The batch's resolution, parsing and writing run in worker threads, off the daemon's event loop, so other requests keep being served while a large batch runs."
                 )
             },
             examples=({"call": {"verb": "tags.remove", "params": {"symbols": ["handler"], "tags": ["topic-a"], "root_handles": ["UUID"]}}},),
@@ -35080,7 +35153,8 @@ def build_beacon_registry() -> OperationRegistry:
                 "description": (
                     "Standardized disk-only acknowledgement. The server resolves node_handle, performs one live structured Workflowy read, decodes the note exactly once to semantic bytes, and routes the exact live name/note to the disk-only writer. "
                     "Unlike the legacy auto-refreshing tool, this operation does not reconcile Workflowy; run beacon.map.refresh or F12+1 afterward to update visuals and metadata. "
-                    "Takes one transient Q3 file-region lease; an overlapping active CARTO job or another Q3 mutation refuses symmetrically (overlap_conflict), and no cooldown is left behind."
+                    "Takes one transient Q3 file-region lease; an overlapping active CARTO job or another Q3 mutation refuses symmetrically (overlap_conflict), and no cooldown is left behind. "
+                    "Targets by node handle (UUID / unique prefix / [ap:CORE]), never by symbol, so global #wfy-suppress does not filter it."
                 )
             },
             examples=({"call": {"verb": "sync_node", "params": {"node_handle": "[ap:K7M2QF]"}}},),
@@ -35797,7 +35871,7 @@ def build_lightning_rod_registry() -> OperationRegistry:
                 "additionalProperties": False,
             },
             returns={
-                "description": render_returns["description"] + " Items accept strings or exactly one of {uuid, symbol} plus optional boolean expand; AP-IDs are accepted in this ephemeral read mode. Unresolved/ambiguous/out-of-scope items remain non-fatal and are reported in-band and structurally. Markdown-only remains implementation-enforced when as_markdown=false is supplied."
+                "description": render_returns["description"] + " Items accept strings or exactly one of {uuid, symbol} plus optional boolean expand; AP-IDs are accepted in this ephemeral read mode. Unresolved/ambiguous/out-of-scope items remain non-fatal and are reported in-band and structurally. Suppression is absolute: candidates under a #wfy-suppress'd ancestor are dropped before bucketing (all_suppressed), the same rule every beacon symbol resolution (beacon.snippet, beacon.resolve, beacon.tags.ensure/remove) follows; the list is read from the connected Workflowy tab. Markdown-only remains implementation-enforced when as_markdown=false is supplied."
             },
             examples=(
                 {"call": {"verb": "render_symbols", "params": {"root_handles": "UUID", "symbols": ["handler", {"uuid": "[ap:K7M2QF]", "expand": True}]}}},
@@ -36259,6 +36333,8 @@ async def _read_text_snippet_result_impl(
         auto-mode non-UUID path; on zero/multiple matches it raises exactly
         what read_text_snippet_by_symbol raises.
         """
+        # Dan's ruling [ap:7ORCPL]: the symbol leg ignores suppressed subtrees.
+        suppress_tags = await _beacon_symbol_suppress_tags()
         if _rate_limiter:
             await _rate_limiter.acquire()
         try:
@@ -36267,6 +36343,7 @@ async def _read_text_snippet_result_impl(
                 file_path=None,
                 symbol_kind="auto",
                 context=context,
+                suppress_tags=suppress_tags,
             )
             if _rate_limiter:
                 _rate_limiter.on_success()

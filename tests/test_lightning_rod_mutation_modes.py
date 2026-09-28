@@ -1495,3 +1495,14 @@ def test_pipeline_remove_final_label_vue_commits_delete(tmp_path, monkeypatch):
     assert res["success"] is True
     assert res["results"][0]["operation"] == "deleted_beacon"
     assert "@beacon[" not in p.read_text(encoding="utf-8")
+
+
+@pytest.fixture(autouse=True)
+def _no_workflowy_tab_suppress_list(monkeypatch):
+    """NBBW [ap:3ACUQS]: beacon symbol resolution reads the live #wfy-suppress
+    list from a Workflowy tab; these tests have no tab, so it is stubbed empty."""
+
+    async def _empty():
+        return []
+
+    monkeypatch.setattr("workflowy_mcp.server._beacon_symbol_suppress_tags", _empty)

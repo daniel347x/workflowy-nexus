@@ -4,6 +4,8 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
+
 from workflowy_mcp import server
 from workflowy_mcp.mcp_api_registry import (
     OperationSpecError,
@@ -312,7 +314,7 @@ def test_beacon_snippet_uuid_and_symbol_postures_and_standardized_failure(monkey
             self.paths = []
             self.contexts = []
 
-        async def read_text_snippet_by_symbol(self, *, file_path, symbol, symbol_kind, context):
+        async def read_text_snippet_by_symbol(self, *, file_path, symbol, symbol_kind, context, suppress_tags=None):
             self.paths.append(file_path)
             self.contexts.append(context)
             if file_path:
@@ -349,7 +351,7 @@ def test_beacon_snippet_uuid_and_symbol_postures_and_standardized_failure(monkey
 
 def test_beacon_resolve_preserves_nonraising_zero_many_and_rejects_blank(monkeypatch):
     class Client:
-        async def read_uuid_from_symbol(self, *, file_path, symbol, symbol_kind):
+        async def read_uuid_from_symbol(self, *, file_path, symbol, symbol_kind, suppress_tags=None):
             return {
                 "success": True,
                 "match_count": 2,
@@ -675,3 +677,14 @@ def test_beacon_map_refresh_launch_failure_and_undeclared_error_guard(monkeypatc
         pass
     else:  # pragma: no cover
         raise AssertionError("undeclared domain errors must fail closed")
+
+
+@pytest.fixture(autouse=True)
+def _no_workflowy_tab_suppress_list(monkeypatch):
+    """NBBW [ap:3ACUQS]: beacon symbol resolution reads the live #wfy-suppress
+    list from a Workflowy tab; these tests have no tab, so it is stubbed empty."""
+
+    async def _empty():
+        return []
+
+    monkeypatch.setattr("workflowy_mcp.server._beacon_symbol_suppress_tags", _empty)

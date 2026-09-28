@@ -272,6 +272,17 @@ from workflowy_mcp import server  # noqa: E402
 from workflowy_mcp.mcp_api_registry import dispatch_operation  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _no_workflowy_tab_suppress_list(monkeypatch):
+    """NBBW [ap:3ACUQS]: beacon symbol resolution reads the live #wfy-suppress
+    list from a Workflowy tab; these tests have no tab, so it is stubbed empty."""
+
+    async def _empty():
+        return []
+
+    monkeypatch.setattr("workflowy_mcp.server._beacon_symbol_suppress_tags", _empty)
+
+
 _UUID = "12345678-1234-1234-1234-123456789abc"
 
 
@@ -292,7 +303,7 @@ def _client_dict(context_width=0):
 
 def _snippet_client(calls):
     class Client:
-        async def read_text_snippet_by_symbol(self, *, file_path, symbol, symbol_kind, context):
+        async def read_text_snippet_by_symbol(self, *, file_path, symbol, symbol_kind, context, suppress_tags=None):
             calls.append(
                 {
                     "file_path": file_path,
@@ -351,7 +362,7 @@ def test_missing_line_data_is_a_source_read_failure(monkeypatch):
     """§9.1 item 19 — an old fake without line data fails loudly, no traceback."""
 
     class OldClient:
-        async def read_text_snippet_by_symbol(self, *, file_path, symbol, symbol_kind, context):
+        async def read_text_snippet_by_symbol(self, *, file_path, symbol, symbol_kind, context, suppress_tags=None):
             return {"success": True, "snippet": "x"}
 
     monkeypatch.setattr(server, "get_client", lambda: OldClient())
@@ -401,7 +412,7 @@ def test_legacy_raw_text_wrapper_paths_unchanged(monkeypatch):
         def __init__(self):
             self.candidates_called = 0
 
-        async def read_text_snippet_by_symbol(self, *, file_path=None, symbol=None, symbol_kind="auto", context=10, return_candidates_only=False):
+        async def read_text_snippet_by_symbol(self, *, file_path=None, symbol=None, symbol_kind="auto", context=10, return_candidates_only=False, suppress_tags=None):
             if return_candidates_only:
                 self.candidates_called += 1
                 return {

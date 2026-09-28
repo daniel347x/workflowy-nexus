@@ -1,5 +1,8 @@
 """WorkFlowy API client - NEXUS pipeline operations."""
 
+import asyncio
+import contextvars
+import functools
 import json
 import sys
 import os
@@ -86,6 +89,7 @@ from beacon_mutation_contract import (
     strip_leading_decoration_symbols,
 )
 from ..lightning_rod_mutation_spec import BeaconWritePlan
+from ..f8_slice_policy import node_has_suppress_ancestor
 
 
 # @beacon[
@@ -895,6 +899,186 @@ def _compute_beacon_write_plan(
         intended_slice_labels=tuple(intended),
         source_sha256=source_sha256,
     )
+
+
+def _compute_beacon_write_plan_over_nodes(
+    nodes: list,
+    node_id: str,
+    operation: Any,
+    mode: str,
+    *,
+    include_fingerprint: bool,
+) -> "BeaconWritePlan":
+    """Build the ``{uuid: node}`` map and run the pure plan computation.
+
+    The synchronous body of the preflight/plan client seams, kept in one place
+    so both run it in a worker thread (NBBW) instead of on the event loop.
+    """
+    nodes_by_id = {str(n.get("id")): n for n in (nodes or []) if n.get("id")}
+    return _compute_beacon_write_plan(
+        nodes_by_id, node_id, operation, mode, include_fingerprint=include_fingerprint
+    )
+
+
+# @beacon[
+#   id=beacon-writeback@_commit_beacon_write_plan_over_nodes,
+#   role=_commit_beacon_write_plan_over_nodes(nodes, plan, note),
+#   slice_labels=beacon-writeback,
+#   kind=ast,
+#   comment=The synchronous body of commit_beacon_write_plan, run in a worker thread (NBBW): re-resolves the target from the cache, returns plan_mismatch with ZERO write on any path/FILE-node divergence, then calls the language helper with the plan (at most ONE atomic replacement behind the plan's sha256 CAS). No cache patching, no auto-refresh.,
+# ]
+def _commit_beacon_write_plan_over_nodes(nodes: list, plan: "BeaconWritePlan", note: str) -> dict:
+    """The synchronous body of ``commit_beacon_write_plan`` (runs in a worker thread).
+
+    Re-resolves the target, verifies it against the plan (divergence =
+    ``plan_mismatch``, ZERO write) and calls the language helper with the plan,
+    which performs at most ONE atomic replacement behind the plan's CAS.
+    """
+    nodes_by_id = {str(n.get("id")): n for n in (nodes or []) if n.get("id")}
+    target = _resolve_beacon_target_from_cache(nodes_by_id, plan.node_id)
+    if not target.get("success"):
+        return {
+            "success": False,
+            "operation": None,
+            "error": target.get("error"),
+            "error_kind": target.get("error_kind") or "plan_mismatch",
+            "node_id": plan.node_id,
+            "disk_changed": False,
+        }
+
+    planned_path = str(plan.source_path or "")
+    resolved_path = str(target.get("source_path") or "")
+    if planned_path and os.path.normcase(os.path.realpath(planned_path)) != os.path.normcase(
+        os.path.realpath(resolved_path)
+    ):
+        return {
+            "success": False,
+            "operation": None,
+            "error": (
+                f"plan_mismatch: planned source path {planned_path!r} "
+                f"diverged from resolved {resolved_path!r}"
+            ),
+            "error_kind": "plan_mismatch",
+            "node_id": plan.node_id,
+            "disk_changed": False,
+        }
+    if plan.file_node_id and str(plan.file_node_id) != str(target.get("file_node_id")):
+        return {
+            "success": False,
+            "operation": None,
+            "error": "plan_mismatch: enclosing FILE node diverged since plan",
+            "error_kind": "plan_mismatch",
+            "node_id": plan.node_id,
+            "disk_changed": False,
+        }
+
+    language = target.get("language")
+    helper = (
+        getattr(target["cartographer"], _BEACON_LANGUAGE_HELPER_NAME[language], None)
+        if language
+        else None
+    )
+    if helper is None:
+        return {
+            "success": False,
+            "operation": None,
+            "error": f"unsupported extension {target.get('ext')!r} for beacon mutation",
+            "error_kind": "operation_not_supported_for_target",
+            "source_path": resolved_path,
+            "node_id": plan.node_id,
+            "disk_changed": False,
+        }
+
+    log_event(
+        f"commit_beacon_write_plan dispatch (node_id={plan.node_id}, "
+        f"source_path={resolved_path!r}, lang={language}, "
+        f"planned_op={plan.planned_operation}, beacon_id={plan.beacon_id!r})",
+        "BEACON",
+    )
+
+    try:
+        if language == "markdown":
+            result = helper(
+                resolved_path,
+                plan.intended_name,
+                note,
+                occurrence=plan.occurrence,
+                write_intent=plan.write_intent,
+                write_plan=plan,
+            )
+        else:
+            result = helper(
+                resolved_path,
+                plan.intended_name,
+                note,
+                write_intent=plan.write_intent,
+                write_plan=plan,
+            )
+    except Exception as e:  # noqa: BLE001
+        return {
+            "success": False,
+            "operation": None,
+            "error": f"commit helper failed for {resolved_path!r}: {e}",
+            "error_kind": "commit_helper_error",
+            "source_path": resolved_path,
+            "node_id": plan.node_id,
+            "disk_changed": False,
+        }
+
+    if not isinstance(result, dict):
+        result = {"raw_result": result}
+
+    operation = result.get("operation")
+    if result.get("error"):
+        result["success"] = False
+    else:
+        result.setdefault("success", True)
+    result.setdefault("node_id", plan.node_id)
+    result.setdefault("source_path", resolved_path)
+    result["file_node_id"] = target.get("file_node_id")
+    result["language"] = language
+    # invariant 9 / SINGLE-WRITE-TARGET: exactly one atomic replacement
+    # happened, or NOTHING was mutated anywhere.
+    result["disk_changed"] = bool(
+        result.get("success")
+        and operation in {"created_beacon", "updated_beacon", "deleted_beacon"}
+    )
+    # NO cache patching, NO auto-refresh (the user's standing F12+1 pass
+    # owns Workflowy/cache synchronization).
+    result["auto_refresh"] = {"success": False, "reason": "mutation_path_no_refresh"}
+    return result
+
+
+# @beacon[
+#   id=beacon-writeback@_await_thread_to_completion,
+#   role=async _await_thread_to_completion(func, *args),
+#   slice_labels=beacon-writeback,carto-governance,
+#   kind=ast,
+#   comment=Run blocking disk work in a worker thread WITHOUT ever abandoning it: a cancellation is held (asyncio.wait never cancels the task) until the thread has finished, then re-raised. Used by commit_beacon_write_plan so a cancelled beacon batch releases its Q3 lease strictly after the in-flight write (NBBW).,
+# ]
+async def _await_thread_to_completion(func: Callable[..., Any], /, *args: Any) -> Any:
+    """Run blocking work in a worker thread and never abandon it (NBBW).
+
+    ``asyncio.to_thread`` alone would let a cancelled caller move on while the
+    thread keeps writing. Here a cancellation is held until the thread has
+    finished, then re-raised, so everything the caller does after us (e.g. a
+    Q3 lease release in its ``finally``) happens strictly after the work.
+    """
+    # Exactly what asyncio.to_thread does (default executor + copied context),
+    # but kept as a plain executor Future so it can be awaited without a Task.
+    loop = asyncio.get_running_loop()
+    ctx = contextvars.copy_context()
+    fut = loop.run_in_executor(None, functools.partial(ctx.run, func, *args))
+    cancelled = False
+    while not fut.done():
+        try:
+            # asyncio.wait never cancels the future and never raises its error.
+            await asyncio.wait({fut})
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError()
+    return fut.result()
 
 
 # CORE/LAB BOUNDARY PLAN:
@@ -11924,8 +12108,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         context: int = 10,
         *,
         return_candidates_only: bool = False,
+        suppress_tags: "list[str] | None" = None,
     ) -> dict[str, Any]:
         """Resolve a snippet by optional file path/name and symbol.
+
+        ``suppress_tags`` (keyword-only): the live global-suppression list
+        (``f8_global_never_expand_tags``, e.g. ``['wfy-suppress']``). Every
+        candidate with that tag on itself or an ancestor is DROPPED from the
+        final candidate set BEFORE the 0/1/N decision (Dan's ruling: symbol
+        resolution ignores suppressed subtrees), so a suppressed duplicate
+        never makes a symbol ambiguous. ``None``/empty filters nothing.
 
         ``return_candidates_only`` (internal, keyword-only): when True, the
         method runs the IDENTICAL resolution pipeline (steps 1-6) but STOPS at
@@ -12695,6 +12887,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     | contains_name_hits,
                 )
 
+        # GLOBAL SUPPRESSION (Dan's ruling, [ap:7ORCPL]): drop every candidate
+        # under a #wfy-suppress'd ancestor AFTER all fallbacks and BEFORE the
+        # 0/1/N decision below -- the same post-filter render_symbols applies.
+        if suppress_tags and union_ids:
+            union_ids = {
+                nid
+                for nid in union_ids
+                if not node_has_suppress_ancestor(nodes_by_id, nid, suppress_tags)
+            }
+
         # Shared per-candidate descriptor builder. Used by BOTH the ambiguity
         # report (string form) and the candidates-only structured return, so a
         # single match and one row of a multi-match report carry identical
@@ -12859,8 +13061,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         file_path: str | None,
         symbol: str,
         symbol_kind: str = "auto",
+        *,
+        suppress_tags: "list[str] | None" = None,
     ) -> dict[str, Any]:
         """Resolve a symbol to its Workflowy UUID(s) WITHOUT reading source.
+
+        ``suppress_tags`` passes straight to the shared engine: candidates under
+        a globally suppressed ancestor are dropped before the 0/1/N count.
 
         The UUID-returning twin of ``read_text_snippet_by_symbol``. It runs the
         IDENTICAL resolution pipeline (same FILE-node discovery, HIDE
@@ -12904,6 +13111,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             symbol=symbol,
             symbol_kind=symbol_kind,
             return_candidates_only=True,
+            suppress_tags=suppress_tags,
         )
 
     # @beacon[
@@ -14446,9 +14654,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         distinct from returned domain failures. ZERO disk writes.
         """
         raw = await export_nodes_impl(self, node_id=None, use_cache=True, force_refresh=False)
-        nodes_by_id = {str(n.get("id")): n for n in (raw.get("nodes") or []) if n.get("id")}
-        plan = _compute_beacon_write_plan(
-            nodes_by_id, node_id, operation, mode, include_fingerprint=False
+        # Off the event loop (NBBW): the dict build + whole-file parse run in a
+        # worker thread; a pure read, so cancellation may abandon it safely.
+        plan = await asyncio.to_thread(
+            _compute_beacon_write_plan_over_nodes,
+            raw.get("nodes") or [],
+            node_id,
+            operation,
+            mode,
+            include_fingerprint=False,
         )
         if not plan.success:
             return {
@@ -14488,9 +14702,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         file safe. Carries the CURRENT raw-bytes sha256 CAS fingerprint (§7).
         """
         raw = await export_nodes_impl(self, node_id=None, use_cache=True, force_refresh=False)
-        nodes_by_id = {str(n.get("id")): n for n in (raw.get("nodes") or []) if n.get("id")}
-        return _compute_beacon_write_plan(
-            nodes_by_id, node_id, operation, mode, include_fingerprint=True
+        # Off the event loop (NBBW): pure read + parse in a worker thread.
+        return await asyncio.to_thread(
+            _compute_beacon_write_plan_over_nodes,
+            raw.get("nodes") or [],
+            node_id,
+            operation,
+            mode,
+            include_fingerprint=True,
         )
 
     # @beacon[
@@ -14513,119 +14732,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         result plus ``file_node_id`` and ``language`` explicitly.
         """
         raw = await export_nodes_impl(self, node_id=None, use_cache=True, force_refresh=False)
-        nodes_by_id = {str(n.get("id")): n for n in (raw.get("nodes") or []) if n.get("id")}
-        target = _resolve_beacon_target_from_cache(nodes_by_id, plan.node_id)
-        if not target.get("success"):
-            return {
-                "success": False,
-                "operation": None,
-                "error": target.get("error"),
-                "error_kind": target.get("error_kind") or "plan_mismatch",
-                "node_id": plan.node_id,
-                "disk_changed": False,
-            }
-
-        planned_path = str(plan.source_path or "")
-        resolved_path = str(target.get("source_path") or "")
-        if planned_path and os.path.normcase(os.path.realpath(planned_path)) != os.path.normcase(
-            os.path.realpath(resolved_path)
-        ):
-            return {
-                "success": False,
-                "operation": None,
-                "error": (
-                    f"plan_mismatch: planned source path {planned_path!r} "
-                    f"diverged from resolved {resolved_path!r}"
-                ),
-                "error_kind": "plan_mismatch",
-                "node_id": plan.node_id,
-                "disk_changed": False,
-            }
-        if plan.file_node_id and str(plan.file_node_id) != str(target.get("file_node_id")):
-            return {
-                "success": False,
-                "operation": None,
-                "error": "plan_mismatch: enclosing FILE node diverged since plan",
-                "error_kind": "plan_mismatch",
-                "node_id": plan.node_id,
-                "disk_changed": False,
-            }
-
-        language = target.get("language")
-        helper = (
-            getattr(target["cartographer"], _BEACON_LANGUAGE_HELPER_NAME[language], None)
-            if language
-            else None
+        # Off the event loop (NBBW): target resolution + the language writer
+        # (parse, atomic write, fsync) run in a worker thread that is NEVER
+        # abandoned on cancellation, so the caller's Q3 lease is released only
+        # after this write has finished.
+        return await _await_thread_to_completion(
+            _commit_beacon_write_plan_over_nodes, raw.get("nodes") or [], plan, note
         )
-        if helper is None:
-            return {
-                "success": False,
-                "operation": None,
-                "error": f"unsupported extension {target.get('ext')!r} for beacon mutation",
-                "error_kind": "operation_not_supported_for_target",
-                "source_path": resolved_path,
-                "node_id": plan.node_id,
-                "disk_changed": False,
-            }
-
-        log_event(
-            f"commit_beacon_write_plan dispatch (node_id={plan.node_id}, "
-            f"source_path={resolved_path!r}, lang={language}, "
-            f"planned_op={plan.planned_operation}, beacon_id={plan.beacon_id!r})",
-            "BEACON",
-        )
-
-        try:
-            if language == "markdown":
-                result = helper(
-                    resolved_path,
-                    plan.intended_name,
-                    note,
-                    occurrence=plan.occurrence,
-                    write_intent=plan.write_intent,
-                    write_plan=plan,
-                )
-            else:
-                result = helper(
-                    resolved_path,
-                    plan.intended_name,
-                    note,
-                    write_intent=plan.write_intent,
-                    write_plan=plan,
-                )
-        except Exception as e:  # noqa: BLE001
-            return {
-                "success": False,
-                "operation": None,
-                "error": f"commit helper failed for {resolved_path!r}: {e}",
-                "error_kind": "commit_helper_error",
-                "source_path": resolved_path,
-                "node_id": plan.node_id,
-                "disk_changed": False,
-            }
-
-        if not isinstance(result, dict):
-            result = {"raw_result": result}
-
-        operation = result.get("operation")
-        if result.get("error"):
-            result["success"] = False
-        else:
-            result.setdefault("success", True)
-        result.setdefault("node_id", plan.node_id)
-        result.setdefault("source_path", resolved_path)
-        result["file_node_id"] = target.get("file_node_id")
-        result["language"] = language
-        # invariant 9 / SINGLE-WRITE-TARGET: exactly one atomic replacement
-        # happened, or NOTHING was mutated anywhere.
-        result["disk_changed"] = bool(
-            result.get("success")
-            and operation in {"created_beacon", "updated_beacon", "deleted_beacon"}
-        )
-        # NO cache patching, NO auto-refresh (the user's standing F12+1 pass
-        # owns Workflowy/cache synchronization).
-        result["auto_refresh"] = {"success": False, "reason": "mutation_path_no_refresh"}
-        return result
 
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.refresh_folder_cartographer_sync-62ih,
