@@ -11281,7 +11281,7 @@
   //   role=function openSavedTabsImportDialog(opts),
   //   slice_labels=nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
-  //   comment=Saved-Tabs IMPORT entry point: paste dialog -> parseSavedTabsImport (tolerant; actionable throws) -> labeled entry list (savedTabsEntryLabel; an older payload's url shown, never applied — the drive opens plain workflowy.com, U02) -> click -> savedTabsValidateEntrySpec pre-validation (exact group_id, refusal keeps the dialog open) -> close/minimize -> applySavedTabsEntry into THIS tab's modal. Tier-1 additions: opts prefill/auto-list (file route), the From-file button (openSavedTabsFileImport inline), and Latest-from-dock (cache-render scan of the last-used dock's newest 'Saved Tabs Export' runs -> payload -> the SAME listing path). U01 additions (contract [ap:08ZEAO]): the header DELAY STEPPER — the saved_tabs_drive_delay_seconds extension option read from the page's merged mirror and written through the ONE writer persistMdPreviewSetting, clamped by the ONE authority GlimpseHotkeys.mergeExtensionSettings, usable during a drive — and endDriveConsole: after any drive's summary/aborted frame the dialog returns to its editable selection list with the SETTLED entries unticked (failed/cancelled/skipped stay ticked, so Go (N) re-drives the rest),
+  //   comment=Saved-Tabs IMPORT entry point: paste dialog -> parseSavedTabsImport (tolerant; actionable throws) -> labeled entry list (savedTabsEntryLabel, followed in parentheses by the tab's saved name — its alias — when that differs; an older payload's url shown, never applied — the drive opens plain workflowy.com, U02) -> click -> savedTabsValidateEntrySpec pre-validation (exact group_id, refusal keeps the dialog open) -> close/minimize -> applySavedTabsEntry into THIS tab's modal. Tier-1 additions: opts prefill/auto-list (file route), the From-file button (openSavedTabsFileImport inline), and Latest-from-dock (cache-render scan of the last-used dock's newest 'Saved Tabs Export' runs -> payload -> the SAME listing path). U01 additions (contract [ap:08ZEAO]): the header DELAY STEPPER — the saved_tabs_drive_delay_seconds extension option read from the page's merged mirror and written through the ONE writer persistMdPreviewSetting, clamped by the ONE authority GlimpseHotkeys.mergeExtensionSettings, usable during a drive — and endDriveConsole: after any drive's summary/aborted frame the dialog returns to its editable selection list with the SETTLED entries unticked (failed/cancelled/skipped stay ticked, so Go (N) re-drives the rest),
   // ]
   function openSavedTabsImportDialog(opts) {
     closeSavedTabsPopup();
@@ -11775,6 +11775,19 @@
         labelLine.textContent = (entry.valid ? '\u25B8 ' : '\u2715 ') + savedTabsEntryLabel(entry);
         labelLine.style.fontSize = '12px';
         labelLine.style.color = entry.valid ? '#eee' : '#e0a060';
+        // U02 follow-up (Dan): the tab's SAVED NAME — its alias, the name the
+        // drive gives the new tab — in parentheses to the RIGHT of the label
+        // (the label itself stays exactly as it was). Shown only when it adds
+        // something: non-empty and different from the label (a raw_root
+        // entry's label already is its alias). Display only.
+        const savedName = (typeof entry.alias === 'string') ? entry.alias.trim() : '';
+        if (savedName && savedName !== savedTabsEntryLabel(entry)) {
+          const nameSpan = document.createElement('span');
+          nameSpan.textContent = '  (' + savedName + ')';
+          nameSpan.style.color = '#9ecbff';
+          nameSpan.title = 'The tab\u2019s saved name \u2014 a driven tab opens with this name.';
+          labelLine.appendChild(nameSpan);
+        }
         const detailBits = [];
         if (entry.valid && entry.spec) detailBits.push(savedTabsSpecKind(entry.spec));
         if (!entry.valid) detailBits.push(entry.invalid_reason);

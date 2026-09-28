@@ -1024,6 +1024,34 @@ function lastStatus(calls) {
   }
 
   // -------------------------------------------------------------------------
+  console.log('\n== group U02-F — the tab\u2019s saved name beside the label (U02 follow-up, [ap:DLGU66]) ==');
+  {
+    // Row shape: row.children = [checkbox, textCol]; textCol.children =
+    // [labelLine, detailLine, stateEl]. The label line keeps its text; the
+    // saved name (alias) rides as ONE child span to its right, in parentheses.
+    const ui = makeUi({});
+    const payload = fixturePayload(3, { aliases: ['Jim chats', 'Harness|Fixture Group[-10]', ''] });
+    payload.push({ alias: 'Solo raw', title: 't', spec: { kind: 'raw_root', root_uuid: 'f9882ac6-9883-4295-a304-391db426172a' } });
+    const h = listEntries(ui, payload);
+    const labelOf = (i) => h.rows[i].children[1].children[0];
+    eqJson(labelOf(0).textContent, '\u25B8 Harness|Fixture Group[-10]',
+      'the label text itself is unchanged (slice group name)');
+    eqJson(labelOf(0).children.length, 1, 'one saved-name span beside the label');
+    eqJson(labelOf(0).children[0].tagName, 'span', 'the saved name is an inline span (to the right)');
+    eqJson(labelOf(0).children[0].textContent, '  (Jim chats)', 'saved name in parentheses: "Recruiting  (Jim chats)" shape');
+    eqJson(labelOf(1).children.length, 0, 'an alias equal to the label adds nothing (no duplicate)');
+    eqJson(labelOf(2).children.length, 0, 'an empty alias (unnamed tab) adds nothing');
+    eqJson(labelOf(3).textContent, '\u25B8 Solo raw', 'raw_root label is its alias (unchanged)');
+    eqJson(labelOf(3).children.length, 0, 'raw_root: the alias already is the label — no parentheses');
+    // Display only: the parsed entries are not touched and the row click
+    // still applies the entry as before.
+    h.rows[0].click();
+    await flush();
+    ok(ui.calls.apply.length === 1 && ui.calls.apply[0].entry.alias === 'Jim chats',
+      'row click still applies that entry; its alias unchanged (display only)');
+  }
+
+  // -------------------------------------------------------------------------
   console.log('\n== group 9 — LOCKS (§9.2 negatives · §9.6 DoD · §9.9 seam) ==');
   {
     // The five §6 kinds and no sixth, in the whole client file. The U01 delay
