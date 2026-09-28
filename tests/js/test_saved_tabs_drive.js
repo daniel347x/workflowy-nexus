@@ -136,6 +136,9 @@ const SW_FN_NAMES = [
   'savedTabsDriveEntryName',
   'savedTabsDriveUrlIsValid',
   'savedTabsDriveMarkerWrite',
+  'savedTabsDriveCancelSignal',
+  'stopSavedTabsDrive',
+  'savedTabsDriveDelayMs',
   'armSavedTabsDriveTabReadiness',
   'armSavedTabsDriveApplyResponse',
   'emitSavedTabsDriveProgress',
@@ -184,14 +187,31 @@ function makeSwModule(cfg) {
     sendBehavior: cfg.sendBehavior || (() => true),
     readyCapMs: cfg.readyCapMs != null ? cfg.readyCapMs : READY_MS_REAL,
     applyCapMs: cfg.applyCapMs != null ? cfg.applyCapMs : APPLY_MS_REAL,
+    // U01: windows the mock has created and still considers open (chrome.
+    // windows.get resolves only for these; anything else rejects).
+    openWindows: cfg.openWindows || new Set(),
+    // U01: the merged-settings value savedTabsDriveDelayMs reads per gap.
+    // Mutate between entries to prove a mid-drive change takes effect (F13).
+    delaySeconds: (cfg.delaySeconds != null) ? cfg.delaySeconds : 0,
   };
-  const seq = (ev) => { ev.seq = state.log.length; state.log.push(ev); return ev; };
+  const seq = (ev) => { ev.seq = state.log.length; ev.t = Date.now(); state.log.push(ev); return ev; };
   const chrome = {
     windows: {
       create: async (opts) => {
         seq({ ev: 'windows.create', opts });
-        if (state.windowsCreate) return state.windowsCreate(opts, state);
+        if (state.windowsCreate) {
+          const win = await state.windowsCreate(opts, state);
+          if (win && win.id != null) state.openWindows.add(win.id);
+          return win;
+        }
         throw new Error('windows.create not scripted for this scenario');
+      },
+      // U01: the drive's window-reuse resolution (STEP 3). Resolves only for
+      // windows this mock created and still considers open.
+      get: async (id) => {
+        seq({ ev: 'windows.get', id });
+        if (state.openWindows.has(id)) return { id };
+        throw new Error('window not found (closed): ' + id);
       },
     },
     tabs: {
@@ -244,16 +264,23 @@ function makeSwModule(cfg) {
   const mod = new Function(
     'chrome', 'sendToTab', 'tabToEndpoint', 'logSw',
     'SAVED_TABS_DRIVE_READY_TIMEOUT_MS', 'SAVED_TABS_DRIVE_APPLY_TIMEOUT_MS',
-    'SAVED_TABS_DRIVE_SESSION_KEY',
+    'SAVED_TABS_DRIVE_SESSION_KEY', 'loadExtensionSettings',
     'let activeSavedTabsDrive = null;\n'
+    + 'let savedTabsDriveLastWindowId = null;\n'
     + 'const pendingTabReadiness = new Map();\n'
     + SW_FN_NAMES.map((n) => swFns[n]).join('\n')
     + '\nreturn { handleSavedTabsDriveRequest, runSavedTabsDrive,'
     + ' handleSavedTabsDriveCancel, handleSavedTabsDriveApplyResponse,'
     + ' checkSavedTabsDriveEvictionMarker, armSavedTabsDriveTabReadiness,'
-    + ' pendingTabReadiness, getDrive: () => activeSavedTabsDrive };'
+    + ' pendingTabReadiness, getDrive: () => activeSavedTabsDrive,'
+    + ' getLastWindowId: () => savedTabsDriveLastWindowId,'
+    + ' setLastWindowId: (v) => { savedTabsDriveLastWindowId = v; } };'
   )(chrome, sendToTab, state.tabToEndpoint, logSw,
-    state.readyCapMs, state.applyCapMs, SESSION_KEY_REAL);
+    state.readyCapMs, state.applyCapMs, SESSION_KEY_REAL,
+    // U01: the merged-settings reader the delay reads per gap — mocked over
+    // state.delaySeconds so existing tests run with 0 (no delaying frames)
+    // and delay tests can shrink/flip the value like the caps.
+    async () => ({ saved_tabs_drive_delay_seconds: state.delaySeconds }));
   mod.state = state;
   mod.chrome = chrome;
   mod.seq = seq;
@@ -375,7 +402,7 @@ function autoPilot(mod, cfg) {
             __glimpse_bridge__: true, direction: 'page-to-sw',
             kind: 'saved_tabs_drive_cancel',
             payload: { drive_id: payload.drive_id },
-          });
+          }, senderFor(cfg.originTabId == null ? 1 : cfg.originTabId));
         }
       }, 0);
       return true;
@@ -768,23 +795,55 @@ function lastResponse(posted) {
   // -------------------------------------------------------------------------
   console.log('\n== group 5 — mutex, cancel, eviction marker, origin death (§8.4 items 10–13) ==');
   {
-    // Item 10: a second request while a drive is active → {ok:false}; the
-    // first drive is UNDISTURBED and still settles both entries (G10).
+    // U01 (F5, §9.1 case 5): SUPERSEDE instead of refuse — a request that
+    // arrives while a drive is parked in its ready wait is ACKED {ok:true,
+    // superseded_drive_id}, stops the old drive at once, and begins its own
+    // first step only after the old run has returned (I4). Never refused.
     const entries = fixtureEntries(2);
     const mod = makeSwModule({});
-    autoPilot(mod, { originTabId: 1, tabIds: [101, 102] });
+    autoPilot(mod, { originTabId: 1, tabIds: [101, 102], skipReadyFor: [101] });
     const first = startDrive(mod, entries, 'drive-first', 1);
+    // Park drive-first inside its ready wait for entry 0 (the real 180 s cap).
+    for (let i = 0; i < 200 && !mod.pendingTabReadiness.has(101); i++) await tick(1);
+    ok(mod.pendingTabReadiness.has(101), 'drive A parked in its ready wait (F5 setup)');
     const second = startDrive(mod, fixtureEntries(1), 'drive-second', 1);
     ok(first[0] && first[0].ok === true, 'first request accepted');
-    ok(second[0] && second[0].ok === false && /already active/.test(second[0].error)
-      && /drive-first/.test(second[0].error),
-      'second request refused loudly, naming the active drive (G10)');
-    await flush(40);
+    ok(second[0] && second[0].ok === true && second[0].superseded_drive_id === 'drive-first',
+      'second request ACKED {ok:true, superseded_drive_id:"drive-first"} — never refused');
+    await flush(60);
     const pf = mod.progressFrames().map((e) => e._raw);
-    ok(pf.every((f) => f.drive_id === 'drive-first'), 'only the first drive ever emitted progress');
-    eqJson(pf[pf.length - 1].applied, 2, 'the first drive settled both entries, undisturbed');
-    eqJson(mod.creates().length, 2, 'the refused drive created nothing');
-    // Empty entries → refusal (the second named refusal, §6).
+    // The superseded drive reported its own end to its own origin: the parked
+    // entry failed-cancelled, the rest skipped-cancelled, then its summary.
+    const aFailed = pf.find((f) => f.drive_id === 'drive-first' && f.entry_index === 0
+      && f.state === 'failed');
+    ok(!!aFailed && /cancelled/.test(aFailed.detail),
+      'superseded drive: in-flight entry failed with a cancelled reason');
+    ok(pf.some((f) => f.drive_id === 'drive-first' && f.state === 'skipped-cancelled'
+      && f.entry_index === 1), 'superseded drive: remaining entry skipped-cancelled');
+    const aSummary = pf.filter((f) => f.drive_id === 'drive-first').pop();
+    eqJson(aSummary.kind, 'summary', 'superseded drive emitted its terminal summary');
+    eqJson([aSummary.applied, aSummary.skipped], [0, 1], 'superseded drive summary: applied=0, skipped=1');
+    eqJson(mod.pendingTabReadiness.size, 0, 'the superseded drive left no readiness waiter behind');
+    // Ordered event log: B's first create strictly after A's run returned
+    // (marker cleared); B reuses A's window — zero new windows for B.
+    const aMarkerClear = mod.state.log.find((e) => e.ev === 'marker-remove');
+    const bFirstCreate = mod.state.log.find((e) => e.ev === 'tabs.create');
+    const windowCreates = mod.creates().filter((e) => e.ev === 'windows.create');
+    ok(!!aMarkerClear && !!bFirstCreate && bFirstCreate.seq > aMarkerClear.seq,
+      "drive B's first create comes after drive A's run returned (marker cleared)");
+    eqJson(windowCreates.length, 1,
+      'exactly ONE windows.create in the scenario (A\'s) — B never created a window');
+    ok(bFirstCreate.opts.windowId === 500,
+      "drive B's first create is a tabs.create INTO drive A's window (windowId 500)");
+    ok(mod.state.log.some((e) => e.ev === 'windows.get' && e.id === 500),
+      'the reuse resolution rode chrome.windows.get(500)');
+    eqJson(mod.getLastWindowId(), 500, 'the remembered window id survives for the next drive');
+    // Drive B settled its entry; nothing remains afterward.
+    const bSummary = pf.filter((f) => f.drive_id === 'drive-second').pop();
+    eqJson(bSummary.kind, 'summary', 'drive B emitted its summary');
+    eqJson(bSummary.applied, 1, 'drive B settled its entry');
+    ok(mod.getDrive() === null, 'singleton cleared after both drives (G8)');
+    // Empty entries → refusal (the first named refusal, still standing).
     const rcEmpty = responseCollector();
     mod.handleSavedTabsDriveRequest(driveRequestMessage([], 'd-empty'), senderFor(1), rcEmpty.sendResponse);
     ok(rcEmpty.responses[0].ok === false && /no entries/.test(rcEmpty.responses[0].error),
@@ -805,9 +864,9 @@ function lastResponse(posted) {
     ok(mod2.getDrive() === null, 'minted drive completed and cleared');
   }
   {
-    // Item 11: cancel BETWEEN entries — the in-flight entry completes, the
-    // remaining entries are skipped-cancelled, the summary reports the
-    // cancellation (D6).
+    // Item 11 (U01): cancel arriving BETWEEN entries — nothing is in flight,
+    // so the just-settled entry stands and the remaining entries are
+    // skipped-cancelled; the summary reports the cancellation.
     const entries = fixtureEntries(3);
     const mod = makeSwModule({});
     autoPilot(mod, { originTabId: 1, tabIds: [101, 102, 103], cancelAfterEntry: 0 });
@@ -815,7 +874,7 @@ function lastResponse(posted) {
     await flush(60);
     const pf = mod.progressFrames().map((e) => e._raw);
     ok(pf.some((f) => f.entry_index === 0 && f.state === 'settled'),
-      'the in-flight entry completed (cancel is boundary-only)');
+      'entry 0 settled before the cancel landed (nothing was interrupted)');
     const skipped = pf.filter((f) => f.state === 'skipped-cancelled');
     eqJson(skipped.map((f) => f.entry_index), [1, 2],
       'remaining entries each got a skipped-cancelled frame');
@@ -824,8 +883,10 @@ function lastResponse(posted) {
     eqJson([summary.applied, summary.failed.length, summary.skipped], [1, 0, 2],
       'summary reports the cancellation: applied=1, skipped=2');
     ok(mod.getDrive() === null, 'singleton cleared after a cancelled drive (G8)');
-    // A cancel for a DIFFERENT drive_id is ignored (a stale dialog can never
-    // cancel a newer drive).
+    ok(mod.getLastWindowId() === 500, 'the cancelled drive still remembered its window (tabs stay open)');
+    // A cancel for a DIFFERENT drive_id is ignored for the RUNNING drive (a
+    // stale dialog can never cancel a newer drive) — and with no sender tab
+    // it cannot even be answered.
     const mod2 = makeSwModule({});
     autoPilot(mod2, { originTabId: 1, tabIds: [101, 102] });
     startDrive(mod2, fixtureEntries(2), 'drive-live', 1);
@@ -866,9 +927,10 @@ function lastResponse(posted) {
     eqJson(mod2.creates().length, 0, 'no marker → no activity');
   }
   {
-    // Item 13: origin progress-send failure mid-drive → the in-flight entry
-    // completes, the rest are skipped, the summary goes to the SW console,
-    // state+marker cleared (D8 cancellation semantics).
+    // Item 13 (U01/D8 amended): origin progress-send failure mid-drive → the
+    // drive STOPS AT ONCE — the in-flight wait is interrupted, its entry is
+    // reported failed-cancelled, the rest are skipped, the summary goes to
+    // the SW console, state+marker cleared.
     const entries = fixtureEntries(3);
     const mod = makeSwModule({});
     autoPilot(mod, {
@@ -881,17 +943,292 @@ function lastResponse(posted) {
     await flush(60);
     eqJson(mod.creates().length, 2, 'entries 0 and 1 created; entry 2 never (skipped)');
     const applyIdx = mod.applyFrames().map((e) => e._raw.entry_index);
-    eqJson(applyIdx, [0, 1], 'the in-flight entry 1 completed its apply (D8)');
+    eqJson(applyIdx, [0], 'the in-flight entry was interrupted — NO apply for entry 1 (D8, U01)');
     const logText = mod.logs().map((e) => e.msg).join('\n');
     ok(/origin tab unreachable/.test(logText), 'origin death logged loudly at detection');
-    ok(/summary \(origin tab gone\)/.test(logText) && /applied 2/.test(logText),
+    ok(/summary \(origin tab gone\)/.test(logText) && /applied 1/.test(logText),
       'the summary went to the SW console (logSw), not the dead tab');
+    ok(/awaiting-ready/.test(logText) && /cancelled \(origin tab unreachable\)/.test(logText),
+      'entry 1 failed at awaiting-ready with the interrupted (cancelled) reason');
     const aborted = mod.sends().filter((e) => e._raw && e._raw.kind === 'aborted');
     eqJson(aborted.length, 1, 'ONE best-effort aborted frame attempted (§6 kinds table)');
     ok(!mod.sends().some((e) => e._raw && e._raw.kind === 'summary'),
       'no summary frame to the dead origin (console instead)');
     ok(mod.getDrive() === null && !(SESSION_KEY_REAL in mod.state.sessionStore),
       'singleton + marker cleared after origin death (G8)');
+  }
+
+  // -------------------------------------------------------------------------
+  console.log('\n== group 6 — the inter-tab delay (U01: F14 pacing, F13 live re-read) ==');
+  {
+    // F14: with the setting > 0, exactly one delaying frame precedes each
+    // later create and none precedes the drive's first create; with 0, no
+    // delaying frame at all. The sleep's duration is the setting in ms.
+    const entries = fixtureEntries(2);
+    const mod = makeSwModule({ delaySeconds: 0.02 });
+    autoPilot(mod, { originTabId: 1, tabIds: [101, 102] });
+    startDrive(mod, entries, 'drive-delayed', 1);
+    await flush(150);
+    const pf = mod.progressFrames().map((e) => e._raw);
+    const seqStr = pf.map((f) => (f.kind === 'summary' ? 'summary' : f.entry_index + ':' + f.state)).join(',');
+    eqJson(seqStr, '0:creating,0:awaiting-ready,0:applying,0:settled,1:delaying,1:creating,1:awaiting-ready,1:applying,1:settled,summary',
+      'delaying frame exactly between the entries (never before the first create)');
+    const delayFrame = pf.find((f) => f.state === 'delaying');
+    ok(!!delayFrame && /waiting 0.02 s/.test(delayFrame.detail),
+      'the delaying frame announces the wait (detail carries the seconds)');
+    const delaySend = mod.progressFrames().find((e) => e._raw.state === 'delaying');
+    const create1 = mod.state.log.find((e) => e.ev === 'tabs.create');
+    ok(delaySend && create1 && (create1.t - delaySend.t) >= 15,
+      'the sleep really waited (create followed the delaying frame by '
+        + (create1.t - delaySend.t) + 'ms)');
+    eqJson(mod.state.log.filter((e) => e.ev === 'tabs.create').length, 1,
+      'exactly one inter-tab sleep for one inter-entry gap');
+    eqJson(mod.state.log.filter((e) => e.ev === 'setInterval').length, 0,
+      'no setInterval anywhere (the sleep is a plain setTimeout)');
+    // F14b: setting 0 → no delaying frame, no sleep.
+    const mod0 = makeSwModule({ delaySeconds: 0 });
+    autoPilot(mod0, { originTabId: 1, tabIds: [201, 202] });
+    startDrive(mod0, entries, 'drive-nodelay', 1);
+    await flush(60);
+    ok(!mod0.progressFrames().some((e) => e._raw.state === 'delaying'),
+      'delay 0 → no delaying frame, no sleep');
+  }
+  {
+    // F13: a setting change between gaps is honoured at the NEXT gap (the
+    // merged settings are re-read at every gap).
+    const entries = fixtureEntries(3);
+    const mod = makeSwModule({ delaySeconds: 0.02 });
+    autoPilot(mod, {
+      originTabId: 1, tabIds: [101, 102, 103],
+      originDeliver: (payload) => {
+        // Flip AFTER entry 1 settles: gap 1 (before entry 1) must still see
+        // the original 0.02, gap 2 (before entry 2) the new 0.05.
+        if (payload.entry_index === 1 && payload.state === 'settled') mod.state.delaySeconds = 0.05;
+        return true;
+      },
+    });
+    startDrive(mod, entries, 'drive-live-change', 1);
+    await flush(200);
+    const delays = mod.progressFrames().filter((e) => e._raw.state === 'delaying')
+      .map((e) => e._raw.detail);
+    eqJson(delays.length, 2, 'one delaying frame per gap (two gaps for three entries)');
+    ok(/waiting 0.02 s/.test(delays[0]) && /waiting 0.05 s/.test(delays[1]),
+      'the second gap used the NEW value read live (0.02 s then 0.05 s)');
+  }
+
+  // -------------------------------------------------------------------------
+  console.log('\n== group 7 — IMMEDIATE cancel: the stop interrupts every drive wait (U01 F1–F3) ==');
+  {
+    // F1: cancel during the inter-tab delay — the sleep ends at once, no
+    // further create, the delayed entry and the rest skipped-cancelled.
+    const entries = fixtureEntries(3);
+    const mod = makeSwModule({ delaySeconds: 1 });   // a 1000 ms sleep to interrupt
+    autoPilot(mod, { originTabId: 1, tabIds: [101, 102, 103] });
+    const t0 = Date.now();
+    startDrive(mod, entries, 'drive-cxl-delay', 1);
+    for (let i = 0; i < 400 && !mod.progressFrames().some((e) => e._raw.state === 'delaying'); i++) await tick(2);
+    ok(mod.progressFrames().some((e) => e._raw.state === 'delaying'), 'the drive paused in its inter-tab gap');
+    mod.handleSavedTabsDriveCancel({
+      __glimpse_bridge__: true, direction: 'page-to-sw',
+      kind: 'saved_tabs_drive_cancel', payload: { drive_id: 'drive-cxl-delay' },
+    }, senderFor(1));
+    await flush(40);
+    const elapsed = Date.now() - t0;
+    ok(elapsed < 500, 'the 1000 ms sleep was interrupted at once (elapsed ' + elapsed + 'ms)');
+    eqJson(mod.creates().length, 1, 'no create after the cancel (the interrupted gap produced nothing)');
+    const pf = mod.progressFrames().map((e) => e._raw);
+    eqJson(pf.filter((f) => f.state === 'skipped-cancelled').map((f) => f.entry_index), [1, 2],
+      'the delayed entry and the rest are skipped-cancelled');
+    eqJson(pf[pf.length - 1].kind, 'summary', 'summary emitted after a mid-delay cancel');
+    ok(mod.getDrive() === null && !(SESSION_KEY_REAL in mod.state.sessionStore),
+      'singleton + marker cleared (G8)');
+  }
+  {
+    // F2 (Dan's desktop-variant case): cancel during the ready wait — the
+    // race rejects at once (no 180 s cap wait), the waiter is torn down (no
+    // map entry, no onRemoved listener, no cap timer), the entry reports
+    // failed (awaiting-ready — cancelled …), the rest are skipped, the
+    // created tab is left open.
+    const entries = fixtureEntries(3);
+    const mod = makeSwModule({});                      // the REAL 180000 ms cap left in place
+    autoPilot(mod, { originTabId: 1, tabIds: [101, 102, 103], skipReadyFor: [101] });
+    const t0 = Date.now();
+    startDrive(mod, entries, 'drive-cxl-ready', 1);
+    for (let i = 0; i < 200 && !mod.pendingTabReadiness.has(101); i++) await tick(1);
+    ok(mod.pendingTabReadiness.has(101), 'the readiness waiter is armed (F2 setup)');
+    mod.handleSavedTabsDriveCancel({
+      __glimpse_bridge__: true, direction: 'page-to-sw',
+      kind: 'saved_tabs_drive_cancel', payload: { drive_id: 'drive-cxl-ready' },
+    }, senderFor(1));
+    await flush(40);
+    const elapsed = Date.now() - t0;
+    ok(elapsed < 500, 'the ready wait rejected within ms of the cancel — no cap wait (' + elapsed + 'ms)');
+    const pf = mod.progressFrames().map((e) => e._raw);
+    const failed = pf.find((f) => f.entry_index === 0 && f.state === 'failed');
+    ok(!!failed && /awaiting-ready/.test(failed.detail) && /cancelled/.test(failed.detail),
+      'entry 0 failed: awaiting-ready — cancelled (…) — the tab stays open');
+    eqJson(mod.pendingTabReadiness.size, 0, 'no readiness waiter left behind (teardown)');
+    eqJson(mod.chrome.tabs.onRemoved._listeners.length, 0, 'no onRemoved listener left behind (teardown)');
+    eqJson(pf.filter((f) => f.state === 'skipped-cancelled').map((f) => f.entry_index), [1, 2],
+      'the rest are skipped-cancelled');
+    ok(pf[pf.length - 1].kind === 'summary' && mod.getDrive() === null,
+      'summary emitted; singleton cleared (G8)');
+  }
+  {
+    // F3: cancel during the apply-response wait — the race rejects at once
+    // (cap injected far longer than the test), drive.pending_apply is torn
+    // down, the entry reports failed (applying — cancelled … may still
+    // finish), the rest are skipped.
+    const entries = fixtureEntries(2);
+    const mod = makeSwModule({ applyCapMs: 60000 });
+    autoPilot(mod, { originTabId: 1, tabIds: [101, 102], respond: ['timeout', true] });
+    const t0 = Date.now();
+    startDrive(mod, entries, 'drive-cxl-apply', 1);
+    for (let i = 0; i < 400 && !(mod.getDrive() && mod.getDrive().pending_apply); i++) await tick(1);
+    ok(mod.getDrive() && !!mod.getDrive().pending_apply, 'the apply-response waiter is armed (F3 setup)');
+    mod.handleSavedTabsDriveCancel({
+      __glimpse_bridge__: true, direction: 'page-to-sw',
+      kind: 'saved_tabs_drive_cancel', payload: { drive_id: 'drive-cxl-apply' },
+    }, senderFor(1));
+    await flush(40);
+    const elapsed = Date.now() - t0;
+    ok(elapsed < 500, 'the apply wait rejected within ms of the cancel — no cap wait (' + elapsed + 'ms)');
+    const pf = mod.progressFrames().map((e) => e._raw);
+    const failed = pf.find((f) => f.entry_index === 0 && f.state === 'failed');
+    ok(!!failed && /applying/.test(failed.detail) && /cancelled/.test(failed.detail),
+      'entry 0 failed: applying — cancelled (…) — the tab may still finish its render');
+    eqJson(pf.filter((f) => f.state === 'skipped-cancelled').map((f) => f.entry_index), [1],
+      'the rest skipped-cancelled');
+    ok(mod.getDrive() === null, 'singleton cleared (the waiter was torn down with it)');
+  }
+
+  // -------------------------------------------------------------------------
+  console.log('\n== group 8 — double supersede (F6) + unknown-drive cancel (F10) ==');
+  {
+    // F6: A running (parked), B requested, C requested BEFORE B starts → B
+    // runs stopped (all its entries skipped-cancelled + its summary); only
+    // C creates tabs; C runs after both.
+    const mod = makeSwModule({});
+    autoPilot(mod, { originTabId: 1, tabIds: [101, 102, 103], skipReadyFor: [101] });
+    startDrive(mod, fixtureEntries(2), 'drive-A', 1);
+    for (let i = 0; i < 200 && !mod.pendingTabReadiness.has(101); i++) await tick(1);
+    const ackB = startDrive(mod, fixtureEntries(1), 'drive-B', 1);
+    const ackC = startDrive(mod, fixtureEntries(1), 'drive-C', 1);
+    ok(ackB[0].ok === true && ackB[0].superseded_drive_id === 'drive-A', 'B acked, superseding A');
+    ok(ackC[0].ok === true && ackC[0].superseded_drive_id === 'drive-B', 'C acked, superseding B');
+    await flush(100);
+    const pf = mod.progressFrames().map((e) => e._raw);
+    const bFrames = pf.filter((f) => f.drive_id === 'drive-B');
+    ok(bFrames.length >= 2 && bFrames[0].state === 'skipped-cancelled',
+      'B (superseded before it started) ran stopped: first entry skipped-cancelled');
+    const bSummary = bFrames[bFrames.length - 1];
+    eqJson(bSummary.kind, 'summary', 'B still emitted its summary');
+    eqJson([bSummary.applied, bSummary.skipped], [0, 1], 'B summary: applied=0, skipped=1');
+    const cFrames = pf.filter((f) => f.drive_id === 'drive-C');
+    ok(cFrames.some((f) => f.state === 'settled'), 'C settled its entry');
+    eqJson(mod.creates().filter((e) => e.ev === 'tabs.create').length, 1,
+      'only C created a tab (A created the window; B created nothing)');
+    ok(mod.getDrive() === null, 'singleton cleared after the chain (G8)');
+    eqJson(mod.pendingTabReadiness.size, 0, 'no readiness waiters left behind');
+  }
+  {
+    // F10: a cancel naming no running drive is answered with exactly ONE
+    // aborted frame to the sender tab (carrying the stale drive_id); any
+    // running drive is undisturbed.
+    const mod = makeSwModule({});
+    autoPilot(mod, { originTabId: 1, tabIds: [101] });
+    startDrive(mod, fixtureEntries(1), 'drive-live', 1);
+    await flush(30);
+    ok(mod.getDrive() === null, 'the live drive completed (F10 setup)');
+    mod.handleSavedTabsDriveCancel({ payload: { drive_id: 'drive-GONE' } }, senderFor(42));
+    const aborted = mod.sends().filter((e) => e._raw && e._raw.kind === 'aborted');
+    eqJson(aborted.length, 1, 'exactly ONE aborted frame for the stale cancel (no drive at all)');
+    ok(aborted[0].tabId === 42 && aborted[0]._raw.drive_id === 'drive-GONE'
+      && aborted[0]._raw.total === 0,
+      'the aborted frame names the stale drive_id and rides to the sender tab');
+    // A stale cancel while ANOTHER drive runs: the frame names the stale id;
+    // the running drive is untouched.
+    const mod2 = makeSwModule({});
+    autoPilot(mod2, { originTabId: 1, tabIds: [201, 202] });
+    startDrive(mod2, fixtureEntries(2), 'drive-live2', 1);
+    mod2.handleSavedTabsDriveCancel({ payload: { drive_id: 'drive-STALE' } }, senderFor(42));
+    await flush(40);
+    const aborted2 = mod2.sends().filter((e) => e._raw && e._raw.kind === 'aborted');
+    eqJson(aborted2.length, 1, 'exactly ONE aborted frame for the stale cancel (a drive was running)');
+    ok(aborted2[0]._raw.drive_id === 'drive-STALE' && aborted2[0].tabId === 42,
+      "the aborted frame carries the STALE id — never the live drive's");
+    ok(mod2.getDrive() === null && mod2.creates().length === 2,
+      'the live drive was undisturbed and completed normally');
+  }
+
+  // -------------------------------------------------------------------------
+  console.log('\n== group 9 — window reuse across drives (U01: F7 reuse, F8 closed, F9 mid-drive loss) ==');
+  {
+    // F7: a second drive after a completed first one with its window open →
+    // windows.get(<drive-1 window>) then tabs.create only; ZERO windows.create.
+    const mod = makeSwModule({});
+    autoPilot(mod, { originTabId: 1, tabIds: [101, 102] });
+    startDrive(mod, fixtureEntries(2), 'drive-1', 1);
+    await flush(60);
+    eqJson(mod.getLastWindowId(), 500, 'drive 1 remembered its window');
+    autoPilot(mod, { originTabId: 1, tabIds: [103] });
+    startDrive(mod, fixtureEntries(1), 'drive-2', 1);
+    await flush(40);
+    const gets = mod.state.log.filter((e) => e.ev === 'windows.get');
+    eqJson(gets.length, 1, 'exactly one windows.get (drive 2\'s first create)');
+    ok(gets[0].id === 500, 'the get probed the REMEMBERED window (500)');
+    const drive2Creates = mod.creates().slice(-1);
+    ok(drive2Creates[0].ev === 'tabs.create' && drive2Creates[0].opts.windowId === 500,
+      'drive 2 opened its tab INTO drive 1\'s window');
+    eqJson(mod.creates().filter((e) => e.ev === 'windows.create').length, 1,
+      'zero NEW windows across both drives (F7)');
+  }
+  {
+    // F8: the remembered window was closed before the next drive → windows.get
+    // rejects → remembered id cleared → ONE new window, which becomes the
+    // remembered one.
+    const mod = makeSwModule({});
+    autoPilot(mod, { originTabId: 1, tabIds: [101] });
+    startDrive(mod, fixtureEntries(1), 'drive-1', 1);
+    await flush(40);
+    eqJson(mod.getLastWindowId(), 500, 'drive 1 remembered its window');
+    mod.state.openWindows.delete(500);   // Dan closed the drive window
+    autoPilot(mod, { originTabId: 1, tabIds: [102], windowId: 600 });
+    startDrive(mod, fixtureEntries(1), 'drive-2', 1);
+    await flush(40);
+    const gets = mod.state.log.filter((e) => e.ev === 'windows.get');
+    ok(gets.length === 1 && gets[0].id === 500, 'the stale remembered id was probed once');
+    eqJson(mod.creates().filter((e) => e.ev === 'windows.create').length, 2,
+      'windows.get rejected → ONE new window for drive 2');
+    eqJson(mod.getLastWindowId(), 600, 'the remembered id now points at the NEW window');
+  }
+  {
+    // F9: a tabs.create rejection mid-drive → failed (creating), the drive
+    // unbinds from its window, the NEXT entry re-resolves (the still-open
+    // remembered window) and lands there.
+    const entries = fixtureEntries(3);
+    const mod = makeSwModule({});
+    autoPilot(mod, { originTabId: 1, tabIds: [101, 999, 103] });
+    let scriptedFailures = 0;
+    const origTabsCreate = mod.state.tabsCreate;
+    mod.state.tabsCreate = async (opts) => {
+      scriptedFailures += 1;
+      if (scriptedFailures === 1) throw new Error('scripted tabs.create failure');
+      return origTabsCreate(opts);
+    };
+    startDrive(mod, entries, 'drive-tabfail', 1);
+    await flush(100);
+    const pf = mod.progressFrames().map((e) => e._raw);
+    const f1 = pf.find((f) => f.entry_index === 1 && f.state === 'failed');
+    ok(!!f1 && /creating/.test(f1.detail) && /scripted tabs.create failure/.test(f1.detail),
+      'the failed create reported failed (creating) with its reason');
+    ok(pf.some((f) => f.entry_index === 2 && f.state === 'settled'),
+      'the drive continued and entry 2 settled (D7)');
+    const tcs = mod.state.log.filter((e) => e.ev === 'tabs.create');
+    eqJson(tcs.length, 2, 'two tabs.create attempts (the failed one + entry 2\'s)');
+    ok(tcs[1].opts.windowId === 500,
+      'entry 2 re-resolved the remembered window (still open) and created into it');
+    eqJson(mod.getLastWindowId(), 500, 'the remembered window is unchanged by the failed create');
   }
 
   // -------------------------------------------------------------------------
@@ -932,10 +1269,12 @@ function lastResponse(posted) {
       'client: only §6 kinds (apply branch + response); request/cancel/progress senders are T2B’s');
     const bgTokens = new Set((bgSrc.match(/saved_tabs_drive_[a-z_]+/g) || []));
     const clientTokens = new Set((clientSrc.match(/saved_tabs_drive_[a-z_]+/g) || []));
-    ok(Array.from(bgTokens).every((t) => FIVE.has(t) || t === 'saved_tabs_drive_active'),
-      'no sixth drive-kind TOKEN anywhere in background.js (kinds + the §6 session-key value only)');
-    ok(Array.from(clientTokens).every((t) => FIVE.has(t)),
-      'no sixth drive-kind TOKEN anywhere in the client');
+    ok(Array.from(bgTokens).every((t) => FIVE.has(t) || t === 'saved_tabs_drive_active'
+      || t === 'saved_tabs_drive_delay_seconds'),
+      'no sixth drive-kind TOKEN anywhere in background.js (kinds + the §6 session-key value '
+        + '+ the U01 delay SETTING key only — still no sixth kind)');
+    ok(Array.from(clientTokens).every((t) => FIVE.has(t) || t === 'saved_tabs_drive_delay_seconds'),
+      'no sixth drive-kind TOKEN anywhere in the client (the delay setting key admitted, never a kind)');
 
     // DoD-4 / postcondition 2: pendingTabReadiness — the Map declaration, the
     // driver-side arm/cleanup, and its ONE notification site INSIDE the frame-
@@ -954,15 +1293,19 @@ function lastResponse(posted) {
       'the notification site reads pendingTabReadiness');
 
     // DoD-5a: no polling readiness mechanism — no setInterval anywhere in
-    // background.js, and the drive section's ONLY timers are the two caps.
+    // background.js, and the drive section's only timers are the two caps
+    // plus the U01 inter-tab delay sleep (interruptible; never a poll).
     eqJson(countOcc(bgSrc, 'setInterval'), 0, 'background.js contains no setInterval at all');
     const driveSection = regionBetween(bgSrc,
       '// Saved Tabs (Tier-2)', '// Outbound queue');
-    eqJson(countOcc(driveSection, 'setTimeout('), 2,
-      'the drive section has exactly two setTimeout calls (the two named caps)');
+    eqJson(countOcc(driveSection, 'setTimeout('), 3,
+      'the drive section has exactly three setTimeout calls (the two named caps + the U01 delay sleep)');
     ok(driveSection.indexOf('SAVED_TABS_DRIVE_READY_TIMEOUT_MS);') >= 0
       && driveSection.indexOf('SAVED_TABS_DRIVE_APPLY_TIMEOUT_MS);') >= 0,
-      'both timers are the named cap constants');
+      'both cap timers are the named cap constants');
+    ok(swFns.runSavedTabsDrive.indexOf('timer = setTimeout(r, delayMs)') >= 0
+      && swFns.runSavedTabsDrive.indexOf('clearTimeout(timer)') >= 0,
+      'the third timer is the U01 inter-tab delay sleep, cleared on every exit');
     eqJson(countOcc(driveSection, 'sendToServer'), 0,
       'no sendToServer on any drive path (DoD-6 — the drive never touches the broker socket)');
     for (const n of SW_FN_NAMES) {
@@ -984,6 +1327,33 @@ function lastResponse(posted) {
     ok(runSrc.indexOf('sendToTab(tabId, {') >= 0
       && runSrc.indexOf("type: 'saved_tabs_drive_apply',") >= 0,
       'step-5 delivery rides the existing sendToTab primitive with ONE combined frame');
+
+    // U01 §6.8 static locks (contract [ap:08ZEAO] — the mechanical done).
+    eqJson(countOcc(bgSrc, 'cancel_requested = true'), 1,
+      'exactly ONE cancel_requested = true assignment in background.js (§6.8-2)');
+    ok(swFns.stopSavedTabsDrive.indexOf('cancel_requested = true') >= 0,
+      'the one assignment lives inside stopSavedTabsDrive (the ONE writer)');
+    ok(runSrc.indexOf('untilCancelled(readyPromise)') >= 0
+      && runSrc.indexOf('untilCancelled(armSavedTabsDriveApplyResponse(drive, i))') >= 0,
+      'both the ready wait and the apply wait are raced against the cancel signal (§6.8-2)');
+    ok(runSrc.indexOf('await untilCancelled(new Promise((r) => { timer = setTimeout(r, delayMs); }))') >= 0,
+      'the delay sleep is raced too (§6.8-2)');
+    eqJson(countOcc(bgSrc, 'chrome.windows.get('), 1,
+      'chrome.windows.get appears exactly once (the STEP-3 reuse resolution, §6.1.3)');
+    for (const bad of ['already active', 'next entry boundary', 'in-flight entry completes', 'one drive at a time']) {
+      ok(bgSrc.toLowerCase().indexOf(bad.toLowerCase()) < 0,
+        'background.js no longer says "' + bad + '" (§6.8-1/4)');
+    }
+    ok(bgSrc.indexOf('superseded_drive_id') >= 0,
+      'the ack carries superseded_drive_id (§5.3 protocol delta)');
+    ok(bgSrc.indexOf("kind: 'aborted',") >= 0
+      && swFns.handleSavedTabsDriveCancel.indexOf("kind: 'aborted',") >= 0,
+      'the unknown-drive cancel is answered with an aborted frame (§6.1.5)');
+    ok(bgSrc.indexOf('let savedTabsDriveLastWindowId = null;') >= 0,
+      'the remembered-window module state exists (memory-only by design)');
+    ok(bgSrc.indexOf('savedTabsDriveLastWindowId') >= 0
+      && bgSrc.indexOf('SAVED_TABS_DRIVE_LAST_WINDOW') < 0,
+      'the window id is NEVER persisted (no second session key, §6.8-6)');
 
     // Postcondition 4: chrome.storage.session is used for exactly ONE key.
     const sessionUses = countOcc(bgSrc, 'chrome.storage.session.');
@@ -1013,8 +1383,8 @@ function lastResponse(posted) {
     const cancelBranch = regionBetween(bgSrc,
       "if (message.kind === 'saved_tabs_drive_cancel') {",
       "if (message.kind === 'saved_tabs_drive_apply_response') {");
-    ok(cancelBranch.indexOf('handleSavedTabsDriveCancel(message);') >= 0,
-      'the cancel branch calls handleSavedTabsDriveCancel');
+    ok(cancelBranch.indexOf('handleSavedTabsDriveCancel(message, sender);') >= 0,
+      'the cancel branch calls handleSavedTabsDriveCancel with the sender (U01 aborted reply)');
     const respBranch = extractBlockBodyAfter(bgSrc,
       "if (message.kind === 'saved_tabs_drive_apply_response') {");
     ok(respBranch.indexOf('handleSavedTabsDriveApplyResponse(message);') >= 0,
