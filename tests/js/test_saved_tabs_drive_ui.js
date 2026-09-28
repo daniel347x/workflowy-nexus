@@ -41,6 +41,13 @@ const BG_FILE = path.join(__dirname, '..', '..',
   'workflowy-glimpse-cache', 'background.js');
 const clientSrc = fs.readFileSync(CLIENT_FILE, 'utf8');
 const bgSrc = fs.readFileSync(BG_FILE, 'utf8');
+// U01: the REAL settings authority — the stepper clamps through the shipped
+// GlimpseHotkeys.mergeExtensionSettings, evaluated here under node.
+const hsSrc = fs.readFileSync(path.join(__dirname, '..', '..',
+  'workflowy-glimpse-cache', 'hotkeys-shared.js'), 'utf8');
+const GlimpseHotkeys = new Function(
+  hsSrc + '\nreturn (typeof self !== \'undefined\' ? self : this).GlimpseHotkeys;'
+).call({}, {});
 
 // --- tiny assert harness (the tests/js idiom) -------------------------------
 let passed = 0;
@@ -333,6 +340,15 @@ function makeUi(cfg) {
     || (async () => ({ ok: false, error: 'unused route in this scenario' }));
   const runPayload = cfg.requestSavedTabsDockRunPayload
     || (async () => ({ ok: false, error: 'unused route in this scenario' }));
+  // U01: the page's merged-settings mirror + the ONE page->SW settings
+  // writer, exactly as the dialog's stepper reads/writes them. The recorder
+  // writes the mirror immediately, like the real persistMdPreviewSetting.
+  const extensionSettings = cfg.extensionSettings || { saved_tabs_drive_delay_seconds: 5 };
+  const persistLog = [];
+  const persistMdPreviewSetting = (key, value) => {
+    persistLog.push({ key, value });
+    extensionSettings[key] = value;
+  };
 
   const body = [
     'let savedTabsPopupEscHandler = null;',
@@ -359,13 +375,15 @@ function makeUi(cfg) {
     'normalizeRenderScopeToSpec', 'currentExpandGroupsCopy',
     'applySavedTabsEntry', '_minimizeUuidNavigatorWidget',
     'openSavedTabsFileImport', 'requestSavedTabsRecentDockRuns', 'requestSavedTabsDockRunPayload',
+    'extensionSettings', 'persistMdPreviewSetting', 'GlimpseHotkeys',
     body
   )(win, doc, { clipboard: undefined }, quietConsole, BRIDGE_SENTINEL, 'harness',
     statusEl, DOCK_RUN_PREFIX,
     normalize, currentExpandGroupsCopy,
     applySavedTabsEntry, minimize,
-    fileImport, recentRuns, runPayload);
-  return { mod, win, doc, statusEl, statusLog, calls };
+    fileImport, recentRuns, runPayload,
+    extensionSettings, persistMdPreviewSetting, GlimpseHotkeys);
+  return { mod, win, doc, statusEl, statusLog, calls, extensionSettings, persistLog };
 }
 
 // Open the dialog, load a payload array, list it; return the handles the
@@ -384,7 +402,14 @@ function listEntries(ui, payloadArr) {
   const cancelBtn = findAll(pop, (c) => c.textContent === 'Cancel')[0];
   const allBtn = findAll(pop, (c) => c.textContent === 'Select All')[0];
   const noneBtn = findAll(pop, (c) => c.textContent === 'Select None')[0];
-  return { pop, ta, rows, goBtn, cancelBtn, allBtn, noneBtn, listBtn };
+  // U01: the header delay stepper — header children are [title, delayCtl, ✕];
+  // delayCtl children are [label, −, value, +].
+  const header = pop.children[0];
+  const delayCtl = header.children[1];
+  return { pop, ta, rows, goBtn, cancelBtn, allBtn, noneBtn, listBtn,
+    header, delayCtl,
+    delayLabel: delayCtl.children[0], delayDown: delayCtl.children[1],
+    delayVal: delayCtl.children[2], delayUp: delayCtl.children[3] };
 }
 function dialogStatusText(h) {
   // The dialog's own status div: the (only) direct child of the popup between
@@ -696,7 +721,7 @@ function lastStatus(calls) {
     ok(h.cancelBtn.disabled === true, 'Cancel disabled once the drive is over');
     ok(ui.mod.getSession() === null, 'session cleared at the summary (G8)');
     // The summary REMAINS on the status line after the dialog closes.
-    h.pop.children[0].children[1].click();  // the header X -> closeSavedTabsPopup
+    h.pop.children[0].children[2].click();  // the header ✕ -> closeSavedTabsPopup (header: title · stepper · ✕)
     ok(ui.doc.byId['glimpse-saved-tabs-popup'] == null, 'dialog closed');
     ok(ui.statusEl.textContent === summary, 'status line RETAINS the summary after dialog close');
     // A late frame for the finished drive is ignored (no console to paint).
@@ -716,7 +741,7 @@ function lastStatus(calls) {
     await flush(2);
     ackRequest(ui.win, { ok: true, drive_id: 'drive-midclose' });
     await flush();
-    h.pop.children[0].children[1].click();  // close the dialog mid-drive
+    h.pop.children[0].children[2].click();  // close the dialog mid-drive (header: title · stepper · ✕)
     ok(ui.mod.getSession() && ui.mod.getSession().pop.isConnected === false,
       'session survives the close; its dialog is detached');
     fireProgress(ui, { drive_id: 'drive-midclose', kind: 'entry', entry_index: 0, total: 2, name: 'alias-0', state: 'settled' });
@@ -819,14 +844,197 @@ function lastStatus(calls) {
   }
 
   // -------------------------------------------------------------------------
+  console.log('\n== group U01-1 — the dialog comes back after a summary (§9.2 case 1: SkyView item 3) ==');
+  {
+    const ui = makeUi({});
+    const h = listEntries(ui, fixturePayload(4));
+    const cbs = h.rows.map((r) => r.children[0]);
+    h.allBtn.click();
+    ok(h.goBtn.textContent === 'Go (4)', 'four entries ticked for the drive');
+    h.goBtn.click();
+    await flush(2);
+    ackRequest(ui.win, { ok: true, drive_id: 'drive-revert' });
+    await flush();
+    const driveId = ui.mod.getSession().drive_id;
+    fireProgress(ui, { drive_id: driveId, kind: 'entry', entry_index: 0, total: 4, name: 'alias-0', state: 'settled' });
+    fireProgress(ui, { drive_id: driveId, kind: 'entry', entry_index: 1, total: 4, name: 'alias-1', state: 'settled' });
+    fireProgress(ui, { drive_id: driveId, kind: 'entry', entry_index: 2, total: 4, name: 'alias-2', state: 'failed', detail: 'awaiting-ready — cancelled (cancelled by user) — the tab stays open' });
+    fireProgress(ui, { drive_id: driveId, kind: 'summary', total: 4, applied: 2, skipped: 0,
+      failed: [{ name: 'alias-2', phase: 'awaiting-ready', reason: 'cancelled' }] });
+    // The dialog is EDITABLE again: inputs, list controls, rows.
+    ok(h.ta.disabled === false && h.listBtn.disabled === false,
+      'textarea + List restored after the summary');
+    ok(h.allBtn.disabled === false && h.noneBtn.disabled === false, 'Select All/None enabled again');
+    ok(h.goBtn.style.display !== 'none', 'Go visible again');
+    ok(h.goBtn.textContent === 'Go (2)', 'Go (2) — exactly the still-ticked rows re-drive');
+    ok(h.cancelBtn.style.display === 'none', 'Cancel hidden once the drive is over');
+    ok(cbs.every((cb) => cb.disabled === false), 'every valid row checkbox enabled');
+    ok(h.rows.every((r) => r.style.pointerEvents === ''), 'row clicks live again (pointerEvents "")');
+    ok(cbs[0].checked === false && cbs[1].checked === false, 'the SETTLED rows are unticked for Dan');
+    ok(cbs[2].checked === true && cbs[3].checked === true, 'the failed / untouched rows stay ticked');
+    const row0State = h.rows[0].children[1].children[2];
+    ok(/\u2713 settled/.test(row0State.textContent), "row 0's outcome line still reads '✓ settled' (kept, not wiped)");
+    ok(dialogStatusText(h).includes('The list is live again'), 'the dialog message ends with the resume hint');
+    ok(ui.mod.getSession() === null, 'session cleared at the summary');
+  }
+
+  // -------------------------------------------------------------------------
+  console.log('\n== group U01-2 — the dialog comes back after an ABORTED frame (§9.2 case 2) ==');
+  {
+    const ui = makeUi({});
+    const h = listEntries(ui, fixturePayload(3));
+    const cbs = h.rows.map((r) => r.children[0]);
+    h.allBtn.click();
+    h.goBtn.click();
+    await flush(2);
+    ackRequest(ui.win, { ok: true, drive_id: 'drive-abort' });
+    await flush();
+    fireProgress(ui, { drive_id: 'drive-abort', kind: 'entry', entry_index: 0, total: 3, name: 'alias-0', state: 'settled' });
+    fireProgress(ui, {
+      drive_id: 'drive-abort', kind: 'aborted', entry_index: 1, total: 3,
+      detail: 'the extension service worker was reclaimed mid-drive; interrupted before entry 2 of 3',
+    });
+    ok(h.ta.disabled === false && h.goBtn.style.display !== 'none', 'editable again after an aborted frame');
+    ok(h.goBtn.textContent === 'Go (2)', 'Go (2): the settled row unticked, the rest still ticked');
+    ok(cbs[0].checked === false && cbs[1].checked === true && cbs[2].checked === true,
+      'settled unticked; interrupted + untouched stay ticked');
+    ok(dialogStatusText(h).includes('The list is live again'), 'the resume hint paints after an abort too');
+    ok(ui.mod.getSession() === null, 'session cleared at the abort');
+  }
+
+  // -------------------------------------------------------------------------
+  console.log('\n== group U01-3 — re-Go after the revert re-drives exactly the rest (§9.2 case 3) ==');
+  {
+    const ui = makeUi({});
+    const payload = fixturePayload(3);
+    const h = listEntries(ui, payload);
+    const cbs = h.rows.map((r) => r.children[0]);
+    h.allBtn.click();
+    h.goBtn.click();
+    await flush(2);
+    ackRequest(ui.win, { ok: true, drive_id: 'drive-first-run' });
+    await flush();
+    fireProgress(ui, { drive_id: 'drive-first-run', kind: 'entry', entry_index: 0, total: 3, name: 'alias-0', state: 'settled' });
+    fireProgress(ui, { drive_id: 'drive-first-run', kind: 'summary', total: 3, applied: 1, skipped: 2, failed: [] });
+    ok(h.goBtn.textContent === 'Go (2)', 'after the first run: Go (2)');
+    h.goBtn.click();
+    await flush(2);
+    const reqs = ui.win.posted.filter((m) => m && m.kind === 'saved_tabs_drive_request');
+    eqJson(reqs.length, 2, 'the re-Go posted ONE further saved_tabs_drive_request');
+    const req = reqs[1];
+    ok(req.payload.entries.length === 2
+      && req.payload.entries[0].url === payload[1].url
+      && req.payload.entries[1].url === payload[2].url,
+      'the re-Go entries are exactly the still-ticked rows, in list order');
+    // Object identity against the FIRST request's entries (both rides carry
+    // the SAME parsed-payload objects — the parse owns the objects, the
+    // fixture array was only the pasted text).
+    ok(req.payload.entries[0].spec === reqs[0].payload.entries[1].spec
+      && req.payload.entries[1].spec === reqs[0].payload.entries[2].spec,
+      'the re-Go specs are the SAME parsed objects the first ride carried (no clone)');
+  }
+
+  // -------------------------------------------------------------------------
+  console.log('\n== group U01-4 — the delaying state paints its detail (§9.2 case 4) ==');
+  {
+    const ui = makeUi({});
+    const h = listEntries(ui, fixturePayload(2));
+    h.rows[0].children[0].checked = true; h.rows[0].children[0].change();
+    h.rows[1].children[0].checked = true; h.rows[1].children[0].change();
+    h.goBtn.click();
+    await flush(2);
+    ackRequest(ui.win, { ok: true, drive_id: 'drive-delay-ui' });
+    await flush();
+    const statusAtStart = ui.statusLog.length;
+    fireProgress(ui, {
+      drive_id: 'drive-delay-ui', kind: 'entry', entry_index: 1, total: 2,
+      name: 'alias-1', state: 'delaying', detail: 'waiting 5 s before opening the next tab',
+    });
+    const row1State = h.rows[1].children[1].children[2];
+    ok(row1State.textContent.includes('delaying')
+      && row1State.textContent.includes('waiting 5 s before opening the next tab'),
+      'the delaying row paints its detail (the wait seconds)');
+    ok(ui.statusLog[ui.statusLog.length - 1].includes('delaying'),
+      'the status line mirrors the delaying state (the non-terminal branch)');
+  }
+
+  // -------------------------------------------------------------------------
+  console.log('\n== group U01-5 — the header delay stepper (§9.2 case 5) ==');
+  {
+    const ui = makeUi({});
+    const h = listEntries(ui, fixturePayload(2));
+    ok(h.delayLabel.textContent === 'Delay between tabs', 'the stepper sits in the header with its label');
+    ok(h.delayVal.textContent === '5 s', 'the stepper shows the merged value (5 s on a fresh profile)');
+    h.delayUp.click();
+    eqJson(ui.persistLog, [{ key: 'saved_tabs_drive_delay_seconds', value: 6 }],
+      '+ writes current+1 through exactly ONE persistMdPreviewSetting call');
+    ok(h.delayVal.textContent === '6 s', 'the stepper repaints 6 s');
+    h.delayDown.click();
+    eqJson(ui.persistLog[ui.persistLog.length - 1], { key: 'saved_tabs_drive_delay_seconds', value: 5 },
+      '− writes current−1');
+    // Bounds: at 60, + records nothing; at 0, − records nothing (the ONE clamp
+    // authority decides — the stepper only offers, mergeExtensionSettings disposes).
+    ui.extensionSettings.saved_tabs_drive_delay_seconds = 60;
+    const atSixty = ui.persistLog.length;
+    h.delayUp.click();
+    eqJson(ui.persistLog.length, atSixty, 'at 60, + records NOTHING (already at the bound)');
+    ui.extensionSettings.saved_tabs_drive_delay_seconds = 0;
+    const atZero = ui.persistLog.length;
+    h.delayDown.click();
+    eqJson(ui.persistLog.length, atZero, 'at 0, − records NOTHING (0 = no delay is a legal value)');
+    ui.extensionSettings.saved_tabs_drive_delay_seconds = 5;
+    // The stepper stays usable DURING a drive (never disabled by console mode).
+    h.allBtn.click();
+    h.goBtn.click();
+    await flush(2);
+    ackRequest(ui.win, { ok: true, drive_id: 'drive-stepper-live' });
+    await flush();
+    ok(h.delayUp.disabled === false && h.delayDown.disabled === false,
+      'the stepper buttons are never disabled by console mode');
+    // The status div is still the popup's 4th child (header, help, textarea,
+    // status — the stepper lives INSIDE the header, the child order is unchanged).
+    ok(h.pop.children[3].textContent.includes('Drive accepted'),
+      'the status div is still pop.children[3]');
+  }
+
+  // -------------------------------------------------------------------------
+  console.log('\n== group U01-6 — the superseded note (§9.2 case 6) ==');
+  {
+    const ui = makeUi({});
+    const h = listEntries(ui, fixturePayload(2));
+    h.rows[0].children[0].checked = true; h.rows[0].children[0].change();
+    h.goBtn.click();
+    await flush(2);
+    ackRequest(ui.win, { ok: true, drive_id: 'drive-new', superseded_drive_id: 'std-old-drive' });
+    await flush();
+    const st = dialogStatusText(h);
+    ok(st.includes('earlier drive') && st.includes('stopped first'),
+      'an accepted ack carrying superseded_drive_id says an earlier drive was stopped');
+    ok(ui.mod.getSession() && ui.mod.getSession().drive_id === 'drive-new',
+      'the session registered for the NEW drive');
+    // No superseded id → no note.
+    const ui2 = makeUi({});
+    const h2 = listEntries(ui2, fixturePayload(1));
+    h2.rows[0].children[0].checked = true; h2.rows[0].children[0].change();
+    h2.goBtn.click();
+    await flush(2);
+    ackRequest(ui2.win, { ok: true, drive_id: 'drive-solo' });
+    await flush();
+    ok(!dialogStatusText(h2).includes('earlier drive'), 'no superseded note without superseded_drive_id');
+  }
+
+  // -------------------------------------------------------------------------
   console.log('\n== group 9 — LOCKS (§9.2 negatives · §9.6 DoD · §9.9 seam) ==');
   {
-    // The five §6 kinds and no sixth, in the whole client file.
+    // The five §6 kinds and no sixth, in the whole client file. The U01 delay
+    // SETTING key (saved_tabs_drive_delay_seconds) is admitted as a setting —
+    // never a kind (it rides the set_extension_setting bridge, not the drive).
     const tokens = clientSrc.match(/saved_tabs_drive_[a-z_]+/g) || [];
     const kinds = Array.from(new Set(tokens));
     const allowed = ['saved_tabs_drive_request', 'saved_tabs_drive_progress',
       'saved_tabs_drive_cancel', 'saved_tabs_drive_apply', 'saved_tabs_drive_apply_response'];
-    ok(kinds.every((k) => allowed.indexOf(k) >= 0), 'no SIXTH drive kind exists in the client');
+    ok(kinds.every((k) => allowed.indexOf(k) >= 0 || k === 'saved_tabs_drive_delay_seconds'),
+      'no SIXTH drive kind exists in the client (the U01 delay setting key admitted, never a kind)');
     ok(countOcc(clientSrc, "kind: 'saved_tabs_drive_request'") === 1,
       'DoD-3: exactly ONE request sender site');
     ok(countOcc(clientSrc, "kind: 'saved_tabs_drive_cancel'") === 1,
@@ -878,6 +1086,24 @@ function lastStatus(calls) {
       'exactly ONE new beacon — the drive-console opener');
     ok(!/saved-tabs@drive-(validate|sender|cancel|progress)/.test(clientSrc),
       'no helper-only beacon blocks');
+
+    // U01 static locks (§9.2 case 7 · contract [ap:08ZEAO] §6.8).
+    for (const bad of ['next entry boundary', 'in-flight entry completes']) {
+      ok(clientSrc.indexOf(bad) < 0, 'the client no longer says "' + bad + '"');
+    }
+    eqJson(countOcc(clientSrc, "persistMdPreviewSetting('saved_tabs_drive_delay_seconds'"), 1,
+      'exactly ONE page-side writer of the delay key (in openSavedTabsImportDialog)');
+    const dialogAndDriveUi = dialogSrc + NEW_FN_NAMES.map((n) => newFns[n]).join('\n');
+    ok(dialogAndDriveUi.indexOf('chrome.storage') < 0,
+      'the dialog + drive-UI functions never touch chrome.storage (the bridge is the only channel)');
+    ok(dialogSrc.indexOf('mergeExtensionSettings') >= 0
+      && dialogSrc.indexOf('GlimpseHotkeys.mergeExtensionSettings') >= 0,
+      'the stepper clamps through the ONE clamp authority (no shadow clamp)');
+    ok(dialogSrc.indexOf('endDriveConsole') >= 0
+      && clientSrc.match(/endConsole/g).length >= 5,
+      'the revert rides the ONE endDriveConsole (ctx field, session field, summary + aborted calls)');
+    ok(countOcc(clientSrc, 'setDriveConsoleMode(false') >= 2,
+      'setDriveConsoleMode(false) is the ONLY revert mechanism (refusal path + endDriveConsole)');
   }
 
   // -------------------------------------------------------------------------
