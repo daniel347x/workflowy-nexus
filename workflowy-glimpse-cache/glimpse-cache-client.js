@@ -17599,9 +17599,15 @@
         '#glimpse-md-dock-render blockquote { margin: 0 0 0.9em 0; padding: 0.2em 0.9em;',
         '  border-left: 3px solid rgba(158,203,255,0.4); color: #c9ccd1;',
         '  background: rgba(255,255,255,0.03); border-radius: 0 3px 3px 0; }',
-        '#glimpse-md-dock-render table { margin: 0 0 0.9em 0; border-collapse: collapse; font-size: 0.95em; }',
-        '#glimpse-md-dock-render th,#glimpse-md-dock-render td { padding: 0.3em 0.7em; border: 1px solid rgba(255,255,255,0.15); }',
-        '#glimpse-md-dock-render th { background: rgba(255,255,255,0.05); font-weight: 600; }',
+        '#glimpse-md-dock-render table { margin: 0 0 0.9em 0; border-collapse: collapse; font-size: 0.95em;',
+        '  table-layout: fixed; width: 100%; }',
+        '#glimpse-md-dock-render th,#glimpse-md-dock-render td { padding: 0.3em 0.7em; border: 1px solid rgba(255,255,255,0.15);',
+        '  overflow-wrap: break-word; }',
+        // Resizable columns (Dan, 2026): drag any header cell's bottom-right corner.
+        // resize needs overflow != visible to show the handle; table-layout:fixed is
+        // what makes a th's width own its column. Cells wrap instead of widening.
+        '#glimpse-md-dock-render th { background: rgba(255,255,255,0.05); font-weight: 600;',
+        '  resize: horizontal; overflow: auto; }',
         '#glimpse-md-dock-render ul,#glimpse-md-dock-render ol { margin: 0 0 0.9em 0; padding-left: 1.5em; }',
         // Restore real list markers + item spacing. Workflowy's own app CSS
         // globally resets list-style:none (its whole UI is nested ULs with
