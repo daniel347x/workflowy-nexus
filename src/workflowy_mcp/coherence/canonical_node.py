@@ -38,6 +38,12 @@ from .errors import CoherenceSchemaError, EffectValidationError
 # ---------------------------------------------------------------------------
 
 
+# @beacon[
+#   id=auto-beacon@_dewhiten_text-kkot,
+#   role=_dewhiten_text,
+#   slice_labels=node-ops,
+#   kind=ast,
+# ]
 def _dewhiten_text(value: str | None) -> str | None:
     """VERBATIM extraction of ``WorkFlowyClientCore._dewhiten_text``.
 

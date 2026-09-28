@@ -128,9 +128,9 @@ def _etch_unknown_keys_message(node_path: str, unknown: "list[str]") -> str:
 
 # @beacon[
 #   id=core-crud@parse_etch_nodes_payload,
-#   slice_labels=nexus-core-v1,
+#   slice_labels=nexus-core-v1,node-ops,
 #   kind=ast,
-#   comment=THE single shared ETCH nodes-payload parser. Turns the incoming `nodes` (already-parsed list, OR a stringified-JSON payload) into a list, applying Strategy 1 (direct json.loads) then Strategy 2 (structure-aware trim after the last ']' to salvage trailing junk like a stray request-body '}'). workflowy_etch delegates to this, AND add_to_anchor's forest-structure peek uses it, so the tags/expand gating can NEVER parse the payload differently than ETCH itself does (no second, weaker parser). Returns (parsed_list|None, strategy_used|None, error|None): error set => unparseable by BOTH strategies.
+#   comment=THE single shared ETCH nodes-payload parser. Turns the incoming `nodes` (already-parsed list, OR a stringified-JSON payload) into a list, applying Strategy 1 (direct json.loads) then Strategy 2 (structure-aware trim after the last ']' to salvage trailing junk like a stray request-body '}'). workflowy_etch delegates to this, AND add_to_anchor's forest-structure peek uses it, so the tags/expand gating can NEVER parse the payload differently than ETCH itself does (no second, weaker parser). Returns (parsed_list|None, strategy_used|None, error|None): error set => unparseable by BOTH strategies.,
 # ]
 def parse_etch_nodes_payload(
     nodes: "list[dict[str, Any]] | str",
@@ -210,6 +210,12 @@ def parse_etch_nodes_payload(
 # GLIMPSE full-mode. So a "GLIMPSE-looking" helper sitting in this file is by
 # design, not a misplacement (a parent class cannot see a child's methods).
 # ---------------------------------------------------------------------------
+# @beacon[
+#   id=auto-beacon@WorkFlowyClientEtch-r1a9,
+#   role=WorkFlowyClientEtch,
+#   slice_labels=node-ops,
+#   kind=ast,
+# ]
 class WorkFlowyClientEtch(WorkFlowyClientCore):
     """ETCH operations and tree export/import - extends Core."""
 
@@ -323,6 +329,12 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
         return _html.unescape(s) if unescape_entities else s
 
     @staticmethod
+    # @beacon[
+    #   id=auto-beacon@WorkFlowyClientEtch._annotate_preview_ids_and_build_tree-k8vf,
+    #   role=WorkFlowyClientEtch._annotate_preview_ids_and_build_tree,
+    #   slice_labels=glimpse-render,
+    #   kind=ast,
+    # ]
     def _annotate_preview_ids_and_build_tree(
         nodes: list[dict[str, Any]] | None,
         prefix: str,
@@ -776,7 +788,7 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
     # @beacon[
     #   id=core-crud@workflowy_etch,
     #   role=WorkFlowyClientEtch.workflowy_etch,
-    #   slice_labels=nexus-core-v1,
+    #   slice_labels=nexus-core-v1,node-ops,
     #   kind=ast,
     # ]
     async def workflowy_etch(

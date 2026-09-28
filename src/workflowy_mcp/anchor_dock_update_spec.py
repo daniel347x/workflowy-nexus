@@ -53,9 +53,9 @@ _WIRE_VERSION = 1
 
 # @beacon[
 #   id=anchor-widget@anchor-dock-update-spec,
-#   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--explorer,nexus--architecture,
+#   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--explorer,nexus--architecture,nexus--anchors,
 #   kind=ast,
-#   comment=ONE normalized, immutable AnchorDockUpdate request (frozen) -- the FIRST semantic concern on the section-9 client->server mutation channel. Produced by from_wire (browser ingress); the MCP path needs no twin because anchor.dock.update passes params straight to _anchor_dock_update_impl, which owns the pure shape validation (the impl IS the shared core). Carries INTENT ONLY: dock_handle + favorite/local (set/unset) + optional families (the family base the attribute write targets). The client composes NO tag, resolves NO handle, picks NO postfix word, reads NO node name to decide state (the UI sends favorite=!is_favorite from the server-supplied row). _anchor_dock_update_impl stays the sole semantic authority -- from_wire validates the transport shell only (K3).
+#   comment=ONE normalized, immutable AnchorDockUpdate request (frozen) -- the FIRST semantic concern on the section-9 client->server mutation channel. Produced by from_wire (browser ingress); the MCP path needs no twin because anchor.dock.update passes params straight to _anchor_dock_update_impl, which owns the pure shape validation (the impl IS the shared core). Carries INTENT ONLY: dock_handle + favorite/local (set/unset) + optional families (the family base the attribute write targets). The client composes NO tag, resolves NO handle, picks NO postfix word, reads NO node name to decide state (the UI sends favorite=!is_favorite from the server-supplied row). _anchor_dock_update_impl stays the sole semantic authority -- from_wire validates the transport shell only (K3).,
 # ]
 @dataclass(frozen=True)
 class AnchorDockUpdateSpec:

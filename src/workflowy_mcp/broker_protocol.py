@@ -114,6 +114,12 @@ TOKEN_ENV_VAR: str = "WORKFLOWY_BROKER_TOKEN"
 TOKEN_FILE_ENV_VAR: str = "WORKFLOWY_BROKER_TOKEN_FILE"
 
 
+# @beacon[
+#   id=auto-beacon@_default_token_file-rh0b,
+#   role=_default_token_file,
+#   slice_labels=nexus--broker,
+#   kind=ast,
+# ]
 def _default_token_file() -> str:
     """Per-user default token file path (created/used if no env token set)."""
     base = (

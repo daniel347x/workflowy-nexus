@@ -311,9 +311,9 @@ def _recognized_postfix_words(
 
 # @beacon[
 #   id=f8policy@slice-tag-variant-match,
-#   slice_labels=f8-expand,
+#   slice_labels=f8-expand,slices,
 #   kind=ast,
-#   comment=THE single shared middle-segment wildcard matcher: does '#'-stripped tag T match base prefix P as P [ '-<middle>' ] [ '--<postfix>' ]? Front is literal startsWith P; the middle (everything between P and any recognized trailing '--<postfix>') must be EMPTY or start with '-' (hyphen = required segment delimiter, Dan's ruling -- so comm-jim matches comm-jim / comm-jim-teams / comm-jim--deprecated but NOT comm-jimx). Recognized postfix is matched in the trailing '--<word>' region against the LIVE postfix set (POSTFIX_SEP + word). Returns {matched, matched_prefix, middle, postfix} -- postfix is '' for a bare/plain family variant. This is the ONE recognizer is_slice_member + classify_node_tags + the deprecated-exclusion all call, so F8 / Markdown modal / server-side slice GLIMPSE never drift. Accepts the right-boundary-at-whitespace divergence from Workflowy's boundaryless search as a documented, rare, accepted edge case.
+#   comment=THE single shared middle-segment wildcard matcher: does '#'-stripped tag T match base prefix P as P [ '-<middle>' ] [ '--<postfix>' ]? Front is literal startsWith P; the middle (everything between P and any recognized trailing '--<postfix>') must be EMPTY or start with '-' (hyphen = required segment delimiter, Dan's ruling -- so comm-jim matches comm-jim / comm-jim-teams / comm-jim--deprecated but NOT comm-jimx). Recognized postfix is matched in the trailing '--<word>' region against the LIVE postfix set (POSTFIX_SEP + word). Returns {matched, matched_prefix, middle, postfix} -- postfix is '' for a bare/plain family variant. This is the ONE recognizer is_slice_member + classify_node_tags + the deprecated-exclusion all call, so F8 / Markdown modal / server-side slice GLIMPSE never drift. Accepts the right-boundary-at-whitespace divergence from Workflowy's boundaryless search as a documented, rare, accepted edge case.,
 # ]
 def slice_tag_variant_match(
     tag_stripped: str,
@@ -419,9 +419,9 @@ def slice_tag_variant_match(
 
 # @beacon[
 #   id=f8policy@match-anchor-tag,
-#   slice_labels=f8-expand,nexus--note-sessions,nexus--tags,
+#   slice_labels=f8-expand,nexus--note-sessions,nexus--tags,nexus--anchors,
 #   kind=ast,
-#   comment=THE single shared anchor-tag matcher: does '#'-stripped tag T match ONE base anchor tag B under the EXACT-base rule -- T == B (the bare base, attribute None) or T == B<SEP>w for ONE registered attribute word w in the UNION of the local/favorite/deprecated word lists (attribute local|favorite|deprecated; one tag per attribute, postfixes never stacked)? Deliberately EXACT (no middle segment), unlike slice_tag_variant_match, so an anchor tag is a specific identity marker that cannot bleed into a sibling (wfy-ns !-> wfy-nsx / wfy-ns-project). Returns {matched_base, postfix, attribute, is_local} or None. Word collision across two lists resolves deterministically local > favorite > deprecated; longest-word-first across the union so a suffix word never shadows. --deprecated is REPORTED (attribute='deprecated') but never confers Dock identity -- that ruling lives in classify_anchor_tags. Shares only POSTFIX_SEP with the slice matcher; the anchor attribute words are a separate semantic domain from slice --expand/--suppress/--deprecated.
+#   comment=THE single shared anchor-tag matcher: does '#'-stripped tag T match ONE base anchor tag B under the EXACT-base rule -- T == B (the bare base, attribute None) or T == B<SEP>w for ONE registered attribute word w in the UNION of the local/favorite/deprecated word lists (attribute local|favorite|deprecated; one tag per attribute, postfixes never stacked)? Deliberately EXACT (no middle segment), unlike slice_tag_variant_match, so an anchor tag is a specific identity marker that cannot bleed into a sibling (wfy-ns !-> wfy-nsx / wfy-ns-project). Returns {matched_base, postfix, attribute, is_local} or None. Word collision across two lists resolves deterministically local > favorite > deprecated; longest-word-first across the union so a suffix word never shadows. --deprecated is REPORTED (attribute='deprecated') but never confers Dock identity -- that ruling lives in classify_anchor_tags. Shares only POSTFIX_SEP with the slice matcher; the anchor attribute words are a separate semantic domain from slice --expand/--suppress/--deprecated.,
 # ]
 def match_anchor_tag(
     tag_stripped: str,
@@ -512,9 +512,9 @@ def match_anchor_tag(
 
 # @beacon[
 #   id=f8policy@classify-anchor-tags,
-#   slice_labels=f8-expand,nexus--note-sessions,nexus--tags,
+#   slice_labels=f8-expand,nexus--note-sessions,nexus--tags,nexus--anchors,
 #   kind=ast,
-#   comment=Classify a node's NAME tags against the configured base anchor tags + the THREE attribute-word lists (local/favorite/deprecated), via the shared match_anchor_tag matcher. UNION semantics (I5): is_anchor True iff at least one PROPER family tag matched (bare base, --local or --favorite); is_local / is_favorite are the union of their attribute over ALL proper family tags across ALL bases (a bare base asserts NOTHING, so #wfy-ns + #wfy-ns--local IS local -- the historical global-form-dominates rule is SUPERSEDED); a --deprecated match NEVER confers Dock identity (I4) and is reported via has_deprecated / family_tags(proper=False) only. Also returns matched_base/matched_tag (the FIRST proper family tag in name order), matched_bases (distinct bases with a proper tag, first-occurrence order -- the dock.update families: detector's input) and family_tags (every family-form tag in name order with base/attribute/postfix/proper). This is the ONE classifier BOTH list_anchors (is_anchor AND NOT is_local) and build_anchor_boundary_predicate (is_anchor -- a favorite or local anchor still stops descent; a deprecated-only node does NOT) call, so anchor-hood + attributes can never drift between the enumeration and the GLIMPSE 'descendants' boundary. Empty base set -> not an anchor. Pure; no I/O.
+#   comment=Classify a node's NAME tags against the configured base anchor tags + the THREE attribute-word lists (local/favorite/deprecated), via the shared match_anchor_tag matcher. UNION semantics (I5): is_anchor True iff at least one PROPER family tag matched (bare base, --local or --favorite); is_local / is_favorite are the union of their attribute over ALL proper family tags across ALL bases (a bare base asserts NOTHING, so #wfy-ns + #wfy-ns--local IS local -- the historical global-form-dominates rule is SUPERSEDED); a --deprecated match NEVER confers Dock identity (I4) and is reported via has_deprecated / family_tags(proper=False) only. Also returns matched_base/matched_tag (the FIRST proper family tag in name order), matched_bases (distinct bases with a proper tag, first-occurrence order -- the dock.update families: detector's input) and family_tags (every family-form tag in name order with base/attribute/postfix/proper). This is the ONE classifier BOTH list_anchors (is_anchor AND NOT is_local) and build_anchor_boundary_predicate (is_anchor -- a favorite or local anchor still stops descent; a deprecated-only node does NOT) call, so anchor-hood + attributes can never drift between the enumeration and the GLIMPSE 'descendants' boundary. Empty base set -> not an anchor. Pure; no I/O.,
 # ]
 def classify_anchor_tags(
     name_tags: "Iterable[str]",
@@ -647,9 +647,9 @@ def classify_anchor_tags(
 
 # @beacon[
 #   id=f8policy@apply-auto-expand-postfix-per-family,
-#   slice_labels=f8-expand,nexus--note-sessions,nexus--tags,
+#   slice_labels=f8-expand,nexus--note-sessions,nexus--tags,slices,
 #   kind=ast,
-#   comment=Per-tag-FAMILY auto-expand postfix rule for add_to_anchor's tags= arg. Groups the union tag set by family (first hyphen-delimited segment); within each family, if NO tag already carries ANY recognized postfix (--expand/--suppress/--deprecated, detected via slice_tag_variant_match) it appends --expand to EVERY tag in that family; if ANY tag in the family already carries a postfix it leaves the WHOLE family untouched (don't-clobber rule). Families are processed INDEPENDENTLY. Pure/deterministic; no I/O. Applied only to a tree ROOT that has descendants (gating lives in the caller).
+#   comment=Per-tag-FAMILY auto-expand postfix rule for add_to_anchor's tags= arg. Groups the union tag set by family (first hyphen-delimited segment); within each family, if NO tag already carries ANY recognized postfix (--expand/--suppress/--deprecated, detected via slice_tag_variant_match) it appends --expand to EVERY tag in that family; if ANY tag in the family already carries a postfix it leaves the WHOLE family untouched (don't-clobber rule). Families are processed INDEPENDENTLY. Pure/deterministic; no I/O. Applied only to a tree ROOT that has descendants (gating lives in the caller).,
 # ]
 def apply_auto_expand_postfix_per_family(
     tags: "Iterable[str]",
@@ -1046,9 +1046,9 @@ def extract_node_tags(name: Any, note: Any = None) -> list[str]:
 
 # @beacon[
 #   id=f8policy@normalize-slice-group-tags,
-#   slice_labels=f8-expand,nexus--config,
+#   slice_labels=f8-expand,nexus--config,slices,
 #   kind=ast,
-#   comment=Normalize an agent-supplied slice-group tag list (comma-separated string OR list) into canonical '#'-stripped BASE prefixes for storage: strip a leading '#', trim, drop empties/internal-whitespace/embedded-'#', de-dupe (order-preserving), and COLLAPSE any '--<postfix>' variant (auto-expand/suppress/deprecated, the three LIVE postfixes) down to its base so foo--expand/foo--deprecated both become foo. Lenient by design (help the agent out); returns (bases, collapsed_info, dropped) for transparency. Postfix words are passed in (server reads them live from the client) so this never hardcodes policy.
+#   comment=Normalize an agent-supplied slice-group tag list (comma-separated string OR list) into canonical '#'-stripped BASE prefixes for storage: strip a leading '#', trim, drop empties/internal-whitespace/embedded-'#', de-dupe (order-preserving), and COLLAPSE any '--<postfix>' variant (auto-expand/suppress/deprecated, the three LIVE postfixes) down to its base so foo--expand/foo--deprecated both become foo. Lenient by design (help the agent out); returns (bases, collapsed_info, dropped) for transparency. Postfix words are passed in (server reads them live from the client) so this never hardcodes policy.,
 # ]
 def normalize_slice_group_tags(
     raw: Any,
@@ -1167,9 +1167,9 @@ def normalize_slice_group_tags(
 
 # @beacon[
 #   id=f8policy@parse-slice-policy-config,
-#   slice_labels=f8-expand,nexus--config,nexus--architecture,
+#   slice_labels=f8-expand,nexus--config,nexus--architecture,slices,
 #   kind=ast,
-#   comment=The ONE get_slice_group_config REPLY parser for the policy operands (post-IMPPTX audit, Finding 5): given the live Direction-A reply, return {auto_expand, suppress, deprecated, global_never_expand} with DEFAULT_* fallbacks and the global-never list VALIDATED (must be a list of non-empty strings, else [] -- a malformed string is NEVER character-split into bogus single-letter stems). Consumed by EVERY Stage-0 originator that reads the live postfix config so the reply means ONE thing everywhere: _resolve_slice_group_config (the MCP-return helper), the _handle_render_slice_modal slice cell + Lightning render_tags 'slice' branch + render_symbols suppression read, _project_slice_base_tree_for_scoped_lightning, and the F8 expansion-plan handler. Transport stays per-originator (each keeps its own WS read + ghost-endpoint handling); the INTERPRETATION of the reply is unified here. Pure; no I/O.
+#   comment=The ONE get_slice_group_config REPLY parser for the policy operands (post-IMPPTX audit, Finding 5): given the live Direction-A reply, return {auto_expand, suppress, deprecated, global_never_expand} with DEFAULT_* fallbacks and the global-never list VALIDATED (must be a list of non-empty strings, else [] -- a malformed string is NEVER character-split into bogus single-letter stems). Consumed by EVERY Stage-0 originator that reads the live postfix config so the reply means ONE thing everywhere: _resolve_slice_group_config (the MCP-return helper), the _handle_render_slice_modal slice cell + Lightning render_tags 'slice' branch + render_symbols suppression read, _project_slice_base_tree_for_scoped_lightning, and the F8 expansion-plan handler. Transport stays per-originator (each keeps its own WS read + ghost-endpoint handling); the INTERPRETATION of the reply is unified here. Pure; no I/O.,
 # ]
 def parse_slice_policy_config(reply: dict[str, Any]) -> dict[str, Any]:
     """Parse a ``get_slice_group_config`` reply into normalized policy operands.
@@ -1202,9 +1202,9 @@ _SLICE_GROUP_TRAILING_INDEX_RE = re.compile(r"\[(-?\d+)\]\s*$")
 
 # @beacon[
 #   id=f8policy@parse-slice-group-name,
-#   slice_labels=f8-expand,nexus--config,
+#   slice_labels=f8-expand,nexus--config,slices,
 #   kind=ast,
-#   comment=THE server-side parser for the slice-group NAME grammar (pipe-delimited category path + optional trailing [n] order index on the last segment; a LEADING [n] marks a category/expander row). Bug-for-bug port of the client's parseSliceGroupName in glimpse-cache-client.js (the display authority) so server-side handle resolution and the agent-facing public view interpret a stored name EXACTLY the way the widget displays it: same expander quirk (the expander branch does NOT strip a trailing [n] from its last segment), same empty-segment survival ('nexus|' -> ['nexus','']), same literal treatment of an unparseable bracket ('[foo]nexus' is just a name). Derives short_name (the final segment; for a LEAF its trailing [n] index is stripped) -- the semantic name accepted as a group_handle form and shown in compact displays. Pure; no I/O. If the grammar ever changes, BOTH runtimes must change together (locked by tests/test_parse_slice_group_name.py).
+#   comment=THE server-side parser for the slice-group NAME grammar (pipe-delimited category path + optional trailing [n] order index on the last segment; a LEADING [n] marks a category/expander row). Bug-for-bug port of the client's parseSliceGroupName in glimpse-cache-client.js (the display authority) so server-side handle resolution and the agent-facing public view interpret a stored name EXACTLY the way the widget displays it: same expander quirk (the expander branch does NOT strip a trailing [n] from its last segment), same empty-segment survival ('nexus|' -> ['nexus','']), same literal treatment of an unparseable bracket ('[foo]nexus' is just a name). Derives short_name (the final segment; for a LEAF its trailing [n] index is stripped) -- the semantic name accepted as a group_handle form and shown in compact displays. Pure; no I/O. If the grammar ever changes, BOTH runtimes must change together (locked by tests/test_parse_slice_group_name.py).,
 # ]
 def parse_slice_group_name(name: Any) -> dict[str, Any]:
     """Parse a stored slice-group NAME into its display-grammar parts.
@@ -1269,7 +1269,7 @@ def parse_slice_group_name(name: Any) -> dict[str, Any]:
 
 # @beacon[
 #   id=f8policy@build-slice-group-display-items,
-#   slice_labels=f8-expand,nexus--config,nexus--mcp-api,
+#   slice_labels=f8-expand,nexus--config,nexus--mcp-api,slices,
 #   kind=ast,
 #   comment=THE server-side Python twin of the client's buildNestedDisplayItems(..., expandAll=true) nested display builder (glimpse-cache-client.js) -- the exact tree/flatten policy behind the compact slice_group.list inventory. Faithful to the GUI grammar, not a resort-by-path: (1) every stored name is parsed through the ONE parse_slice_group_name grammar; (2) missing intermediate category paths are AUTO-VIVIFIED as synthetic category nodes; (3) a leaf attaches to the category node of ALL BUT its final segment; (4) a leading-[n] record is an explicit expander definition for its category path; (5) when several expander definitions target one path, the lowest-indexed definition is canonical and owns the descendants; the rest render as empty duplicate rows; (6) leaves and categories intermix per level, sorted by (order index, nulls last; case-insensitive display name) -- negative indices and gaps are valid; (7) every category is expanded (the server keeps no persisted collapse state). Returns a flat list of {kind:'leaf'|'expander', name, depth, group, duplicate, synthetic} rows in display order. Pure; no I/O. If the GUI builder ever changes, BOTH runtimes must change together.,
 # ]
@@ -1438,9 +1438,9 @@ def build_slice_group_display_items(groups: Iterable[dict]) -> list[dict[str, An
 
 # @beacon[
 #   id=f8policy@parse-search-string-to-base-prefixes,
-#   slice_labels=f8-expand,
+#   slice_labels=f8-expand,slices,
 #   kind=ast,
-#   comment=Parse a FREE-FORM Workflowy search string (manual-F8 override) into canonical '#'-stripped BASE slice prefixes. Harvests only '#'-tag tokens via extract_name_tags (so a leading '-' negation, the '>' subtree-order operator, parentheses, the 'OR' keyword, and any raw prose are ignored -- a '-#foo' token starts with '-' not '#', so it is naturally dropped), then runs them through normalize_slice_group_tags to strip any trailing '--<postfix>' (auto-expand/suppress/deprecated, read live from options) down to the base and de-dupe. Deliberately simple: covers both a hand-pasted plain '#a OR #b' search AND an advanced curated search; anything that is not a legal '#'-tag is discarded. Postfix words are passed in (single source of truth).
+#   comment=Parse a FREE-FORM Workflowy search string (manual-F8 override) into canonical '#'-stripped BASE slice prefixes. Harvests only '#'-tag tokens via extract_name_tags (so a leading '-' negation, the '>' subtree-order operator, parentheses, the 'OR' keyword, and any raw prose are ignored -- a '-#foo' token starts with '-' not '#', so it is naturally dropped), then runs them through normalize_slice_group_tags to strip any trailing '--<postfix>' (auto-expand/suppress/deprecated, read live from options) down to the base and de-dupe. Deliberately simple: covers both a hand-pasted plain '#a OR #b' search AND an advanced curated search; anything that is not a legal '#'-tag is discarded. Postfix words are passed in (single source of truth).,
 # ]
 def parse_search_string_to_base_prefixes(
     search_string: Any,
@@ -1489,9 +1489,9 @@ def parse_search_string_to_base_prefixes(
 
 # @beacon[
 #   id=f8policy@tag-matches-prefix,
-#   slice_labels=f8-expand,
+#   slice_labels=f8-expand,slices,
 #   kind=ast,
-#   comment=Literal startsWith prefix test on a '#'-stripped tag against a list of '#'-stripped active prefixes — byte-for-byte mirror of JS tagTokenMatchesExpandPrefix so server and client never drift.
+#   comment=Literal startsWith prefix test on a '#'-stripped tag against a list of '#'-stripped active prefixes — byte-for-byte mirror of JS tagTokenMatchesExpandPrefix so server and client never drift.,
 # ]
 def tag_matches_prefix(tag_stripped: str, active_prefixes: Iterable[str]) -> bool:
     """True iff ``tag_stripped`` begins with any active prefix (literal startsWith).
@@ -1529,9 +1529,9 @@ def _deprecated_variants(active_prefixes: Iterable[str], deprecated_postfix: str
 
 # @beacon[
 #   id=f8policy@is-slice-member,
-#   slice_labels=f8-expand,
+#   slice_labels=f8-expand,slices,
 #   kind=ast,
-#   comment=THE single membership predicate (per-prefix OR). A node is in the slice iff SOME active prefix P matches one of its tags AND no tag matches P--deprecated. Per-prefix scoping mirrors Workflowy's negation-binds-to-preceding-tag semantics (#P -#P--deprecated OR ...), so deprecating ONE tag does not evict a node still live via another. match_scope (SELECTION-stage scope knob) picks WHERE tags are read: 'name_and_note' (default) -> extract_node_tags (Workflowy-search parity, note counts); 'name' -> _core_trailing_name_tags (the NAME's TRAILING tag region via the core splitter nexus_map_codebase.split_name_and_tags -- a mid-title prose '#tag' or a note-only '#tag' does NOT count; the accepted divergence from a pasted Workflowy search, which has no title-only mode). match_scope is ORTHOGONAL to the --deprecated OPERATION semantics (unchanged). Shared by Phase 1 membership, the compiled search string, and Phase 2's live-hit rescue so the three can never drift.
+#   comment=THE single membership predicate (per-prefix OR). A node is in the slice iff SOME active prefix P matches one of its tags AND no tag matches P--deprecated. Per-prefix scoping mirrors Workflowy's negation-binds-to-preceding-tag semantics (#P -#P--deprecated OR ...), so deprecating ONE tag does not evict a node still live via another. match_scope (SELECTION-stage scope knob) picks WHERE tags are read: 'name_and_note' (default) -> extract_node_tags (Workflowy-search parity, note counts); 'name' -> _core_trailing_name_tags (the NAME's TRAILING tag region via the core splitter nexus_map_codebase.split_name_and_tags -- a mid-title prose '#tag' or a note-only '#tag' does NOT count; the accepted divergence from a pasted Workflowy search, which has no title-only mode). match_scope is ORTHOGONAL to the --deprecated OPERATION semantics (unchanged). Shared by Phase 1 membership, the compiled search string, and Phase 2's live-hit rescue so the three can never drift.,
 # ]
 def is_slice_member(
     name: Any,
@@ -1608,9 +1608,9 @@ def is_slice_member(
 
 # @beacon[
 #   id=f8policy@node-is-curated-for-prefixes,
-#   slice_labels=f8-expand,
+#   slice_labels=f8-expand,slices,
 #   kind=ast,
-#   comment=Form-B (GLIMPSE since='curated') CURATION predicate. True iff the node carries ANY tag that matches an active slice prefix under the SHARED middle-segment matcher (slice_tag_variant_match), read under the SAME match_scope SELECTION-stage scope knob is_slice_member uses ('name' -> _core_trailing_name_tags (the NAME's TRAILING tag region via the core splitter), so neither a mid-title prose family tag nor a family tag living only in a note body curates and neither can move the cursor; 'name_and_note' default -> extract_node_tags(NAME or NOTE, Workflowy-search parity) -- the scope plumbing the server render callers thread into the since='curated' pivot, fixing the Session-019 misread where prose quoting a literal #curated in a note (ap:SP9EY1) advanced a match_scope='name' cursor past every earlier uncurated capture) -- INCLUDING the --deprecated postfix AND middle-segment variants (comm-jim-teams--deprecated curates the comm-jim slice), because a --deprecated tag is ITSELF a curation act (the user tagged it, then triaged it; they must NOT re-see it in the uncurated tail). EXCLUDING the --suppress / --expand postfix variants: those are PRESENTATION (a lens carve-out / auto-expansion -- e.g. a nested program Dock root tagged #curated--suppress to keep its subtree out of a tail), NOT a triage decision; counting them let a suppressed Dock root become the newest 'curated' node and advance the high-water mark past everything captured before it (Session-019 curated-cursor bug). Still DELIBERATELY looser than is_slice_member on the DEPRECATED axis (a node deprecated on every prefix is NOT a member but IS curated), but IDENTICAL on the FAMILY-BOUNDARY axis: it uses the same hyphen-delimited matcher, so comm-jimx does NOT curate the comm-jim slice (a different family). Using the shared matcher (not the loose tag_matches_prefix) keeps the family boundary consistent with membership/classification everywhere.
+#   comment=Form-B (GLIMPSE since='curated') CURATION predicate. True iff the node carries ANY tag that matches an active slice prefix under the SHARED middle-segment matcher (slice_tag_variant_match), read under the SAME match_scope SELECTION-stage scope knob is_slice_member uses ('name' -> _core_trailing_name_tags (the NAME's TRAILING tag region via the core splitter), so neither a mid-title prose family tag nor a family tag living only in a note body curates and neither can move the cursor; 'name_and_note' default -> extract_node_tags(NAME or NOTE, Workflowy-search parity) -- the scope plumbing the server render callers thread into the since='curated' pivot, fixing the Session-019 misread where prose quoting a literal #curated in a note (ap:SP9EY1) advanced a match_scope='name' cursor past every earlier uncurated capture) -- INCLUDING the --deprecated postfix AND middle-segment variants (comm-jim-teams--deprecated curates the comm-jim slice), because a --deprecated tag is ITSELF a curation act (the user tagged it, then triaged it; they must NOT re-see it in the uncurated tail). EXCLUDING the --suppress / --expand postfix variants: those are PRESENTATION (a lens carve-out / auto-expansion -- e.g. a nested program Dock root tagged #curated--suppress to keep its subtree out of a tail), NOT a triage decision; counting them let a suppressed Dock root become the newest 'curated' node and advance the high-water mark past everything captured before it (Session-019 curated-cursor bug). Still DELIBERATELY looser than is_slice_member on the DEPRECATED axis (a node deprecated on every prefix is NOT a member but IS curated), but IDENTICAL on the FAMILY-BOUNDARY axis: it uses the same hyphen-delimited matcher, so comm-jimx does NOT curate the comm-jim slice (a different family). Using the shared matcher (not the loose tag_matches_prefix) keeps the family boundary consistent with membership/classification everywhere.,
 # ]
 def node_is_curated_for_prefixes(
     name: Any,
@@ -1729,9 +1729,9 @@ SLICE_SEARCH_MAX_TERMS = 80
 
 # @beacon[
 #   id=f8policy@collect-deprecated-variant-tags,
-#   slice_labels=f8-expand,
+#   slice_labels=f8-expand,slices,
 #   kind=ast,
-#   comment=Scan the /nodes-export cache subtree under root_uuid for the DEPRECATED MIDDLE-SEGMENT variant tags of each active prefix (via the shared slice_tag_variant_match), returning {prefix: [dep_variant_tag, ...]}. Feeds compile_slice_search_expression so the wildcard-less Workflowy search can enumerate each P<middle>--deprecated as its own negation -- the server discovers them; the compiler lists them. Pure over the cache; empty map when cache unavailable. NOT needed by the server-side FILTER (is_slice_member reasons over the cache directly) -- this exists ONLY to make the live-GUI-sync search string reproduce the same member set.
+#   comment=Scan the /nodes-export cache subtree under root_uuid for the DEPRECATED MIDDLE-SEGMENT variant tags of each active prefix (via the shared slice_tag_variant_match), returning {prefix: [dep_variant_tag, ...]}. Feeds compile_slice_search_expression so the wildcard-less Workflowy search can enumerate each P<middle>--deprecated as its own negation -- the server discovers them; the compiler lists them. Pure over the cache; empty map when cache unavailable. NOT needed by the server-side FILTER (is_slice_member reasons over the cache directly) -- this exists ONLY to make the live-GUI-sync search string reproduce the same member set.,
 # ]
 def collect_deprecated_variant_tags(
     cache_by_id: dict[str, dict[str, Any]] | None,
@@ -1807,6 +1807,12 @@ def collect_deprecated_variant_tags(
     return out
 
 
+# @beacon[
+#   id=auto-beacon@compile_slice_search_expression-3kww,
+#   role=compile_slice_search_expression,
+#   slice_labels=slices,
+#   kind=ast,
+# ]
 def compile_slice_search_expression(
     active_prefixes: Iterable[str],
     *,
@@ -1909,9 +1915,9 @@ def compile_slice_search_expression(
 
 # @beacon[
 #   id=f8policy@classify-node-tags,
-#   slice_labels=f8-expand,
+#   slice_labels=f8-expand,slices,
 #   kind=ast,
-#   comment=Classify ONE node's NAME tags against the active slice config -> flags has_active / has_auto / has_suppress / has_deprecated / has_global_never_expand. The atomic per-node primitive feeding membership (Phase 1) and the plan (Phase 2).
+#   comment=Classify ONE node's NAME tags against the active slice config -> flags has_active / has_auto / has_suppress / has_deprecated / has_global_never_expand. The atomic per-node primitive feeding membership (Phase 1) and the plan (Phase 2).,
 # ]
 def classify_node_tags(
     name: Any,
@@ -2114,9 +2120,9 @@ def _node_is_completed(node: dict[str, Any]) -> bool:
 
 # @beacon[
 #   id=f8policy@build-anchor-boundary-predicate,
-#   slice_labels=f8-expand,nexus--note-sessions,nexus--architecture,
+#   slice_labels=f8-expand,nexus--note-sessions,nexus--architecture,slices,nexus--anchors,
 #   kind=ast,
-#   comment=Build the STOP-RECURSION boundary predicate for the anchor-points projection: a pure (node)->bool that is True iff the node is an anchor (its NAME trailing-tag region carries any configured base anchor tag -- bare, or with ONE registered attribute word: local OR favorite). Routes through the shared classify_anchor_tags matcher on is_anchor -- so a LOCAL anchor (#wfy-ns--local) and a FAVORITE anchor (#wfy-ns--fav) STILL bound a 'descendants' GLIMPSE exactly like a bare-base one (I10: favorite has no bearing on descent; locality only hides an anchor from list_anchors, never from the recursion boundary). A --deprecated-ONLY node is NOT an anchor (I4) and therefore does NOT bound. Reads the NAME's TRAILING tag region via the core splitter (_core_trailing_name_tags -> nexus_map_codebase.split_name_and_tags), the SAME reader _anchor_dock_root_guard / list_note_sessions / the anchor tooling use, so 'what is an anchor' cannot drift between this traversal boundary, the enumeration, and the anchor tooling (and a mid-title prose '#wfy-ns' is NOT a boundary). Anchor tags are matched EXACTLY (no wildcard middle -- wfy-ns !-> wfy-nsx), unlike slice prefixes. Passed as build_selected_subtree_from_cache(boundary_predicate=...) so a raw-root / lightning projection stops descending at child anchors while still emitting the child-anchor node itself as a visible leaf signpost. Empty/blank anchor-tag list -> a predicate that is always False (no boundaries). Pure; no I/O.
+#   comment=Build the STOP-RECURSION boundary predicate for the anchor-points projection: a pure (node)->bool that is True iff the node is an anchor (its NAME trailing-tag region carries any configured base anchor tag -- bare, or with ONE registered attribute word: local OR favorite). Routes through the shared classify_anchor_tags matcher on is_anchor -- so a LOCAL anchor (#wfy-ns--local) and a FAVORITE anchor (#wfy-ns--fav) STILL bound a 'descendants' GLIMPSE exactly like a bare-base one (I10: favorite has no bearing on descent; locality only hides an anchor from list_anchors, never from the recursion boundary). A --deprecated-ONLY node is NOT an anchor (I4) and therefore does NOT bound. Reads the NAME's TRAILING tag region via the core splitter (_core_trailing_name_tags -> nexus_map_codebase.split_name_and_tags), the SAME reader _anchor_dock_root_guard / list_note_sessions / the anchor tooling use, so 'what is an anchor' cannot drift between this traversal boundary, the enumeration, and the anchor tooling (and a mid-title prose '#wfy-ns' is NOT a boundary). Anchor tags are matched EXACTLY (no wildcard middle -- wfy-ns !-> wfy-nsx), unlike slice prefixes. Passed as build_selected_subtree_from_cache(boundary_predicate=...) so a raw-root / lightning projection stops descending at child anchors while still emitting the child-anchor node itself as a visible leaf signpost. Empty/blank anchor-tag list -> a predicate that is always False (no boundaries). Pure; no I/O.,
 # ]
 def build_anchor_boundary_predicate(
     anchor_tags: Iterable[str],
@@ -2211,9 +2217,9 @@ def build_anchor_boundary_predicate(
 
 # @beacon[
 #   id=f8policy@phase1-build-subtree,
-#   slice_labels=f8-expand,nexus--architecture,
+#   slice_labels=f8-expand,nexus--architecture,slices,
 #   kind=ast,
-#   comment=THE generic Stage-1 SELECTION primitive: walk the /nodes-export cache subtree under root_uuid, admit a node iff member_predicate(node) is True, and build the minimal connective subtree (every admitted node + all ancestors up to and including root_uuid, children priority-ordered). Returns a nested {id,name,note,children} root, or None if root_uuid is absent from the cache. Every cache-sourced selection source converges here by supplying its own admit predicate over ONE tree-walk machinery: slice groups (the is_slice_member closure, via the build_slice_subtree_from_cache wrapper), the raw-dump root GLIMPSE (member_all -> lambda node: True), and Lightning Rod tag/text-search predicates. Two orthogonal TRAVERSAL policies ride alongside the membership predicate: exclude_completed prunes a completed CHILD at admit time (its whole subtree becomes invisible; no downstream --expand can un-hide it), and boundary_predicate is a stop-recursion boundary (a child satisfying it is still visited/admitted and anchors the connective spine, but the walk does not descend into it -- it renders as a leaf). Both policies exempt the root by construction (each is tested only when deciding whether to descend into a CHILD).
+#   comment=THE generic Stage-1 SELECTION primitive: walk the /nodes-export cache subtree under root_uuid, admit a node iff member_predicate(node) is True, and build the minimal connective subtree (every admitted node + all ancestors up to and including root_uuid, children priority-ordered). Returns a nested {id,name,note,children} root, or None if root_uuid is absent from the cache. Every cache-sourced selection source converges here by supplying its own admit predicate over ONE tree-walk machinery: slice groups (the is_slice_member closure, via the build_slice_subtree_from_cache wrapper), the raw-dump root GLIMPSE (member_all -> lambda node: True), and Lightning Rod tag/text-search predicates. Two orthogonal TRAVERSAL policies ride alongside the membership predicate: exclude_completed prunes a completed CHILD at admit time (its whole subtree becomes invisible; no downstream --expand can un-hide it), and boundary_predicate is a stop-recursion boundary (a child satisfying it is still visited/admitted and anchors the connective spine, but the walk does not descend into it -- it renders as a leaf). Both policies exempt the root by construction (each is tested only when deciding whether to descend into a CHILD).,
 # ]
 def build_selected_subtree_from_cache(
     cache_by_id: dict[str, dict[str, Any]],
@@ -2379,9 +2385,9 @@ def build_selected_subtree_from_cache(
 
 # @beacon[
 #   id=f8policy@build-selected-subtree-from-forest,
-#   slice_labels=f8-expand,nexus--md-preview,nexus--architecture,
+#   slice_labels=f8-expand,nexus--md-preview,nexus--architecture,slices,
 #   kind=ast,
-#   comment=SCOPED LIGHTNING ROD (ap:LRSCOPE) — the SECOND selection substrate. The forest-walking SIBLING of build_selected_subtree_from_cache: same admit-by-member_predicate + minimal-connective-subtree + optional stop-recursion boundary contract and the SAME {id,name,note,children} output shape, but it iterates a PROVIDED in-memory forest (the frozen-DOM captured tree) instead of walking the /nodes-export cache from a root. Reuses the SINGULAR predicates (build_tag_predicate / build_search_predicate) verbatim — predicates are substrate-agnostic (node)->bool, so there is NO predicate duplication. It is a PURE SELECTION SUBSTRATE (forest in -> pruned forest out, feeding the ONE shared composer via _glimpse_dispatch_dom_capture); it grows NO predicates / sort / composer of its own — the moment it did, the pipeline would fork. Dan ACCEPTED this dual walk as legitimate architecture (it mirrors the already-blessed cache_render_spec vs dom_captured_tree source axis), NOT a crack.
+#   comment=SCOPED LIGHTNING ROD (ap:LRSCOPE) — the SECOND selection substrate. The forest-walking SIBLING of build_selected_subtree_from_cache: same admit-by-member_predicate + minimal-connective-subtree + optional stop-recursion boundary contract and the SAME {id,name,note,children} output shape, but it iterates a PROVIDED in-memory forest (the frozen-DOM captured tree) instead of walking the /nodes-export cache from a root. Reuses the SINGULAR predicates (build_tag_predicate / build_search_predicate) verbatim — predicates are substrate-agnostic (node)->bool, so there is NO predicate duplication. It is a PURE SELECTION SUBSTRATE (forest in -> pruned forest out, feeding the ONE shared composer via _glimpse_dispatch_dom_capture); it grows NO predicates / sort / composer of its own — the moment it did, the pipeline would fork. Dan ACCEPTED this dual walk as legitimate architecture (it mirrors the already-blessed cache_render_spec vs dom_captured_tree source axis), NOT a crack.,
 # ]
 def build_selected_subtree_from_forest(
     forest: "list[dict[str, Any]] | dict[str, Any] | None",
@@ -2656,6 +2662,12 @@ def normalize_global_never_stems(global_never_expand_tags: Iterable[str]) -> set
     return stems
 
 
+# @beacon[
+#   id=auto-beacon@name_has_global_never_tag-m0v7,
+#   role=name_has_global_never_tag,
+#   slice_labels=slices,
+#   kind=ast,
+# ]
 def name_has_global_never_tag(name: Any, stems: "set[str] | frozenset[str]") -> bool:
     """True iff ``name``'s trailing tags include an exact-match global-never stem.
 
@@ -3079,9 +3091,9 @@ def render_tags_outline(tags: "Iterable[str] | None") -> str:
 
 # @beacon[
 #   id=f8policy@phase1-build-subtree-wrapper,
-#   slice_labels=f8-expand,nexus--architecture,
+#   slice_labels=f8-expand,nexus--architecture,slices,
 #   kind=ast,
-#   comment=SLICE-GROUP wrapper over the generic build_selected_subtree_from_cache: it supplies the slice-group admit predicate so the generic primitive does the tree walk. member_all=True -> lambda node: True (the raw-dump: every descendant is a member); otherwise -> the is_slice_member closure (per-prefix membership, deprecated-excluding, NAME-only or NAME+NOTE per match_scope). exclude_completed and boundary_predicate thread straight through to the generic primitive's traversal policies. Callers: the slice-group GLIMPSE, the Apply-slice modal, and (via member_all) the raw-dump root GLIMPSE.
+#   comment=SLICE-GROUP wrapper over the generic build_selected_subtree_from_cache: it supplies the slice-group admit predicate so the generic primitive does the tree walk. member_all=True -> lambda node: True (the raw-dump: every descendant is a member); otherwise -> the is_slice_member closure (per-prefix membership, deprecated-excluding, NAME-only or NAME+NOTE per match_scope). exclude_completed and boundary_predicate thread straight through to the generic primitive's traversal policies. Callers: the slice-group GLIMPSE, the Apply-slice modal, and (via member_all) the raw-dump root GLIMPSE.,
 # ]
 def build_slice_subtree_from_cache(
     cache_by_id: dict[str, dict[str, Any]],
@@ -3205,9 +3217,9 @@ def _flatten(root: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, dict
 
 # @beacon[
 #   id=f8policy@phase0-validate,
-#   slice_labels=f8-expand,nexus--architecture,
+#   slice_labels=f8-expand,nexus--architecture,slices,
 #   kind=ast,
-#   comment=PHASE 0 (DOM path) — UUID-MEMBERSHIP-ONLY validation that the browser's visible subtree is known to the /nodes-export cache: every DOM uuid must EXIST in cache. Deliberately NO parent->child edge (parent_id) comparison and NO node-content (name/note) comparison — exactly the proven docked-modal staleness contract (_modal_staleness), which dropped both as unwinnable/overzealous (parent_id boundary+normalization mismatches at the zoom root / virtual nodes produced constant false 'cache_stale'). Fail-closed only on a genuinely-missing UUID (F8 must not act on a node the server doesn't know); a present UUID is sufficient. The inverse direction (cache nodes not in the DOM) is NOT staleness (the DOM is visible-only).
+#   comment=PHASE 0 (DOM path) — UUID-MEMBERSHIP-ONLY validation that the browser's visible subtree is known to the /nodes-export cache: every DOM uuid must EXIST in cache. Deliberately NO parent->child edge (parent_id) comparison and NO node-content (name/note) comparison — exactly the proven docked-modal staleness contract (_modal_staleness), which dropped both as unwinnable/overzealous (parent_id boundary+normalization mismatches at the zoom root / virtual nodes produced constant false 'cache_stale'). Fail-closed only on a genuinely-missing UUID (F8 must not act on a node the server doesn't know); a present UUID is sufficient. The inverse direction (cache nodes not in the DOM) is NOT staleness (the DOM is visible-only).,
 # ]
 def validate_subtree_against_cache(
     root: dict[str, Any],
@@ -3354,9 +3366,9 @@ def diagnose_subtree_edges(
 
 # @beacon[
 #   id=f8policy@phase2-plan,
-#   slice_labels=f8-expand,nexus--architecture,
+#   slice_labels=f8-expand,nexus--architecture,slices,
 #   kind=ast,
-#   comment=PHASE 2 (the heart) — given a VALID Phase-1 subtree + active slice config, compute the expansion plan {collapse_suppressed, collapse_deprecated, expand}. Annotates each node, applies the "don't collapse a deprecated node through a live in-slice descendant" rescue rule, normalizes each set topmost-only, and resolves cross-set conflicts via the ASYMMETRIC merge: a contraction dominates a nested expansion, but an expansion does NOT dominate a nested contraction -- so a suppress/deprecated pocket can survive inside an --expand region. BOTH Phase 3 (server) and the JS client executeF8ExpansionPlan execute the plan EXPAND FIRST, THEN collapse_suppressed, THEN collapse_deprecated -- expanding first so a nested contraction is not overwritten by a later re-hydration. Also emits the Tier-2 pending_* live-GUI-sync metadata + the deprecated-body-suppression body_suppressed_ids set (surviving --deprecated nodes render header-only). match_scope (default name_and_note) threads the SELECTION-stage scope into the rescue's liveness membership question (compute_live's is_slice_member; post-Sol-audit Finding 2) AND the promotion pass's ACTIVE-self check (node_is_live_self title-harvests under 'name'; its deprecated/suppression axes stay operation-policy NAME+NOTE / NAME-only) -- the --expand/--suppress/--deprecated OPERATION classification stays NAME+NOTE and global-never stays NAME-only, independent of it.
+#   comment=PHASE 2 (the heart) — given a VALID Phase-1 subtree + active slice config, compute the expansion plan {collapse_suppressed, collapse_deprecated, expand}. Annotates each node, applies the "don't collapse a deprecated node through a live in-slice descendant" rescue rule, normalizes each set topmost-only, and resolves cross-set conflicts via the ASYMMETRIC merge: a contraction dominates a nested expansion, but an expansion does NOT dominate a nested contraction -- so a suppress/deprecated pocket can survive inside an --expand region. BOTH Phase 3 (server) and the JS client executeF8ExpansionPlan execute the plan EXPAND FIRST, THEN collapse_suppressed, THEN collapse_deprecated -- expanding first so a nested contraction is not overwritten by a later re-hydration. Also emits the Tier-2 pending_* live-GUI-sync metadata + the deprecated-body-suppression body_suppressed_ids set (surviving --deprecated nodes render header-only). match_scope (default name_and_note) threads the SELECTION-stage scope into the rescue's liveness membership question (compute_live's is_slice_member; post-Sol-audit Finding 2) AND the promotion pass's ACTIVE-self check (node_is_live_self title-harvests under 'name'; its deprecated/suppression axes stay operation-policy NAME+NOTE / NAME-only) -- the --expand/--suppress/--deprecated OPERATION classification stays NAME+NOTE and global-never stays NAME-only, independent of it.,
 # ]
 def build_expansion_plan(
     root: dict[str, Any],
@@ -3953,9 +3965,9 @@ def build_expansion_plan(
 
 # @beacon[
 #   id=f8policy@phase3-apply-plan,
-#   slice_labels=f8-expand,nexus--architecture,
+#   slice_labels=f8-expand,nexus--architecture,slices,
 #   kind=ast,
-#   comment=PHASE 3 (no-DOM path) -- apply a Phase-2 expansion plan to the Phase-1 membership subtree IN MEMORY, emulating the browser's executeF8ExpansionPlan against the live DOM. Mandated order EXPAND FIRST, THEN COLLAPSE: (1) expand, (2) collapse_suppressed, (3) collapse_deprecated -- expanding first so a contraction nested inside an expanded region survives (collapse-first would let the expansion re-hydrate and overwrite the nested collapse). COLLAPSE (both sets, identical effect once a UUID is in hand) = drop every descendant of the target node from the subtree (node stays as a childless leaf), mirroring WF.collapseItem. EXPAND = re-hydrate the target node's FULL descendant subtree from the /nodes-export cache (priority-ordered, INCLUDING non-members -- exactly as opening a bullet in the GUI reveals every child regardless of tags), mirroring the recursive WF.expandItem. LOAD-BEARING BOUNDARY SEAL: boundary_predicate + boundary_root_uuid (default None) make the EXPAND hydration honor the SAME stop-at-child-anchors boundary Phase 1 used -- without it, an --expand ancestor of a child anchor would silently re-inflate from the raw cache the very subtree Phase 1 pruned (Phase 1 stopping is not enough because hydration reads raw cache). A child-anchor node hydrates as a childless leaf; boundary_root_uuid exempts the projection root so expanding AT a boundary still reveals its immediate children. LOAD-BEARING GLOBAL-NEVER SEAL (HYDSUP): global_never_expand_tags (default (); EXACT-match, NAME-only stems, mirroring node_has_suppress_ancestor) makes the EXPAND hydration skip + NOT-descend into any child carrying a global-never (e.g. wfy-suppress) tag -- without it, a globally-suppressed node ABSENT from the Phase-1 minimal tree (so Phase 2 never classified it) was silently re-grafted from the raw cache under an --expand ancestor (the Phase-3 hydration leak, fixed for persisted slices AND Lightning render_tags postfix_policy='slice'). Tested on the CHILD only, so the expand TARGET itself is exempt -- same construction as the completed seal. The result REPLACES the subtree so a slice-group GLIMPSE renders exactly what an F8'd live GLIMPSE of the same slice renders. Returns a NEW subtree (input not mutated).
+#   comment=PHASE 3 (no-DOM path) -- apply a Phase-2 expansion plan to the Phase-1 membership subtree IN MEMORY, emulating the browser's executeF8ExpansionPlan against the live DOM. Mandated order EXPAND FIRST, THEN COLLAPSE: (1) expand, (2) collapse_suppressed, (3) collapse_deprecated -- expanding first so a contraction nested inside an expanded region survives (collapse-first would let the expansion re-hydrate and overwrite the nested collapse). COLLAPSE (both sets, identical effect once a UUID is in hand) = drop every descendant of the target node from the subtree (node stays as a childless leaf), mirroring WF.collapseItem. EXPAND = re-hydrate the target node's FULL descendant subtree from the /nodes-export cache (priority-ordered, INCLUDING non-members -- exactly as opening a bullet in the GUI reveals every child regardless of tags), mirroring the recursive WF.expandItem. LOAD-BEARING BOUNDARY SEAL: boundary_predicate + boundary_root_uuid (default None) make the EXPAND hydration honor the SAME stop-at-child-anchors boundary Phase 1 used -- without it, an --expand ancestor of a child anchor would silently re-inflate from the raw cache the very subtree Phase 1 pruned (Phase 1 stopping is not enough because hydration reads raw cache). A child-anchor node hydrates as a childless leaf; boundary_root_uuid exempts the projection root so expanding AT a boundary still reveals its immediate children. LOAD-BEARING GLOBAL-NEVER SEAL (HYDSUP): global_never_expand_tags (default (); EXACT-match, NAME-only stems, mirroring node_has_suppress_ancestor) makes the EXPAND hydration skip + NOT-descend into any child carrying a global-never (e.g. wfy-suppress) tag -- without it, a globally-suppressed node ABSENT from the Phase-1 minimal tree (so Phase 2 never classified it) was silently re-grafted from the raw cache under an --expand ancestor (the Phase-3 hydration leak, fixed for persisted slices AND Lightning render_tags postfix_policy='slice'). Tested on the CHILD only, so the expand TARGET itself is exempt -- same construction as the completed seal. The result REPLACES the subtree so a slice-group GLIMPSE renders exactly what an F8'd live GLIMPSE of the same slice renders. Returns a NEW subtree (input not mutated).,
 # ]
 def apply_expansion_plan_to_subtree(
     subtree: dict[str, Any],
@@ -4226,9 +4238,9 @@ class SliceProjectionInvariantError(RuntimeError):
 
 # @beacon[
 #   id=f8policy@phase4-prune-zombies,
-#   slice_labels=f8-expand,nexus--md-preview,nexus--architecture,
+#   slice_labels=f8-expand,nexus--md-preview,nexus--architecture,slices,
 #   kind=ast,
-#   comment=PHASE 4 (RENDER-ONLY, cache-projected-slice ONLY) -- remove the collapsed contraction nodes that Phase 3 left behind as CHILDLESS ZOMBIE LEAVES. Phase 3 mirrors WF.collapseItem, which hides a node's descendants but leaves the node ITSELF present as a childless leaf; there is NO expand/contract DOM op that removes the node itself, so the live Workflowy GUI (and the live-DOM GLIMPSE / F8, which must match it) legitimately keeps these leaves. Phase 4 is the DELIBERATE, ISOLATED divergence: on the cache-projected render path ONLY (slice-group GLIMPSE + Apply-slice modal), it drops those leaves from the RENDER TREE so a slice that deprecated hundreds of leaves actually shrinks. Fed the UNIFIED contraction set plan['pending_collapse_ids'] (suppress_final | deprecated_final; topmost-only; root already discarded) -- it does NOT re-derive tags or re-stratify suppress vs deprecated (both are identical collapses). INVARIANT (asserted, fail-loud via SliceProjectionInvariantError): every contraction node PRESENT in the tree is childless; a present-and-has-children contraction node is an upstream logic error. A contraction UUID simply ABSENT from the tree (e.g. nested under another collapse target) is normal and skipped. NEVER runs on the raw root_uuid dump (which has no plan). Returns {subtree, pruned_zombie_count} (new tree; input untouched).
+#   comment=PHASE 4 (RENDER-ONLY, cache-projected-slice ONLY) -- remove the collapsed contraction nodes that Phase 3 left behind as CHILDLESS ZOMBIE LEAVES. Phase 3 mirrors WF.collapseItem, which hides a node's descendants but leaves the node ITSELF present as a childless leaf; there is NO expand/contract DOM op that removes the node itself, so the live Workflowy GUI (and the live-DOM GLIMPSE / F8, which must match it) legitimately keeps these leaves. Phase 4 is the DELIBERATE, ISOLATED divergence: on the cache-projected render path ONLY (slice-group GLIMPSE + Apply-slice modal), it drops those leaves from the RENDER TREE so a slice that deprecated hundreds of leaves actually shrinks. Fed the UNIFIED contraction set plan['pending_collapse_ids'] (suppress_final | deprecated_final; topmost-only; root already discarded) -- it does NOT re-derive tags or re-stratify suppress vs deprecated (both are identical collapses). INVARIANT (asserted, fail-loud via SliceProjectionInvariantError): every contraction node PRESENT in the tree is childless; a present-and-has-children contraction node is an upstream logic error. A contraction UUID simply ABSENT from the tree (e.g. nested under another collapse target) is normal and skipped. NEVER runs on the raw root_uuid dump (which has no plan). Returns {subtree, pruned_zombie_count} (new tree; input untouched).,
 # ]
 def prune_collapsed_leaf_zombies(
     subtree: dict[str, Any],
@@ -4382,9 +4394,9 @@ def prune_collapsed_leaf_zombies(
 
 # @beacon[
 #   id=f8policy@build-stage1-base-tree,
-#   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,core-v1-keep,nexus--architecture,
+#   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,core-v1-keep,nexus--architecture,slices,
 #   kind=ast,
-#   comment=STAGE 1 (the base tree): the SHARED cache-projected slice funnel -- the ONE place the full STAGE-1 base-tree projection Phase 1 (build_slice_subtree_from_cache) -> Phase 2 (build_expansion_plan) -> Phase 3 (apply_expansion_plan_to_subtree) -> Phase 4 (prune_collapsed_leaf_zombies) lives (membership + expand/suppress/deprecated + completed-exclusion + anchor-boundary + global-never hydration seal + zombie prune). STAGE 2 (filter(since)+sort+render) runs LATER, in render_stage2_filter_sort; this function is purely STAGE 1. BOTH cache-projected consumers call it: the slice-group GLIMPSE (_glimpse_slice_group_from_cache) AND the Apply-slice docked modal (_handle_render_slice_modal) -- AND, under postfix_policy='slice', the Lightning Rod render_tags projectors (ap:IMPPTX) -- which previously hand-duplicated the identical three-call sequence and had to be kept in sync by hand -- so Phase 4 (and any future projection change) can NEVER diverge between GLIMPSE-slice and modal-slice by construction. boundary_predicate (Phase-C descend_policy='stop_at_child_anchors', default None) threads the stop-at-child-anchors traversal into BOTH Phase 1 (admit-time boundary) AND Phase 3 (hydration boundary, the load-bearing seal against --expand re-inflating a pruned child anchor) via boundary_root_uuid=root_uuid, so the boundary holds across the whole funnel by construction. global_never_expand_tags threads into Phase 2 classification AND Phase 3 hydration (HYDSUP: a globally-suppressed node outside the Phase-1 minimal tree can no longer be re-grafted from raw cache under an --expand ancestor). Returns (final_subtree, plan, prune_meta); final_subtree is None iff Phase 1 found no such root (caller reports the cache-miss). prune_meta carries pruned_zombie_count for observability/warning rows. Deliberately NOT used by the raw root_uuid dump (member_all=True, no plan, no Phase 2/3/4). Raises SliceProjectionInvariantError up through Phase 4 on a broken upstream invariant so callers fail closed + loud.
+#   comment=STAGE 1 (the base tree): the SHARED cache-projected slice funnel -- the ONE place the full STAGE-1 base-tree projection Phase 1 (build_slice_subtree_from_cache) -> Phase 2 (build_expansion_plan) -> Phase 3 (apply_expansion_plan_to_subtree) -> Phase 4 (prune_collapsed_leaf_zombies) lives (membership + expand/suppress/deprecated + completed-exclusion + anchor-boundary + global-never hydration seal + zombie prune). STAGE 2 (filter(since)+sort+render) runs LATER, in render_stage2_filter_sort; this function is purely STAGE 1. BOTH cache-projected consumers call it: the slice-group GLIMPSE (_glimpse_slice_group_from_cache) AND the Apply-slice docked modal (_handle_render_slice_modal) -- AND, under postfix_policy='slice', the Lightning Rod render_tags projectors (ap:IMPPTX) -- which previously hand-duplicated the identical three-call sequence and had to be kept in sync by hand -- so Phase 4 (and any future projection change) can NEVER diverge between GLIMPSE-slice and modal-slice by construction. boundary_predicate (Phase-C descend_policy='stop_at_child_anchors', default None) threads the stop-at-child-anchors traversal into BOTH Phase 1 (admit-time boundary) AND Phase 3 (hydration boundary, the load-bearing seal against --expand re-inflating a pruned child anchor) via boundary_root_uuid=root_uuid, so the boundary holds across the whole funnel by construction. global_never_expand_tags threads into Phase 2 classification AND Phase 3 hydration (HYDSUP: a globally-suppressed node outside the Phase-1 minimal tree can no longer be re-grafted from raw cache under an --expand ancestor). Returns (final_subtree, plan, prune_meta); final_subtree is None iff Phase 1 found no such root (caller reports the cache-miss). prune_meta carries pruned_zombie_count for observability/warning rows. Deliberately NOT used by the raw root_uuid dump (member_all=True, no plan, no Phase 2/3/4). Raises SliceProjectionInvariantError up through Phase 4 on a broken upstream invariant so callers fail closed + loud.,
 # ]
 def build_stage1_base_tree(
     cache_by_id: dict[str, dict[str, Any]],

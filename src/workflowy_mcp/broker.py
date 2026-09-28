@@ -417,12 +417,24 @@ class Broker:
 
     # ---- endpoint enumeration ------------------------------------------------
 
+    # @beacon[
+    #   id=auto-beacon@Broker.all_endpoints-alh6,
+    #   role=Broker.all_endpoints,
+    #   slice_labels=nexus--broker,
+    #   kind=ast,
+    # ]
     def all_endpoints(self) -> list[BrowserEndpoint]:
         out: list[BrowserEndpoint] = []
         for conn in self.browser_connections.values():
             out.extend(conn.endpoints.values())
         return out
 
+    # @beacon[
+    #   id=auto-beacon@Broker.endpoint_by_id-ktci,
+    #   role=Broker.endpoint_by_id,
+    #   slice_labels=nexus--broker,
+    #   kind=ast,
+    # ]
     def endpoint_by_id(self, endpoint_id: str) -> BrowserEndpoint | None:
         for conn in self.browser_connections.values():
             ep = conn.endpoints.get(endpoint_id)
@@ -430,6 +442,12 @@ class Broker:
                 return ep
         return None
 
+    # @beacon[
+    #   id=auto-beacon@Broker.endpoints_by_alias-fmpi,
+    #   role=Broker.endpoints_by_alias,
+    #   slice_labels=nexus--broker,
+    #   kind=ast,
+    # ]
     def endpoints_by_alias(self, alias: str) -> list[BrowserEndpoint]:
         # Alias matching is CASE-INSENSITIVE and tolerant of surrounding
         # whitespace, so an agent can target a tab by alias without having to
@@ -631,6 +649,12 @@ class Broker:
         self._clear_default_if_stale()
         return len(ghosts)
 
+    # @beacon[
+    #   id=auto-beacon@Broker._clear_default_if_stale-7kfn,
+    #   role=Broker._clear_default_if_stale,
+    #   slice_labels=nexus--broker,
+    #   kind=ast,
+    # ]
     def _clear_default_if_stale(self) -> None:
         """Drop the default designation if its endpoint is no longer live.
 
@@ -650,6 +674,12 @@ class Broker:
 
     # ---- AMENDMENT B (WSLIVE): on-demand re-register broadcast rate-limit ----
 
+    # @beacon[
+    #   id=auto-beacon@Broker.reregister_broadcast_allowed-9mac,
+    #   role=Broker.reregister_broadcast_allowed,
+    #   slice_labels=nexus--broker,
+    #   kind=ast,
+    # ]
     def reregister_broadcast_allowed(self, endpoint_id: str | None) -> bool:
         """Rate-limit gate for the on-demand re-register broadcast (AMENDMENT B).
 
@@ -674,6 +704,12 @@ class Broker:
 
     # ---- browser connection registration ------------------------------------
 
+    # @beacon[
+    #   id=auto-beacon@Broker.register_browser_connection-6rt7,
+    #   role=Broker.register_browser_connection,
+    #   slice_labels=nexus--broker,
+    #   kind=ast,
+    # ]
     def register_browser_connection(
         self, ws: Any, connection_id: str, is_legacy: bool = False
     ) -> BrowserConnection:
@@ -694,6 +730,12 @@ class Broker:
         self._conn_by_ws[id(ws)] = conn
         return conn
 
+    # @beacon[
+    #   id=auto-beacon@Broker.register_endpoint-jg5w,
+    #   role=Broker.register_endpoint,
+    #   slice_labels=nexus--broker,
+    #   kind=ast,
+    # ]
     def register_endpoint(
         self,
         ws: Any,
@@ -741,6 +783,12 @@ class Broker:
                 ep.tab_marker = tab_marker
         return ep, collision
 
+    # @beacon[
+    #   id=auto-beacon@Broker.unregister_endpoint-piwx,
+    #   role=Broker.unregister_endpoint,
+    #   slice_labels=nexus--broker,
+    #   kind=ast,
+    # ]
     def unregister_endpoint(self, ws: Any, endpoint_id: str) -> None:
         conn = self._conn_by_ws.get(id(ws))
         if conn is not None:
@@ -748,6 +796,12 @@ class Broker:
 
     # ---- MCP registration ----------------------------------------------------
 
+    # @beacon[
+    #   id=auto-beacon@Broker.register_mcp-kbm5,
+    #   role=Broker.register_mcp,
+    #   slice_labels=nexus--broker,
+    #   kind=ast,
+    # ]
     def register_mcp(self, ws: Any, client_id: str) -> str:
         effective = client_id
         suffix = 1
@@ -794,6 +848,12 @@ class Broker:
 
     # ---- teardown ------------------------------------------------------------
 
+    # @beacon[
+    #   id=auto-beacon@Broker.unregister-y4fh,
+    #   role=Broker.unregister,
+    #   slice_labels=nexus--broker,
+    #   kind=ast,
+    # ]
     def unregister(self, ws: Any) -> None:
         # Browser connection (drops all its endpoints).
         conn = self._conn_by_ws.pop(id(ws), None)
@@ -842,11 +902,23 @@ class Broker:
 
     # ---- request tracking ----------------------------------------------------
 
+    # @beacon[
+    #   id=auto-beacon@Broker.track_request-7tti,
+    #   role=Broker.track_request,
+    #   slice_labels=nexus--broker,
+    #   kind=ast,
+    # ]
     def track_request(self, request_id: str, origin_ws: Any) -> None:
         self.pending[request_id] = origin_ws
         self._pending_deadline[request_id] = time.monotonic() + _PENDING_TTL_SECONDS
         self._origin_requests.setdefault(id(origin_ws), set()).add(request_id)
 
+    # @beacon[
+    #   id=auto-beacon@Broker.resolve_request-w9kn,
+    #   role=Broker.resolve_request,
+    #   slice_labels=nexus--broker,
+    #   kind=ast,
+    # ]
     def resolve_request(self, request_id: str) -> Any | None:
         origin = self.pending.pop(request_id, None)
         self._pending_deadline.pop(request_id, None)
@@ -854,6 +926,12 @@ class Broker:
             self._origin_requests.get(id(origin), set()).discard(request_id)
         return origin
 
+    # @beacon[
+    #   id=auto-beacon@Broker.sweep_pending-sjb9,
+    #   role=Broker.sweep_pending,
+    #   slice_labels=nexus--broker,
+    #   kind=ast,
+    # ]
     def sweep_pending(self) -> None:
         """Opportunistic cleanup: drop tracked requests past their TTL.
 
@@ -1009,6 +1087,12 @@ class Broker:
             "available_endpoints": [e.describe() for e in endpoints],
         }
 
+    # @beacon[
+    #   id=auto-beacon@Broker.resolve_target_endpoint-rqth,
+    #   role=Broker.resolve_target_endpoint,
+    #   slice_labels=nexus--broker,
+    #   kind=ast,
+    # ]
     def resolve_target_endpoint(
         self,
         target_endpoint_id: str | None,

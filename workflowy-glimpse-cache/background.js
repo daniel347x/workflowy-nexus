@@ -675,7 +675,7 @@ const pendingSavedTabsCollections = new Map(); // request_id -> { state, finish 
 // @beacon[
 //   id=saved-tabs@collect-orchestrator,
 //   role=collectSavedTabsSpecs(sendResponse): survey every Workflowy tab for its stored modal render spec,
-//   slice_labels=nexus--glimpse-extension,nexus--broker,
+//   slice_labels=nexus--glimpse-extension,nexus--broker,saved-tabs,
 //   kind=ast,
 //   comment=Saved-Tabs EXPORT orchestrator (SW half): chrome.tabs.query the workflowy.com tabs (url/title LIVE from chrome.tabs — the broker roster's urls are register-time and go stale), send each tab a saved_tabs_spec_request over the existing sw-to-page relay, collect the page-world saved_tabs_spec_response replies (endpoint_id/alias/stored render_spec blob VERBATIM) into rows keyed per tab, and answer the originating widget when every tab responded or the collection window elapsed; read-only survey — never purges broker routing state, never touches the server wire,
 // ]
@@ -823,6 +823,12 @@ const pendingTabReadiness = new Map();
 // never navigates to it). A
 // degenerate hand-authored entry with none of the three is still NAMEABLE in
 // the summary (A9 — failures are always loud). Thin helper; no beacon.
+// @beacon[
+//   id=auto-beacon@savedTabsDriveEntryName-uf8o,
+//   role=savedTabsDriveEntryName,
+//   slice_labels=saved-tabs,
+//   kind=ast,
+// ]
 function savedTabsDriveEntryName(entry, index) {
   const e = (entry && typeof entry === 'object') ? entry : {};
   const alias = (typeof e.alias === 'string') ? e.alias.trim() : '';
@@ -839,6 +845,12 @@ function savedTabsDriveEntryName(entry, index) {
 // at each entry boundary, cleared when the drive ends. Awaited so marker
 // writes cannot invert order; a failed write is logged loudly and NEVER
 // fails the drive (the marker is abort-reporting hygiene, not correctness).
+// @beacon[
+//   id=auto-beacon@savedTabsDriveMarkerWrite-4guk,
+//   role=savedTabsDriveMarkerWrite,
+//   slice_labels=saved-tabs,
+//   kind=ast,
+// ]
 async function savedTabsDriveMarkerWrite(drive, nextIndex) {
   try {
     await chrome.storage.session.set({
@@ -858,6 +870,12 @@ async function savedTabsDriveMarkerWrite(drive, nextIndex) {
 // drive is stopped (user Cancel, supersede, origin death). runSavedTabsDrive
 // races every wait against it, so a stop interrupts the wait at once.
 // Idempotent: created on first use, reused thereafter.
+// @beacon[
+//   id=auto-beacon@savedTabsDriveCancelSignal-aese,
+//   role=savedTabsDriveCancelSignal,
+//   slice_labels=saved-tabs,
+//   kind=ast,
+// ]
 function savedTabsDriveCancelSignal(drive) {
   if (!drive.cancel_signal) {
     let fire = null;
@@ -872,6 +890,12 @@ function savedTabsDriveCancelSignal(drive) {
 // so the in-flight wait (delay / readiness / apply response) rejects
 // immediately. The ONE writer of the drive's cancelled flag. Never closes a
 // tab.
+// @beacon[
+//   id=auto-beacon@stopSavedTabsDrive-99lp,
+//   role=stopSavedTabsDrive,
+//   slice_labels=saved-tabs,
+//   kind=ast,
+// ]
 function stopSavedTabsDrive(drive, reason) {
   if (!drive) return;
   if (!drive.cancel_requested) {
@@ -885,6 +909,12 @@ function stopSavedTabsDrive(drive, reason) {
 // a stepper click mid-drive takes effect at the next tab. Default + clamp live
 // ONLY in hotkeys-shared.js (DEFAULT_EXTENSION_SETTINGS / mergeExtensionSettings);
 // a non-finite value (possible only if the merge is unavailable) means no delay.
+// @beacon[
+//   id=auto-beacon@savedTabsDriveDelayMs-iori,
+//   role=savedTabsDriveDelayMs,
+//   slice_labels=saved-tabs,
+//   kind=ast,
+// ]
 async function savedTabsDriveDelayMs() {
   let settings = null;
   try { settings = await loadExtensionSettings(); } catch (e) { settings = null; }
@@ -899,6 +929,12 @@ async function savedTabsDriveDelayMs() {
 // created tab dies first, or by the ready cap as liveness hygiene. The
 // arm-time map check is a one-shot race guard (a frame observed between the
 // create resolving and this arm), NOT a poll: the hook remains the mechanism.
+// @beacon[
+//   id=auto-beacon@armSavedTabsDriveTabReadiness-yhmh,
+//   role=armSavedTabsDriveTabReadiness,
+//   slice_labels=saved-tabs,
+//   kind=ast,
+// ]
 function armSavedTabsDriveTabReadiness(tabId) {
   return new Promise((resolve, reject) => {
     const waiter = {
@@ -941,6 +977,12 @@ function armSavedTabsDriveTabReadiness(tabId) {
 // drive singleton (one drive, one in-flight entry ⇒ at most one waiter);
 // settled by the saved_tabs_drive_apply_response branch through
 // handleSavedTabsDriveApplyResponse, or rejected by the apply cap.
+// @beacon[
+//   id=auto-beacon@armSavedTabsDriveApplyResponse-g3c3,
+//   role=armSavedTabsDriveApplyResponse,
+//   slice_labels=saved-tabs,
+//   kind=ast,
+// ]
 function armSavedTabsDriveApplyResponse(drive, entryIndex) {
   return new Promise((resolve, reject) => {
     const waiter = {
@@ -976,6 +1018,12 @@ function armSavedTabsDriveApplyResponse(drive, entryIndex) {
 // means the origin tab is gone (D8): behave as if cancelled — the in-flight
 // entry completes, the rest are skipped, the summary goes to the SW console.
 // Later emits short-circuit (there is nothing left to paint to).
+// @beacon[
+//   id=auto-beacon@emitSavedTabsDriveProgress-cmxa,
+//   role=emitSavedTabsDriveProgress,
+//   slice_labels=saved-tabs,
+//   kind=ast,
+// ]
 async function emitSavedTabsDriveProgress(drive, frame) {
   if (drive.origin_dead) return false;
   const payload = Object.assign({
@@ -1001,6 +1049,12 @@ async function emitSavedTabsDriveProgress(drive, frame) {
 // The request branch's handler: acceptance ack ONLY, answered IMMEDIATELY
 // (§6) — the mutex (G10) and the entries validation are synchronous; every
 // outcome of the drive itself rides saved_tabs_drive_progress frames.
+// @beacon[
+//   id=auto-beacon@handleSavedTabsDriveRequest-r36a,
+//   role=handleSavedTabsDriveRequest,
+//   slice_labels=saved-tabs,
+//   kind=ast,
+// ]
 function handleSavedTabsDriveRequest(message, sender, sendResponse) {
   const p = (message && message.payload && typeof message.payload === 'object') ? message.payload : {};
   const entries = Array.isArray(p.entries) ? p.entries : [];
@@ -1066,7 +1120,7 @@ function handleSavedTabsDriveRequest(message, sender, sendResponse) {
 // @beacon[
 //   id=saved-tabs@drive-orchestrator,
 //   role=runSavedTabsDrive(drive): the sequential per-entry create → await-ready → deliver → settle state machine,
-//   slice_labels=nexus--glimpse-extension,nexus--broker,
+//   slice_labels=nexus--glimpse-extension,nexus--broker,saved-tabs,
 //   kind=ast,
 //   comment=Saved-Tabs Tier-2 DRIVE orchestrator (SW half, spec [ap:7S217K] §6/§8; U01 per contract [ap:08ZEAO]): strictly sequential (A5/G6) — per entry: STEP 0 the configurable inter-tab delay (saved_tabs_drive_delay_seconds re-read per gap via loadExtensionSettings — a mid-drive change takes effect at the next tab; interruptible; never before this drive's first create), the cancel check (a stopped drive reports this and every remaining entry skipped-cancelled, then the summary), STEP 3 create at PLAIN https://workflowy.com/ (SAVED_TABS_DRIVE_TAB_URL — the entry's saved page url is IGNORED since U02 [ap:DLGU66]; no url admission, no entry ever fails over its url) — REUSING the previous drive's window when it still exists (savedTabsDriveLastWindowId via chrome.windows.get; otherwise ONE new window: first entry chrome.windows.create unfocused, later entries chrome.tabs.create in that window, active:false — G1/D5 rev-2 as amended; a failed create unbinds and the next entry re-resolves), STEP 4 await THAT tab's endpoint_register observation via pendingTabReadiness RACED against the drive's cancel signal (the ONE hook in the frame-inspection branch — never a timer/poll, G2/D2; the caps are liveness hygiene; a stop tears the waiter down and reports the entry failed with a cancelled reason — its tab stays open), deliver alias+spec in ONE saved_tabs_drive_apply frame via sendToTab (spec by object identity — A1/G4), STEP 6 await the correlated saved_tabs_drive_apply_response raced against the cancel signal the same way; a failing entry never aborts the rest (D7 — every failure named with phase+reason); progress frames per transition to the ORIGIN tab (D4; origin death now STOPS the drive at once via stopSavedTabsDrive — cancellation semantics, D8 amended); a delaying progress frame announces each inter-tab gap; terminal summary (G7/G8), then singleton + eviction marker cleared; entered via the saved_tabs_drive_request branch (handleSavedTabsDriveRequest — acceptance ack; a concurrent request SUPERSEDES the running drive instead of being refused); extension-INTERNAL kinds only — never the broker wire (A2),
 // ]
@@ -1317,6 +1371,12 @@ async function runSavedTabsDrive(drive) {
 // must match the active drive — a stale dialog can never cancel a newer
 // drive; a cancel naming no running drive is answered with an aborted frame
 // so a stale console can never stay frozen.
+// @beacon[
+//   id=auto-beacon@handleSavedTabsDriveCancel-xv1d,
+//   role=handleSavedTabsDriveCancel,
+//   slice_labels=saved-tabs,
+//   kind=ast,
+// ]
 function handleSavedTabsDriveCancel(message, sender) {
   const p = (message && message.payload && typeof message.payload === 'object') ? message.payload : {};
   const drive = activeSavedTabsDrive;
@@ -1355,6 +1415,12 @@ function handleSavedTabsDriveCancel(message, sender) {
 // in-flight entry by drive_id + entry_index — the correlated-waiter idiom. A
 // late / duplicate / foreign response is ignored loudly (its entry already
 // settled or timed out; there is nothing to answer).
+// @beacon[
+//   id=auto-beacon@handleSavedTabsDriveApplyResponse-evzn,
+//   role=handleSavedTabsDriveApplyResponse,
+//   slice_labels=saved-tabs,
+//   kind=ast,
+// ]
 function handleSavedTabsDriveApplyResponse(message) {
   const p = (message && message.payload && typeof message.payload === 'object') ? message.payload : {};
   const drive = activeSavedTabsDrive;
@@ -1379,6 +1445,12 @@ function handleSavedTabsDriveApplyResponse(message) {
 // death; a wrong resume would duplicate a tab against the 1:1 invariant A3 —
 // a loud stop is the sanctioned behavior). Tabs already opened are
 // unaffected; the remainder is re-runnable by hand.
+// @beacon[
+//   id=auto-beacon@checkSavedTabsDriveEvictionMarker-97la,
+//   role=checkSavedTabsDriveEvictionMarker,
+//   slice_labels=saved-tabs,
+//   kind=ast,
+// ]
 async function checkSavedTabsDriveEvictionMarker() {
   let marker = null;
   try {

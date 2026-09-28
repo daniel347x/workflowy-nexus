@@ -312,6 +312,12 @@ def _assert_lineage_identity_compatible(current: CacheView, offered: CacheView) 
 # future cleanup would peel the stateless render/preview helpers into a
 # free-function module. This file is the BASE of that chain.
 # ---------------------------------------------------------------------------
+# @beacon[
+#   id=auto-beacon@WorkFlowyClientCore-c455,
+#   role=WorkFlowyClientCore,
+#   slice_labels=node-ops,
+#   kind=ast,
+# ]
 class WorkFlowyClientCore:
     """Core WorkFlowy API client – CRUD operations, cache, and validation.
 
@@ -1221,6 +1227,12 @@ class WorkFlowyClientCore:
         return (True, None)
 
     @staticmethod
+    # @beacon[
+    #   id=auto-beacon@WorkFlowyClientCore._validate_note-5msj,
+    #   role=WorkFlowyClientCore._validate_note,
+    #   slice_labels=node-ops,
+    #   kind=ast,
+    # ]
     def _validate_note(
         note: str | None,
         skip_newline_check: bool = False,
@@ -1242,7 +1254,7 @@ class WorkFlowyClientCore:
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientCore.encode_for_workflowy_api-x7tw,
     #   role=WorkFlowyClientCore.encode_for_workflowy_api,
-    #   slice_labels=carto-fwd,
+    #   slice_labels=carto-fwd,node-ops,
     #   kind=ast,
     # ]
     def encode_for_workflowy_api(
@@ -2512,7 +2524,7 @@ class WorkFlowyClientCore:
     # @beacon[
     #   id=core-crud@create_node,
     #   role=WorkFlowyClientCore.create_node,
-    #   slice_labels=nexus-core-v1,ra-workflowy-cache,mci-lease-seams,
+    #   slice_labels=nexus-core-v1,ra-workflowy-cache,mci-lease-seams,node-ops,
     #   kind=ast,
     # ]
     async def create_node(
@@ -2794,7 +2806,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
     # @beacon[
     #   id=core-crud@update_node,
     #   role=WorkFlowyClientCore.update_node,
-    #   slice_labels=nexus-core-v1,ra-workflowy-cache,
+    #   slice_labels=nexus-core-v1,ra-workflowy-cache,node-ops,
     #   kind=ast,
     # ]
     async def update_node(self, node_id: str, request: NodeUpdateRequest, max_retries: int = 10) -> WorkFlowyNode:
@@ -3437,6 +3449,12 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 "no_op": False,
             }
 
+    # @beacon[
+    #   id=auto-beacon@WorkFlowyClientCore.get_node-9ovh,
+    #   role=WorkFlowyClientCore.get_node,
+    #   slice_labels=node-ops,
+    #   kind=ast,
+    # ]
     async def get_node(self, node_id: str, max_retries: int = 10) -> WorkFlowyNode:
         """Retrieve a specific node by ID with exponential backoff retry.
 
@@ -3513,7 +3531,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
     # @beacon[
     #   id=core-crud@list_nodes,
     #   role=WorkFlowyClientCore.list_nodes,
-    #   slice_labels=nexus-core-v1,
+    #   slice_labels=nexus-core-v1,node-ops,
     #   kind=ast,
     # ]
     async def list_nodes(self, request: NodeListRequest, max_retries: int = 10) -> tuple[list[WorkFlowyNode], int]:
@@ -3604,7 +3622,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
     # @beacon[
     #   id=core-crud@delete_node,
     #   role=WorkFlowyClientCore.delete_node,
-    #   slice_labels=nexus-core-v1,ra-workflowy-cache,
+    #   slice_labels=nexus-core-v1,ra-workflowy-cache,node-ops,
     #   kind=ast,
     # ]
     async def delete_node(self, node_id: str, max_retries: int = 10) -> bool:
@@ -3736,6 +3754,12 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
         raise NetworkError("delete_node failed after maximum retries")
 
+    # @beacon[
+    #   id=auto-beacon@WorkFlowyClientCore.complete_node-xe19,
+    #   role=WorkFlowyClientCore.complete_node,
+    #   slice_labels=node-ops,
+    #   kind=ast,
+    # ]
     async def complete_node(self, node_id: str, max_retries: int = 10) -> WorkFlowyNode:
         """Mark a node as completed with exponential backoff retry.
 
@@ -3825,6 +3849,12 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
         raise NetworkError("complete_node failed after maximum retries")
 
+    # @beacon[
+    #   id=auto-beacon@WorkFlowyClientCore.uncomplete_node-z1ah,
+    #   role=WorkFlowyClientCore.uncomplete_node,
+    #   slice_labels=node-ops,
+    #   kind=ast,
+    # ]
     async def uncomplete_node(self, node_id: str, max_retries: int = 10) -> WorkFlowyNode:
         """Mark a node as not completed with exponential backoff retry.
 
@@ -3914,6 +3944,12 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
         raise NetworkError("uncomplete_node failed after maximum retries")
 
+    # @beacon[
+    #   id=auto-beacon@WorkFlowyClientCore.move_node-a4k4,
+    #   role=WorkFlowyClientCore.move_node,
+    #   slice_labels=node-ops,
+    #   kind=ast,
+    # ]
     async def move_node(
         self,
         node_id: str,

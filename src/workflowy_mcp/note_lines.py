@@ -16,15 +16,21 @@ from .mcp_api_registry import OperationValidationError
 
 # @beacon[
 #   id=note-lines@split,
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,node-ops,
 #   kind=ast,
-#   comment=ONE semantic note line authority for windowed reads and grep (and future range extraction). Normalize CRLF/CR to LF then splitlines; empty text has zero lines and a final terminator creates no phantom line. No decoding or I/O here; callers acquire semantic text through the existing live decoder or pinned canonical cache.
+#   comment=ONE semantic note line authority for windowed reads and grep (and future range extraction). Normalize CRLF/CR to LF then splitlines; empty text has zero lines and a final terminator creates no phantom line. No decoding or I/O here; callers acquire semantic text through the existing live decoder or pinned canonical cache.,
 # ]
 def split_note_lines(note: str) -> list[str]:
     """Return the canonical logical lines; never strip content within a line."""
     return note.replace("\r\n", "\n").replace("\r", "\n").splitlines()
 
 
+# @beacon[
+#   id=auto-beacon@validate_line_integer-h7zb,
+#   role=validate_line_integer,
+#   slice_labels=node-ops,
+#   kind=ast,
+# ]
 def validate_line_integer(value: int, name: str, minimum: int, maximum: int | None = None) -> None:
     """Bounds are checked here: the family schema validator checks types only."""
     if isinstance(value, bool) or not isinstance(value, int):
@@ -34,6 +40,12 @@ def validate_line_integer(value: int, name: str, minimum: int, maximum: int | No
         raise OperationValidationError("invalid_parameter_value", f"{name} must be {bounds}")
 
 
+# @beacon[
+#   id=auto-beacon@format_note_lines-ti4y,
+#   role=format_note_lines,
+#   slice_labels=node-ops,
+#   kind=ast,
+# ]
 def format_note_lines(
     lines: Sequence[str], *, start_line: int = 1, matched_lines: set[int] | None = None,
     width: int | None = None,
@@ -54,6 +66,12 @@ def format_note_lines(
     return "\n".join(rows)
 
 
+# @beacon[
+#   id=auto-beacon@compile_note_query-9mrw,
+#   role=compile_note_query,
+#   slice_labels=node-ops,
+#   kind=ast,
+# ]
 def compile_note_query(query: str, *, is_regex: bool, case_sensitive: bool) -> Callable[[str], bool]:
     """Literal or Python regex, applied independently to EACH logical line.
 
@@ -72,6 +90,12 @@ def compile_note_query(query: str, *, is_regex: bool, case_sensitive: bool) -> C
     return lambda line: pattern.search(line) is not None
 
 
+# @beacon[
+#   id=auto-beacon@compile_note_name_filter-9po8,
+#   role=compile_note_name_filter,
+#   slice_labels=node-ops,
+#   kind=ast,
+# ]
 def compile_note_name_filter(name_filter: str | None) -> Callable[[str], bool]:
     """Case-insensitive substring, or whole-title glob with only * and ?.
 
@@ -92,9 +116,9 @@ def compile_note_name_filter(name_filter: str | None) -> Callable[[str], bool]:
 
 # @beacon[
 #   id=note-lines@grep,
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,node-ops,
 #   kind=ast,
-#   comment=Pure paged grep report over semantic (uuid, title, note) documents. Global matched-line offset and per-page cap with one-hit lookahead for has_more/next_offset; context windows merge within each page. Stateless, uses the shared split/number formatter, no tree composer and no I/O.
+#   comment=Pure paged grep report over semantic (uuid, title, note) documents. Global matched-line offset and per-page cap with one-hit lookahead for has_more/next_offset; context windows merge within each page. Stateless, uses the shared split/number formatter, no tree composer and no I/O.,
 # ]
 def search_note_documents(
     documents: Iterable[tuple[str, str, str]], matches: Callable[[str], bool], *,

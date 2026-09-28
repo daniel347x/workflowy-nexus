@@ -526,7 +526,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.extractItemIdFromDomNode-c4c2,
   //   role=__lambdao_1.extractItemIdFromDomNode,
-  //   slice_labels=nexus--glimpse-extension,
+  //   slice_labels=nexus--glimpse-extension,live-dom,
   //   kind=ast,
   // ]
   function extractItemIdFromDomNode(node) {
@@ -552,7 +552,7 @@
   // @beacon[
   //   id=auto-beacon@getExpandTagPrefixes,
   //   role=function getExpandTagPrefixes(),
-  //   slice_labels=nexus--glimpse-extension,f8-expand,
+  //   slice_labels=nexus--glimpse-extension,f8-expand,slices,live-dom,
   //   kind=ast,
   // ]
   function getExpandTagPrefixes() {
@@ -597,7 +597,7 @@
   // @beacon[
   //   id=auto-beacon@tagTokenMatchesExpandPrefix,
   //   role=function tagTokenMatchesExpandPrefix(token),
-  //   slice_labels=nexus--glimpse-extension,f8-expand,
+  //   slice_labels=nexus--glimpse-extension,f8-expand,slices,live-dom,
   //   kind=ast,
   //   comment=Test whether one tag token begins with any configured F8 expand prefix (strips a leading '#' before comparing),
   // ]
@@ -626,7 +626,7 @@
   // @beacon[
   //   id=auto-beacon@nameHasNexusExpandTag,
   //   role=function nameHasNexusExpandTag(nameText),
-  //   slice_labels=nexus--glimpse-extension,f8-expand,
+  //   slice_labels=nexus--glimpse-extension,f8-expand,live-dom,
   //   kind=ast,
   //   comment=Plain-text-name check for F8 expansion: true when any whitespace-split tag token matches a configured expand prefix,
   // ]
@@ -642,7 +642,7 @@
 // @beacon[
 //   id=extract-node-name@22225,
 //   role=function rowHasNexusExpandTag(row),
-//   slice_labels=nexus--glimpse-extension,f8-expand,
+//   slice_labels=nexus--glimpse-extension,f8-expand,live-dom,
 //   kind=ast,
 //   comment=foo,
 // ]
@@ -678,7 +678,7 @@
   // @beacon[
   //   id=auto-beacon@findVisibleNexusExpandNodes-rlf8,
   //   role=function findVisibleNexusExpandNodes(),
-  //   slice_labels=nexus--glimpse-extension,f8-expand,
+  //   slice_labels=nexus--glimpse-extension,f8-expand,live-dom,
   //   kind=ast,
   // ]
   function findVisibleNexusExpandNodes() {
@@ -703,7 +703,7 @@
 // @beacon[
 //   id=auto-beacon@pruneNestedNexusRoots,
 //   role=function pruneNestedNexusRoots(nodes),
-//   slice_labels=nexus--glimpse-extension,f8-expand,
+//   slice_labels=nexus--glimpse-extension,f8-expand,live-dom,
 //   kind=ast,
 // ]
   function pruneNestedNexusRoots(nodes) {
@@ -750,7 +750,7 @@
 // @beacon[
 //   id=auto-beacon@expandAllVisibleNexusRoots,
 //   role=function expandAllVisibleNexusRoots(options),
-//   slice_labels=nexus--glimpse-extension,f8-expand,
+//   slice_labels=nexus--glimpse-extension,f8-expand,live-dom,
 //   kind=ast,
 // ]
   function expandAllVisibleNexusRoots(options) {
@@ -771,6 +771,12 @@
   }
 
   // Expand an entire subtree (top-down) under a given UUID
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.expandSubtreeSafeById-csne,
+  //   role=__lambdao_1.expandSubtreeSafeById,
+  //   slice_labels=live-dom,
+  //   kind=ast,
+  // ]
   function expandSubtreeSafeById(id, {
     maxDepth = 6,
     maxNodes = 2000,
@@ -1261,7 +1267,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.isSearchActive-4s0g,
   //   role=__lambdao_1.isSearchActive,
-  //   slice_labels=nexus--glimpse-extension,
+  //   slice_labels=nexus--glimpse-extension,live-dom,
   //   kind=ast,
   // ]
   function isSearchActive() {
@@ -1297,7 +1303,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.findScrollableAncestor-k9ph,
   //   role=__lambdao_1.findScrollableAncestor,
-  //   slice_labels=nexus--glimpse-extension,
+  //   slice_labels=nexus--glimpse-extension,live-dom,
   //   kind=ast,
   // ]
   function findScrollableAncestor(el) {
@@ -1323,7 +1329,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.getScrollMetrics-xciz,
   //   role=__lambdao_1.getScrollMetrics,
-  //   slice_labels=nexus--glimpse-extension,
+  //   slice_labels=nexus--glimpse-extension,live-dom,
   //   kind=ast,
   // ]
   function getScrollMetrics(scroller) {
@@ -1352,7 +1358,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.detectScrollBottomRequirement-dijg,
   //   role=__lambdao_1.detectScrollBottomRequirement,
-  //   slice_labels=nexus--glimpse-extension,
+  //   slice_labels=nexus--glimpse-extension,live-dom,
   //   kind=ast,
   // ]
   function detectScrollBottomRequirement(rootElement) {
@@ -1380,7 +1386,7 @@
 // @beacon[
 //   id=extract-dom-tree@glimpse-ext,
 //   role=ƒ function extractDOMTree(nodeId),
-//   slice_labels=f9-f12-handlers,nexus--glimpse-extension,
+//   slice_labels=f9-f12-handlers,nexus--glimpse-extension,live-dom,
 //   kind=ast,
 //   comment=Main DOM extraction - converts visible Workflowy tree to JSON for MCP server,
 // ]
@@ -1525,7 +1531,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.extractNodeName-t1fa,
   //   role=function extractNodeName(element),
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,live-dom,
   //   kind=ast,
   // ]
   function extractNodeName(element) {
@@ -1576,7 +1582,7 @@
 // @beacon[
 //   id=extract-node-note@glimpse-ext,
 //   role=function extractNodeNote(element),
-//   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+//   slice_labels=nexus--glimpse-extension,nexus--md-preview,live-dom,
 //   kind=ast,
 //   comment=Extract node note text from Workflowy DOM element,
 // ]
@@ -1604,7 +1610,7 @@
 // @beacon[
 //   id=auto-beacon@extractNodeNameHtml,
 //   role=function extractNodeNameHtml(element),
-//   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+//   slice_labels=nexus--glimpse-extension,nexus--md-preview,live-dom,
 //   kind=ast,
 // ]
   function extractNodeNameHtml(element) {
@@ -1623,7 +1629,7 @@
   // @beacon[
   //   id=auto-beacon@extractNodeNoteHtml,
   //   role=function extractNodeNoteHtml(element),
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,live-dom,
   //   kind=ast,
   // ]
   function extractNodeNoteHtml(element) {
@@ -1647,7 +1653,7 @@
   // @beacon[
   //   id=auto-beacon@extractSearchResults-v534,
   //   role=ƒ function extractSearchResults(rootElement, useHtml = false),
-  //   slice_labels=nexus--glimpse-extension,
+  //   slice_labels=nexus--glimpse-extension,live-dom,
   //   kind=ast,
   // ]
   function extractSearchResults(rootElement, useHtml = false) {
@@ -1718,7 +1724,7 @@
 // @beacon[
 //   id=auto-beacon@extractChildren,
 //   role=ƒ function extractChildren(parentElement, useHtml = false),
-//   slice_labels=nexus--glimpse-extension,
+//   slice_labels=nexus--glimpse-extension,live-dom,
 //   kind=ast,
 // ]
   function extractChildren(parentElement, useHtml = false) {
@@ -1964,6 +1970,12 @@
     return id;
   }
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.getEndpointAlias-ikru,
+  //   role=__lambdao_1.getEndpointAlias,
+  //   slice_labels=nexus--broker,
+  //   kind=ast,
+  // ]
   function getEndpointAlias() {
     try { return sessionStorage.getItem(ENDPOINT_ALIAS_KEY) || null; } catch (e) { return null; }
   }
@@ -1971,7 +1983,7 @@
   // @beacon[
   //   id=broker-ext@set-endpoint-alias,
   //   role=function setEndpointAlias(alias),
-  //   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,nexus--explorer,saved-tabs,
   //   kind=ast,
   // ]
   function setEndpointAlias(alias) {
@@ -2002,6 +2014,12 @@
   // Show the tab's CURRENT alias in the box — called by setEndpointAlias on
   // every change, at widget build and when the alias row opens. Never
   // overwrites a box the user is typing in (focused); clears the edited flag.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.syncEndpointAliasBox-nemy,
+  //   role=__lambdao_1.syncEndpointAliasBox,
+  //   slice_labels=saved-tabs,nexus--broker,
+  //   kind=ast,
+  // ]
   function syncEndpointAliasBox() {
     const el = endpointAliasInputEl;
     if (!el) return;
@@ -2017,6 +2035,12 @@
   // ONLY when the user actually typed in the box, so closing the widget can
   // never write back an alias it did not change. Always a no-op when the
   // trimmed value equals the stored alias. Returns true iff it wrote.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.commitEndpointAliasBox-2ypy,
+  //   role=__lambdao_1.commitEndpointAliasBox,
+  //   slice_labels=saved-tabs,nexus--broker,
+  //   kind=ast,
+  // ]
   function commitEndpointAliasBox(inputEl, explicit) {
     if (!inputEl) return false;
     if (!explicit && !endpointAliasBoxEdited) return false;
@@ -2429,9 +2453,9 @@
 
   // @beacon[
   //   id=glimpse-ext@page-connect-websocket,
-  //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--broker,f8-expand,
+  //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--broker,f8-expand,live-dom,
   //   kind=ast,
-  //   comment=THE PAGE-WORLD (main-world content script) connectWebSocket -- distinct from the SW-side background.js connectWebSocket (nexus--broker). It constructs the BridgeSocket polyfill (page proxy to the SW's real socket), wires ws.onopen (endpoint register + ping + CARTO poll), the giant ws.onmessage Direction-A dispatch (extract_dom / get_extension_settings / get_slice_group_config / render_slice_modal_result / render_slice_row_result / the apply_slice_in_dock push receiver IIFE / etc.), ws.onerror, and ws.onclose (reconnect loop). ⭐ G3 EDIT SITE for the async dock-render-task refactor: ws.onclose here is where pending pendingSliceModalRenders promises must be REJECTED (liveness cleanup) so a socket drop mid-render routes through the ONE G2 error sink instead of hanging until a wall-clock timeout. Beaconed to DISAMBIGUATE from the SW-side twin (an agent told 'edit connectWebSocket's onclose for G3' must land HERE, in the page world, NOT background.js).
+  //   comment=THE PAGE-WORLD (main-world content script) connectWebSocket -- distinct from the SW-side background.js connectWebSocket (nexus--broker). It constructs the BridgeSocket polyfill (page proxy to the SW's real socket), wires ws.onopen (endpoint register + ping + CARTO poll), the giant ws.onmessage Direction-A dispatch (extract_dom / get_extension_settings / get_slice_group_config / render_slice_modal_result / render_slice_row_result / the apply_slice_in_dock push receiver IIFE / etc.), ws.onerror, and ws.onclose (reconnect loop). ⭐ G3 EDIT SITE for the async dock-render-task refactor: ws.onclose here is where pending pendingSliceModalRenders promises must be REJECTED (liveness cleanup) so a socket drop mid-render routes through the ONE G2 error sink instead of hanging until a wall-clock timeout. Beaconed to DISAMBIGUATE from the SW-side twin (an agent told 'edit connectWebSocket's onclose for G3' must land HERE, in the page world, NOT background.js).,
   // ]
   function connectWebSocket() {
     if (isConnecting || (ws && ws.readyState === WebSocket.OPEN)) {
@@ -2496,7 +2520,7 @@
       // @beacon[
       //   id=ws-onmessage@glimpse-ext,
       //   role=WebSocket message handler - dispatches MCP server requests to client handlers,
-      //   slice_labels=f9-f12-handlers,ra-websocket,
+      //   slice_labels=f9-f12-handlers,ra-websocket,nexus--broker,
       //   kind=span,
       //   comment=WebSocket message handler - dispatches MCP server requests to client handlers,
       // ]
@@ -9695,9 +9719,9 @@
   // no tag and resolves no handle -- the server owns all semantics.
   // @beacon[
   //   id=anchor-widget@make-anchor-favorite-button,
-  //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--explorer,nexus--architecture,
+  //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--explorer,nexus--architecture,nexus--anchors,
   //   kind=ast,
-  //   comment=Per-row ⭐/☆ favorite toggle button for the Anchors popup (tree + flat renderers). Reflects node.is_favorite from the server-supplied row; onClick fires _toggleAnchorFavorite, which sends favorite=!is_favorite (intent only) via requestAnchorDockUpdate. No tag composition, no handle resolution, no name reads. Disabled while its request is in flight.
+  //   comment=Per-row ⭐/☆ favorite toggle button for the Anchors popup (tree + flat renderers). Reflects node.is_favorite from the server-supplied row; onClick fires _toggleAnchorFavorite, which sends favorite=!is_favorite (intent only) via requestAnchorDockUpdate. No tag composition, no handle resolution, no name reads. Disabled while its request is in flight.,
   // ]
   function _makeAnchorFavoriteButton(node, popupOpts) {
     const uid = String((node && (node.id || node.uuid || node.node_id)) || '').trim();
@@ -9731,6 +9755,12 @@
   // On success the popup is re-listed (K5); on dock_families_ambiguous the
   // server-supplied families_present drives a chooser that re-sends the same
   // frame with families set.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1._toggleAnchorFavorite-sri8,
+  //   role=__lambdao_1._toggleAnchorFavorite,
+  //   slice_labels=nexus--anchors,
+  //   kind=ast,
+  // ]
   async function _toggleAnchorFavorite(node, popupOpts, btn) {
     const uid = String((node && (node.id || node.uuid || node.node_id)) || '').trim();
     if (!uid) return;
@@ -9835,6 +9865,12 @@
     document.addEventListener('keydown', esc, true);
   }
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1._renderAnchorTreeInto-dxjk,
+  //   role=__lambdao_1._renderAnchorTreeInto,
+  //   slice_labels=nexus--anchors,
+  //   kind=ast,
+  // ]
   function _renderAnchorTreeInto(treeChildren, container, depth, popupOpts) {
     if (!Array.isArray(treeChildren) || !treeChildren.length) return;
     treeChildren.forEach((node) => {
@@ -9894,6 +9930,12 @@
     });
   }
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1._renderAnchorFlatInto-vtoz,
+  //   role=__lambdao_1._renderAnchorFlatInto,
+  //   slice_labels=nexus--anchors,
+  //   kind=ast,
+  // ]
   function _renderAnchorFlatInto(sessions, container, popupOpts) {
     if (!Array.isArray(sessions) || !sessions.length) return;
     sessions.forEach((s) => {
@@ -9949,6 +9991,12 @@
     });
   }
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.copyTextForAnchorPopup-3f6r,
+  //   role=__lambdao_1.copyTextForAnchorPopup,
+  //   slice_labels=nexus--anchors,
+  //   kind=ast,
+  // ]
   function copyTextForAnchorPopup(text) {
     return new Promise((resolve) => {
       const done = (ok) => resolve(!!ok);
@@ -9967,9 +10015,9 @@
   // @beacon[
   //   id=anchor-widget@show-anchor-list-popup,
   //   role=function showAnchorListPopup(res, rawText, copied, showLocalAnchors, favoritesOnly),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,nexus--note-sessions,nexus--md-preview,
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,nexus--note-sessions,nexus--md-preview,nexus--anchors,
   //   kind=ast,
-  //   comment=Clickable DOM popup for the UUID Explorer Anchors button. Displays the server-authoritative nested Anchor Dock inventory, click-to-copy UUID/name cells, a per-row Render button, the show/hide-local toggle, the favorites-only/all toggle (re-requests with favorites_only flipped; NOT persisted -- the popup opens on the shortlist by default, the show-local precedent), the persisted descend-through-child-Docks toggle, and the server-composed favorites_notice line (fallback when nothing is starred). Render delegates to the ONE raw-root apply pipeline; anchor classification stays server-side.
+  //   comment=Clickable DOM popup for the UUID Explorer Anchors button. Displays the server-authoritative nested Anchor Dock inventory, click-to-copy UUID/name cells, a per-row Render button, the show/hide-local toggle, the favorites-only/all toggle (re-requests with favorites_only flipped; NOT persisted -- the popup opens on the shortlist by default, the show-local precedent), the persisted descend-through-child-Docks toggle, and the server-composed favorites_notice line (fallback when nothing is starred). Render delegates to the ONE raw-root apply pipeline; anchor classification stays server-side.,
   // ]
   function showAnchorListPopup(res, rawText, copied, showLocalAnchors, favoritesOnly) {
     closeAnchorListPopup();
@@ -10158,9 +10206,9 @@
   // @beacon[
   //   id=anchor-widget@open-anchor-list-popup,
   //   role=async function openAnchorListPopupFromServer(opts),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,nexus--note-sessions,ra-websocket,
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,nexus--note-sessions,ra-websocket,nexus--anchors,
   //   kind=ast,
-  //   comment=Slice-group header List anchors button orchestration: requestAnchorListForWidget({treeView,showLocalAnchors,favoritesOnly,includeRawText}) -> copy raw text to clipboard -> show clickable DOM popup (tree or flat). Client is display-only; server delegates to list_anchors. favoritesOnly DEFAULTS TRUE here (the Anchors popup expresses the public favorites shortlist default by SENDING favorites_only:true); pass {favoritesOnly:false} for the full inventory.
+  //   comment=Slice-group header List anchors button orchestration: requestAnchorListForWidget({treeView,showLocalAnchors,favoritesOnly,includeRawText}) -> copy raw text to clipboard -> show clickable DOM popup (tree or flat). Client is display-only; server delegates to list_anchors. favoritesOnly DEFAULTS TRUE here (the Anchors popup expresses the public favorites shortlist default by SENDING favorites_only:true); pass {favoritesOnly:false} for the full inventory.,
   // ]
   async function openAnchorListPopupFromServer(opts) {
     const o = opts || {};
@@ -10319,7 +10367,7 @@
   // @beacon[
   //   id=saved-tabs@spec-kind,
   //   role=function savedTabsSpecKind(spec),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=Derive a saved-tabs entry's spec kind for labeling/triage, mirroring normalizeRenderScopeToSpec's (lightning|group_id+root_uuid|group_id|raw_root) presence truth table; display-only — apply normalizes authoritatively,
   // ]
@@ -10346,7 +10394,7 @@
   // @beacon[
   //   id=saved-tabs@classify-row,
   //   role=function savedTabsClassifyRow(row),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=Classify one collected saved-tabs row: exportable (cache_render_spec blob present) or not, with a short human reason for the four not-exportable cases (unfrozen live-DOM refusal, nothing-applied refusal, frozen-DOM ephemeral capture, non-responding tab); pure — the not-exportable list is NAMED in the export UI per Ask 1, never silently dropped,
   // ]
@@ -10439,7 +10487,7 @@
   // @beacon[
   //   id=saved-tabs@build-export-payload,
   //   role=function buildSavedTabsExportPayload(rows, selectedIds),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=THE Saved-Tabs payload assembly (pure, Tier-1-reusable): collected SW rows + endpoint_id selection -> the canonical [{alias,title,spec}] array (no page url since U02 — older url-carrying payloads still import, url ignored) with the stored render_spec blob VERBATIM (all three group_id flavors round-trip byte-exact; never re-minted/re-prefixed); a not-exportable row contributes only NAME-ONLY ({alias,title,spec:null}) and only when its tab has an alias (follow-up 2),
   // ]
@@ -10492,7 +10540,7 @@
   // @beacon[
   //   id=saved-tabs@build-export-json,
   //   role=function buildSavedTabsExportJson(rows, selectedIds),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=THE ONE Saved-Tabs payload serializer — JSON.stringify(buildSavedTabsExportPayload(...)) COMPACT single-line (paste-safe: the Workflowy UI note editor NBSP-mangles the leading indent spaces of multi-line pastes and JSON.parse rejects NBSP); every export medium (clipboard, file, dock-run notes) calls this so the bytes are identical everywhere; legacy pretty payloads still import (the parser is whitespace-agnostic),
   // ]
@@ -10515,7 +10563,7 @@
   // @beacon[
   //   id=saved-tabs@parse-import,
   //   role=function parseSavedTabsImport(text),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=Tolerant Saved-Tabs import parse (wrapper-OR-bare precedent): canonical [{alias,title,url,spec}] array, a single wrapper object, or a bare render_spec blob; per-entry validity flags; actionable throws on bad JSON / wrong shape / a slice-groups or anchor-views export pasted into the wrong Import,
   // ]
@@ -10591,7 +10639,7 @@
   // @beacon[
   //   id=saved-tabs@entry-label,
   //   role=function savedTabsEntryLabel(entry),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=Human-friendly short label for one imported saved-tabs entry: slice kinds -> group_name (else group_id, slice_override appends the short root); raw_root -> wrapper alias/title else kind+short root_uuid (no cheap client-side node-title lookup exists, so the wrapper fields are the honest fallback); lightning -> mode-specific selection label,
   // ]
@@ -10651,6 +10699,12 @@
   // Display name for a collected export row (alias wins; the contract says
   // "display whatever is easiest (alias or title)"; unnamed tabs fall through
   // to url / tab id so EVERY row is distinguishable).
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.savedTabsRowDisplayName-xatg,
+  //   role=__lambdao_1.savedTabsRowDisplayName,
+  //   slice_labels=saved-tabs,
+  //   kind=ast,
+  // ]
   function savedTabsRowDisplayName(row) {
     if (!row || typeof row !== 'object') return '(unknown tab)';
     const alias = (typeof row.alias === 'string') ? row.alias.trim() : '';
@@ -10669,7 +10723,7 @@
   // @beacon[
   //   id=saved-tabs@set-status,
   //   role=function setSavedTabsStatus(message, ok),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=Single writer of the Saved-Tabs section status line (green/red, ribbon-style); collect progress, the NAMED could-not-export list, and import-apply outcomes all route through it,
   // ]
@@ -10686,6 +10740,12 @@
   // postMessage with a correlationId + a transient sw-to-page listener + a
   // widget-side timeout that outlasts the SW's own collection window.
   // Resolves the bridge response payload { ok, rows?, error? } — never throws.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.requestSavedTabsCollection-f0fn,
+  //   role=__lambdao_1.requestSavedTabsCollection,
+  //   slice_labels=saved-tabs,
+  //   kind=ast,
+  // ]
   function requestSavedTabsCollection() {
     return new Promise((resolve) => {
       const corr = 'svtabs-' + Date.now().toString(36) + '-'
@@ -10732,6 +10792,12 @@
 
   // ── Saved Tabs EXPORT popup ──────────────────────────────────────────────
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.closeSavedTabsPopup-29in,
+  //   role=__lambdao_1.closeSavedTabsPopup,
+  //   slice_labels=saved-tabs,
+  //   kind=ast,
+  // ]
   function closeSavedTabsPopup() {
     ['glimpse-saved-tabs-popup', 'glimpse-saved-tabs-backdrop'].forEach((id) => {
       const el = document.getElementById(id);
@@ -10751,7 +10817,7 @@
   // @beacon[
   //   id=saved-tabs@open-export-popup,
   //   role=async function openSavedTabsExportPopup(),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=Saved-Tabs EXPORT entry point: requestSavedTabsCollection (widget -> SW -> chrome.tabs.query + per-tab page-world builder round-trip) -> status line naming every could-NOT-export tab -> multi-select popup (Select All/None, rows keyed by endpoint_id; a not-exportable tab WITH an alias is a selectable NAME-ONLY row, exported as {alias,title,spec:null} — follow-up 2) -> clipboard JSON array of {alias,title,spec} with each spec VERBATIM; Shift+click on Copy JSON downloads the SAME built bytes as a timestamped .json file (savedTabsExportFilename + downloadTextFile — the Tier-1 file route, one serializer everywhere),
   // ]
@@ -10795,6 +10861,12 @@
   // NAME-ONLY (🏷️, spec null; follow-up 2), the rest are never selectable. Copy JSON assembles the ONE payload format via
   // buildSavedTabsExportJson and rides the shared navigator.clipboard →
   // fallbackCopy idiom.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.showSavedTabsExportPopup-ri56,
+  //   role=__lambdao_1.showSavedTabsExportPopup,
+  //   slice_labels=saved-tabs,
+  //   kind=ast,
+  // ]
   function showSavedTabsExportPopup(rows) {
     closeSavedTabsPopup();
     const list = Array.isArray(rows) ? rows : [];
@@ -11098,6 +11170,12 @@
   // server resolves the root against the nodes cache; misses fail loudly);
   // lightning is group-less. Returns { ok, spec, gid, rid, lightning } or
   // { ok:false, error } with an actionable message.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.savedTabsValidateEntrySpec-zm6i,
+  //   role=__lambdao_1.savedTabsValidateEntrySpec,
+  //   slice_labels=saved-tabs,
+  //   kind=ast,
+  // ]
   function savedTabsValidateEntrySpec(entry) {
     if (!entry || !entry.spec || typeof entry.spec !== 'object') {
       return { ok: false, error: 'entry has no spec object — nothing to apply' };
@@ -11267,7 +11345,7 @@
   // @beacon[
   //   id=saved-tabs@apply-entry,
   //   role=async function applySavedTabsEntry(entry, hooks),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=Saved-Tabs IMPORT apply: validate (savedTabsValidateEntrySpec — exact group_id pre-validation) then drive the ONE shared apply funnel in-page (normalizeRenderScopeToSpec -> applySliceGroupIntoDock, push-receiver opts minus renderGeneration); saved row-focus RE-SELECTED after the paint via restoreSavedTabsRowFocus (E2 — fail-soft to the full document + a loud status line), url never applied, failures loud via surfaceRenderFailure + the status hook,
   // ]
@@ -11350,7 +11428,7 @@
   // @beacon[
   //   id=saved-tabs@open-import-dialog,
   //   role=function openSavedTabsImportDialog(opts),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=Saved-Tabs IMPORT entry point: paste dialog -> parseSavedTabsImport (tolerant; actionable throws) -> labeled entry list (savedTabsEntryLabel, followed in parentheses by the tab's saved name — its alias — when that differs; a spec-less entry WITH a saved name is a drivable 🏷️ NAME-ONLY row under an info bar at the top of the list — Go opens a plain workflowy.com tab and only sets its name, never a row-click apply, follow-up 2; an older payload's url shown, never applied — the drive opens plain workflowy.com, U02) -> click -> savedTabsValidateEntrySpec pre-validation (exact group_id, refusal keeps the dialog open) -> close/minimize -> applySavedTabsEntry into THIS tab's modal. Tier-1 additions: opts prefill/auto-list (file route), the From-file button (openSavedTabsFileImport inline), and Latest-from-dock (cache-render scan of the last-used dock's newest 'Saved Tabs Export' runs -> payload -> the SAME listing path). U01 additions (contract [ap:08ZEAO]): the header DELAY STEPPER — the saved_tabs_drive_delay_seconds extension option read from the page's merged mirror and written through the ONE writer persistMdPreviewSetting, clamped by the ONE authority GlimpseHotkeys.mergeExtensionSettings, usable during a drive — and endDriveConsole: after any drive's summary/aborted frame the dialog returns to its editable selection list with the SETTLED entries unticked (failed/cancelled/skipped stay ticked, so Go (N) re-drives the rest),
   // ]
@@ -11986,6 +12064,12 @@
   // offender named (two new tabs sharing one broker alias would make
   // target_tab routing first-match-ambiguous — §12 item 5). Empty aliases are
   // exempt: unnamed entries stay unnamed (D3).
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.savedTabsDriveValidateSelection-p8bl,
+  //   role=__lambdao_1.savedTabsDriveValidateSelection,
+  //   slice_labels=saved-tabs,
+  //   kind=ast,
+  // ]
   function savedTabsDriveValidateSelection(entries, selectedIndices) {
     const sel = Array.isArray(selectedIndices) ? selectedIndices : [];
     if (!sel.length) {
@@ -12022,6 +12106,12 @@
   // widget-side timeout. The SW answers IMMEDIATELY — an acceptance ack only
   // (§6; outcomes arrive as saved_tabs_drive_progress); resolves the bridge
   // response payload { ok, drive_id?, error? } — never throws.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.requestSavedTabsDrive-kuf8,
+  //   role=__lambdao_1.requestSavedTabsDrive,
+  //   slice_labels=saved-tabs,
+  //   kind=ast,
+  // ]
   function requestSavedTabsDrive(entries, driveId) {
     return new Promise((resolve) => {
       const corr = 'svtabsdrv-' + Date.now().toString(36) + '-'
@@ -12070,6 +12160,12 @@
   // is defined (§6); the drive's own summary reports the cancellation, the
   // in-flight entry interrupted (its tab stays open). The cancel-once flag
   // lives on the console session (§9.9).
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.cancelSavedTabsDrive-ngng,
+  //   role=__lambdao_1.cancelSavedTabsDrive,
+  //   slice_labels=saved-tabs,
+  //   kind=ast,
+  // ]
   function cancelSavedTabsDrive(driveId) {
     try {
       window.postMessage({
@@ -12084,7 +12180,7 @@
   // @beacon[
   //   id=saved-tabs@drive-console,
   //   role=async function openSavedTabsDriveConsole(ctx, selectedIndices),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=Saved-Tabs Tier-2 DRIVE console opener (page world of the ORIGIN tab, spec [ap:7S217K] §6/§9, unit T2B; U01 per contract [ap:08ZEAO]): build the drive entries in LIST order with each spec BY OBJECT IDENTITY from the parsed payload (A1/G4 — never cloned, re-keyed or mutated), mint the drive_id, turn the import dialog into the drive console, and post saved_tabs_drive_request through the requestSavedTabsCollection bridge idiom (P10); a refused ack ({ok:false} — the SW's remaining refusals, or the 12 s no-response timeout) paints LOUDLY in the dialog + the ONE status writer and REVERTS to the selection list; the SW never refuses because another drive runs — a concurrent request SUPERSEDES it, and the accepted status surfaces the ack's superseded_drive_id when one was stopped first; an acceptance registers the module console session (the dialog row map keyed by drive entry_index + the cancel-once flag + U01's sel (drive entry -> list row), settled (entry indices that settled) and endConsole (gives the dialog back when the drive ends) — permitted internals) that handleSavedTabsDriveProgress paints into,
   // ]
@@ -12156,6 +12252,12 @@
   // (the ONE writer); the summary paints counts + named failures and REMAINS
   // on the status line after the dialog closes. Frames are gated on the
   // session's drive_id — a stale or foreign drive never paints.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.handleSavedTabsDriveProgress-jcvc,
+  //   role=__lambdao_1.handleSavedTabsDriveProgress,
+  //   slice_labels=saved-tabs,
+  //   kind=ast,
+  // ]
   function handleSavedTabsDriveProgress(p) {
     const s = savedTabsDriveConsoleSession;
     if (!s || !p || p.drive_id !== s.drive_id) return;
@@ -12296,6 +12398,12 @@
   // Read the remembered last-used dock. Tolerant: absent / corrupt JSON /
   // a record without a usable uuid all return null — the caller turns that
   // into the actionable "pick a dock first" message, never a throw.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.savedTabsReadLastDock-572b,
+  //   role=__lambdao_1.savedTabsReadLastDock,
+  //   slice_labels=saved-tabs,
+  //   kind=ast,
+  // ]
   function savedTabsReadLastDock(storage) {
     try {
       const raw = (storage || localStorage).getItem(SAVED_TABS_LAST_DOCK_KEY);
@@ -12316,6 +12424,12 @@
 
   // Remember `dock` ({uuid, name}) as the last-used dock. Best-effort like
   // the precedent keys (a storage failure returns false; the UI says so).
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.savedTabsWriteLastDock-hvxy,
+  //   role=__lambdao_1.savedTabsWriteLastDock,
+  //   slice_labels=saved-tabs,
+  //   kind=ast,
+  // ]
   function savedTabsWriteLastDock(storage, dock) {
     const uuid = (dock && typeof dock.uuid === 'string') ? dock.uuid.trim() : '';
     if (!uuid) return false;
@@ -12371,7 +12485,7 @@
   // @beacon[
   //   id=saved-tabs@pick-recent-dock-runs,
   //   role=function savedTabsPickRecentDockRuns(rows, limit),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=Saved-Tabs dock-scan kernel (PURE): render_slice_modal rows of the remembered dock -> its DIRECT children (depth===1) whose name matches the 'Saved Tabs Export' prefix after savedTabsStripNameDecoration, newest-first by Workflowy `created` (preferred over `modified`; undated rows sort last, stable in document order), capped at ~10. Works at the DOCK level — never remembers an AP.,
   // ]
@@ -12448,7 +12562,7 @@
   // @beacon[
   //   id=saved-tabs@extract-payload-from-markdown,
   //   role=function savedTabsExtractPayloadFromMarkdown(markdown),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=Extract the canonical saved-tabs payload from a dock-run AP's COMPOSED markdown (the raw_root render the cache path returns) — the TOLERANT grammar (E3, [ap:DW0GV8] §3 — the SAME grammar the paste import and the E1 estate parser glimpse_estate_payload use): (1) the FIRST ```json fenced block, inner bytes verbatim (fence-aware CommonMark-ish scan mirroring the server's hazard-fencer: closing fence = same char, length >= opening; the composer passes existing fences through verbatim — hazard-fencing is fence-aware, heading-rewrite only touches #-lines outside fences — so the payload bytes survive the round trip); (2) ELSE the note's text as a BARE payload — the first balanced bare JSON value (savedTabsBareJsonCandidates) that the ONE existing tolerant parser (parseSavedTabsImport) ACCEPTS, strict parse first then ONE U+00A0→space retry (the Workflowy note-editor paste mangling, Ledger ST-007), returned in the form that parses so the listing path re-parses byte-cleanly; (3) null when NOTHING parseable exists — the caller surfaces an actionable message and applies NOTHING.,
   // ]
@@ -12502,7 +12616,7 @@
   // @beacon[
   //   id=saved-tabs@recent-dock-scan,
   //   role=async function requestSavedTabsRecentDockRuns(),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=Saved-Tabs "most recent from the last-used Anchor Dock" SCAN (read-only): savedTabsReadLastDock -> requestSliceModalRender(makeRawRootRenderSpec(dock, headings_only)) — the EXISTING cache-render wire action through the client's ONE spec factory, nothing painted, no DOM scraping — -> savedTabsPickRecentDockRuns over the reply's rows (which carry the server-joined created/modified stamps). Actionable {ok:false,error} on no remembered dock / transport failure / unresolvable dock; {ok:true,dock,runs} otherwise (runs may be empty — the caller says so).,
   // ]
@@ -12549,6 +12663,12 @@
   // (full document — the note carries the payload as a ```json block or a
   // bare JSON array), then savedTabsExtractPayloadFromMarkdown (the E3
   // tolerant grammar). Read-only; nothing painted.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.requestSavedTabsDockRunPayload-dhlh,
+  //   role=__lambdao_1.requestSavedTabsDockRunPayload,
+  //   slice_labels=saved-tabs,
+  //   kind=ast,
+  // ]
   async function requestSavedTabsDockRunPayload(runUuid) {
     let res = null;
     try {
@@ -12584,7 +12704,7 @@
   // @beacon[
   //   id=saved-tabs@open-dock-picker,
   //   role=async function openSavedTabsDockPicker(opts),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=Saved-Tabs Anchor-Dock PICKER (read-only, 3b): requestAnchorListForWidget — the widget Anchors button's OWN server-computed nested inventory (list_anchors_for_widget; NO parallel inventory, NO new server surface) — rendered in the SAME nested DFS order/indent as the Anchors popup; click a Dock to remember it as the last-used dock (savedTabsWriteLastDock → localStorage), the scan target of the "Latest from dock" import route and the save target once dock-save ships. Show/hide-local toggle mirrors the Anchors-popup precedent. Rows paint ⭐ from the server-supplied is_favorite (kept OUT of nameStr, which the tooltip/status/last-used text reuse); the Favorites only ON/OFF toggle re-requests with favorites_only — the picker's default lives HERE, once: OFF (full inventory — the picker selects ANY Dock; the Anchors popup is the shortlist browser), and the server-composed favorites_notice paints verbatim when present.,
   // ]
@@ -12621,6 +12741,12 @@
   // show-local toggle AND a Favorites only ON/OFF toggle (both re-request
   // carrying EACH OTHER's state, the Unit-4 J6 mutual-preservation fix);
   // the server-composed favorites_notice paints verbatim when present.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.showSavedTabsDockPickerPopup-lknn,
+  //   role=__lambdao_1.showSavedTabsDockPickerPopup,
+  //   slice_labels=saved-tabs,
+  //   kind=ast,
+  // ]
   function showSavedTabsDockPickerPopup(res, showLocalAnchors, favoritesOnly) {
     closeSavedTabsPopup();
 
@@ -12861,7 +12987,7 @@
   // @beacon[
   //   id=saved-tabs@file-import,
   //   role=function openSavedTabsFileImport(opts),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=Saved-Tabs FILE-import route (3a): the slice-groups Import Shift+click file-picker idiom (transient input[type=file] + FileReader) feeding the SAME dialog and the SAME tolerant parseSavedTabsImport as the paste route — by default the file's bytes prefill the textarea and auto-list; an opts.onText/onError callback pair lets the already-open dialog read a file inline instead. One payload format everywhere: a file exported by the Export popup's Shift+click (the ONE serializer's bytes) re-imports here verbatim.,
   // ]
@@ -13407,7 +13533,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.parseSliceGroupName,
   //   role=function parseSliceGroupName(name),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,slices,
   //   kind=ast,
   //   comment=Parse a slice-group name into {isExpander,segments,index}: leading [n] => category/expander row (terminal order), else leaf with optional trailing [n] order on the last segment; pure display convention over the unchanged flat storage,
   // ]
@@ -19644,6 +19770,12 @@
   // Build the currently-selected row as a canonical {mode,uuid,ancestor_path,
   // occurrence} focus dict, or null when no row is selected (= whole scope).
   // Shared by BOTH the cache_render_spec and dom_captured_tree payload kinds.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.currentDockSelectedFocus-13po,
+  //   role=__lambdao_1.currentDockSelectedFocus,
+  //   slice_labels=live-dom,
+  //   kind=ast,
+  // ]
   function currentDockSelectedFocus() {
     // PHASE 1 MULTI-SELECT (ap:MULTISEL): when >1 rows are selected, emit a
     // mode='rows' focus (the covering-subtree selection) so render_spec="modal"
@@ -19668,6 +19800,12 @@
     return null;
   }
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.currentDockRenderSpecWithSelectedFocus-6cir,
+  //   role=__lambdao_1.currentDockRenderSpecWithSelectedFocus,
+  //   slice_labels=live-dom,
+  //   kind=ast,
+  // ]
   function currentDockRenderSpecWithSelectedFocus() {
     try {
       // ── SLICE (cache-sourced) path: the durable RenderProjectionSpec scope.
@@ -19754,7 +19892,7 @@
   // @beacon[
   //   id=saved-tabs@spec-request-responder,
   //   role=function handleSavedTabsSpecRequest(payload),
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,saved-tabs,
   //   kind=ast,
   //   comment=Page-world responder for the SW's cross-tab Saved-Tabs export survey: answer with currentDockRenderSpecWithSelectedFocus()'s stored render_spec blob VERBATIM (cache_render_spec only; frozen-DOM/refusals reported as-is for the not-exportable list) plus this tab's endpoint_id/alias, over the page-to-sw bridge — never the server wire,
   // ]
@@ -19826,7 +19964,7 @@
   // @beacon[
   //   id=saved-tabs@drive-apply-receiver,
   //   role=handleSavedTabsDriveApply(payload): apply ONE drive-delivered entry (alias + spec) in this freshly created tab,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,saved-tabs,
   //   kind=ast,
   //   comment=Saved-Tabs Tier-2 drive receiver (page world, spec [ap:7S217K] §6): non-empty alias -> setEndpointAlias FIRST (re-registers + retitles immediately, P4/G3); admission via savedTabsValidateEntrySpec (the SAME kernel as single-entry import — exact group_id pre-validation); apply through the ONE shared funnel applySliceGroupIntoDock with applySavedTabsEntry's receiver-identical opts (spec untouched by object identity — A1/G4, [ap:HVAWAF]; generation unclaimed — displaySliceInDock claims at paint and force-freezes, G5); a NAME-ONLY frame (spec null + non-empty alias, follow-up 2) stops after the alias-set and answers ok:true with nothing applied; the terminal saved_tabs_drive_apply_response rides the page-to-sw bridge and is ALWAYS sent (bounded by the long render timeout + the socket-death settle, P7); failures loud via the funnel's ONE sink + the Saved-Tabs status line,
   // ]
@@ -20128,9 +20266,9 @@
   // { root, children, totalChars }.
   // @beacon[
   //   id=glimpse-md-dock@serialize-visible-tree,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,live-dom,
   //   kind=ast,
-  //   comment=Serialize the docked modal's VISIBLE DOM subtree into the nested {root,children} payload the server composer consumes, accumulating total visible name+note char size for the pre-render-threshold decision.
+  //   comment=Serialize the docked modal's VISIBLE DOM subtree into the nested {root,children} payload the server composer consumes, accumulating total visible name+note char size for the pre-render-threshold decision.,
   // ]
   function serializeVisibleTreeForModal(projectEl) {
     let totalChars = 0;
@@ -22961,6 +23099,12 @@
     try { pending.resolve(message); } catch (e) { /* ignore */ }
   }
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.requestCompileSliceSearch-yv4v,
+  //   role=__lambdao_1.requestCompileSliceSearch,
+  //   slice_labels=slices,
+  //   kind=ast,
+  // ]
   async function requestCompileSliceSearch(groupId) {
     // Same hardened cold-SW readiness model as the modal render: wake the SW
     // and await a live socket before deciding transport is down.
@@ -23086,9 +23230,9 @@
   // Resolve the pending anchor_dock_update promise keyed on request_id.
   // @beacon[
   //   id=anchor-widget@handle-anchor-dock-update-result,
-  //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--explorer,nexus--architecture,
+  //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--explorer,nexus--architecture,nexus--anchors,
   //   kind=ast,
-  //   comment=Resolve the pending anchor_dock_update promise keyed on request_id (the handleMutateNodeTagsResult analog). The reply carries the canonical _anchor_dock_update_impl result (success, no_op, favorite, local, attributes, families_updated, tags, warnings) or a structured error (error_code + extra for dock_families_ambiguous).
+  //   comment=Resolve the pending anchor_dock_update promise keyed on request_id (the handleMutateNodeTagsResult analog). The reply carries the canonical _anchor_dock_update_impl result (success, no_op, favorite, local, attributes, families_updated, tags, warnings) or a structured error (error_code + extra for dock_families_ambiguous).,
   // ]
   function handleAnchorDockUpdateResult(message) {
     const rid = message && message.request_id;
@@ -23102,9 +23246,9 @@
 
   // @beacon[
   //   id=anchor-widget@request-anchor-dock-update,
-  //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--explorer,nexus--architecture,
+  //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--explorer,nexus--architecture,nexus--anchors,
   //   kind=ast,
-  //   comment=Fire an anchor_dock_update WS request (the section-9 wire contract) and resolve with the server's anchor_dock_update_result, or null on cold-socket/timeout. Carries INTENT ONLY: {action, request_id, endpoint_id, v:1, dock_handle, favorite?|local?, families?}. The client composes NO tag, resolves NO handle, picks NO postfix word. OWN pending map (pendingAnchorDockUpdate) + the shared 30s interactive timeout class; socket-drop settling rides failAllPendingSliceRenders. The server handler runs AnchorDockUpdateSpec.from_wire (transport shell only) + the ONE canonical _anchor_dock_update_impl seam the MCP anchor.dock.update tool uses.
+  //   comment=Fire an anchor_dock_update WS request (the section-9 wire contract) and resolve with the server's anchor_dock_update_result, or null on cold-socket/timeout. Carries INTENT ONLY: {action, request_id, endpoint_id, v:1, dock_handle, favorite?|local?, families?}. The client composes NO tag, resolves NO handle, picks NO postfix word. OWN pending map (pendingAnchorDockUpdate) + the shared 30s interactive timeout class; socket-drop settling rides failAllPendingSliceRenders. The server handler runs AnchorDockUpdateSpec.from_wire (transport shell only) + the ONE canonical _anchor_dock_update_impl seam the MCP anchor.dock.update tool uses.,
   // ]
   async function requestAnchorDockUpdate(args) {
     const a = args || {};
@@ -23247,9 +23391,9 @@
   // The makeTagMutationSpec analog: mint the normalized client-side merge spec.
   // @beacon[
   //   id=merge@make-merge-slice-groups-spec,
-  //   slice_labels=nexus--tags,nexus--glimpse-extension,nexus--architecture,
+  //   slice_labels=nexus--tags,nexus--glimpse-extension,nexus--architecture,slices,
   //   kind=ast,
-  //   comment=Mint the normalized client-side merge spec object (the JS twin of MergeSliceGroupsSpec). { groups, mode, tag } — frozen-by-convention. Consumed by requestMergeSliceGroups.
+  //   comment=Mint the normalized client-side merge spec object (the JS twin of MergeSliceGroupsSpec). { groups, mode, tag } — frozen-by-convention. Consumed by requestMergeSliceGroups.,
   // ]
   function makeMergeSliceGroupsSpec(args) {
     var norm = normalizeMergeSliceGroupsArgs(args);
@@ -23272,9 +23416,9 @@
   // create_slice_group; the reply carries the persistence record.
   // @beacon[
   //   id=merge@request-merge-slice-groups,
-  //   slice_labels=nexus--tags,nexus--glimpse-extension,nexus--architecture,
+  //   slice_labels=nexus--tags,nexus--glimpse-extension,nexus--architecture,slices,
   //   kind=ast,
-  //   comment=THE wire helper for merge_slice_groups (the requestMutateNodeTags analog). Sends {action:'merge_slice_groups', request_id, endpoint_id, v:1, groups, mode, tag} with CANONICAL group refs (named = bare string; dynamic = {root_uuid, tags}) -- the Python _normalize_group_refs grammar, NOT the internal normalized refs. Timeout: args.timeout_seconds (an optional caller-declared wait deadline, e.g. set near a UI button) rides the frame as INTERIM transport metadata (NOT a spec field; REMOVED on the async-CARTO-job migration); fallback = conservative estimate (2.0 s x groups.length*20, 30 s floor; the true A8 value is server-side). Socket-drop settling rides failAllPendingSliceRenders. NO client-side persistence (A9): the server handler persists via create_slice_group; the reply carries the persistence record. NO UI affordance calls this in v1 (exactly how requestMutateNodeTags shipped).
+  //   comment=THE wire helper for merge_slice_groups (the requestMutateNodeTags analog). Sends {action:'merge_slice_groups', request_id, endpoint_id, v:1, groups, mode, tag} with CANONICAL group refs (named = bare string; dynamic = {root_uuid, tags}) -- the Python _normalize_group_refs grammar, NOT the internal normalized refs. Timeout: args.timeout_seconds (an optional caller-declared wait deadline, e.g. set near a UI button) rides the frame as INTERIM transport metadata (NOT a spec field; REMOVED on the async-CARTO-job migration); fallback = conservative estimate (2.0 s x groups.length*20, 30 s floor; the true A8 value is server-side). Socket-drop settling rides failAllPendingSliceRenders. NO client-side persistence (A9): the server handler persists via create_slice_group; the reply carries the persistence record. NO UI affordance calls this in v1 (exactly how requestMutateNodeTags shipped).,
   // ]
   async function requestMergeSliceGroups(args) {
     var specR = makeMergeSliceGroupsSpec(args);
@@ -23888,6 +24032,12 @@
     document.addEventListener('keydown', _tagMutationPopupEscHandler, true);
   }
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.handleAnchorListForWidgetResult-3mlf,
+  //   role=__lambdao_1.handleAnchorListForWidgetResult,
+  //   slice_labels=nexus--anchors,
+  //   kind=ast,
+  // ]
   function handleAnchorListForWidgetResult(message) {
     const rid = message && message.request_id;
     if (rid == null) return;
@@ -23901,9 +24051,9 @@
   // @beacon[
   //   id=anchor-widget@request-anchor-list-for-widget,
   //   role=async function requestAnchorListForWidget(),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,nexus--note-sessions,ra-websocket,nexus--architecture,
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,nexus--note-sessions,ra-websocket,nexus--architecture,nexus--anchors,
   //   kind=ast,
-  //   comment=Client half of the UUID Explorer List anchors round-trip: mints request_id + endpoint_id, sends action=list_anchors_for_widget (with tree_view / show_local_anchors / include_raw_text / favorites_only flags), and resolves the correlated list_anchors_for_widget_result. Mirrors requestCompileSliceSearch; the server owns anchor enumeration. favorites_only rides beside show_local_anchors; the server treats an absent/false flag as the full inventory, so the Saved-Tabs Dock picker (which omits it) keeps seeing every Dock while the Anchors popup sends true for the favorites shortlist.
+  //   comment=Client half of the UUID Explorer List anchors round-trip: mints request_id + endpoint_id, sends action=list_anchors_for_widget (with tree_view / show_local_anchors / include_raw_text / favorites_only flags), and resolves the correlated list_anchors_for_widget_result. Mirrors requestCompileSliceSearch; the server owns anchor enumeration. favorites_only rides beside show_local_anchors; the server treats an absent/false flag as the full inventory, so the Saved-Tabs Dock picker (which omits it) keeps seeing every Dock while the Anchors popup sends true for the favorites shortlist.,
   // ]
   async function requestAnchorListForWidget(opts) {
     // Small correlated browser->server round-trip, mirroring the slice search
@@ -24072,6 +24222,12 @@
   let f8PlanReqCounter = 0;
 
   // Resolve the pending f8_expansion_plan promise keyed on request_id.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.handleF8ExpansionPlanResult-pdd3,
+  //   role=__lambdao_1.handleF8ExpansionPlanResult,
+  //   slice_labels=live-dom,
+  //   kind=ast,
+  // ]
   function handleF8ExpansionPlanResult(message) {
     const rid = message && message.request_id;
     if (rid == null) return;
@@ -24082,6 +24238,12 @@
     try { pending.resolve(message); } catch (e) { /* ignore */ }
   }
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.requestF8ExpansionPlan-01zu,
+  //   role=__lambdao_1.requestF8ExpansionPlan,
+  //   slice_labels=slices,live-dom,
+  //   kind=ast,
+  // ]
   async function requestF8ExpansionPlan(visibleTree, groupId, searchString) {
     // Same hardened cold-SW readiness model as the modal render / copy button:
     // wake the SW and await a live socket before deciding transport is down.
@@ -24143,9 +24305,9 @@
   // collapse sets intend.
   // @beacon[
   //   id=f8policy@collapse-subtree-root-by-id,
-  //   slice_labels=f8-expand,nexus--glimpse-extension,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,live-dom,
   //   kind=ast,
-  //   comment=Defensive collapse helper for the F8 plan: resolves a UUID to a WF item and calls WF.collapseItem(item) if that API exists, else logs a loud console error and returns false (no silent no-op). Counterpart to expandSubtreeSafeById; collapsing a topmost target hides its whole subtree in one call.
+  //   comment=Defensive collapse helper for the F8 plan: resolves a UUID to a WF item and calls WF.collapseItem(item) if that API exists, else logs a loud console error and returns false (no silent no-op). Counterpart to expandSubtreeSafeById; collapsing a topmost target hides its whole subtree in one call.,
   // ]
   function collapseSubtreeRootById(id) {
     if (!id) return false;
@@ -24201,9 +24363,9 @@
   // future change and does not affect this one-shot path.)
   // @beacon[
   //   id=f8policy@execute-expansion-plan,
-  //   slice_labels=f8-expand,nexus--glimpse-extension,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,slices,live-dom,
   //   kind=ast,
-  //   comment=Mechanically apply a server F8 plan to the live DOM: expand (via expandSubtreeSafeById) FIRST, then collapse_suppressed then collapse_deprecated (via collapseSubtreeRootById), in that order. Expand-first so a contraction nested inside an expansion region survives (expanding first then collapsing the pocket sticks; the reverse would re-open it). Pure realizer of the returned UUID sets; no client-side policy. Logs any plan warnings.
+  //   comment=Mechanically apply a server F8 plan to the live DOM: expand (via expandSubtreeSafeById) FIRST, then collapse_suppressed then collapse_deprecated (via collapseSubtreeRootById), in that order. Expand-first so a contraction nested inside an expansion region survives (expanding first then collapsing the pocket sticks; the reverse would re-open it). Pure realizer of the returned UUID sets; no client-side policy. Logs any plan warnings.,
   // ]
   function executeF8ExpansionPlan(plan) {
     if (!plan || typeof plan !== 'object') return;
@@ -24307,9 +24469,9 @@
   // extractors produced.
   // @beacon[
   //   id=f8policy@retag-tree-names-for-f8,
-  //   slice_labels=f8-expand,nexus--glimpse-extension,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,live-dom,
   //   kind=ast,
-  //   comment=In-place post-pass over an extractSearchResults/extractChildren tree: for each node, look up its live DOM element by projectid and replace its name with extractNodeNameWithTagsForF8(el) so glued/'#'-less tags survive into the server's extract_name_tags. Structure (ids, parent nesting) is left exactly as the proven extractor produced it.
+  //   comment=In-place post-pass over an extractSearchResults/extractChildren tree: for each node, look up its live DOM element by projectid and replace its name with extractNodeNameWithTagsForF8(el) so glued/'#'-less tags survive into the server's extract_name_tags. Structure (ids, parent nesting) is left exactly as the proven extractor produced it.,
   // ]
   function retagF8TreeNames(nodes) {
     if (!Array.isArray(nodes)) return;
@@ -24349,9 +24511,9 @@
   // extractors use plain textContent, which can glue tags) via retagF8TreeNames.
   // @beacon[
   //   id=f8policy@serialize-visible-tree-for-f8,
-  //   slice_labels=f8-expand,nexus--glimpse-extension,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,live-dom,
   //   kind=ast,
-  //   comment=F8 visible-DOM serializer. Delegates to the proven GLIMPSE extraction (extractSearchResults under active search, else extractChildren) rooted like extractDOMTree, so parent nesting is CANONICAL and matches the /nodes-export cache even in search mode (fixes the rootId=None 'Home' + edge-mismatch bug). Then runs retagF8TreeNames so the server's extract_name_tags sees tag-faithful names. Returns {success, root:{id,name,note}, children}.
+  //   comment=F8 visible-DOM serializer. Delegates to the proven GLIMPSE extraction (extractSearchResults under active search, else extractChildren) rooted like extractDOMTree, so parent nesting is CANONICAL and matches the /nodes-export cache even in search mode (fixes the rootId=None 'Home' + edge-mismatch bug). Then runs retagF8TreeNames so the server's extract_name_tags sees tag-faithful names. Returns {success, root:{id,name,note}, children}.,
   // ]
   function serializeVisibleTreeForF8(projectEl) {
     // Normalize the root id. Workflowy's synthetic "Home" mainTreeRoot wrapper
@@ -24397,9 +24559,9 @@
   // view just like GLIMPSE's extractDOMTree('__current_zoom__') path.
   // @beacon[
   //   id=f8policy@resolve-f8-visible-root,
-  //   slice_labels=f8-expand,nexus--glimpse-extension,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,live-dom,
   //   kind=ast,
-  //   comment=Resolve the DOM root for server-driven F8: prefer div.project.root[projectid] (the currently zoomed Workflowy root), falling back to the first visible project row. Deliberately does NOT use resolveCurrentPreviewNode, because rooting at the hovered/focused #...--expand node makes Phase 2 discard that node as root and yields expand=0.
+  //   comment=Resolve the DOM root for server-driven F8: prefer div.project.root[projectid] (the currently zoomed Workflowy root), falling back to the first visible project row. Deliberately does NOT use resolveCurrentPreviewNode, because rooting at the hovered/focused #...--expand node makes Phase 2 discard that node as root and yields expand=0.,
   // ]
   function resolveF8VisibleRootNode() {
     const zoomRoot = document.querySelector('div.project.root[projectid]');
@@ -24417,9 +24579,9 @@
   // expander.
   // @beacon[
   //   id=f8policy@run-f8-expansion,
-  //   slice_labels=f8-expand,nexus--glimpse-extension,ra-websocket,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,ra-websocket,slices,live-dom,
   //   kind=ast,
-  //   comment=Top-level F8 keypress entry point (server-driven): resolve the currently-zoomed Workflowy root (resolveF8VisibleRootNode), serialize its visible DOM subtree tag-faithfully (serializeVisibleTreeForF8), await ensureSocketReady, request the server expansion plan (requestF8ExpansionPlan), and execute it (executeF8ExpansionPlan). Fail-loud, no client-side policy, no fallback.
+  //   comment=Top-level F8 keypress entry point (server-driven): resolve the currently-zoomed Workflowy root (resolveF8VisibleRootNode), serialize its visible DOM subtree tag-faithfully (serializeVisibleTreeForF8), await ensureSocketReady, request the server expansion plan (requestF8ExpansionPlan), and execute it (executeF8ExpansionPlan). Fail-loud, no client-side policy, no fallback.,
   // ]
   async function runF8Expansion() {
     const rootEl = resolveF8VisibleRootNode();

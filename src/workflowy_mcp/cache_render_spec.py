@@ -134,9 +134,9 @@ RenderKey = tuple[int, ...]
 
 # @beacon[
 #   id=cache-render-spec@canonicalize-focus,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,glimpse-render,
 #   kind=ast,
-#   comment=THE one normalizer for the render-FOCUS primitive. Coerces a loose focus value into the canonical {mode:'row', uuid, ancestor_path, occurrence} dict, or None (= the full unfocused document). Lenient with a SAFE fallback to None: a non-dict / unknown-mode / empty-uuid focus degrades to 'no focus' rather than mis-rendering. Single entry point used by RenderProjectionSpec.normalize_from_glimpse_args (and, through it, the blob/modal-frame deserializers) AND imported at module scope by server.py _compose_render_scope so the render_scope focus echo is canonicalized identically wherever a focus enters -- one shape, one source of truth, no drift. Pure; no I/O. FOCUS_MODES is the recognized-modes tuple ('row' only today; the dict shape lets a future kind be added without a wire change).
+#   comment=THE one normalizer for the render-FOCUS primitive. Coerces a loose focus value into the canonical {mode:'row', uuid, ancestor_path, occurrence} dict, or None (= the full unfocused document). Lenient with a SAFE fallback to None: a non-dict / unknown-mode / empty-uuid focus degrades to 'no focus' rather than mis-rendering. Single entry point used by RenderProjectionSpec.normalize_from_glimpse_args (and, through it, the blob/modal-frame deserializers) AND imported at module scope by server.py _compose_render_scope so the render_scope focus echo is canonicalized identically wherever a focus enters -- one shape, one source of truth, no drift. Pure; no I/O. FOCUS_MODES is the recognized-modes tuple ('row' only today; the dict shape lets a future kind be added without a wire change).,
 # ]
 def _canonicalize_focus(focus: Any) -> dict[str, Any] | None:
     """Coerce a loose ``focus`` value into the canonical row-focus dict (or None).
@@ -233,9 +233,9 @@ def _canonicalize_focus(focus: Any) -> dict[str, Any] | None:
 
 # @beacon[
 #   id=cache-render-spec@render-policy,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,build-v1,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,build-v1,glimpse-render,
 #   kind=ast,
-#   comment=RenderPolicy — the immutable, RENDER-FOREST-KEYED carrier of the occurrence-local render directives a focused/deprecated/chronological render needs, DECOUPLED from the tree: (1) the per-file/heading H1 rebase baseline, keyed by render-forest _index_path (covers BOTH the file-node root and the bare-MD-heading root); and (2) body suppression, carried as THREE CAUSE-LABELED sets in DISTINCT keying disciplines — breadcrumb suppression is OCCURRENCE/index-path keyed (NOT a uuid-set, because a timestamp sort re-emits the same uuid and only SOME occurrences are focus breadcrumbs), deprecated-body suppression is uuid keyed (a per-node property), and chronological-ancestor suppression (U6, ap:E03BN3) is OCCURRENCE/index-path keyed like breadcrumb (every non-leaf of the final render forest on a chronological render — computed ONLY inside the materializer from the producer-supplied chronological boolean). The cause label is load-bearing: emit_body_false_for(render_key, uuid) lets BOTH renderers consume the TWO occurrence-keyed causes (breadcrumb ∪ chronological-ancestor) via the render_key branch, while deprecated-body suppression stays Markdown-only (include_deprecated). It is the policy the materializer fills and the composer/serializer consume, in place of loose side-channel params (focus_index_path / body_suppressed_ids / inline _min_md_depth_in_subtree). Frozen value object, no I/O; a sibling of RenderProjectionSpec (the request) — this is the derived RESULT-side policy.
+#   comment=RenderPolicy — the immutable, RENDER-FOREST-KEYED carrier of the occurrence-local render directives a focused/deprecated/chronological render needs, DECOUPLED from the tree: (1) the per-file/heading H1 rebase baseline, keyed by render-forest _index_path (covers BOTH the file-node root and the bare-MD-heading root); and (2) body suppression, carried as THREE CAUSE-LABELED sets in DISTINCT keying disciplines — breadcrumb suppression is OCCURRENCE/index-path keyed (NOT a uuid-set, because a timestamp sort re-emits the same uuid and only SOME occurrences are focus breadcrumbs), deprecated-body suppression is uuid keyed (a per-node property), and chronological-ancestor suppression (U6, ap:E03BN3) is OCCURRENCE/index-path keyed like breadcrumb (every non-leaf of the final render forest on a chronological render — computed ONLY inside the materializer from the producer-supplied chronological boolean). The cause label is load-bearing: emit_body_false_for(render_key, uuid) lets BOTH renderers consume the TWO occurrence-keyed causes (breadcrumb ∪ chronological-ancestor) via the render_key branch, while deprecated-body suppression stays Markdown-only (include_deprecated). It is the policy the materializer fills and the composer/serializer consume, in place of loose side-channel params (focus_index_path / body_suppressed_ids / inline _min_md_depth_in_subtree). Frozen value object, no I/O; a sibling of RenderProjectionSpec (the request) — this is the derived RESULT-side policy.,
 # ]
 @dataclass(frozen=True)
 class RenderPolicy:
@@ -419,9 +419,9 @@ class RenderPolicy:
 
 # @beacon[
 #   id=cache-render-spec@materialized-render-document,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,build-v1,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,build-v1,glimpse-render,
 #   kind=ast,
-#   comment=Phase 0.5 Step 5 (ap:EXECLDG) MaterializedRenderDocument -- the immutable, SERVER-INTERNAL result object that IS the materialized answer to applying a spec (or a DOM capture) to a concrete source forest. It NEVER crosses the wire (unlike RenderProjectionSpec, the request handle): the client keeps sending a spec and keeps receiving the same serialized outputs (preview_markdown / preview_tree / rows / render_scope) -- this object is built server-side, rendered FROM, and discarded. It is the cohesive replacement for the old ever-growing bag of loose composer side-channel params (focus_path / focus_leaf / focus_index_path / body_suppressed_ids / inline _min_md_depth_in_subtree). Fields: document_forest (the complete projected+sorted+since forest -- AUTHORITY for rows, row identity/occurrence, focus resolution, and the rebase baseline; NEVER shrunk by focus); render_forest (exactly what the bottom renderer consumes: whole document for focus None, or the note-PRESERVING option-Y breadcrumb+subtree for a singleton focus -- notes are NEVER blanked, per v3.1 hazard-a); policy_by_occurrence (a RenderPolicy keyed in RENDER-FOREST coordinates -- the rebase baseline VALUES come from the unpruned document_forest but are re-keyed to render coords per v3.3 #1/#2, and the breadcrumb body-suppression set is occurrence/index-path keyed); document_rows (derived from document_forest so focusing never shrinks the top-half list); focus (canonical row-focus dict or None); node_count/depth (focused stats over render_forest). Frozen value object; introduced in Step 5 and WIRED through Steps 6-12b: every production render path (render_stage2_filter_sort, _render_slice_row_view, compose_markdown_modal_view, the DOM-capture dispatch) materializes through it, and the composer/serializer consume render_forest + policy_by_occurrence.
+#   comment=Phase 0.5 Step 5 (ap:EXECLDG) MaterializedRenderDocument -- the immutable, SERVER-INTERNAL result object that IS the materialized answer to applying a spec (or a DOM capture) to a concrete source forest. It NEVER crosses the wire (unlike RenderProjectionSpec, the request handle): the client keeps sending a spec and keeps receiving the same serialized outputs (preview_markdown / preview_tree / rows / render_scope) -- this object is built server-side, rendered FROM, and discarded. It is the cohesive replacement for the old ever-growing bag of loose composer side-channel params (focus_path / focus_leaf / focus_index_path / body_suppressed_ids / inline _min_md_depth_in_subtree). Fields: document_forest (the complete projected+sorted+since forest -- AUTHORITY for rows, row identity/occurrence, focus resolution, and the rebase baseline; NEVER shrunk by focus); render_forest (exactly what the bottom renderer consumes: whole document for focus None, or the note-PRESERVING option-Y breadcrumb+subtree for a singleton focus -- notes are NEVER blanked, per v3.1 hazard-a); policy_by_occurrence (a RenderPolicy keyed in RENDER-FOREST coordinates -- the rebase baseline VALUES come from the unpruned document_forest but are re-keyed to render coords per v3.3 #1/#2, and the breadcrumb body-suppression set is occurrence/index-path keyed); document_rows (derived from document_forest so focusing never shrinks the top-half list); focus (canonical row-focus dict or None); node_count/depth (focused stats over render_forest). Frozen value object; introduced in Step 5 and WIRED through Steps 6-12b: every production render path (render_stage2_filter_sort, _render_slice_row_view, compose_markdown_modal_view, the DOM-capture dispatch) materializes through it, and the composer/serializer consume render_forest + policy_by_occurrence.,
 # ]
 @dataclass(frozen=True)
 class MaterializedRenderDocument:
@@ -476,9 +476,9 @@ class MaterializedRenderDocument:
 
 # @beacon[
 #   id=cache-render-spec@render-projection-spec,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,glimpse-render,
 #   kind=ast,
-#   comment=THE normalized cache-render request object -- the keystone of the cache-render pipeline. ONE immutable, frozen dataclass every cache-projected render (raw root dump / slice / slice+override / Lightning Rod) normalizes to before projection+render, so the same shared render pipeline is driven identically from EITHER origin: the SERVER (glimpse / lightning_rod MCP tools, and the push twin _glimpse_push_slice_to_modal) OR the CLIENT (Apply button, Refresh, row click, Lightning Rod ribbon). The origin fills the object with what it already knows and passes it through -- the server NEVER queries the client for a value it can supply itself (a server push forwards headings_only explicitly rather than inheriting the client dock toggle). Field groups: SOURCE/SCOPE identity (kind + root_uuid + group_id/group_name + opaque lightning selection); SELECTION/TRAVERSAL knobs (match_scope = WHERE to look for a tag/text match; descend_policy = HOW FAR to walk, a Phase-1 traversal boundary; exclude_completed); VIEW knobs (sort_by [wire spelling 'none'|'created'|'modified'] / sort_direction / since / headings_only / ancestor_notes [U6 teaching opt-out of the chronological ancestor-note suppression, default false]); OUTPUT/RENDER contract (as_markdown / content_format / tree_mode). Two orthogonal axes kept strictly separate and NEVER conflated: match_scope (selection predicate) vs descend_policy+exclude_completed (traversal) -- and descend_policy lives at the TOP LEVEL, never inside a Lightning Rod selection (which is about WHAT matches, not how far to walk) and never in Phase 2/3/4 (presentation policy). Two classmethod normalizers -- normalize_from_glimpse_args (the glimpse/lightning_rod public-arg surface) and normalize_from_modal_frame (an incoming client Apply/push frame) -- both encode the (slice_group, root_uuid, lightning) -> kind truth table identically (lightning>override>slice>raw_root); from_render_spec_blob deserializes the opaque wire blob through that SAME normalizer. sort_by_internal() is the ONE wire('none')<->internal(None) translation; to_render_scope_fields() serializes the scope-echo knobs for the server render_scope echo; to_render_spec_blob() serializes the FULL spec (incl. the opaque lightning selection) as the nested render_spec wire blob. WIRE CONTRACT: the nested render_spec blob is the SOLE scope/view contract on every render_slice_modal / render_slice_row / apply_slice_in_dock frame -- the only flat frame keys are the transport envelope (action / request_id / endpoint_id / row / max_prerender_chars). There is NO flat-scope-field fallback anywhere (client producers send blob-only; the server reads blob-only; the tab-side push receiver reconstructs the spec from the blob). BOTH origins are fully wired through this object: SERVER -- glimpse / lightning_rod / _glimpse_push_slice_to_modal build the spec (normalize_from_glimpse_args -> with_overrides(resolved scope)) and derive render_scope FROM it via the ONE bridge _compose_render_scope_from_spec (whose sole delegate is the scalar _compose_render_scope -- the single render_scope birthplace); _handle_render_slice_modal builds ONE incoming_spec (normalize_from_modal_frame) and derives every scope/view local from it. CLIENT -- requestSliceModalRender / requestSliceRowRender send frame.render_spec only; dockedSliceContext.render_spec is the SOLE client scope handle (adoptRenderScope -> normalizeRenderScopeToSpec), reused verbatim by Refresh + per-row re-render. So this object is the one and only cache-render request contract on BOTH origins.
+#   comment=THE normalized cache-render request object -- the keystone of the cache-render pipeline. ONE immutable, frozen dataclass every cache-projected render (raw root dump / slice / slice+override / Lightning Rod) normalizes to before projection+render, so the same shared render pipeline is driven identically from EITHER origin: the SERVER (glimpse / lightning_rod MCP tools, and the push twin _glimpse_push_slice_to_modal) OR the CLIENT (Apply button, Refresh, row click, Lightning Rod ribbon). The origin fills the object with what it already knows and passes it through -- the server NEVER queries the client for a value it can supply itself (a server push forwards headings_only explicitly rather than inheriting the client dock toggle). Field groups: SOURCE/SCOPE identity (kind + root_uuid + group_id/group_name + opaque lightning selection); SELECTION/TRAVERSAL knobs (match_scope = WHERE to look for a tag/text match; descend_policy = HOW FAR to walk, a Phase-1 traversal boundary; exclude_completed); VIEW knobs (sort_by [wire spelling 'none'|'created'|'modified'] / sort_direction / since / headings_only / ancestor_notes [U6 teaching opt-out of the chronological ancestor-note suppression, default false]); OUTPUT/RENDER contract (as_markdown / content_format / tree_mode). Two orthogonal axes kept strictly separate and NEVER conflated: match_scope (selection predicate) vs descend_policy+exclude_completed (traversal) -- and descend_policy lives at the TOP LEVEL, never inside a Lightning Rod selection (which is about WHAT matches, not how far to walk) and never in Phase 2/3/4 (presentation policy). Two classmethod normalizers -- normalize_from_glimpse_args (the glimpse/lightning_rod public-arg surface) and normalize_from_modal_frame (an incoming client Apply/push frame) -- both encode the (slice_group, root_uuid, lightning) -> kind truth table identically (lightning>override>slice>raw_root); from_render_spec_blob deserializes the opaque wire blob through that SAME normalizer. sort_by_internal() is the ONE wire('none')<->internal(None) translation; to_render_scope_fields() serializes the scope-echo knobs for the server render_scope echo; to_render_spec_blob() serializes the FULL spec (incl. the opaque lightning selection) as the nested render_spec wire blob. WIRE CONTRACT: the nested render_spec blob is the SOLE scope/view contract on every render_slice_modal / render_slice_row / apply_slice_in_dock frame -- the only flat frame keys are the transport envelope (action / request_id / endpoint_id / row / max_prerender_chars). There is NO flat-scope-field fallback anywhere (client producers send blob-only; the server reads blob-only; the tab-side push receiver reconstructs the spec from the blob). BOTH origins are fully wired through this object: SERVER -- glimpse / lightning_rod / _glimpse_push_slice_to_modal build the spec (normalize_from_glimpse_args -> with_overrides(resolved scope)) and derive render_scope FROM it via the ONE bridge _compose_render_scope_from_spec (whose sole delegate is the scalar _compose_render_scope -- the single render_scope birthplace); _handle_render_slice_modal builds ONE incoming_spec (normalize_from_modal_frame) and derives every scope/view local from it. CLIENT -- requestSliceModalRender / requestSliceRowRender send frame.render_spec only; dockedSliceContext.render_spec is the SOLE client scope handle (adoptRenderScope -> normalizeRenderScopeToSpec), reused verbatim by Refresh + per-row re-render. So this object is the one and only cache-render request contract on BOTH origins.,
 # ]
 @dataclass(frozen=True)
 class RenderProjectionSpec:
@@ -615,6 +615,12 @@ class RenderProjectionSpec:
     def is_lightning(self) -> bool:
         return self.kind == "lightning_rod"
 
+    # @beacon[
+    #   id=auto-beacon@RenderProjectionSpec.with_overrides-5b1j,
+    #   role=RenderProjectionSpec.with_overrides,
+    #   slice_labels=glimpse-render,
+    #   kind=ast,
+    # ]
     def with_overrides(self, **changes: Any) -> "RenderProjectionSpec":
         """RAW, INTERNAL field replacement (frozen-safe ``dataclasses.replace``).
 
@@ -722,6 +728,12 @@ class RenderProjectionSpec:
             kind_hint=self.kind,
         )
 
+    # @beacon[
+    #   id=auto-beacon@RenderProjectionSpec.to_render_scope_fields-bu8v,
+    #   role=RenderProjectionSpec.to_render_scope_fields,
+    #   slice_labels=glimpse-render,
+    #   kind=ast,
+    # ]
     def to_render_scope_fields(self) -> dict[str, Any]:
         """Serialize the NORMALIZED, non-selection fields for ``render_scope``.
 
@@ -748,6 +760,12 @@ class RenderProjectionSpec:
             "tree_mode": self.tree_mode if self.tree_mode in TREE_MODES else "render_tree",
         }
 
+    # @beacon[
+    #   id=auto-beacon@RenderProjectionSpec.to_render_spec_blob-ql9t,
+    #   role=RenderProjectionSpec.to_render_spec_blob,
+    #   slice_labels=glimpse-render,
+    #   kind=ast,
+    # ]
     def to_render_spec_blob(self) -> dict[str, Any]:
         """Serialize the FULL spec as the nested ``render_spec`` wire blob.
 
@@ -795,6 +813,12 @@ class RenderProjectionSpec:
     # ------------------------------------------------------------ normalizers
 
     @classmethod
+    # @beacon[
+    #   id=auto-beacon@RenderProjectionSpec.normalize_from_glimpse_args-d2ep,
+    #   role=RenderProjectionSpec.normalize_from_glimpse_args,
+    #   slice_labels=glimpse-render,
+    #   kind=ast,
+    # ]
     def normalize_from_glimpse_args(
         cls,
         *,
@@ -931,6 +955,12 @@ class RenderProjectionSpec:
         )
 
     @classmethod
+    # @beacon[
+    #   id=auto-beacon@RenderProjectionSpec.from_render_spec_blob-j5zl,
+    #   role=RenderProjectionSpec.from_render_spec_blob,
+    #   slice_labels=glimpse-render,
+    #   kind=ast,
+    # ]
     def from_render_spec_blob(cls, blob: dict[str, Any]) -> "RenderProjectionSpec":
         """Deserialize a nested ``render_spec`` wire blob into a spec.
 
@@ -984,6 +1014,12 @@ class RenderProjectionSpec:
         )
 
     @classmethod
+    # @beacon[
+    #   id=auto-beacon@RenderProjectionSpec.normalize_from_modal_frame-qdjz,
+    #   role=RenderProjectionSpec.normalize_from_modal_frame,
+    #   slice_labels=glimpse-render,
+    #   kind=ast,
+    # ]
     def normalize_from_modal_frame(cls, data: dict[str, Any] | None) -> "RenderProjectionSpec":
         """Normalize an incoming ``render_slice_modal`` / push frame dict.
 

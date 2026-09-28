@@ -140,7 +140,7 @@ _TRANSPORT_ENTITY_RE = re.compile(
 
 # @beacon[
 #   id=auto-beacon@validate_beacon_comment_text-val1,
-#   slice_labels=carto-rev-markdown-quick,nexus--tags,
+#   slice_labels=carto-rev-markdown-quick,nexus--tags,beacon-writeback,
 #   kind=ast,
 #   comment=THE ONE beacon-comment validator (SPEC v5 §3), shared by every mutation ingress. Rejects LF/CR/NUL, all other C0 controls, DEL, C1 controls, U+2028/U+2029, block delimiters (/* */ <!-- -->), beacon delimiters (@beacon[ / BEACON (), and Workflowy transport-entity patterns (named lt/gt/amp/quot + decimal/hex numeric refs -- fixpoint rule B). Applies the single-home leading-decoration strip so the accepted value is a fixpoint of the F12 round-trip (fixpoint rule A). Empty/whitespace normalizes to None. Commas, = and ] are SAFE and never rejected (Dan's ruling) -- internal AND trailing.,
 # ]
@@ -212,6 +212,12 @@ def validate_beacon_comment_text(value: Any) -> Optional[str]:
     return comment
 
 
+# @beacon[
+#   id=auto-beacon@_parser_normalize_comment_value-l0ro,
+#   role=_parser_normalize_comment_value,
+#   slice_labels=beacon-writeback,
+#   kind=ast,
+# ]
 def _parser_normalize_comment_value(value: Optional[str]) -> str:
     """Replicate the legacy beacon field parser's rebuild-time normalization.
 
@@ -234,6 +240,12 @@ def _parser_normalize_comment_value(value: Optional[str]) -> str:
 
 
 @dataclass(frozen=True)
+# @beacon[
+#   id=auto-beacon@BeaconCommentIntent-le7f,
+#   role=BeaconCommentIntent,
+#   slice_labels=beacon-writeback,
+#   kind=ast,
+# ]
 class BeaconCommentIntent:
     """The typed comment intent carried by a mutation operation.
 
@@ -265,6 +277,12 @@ class BeaconCommentIntent:
 
 
 @dataclass(frozen=True)
+# @beacon[
+#   id=auto-beacon@BeaconWriteIntent-w15i,
+#   role=BeaconWriteIntent,
+#   slice_labels=beacon-writeback,
+#   kind=ast,
+# ]
 class BeaconWriteIntent:
     """The authoritative write intent populated at plan construction.
 
@@ -283,6 +301,12 @@ class BeaconWriteIntent:
 
 
 @dataclass(frozen=True)
+# @beacon[
+#   id=auto-beacon@CommentResolution-nr8j,
+#   role=CommentResolution,
+#   slice_labels=beacon-writeback,
+#   kind=ast,
+# ]
 class CommentResolution:
     """The resolve result: outcome + resolved value + conflict detail.
 
@@ -309,7 +333,7 @@ class CommentResolution:
 
 # @beacon[
 #   id=auto-beacon@resolve_beacon_comment-res1,
-#   slice_labels=carto-rev-markdown-quick,nexus--tags,
+#   slice_labels=carto-rev-markdown-quick,nexus--tags,beacon-writeback,
 #   kind=ast,
 #   comment=THE ONE comment resolver (SPEC v5 §5 step 7 ordered contract). NORMALIZATION FIRST: requested / note_comment / disk_comment are all compared in parser-normalized form (trailing run of , and ] stripped, replicating the legacy field parser) and the value WRITTEN is the normalized form. preserve never rejects (disk value wins, note fallback, divergence is NOT an error). fill_if_empty evaluates the DISK field in order: divergent note+disk -> conflict_divergent; disk == requested -> idempotent; disk != requested -> conflict_existing; disk empty + note != requested -> conflict_existing; disk empty (note empty or == requested) -> fill (materialize; a re-run then noops via the idempotent rule -- invariant 10).,
 # ]

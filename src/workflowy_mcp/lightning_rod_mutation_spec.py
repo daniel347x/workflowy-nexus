@@ -55,6 +55,12 @@ def _coerce_tag_list(value: Any) -> list[str]:
 
 
 @dataclass(frozen=True)
+# @beacon[
+#   id=auto-beacon@BeaconMutationOperation-pnha,
+#   role=BeaconMutationOperation,
+#   slice_labels=beacon-writeback,
+#   kind=ast,
+# ]
 class BeaconMutationOperation:
     """ONE normalized mutation operation (frozen).
 
@@ -79,6 +85,12 @@ class BeaconMutationOperation:
 
 
 @dataclass(frozen=True)
+# @beacon[
+#   id=auto-beacon@LightningRodMutationSpec-mulk,
+#   role=LightningRodMutationSpec,
+#   slice_labels=beacon-writeback,
+#   kind=ast,
+# ]
 class LightningRodMutationSpec:
     """ONE normalized, immutable beacon-mutation request (frozen).
 
@@ -273,6 +285,12 @@ class LightningRodMutationSpec:
 
 
 @dataclass(frozen=True)
+# @beacon[
+#   id=auto-beacon@BeaconWritePlan-mrug,
+#   role=BeaconWritePlan,
+#   slice_labels=beacon-writeback,
+#   kind=ast,
+# ]
 class BeaconWritePlan:
     """The executable per-item commit operand (§5 step 11).
 

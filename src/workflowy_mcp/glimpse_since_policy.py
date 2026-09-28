@@ -68,9 +68,9 @@ SINCE_DIRECTIONS = ("asc", "desc")
 
 # @beacon[
 #   id=since-policy@since-spec,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,glimpse-render,
 #   kind=ast,
-#   comment=THE opaque `since` handle: a normalized, immutable membership-filter request carrying its OWN timestamp axis (created|modified) + direction (asc|desc), so the date-form pivots (window / curated) measure branch-dates against the axis the SINCE object names rather than borrowing the PRESENTATION sort. form is 'window'|'item_count'|'curated'; window_seconds is set for a window, count for item_count, both None for curated. axis/direction default to created/asc and are INERT for form=='item_count' (a pure tail-count over the forest's current order has no date pivot). A raw human/API token string is parsed ONLY at the edge by since_from_edge, which delegates to SinceCodec.from_token; interior code carries SinceSpec or None only. since_to_wire serializes SinceSpec to an object dict or None; since_from_wire reads that object dict back and rejects strings. Display token text is produced only by SinceCodec.to_token.
+#   comment=THE opaque `since` handle: a normalized, immutable membership-filter request carrying its OWN timestamp axis (created|modified) + direction (asc|desc), so the date-form pivots (window / curated) measure branch-dates against the axis the SINCE object names rather than borrowing the PRESENTATION sort. form is 'window'|'item_count'|'curated'; window_seconds is set for a window, count for item_count, both None for curated. axis/direction default to created/asc and are INERT for form=='item_count' (a pure tail-count over the forest's current order has no date pivot). A raw human/API token string is parsed ONLY at the edge by since_from_edge, which delegates to SinceCodec.from_token; interior code carries SinceSpec or None only. since_to_wire serializes SinceSpec to an object dict or None; since_from_wire reads that object dict back and rejects strings. Display token text is produced only by SinceCodec.to_token.,
 # ]
 @dataclass(frozen=True)
 class SinceSpec:
@@ -126,9 +126,9 @@ class SinceSpec:
 
 # @beacon[
 #   id=since-policy@render-is-chronological,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,glimpse-render,
 #   kind=ast,
-#   comment=THE chronological-render predicate (U6, ap:E03BN3 -- Dan's ruling 'any chronological sort of any form => never display ancestor notes'): True iff a render is CHRONOLOGICAL -- a resolved presentation sort_by of 'created' or 'modified' (EITHER direction) OR ANY since (window / curated / item_count). An item-count since ('last N') ALONE counts since CF-13 = Option A (Dan's ruling 2026-09-22, relayed Manager-Session-033; supersedes U6 ap:UXYCID §2 invariant 6 + §9 tests 3/10): a bare item-count tail withholds ancestor notes exactly like the date forms, while its excerpt order STAYS document order -- the tail remains a positional trim with inert axis/direction, and the predicate classifies NOTE PRESENTATION only, never ordering. Callers evaluate it on the RESOLVED sort_by (after slice-group default inheritance; None/'none' = document order) and on the SinceSpec actually handed to Stage-2 prep. THE single definition of 'chronological' every materializer-fed render surface consults to decide ancestor-note body suppression (the third RenderPolicy cause, occurrence-keyed, computed ONLY inside materialize_from_document_forest). Direction is deliberately NOT a parameter: created OR modified, asc OR desc -- one rule, no created/modified distinction.
+#   comment=THE chronological-render predicate (U6, ap:E03BN3 -- Dan's ruling 'any chronological sort of any form => never display ancestor notes'): True iff a render is CHRONOLOGICAL -- a resolved presentation sort_by of 'created' or 'modified' (EITHER direction) OR ANY since (window / curated / item_count). An item-count since ('last N') ALONE counts since CF-13 = Option A (Dan's ruling 2026-09-22, relayed Manager-Session-033; supersedes U6 ap:UXYCID §2 invariant 6 + §9 tests 3/10): a bare item-count tail withholds ancestor notes exactly like the date forms, while its excerpt order STAYS document order -- the tail remains a positional trim with inert axis/direction, and the predicate classifies NOTE PRESENTATION only, never ordering. Callers evaluate it on the RESOLVED sort_by (after slice-group default inheritance; None/'none' = document order) and on the SinceSpec actually handed to Stage-2 prep. THE single definition of 'chronological' every materializer-fed render surface consults to decide ancestor-note body suppression (the third RenderPolicy cause, occurrence-keyed, computed ONLY inside materialize_from_document_forest). Direction is deliberately NOT a parameter: created OR modified, asc OR desc -- one rule, no created/modified distinction.,
 # ]
 def render_is_chronological(
     sort_by: str | None,
@@ -184,9 +184,9 @@ def render_is_chronological(
 
 # @beacon[
 #   id=since-policy@since-codec,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,nexus--architecture,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,nexus--architecture,glimpse-render,
 #   kind=ast,
-#   comment=THE Python since token codec. Owns the human/API token grammar only: SinceCodec.from_token parses tokens like '1w' / 'last 10' / 'curated' into SinceSpec, and SinceCodec.to_token renders a SinceSpec as the canonical display token. It does NOT read or write the interior wire shape; wire paths use since_from_wire / since_to_wire.
+#   comment=THE Python since token codec. Owns the human/API token grammar only: SinceCodec.from_token parses tokens like '1w' / 'last 10' / 'curated' into SinceSpec, and SinceCodec.to_token renders a SinceSpec as the canonical display token. It does NOT read or write the interior wire shape; wire paths use since_from_wire / since_to_wire.,
 # ]
 class SinceCodec:
     """Codec for the human/API since token grammar.
@@ -256,9 +256,9 @@ class SinceCodec:
 
 # @beacon[
 #   id=since-policy@since-from-edge,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,nexus--architecture,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,nexus--architecture,glimpse-render,
 #   kind=ast,
-#   comment=EDGE-ONLY Python ingester for public/human/API input. Accepts only the public edge shape (a token string or None), delegates token parsing to SinceCodec.from_token, and returns SinceSpec|None. Interior wire/blob/render-spec paths must call since_from_wire instead, which rejects strings.
+#   comment=EDGE-ONLY Python ingester for public/human/API input. Accepts only the public edge shape (a token string or None), delegates token parsing to SinceCodec.from_token, and returns SinceSpec|None. Interior wire/blob/render-spec paths must call since_from_wire instead, which rejects strings.,
 # ]
 def since_from_edge(value: str | None) -> "SinceSpec | None":
     """Normalize the public edge since argument to SinceSpec/None.
@@ -317,9 +317,9 @@ def since_from_wire(value: Any) -> "SinceSpec | None":
 
 # @beacon[
 #   id=since-policy@since-to-wire,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,nexus--architecture,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,nexus--architecture,glimpse-render,
 #   kind=ast,
-#   comment=INTERIOR Py wire writer for `since`. Serializes SinceSpec|None to object-dict-or-None only; it never emits a token string. Human-readable token strings belong solely to SinceCodec.to_token for display.
+#   comment=INTERIOR Py wire writer for `since`. Serializes SinceSpec|None to object-dict-or-None only; it never emits a token string. Human-readable token strings belong solely to SinceCodec.to_token for display.,
 # ]
 
 def since_to_wire(spec: "SinceSpec | None") -> dict[str, Any] | None:
@@ -589,9 +589,9 @@ def branch_timestamp_key(
 
 # @beacon[
 #   id=since-policy@reorder-tree-by-timestamp,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,glimpse-render,
 #   kind=ast,
-#   comment=SHARED timestamp-sort pre-pass for the Markdown modal AND as_markdown GLIMPSE (and the `since` prune's re-merge). Reorders a visible node forest by leaf createdAt (created) or branch-max modifiedAt (modified), then trie-merges the sorted root->leaf branches so a shared ancestor straddled by an out-of-cluster branch RE-EMITS its file leader/breadcrumb. sort_by=None is identity passthrough. Returns a NEW shadow tree (inputs never mutated); every leaf keeps its FULL ancestor path so the composer's regime-threading + per-file H1 rebase + md-in-md all stay correct by construction. Keys join the /nodes-export cache by UUID (DOM payload has no timestamps); a UUID absent from the cache sinks last. Branch-date rule delegated to branch_timestamp_key so the SORT and the `since` pivot share ONE definition. WorkFlowyClientNexus._reorder_tree_by_timestamp delegates here.
+#   comment=SHARED timestamp-sort pre-pass for the Markdown modal AND as_markdown GLIMPSE (and the `since` prune's re-merge). Reorders a visible node forest by leaf createdAt (created) or branch-max modifiedAt (modified), then trie-merges the sorted root->leaf branches so a shared ancestor straddled by an out-of-cluster branch RE-EMITS its file leader/breadcrumb. sort_by=None is identity passthrough. Returns a NEW shadow tree (inputs never mutated); every leaf keeps its FULL ancestor path so the composer's regime-threading + per-file H1 rebase + md-in-md all stay correct by construction. Keys join the /nodes-export cache by UUID (DOM payload has no timestamps); a UUID absent from the cache sinks last. Branch-date rule delegated to branch_timestamp_key so the SORT and the `since` pivot share ONE definition. WorkFlowyClientNexus._reorder_tree_by_timestamp delegates here.,
 # ]
 def reorder_tree_by_timestamp(
     nodes: list[dict[str, Any]] | None,
@@ -855,9 +855,9 @@ def prune_tree_since(
 
 # @beacon[
 #   id=since-policy@compute-curated-high-water-mark,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,glimpse-render,
 #   kind=ast,
-#   comment=GLIMPSE `since="curated"` FORM-B PIVOT (the self-maintaining curation cursor). Walks the /nodes-export cache subtree under root_uuid, finds every CURATED node (curated_predicate(name, note) True -- the caller injects f8_slice_policy.node_is_curated_for_prefixes, deliberately looser than slice MEMBERSHIP on the triage axis: --deprecated variants still count, because deprecating a tag is itself a curation act; the --suppress/--expand PRESENTATION variants do NOT count and never move the mark -- Session-019 curated-cursor fix), computes each curated node's branch-date via the SHARED branch_timestamp_key over its root->leaf cache path, and returns the MAX (ascending; MIN descending) = the high-water mark. Returns None when NOTHING under root is curated (whole subtree is the uncurated tail). curated_predicate is passed IN (not imported) so this module needs no f8_slice_policy dependency -> zero import-cycle risk; the walk itself is postfix-agnostic -- the curation semantics live entirely in the injected predicate. server._compute_curated_high_water_mark delegates here.
+#   comment=GLIMPSE `since="curated"` FORM-B PIVOT (the self-maintaining curation cursor). Walks the /nodes-export cache subtree under root_uuid, finds every CURATED node (curated_predicate(name, note) True -- the caller injects f8_slice_policy.node_is_curated_for_prefixes, deliberately looser than slice MEMBERSHIP on the triage axis: --deprecated variants still count, because deprecating a tag is itself a curation act; the --suppress/--expand PRESENTATION variants do NOT count and never move the mark -- Session-019 curated-cursor fix), computes each curated node's branch-date via the SHARED branch_timestamp_key over its root->leaf cache path, and returns the MAX (ascending; MIN descending) = the high-water mark. Returns None when NOTHING under root is curated (whole subtree is the uncurated tail). curated_predicate is passed IN (not imported) so this module needs no f8_slice_policy dependency -> zero import-cycle risk; the walk itself is postfix-agnostic -- the curation semantics live entirely in the injected predicate. server._compute_curated_high_water_mark delegates here.,
 # ]
 def compute_curated_high_water_mark(
     *,
@@ -945,9 +945,9 @@ def compute_curated_high_water_mark(
 
 # @beacon[
 #   id=since-policy@prune-tree-to-last-leaf-count,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,glimpse-render,
 #   kind=ast,
-#   comment=GLIMPSE `since="last N"` FORM-C prune -- the ITEM-COUNT tail filter. Runs LAST, exactly like the date prune, on the already-final (optionally sorted) forest, but is orthogonal to the sort: it does NOT require sort_by (unlike Form A/B whose pivot is a branch-DATE) because 'the last N' is defined purely by the forest's CURRENT leaf order. Counts LEAVES only (a node with no dict children in the final forest; hidden descendants are already absent) via the SHARED collect_leaf_branches, keeps the LAST N leaf branches in that order (the tail: most-recent under an ascending chronological sort, earliest under descending, last-in-document-order when unsorted), and rebuilds via the SHARED _rebuild_forest_from_kept_leaves. When N >= leaf count the whole forest is returned unchanged (by identity of the kept set). Does NOT re-sort/re-merge -- the input order IS the truth (first pass: no nestedness weighting; a subtree with K leaves consumes K of the count). Returns a NEW forest; [] only if the forest has no leaves at all. Pure; inputs never mutated.
+#   comment=GLIMPSE `since="last N"` FORM-C prune -- the ITEM-COUNT tail filter. Runs LAST, exactly like the date prune, on the already-final (optionally sorted) forest, but is orthogonal to the sort: it does NOT require sort_by (unlike Form A/B whose pivot is a branch-DATE) because 'the last N' is defined purely by the forest's CURRENT leaf order. Counts LEAVES only (a node with no dict children in the final forest; hidden descendants are already absent) via the SHARED collect_leaf_branches, keeps the LAST N leaf branches in that order (the tail: most-recent under an ascending chronological sort, earliest under descending, last-in-document-order when unsorted), and rebuilds via the SHARED _rebuild_forest_from_kept_leaves. When N >= leaf count the whole forest is returned unchanged (by identity of the kept set). Does NOT re-sort/re-merge -- the input order IS the truth (first pass: no nestedness weighting; a subtree with K leaves consumes K of the count). Returns a NEW forest; [] only if the forest has no leaves at all. Pure; inputs never mutated.,
 # ]
 def prune_tree_to_last_leaf_count(
     nodes: list[dict[str, Any]] | None,
@@ -998,9 +998,9 @@ def prune_tree_to_last_leaf_count(
 
 # @beacon[
 #   id=since-policy@classify-since-token,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,glimpse-render,
 #   kind=ast,
-#   comment=THE single classifier for a `since` token's FORM + PRECONDITIONS, consulted by BOTH the cheap upstream fail-fast guard (glimpse() dispatcher + the modal handlers' early reject) AND the final apply_since_to_forest application, so the rule set (which form, does it need an axis, does it require a slice group, is the token malformed) lives in ONE place and the two layers only differ in WHEN they consult it and WHICH dispatch facts they supply (only the dispatcher knows 'is a slice_group present?'). Returns {form, requires_axis, requires_slice_group, error}. requires_axis (renamed from the former requires_sort in the since<->sort DECOUPLE) means 'this form's pivot is a branch-DATE so it needs a timestamp AXIS' -- and the axis is ALWAYS supplied by the SinceSpec object (default created/asc), so it is satisfied-by-construction and callers no longer reject a date-form since for lacking a presentation sort (that was Seam B). form is 'item_count'|'window'|'curated'|None (None => no `since`). error is a human string for a MALFORMED token (bad 'last N' / bad window); the axis/slice-group PRECONDITIONS are reported as booleans (the caller combines requires_slice_group with the facts it owns to decide whether to reject; requires_axis needs no rejection anymore). Pure; no I/O; adding a new `since` value = one edit here + its prune in apply_since_to_forest, and the upstream guards inherit the new preconditions for free.
+#   comment=THE single classifier for a `since` token's FORM + PRECONDITIONS, consulted by BOTH the cheap upstream fail-fast guard (glimpse() dispatcher + the modal handlers' early reject) AND the final apply_since_to_forest application, so the rule set (which form, does it need an axis, does it require a slice group, is the token malformed) lives in ONE place and the two layers only differ in WHEN they consult it and WHICH dispatch facts they supply (only the dispatcher knows 'is a slice_group present?'). Returns {form, requires_axis, requires_slice_group, error}. requires_axis (renamed from the former requires_sort in the since<->sort DECOUPLE) means 'this form's pivot is a branch-DATE so it needs a timestamp AXIS' -- and the axis is ALWAYS supplied by the SinceSpec object (default created/asc), so it is satisfied-by-construction and callers no longer reject a date-form since for lacking a presentation sort (that was Seam B). form is 'item_count'|'window'|'curated'|None (None => no `since`). error is a human string for a MALFORMED token (bad 'last N' / bad window); the axis/slice-group PRECONDITIONS are reported as booleans (the caller combines requires_slice_group with the facts it owns to decide whether to reject; requires_axis needs no rejection anymore). Pure; no I/O; adding a new `since` value = one edit here + its prune in apply_since_to_forest, and the upstream guards inherit the new preconditions for free.,
 # ]
 def classify_since_token(token: Any) -> dict[str, Any]:
     """Classify a `since` token's form + preconditions (the shared rule set).
@@ -1093,9 +1093,9 @@ def classify_since_token(token: Any) -> dict[str, Any]:
 
 # @beacon[
 #   id=since-policy@apply-since-to-forest,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,glimpse-render,
 #   kind=ast,
-#   comment=Object-only `since` orchestrator: given an already-final forest + SinceSpec|None, it reads the object's form/axis/direction/count/window_seconds fields, computes the pivot when needed, runs the matching prune, and builds the since_applied echo. Token grammar is edge-only and is not visible here. Pure; no I/O (curated pivot is injected, not computed here).
+#   comment=Object-only `since` orchestrator: given an already-final forest + SinceSpec|None, it reads the object's form/axis/direction/count/window_seconds fields, computes the pivot when needed, runs the matching prune, and builds the since_applied echo. Token grammar is edge-only and is not visible here. Pure; no I/O (curated pivot is injected, not computed here).,
 # ]
 def apply_since_to_forest(
     nodes: list[dict[str, Any]] | None,

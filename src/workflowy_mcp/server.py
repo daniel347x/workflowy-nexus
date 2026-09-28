@@ -529,7 +529,7 @@ def _ws_cache_boundary(label: str):
 # @beacon[
 #   id=auto-beacon@get_ws_connection-bjsi,
 #   role=ƒ get_ws_connection(),
-#   slice_labels=f9-f12-handlers,ra-carto-jobs,ra-websocket,nexus--glimpse-extension,core-v1-keep,
+#   slice_labels=f9-f12-handlers,ra-carto-jobs,ra-websocket,nexus--glimpse-extension,core-v1-keep,nexus--broker,
 #   kind=ast,
 # ]
 def get_ws_connection():
@@ -541,7 +541,7 @@ def get_ws_connection():
 # @beacon[
 #   id=svcv1@ws-close-reason,
 #   role=accessor for last distinctive WebSocket close reason (PayloadTooBig etc),
-#   slice_labels=ra-websocket,nexus--glimpse-extension,core-v1-keep,
+#   slice_labels=ra-websocket,nexus--glimpse-extension,core-v1-keep,nexus--broker,
 #   kind=ast,
 # ]
 def get_and_clear_ws_close_reason(since_monotonic: float | None = None) -> dict | None:
@@ -567,7 +567,7 @@ def get_and_clear_ws_close_reason(since_monotonic: float | None = None) -> dict 
 # @beacon[
 #   id=auto-beacon@get_ws_connection_with_grace_wait,
 #   role=async grace-wait helper that polls for a live WebSocket peer,
-#   slice_labels=ra-websocket,nexus--glimpse-extension,core-v1-keep,
+#   slice_labels=ra-websocket,nexus--glimpse-extension,core-v1-keep,nexus--broker,
 #   kind=ast,
 #   comment=Belt-and-suspenders against MV3 SW idle race. If GLIMPSE arrives while the Chrome service worker is between idle-death and chrome.alarms rescue (~30s cycle), wait up to ~6s for the SW to reconnect rather than fail immediately. Reduces user-perceived dead-window from ~30s worst-case to ~0s.,
 # ]
@@ -637,7 +637,7 @@ async def get_ws_connection_with_grace_wait(
 # @beacon[
 #   id=cache-refresh@_send_ws_json_best_effort,
 #   role=⚡ _send_ws_json_best_effort(payload),
-#   slice_labels=ra-workflowy-cache,f9-f12-handlers,ra-websocket,core-v1-keep,
+#   slice_labels=ra-workflowy-cache,f9-f12-handlers,ra-websocket,core-v1-keep,nexus--broker,
 #   kind=ast,
 # ]
 async def _send_ws_json_best_effort(payload: dict[str, Any]) -> bool:
@@ -4821,9 +4821,9 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
 # @beacon[
 #   id=f8policy@handle-compile-slice-search,
 #   role=async _handle_compile_slice_search(data, websocket),
-#   slice_labels=f8-expand,ra-websocket,nexus--glimpse-extension,
+#   slice_labels=f8-expand,ra-websocket,nexus--glimpse-extension,slices,
 #   kind=ast,
-#   comment=WebSocket handler for the slice-group copy button (action=compile_slice_search). Browser-initiated correlated request (client-minted request_id). TASK-DISPATCHED (NOT inline) so it can do a NESTED Direction-A get_slice_group_config round-trip back to the ORIGINATING tab without deadlocking the single websocket_handler pump. Reads the live slice-group config from that tab, resolves the requested group_id (or active group), and compiles the Workflowy membership search string via the single Python compiler compile_slice_search_expression (#P -#P--deprecated OR ...). Replies compile_slice_search_result with request_id + expression.
+#   comment=WebSocket handler for the slice-group copy button (action=compile_slice_search). Browser-initiated correlated request (client-minted request_id). TASK-DISPATCHED (NOT inline) so it can do a NESTED Direction-A get_slice_group_config round-trip back to the ORIGINATING tab without deadlocking the single websocket_handler pump. Reads the live slice-group config from that tab, resolves the requested group_id (or active group), and compiles the Workflowy membership search string via the single Python compiler compile_slice_search_expression (#P -#P--deprecated OR ...). Replies compile_slice_search_result with request_id + expression.,
 # ]
 @_ws_cache_boundary("ws:compile_slice_search")
 async def _handle_compile_slice_search(data: dict[str, Any], websocket) -> None:
@@ -5031,9 +5031,9 @@ async def _handle_compile_slice_search(data: dict[str, Any], websocket) -> None:
 # @beacon[
 #   id=f8policy@handle-f8-expansion-plan,
 #   role=async _handle_f8_expansion_plan(data, websocket),
-#   slice_labels=f8-expand,ra-websocket,nexus--glimpse-extension,
+#   slice_labels=f8-expand,ra-websocket,nexus--glimpse-extension,slices,
 #   kind=ast,
-#   comment=WebSocket handler for the live F8 keypress (action=f8_expansion_plan). Browser-initiated correlated request (client-minted request_id) carrying the visible DOM subtree. TASK-DISPATCHED (NOT inline) -- twin of _handle_compile_slice_search -- because it does the SAME nested Direction-A get_slice_group_config round-trip back to the originating tab to read the active slice group's prefixes + the live postfix config (one settings reader, no client-side policy). Then runs Phase 0 (validate_subtree_against_cache, fail-closed) and Phase 2 (build_expansion_plan) over the validated visible tree and replies f8_expansion_plan_result (echoing request_id) with {collapse_suppressed, collapse_deprecated, expand, warnings} for the client to execute mechanically. No fallback: on validation failure or no live tab it replies with an error the client surfaces loudly.
+#   comment=WebSocket handler for the live F8 keypress (action=f8_expansion_plan). Browser-initiated correlated request (client-minted request_id) carrying the visible DOM subtree. TASK-DISPATCHED (NOT inline) -- twin of _handle_compile_slice_search -- because it does the SAME nested Direction-A get_slice_group_config round-trip back to the originating tab to read the active slice group's prefixes + the live postfix config (one settings reader, no client-side policy). Then runs Phase 0 (validate_subtree_against_cache, fail-closed) and Phase 2 (build_expansion_plan) over the validated visible tree and replies f8_expansion_plan_result (echoing request_id) with {collapse_suppressed, collapse_deprecated, expand, warnings} for the client to execute mechanically. No fallback: on validation failure or no live tab it replies with an error the client surfaces loudly.,
 # ]
 @_ws_cache_boundary("ws:f8_expansion_plan")
 async def _handle_f8_expansion_plan(data: dict[str, Any], websocket) -> None:
@@ -5392,9 +5392,9 @@ def _slice_row_key(row: dict[str, Any]) -> str:
 # @beacon[
 #   id=slice-groups@compose-render-scope,
 #   role=_compose_render_scope(kind, group_id, group_name, root_uuid, sort_by, sort_direction, since, headings_only),
-#   slice_labels=f8-expand,nexus--md-preview,ra-websocket,nexus--glimpse-extension,core-v1-keep,nexus--architecture,
+#   slice_labels=f8-expand,nexus--md-preview,ra-websocket,nexus--glimpse-extension,core-v1-keep,nexus--architecture,glimpse-render,
 #   kind=ast,
-#   comment=Build the SERVER-AUTHORITATIVE render_scope echo object for a cache-projected render. This is the ONE object every consumer (client adoptRenderScope -> per-tab render state + ribbon widgets + footer; and the MCP push tool output) treats as the normalized ground truth of what was ACTUALLY rendered, regardless of which SURFACE (ribbon click or MCP glimpse() call) triggered the render. Carries ONLY the normalized structured render-defining fields: scope identity (kind/group_id/group_name/root_uuid) + view params (sort_by/sort_direction/since object-or-null/headings_only). There is no pre-composed display string -- the status footer is the ONE consumer that renders a human string, composing it from THESE fields, so string-composition lives in exactly one place. kind is 'slice' (group at its own root), 'slice_override' (group tags scoped to an override root), 'raw_root' (bare root_uuid raw dump, no group -> the footer labels it 'raw dump of <root8>'), or 'lightning_rod' (a temporary Lightning Rod selection via the `lightning` param, which takes PRECEDENCE). LIGHTNING SELECTION: a lightning render carries ONE opaque `selection` object {mode:'gather'|'render_tags'|'render_search'|'render_symbols', + per-mode fields (tags+postfix_policy | query/query_mode | symbols/root_uuids/favor) + match_scope} that the client round-trips VERBATIM for BEHAVIOR (routing is by selection.mode, never selection_kind). selection_kind ('gather'|'tags'|'search'|'symbols') + workflowy_search_equivalent are DERIVED from selection.mode and are DISPLAY-ONLY (footer/status-bar label). UNMOORED SIGNAL: live_gui_sync_supported is a TOP-LEVEL bool emitted for EVERY kind (+ live_gui_sync_skipped_reason naming why when False) -- False for a raw dump (no membership search), a descend_policy='stop_at_child_anchors' render (inexpressible as a Workflowy search), a search_too_many_variants refusal, or any lightning selection; the client surfaces the unmoored state on the yellow bar. It is DISPLAY/observability only, never a behavior driver. EVERY kind also carries the explicit CONTENT/TREE CONTRACT fields content_format ('markdown'|'raw_text') + tree_mode ('render_tree'|'root_only') so the client never guesses how to paint the one rendered string or populate the top-half list (only a lightning GATHER is raw_text/root_only today). Pure + deterministic; no I/O.
+#   comment=Build the SERVER-AUTHORITATIVE render_scope echo object for a cache-projected render. This is the ONE object every consumer (client adoptRenderScope -> per-tab render state + ribbon widgets + footer; and the MCP push tool output) treats as the normalized ground truth of what was ACTUALLY rendered, regardless of which SURFACE (ribbon click or MCP glimpse() call) triggered the render. Carries ONLY the normalized structured render-defining fields: scope identity (kind/group_id/group_name/root_uuid) + view params (sort_by/sort_direction/since object-or-null/headings_only). There is no pre-composed display string -- the status footer is the ONE consumer that renders a human string, composing it from THESE fields, so string-composition lives in exactly one place. kind is 'slice' (group at its own root), 'slice_override' (group tags scoped to an override root), 'raw_root' (bare root_uuid raw dump, no group -> the footer labels it 'raw dump of <root8>'), or 'lightning_rod' (a temporary Lightning Rod selection via the `lightning` param, which takes PRECEDENCE). LIGHTNING SELECTION: a lightning render carries ONE opaque `selection` object {mode:'gather'|'render_tags'|'render_search'|'render_symbols', + per-mode fields (tags+postfix_policy | query/query_mode | symbols/root_uuids/favor) + match_scope} that the client round-trips VERBATIM for BEHAVIOR (routing is by selection.mode, never selection_kind). selection_kind ('gather'|'tags'|'search'|'symbols') + workflowy_search_equivalent are DERIVED from selection.mode and are DISPLAY-ONLY (footer/status-bar label). UNMOORED SIGNAL: live_gui_sync_supported is a TOP-LEVEL bool emitted for EVERY kind (+ live_gui_sync_skipped_reason naming why when False) -- False for a raw dump (no membership search), a descend_policy='stop_at_child_anchors' render (inexpressible as a Workflowy search), a search_too_many_variants refusal, or any lightning selection; the client surfaces the unmoored state on the yellow bar. It is DISPLAY/observability only, never a behavior driver. EVERY kind also carries the explicit CONTENT/TREE CONTRACT fields content_format ('markdown'|'raw_text') + tree_mode ('render_tree'|'root_only') so the client never guesses how to paint the one rendered string or populate the top-half list (only a lightning GATHER is raw_text/root_only today). Pure + deterministic; no I/O.,
 # ]
 def _compose_render_scope(
     *,
@@ -5669,9 +5669,9 @@ def _compose_render_scope(
 
 # @beacon[
 #   id=slice-groups@compose-render-scope-from-spec,
-#   slice_labels=f8-expand,nexus--md-preview,ra-websocket,nexus--glimpse-extension,core-v1-keep,nexus--architecture,
+#   slice_labels=f8-expand,nexus--md-preview,ra-websocket,nexus--glimpse-extension,core-v1-keep,nexus--architecture,glimpse-render,
 #   kind=ast,
-#   comment=Phase-E1 SPEC-AWARE BRIDGE to the ONE render_scope composer. Given a RESOLVED RenderProjectionSpec (kind/root/group already canonicalized by the caller's resolution step -- NOT the raw incoming spec), DELEGATE to _compose_render_scope by unpacking exactly the scalar params it already takes (Option A, Dan-decided: delegate, do NOT reimplement from spec.to_render_scope_fields(), so there stays ONE render_scope-assembly implementation and this never becomes a second scope factory / caller-side fabrication site). The is_raw_dump / root_overridden booleans the scalar composer wants are read straight off the spec's kind-derived properties (spec.is_raw_dump / spec.root_overridden), and sort_by is passed via spec.sort_by_internal() (the ONE wire-'none'<->internal-None translation). search_too_many_variants is a POST-RENDER fact (not a spec input field, per invariant 5) so it is threaded as an explicit kwarg here, exactly as the scalar composer already accepts it. This is the E1 seam that lets every downstream server call site (modal handler E3, content-return GLIMPSE paths E4, push frame E5) compose render_scope FROM the same spec it projected from, instead of from a parallel bag of locals -- the two-parallel-assembly-points seam Phase E removes. Pure + deterministic; no I/O.
+#   comment=Phase-E1 SPEC-AWARE BRIDGE to the ONE render_scope composer. Given a RESOLVED RenderProjectionSpec (kind/root/group already canonicalized by the caller's resolution step -- NOT the raw incoming spec), DELEGATE to _compose_render_scope by unpacking exactly the scalar params it already takes (Option A, Dan-decided: delegate, do NOT reimplement from spec.to_render_scope_fields(), so there stays ONE render_scope-assembly implementation and this never becomes a second scope factory / caller-side fabrication site). The is_raw_dump / root_overridden booleans the scalar composer wants are read straight off the spec's kind-derived properties (spec.is_raw_dump / spec.root_overridden), and sort_by is passed via spec.sort_by_internal() (the ONE wire-'none'<->internal-None translation). search_too_many_variants is a POST-RENDER fact (not a spec input field, per invariant 5) so it is threaded as an explicit kwarg here, exactly as the scalar composer already accepts it. This is the E1 seam that lets every downstream server call site (modal handler E3, content-return GLIMPSE paths E4, push frame E5) compose render_scope FROM the same spec it projected from, instead of from a parallel bag of locals -- the two-parallel-assembly-points seam Phase E removes. Pure + deterministic; no I/O.,
 # ]
 def _compose_render_scope_from_spec(
     spec: RenderProjectionSpec,
@@ -5778,9 +5778,9 @@ def _cache_root_resolution_error(
 # @beacon[
 #   id=auto-beacon@_handle_render_slice_modal-tdq1,
 #   role=_handle_render_slice_modal,
-#   slice_labels=f8-expand,nexus--md-preview,
+#   slice_labels=f8-expand,nexus--md-preview,slices,
 #   kind=ast,
-#   comment=ONE handler for every cache-projected docked-modal render + per-row re-render (the 'Apply slice' feature). Resolves the four-cell scope truth table: slice (group_id), slice_override (group_id+root_uuid), raw_root (root_uuid only), lightning_rod (lightning{mode,...}; group-less, Phase-1-only via an injected member_predicate BY DEFAULT -- render_tags + postfix_policy='slice' (ap:IMPPTX) upgrades the cell to the shared build_stage1_base_tree funnel with one nested postfix config read). Lightning modes: gather (short-circuits to the raw-text tag outline), render_tags{tags} (DEFAULT: no config read; 'slice': one nested postfix config read), render_search{query,query_mode} (both scope via one frame root_uuid), and render_symbols{symbols,root_uuids,favor} (the tag-free beacon slice: roots via its own root_uuids -> their LCA, does one nested config read for the global-suppression filter, resolves via the shared _project_render_symbols_from_cache, and appends its unresolved/ambiguous report to the full-document reply), plus render_lens{lens,query?} (the recursive LensSpec cell: one nested config read, the shared immutable Stage-0 snapshot + transport-free _project_render_lens_from_cache, derived-LCA rooting, and explicit empty artifact). All five modes emit one opaque `selection` object into the render_scope. Then runs the shared projection -> prepare_stage2_render_forest -> rows -> snapshot-vs-single machinery and echoes the server-authoritative render_scope.
+#   comment=ONE handler for every cache-projected docked-modal render + per-row re-render (the 'Apply slice' feature). Resolves the four-cell scope truth table: slice (group_id), slice_override (group_id+root_uuid), raw_root (root_uuid only), lightning_rod (lightning{mode,...}; group-less, Phase-1-only via an injected member_predicate BY DEFAULT -- render_tags + postfix_policy='slice' (ap:IMPPTX) upgrades the cell to the shared build_stage1_base_tree funnel with one nested postfix config read). Lightning modes: gather (short-circuits to the raw-text tag outline), render_tags{tags} (DEFAULT: no config read; 'slice': one nested postfix config read), render_search{query,query_mode} (both scope via one frame root_uuid), and render_symbols{symbols,root_uuids,favor} (the tag-free beacon slice: roots via its own root_uuids -> their LCA, does one nested config read for the global-suppression filter, resolves via the shared _project_render_symbols_from_cache, and appends its unresolved/ambiguous report to the full-document reply), plus render_lens{lens,query?} (the recursive LensSpec cell: one nested config read, the shared immutable Stage-0 snapshot + transport-free _project_render_lens_from_cache, derived-LCA rooting, and explicit empty artifact). All five modes emit one opaque `selection` object into the render_scope. Then runs the shared projection -> prepare_stage2_render_forest -> rows -> snapshot-vs-single machinery and echoes the server-authoritative render_scope.,
 # ]
 @_ws_cache_boundary("ws:render_slice_modal")
 async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
@@ -8000,9 +8000,9 @@ async def _handle_bulk_materialize_markdown(data: dict[str, Any], websocket) -> 
 # @beacon[
 #   id=anchor-widget@handle-list-anchors-for-widget,
 #   role=async _handle_list_anchors_for_widget(data, websocket),
-#   slice_labels=nexus--note-sessions,nexus--glimpse-extension,ra-websocket,nexus--config,
+#   slice_labels=nexus--note-sessions,nexus--glimpse-extension,ra-websocket,nexus--config,nexus--anchors,
 #   kind=ast,
-#   comment=Browser-initiated UUID Explorer anchor-list convenience endpoint. TASK-DISPATCHED because it delegates to the SAME list_anchors MCP tool wrapper, which performs a nested Direction-A get_extension_settings read; awaiting inline would deadlock the websocket pump. Replies list_anchors_for_widget_result with the exact list_anchors payload (global anchors only; local anchors suppressed by the shared server path) plus request_id for broker/tab correlation. Client formats it as UUID/name text and copies/displays it; no client-side anchor enumeration logic.
+#   comment=Browser-initiated UUID Explorer anchor-list convenience endpoint. TASK-DISPATCHED because it delegates to the SAME list_anchors MCP tool wrapper, which performs a nested Direction-A get_extension_settings read; awaiting inline would deadlock the websocket pump. Replies list_anchors_for_widget_result with the exact list_anchors payload (global anchors only; local anchors suppressed by the shared server path) plus request_id for broker/tab correlation. Client formats it as UUID/name text and copies/displays it; no client-side anchor enumeration logic.,
 # ]
 @_ws_cache_boundary("ws:list_anchors_for_widget")
 async def _handle_list_anchors_for_widget(data: dict[str, Any], websocket) -> None:
@@ -8060,7 +8060,7 @@ async def _handle_list_anchors_for_widget(data: dict[str, Any], websocket) -> No
 # @beacon[
 #   id=auto-beacon@websocket_handler-kgmz,
 #   role=websocket_handler,
-#   slice_labels=f9-f12-handlers,ra-carto-jobs,ra-websocket,nexus--glimpse-extension,
+#   slice_labels=f9-f12-handlers,ra-carto-jobs,ra-websocket,nexus--glimpse-extension,beacon-writeback,
 #   kind=ast,
 # ]
 @_ws_cache_boundary("ws:bulk_apply_visible_nodes")
@@ -8150,7 +8150,7 @@ async def _handle_bulk_apply_visible_nodes(data: dict[str, Any], websocket) -> N
 # @beacon[
 #   id=ws@spawn-ws-result-handler,
 #   role=_spawn_ws_result_handler,
-#   slice_labels=ra-websocket,ra-carto-jobs,f9-f12-handlers,core-v1-keep,
+#   slice_labels=ra-websocket,ra-carto-jobs,f9-f12-handlers,core-v1-keep,nexus--broker,
 #   kind=ast,
 #   comment=The ONE module-level coroutine the WS reader loop spawns (via create_isolated_context_task) for the long handlers whose inline failure frame was the generic {action, success:false, node_id, error} shape, instead of awaiting the handler inline: the two F12 refresh actions and (since U4) open_node_in_windsurf / materialize_markdown_file / bulk_materialize_markdown / bulk_generate_markdown. Awaits handler(data, websocket) inside the same try/except the inline clauses carried (log_event error line, then the best-effort failure frame), so the pump keeps servicing frames while a handler runs and a failed spawned handler still reports exactly as before. Handlers whose failure frames are shaped/correlated differently own their envelopes and spawn bare (the compile_slice_search precedent),
 # ]
@@ -8404,6 +8404,12 @@ async def _handle_carto_cancel_job(data: dict[str, Any], websocket) -> None:
             pass
 
 
+# @beacon[
+#   id=auto-beacon@websocket_handler-jsnk,
+#   role=websocket_handler,
+#   slice_labels=live-dom,nexus--broker,
+#   kind=ast,
+# ]
 async def websocket_handler(websocket):
     """Handle WebSocket connections from Chrome extension.
     
@@ -10885,7 +10891,7 @@ def _visible_node_differs_from_cache(node: dict[str, Any], nodes_by_id_cache: di
 # @beacon[
 #   id=bulk-visible-apply@_is_bulk_visible_apply_candidate,
 #   role=ƒ _note_has_real_beacon_metadata_block(note: str),
-#   slice_labels=f9-f12-handlers,ra-reconcile,ra-bulk-visible-apply,ra-carto-jobs,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,nexus--tags,
+#   slice_labels=f9-f12-handlers,ra-reconcile,ra-bulk-visible-apply,ra-carto-jobs,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,nexus--tags,beacon-writeback,
 #   kind=ast,
 #   comment=Bulk-apply candidate filter for F12+3 step [3] pre-pass. Tightened May 2026 to require either an existing BEACON block OR trailing #tags - excludes plain MD_PATH-only heading nodes that cannot possibly need a disk write.,
 # ]
@@ -10964,7 +10970,7 @@ def _note_has_real_beacon_metadata_block(note: str) -> bool:
 # @beacon[
 #   id=auto-beacon@_name_has_trailing_tag,
 #   role=ƒ _name_has_trailing_tag(name: str),
-#   slice_labels=ra-bulk-visible-apply,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,nexus--tags,
+#   slice_labels=ra-bulk-visible-apply,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,nexus--tags,beacon-writeback,
 #   kind=ast,
 #   comment=Universal trailing-#tag detector shared by Class 1 (AST_QUALNAME) and Class 3 (MD_PATH) of the bulk-visible-apply candidate filter. Same shape recognized by split_name_and_tags.,
 # ]
@@ -10993,7 +10999,7 @@ def _name_has_trailing_tag(name: str) -> bool:
 # @beacon[
 #   id=auto-beacon@_is_bulk_visible_apply_candidate-zg0t,
 #   role=ƒ _is_bulk_visible_apply_candidate(node),
-#   slice_labels=ra-bulk-visible-apply,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,nexus--tags,
+#   slice_labels=ra-bulk-visible-apply,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,nexus--tags,beacon-writeback,
 #   kind=ast,
 #   comment=Bulk-visible-apply candidate filter. Class 1 (AST) and Class 3 (Markdown) both require a trailing #tag when no BEACON metadata block is present in the note. Class 2 admits any node whose note already carries a real BEACON block. See May 18 2026 archaeological-dig commentary for the full reasoning (new-paradigm name-tag-as-source-of-truth).,
 # ]
@@ -11098,7 +11104,7 @@ def _is_bulk_visible_apply_candidate(node: dict[str, Any]) -> bool:
 # @beacon[
 #   id=bulk-visible-apply@_node_name_tags_match_beacon_block_in_note,
 #   role=ƒ _node_name_tags_match_beacon_block_in_note(candidate),
-#   slice_labels=f9-f12-handlers,ra-bulk-visible-apply,ra-workflowy-cache,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,nexus--tags,
+#   slice_labels=f9-f12-handlers,ra-bulk-visible-apply,ra-workflowy-cache,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,nexus--tags,beacon-writeback,
 #   kind=ast,
 #   comment=Bulk-apply pre-filter for F12+3 step [3]. Detects nodes whose name #tags + decoration-stripped base text already match the BEACON (MD AST) block in their own note and skips them - avoiding the ~480ms-per-call cost of update_beacon_from_node_markdown's full MarkdownIt parse on a fully-synced file.,
 # ]
@@ -11362,7 +11368,7 @@ def _normalize_role_for_in_sync_compare(text: str) -> str:
 # @beacon[
 #   id=bulk-visible-apply@_bulk_apply_per_file_inner_loop,
 #   role=⚡ _bulk_apply_per_file_inner_loop(client: Any, candidate_nodes, file_name: str, summary, cancel_check, log, progress_tick),
-#   slice_labels=f9-f12-handlers,ra-bulk-visible-apply,ra-carto-jobs,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,nexus--tags,
+#   slice_labels=f9-f12-handlers,ra-bulk-visible-apply,ra-carto-jobs,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,nexus--tags,beacon-writeback,
 #   kind=ast,
 #   comment=Single-source-of-truth implementation of the F12+2/F12+3 bulk-apply per-candidate inner loop. Called from BOTH _run_carto_bulk_visible_apply_job (server.py) and run_bulk_apply_inline (markdown_generate_pipeline.py) to eliminate the duplicate-codepath gotcha that hid the original Bug #2 fix from F12+3 until a follow-up patch was needed.,
 # ]
@@ -11631,7 +11637,7 @@ async def _build_synthetic_visible_tree_from_cache(
 # @beacon[
 #   id=bulk-visible-apply@_collect_bulk_visible_apply_groups,
 #   role=ƒ _collect_bulk_visible_apply_groups(root_node, nodes_by_id_cache),
-#   slice_labels=f9-f12-handlers,ra-reconcile,ra-bulk-visible-apply,ra-carto-jobs,ra-workflowy-cache,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,nexus--tags,
+#   slice_labels=f9-f12-handlers,ra-reconcile,ra-bulk-visible-apply,ra-carto-jobs,ra-workflowy-cache,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,nexus--tags,beacon-writeback,
 #   kind=ast,
 #   comment=Walk visible tree and group bulk-apply candidates by enclosing FILE node. NOTE: deliberately NO pre-filter via _visible_node_differs_from_cache (see inline comment); every candidate flows through update_beacon_from_node_<lang>. KEY DIAGNOSTIC FOR F12+3 TIMEOUT: this is where ~533 candidates get fanned out per refresh.,
 # ]
@@ -11704,7 +11710,7 @@ def _collect_bulk_visible_apply_groups(
 # @beacon[
 #   id=bulk-visible-apply@_run_carto_bulk_visible_apply_job,
 #   role=⚡ _run_carto_bulk_visible_apply_job(job_file: str, root_node, mode: str),
-#   slice_labels=f9-f12-handlers,ra-reconcile,ra-bulk-visible-apply,ra-carto-jobs,ra-logging,ra-workflowy-cache,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,nexus--tags,
+#   slice_labels=f9-f12-handlers,ra-reconcile,ra-bulk-visible-apply,ra-carto-jobs,ra-logging,ra-workflowy-cache,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,nexus--tags,beacon-writeback,
 #   kind=ast,
 #   comment=Async runner for F12+3 step [3] bulk-apply pre-pass. Awaits nodes-export cache quiescence only (the CARTO-global quiescence gate is retired; the owning region claim provides overlap safety), calls _collect_bulk_visible_apply_groups, then loops every candidate calling client.update_beacon_from_node + (per-file) refresh_file_node_beacons. PRIMARY SUSPECT for F12+3 timeout: serializes ~533 update_beacon_from_node calls + per-file refreshes; per-call cost is the multiplier.,
 # ]
@@ -11967,7 +11973,7 @@ async def _run_carto_bulk_visible_apply_job(
 # @beacon[
 #   id=bulk-visible-apply@_start_carto_bulk_visible_apply_job,
 #   role=⚡ _start_carto_bulk_visible_apply_job(),
-#   slice_labels=f9-f12-handlers,ra-reconcile,ra-bulk-visible-apply,ra-carto-jobs,ra-logging,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,nexus--tags,
+#   slice_labels=f9-f12-handlers,ra-reconcile,ra-bulk-visible-apply,ra-carto-jobs,ra-logging,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,nexus--tags,beacon-writeback,
 #   kind=ast,
 #   comment=Entry point that allocates a CARTO_BULK_APPLY job JSON (under cartographer_jobs/) and schedules _run_carto_bulk_visible_apply_job. Called by _handle_generate_markdown_file step [3]. Logs all activity to <ts>_carto-bulk-apply-<file|folder>-<id>.{log,json}.,
 # ]
@@ -12447,7 +12453,7 @@ This is a WARNING function. You should be using GLIMPSE or ETCH instead.
 # @beacon[
 #   id=server@create_single_node_base,
 #   role=⚡ create_single_node_base(name: str, parent_id, note),
-#   slice_labels=nexus-core-v1,core-v1-keep,
+#   slice_labels=nexus-core-v1,core-v1-keep,node-ops,
 #   kind=ast,
 # ]
 async def create_single_node_base(
@@ -12482,7 +12488,7 @@ ETCH is better:
 # @beacon[
 #   id=server@create_node,
 #   role=⚡ create_node(name: str, parent_id, note, layout_mode, position, _completed: bool, secret_code),
-#   slice_labels=nexus-core-v1,core-v1-keep,
+#   slice_labels=nexus-core-v1,core-v1-keep,node-ops,
 #   kind=ast,
 # ]
 async def create_node(
@@ -12549,6 +12555,12 @@ async def create_node(
         raise
 
 
+# @beacon[
+#   id=auto-beacon@_note_wire_to_semantic-oxzr,
+#   role=_note_wire_to_semantic,
+#   slice_labels=node-ops,
+#   kind=ast,
+# ]
 def _note_wire_to_semantic(note: str) -> str:
     """Decode a stored (wire-form) Workflowy NOTE into semantic (GUI-visible) form.
 
@@ -12637,9 +12649,9 @@ def _strip_zero_width_with_index_map(text: str) -> tuple[str, list[int]]:
 
 # @beacon[
 #   id=server@_build_note_search_near_miss,
-#   slice_labels=nexus-core-v1,core-v1-keep,nexus--glimpse-extension,
+#   slice_labels=nexus-core-v1,core-v1-keep,nexus--glimpse-extension,node-ops,
 #   kind=ast,
-#   comment=Diagnostic-only residue behind node.edit note search-and-replace. Runs ONLY after exact and 1:1 Unicode-space-fold matching both miss. First probes a space-folded + zero-width-stripped view with an original-index map (never silently mutates through this non-1:1 tier); then a conservative unique visible-token anchor. When a probable region exists, returns the note's ACTUAL substring as suggested_search plus a ready-to-reissue {search,replace} suggested_edit and the first divergent Unicode codepoints. The edit report JSON is ensure_ascii=True, making invisible characters visible/copyable as \\uXXXX. Pure; no I/O.
+#   comment=Diagnostic-only residue behind node.edit note search-and-replace. Runs ONLY after exact and 1:1 Unicode-space-fold matching both miss. First probes a space-folded + zero-width-stripped view with an original-index map (never silently mutates through this non-1:1 tier); then a conservative unique visible-token anchor. When a probable region exists, returns the note's ACTUAL substring as suggested_search plus a ready-to-reissue {search,replace} suggested_edit and the first divergent Unicode codepoints. The edit report JSON is ensure_ascii=True, making invisible characters visible/copyable as \\uXXXX. Pure; no I/O.,
 # ]
 def _build_note_search_near_miss(
     semantic_note_lf: str,
@@ -12763,9 +12775,9 @@ def _splice_space_fold_match_preserving_context(
 # @beacon[
 #   id=server@_apply_note_search_replace_once,
 #   role=ƒ _apply_note_search_replace(semantic_note_lf, search, replace, replace_all=False),
-#   slice_labels=nexus-core-v1,core-v1-keep,nexus--glimpse-extension,
+#   slice_labels=nexus-core-v1,core-v1-keep,nexus--glimpse-extension,node-ops,
 #   kind=ast,
-#   comment=ONE per-entry note search authority for node.edit single/multi modes. First match by default; replace_all chooses all non-overlapping matches from the pre-entry text without reprocessing replacements. Exact matches anywhere win globally; only an exact miss permits 1:1 Unicode SPACE SEPARATOR folding. Folded matches reuse the original source-context-preserving splicer so unchanged NBSP indentation survives. Returns first index and optional tier/near_miss; replace-all adds a replacement_count. Pure text transformation, no I/O or cache mutation.
+#   comment=ONE per-entry note search authority for node.edit single/multi modes. First match by default; replace_all chooses all non-overlapping matches from the pre-entry text without reprocessing replacements. Exact matches anywhere win globally; only an exact miss permits 1:1 Unicode SPACE SEPARATOR folding. Folded matches reuse the original source-context-preserving splicer so unchanged NBSP indentation survives. Returns first index and optional tier/near_miss; replace-all adds a replacement_count. Pure text transformation, no I/O or cache mutation.,
 # ]
 def _apply_note_search_replace(
     semantic_note_lf: str, search: str, replace: str, *, replace_all: bool = False,
@@ -12833,7 +12845,7 @@ def _apply_note_search_replace(
 # @beacon[
 #   id=server@_render_note_unified_diff,
 #   role=ƒ _render_note_unified_diff(before, after, context_lines),
-#   slice_labels=nexus-core-v1,core-v1-keep,
+#   slice_labels=nexus-core-v1,core-v1-keep,node-ops,
 #   kind=ast,
 # ]
 def _render_note_unified_diff(before: str, after: str, *, context_lines: int = 3) -> str:
@@ -12921,7 +12933,7 @@ def _pinned_parent_id_for_lock(node_id: str) -> str | None:
 # @beacon[
 #   id=server@_render_note_edit_report,
 #   role=ƒ _render_note_edit_report(metadata, diff),
-#   slice_labels=nexus-core-v1,core-v1-keep,
+#   slice_labels=nexus-core-v1,core-v1-keep,node-ops,
 #   kind=ast,
 # ]
 def _render_note_edit_report(metadata: dict, diff: str) -> str:
@@ -13047,9 +13059,9 @@ def _render_note_edit_report(metadata: dict, diff: str) -> str:
 # @beacon[
 #   id=server@update_node,
 #   role=⚡ edit_node(node_id: str, name, note, note_search, note_replace, note_edits, layout_mode, _completed),
-#   slice_labels=nexus-core-v1,core-v1-keep,
+#   slice_labels=nexus-core-v1,core-v1-keep,node-ops,
 #   kind=ast,
-#   comment=Public edit surface (legacy workflowy_edit_node + consolidated node.edit). Thin wrapper over _node_edit_core with NO internal channels: every name edit runs the protected-name policy (_compose_protected_name) -- supplied trailing #tags or an added/changed leading [ap:] handle are loud ProtectedNameViolations; existing tags/AP-ID auto-preserve.
+#   comment=Public edit surface (legacy workflowy_edit_node + consolidated node.edit). Thin wrapper over _node_edit_core with NO internal channels: every name edit runs the protected-name policy (_compose_protected_name) -- supplied trailing #tags or an added/changed leading [ap:] handle are loud ProtectedNameViolations; existing tags/AP-ID auto-preserve.,
 # ]
 async def _node_edit_impl(
     node_id: str,
@@ -13201,9 +13213,9 @@ async def _node_edit_impl(
 
 # @beacon[
 #   id=server@_node_edit_core,
-#   slice_labels=nexus-core-v1,core-v1-keep,nexus--tags,nexus--note-sessions,
+#   slice_labels=nexus-core-v1,core-v1-keep,nexus--tags,nexus--note-sessions,node-ops,
 #   kind=ast,
-#   comment=Shared async core behind workflowy_edit_node / node.edit AND the narrow internal protected-region channels. Every name write is composed from ONE live GET snapshot (memoized _fetch_current_node; note search/replace and opt-in whole-note return_diff reuse the SAME node, so a name+note combo costs one read + one write) via the pure _compose_protected_name policy -- supplied trailing #tags or a new/changed leading [ap:] handle raise ProtectedNameViolation (loud, zero mutation); existing tags/AP-ID auto-preserve. Internal callers get exactly ONE narrow channel, never a generic infrastructure bypass: anchor.dock.update passes _tag_transform; anchor.point.assign_id passes _assign_ap_core; anchor.point.remove_id passes _remove_ap_id; the node emoji verbs (update_emoji / prepend_emoji / append_emoji) pass _leading_emoji_mutation; anchor.point.touch passes _touch (a content-preserving modifiedAt advance: echo the live layoutMode with zero text bytes on the wire, or fall back to an identity name recomposition when no echoable layoutMode exists; never composes text itself; returns the UNREDACTED post-write node so the caller can verify preservation); all may inject _current_node to reuse their own live read.
+#   comment=Shared async core behind workflowy_edit_node / node.edit AND the narrow internal protected-region channels. Every name write is composed from ONE live GET snapshot (memoized _fetch_current_node; note search/replace and opt-in whole-note return_diff reuse the SAME node, so a name+note combo costs one read + one write) via the pure _compose_protected_name policy -- supplied trailing #tags or a new/changed leading [ap:] handle raise ProtectedNameViolation (loud, zero mutation); existing tags/AP-ID auto-preserve. Internal callers get exactly ONE narrow channel, never a generic infrastructure bypass: anchor.dock.update passes _tag_transform; anchor.point.assign_id passes _assign_ap_core; anchor.point.remove_id passes _remove_ap_id; the node emoji verbs (update_emoji / prepend_emoji / append_emoji) pass _leading_emoji_mutation; anchor.point.touch passes _touch (a content-preserving modifiedAt advance: echo the live layoutMode with zero text bytes on the wire, or fall back to an identity name recomposition when no echoable layoutMode exists; never composes text itself; returns the UNREDACTED post-write node so the caller can verify preservation); all may inject _current_node to reuse their own live read.,
 # ]
 async def _node_edit_core(
     node_id: str,
@@ -13737,9 +13749,9 @@ def _touch_identity_tag_transform(tags: list[str]) -> list[str]:
 
 # @beacon[
 #   id=server@_node_mutate_leading_emoji_impl,
-#   slice_labels=nexus-core-v1,core-v1-keep,nexus--note-sessions,nexus--mcp-api,
+#   slice_labels=nexus-core-v1,core-v1-keep,nexus--note-sessions,nexus--mcp-api,node-ops,
 #   kind=ast,
-#   comment=THE ONE substantive implementation behind the three node leading-emoji verbs (update_emoji replace/remove, prepend_emoji before the run, append_emoji after the run). Resolves the node handle, performs one authoritative live read, composes the request through _compose_protected_name's typed narrow LeadingEmojiMutation channel, returns a true zero-write no-op when unchanged (reachable in practice only from update_emoji -- the insert verbs always change the name), and otherwise injects the SAME snapshot into _node_edit_core for one write. Only the leading emoji run of the ordinary name section is affected; AP-ID, legacy decoration before AP, ordinary title, middle/right emojis, trailing tags, and descendants are preserved. The three thin verb delegates below stay beaconless on purpose (curate, don't carpet-bomb) -- they remain Cartographer AST-mapped and symbol-resolvable under this parent.
+#   comment=THE ONE substantive implementation behind the three node leading-emoji verbs (update_emoji replace/remove, prepend_emoji before the run, append_emoji after the run). Resolves the node handle, performs one authoritative live read, composes the request through _compose_protected_name's typed narrow LeadingEmojiMutation channel, returns a true zero-write no-op when unchanged (reachable in practice only from update_emoji -- the insert verbs always change the name), and otherwise injects the SAME snapshot into _node_edit_core for one write. Only the leading emoji run of the ordinary name section is affected; AP-ID, legacy decoration before AP, ordinary title, middle/right emojis, trailing tags, and descendants are preserved. The three thin verb delegates below stay beaconless on purpose (curate, don't carpet-bomb) -- they remain Cartographer AST-mapped and symbol-resolvable under this parent.,
 # ]
 async def _node_mutate_leading_emoji_impl(
     node_handle: str,
@@ -13805,16 +13817,34 @@ async def _node_mutate_leading_emoji_impl(
         return result
 
 
+# @beacon[
+#   id=auto-beacon@_node_update_emoji_impl-a2oo,
+#   role=_node_update_emoji_impl,
+#   slice_labels=node-ops,
+#   kind=ast,
+# ]
 async def _node_update_emoji_impl(node_handle: str, emoji: str) -> dict:
     """Replace/remove the ordinary name section's leading emoji run."""
     return await _node_mutate_leading_emoji_impl(node_handle, emoji, mode="replace")
 
 
+# @beacon[
+#   id=auto-beacon@_node_prepend_emoji_impl-yln9,
+#   role=_node_prepend_emoji_impl,
+#   slice_labels=node-ops,
+#   kind=ast,
+# ]
 async def _node_prepend_emoji_impl(node_handle: str, emoji: str) -> dict:
     """Add an emoji run BEFORE the ordinary name section's leading emoji run."""
     return await _node_mutate_leading_emoji_impl(node_handle, emoji, mode="prepend")
 
 
+# @beacon[
+#   id=auto-beacon@_node_append_emoji_impl-bd8u,
+#   role=_node_append_emoji_impl,
+#   slice_labels=node-ops,
+#   kind=ast,
+# ]
 async def _node_append_emoji_impl(node_handle: str, emoji: str) -> dict:
     """Add an emoji run AFTER the ordinary name section's leading emoji run (still left of the title)."""
     return await _node_mutate_leading_emoji_impl(node_handle, emoji, mode="append")
@@ -13938,9 +13968,9 @@ async def _resolve_tag_node_id(node_id: str) -> "tuple[str | None, dict | None]"
 # @beacon[
 #   id=server@_resolve_mutator_node_id,
 #   role=resolve a mutator tool's node handle via the universal resolver (prefer=uuid, symbol allowed),
-#   slice_labels=nexus-core-v1,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,
+#   slice_labels=nexus-core-v1,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,handle-resolution,
 #   kind=ast,
-#   comment=Shared handle-resolution front door for the MUTATOR tools (workflowy_edit_node / delete_node / complete_node / uncomplete_node / move_node). Mirrors _resolve_tag_node_id but for mutators: routes the supplied handle through the Layer-3 universal resolver client.resolve_node_handle(prefer='uuid', allow_uuid=True, allow_symbol=True) so a mutator gains the SAME UUID-hallucination grace the tag tools got in Commit 1 (exact hit -> unique prefix -> ambiguous STOP -> symbol fallback) instead of posting a raw node_id to a zero-tolerance REST endpoint. UUID leg self-loads the cache (resolve-only; no map reuse downstream). DIFFERENCE from the tag path: a mutator that cannot identify its target must FAIL LOUDLY, not silently no-op -- so on ambiguous/unresolved this RAISES RuntimeError with actionable guidance (candidates listed on ambiguity) rather than returning a friendly no-op dict. On success returns the single resolved UUID. label is the tool name, used only in messages. The RAW REST client methods (WorkFlowyClientCore.update_node/move_node/...) stay exact-UUID-only by design: resolution belongs at the BOUNDARY (here), not in transport.
+#   comment=Shared handle-resolution front door for the MUTATOR tools (workflowy_edit_node / delete_node / complete_node / uncomplete_node / move_node). Mirrors _resolve_tag_node_id but for mutators: routes the supplied handle through the Layer-3 universal resolver client.resolve_node_handle(prefer='uuid', allow_uuid=True, allow_symbol=True) so a mutator gains the SAME UUID-hallucination grace the tag tools got in Commit 1 (exact hit -> unique prefix -> ambiguous STOP -> symbol fallback) instead of posting a raw node_id to a zero-tolerance REST endpoint. UUID leg self-loads the cache (resolve-only; no map reuse downstream). DIFFERENCE from the tag path: a mutator that cannot identify its target must FAIL LOUDLY, not silently no-op -- so on ambiguous/unresolved this RAISES RuntimeError with actionable guidance (candidates listed on ambiguity) rather than returning a friendly no-op dict. On success returns the single resolved UUID. label is the tool name, used only in messages. The RAW REST client methods (WorkFlowyClientCore.update_node/move_node/...) stay exact-UUID-only by design: resolution belongs at the BOUNDARY (here), not in transport.,
 # ]
 async def _resolve_mutator_node_id(
     node_id: str, *, label: str, required: bool = True
@@ -14025,9 +14055,9 @@ async def _resolve_mutator_node_id(
 # @beacon[
 #   id=server@_resolve_generic_node_handle,
 #   role=resolve a GENERIC Workflowy node handle (UUID/prefix/AP-ID, NO symbol) at a tool boundary,
-#   slice_labels=nexus-core-v1,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,
+#   slice_labels=nexus-core-v1,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,handle-resolution,
 #   kind=ast,
-#   comment=Shared boundary front door for the NON-mutating, NON-symbol GENERIC-NODE tools (workflowy_read_node / workflowy_export_node / raw workflowy_etch parent_id / create_anchor parent_uuid). The NARROW sibling of _resolve_mutator_node_id: it routes the handle through resolve_uuid_or_anchor_point_handle (UUID exact -> UUID unique-prefix -> [ap:CORE] AP-ID; ambiguous STOPS, only fully-unresolved falls through), deliberately WITHOUT the source-code SYMBOL domain -- a function name resolving to some mapped node is a footgun when the slot names a plain Workflowy node to read/export/parent. Self-loads the /nodes-export cache (resolve-only; cache-only, no rate-limited refresh). An EXACT-UUID input is returned verbatim after a trivially-successful resolve (no behavior/latency change on the common path). Ambiguous/unresolved RAISES RuntimeError with actionable guidance (candidates on ambiguity) -- the raw REST client methods stay exact-UUID-only, so resolution belongs HERE at the boundary, not in transport. required=False mirrors the mutator variant: a no-match passes the ORIGINAL value through unchanged (for optional slots), only ambiguity still raises.
+#   comment=Shared boundary front door for the NON-mutating, NON-symbol GENERIC-NODE tools (workflowy_read_node / workflowy_export_node / raw workflowy_etch parent_id / create_anchor parent_uuid). The NARROW sibling of _resolve_mutator_node_id: it routes the handle through resolve_uuid_or_anchor_point_handle (UUID exact -> UUID unique-prefix -> [ap:CORE] AP-ID; ambiguous STOPS, only fully-unresolved falls through), deliberately WITHOUT the source-code SYMBOL domain -- a function name resolving to some mapped node is a footgun when the slot names a plain Workflowy node to read/export/parent. Self-loads the /nodes-export cache (resolve-only; cache-only, no rate-limited refresh). An EXACT-UUID input is returned verbatim after a trivially-successful resolve (no behavior/latency change on the common path). Ambiguous/unresolved RAISES RuntimeError with actionable guidance (candidates on ambiguity) -- the raw REST client methods stay exact-UUID-only, so resolution belongs HERE at the boundary, not in transport. required=False mirrors the mutator variant: a no-match passes the ORIGINAL value through unchanged (for optional slots), only ambiguity still raises.,
 # ]
 async def _resolve_generic_node_handle_with_cache(
     node_id: str, *, label: str, required: bool = True
@@ -14094,6 +14124,12 @@ async def _resolve_generic_node_handle_with_cache(
     )
 
 
+# @beacon[
+#   id=auto-beacon@_resolve_generic_node_handle-mqc4,
+#   role=_resolve_generic_node_handle,
+#   slice_labels=handle-resolution,
+#   kind=ast,
+# ]
 async def _resolve_generic_node_handle(
     node_id: str, *, label: str, required: bool = True
 ) -> str:
@@ -14333,9 +14369,9 @@ async def _tag_rename_legacy_impl(
 # @beacon[
 #   id=server@get_node,
 #   role=⚡ read_node(node_id: str, as_raw_node: bool, output_file),
-#   slice_labels=nexus-core-v1,core-v1-keep,nexus--mcp-api,nexus--note-sessions,
+#   slice_labels=nexus-core-v1,core-v1-keep,nexus--mcp-api,nexus--note-sessions,node-ops,
 #   kind=ast,
-#   comment=Single-node live read through the shared handle resolver and canonical note decoder. Optional offset/limit and with_line_numbers use the ONE semantic line-domain helper, never the cache note. Optional output_file atomically writes ONLY the exact Markdown note string as strict UTF-8 (no name/advisory/render framing); the existing operation-boundary finalizer advises the return, never the file. No cache or journal writes.
+#   comment=Single-node live read through the shared handle resolver and canonical note decoder. Optional offset/limit and with_line_numbers use the ONE semantic line-domain helper, never the cache note. Optional output_file atomically writes ONLY the exact Markdown note string as strict UTF-8 (no name/advisory/render framing); the existing operation-boundary finalizer advises the return, never the file. No cache or journal writes.,
 # ]
 async def _node_read_impl(
     node_id: str,
@@ -14511,7 +14547,7 @@ async def _node_read_impl(
 # @beacon[
 #   id=server@list_nodes_base,
 #   role=⚡ list_nodes_base(parent_id),
-#   slice_labels=nexus-core-v1,core-v1-keep,
+#   slice_labels=nexus-core-v1,core-v1-keep,node-ops,
 #   kind=ast,
 # ]
 async def list_nodes_base(parent_id: str | None = None) -> dict:
@@ -14541,7 +14577,7 @@ GLIMPSE is better:
 # @beacon[
 #   id=server@list_nodes,
 #   role=⚡ list_nodes(parent_id, secret_code),
-#   slice_labels=nexus-core-v1,core-v1-keep,
+#   slice_labels=nexus-core-v1,core-v1-keep,node-ops,
 #   kind=ast,
 # ]
 async def list_nodes(
@@ -14601,7 +14637,7 @@ async def list_nodes(
 # @beacon[
 #   id=server@delete_node,
 #   role=delete_node,
-#   slice_labels=nexus-core-v1,
+#   slice_labels=nexus-core-v1,node-ops,
 #   kind=ast,
 # ]
 async def _node_delete_impl(node_id: str) -> dict:
@@ -14638,9 +14674,9 @@ async def _node_delete_impl(node_id: str) -> dict:
 
 # @beacon[
 #   id=node-children@set-completion,
-#   slice_labels=nexus--mcp-api,nexus--note-sessions,nexus-core-v1,core-v1-keep,
+#   slice_labels=nexus--mcp-api,nexus--note-sessions,nexus-core-v1,core-v1-keep,node-ops,
 #   kind=ast,
-#   comment=Shared complete/uncomplete front: existing resolver, limiter and client mutation authority unchanged; source child count comes from the current operation snapshot BEFORE mutation. Returns compact scalar metadata, never a note or nested child payload. No extra live GET, cache publication or new write channel.
+#   comment=Shared complete/uncomplete front: existing resolver, limiter and client mutation authority unchanged; source child count comes from the current operation snapshot BEFORE mutation. Returns compact scalar metadata, never a note or nested child payload. No extra live GET, cache publication or new write channel.,
 # ]
 async def _node_set_completion_impl(node_id: str, *, completed: bool) -> dict[str, Any]:
     """Change completion through the existing client and report source children.
@@ -14692,6 +14728,12 @@ async def _node_set_completion_impl(node_id: str, *, completed: bool) -> dict[st
         "metadata plus total direct child_count from the pinned cache, not the note body."
     ),
 )
+# @beacon[
+#   id=auto-beacon@_node_complete_impl-6jwo,
+#   role=_node_complete_impl,
+#   slice_labels=node-ops,
+#   kind=ast,
+# ]
 async def _node_complete_impl(node_id: str) -> dict[str, Any]:
     """Complete via the shared mutation front; compact child-aware acknowledgement."""
     return await _node_set_completion_impl(node_id, completed=True)
@@ -14710,6 +14752,12 @@ async def _node_complete_impl(node_id: str) -> dict[str, Any]:
         "without note/child bodies."
     ),
 )
+# @beacon[
+#   id=auto-beacon@_node_uncomplete_impl-r9dh,
+#   role=_node_uncomplete_impl,
+#   slice_labels=node-ops,
+#   kind=ast,
+# ]
 async def _node_uncomplete_impl(node_id: str) -> dict[str, Any]:
     """Uncomplete via the shared mutation front; compact child-aware acknowledgement."""
     return await _node_set_completion_impl(node_id, completed=False)
@@ -14731,7 +14779,7 @@ async def _node_uncomplete_impl(node_id: str) -> dict[str, Any]:
 # @beacon[
 #   id=server@move_node,
 #   role=⚡ move_node(node_id: str, parent_id, position: str),
-#   slice_labels=nexus-core-v1,core-v1-keep,
+#   slice_labels=nexus-core-v1,core-v1-keep,node-ops,
 #   kind=ast,
 # ]
 async def _node_move_impl(
@@ -14818,7 +14866,7 @@ async def _node_move_impl(
 # @beacon[
 #   id=server@export_node,
 #   role=⚡ export_node(node_id),
-#   slice_labels=nexus-core-v1,core-v1-keep,
+#   slice_labels=nexus-core-v1,core-v1-keep,node-ops,
 #   kind=ast,
 # ]
 async def _node_export_impl(
@@ -15534,9 +15582,9 @@ def _forest_depth(node: dict[str, Any], d: int = 1) -> int:
 # @beacon[
 #   id=slice-groups@prepare_stage2_render_forest,
 #   role=prepare_stage2_render_forest(final_subtree, cache_by_id, sort_by, sort_direction, since_spec, curated_pivot_ts),
-#   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,core-v1-keep,nexus--architecture,
+#   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,core-v1-keep,nexus--architecture,glimpse-render,
 #   kind=ast,
-#   comment=The shared STAGE-2 final-forest preparation: timestamp sort -> since prune -> empty-window detection -> node_count/depth, over a STAGE-1 base tree. Three render sites call it -- render_stage2_filter_sort (the GLIMPSE tail), _handle_render_slice_modal (the Apply-slice modal), and _glimpse_dispatch_dom_capture (the frozen-DOM render_spec=modal sibling) -- so all three produce an identical final forest. Returns the final forest as a tree OBJECT (not just a rendered string) because the modal walks it to build its rows / per-row views / last-N label. PURE: no WebSocket, no config read. It does NOT compute the curated pivot -- the caller passes curated_pivot_ts in, because that pivot needs the slice's active_prefixes. Returns (forest, since_applied, empty_window, node_count, depth, since_err); since_err is surfaced (never swallowed) so each caller shapes its own error reply.
+#   comment=The shared STAGE-2 final-forest preparation: timestamp sort -> since prune -> empty-window detection -> node_count/depth, over a STAGE-1 base tree. Three render sites call it -- render_stage2_filter_sort (the GLIMPSE tail), _handle_render_slice_modal (the Apply-slice modal), and _glimpse_dispatch_dom_capture (the frozen-DOM render_spec=modal sibling) -- so all three produce an identical final forest. Returns the final forest as a tree OBJECT (not just a rendered string) because the modal walks it to build its rows / per-row views / last-N label. PURE: no WebSocket, no config read. It does NOT compute the curated pivot -- the caller passes curated_pivot_ts in, because that pivot needs the slice's active_prefixes. Returns (forest, since_applied, empty_window, node_count, depth, since_err); since_err is surfaced (never swallowed) so each caller shapes its own error reply.,
 # ]
 def prepare_stage2_render_forest(
     *,
@@ -15625,9 +15673,9 @@ def prepare_stage2_render_forest(
 # @beacon[
 #   id=slice-groups@render_stage2_filter_sort,
 #   role=render_stage2_filter_sort(spec, final_subtree, cache_by_id, output_file, source_meta, since_pivot_ts, since_form),
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,glimpse-render,
 #   kind=ast,
-#   comment=STAGE 2 (filter+sort+render): the shared render/sort/write tail for every cache-sourced GLIMPSE (slice-group, bare root_uuid, and Lightning Rod). Runs OVER an already-built STAGE-1 base tree and does PRESENTATION only -- it never re-decides membership. Delegates the sort/since/empty-window/count prep to prepare_stage2_render_forest, then renders through the same composer the live-DOM GLIMPSE uses (_build_markdown_preview_from_tree in markdown mode, _annotate_preview_ids_and_build_tree in full/UUID mode), optionally resolving a row focus to render one node's option-Y view. Optionally writes a single compact .md (full-mode disk export is caller-guarded, not here). Merges the caller's source_meta into the payload. Knows NOTHING about slice-group or root_uuid resolution.
+#   comment=STAGE 2 (filter+sort+render): the shared render/sort/write tail for every cache-sourced GLIMPSE (slice-group, bare root_uuid, and Lightning Rod). Runs OVER an already-built STAGE-1 base tree and does PRESENTATION only -- it never re-decides membership. Delegates the sort/since/empty-window/count prep to prepare_stage2_render_forest, then renders through the same composer the live-DOM GLIMPSE uses (_build_markdown_preview_from_tree in markdown mode, _annotate_preview_ids_and_build_tree in full/UUID mode), optionally resolving a row focus to render one node's option-Y view. Optionally writes a single compact .md (full-mode disk export is caller-guarded, not here). Merges the caller's source_meta into the payload. Knows NOTHING about slice-group or root_uuid resolution.,
 # ]
 def render_stage2_filter_sort(
     *,
@@ -16081,9 +16129,9 @@ def render_stage2_filter_sort(
 # @beacon[
 #   id=slice-groups@_glimpse_root_uuid_from_cache,
 #   role=async _glimpse_root_uuid_from_cache(root_uuid, as_markdown, output_file, sort_by, sort_direction),
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,glimpse-render,
 #   kind=ast,
-#   comment=RAW-DUMP server-side GLIMPSE by BARE root_uuid: the content-return originator of a raw-dump render. NO WebSocket at all (not even the tab-agnostic slice-group config read) -- it needs only the /nodes-export cache. Resolves root_uuid prefix-tolerantly via the SHARED resolve_uuid_or_anchor_point_handle (UUID exact -> unique prefix -> [ap:CORE] AP-ID; multi -> did-you-mean; none -> cache-miss error), builds ONE RenderProjectionSpec (kind raw_root) so STAGE-1 admission (exclude_completed) is read off the spec, projects the COMPLETE subtree via build_slice_subtree_from_cache(..., member_all=True) (every descendant is a member; no slice filtering; NO Phase 2/3/4), then hands the base tree + the SAME spec to the shared STAGE-2 tail render_stage2_filter_sort. An optional boundary_predicate applies the descend_policy='stop_at_child_anchors' traversal. This is the pure SCRY-as-Markdown capability: GLIMPSE everything under any UUID server-side, no live Workflowy expansion state required. _source=cache_root_uuid.
+#   comment=RAW-DUMP server-side GLIMPSE by BARE root_uuid: the content-return originator of a raw-dump render. NO WebSocket at all (not even the tab-agnostic slice-group config read) -- it needs only the /nodes-export cache. Resolves root_uuid prefix-tolerantly via the SHARED resolve_uuid_or_anchor_point_handle (UUID exact -> unique prefix -> [ap:CORE] AP-ID; multi -> did-you-mean; none -> cache-miss error), builds ONE RenderProjectionSpec (kind raw_root) so STAGE-1 admission (exclude_completed) is read off the spec, projects the COMPLETE subtree via build_slice_subtree_from_cache(..., member_all=True) (every descendant is a member; no slice filtering; NO Phase 2/3/4), then hands the base tree + the SAME spec to the shared STAGE-2 tail render_stage2_filter_sort. An optional boundary_predicate applies the descend_policy='stop_at_child_anchors' traversal. This is the pure SCRY-as-Markdown capability: GLIMPSE everything under any UUID server-side, no live Workflowy expansion state required. _source=cache_root_uuid.,
 # ]
 async def _glimpse_root_uuid_from_cache(
     *,
@@ -16283,9 +16331,9 @@ _RENDER_SYMBOLS_AP_ID_ITEM_RE = re.compile(
 # @beacon[
 #   id=lightning-rod@_resolve_lightning_rod_symbol_items_from_cache,
 #   role=async _resolve_lightning_rod_symbol_items_from_cache(cache_by_id, symbols, resolved_roots, suppress_tags, favor, allow_anchor_points),
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus-path-resolution-logic,core-v1-keep,nexus--architecture,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus-path-resolution-logic,core-v1-keep,nexus--architecture,handle-resolution,
 #   kind=ast,
-#   comment=Shared per-input symbol resolution core for Lightning Rod. Resolves every requested UUID/symbol exactly once, preserves the original input item beside its resolved UUID, applies root scoping and optional suppression filtering, and returns ordered per-item records plus the classic render_symbols buckets. AP-ID ITEMS (ap:APSYMB): an '[ap:CORE]' / 'ap:CORE' item (any case; a BARE core is NOT accepted -- grammar guard _RENDER_SYMBOLS_AP_ID_ITEM_RE) resolves via the shared resolve_uuid_or_anchor_point_handle BEFORE the UUID-shaped / symbol classification -- but ONLY when allow_anchor_points=True, which is passed ONLY by the render wrapper (_project_render_symbols_from_cache); the beacon-mutation modes call with the default False and are categorically unaffected (anchor points are ephemeral-read-only). Used by render_symbols and the beacon-mutation modes so mutation never re-resolves UUIDs or guesses which operation belongs to which resolved node. BRACKETED-UUID ITEMS (Dan, 2026): an item whose AP-ID-style brackets wrap a pure-hex >=8-char body ('[a2e552e3]' / '[full-uuid]') is unwrapped via the SAME pure normalizer the Layer-1 primitive consumes (unwrap_bracketed_uuid_handle) BEFORE the _uuid_shaped routing classification, so it ROUTES to the UUID leg instead of falling to the symbol leg; '[ap:CORE]' items (colon => non-hex) and bracketed non-hex cores ('[K7M2QF]') are never unwrapped and route exactly as before.
+#   comment=Shared per-input symbol resolution core for Lightning Rod. Resolves every requested UUID/symbol exactly once, preserves the original input item beside its resolved UUID, applies root scoping and optional suppression filtering, and returns ordered per-item records plus the classic render_symbols buckets. AP-ID ITEMS (ap:APSYMB): an '[ap:CORE]' / 'ap:CORE' item (any case; a BARE core is NOT accepted -- grammar guard _RENDER_SYMBOLS_AP_ID_ITEM_RE) resolves via the shared resolve_uuid_or_anchor_point_handle BEFORE the UUID-shaped / symbol classification -- but ONLY when allow_anchor_points=True, which is passed ONLY by the render wrapper (_project_render_symbols_from_cache); the beacon-mutation modes call with the default False and are categorically unaffected (anchor points are ephemeral-read-only). Used by render_symbols and the beacon-mutation modes so mutation never re-resolves UUIDs or guesses which operation belongs to which resolved node. BRACKETED-UUID ITEMS (Dan, 2026): an item whose AP-ID-style brackets wrap a pure-hex >=8-char body ('[a2e552e3]' / '[full-uuid]') is unwrapped via the SAME pure normalizer the Layer-1 primitive consumes (unwrap_bracketed_uuid_handle) BEFORE the _uuid_shaped routing classification, so it ROUTES to the UUID leg instead of falling to the symbol leg; '[ap:CORE]' items (colon => non-hex) and bracketed non-hex cores ('[K7M2QF]') are never unwrapped and route exactly as before.,
 # ]
 async def _resolve_lightning_rod_symbol_items_from_cache(
     *,
@@ -16512,7 +16560,7 @@ class _RenderSymbolsObjectItem(TypedDict, total=False):
 
 # @beacon[
 #   id=lightning-rod@_normalize_render_symbols_items,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,glimpse-render,
 #   kind=ast,
 #   comment=render_symbols PER-ITEM OBJECT ELEMENTS (ap:EXPSWP; D2 input shape Option B; D3 unwrap-only in v1): the ONE shared item normalizer for the render_symbols `symbols` list. An element is either a plain string handle (today's behavior, stripped) or a small object {'uuid': HANDLE | 'symbol': NAME, 'expand'?: bool} -- exactly one of uuid/symbol, non-empty string handle, expand bool if present (absent/false = plain member). Returns {ok, handles (resolution input, strings only), expand_handles (flagged handles, expand-wins on a plain+flagged duplicate per the locked semantics contract), raw (the canonical VERBATIM echo list: stripped strings + shallow-copied objects -- what the spec / wire blob / render_scope selection carries so every re-projection re-runs normalize->resolve->sweep deterministically, D5)}. LOUD structured rejection (success:False-shaped): both keys, neither key, empty/non-string handle, non-bool expand, unrecognized keys, or any element that is neither string nor dict. The uuid/symbol KEY is NOT honored as an explicit-kind resolution hint in v1 (unwrap-only; the handle flows through the existing favor classification) -- a v1.1 nicety. Used by ALL THREE entry surfaces (_lightning_rod_render_symbols, the _handle_render_slice_modal render_symbols branch, and the _glimpse_push_slice_to_modal render_symbols branch), replacing the three hand-rolled [str(s).strip() ...] coercions (a net de-duplication).,
 # ]
@@ -16608,7 +16656,7 @@ def _normalize_render_symbols_items(raw_symbols: "list[Any] | None") -> dict[str
 
 # @beacon[
 #   id=lightning-rod@_lightning_rod_render_symbols,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,glimpse-render,
 #   kind=ast,
 #   comment=DYNAMIC TAG-FREE BEACON SLICE (Lightning Rod mode='render_symbols'). Resolves a mixed list of UUIDs and/or symbols (function/class/beacon names) per-item, UUID-first then symbol-fallback (favor flag), scopes to REQUIRED root_uuids (single or list), applies ABSOLUTE global-suppression filtering (option B) then buckets survivors resolved(1)/ambiguous(N)/unresolved(0)/out-of-scope. PER-ITEM EXPAND (ap:EXPSWP): a `symbols` element may be an object {uuid|symbol, expand:true} -- unwrapped/validated by the ONE shared _normalize_render_symbols_items on ALL THREE entry surfaces (MCP return / docked modal / push). A cleanly-resolved flagged item's whole cache subtree is swept into the Stage-1 member set (member_ids ⊇ resolved_ids) via collect_subtree_ids -- suppression-guarded at sweep time, completed-pruned by Phase 1 at admit time, boundary-free; a flagged-but-not-cleanly-resolved item is INERT (no partial expansion). Still NO Phase 2/3/4 machinery. Builds the render from the member set (resolved ∪ swept) + LCA connective root via build_selected_subtree_from_cache and the SHARED render_stage2_filter_sort tail (Phase-1 SELECTION only; no Phase 2/3/4). Markdown-only (no bracketed mode). Non-fatal: problem items are reported BOTH in-band (appended '## WARNING Unresolved/ambiguous symbols' section) AND out-of-band (resolution_report + warning). ONE WebSocket touch (unlike other Lightning Rod modes): the tab-agnostic get_slice_group_config read to obtain f8_global_never_expand_tags (the wfy-suppress list). Resolution uses ONLY the shared resolvers (resolve_uuid_like_node_handle + client.read_uuid_from_symbol + resolve_uuid_or_anchor_point_handle for GATED [ap:CORE] anchor-point items, ap:APSYMB) -- no bespoke resolution logic. Where the symbol list comes from: a phase-1 architect agent that read a larger slice and passes forward exactly the symbols/UUIDs the phase-2 session should see. | SHARED render-symbols projection core (the anti-seam extraction). The SINGLE resolve->scope->suppress->bucket->LCA implementation, called by BOTH the MCP-return path (_lightning_rod_render_symbols) AND the docked-modal push cell (_handle_render_slice_modal's render_symbols branch), so the two can NEVER drift on resolution semantics. PURE of transport: it takes an already-loaded cache_by_id + an already-resolved suppress_tags list (each caller reads those in its own way -- the MCP path via _resolve_slice_group_config(None), the modal path via its own nested get_slice_group_config read) and returns {ok, error?, lca_root, resolved_ids (explicit-only; NEVER polluted by the sweep), member_ids (resolved ∪ swept -- the Stage-1 member set the callers' predicate tests), expand_ids, resolution_report (+ expand_ids/swept_count), report_markdown, warning}. Uses ONLY the shared resolvers (resolve_uuid_like_node_handle + client.read_uuid_from_symbol + resolve_uuid_or_anchor_point_handle for GATED [ap:CORE] anchor-point items, ap:APSYMB) -- no bespoke resolution logic -- and the shared _symbol_report_row for rich ambiguity rows. No render, no WebSocket, no disk here; the callers own the render tail + reporting placement.,
 # ]
@@ -16756,6 +16804,12 @@ async def _project_render_symbols_from_cache(
 
 # @carto-group id=server-group-4 label="Server group four"
 
+# @beacon[
+#   id=auto-beacon@_lightning_rod_render_symbols-bs23,
+#   role=_lightning_rod_render_symbols,
+#   slice_labels=glimpse-render,
+#   kind=ast,
+# ]
 async def _lightning_rod_render_symbols(
     *,
     symbols: "list[str | dict[str, Any]] | None",
@@ -17087,9 +17141,9 @@ async def _lightning_rod_render_symbols(
 
 # @beacon[
 #   id=lightning-rod@_symbol_report_row,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus-path-resolution-logic,core-v1-keep,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus-path-resolution-logic,core-v1-keep,handle-resolution,
 #   kind=ast,
-#   comment=render-symbols ambiguity/unresolved REPORT ROW builder -- the anti-seam. It REUSES the rich descriptor the ONE symbol resolver already produced (uuid/name/file_path/ast_qualname/line/via via read_uuid_from_symbol -> _build_candidate_descriptor), looked up from descriptors_by_uuid, rather than rebuilding a poorer row (which was the 5th ambiguity dialect). For a UUID-path candidate (whose descriptor carries no path), it BEST-EFFORT enriches file_path via the EXISTING resolve_cartographer_path_from_node ancestor walk (the same Root:/Path: header logic used everywhere), and fills name from the cache -- tolerating the documented 'no resolvable path' case (a candidate under an unmapped region, or a multi-root call where a given candidate's chain has no Root:/Path: header) by leaving file_path None. Name is DOM-markup-stripped for readability. This is the closest we get to ONE ambiguity descriptor without a broader refactor of the four existing reporters (out of scope now).
+#   comment=render-symbols ambiguity/unresolved REPORT ROW builder -- the anti-seam. It REUSES the rich descriptor the ONE symbol resolver already produced (uuid/name/file_path/ast_qualname/line/via via read_uuid_from_symbol -> _build_candidate_descriptor), looked up from descriptors_by_uuid, rather than rebuilding a poorer row (which was the 5th ambiguity dialect). For a UUID-path candidate (whose descriptor carries no path), it BEST-EFFORT enriches file_path via the EXISTING resolve_cartographer_path_from_node ancestor walk (the same Root:/Path: header logic used everywhere), and fills name from the cache -- tolerating the documented 'no resolvable path' case (a candidate under an unmapped region, or a multi-root call where a given candidate's chain has no Root:/Path: header) by leaving file_path None. Name is DOM-markup-stripped for readability. This is the closest we get to ONE ambiguity descriptor without a broader refactor of the four existing reporters (out of scope now).,
 # ]
 def _symbol_report_row(
     cache_by_id: dict[str, dict],
@@ -17184,9 +17238,9 @@ def _render_symbols_report_markdown(
 # @beacon[
 #   id=lightning-rod@_check_disk_target_uniqueness,
 #   role=_check_disk_target_uniqueness(preflighted),
-#   slice_labels=carto-rev-markdown-quick,
+#   slice_labels=carto-rev-markdown-quick,beacon-writeback,
 #   kind=ast,
-#   comment=Phase-C DISK-TARGET UNIQUENESS check (SPEC v5 §5 step 11): no two preflighted items with a RESOLVED TARGET KEY -- actionable OR noop -- may claim the same disk target key. A noop row still asserts an intended end-state for its target; letting it collide with another row's mutation would make its ledger row dishonest. Returns a collisions list (batch preflight failure) or None.
+#   comment=Phase-C DISK-TARGET UNIQUENESS check (SPEC v5 §5 step 11): no two preflighted items with a RESOLVED TARGET KEY -- actionable OR noop -- may claim the same disk target key. A noop row still asserts an intended end-state for its target; letting it collide with another row's mutation would make its ledger row dishonest. Returns a collisions list (batch preflight failure) or None.,
 # ]
 def _check_disk_target_uniqueness(preflighted: "list[dict[str, Any]]") -> "list[dict[str, Any]] | None":
     """Return collision details when ≥2 preflighted rows claim one disk target.
@@ -17216,7 +17270,7 @@ def _check_disk_target_uniqueness(preflighted: "list[dict[str, Any]]") -> "list[
 # @beacon[
 #   id=lightning-rod@_lightning_rod_mutate_beacons,
 #   role=async _lightning_rod_mutate_beacons(*, spec),
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--tags,carto-rev-markdown-quick,core-v1-keep,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--tags,carto-rev-markdown-quick,core-v1-keep,beacon-writeback,
 #   kind=ast,
 #   comment=Shared Q3 beacon batch orchestrator for ensure/remove. Ordinary per-item resolution and returned preflight failures are ledger rows, not batch vetoes; valid items continue through the existing JIT/CAS writer. Scope/cache/infrastructure failures and duplicate/disk-target collisions still abort. The ONE all-target lease acquisition, ownership, cancellation, and cleanup paths are unchanged; any lease refusal still blocks all eligible writes. Disk-only with complete partial-success ledger. Policy addendum: docs/BEACON-BATCH-PARTIAL-SUCCESS.md.,
 # ]
@@ -18039,9 +18093,9 @@ async def _handle_mutate_node_tags(data: dict[str, Any], websocket) -> None:
 # @beacon[
 #   id=merge@_merge_slice_groups,
 #   role=async _merge_slice_groups(*, spec, config=None, target_tab=None),
-#   slice_labels=f8-expand,nexus--tags,nexus--architecture,core-v1-keep,
+#   slice_labels=f8-expand,nexus--tags,nexus--architecture,core-v1-keep,slices,
 #   kind=ast,
-#   comment=MergeSliceGroups ORCHESTRATOR (Phases A-G of the goal spec + the MRGAMD amendment layer). Mirrors _lightning_rod_mutate_tags in shape (phases, structured returns, complete reporting). Steps: (0) resolve config (postfix words + global-never + groups list) + cache; (1) resolve each group ref to (root_uuid, active_prefixes) -- named via _resolve_slice_group_handle, dynamic via resolve_uuid_or_anchor_point_handle + normalize_slice_group_tags; (2) PHASE A per-group leaf sets via build_stage1_base_tree + collect_effective_slice_leaf_ids; (3) PHASE B combine (union/intersection; empty -> loud error, Ruling 1); (4) PHASE C LCA via compute_lca_from_cache (None -> vault root, Ruling 2); (5) A4 bidirectional safety checks (reverse-prefix against existing prefixes + global-never stem collision); (6) PHASES D+E tag plan via compute_merge_tag_plan; (7) A3.2 congruent-residue pre-mutation check via find_tag_family_collisions against the planned node set; (8) A7 pre-mutation DRY-RUN via build_merge_overlay_cache + simulate_merge_projection (spine reproducibility refusal A6); (9) PHASE F apply via Q4 _lightning_rod_mutate_tags (the SAME asynchronous retry pipeline -- no new transport); (10) A3.4 post-mutation verification via verify_merge_projection; (11) PHASE G persist via create_slice_group (gated on exact completion + verification; idempotent A3.5; non-fatal Ruling 5). target_tab is an ORCHESTRATOR arg (transport routing), NOT a spec field (A10).
+#   comment=MergeSliceGroups ORCHESTRATOR (Phases A-G of the goal spec + the MRGAMD amendment layer). Mirrors _lightning_rod_mutate_tags in shape (phases, structured returns, complete reporting). Steps: (0) resolve config (postfix words + global-never + groups list) + cache; (1) resolve each group ref to (root_uuid, active_prefixes) -- named via _resolve_slice_group_handle, dynamic via resolve_uuid_or_anchor_point_handle + normalize_slice_group_tags; (2) PHASE A per-group leaf sets via build_stage1_base_tree + collect_effective_slice_leaf_ids; (3) PHASE B combine (union/intersection; empty -> loud error, Ruling 1); (4) PHASE C LCA via compute_lca_from_cache (None -> vault root, Ruling 2); (5) A4 bidirectional safety checks (reverse-prefix against existing prefixes + global-never stem collision); (6) PHASES D+E tag plan via compute_merge_tag_plan; (7) A3.2 congruent-residue pre-mutation check via find_tag_family_collisions against the planned node set; (8) A7 pre-mutation DRY-RUN via build_merge_overlay_cache + simulate_merge_projection (spine reproducibility refusal A6); (9) PHASE F apply via Q4 _lightning_rod_mutate_tags (the SAME asynchronous retry pipeline -- no new transport); (10) A3.4 post-mutation verification via verify_merge_projection; (11) PHASE G persist via create_slice_group (gated on exact completion + verification; idempotent A3.5; non-fatal Ruling 5). target_tab is an ORCHESTRATOR arg (transport routing), NOT a spec field (A10).,
 # ]
 async def _merge_slice_groups(
     *,
@@ -18642,9 +18696,9 @@ async def _merge_slice_groups(
 
 # @beacon[
 #   id=merge@tool_merge_slice_groups,
-#   slice_labels=f8-expand,nexus--tags,nexus--architecture,core-v1-keep,
+#   slice_labels=f8-expand,nexus--tags,nexus--architecture,core-v1-keep,slices,
 #   kind=ast,
-#   comment=MCP tool: merge two or more slice groups into ONE new slice lens via tags applied to Workflowy nodes. Inputs: groups (2+ named or dynamic refs), mode (union|intersection), tag (one base tag). Normalizes via MergeSliceGroupsSpec.normalize_from_tool_args (the ONE MCP-ingress core), then runs the _merge_slice_groups orchestrator. Returns the full report (root, tag counts, Q4 mutation ledger, verification block, persistence record).
+#   comment=MCP tool: merge two or more slice groups into ONE new slice lens via tags applied to Workflowy nodes. Inputs: groups (2+ named or dynamic refs), mode (union|intersection), tag (one base tag). Normalizes via MergeSliceGroupsSpec.normalize_from_tool_args (the ONE MCP-ingress core), then runs the _merge_slice_groups orchestrator. Returns the full report (root, tag counts, Q4 mutation ledger, verification block, persistence record).,
 # ]
 @_legacy_tool(
     name="merge_slice_groups",
@@ -18690,9 +18744,9 @@ async def merge_slice_groups(
 # @beacon[
 #   id=merge@_handle_merge_slice_groups,
 #   role=async _handle_merge_slice_groups(data, websocket),
-#   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--tags,
+#   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--tags,slices,
 #   kind=ast,
-#   comment=MergeSliceGroups over the section-9 client wire (action=merge_slice_groups). Browser-initiated correlated request. Deserializes the versioned wire frame via MergeSliceGroupsSpec.from_wire (the SAME _normalize_group_refs core as the MCP boundary -- the two transports cannot drift, STAGE-0 DOCTRINE), injects config via _read_slice_group_config_nested (browser-initiated nested read, CFGOP1), runs the SAME _merge_slice_groups orchestrator, persists server-side via create_slice_group (A9: the wire handler persists via the SAME server-side path as the MCP origin -- no client-side fire-and-forget), and replies merge_slice_groups_result echoing request_id. TASK-DISPATCHED (see websocket_handler) because a merge runs tens of seconds of ~1 op/sec mutations and must not block the pump.
+#   comment=MergeSliceGroups over the section-9 client wire (action=merge_slice_groups). Browser-initiated correlated request. Deserializes the versioned wire frame via MergeSliceGroupsSpec.from_wire (the SAME _normalize_group_refs core as the MCP boundary -- the two transports cannot drift, STAGE-0 DOCTRINE), injects config via _read_slice_group_config_nested (browser-initiated nested read, CFGOP1), runs the SAME _merge_slice_groups orchestrator, persists server-side via create_slice_group (A9: the wire handler persists via the SAME server-side path as the MCP origin -- no client-side fire-and-forget), and replies merge_slice_groups_result echoing request_id. TASK-DISPATCHED (see websocket_handler) because a merge runs tens of seconds of ~1 op/sec mutations and must not block the pump.,
 # ]
 @_ws_cache_boundary("ws:merge_slice_groups")
 async def _handle_merge_slice_groups(data: dict[str, Any], websocket) -> None:
@@ -18780,9 +18834,9 @@ async def _handle_merge_slice_groups(data: dict[str, Any], websocket) -> None:
 # @beacon[
 #   id=anchor-widget@_handle_anchor_dock_update,
 #   role=async _handle_anchor_dock_update(data, websocket),
-#   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--explorer,nexus--architecture,
+#   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--explorer,nexus--architecture,nexus--anchors,
 #   kind=ast,
-#   comment=The FIRST semantic concern on the section-9 client->server mutation channel (action=anchor_dock_update). Browser-initiated correlated request (client-minted request_id) from the Anchors modal's per-row star toggle. Deserializes the versioned wire frame via AnchorDockUpdateSpec.from_wire (TRANSPORT SHELL ONLY -- K3: it validates object/fields/version/JSON types and "at least one attribute present", and never re-implements the impl's families/attribute semantics) and routes to the ONE canonical seam _anchor_dock_update_impl (K1: target_tab=str(endpoint_id) so the impl's nested Direction-A config read targets the asking tab), whose _attribute_transform -> _node_edit_core(_tag_transform=...) -> _compose_protected_name owns every semantic decision. Replies anchor_dock_update_result echoing request_id with the impl result. The client sends INTENT ONLY (dock_handle + favorite/local + optional families) and composes NO tag. TASK-DISPATCHED (see websocket_handler) because _anchor_dock_update_impl -> _resolve_note_session_config issues a nested Direction-A get_extension_settings read, so an inline await could deadlock the single websocket pump (the _handle_list_anchors_for_widget precedent). Domain errors (ProtectedNameViolation / _AnchorOperationError) reply STRUCTURED with error_code + extra (K2) so the client can render the family chooser from extra.families_present.
+#   comment=The FIRST semantic concern on the section-9 client->server mutation channel (action=anchor_dock_update). Browser-initiated correlated request (client-minted request_id) from the Anchors modal's per-row star toggle. Deserializes the versioned wire frame via AnchorDockUpdateSpec.from_wire (TRANSPORT SHELL ONLY -- K3: it validates object/fields/version/JSON types and "at least one attribute present", and never re-implements the impl's families/attribute semantics) and routes to the ONE canonical seam _anchor_dock_update_impl (K1: target_tab=str(endpoint_id) so the impl's nested Direction-A config read targets the asking tab), whose _attribute_transform -> _node_edit_core(_tag_transform=...) -> _compose_protected_name owns every semantic decision. Replies anchor_dock_update_result echoing request_id with the impl result. The client sends INTENT ONLY (dock_handle + favorite/local + optional families) and composes NO tag. TASK-DISPATCHED (see websocket_handler) because _anchor_dock_update_impl -> _resolve_note_session_config issues a nested Direction-A get_extension_settings read, so an inline await could deadlock the single websocket pump (the _handle_list_anchors_for_widget precedent). Domain errors (ProtectedNameViolation / _AnchorOperationError) reply STRUCTURED with error_code + extra (K2) so the client can render the family chooser from extra.families_present.,
 # ]
 @_ws_cache_boundary("ws:anchor_dock_update")
 async def _handle_anchor_dock_update(data: dict[str, Any], websocket) -> None:
@@ -18941,9 +18995,9 @@ def _normalize_lightning_postfix_policy(
 # @beacon[
 #   id=lightning-rod@_lightning_rod_from_cache,
 #   role=async _lightning_rod_from_cache(mode, root_uuid, tags, query, query_mode, tag_match, postfix_policy, as_markdown, output_file, sort_by, sort_direction, headings_only, since, match_scope),
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,glimpse-render,
 #   kind=ast,
-#   comment=LIGHTNING ROD internal orchestrator -- the temporary/in-memory counterpart to _glimpse_slice_group_from_cache, but PURELY cache-only BY DEFAULT (NO WebSocket, NO slice-group config, NO Phase 2/3/4; render_tags postfix_policy='slice' is the ONE exception: ap:IMPPTX routes it through the FULL Stage-1 funnel build_stage1_base_tree with one _resolve_slice_group_config(None) read for the live postfix words + the real f8_global_never_expand_tags list, surfacing Phase-2 warnings / pruned-zombie count / body_suppressed_ids exactly like the persisted slice path). Resolves root_uuid prefix-tolerantly via the shared Layer-1 primitive resolve_uuid_like_node_handle, loads the /nodes-export cache, and dispatches on mode: 'gather' -> gather_tags_in_subtree (returns the sorted tag list; NO render); 'render_tags' -> build_tag_predicate (Option B prefix-family, NO postfix/deprecation semantics BY DEFAULT) -> build_selected_subtree_from_cache -> shared render tail; 'render_search' -> build_search_predicate (shlex 'smart' | 'regex') -> build_selected_subtree_from_cache -> shared render tail. match_scope (SELECTION-stage scope knob: 'name' = title only | 'name_and_note' = default title+body) is validated loudly at this boundary then threaded into ALL THREE modes' harvest/predicate (gather_tags_in_subtree / build_tag_predicate / build_search_predicate) and echoed in render_scope.lightning.match_scope. This is the THIRD cell of the Stage-1 SELECTION truth table (slice=is_slice_member, raw-dump=lambda True, lightning-rod=custom predicate), running Phase-1-only and skipping presentation policy BY DEFAULT. since='curated' is rejected here (no slice tag set defines 'curated'); live-GUI-sync is never supported. Reuses render_stage2_filter_sort verbatim, so Lightning Rod output is structurally identical to every other cache-sourced GLIMPSE.
+#   comment=LIGHTNING ROD internal orchestrator -- the temporary/in-memory counterpart to _glimpse_slice_group_from_cache, but PURELY cache-only BY DEFAULT (NO WebSocket, NO slice-group config, NO Phase 2/3/4; render_tags postfix_policy='slice' is the ONE exception: ap:IMPPTX routes it through the FULL Stage-1 funnel build_stage1_base_tree with one _resolve_slice_group_config(None) read for the live postfix words + the real f8_global_never_expand_tags list, surfacing Phase-2 warnings / pruned-zombie count / body_suppressed_ids exactly like the persisted slice path). Resolves root_uuid prefix-tolerantly via the shared Layer-1 primitive resolve_uuid_like_node_handle, loads the /nodes-export cache, and dispatches on mode: 'gather' -> gather_tags_in_subtree (returns the sorted tag list; NO render); 'render_tags' -> build_tag_predicate (Option B prefix-family, NO postfix/deprecation semantics BY DEFAULT) -> build_selected_subtree_from_cache -> shared render tail; 'render_search' -> build_search_predicate (shlex 'smart' | 'regex') -> build_selected_subtree_from_cache -> shared render tail. match_scope (SELECTION-stage scope knob: 'name' = title only | 'name_and_note' = default title+body) is validated loudly at this boundary then threaded into ALL THREE modes' harvest/predicate (gather_tags_in_subtree / build_tag_predicate / build_search_predicate) and echoed in render_scope.lightning.match_scope. This is the THIRD cell of the Stage-1 SELECTION truth table (slice=is_slice_member, raw-dump=lambda True, lightning-rod=custom predicate), running Phase-1-only and skipping presentation policy BY DEFAULT. since='curated' is rejected here (no slice tag set defines 'curated'); live-GUI-sync is never supported. Reuses render_stage2_filter_sort verbatim, so Lightning Rod output is structurally identical to every other cache-sourced GLIMPSE.,
 # ]
 async def _lightning_rod_from_cache(
     *,
@@ -19521,9 +19575,9 @@ async def _lightning_rod_from_cache(
 # @beacon[
 #   id=slice-groups@_glimpse_slice_group_from_cache,
 #   role=async _glimpse_slice_group_from_cache(slice_group, as_markdown, output_file, sort_by, sort_direction, target_tab),
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,slices,glimpse-render,
 #   kind=ast,
-#   comment=Cache-only GLIMPSE path for a slice group (no DOM/extract_dom): the content-return originator of a slice render. Reads the live slice-group config (tab-agnostic get_slice_group_config -- the ONLY WS touch, for OPTIONS not DOM), resolves the requested slice_group id-OR-name via the SHARED _resolve_slice_group_handle (exact id -> unique 'grp-' prefix -> case-insensitive name fallback -- the SAME resolver the push path uses, so the two can't drift), derives its root_uuid + active prefixes + effective sort, optionally resolves a root_uuid_override (the slice_override scope) or a stop-at-child-anchors boundary predicate, and builds ONE RenderProjectionSpec BEFORE projecting so STAGE-1 admission (exclude_completed/match_scope) is read off the spec. Runs STAGE 1 via the shared funnel build_stage1_base_tree (Phase 1 membership -> Phase 2 plan -> Phase 3 collapse/expand -> Phase 4 zombie prune), computes the curated pivot when since='curated', then hands the base tree + the SAME spec to the shared STAGE-2 tail render_stage2_filter_sort. active_prefixes / postfix words / global_never / cache_by_id are live-config OPERANDS, deliberately NOT spec fields. Output is structurally identical to a live-DOM GLIMPSE of the same expanded slice, so a session can be initialized with no human at the Workflowy GUI.
+#   comment=Cache-only GLIMPSE path for a slice group (no DOM/extract_dom): the content-return originator of a slice render. Reads the live slice-group config (tab-agnostic get_slice_group_config -- the ONLY WS touch, for OPTIONS not DOM), resolves the requested slice_group id-OR-name via the SHARED _resolve_slice_group_handle (exact id -> unique 'grp-' prefix -> case-insensitive name fallback -- the SAME resolver the push path uses, so the two can't drift), derives its root_uuid + active prefixes + effective sort, optionally resolves a root_uuid_override (the slice_override scope) or a stop-at-child-anchors boundary predicate, and builds ONE RenderProjectionSpec BEFORE projecting so STAGE-1 admission (exclude_completed/match_scope) is read off the spec. Runs STAGE 1 via the shared funnel build_stage1_base_tree (Phase 1 membership -> Phase 2 plan -> Phase 3 collapse/expand -> Phase 4 zombie prune), computes the curated pivot when since='curated', then hands the base tree + the SAME spec to the shared STAGE-2 tail render_stage2_filter_sort. active_prefixes / postfix words / global_never / cache_by_id are live-config OPERANDS, deliberately NOT spec fields. Output is structurally identical to a live-DOM GLIMPSE of the same expanded slice, so a session can be initialized with no human at the Workflowy GUI.,
 # ]
 async def _glimpse_slice_group_from_cache(
     *,
@@ -19909,9 +19963,9 @@ async def _glimpse_slice_group_from_cache(
 
 # @beacon[
 #   id=slice-groups@_glimpse_push_slice_to_modal,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,core-v1-keep,nexus--architecture,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,core-v1-keep,nexus--architecture,slices,
 #   kind=ast,
-#   comment=PUSH-TO-MODAL path for glimpse(push_to_modal=True): instead of RETURNING the rendered content to the agent, it COMMANDS the target Workflowy tab to render the requested SERVER-SIDE SCOPE into its docked Markdown modal -- the server-push twin of a human clicking APPLY. Handles the full (slice_group, root_uuid) truth table: slice_group only (resolve id-or-name -> canonical group_id via the SHARED Layer-1 _resolve_slice_group_handle -- the SAME id/prefix/case-insensitive-name resolver _glimpse_slice_group_from_cache uses), root_uuid only (resolve prefix-tolerantly via the SHARED resolve_uuid_like_node_handle -> a RAW-DUMP push, the zero-token 'show me this anchor' command), or BOTH (slice lens scoped to an override root). All resolution happens HERE (before the round-trip) so a bad group name / missing UUID fails loudly early. Sends a Direction-A 'apply_slice_in_dock' frame carrying whichever of {group_id, root_uuid} are present + the AGENT-SUPPLIED sort/since as an EXPLICIT override (never the tab's global dock sort) via the generic _ws_request_response rail; returns the tab's ack. The tab-side dispatch invokes the ONE shared applySliceGroupIntoDock (same fn the APPLY button uses), so the dock render + (for a slice) live-GUI-sync watcher are identical to a manual Apply; a raw-dump push installs NO watcher (no search/plan). The caller (glimpse) guards a bare live-DOM push (neither scope) as the only error.
+#   comment=PUSH-TO-MODAL path for glimpse(push_to_modal=True): instead of RETURNING the rendered content to the agent, it COMMANDS the target Workflowy tab to render the requested SERVER-SIDE SCOPE into its docked Markdown modal -- the server-push twin of a human clicking APPLY. Handles the full (slice_group, root_uuid) truth table: slice_group only (resolve id-or-name -> canonical group_id via the SHARED Layer-1 _resolve_slice_group_handle -- the SAME id/prefix/case-insensitive-name resolver _glimpse_slice_group_from_cache uses), root_uuid only (resolve prefix-tolerantly via the SHARED resolve_uuid_like_node_handle -> a RAW-DUMP push, the zero-token 'show me this anchor' command), or BOTH (slice lens scoped to an override root). All resolution happens HERE (before the round-trip) so a bad group name / missing UUID fails loudly early. Sends a Direction-A 'apply_slice_in_dock' frame carrying whichever of {group_id, root_uuid} are present + the AGENT-SUPPLIED sort/since as an EXPLICIT override (never the tab's global dock sort) via the generic _ws_request_response rail; returns the tab's ack. The tab-side dispatch invokes the ONE shared applySliceGroupIntoDock (same fn the APPLY button uses), so the dock render + (for a slice) live-GUI-sync watcher are identical to a manual Apply; a raw-dump push installs NO watcher (no search/plan). The caller (glimpse) guards a bare live-DOM push (neither scope) as the only error.,
 # ]
 async def _glimpse_push_slice_to_modal(
     *,
@@ -20365,9 +20419,9 @@ async def _glimpse_push_slice_to_modal(
 
 # @beacon[
 #   id=slice-groups@_grace_resolve_spec_uuids,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,handle-resolution,
 #   kind=ast,
-#   comment=UUID-hallucination HARDENING for a render_spec-driven GLIMPSE (the render_spec="modal"/blob path). Given a deserialized RenderProjectionSpec + the /nodes-export cache map, canonicalize EVERY UUID the spec carries -- root_uuid, focus.uuid, and EVERY focus.ancestor_path entry -- through the SHARED prefix-tolerant Layer-1 resolver resolve_uuid_like_node_handle (the exact machine SCRY / anchor / snippet callers use). Grace runs BEFORE the exact (uuid, ancestor_path, occurrence) focus match downstream, so it only CANONICALIZES a possibly-drifted string to its cache UUID; it NEVER loosens the occurrence-exact match itself (a canonicalized triple still resolves to exactly one occurrence via _resolve_focus_index_path). On the render_spec="modal" path the UUIDs are already server-canonical (near-no-op belt-and-suspenders); on the pasted-blob fallback path this is the real net against an agent-drifted UUID in the chain. A UUID that stays unresolved (no exact hit, no unique prefix) or is ambiguous is LEFT AS-IS (best-effort): a bad focus already fails safe to the whole document downstream, and a bad root_uuid surfaces its own cache-miss error in the dispatch that follows. Returns a NEW spec via with_overrides; the input spec (frozen) is never mutated. Pure; no I/O beyond reading the passed cache map.
+#   comment=UUID-hallucination HARDENING for a render_spec-driven GLIMPSE (the render_spec="modal"/blob path). Given a deserialized RenderProjectionSpec + the /nodes-export cache map, canonicalize EVERY UUID the spec carries -- root_uuid, focus.uuid, and EVERY focus.ancestor_path entry -- through the SHARED prefix-tolerant Layer-1 resolver resolve_uuid_like_node_handle (the exact machine SCRY / anchor / snippet callers use). Grace runs BEFORE the exact (uuid, ancestor_path, occurrence) focus match downstream, so it only CANONICALIZES a possibly-drifted string to its cache UUID; it NEVER loosens the occurrence-exact match itself (a canonicalized triple still resolves to exactly one occurrence via _resolve_focus_index_path). On the render_spec="modal" path the UUIDs are already server-canonical (near-no-op belt-and-suspenders); on the pasted-blob fallback path this is the real net against an agent-drifted UUID in the chain. A UUID that stays unresolved (no exact hit, no unique prefix) or is ambiguous is LEFT AS-IS (best-effort): a bad focus already fails safe to the whole document downstream, and a bad root_uuid surfaces its own cache-miss error in the dispatch that follows. Returns a NEW spec via with_overrides; the input spec (frozen) is never mutated. Pure; no I/O beyond reading the passed cache map.,
 # ]
 def _grace_resolve_spec_uuids(
     spec: "RenderProjectionSpec",
@@ -20456,9 +20510,9 @@ def _grace_resolve_spec_uuids(
 
 # @beacon[
 #   id=slice-groups@_glimpse_dispatch_spec,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,glimpse-render,live-dom,
 #   kind=ast,
-#   comment=Dispatch a resolved RenderProjectionSpec to the right cache-render helper by spec.kind -- the shared tail for BOTH render_spec-driven GLIMPSE paths (the "modal" WS query and the pasted-blob fallback). It routes the (slice|slice_override) cells to _glimpse_slice_group_from_cache (passing spec.group_id as slice_group, the resolved root as root_uuid_override for slice_override, and spec.focus) and the raw_root cell to _glimpse_root_uuid_from_cache (passing spec.root_uuid + spec.focus). The lightning_rod cell (ap:GLMPMODAL) re-projects the FOURTH scope by reading spec.lightning['mode'] and calling the SAME projector a fresh lightning_rod() call uses (_lightning_rod_from_cache for gather/render_tags/render_search; _lightning_rod_render_symbols for render_symbols): the opaque lightning selection is passed through verbatim, so no new render path is introduced. Each mode keeps its own constraints (render_symbols Markdown-only + roots via its own selection.root_uuids; gather raw-text/root_only; since='curated' rejected inside the projector). FOCUS on a lightning modal read is now SUPPORTED for the node-tree modes (render_tags/render_search/render_symbols): spec.focus is threaded into the projector and resolved occurrence-exactly by the shared render_stage2_filter_sort focus authority -- the ONLY residual rejection is gather+focus (a gather is a tag outline with one synthetic root row, so a real row focus is a category error). Every view knob (as_markdown / sort / since / headings_only / match_scope / descend_policy) is read off the spec, so the render is byte-identical to the equivalent explicit-arg GLIMPSE -- the whole point of routing through the ONE spec object. descend_policy='stop_at_child_anchors' is honored for the raw_root cell by building the anchor-boundary predicate here (the one config-read WS touch), exactly as the explicit-arg root_uuid path does.
+#   comment=Dispatch a resolved RenderProjectionSpec to the right cache-render helper by spec.kind -- the shared tail for BOTH render_spec-driven GLIMPSE paths (the "modal" WS query and the pasted-blob fallback). It routes the (slice|slice_override) cells to _glimpse_slice_group_from_cache (passing spec.group_id as slice_group, the resolved root as root_uuid_override for slice_override, and spec.focus) and the raw_root cell to _glimpse_root_uuid_from_cache (passing spec.root_uuid + spec.focus). The lightning_rod cell (ap:GLMPMODAL) re-projects the FOURTH scope by reading spec.lightning['mode'] and calling the SAME projector a fresh lightning_rod() call uses (_lightning_rod_from_cache for gather/render_tags/render_search; _lightning_rod_render_symbols for render_symbols): the opaque lightning selection is passed through verbatim, so no new render path is introduced. Each mode keeps its own constraints (render_symbols Markdown-only + roots via its own selection.root_uuids; gather raw-text/root_only; since='curated' rejected inside the projector). FOCUS on a lightning modal read is now SUPPORTED for the node-tree modes (render_tags/render_search/render_symbols): spec.focus is threaded into the projector and resolved occurrence-exactly by the shared render_stage2_filter_sort focus authority -- the ONLY residual rejection is gather+focus (a gather is a tag outline with one synthetic root row, so a real row focus is a category error). Every view knob (as_markdown / sort / since / headings_only / match_scope / descend_policy) is read off the spec, so the render is byte-identical to the equivalent explicit-arg GLIMPSE -- the whole point of routing through the ONE spec object. descend_policy='stop_at_child_anchors' is honored for the raw_root cell by building the anchor-boundary predicate here (the one config-read WS touch), exactly as the explicit-arg root_uuid path does.,
 # ]
 async def _glimpse_dispatch_spec(
     spec: "RenderProjectionSpec",
@@ -20680,9 +20734,9 @@ async def _glimpse_dispatch_spec(
 
 # @beacon[
 #   id=slice-groups@_apply_modal_view_overrides_and_guard,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,live-dom,
 #   kind=ast,
-#   comment=The AGENT-OVERRIDE seam for the render_spec-driven GLIMPSE paths (render_spec="modal" AND the pasted-blob fallback). Given the RESOLVED, tab-sourced (or pasted) RenderProjectionSpec and the agent's TRI-STATE view overrides (as_markdown / headings_only / sort_by / sort_direction / since; None = inherit what the modal is showing, a value = explicit override), it (1) merges the non-None overrides onto the spec via the SINGLE normalized mutator spec.with_view_overrides (which re-runs the ONE normalizer and preserves the resolved kind via kind_hint -- NOT raw with_overrides), then (2) runs the LOUD combination guards ONCE on the FINAL merged spec, where spec.focus and spec.kind are known. The two guards (Dan-decided): (A) a sort override (sort_by/sort_direction supplied) is REJECTED when spec.focus is present -- sorting a single focused option-Y row is ill-defined; the user re-roots the modal at that subtree instead; (B) a since override is REJECTED when spec.focus is present (a tail/window over the whole underlying scope intersected with a focused row is meaningless). Beyond focus, the standard since preconditions are enforced by reading the FINAL SinceSpec object fields; curated requires a slice/slice_override scope. Returns (spec, None) on success or (spec, error_dict) on a rejected combination. This is the ONLY place agent view overrides are applied to a render_spec spec, so both render_spec sub-paths share ONE override+guard implementation.
+#   comment=The AGENT-OVERRIDE seam for the render_spec-driven GLIMPSE paths (render_spec="modal" AND the pasted-blob fallback). Given the RESOLVED, tab-sourced (or pasted) RenderProjectionSpec and the agent's TRI-STATE view overrides (as_markdown / headings_only / sort_by / sort_direction / since; None = inherit what the modal is showing, a value = explicit override), it (1) merges the non-None overrides onto the spec via the SINGLE normalized mutator spec.with_view_overrides (which re-runs the ONE normalizer and preserves the resolved kind via kind_hint -- NOT raw with_overrides), then (2) runs the LOUD combination guards ONCE on the FINAL merged spec, where spec.focus and spec.kind are known. The two guards (Dan-decided): (A) a sort override (sort_by/sort_direction supplied) is REJECTED when spec.focus is present -- sorting a single focused option-Y row is ill-defined; the user re-roots the modal at that subtree instead; (B) a since override is REJECTED when spec.focus is present (a tail/window over the whole underlying scope intersected with a focused row is meaningless). Beyond focus, the standard since preconditions are enforced by reading the FINAL SinceSpec object fields; curated requires a slice/slice_override scope. Returns (spec, None) on success or (spec, error_dict) on a rejected combination. This is the ONLY place agent view overrides are applied to a render_spec spec, so both render_spec sub-paths share ONE override+guard implementation.,
 # ]
 def _apply_modal_view_overrides_and_guard(
     spec: RenderProjectionSpec,
@@ -20821,9 +20875,9 @@ def _find_node_by_uuid_in_forest(
 
 # @beacon[
 #   id=lightning-rod@_project_slice_base_tree_for_scoped_lightning,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,nexus--architecture,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,nexus--architecture,glimpse-render,
 #   kind=ast,
-#   comment=SLICE-BASE projection for a SLICE-FROZEN Scoped Lightning Rod. Deserializes the client's durable base_render_spec (RenderProjectionSpec.from_render_spec_blob) and RE-PROJECTS that scope from the /nodes-export cache into a single render TREE, so _handle_render_lightning_dom_capture can then treat it EXACTLY like a DOM captured_tree (same re-root pre-step, same build_selected_subtree_from_forest filter, same _glimpse_dispatch_dom_capture compose). It REUSES the canonical funnels -- build_stage1_base_tree for a slice / slice_override scope (via the SAME nested get_slice_group_config Direction-A read the sibling _handle_render_slice_modal uses), and build_slice_subtree_from_cache(member_all=True) for a raw_root scope -- and NEVER inlines a new projection. Returns (tree, None) on success or (None, error_dict) on any failure (no tab, no group, empty group, cache miss), so the caller replies verbatim. A lightning_rod base is rejected (a prior Lightning render is already ephemeral and arrives as captured_tree, never as a durable base spec). The projected tree is a first-class EPHEMERAL dom_capture from the caller onward -- the one-way collapse of the slice, NEVER re-laundered into a durable spec. STAGE-1 POLICY THREADING (post-Sol-audit Finding 3): spec.exclude_completed and spec.descend_policy's shared anchor boundary now reach the projection -- they were silently dropped before, so a frozen scope's Scoped re-projection could surface completed nodes and descend through child anchors the original render excluded.
+#   comment=SLICE-BASE projection for a SLICE-FROZEN Scoped Lightning Rod. Deserializes the client's durable base_render_spec (RenderProjectionSpec.from_render_spec_blob) and RE-PROJECTS that scope from the /nodes-export cache into a single render TREE, so _handle_render_lightning_dom_capture can then treat it EXACTLY like a DOM captured_tree (same re-root pre-step, same build_selected_subtree_from_forest filter, same _glimpse_dispatch_dom_capture compose). It REUSES the canonical funnels -- build_stage1_base_tree for a slice / slice_override scope (via the SAME nested get_slice_group_config Direction-A read the sibling _handle_render_slice_modal uses), and build_slice_subtree_from_cache(member_all=True) for a raw_root scope -- and NEVER inlines a new projection. Returns (tree, None) on success or (None, error_dict) on any failure (no tab, no group, empty group, cache miss), so the caller replies verbatim. A lightning_rod base is rejected (a prior Lightning render is already ephemeral and arrives as captured_tree, never as a durable base spec). The projected tree is a first-class EPHEMERAL dom_capture from the caller onward -- the one-way collapse of the slice, NEVER re-laundered into a durable spec. STAGE-1 POLICY THREADING (post-Sol-audit Finding 3): spec.exclude_completed and spec.descend_policy's shared anchor boundary now reach the projection -- they were silently dropped before, so a frozen scope's Scoped re-projection could surface completed nodes and descend through child anchors the original render excluded.,
 # ]
 async def _project_slice_base_tree_for_scoped_lightning(
     *,
@@ -21720,9 +21774,9 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
 
 # @beacon[
 #   id=slice-groups@_glimpse_dispatch_dom_capture,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,live-dom,
 #   kind=ast,
-#   comment=The DOM-FROZEN sibling of _glimpse_dispatch_spec for render_spec="modal". It does NOT use the cache-projection path, because a frozen DOM view is a DIFFERENT SOURCE AXIS: an EPHEMERAL captured tree the tab pinned at freeze, not a durable /nodes-export scope. It composes that captured tree through the SAME composer + row-identity + focus primitives the cache path uses: normalize the {root,children} payload to one forest; prepare_stage2_render_forest for sort/since/counts (curated since is rejected -- no slice tags); then the shared materializer. TWO deliberate departures from the cache tail: (1) focus is EXACT-OR-ERROR -- an unresolvable focus triple returns a loud stale error, not the lenient whole-document fallback; (2) full/UUID mode is supported ONLY with headings_only=True (the {UUID<->title} harvest; a full body dump is rejected). The render_scope echo is honest kind='dom_capture' (durable_scope=False, live_gui_sync_supported=False) -- it never masquerades as raw_root/slice. GUARDRAIL: the captured tree is never folded into a RenderProjectionSpec. ADVISORY PROVENANCE (S04 Remediation Chain 4): the hard-barrier read advisory is a cache-provenance claim applied ONLY when the composed content is /nodes-export-derived -- the cache_sourced kwarg (default False, this function composes browser-captured trees) is carried explicitly to the ONE advisory authority; the render_spec="modal" dom_captured_tree read and genuinely DOM-frozen Scoped Lightning are unadvised, while a slice-frozen Scoped run passes cache_sourced=True and stays advised.
+#   comment=The DOM-FROZEN sibling of _glimpse_dispatch_spec for render_spec="modal". It does NOT use the cache-projection path, because a frozen DOM view is a DIFFERENT SOURCE AXIS: an EPHEMERAL captured tree the tab pinned at freeze, not a durable /nodes-export scope. It composes that captured tree through the SAME composer + row-identity + focus primitives the cache path uses: normalize the {root,children} payload to one forest; prepare_stage2_render_forest for sort/since/counts (curated since is rejected -- no slice tags); then the shared materializer. TWO deliberate departures from the cache tail: (1) focus is EXACT-OR-ERROR -- an unresolvable focus triple returns a loud stale error, not the lenient whole-document fallback; (2) full/UUID mode is supported ONLY with headings_only=True (the {UUID<->title} harvest; a full body dump is rejected). The render_scope echo is honest kind='dom_capture' (durable_scope=False, live_gui_sync_supported=False) -- it never masquerades as raw_root/slice. GUARDRAIL: the captured tree is never folded into a RenderProjectionSpec. ADVISORY PROVENANCE (S04 Remediation Chain 4): the hard-barrier read advisory is a cache-provenance claim applied ONLY when the composed content is /nodes-export-derived -- the cache_sourced kwarg (default False, this function composes browser-captured trees) is carried explicitly to the ONE advisory authority; the render_spec="modal" dom_captured_tree read and genuinely DOM-frozen Scoped Lightning are unadvised, while a slice-frozen Scoped run passes cache_sourced=True and stays advised.,
 # ]
 async def _glimpse_dispatch_dom_capture(
     *,
@@ -22127,9 +22181,9 @@ async def _glimpse_dispatch_dom_capture(
 
 # @beacon[
 #   id=slice-groups@_glimpse_read_modal,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,core-v1-keep,nexus--architecture,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,core-v1-keep,nexus--architecture,live-dom,
 #   kind=ast,
-#   comment=THE render_spec="modal" path -- the primary 'GLIMPSE what I'm looking at in the docked modal' capability. Issues ONE Direction-A get_current_modal_render_spec WS query to the target tab via the generic _ws_request_response rail (request_id correlation; the tab answers from its OWN dockedSliceContext.render_spec + selected-row triple -- a LEAF query, NO nested back-to-tab round trip, so NO deadlock-note applies). Deserializes the reply's render_spec blob into a RenderProjectionSpec via from_render_spec_blob (the SAME normalizer every entry point uses), applies UUID prefix-grace to every UUID in the spec (root + focus triple) via _grace_resolve_spec_uuids against the /nodes-export cache, then dispatches by kind through _glimpse_dispatch_spec -> the existing focused-projection helpers. DETERMINISTIC end-to-end: the agent types ZERO UUIDs (the blob comes from the tab's own server-adopted scope), and SERVER code (not the agent) deserializes + re-projects, so this is the (b)-variant architecture Dan chose -- the Python composer stays the sole renderer, no client-string round-trips through the server. Fails loudly if the tab has no cache-sourced render to report (success:false + a clear message telling the human to Apply a slice / push a scope first).
+#   comment=THE render_spec="modal" path -- the primary 'GLIMPSE what I'm looking at in the docked modal' capability. Issues ONE Direction-A get_current_modal_render_spec WS query to the target tab via the generic _ws_request_response rail (request_id correlation; the tab answers from its OWN dockedSliceContext.render_spec + selected-row triple -- a LEAF query, NO nested back-to-tab round trip, so NO deadlock-note applies). Deserializes the reply's render_spec blob into a RenderProjectionSpec via from_render_spec_blob (the SAME normalizer every entry point uses), applies UUID prefix-grace to every UUID in the spec (root + focus triple) via _grace_resolve_spec_uuids against the /nodes-export cache, then dispatches by kind through _glimpse_dispatch_spec -> the existing focused-projection helpers. DETERMINISTIC end-to-end: the agent types ZERO UUIDs (the blob comes from the tab's own server-adopted scope), and SERVER code (not the agent) deserializes + re-projects, so this is the (b)-variant architecture Dan chose -- the Python composer stays the sole renderer, no client-string round-trips through the server. Fails loudly if the tab has no cache-sourced render to report (success:false + a clear message telling the human to Apply a slice / push a scope first).,
 # ]
 async def _glimpse_read_modal(
     *,
@@ -22497,6 +22551,12 @@ _ESTATE_TABS_RESERVED_ERROR = (
 )
 
 
+# @beacon[
+#   id=auto-beacon@_estate_focus_intended-3e6e,
+#   role=_estate_focus_intended,
+#   slice_labels=saved-tabs,
+#   kind=ast,
+# ]
 def _estate_focus_intended(blob_focus: Any) -> bool:
     """Did a raw entry blob INTEND a focus? (mirror of the modal-path check).
 
@@ -22520,6 +22580,12 @@ def _estate_focus_intended(blob_focus: Any) -> bool:
     return bool(str(blob_focus.get("uuid") or "").strip())
 
 
+# @beacon[
+#   id=auto-beacon@_estate_focus_survived-covl,
+#   role=_estate_focus_survived,
+#   slice_labels=saved-tabs,
+#   kind=ast,
+# ]
 def _estate_focus_survived(spec_focus: Any) -> bool:
     """Did the focus SURVIVE deserialize/canonicalize/grace onto the spec?"""
     if not isinstance(spec_focus, dict):
@@ -22559,6 +22625,12 @@ def _estate_slug(text: Any, fallback: str) -> str:
     return (slug[:60] or fallback)
 
 
+# @beacon[
+#   id=auto-beacon@_estate_apply_entries_filter-xga7,
+#   role=_estate_apply_entries_filter,
+#   slice_labels=saved-tabs,
+#   kind=ast,
+# ]
 def _estate_apply_entries_filter(
     parsed: list[EstateEntry], filt: Any
 ) -> "tuple[list[EstateEntry] | None, str | None]":
@@ -22616,6 +22688,12 @@ def _estate_apply_entries_filter(
     return [by_index[i] for i in sorted(selected)], None
 
 
+# @beacon[
+#   id=auto-beacon@_glimpse_estate_output_form-pn48,
+#   role=_glimpse_estate_output_form,
+#   slice_labels=saved-tabs,glimpse-render,
+#   kind=ast,
+# ]
 def _glimpse_estate_output_form(output_file: Any) -> "tuple[str | None, str | None]":
     """Classify the estate ``output_file`` target: 'pattern' | 'dir' | 'file'.
 
@@ -22665,6 +22743,12 @@ def _glimpse_estate_output_form(output_file: Any) -> "tuple[str | None, str | No
     return "file", None
 
 
+# @beacon[
+#   id=auto-beacon@_glimpse_estate_entry_path-qb68,
+#   role=_glimpse_estate_entry_path,
+#   slice_labels=saved-tabs,glimpse-render,
+#   kind=ast,
+# ]
 def _glimpse_estate_entry_path(out_form: str, output_file: str, rec: dict) -> str:
     """Resolve one entry's disk path under the 'dir'/'pattern' forms."""
     display_slug = _estate_slug(rec.get("display"), f"entry-{rec.get('index')}")
@@ -22688,6 +22772,12 @@ def _glimpse_estate_entry_path(out_form: str, output_file: str, rec: dict) -> st
 # use the module function directly.
 
 
+# @beacon[
+#   id=auto-beacon@_glimpse_estate_entry_section-lb5w,
+#   role=_glimpse_estate_entry_section,
+#   slice_labels=saved-tabs,
+#   kind=ast,
+# ]
 def _glimpse_estate_entry_section(rec: dict) -> str:
     """One entry's Markdown document section: heading + scope echo + body.
 
@@ -22721,10 +22811,22 @@ def _glimpse_estate_entry_section(rec: dict) -> str:
     return "\n\n".join(lines)
 
 
+# @beacon[
+#   id=auto-beacon@_simple_form_failure-rqke,
+#   role=_simple_form_failure,
+#   slice_labels=saved-tabs,
+#   kind=ast,
+# ]
 def _simple_form_failure(form):
     return {"success": False, "code": form.error_code, "error": form.error_message}
 
 
+# @beacon[
+#   id=auto-beacon@_estate_entry_from_simple_form-671k,
+#   role=_estate_entry_from_simple_form,
+#   slice_labels=saved-tabs,
+#   kind=ast,
+# ]
 def _estate_entry_from_simple_form(form, index, *, original=None):
     entry = original or EstateEntry(index=index, alias=form.alias)
     if not form.ok:
@@ -22736,9 +22838,9 @@ def _estate_entry_from_simple_form(form, index, *, original=None):
 
 # @beacon[
 #   id=simple-form@resolve-snapshot,
-#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   slice_labels=nexus--mcp-api,nexus--architecture,saved-tabs,
 #   kind=ast,
-#   comment=Pure simple-form identity interpretation over caller-injected cache/config operands. Reuses the existing node/group resolvers and Dock classifier, and the two pure decisions; returns a lowering or read_note intent, never acquires state or renders. Transport and note-read control flow stay per origin.
+#   comment=Pure simple-form identity interpretation over caller-injected cache/config operands. Reuses the existing node/group resolvers and Dock classifier, and the two pure decisions; returns a lowering or read_note intent, never acquires state or renders. Transport and note-read control flow stay per origin.,
 # ]
 def _resolve_simple_form_from_snapshot(form, nodes, groups, vocabulary, *, inside_note):
     """Resolve operands, not grammar; never parse a note or acquire a snapshot."""
@@ -22800,9 +22902,9 @@ def _resolve_simple_form_from_snapshot(form, nodes, groups, vocabulary, *, insid
 
 # @beacon[
 #   id=saved-tabs@estate-entry-render,
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--glimpse-extension,nexus--md-preview,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--glimpse-extension,nexus--md-preview,saved-tabs,glimpse-render,
 #   kind=ast,
-#   comment=ONE estate entry through the EXISTING server render funnel (no new render path): a named-group entry normalizes via normalize_from_glimpse_args(group_id=<handle>, match_scope='name') — a slice spec at the group's stored root with its saved default sort/policy, resolved by the SAME _resolve_slice_group_handle glimpse(group_handle=…) uses; a spec entry deserializes via RenderProjectionSpec.from_render_spec_blob (spec VERBATIM, focus included), rides the UUID prefix-grace, then the loud focus-intent-loss check (a saved selection that collapses to None aborts the entry rather than dumping the whole scope). Both go through the ONE override+guard seam (_apply_modal_view_overrides_and_guard → with_view_overrides) and _glimpse_dispatch_spec — which honors single-row AND mode='rows' covering-subtree focus via the shared Stage-2 tail, and NEVER runs the in-band Anchor-Dock raw-dump guard (every estate entry passes as allow_anchor_dock=true by construction). Returns a flat per-entry record; every failure shape (invalid entry, unresolvable group, root_not_in_cache, stale focus, guard rejection, funnel error, unexpected exception) is a LOUD record — the caller keeps rendering the others.
+#   comment=ONE estate entry through the EXISTING server render funnel (no new render path): a named-group entry normalizes via normalize_from_glimpse_args(group_id=<handle>, match_scope='name') — a slice spec at the group's stored root with its saved default sort/policy, resolved by the SAME _resolve_slice_group_handle glimpse(group_handle=…) uses; a spec entry deserializes via RenderProjectionSpec.from_render_spec_blob (spec VERBATIM, focus included), rides the UUID prefix-grace, then the loud focus-intent-loss check (a saved selection that collapses to None aborts the entry rather than dumping the whole scope). Both go through the ONE override+guard seam (_apply_modal_view_overrides_and_guard → with_view_overrides) and _glimpse_dispatch_spec — which honors single-row AND mode='rows' covering-subtree focus via the shared Stage-2 tail, and NEVER runs the in-band Anchor-Dock raw-dump guard (every estate entry passes as allow_anchor_dock=true by construction). Returns a flat per-entry record; every failure shape (invalid entry, unresolvable group, root_not_in_cache, stale focus, guard rejection, funnel error, unexpected exception) is a LOUD record — the caller keeps rendering the others.,
 # ]
 async def _glimpse_estate_render_entry(
     entry: EstateEntry,
@@ -22964,9 +23066,9 @@ async def _glimpse_estate_render_entry(
 
 # @beacon[
 #   id=saved-tabs@estate-verb,
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--glimpse-extension,nexus--md-preview,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--glimpse-extension,nexus--md-preview,saved-tabs,glimpse-render,
 #   kind=ast,
-#   comment=Estate OUTPUT origin: simple forms/full JSON directly or a Dock/estate handle, interpreted by the pure grammar and injected-snapshot resolver. Dock first (no note read), else ONE live _node_read_impl; entries never nest. Lowered entries use the same TWO-branch _glimpse_estate_render_entry and _glimpse_dispatch_spec. Existing alias/title headings, scope echoes, per-entry isolation, view overrides, output_file and reserved tabs semantics remain; no renderer, wire, cache writer or transport fork.
+#   comment=Estate OUTPUT origin: simple forms/full JSON directly or a Dock/estate handle, interpreted by the pure grammar and injected-snapshot resolver. Dock first (no note read), else ONE live _node_read_impl; entries never nest. Lowered entries use the same TWO-branch _glimpse_estate_render_entry and _glimpse_dispatch_spec. Existing alias/title headings, scope echoes, per-entry isolation, view overrides, output_file and reserved tabs semantics remain; no renderer, wire, cache writer or transport fork.,
 # ]
 async def _glimpse_estate_impl(
     *,
@@ -23306,9 +23408,9 @@ _GLIMPSE_LEGACY_TOOL_DECORATOR = _legacy_tool(
 # @beacon[
 #   id=auto-beacon@glimpse-rxug,
 #   role=glimpse(output_file, as_markdown: bool, target_tab, sort_by, sort_direction, slice_group, root_uuid, headings_only, render_spec, allow_anchor_dock),
-#   slice_labels=nexus--glimpse-extension,core-v1-keep,nexus--md-preview,f8-expand,nexus--architecture,
+#   slice_labels=nexus--glimpse-extension,core-v1-keep,nexus--md-preview,f8-expand,nexus--architecture,glimpse-render,live-dom,
 #   kind=ast,
-#   comment=GLIMPSE ingress: modal sentinel first; simple forms use the pure grammar and snapshot resolver before the existing spec/grace/view-override/push/render path. Explicit scope truth table and low-level defaults remain unchanged.
+#   comment=GLIMPSE ingress: modal sentinel first; simple forms use the pure grammar and snapshot resolver before the existing spec/grace/view-override/push/render path. Explicit scope truth table and low-level defaults remain unchanged.,
 # ]
 async def _glimpse_run_impl(
     output_file: str | None = None,
@@ -24259,6 +24361,12 @@ async def _glimpse_run_impl(
 
 
 @_GLIMPSE_LEGACY_TOOL_DECORATOR
+# @beacon[
+#   id=auto-beacon@glimpse-bikh,
+#   role=glimpse,
+#   slice_labels=glimpse-render,live-dom,
+#   kind=ast,
+# ]
 async def glimpse(
     output_file: str | None = None,
     as_markdown: bool | None = None,
@@ -24297,9 +24405,9 @@ async def glimpse(
 
 # @beacon[
 #   id=note-sessions@_resolve_note_session_config,
-#   slice_labels=nexus--note-sessions,nexus--glimpse-extension,nexus--config,ra-websocket,core-v1-keep,
+#   slice_labels=nexus--note-sessions,nexus--glimpse-extension,nexus--config,ra-websocket,core-v1-keep,nexus--anchors,
 #   kind=ast,
-#   comment=Server helper: acquire the live WS peer (grace wait) and fetch the target tab's extension settings, returning normalized (note_session_tags, global_tags, default_parent). Fails loudly if no tab is reachable. Shared by both note-session MCP tools.
+#   comment=Server helper: acquire the live WS peer (grace wait) and fetch the target tab's extension settings, returning normalized (note_session_tags, global_tags, default_parent). Fails loudly if no tab is reachable. Shared by both note-session MCP tools.,
 # ]
 async def _resolve_note_session_config(target_tab: str | None):
     """Resolve live note-session config from the target Workflowy tab.
@@ -24352,9 +24460,9 @@ async def _resolve_note_session_config(target_tab: str | None):
 
 # @beacon[
 #   id=note-sessions@_local_anchor_postfixes_from_reply,
-#   slice_labels=nexus--note-sessions,nexus--config,core-v1-keep,
+#   slice_labels=nexus--note-sessions,nexus--config,core-v1-keep,nexus--anchors,
 #   kind=ast,
-#   comment=Extract the configured LOCAL-anchor postfix word list from a get_extension_settings raw reply, defaulting to [DEFAULT_LOCAL_ANCHOR_POSTFIX] ('local') when absent/empty/malformed. The ONE server-side place the local-postfix default lives -- the Dock-favorites unit added the exact siblings _favorite_anchor_postfixes_from_reply / _deprecated_anchor_postfixes_from_reply and the ONE aggregator _anchor_postfix_kwargs_from_reply, so list_anchors and every classify/boundary call site read the full family vocabulary identically (no per-site defaulting, no drift). Rides in the raw reply (note_session_local_postfixes) rather than a widened _resolve_note_session_config tuple, to avoid an arity change across every existing unpack site.
+#   comment=Extract the configured LOCAL-anchor postfix word list from a get_extension_settings raw reply, defaulting to [DEFAULT_LOCAL_ANCHOR_POSTFIX] ('local') when absent/empty/malformed. The ONE server-side place the local-postfix default lives -- the Dock-favorites unit added the exact siblings _favorite_anchor_postfixes_from_reply / _deprecated_anchor_postfixes_from_reply and the ONE aggregator _anchor_postfix_kwargs_from_reply, so list_anchors and every classify/boundary call site read the full family vocabulary identically (no per-site defaulting, no drift). Rides in the raw reply (note_session_local_postfixes) rather than a widened _resolve_note_session_config tuple, to avoid an arity change across every existing unpack site.,
 # ]
 def _local_anchor_postfixes_from_reply(reply: dict | None) -> list[str]:
     """Return the configured local-anchor postfix words from a settings reply.
@@ -24391,9 +24499,9 @@ def _local_anchor_postfixes_from_reply(reply: dict | None) -> list[str]:
 
 # @beacon[
 #   id=note-sessions@_favorite_anchor_postfixes_from_reply,
-#   slice_labels=nexus--note-sessions,nexus--config,core-v1-keep,
+#   slice_labels=nexus--note-sessions,nexus--config,core-v1-keep,nexus--anchors,
 #   kind=ast,
-#   comment=Extract the configured FAVORITE-anchor postfix word list from a get_extension_settings raw reply (note_session_favorite_postfixes), defaulting to [DEFAULT_FAVORITE_ANCHOR_POSTFIX] ('fav') when absent/empty/malformed -- the exact sibling of _local_anchor_postfixes_from_reply (trim, strip one leading '#', drop non-strings/empties, order-preserving de-dup). The ONE server-side place the favorite-postfix default lives, so an extension that never sends the new key keeps working unchanged (I8: no vocabulary hardcoded in behaviour; words come from the reply through this helper).
+#   comment=Extract the configured FAVORITE-anchor postfix word list from a get_extension_settings raw reply (note_session_favorite_postfixes), defaulting to [DEFAULT_FAVORITE_ANCHOR_POSTFIX] ('fav') when absent/empty/malformed -- the exact sibling of _local_anchor_postfixes_from_reply (trim, strip one leading '#', drop non-strings/empties, order-preserving de-dup). The ONE server-side place the favorite-postfix default lives, so an extension that never sends the new key keeps working unchanged (I8: no vocabulary hardcoded in behaviour; words come from the reply through this helper).,
 # ]
 def _favorite_anchor_postfixes_from_reply(reply: dict | None) -> list[str]:
     """Return the configured favorite-anchor postfix words from a settings reply.
@@ -24426,6 +24534,12 @@ def _favorite_anchor_postfixes_from_reply(reply: dict | None) -> list[str]:
     return out
 
 
+# @beacon[
+#   id=auto-beacon@_deprecated_anchor_postfixes_from_reply-p452,
+#   role=_deprecated_anchor_postfixes_from_reply,
+#   slice_labels=nexus--anchors,
+#   kind=ast,
+# ]
 def _deprecated_anchor_postfixes_from_reply(reply: dict | None) -> list[str]:
     """Return the configured deprecated-anchor postfix words from a reply.
 
@@ -24454,6 +24568,12 @@ def _deprecated_anchor_postfixes_from_reply(reply: dict | None) -> list[str]:
     return out
 
 
+# @beacon[
+#   id=auto-beacon@_anchor_postfix_kwargs_from_reply-quaa,
+#   role=_anchor_postfix_kwargs_from_reply,
+#   slice_labels=nexus--anchors,
+#   kind=ast,
+# ]
 def _anchor_postfix_kwargs_from_reply(reply: dict | None) -> dict[str, list[str]]:
     """Aggregate the THREE anchor attribute-word lists into one kwargs dict.
 
@@ -24475,9 +24595,9 @@ def _anchor_postfix_kwargs_from_reply(reply: dict | None) -> dict[str, list[str]
 
 # @beacon[
 #   id=slice-groups@_resolve_slice_group_config,
-#   slice_labels=f8-expand,nexus--config,nexus--glimpse-extension,ra-websocket,core-v1-keep,
+#   slice_labels=f8-expand,nexus--config,nexus--glimpse-extension,ra-websocket,core-v1-keep,slices,
 #   kind=ast,
-#   comment=Server helper for the slice-group MCP tools: acquire the live WS peer (grace wait) and read the target tab's LIVE slice-group config via client.get_slice_group_config -> returns (groups, active_id, postfixes_dict, global_never_expand, raw). Fails loudly if no tab. The server is the single settings reader (one source of truth), exactly like _resolve_note_session_config for anchors.
+#   comment=Server helper for the slice-group MCP tools: acquire the live WS peer (grace wait) and read the target tab's LIVE slice-group config via client.get_slice_group_config -> returns (groups, active_id, postfixes_dict, global_never_expand, raw). Fails loudly if no tab. The server is the single settings reader (one source of truth), exactly like _resolve_note_session_config for anchors.,
 # ]
 async def _resolve_slice_group_config(target_tab: str | None):
     """Resolve live slice-group config from the target Workflowy tab.
@@ -24621,9 +24741,9 @@ def _slice_group_default_sort_fields(group: dict) -> tuple[str, str]:
 # @beacon[
 #   id=slice-groups@resolve-slice-group-effective-sort,
 #   role=def _resolve_slice_group_effective_sort(spec_sort_by, spec_sort_direction, chosen),
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,nexus--config,core-v1-keep,build-v1,nexus--architecture,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,nexus--config,core-v1-keep,build-v1,nexus--architecture,slices,
 #   kind=ast,
-#   comment=SGSORT semantic resolve-point for a slice group's effective render sort. Preserves the inviolable None-vs-'none' distinction until the live chosen group dict is in hand: Python None / JSON null inherits the group's stored default_sort_by + default_sort_direction pair; the string 'none' is explicit document order and canonicalizes direction to asc; created/modified pass through with sanitized direction. Called only at the two slice config resolve-points (_glimpse_slice_group_from_cache and _handle_render_slice_modal), so downstream render_scope/render-tail code sees only resolved wire values and never re-decides inheritance.
+#   comment=SGSORT semantic resolve-point for a slice group's effective render sort. Preserves the inviolable None-vs-'none' distinction until the live chosen group dict is in hand: Python None / JSON null inherits the group's stored default_sort_by + default_sort_direction pair; the string 'none' is explicit document order and canonicalizes direction to asc; created/modified pass through with sanitized direction. Called only at the two slice config resolve-points (_glimpse_slice_group_from_cache and _handle_render_slice_modal), so downstream render_scope/render-tail code sees only resolved wire values and never re-decides inheritance.,
 # ]
 def _resolve_slice_group_effective_sort(
     spec_sort_by: Any,
@@ -24655,6 +24775,12 @@ def _resolve_slice_group_effective_sort(
     return by, direction
 
 
+# @beacon[
+#   id=auto-beacon@_slice_group_public_view-myui,
+#   role=_slice_group_public_view,
+#   slice_labels=slices,
+#   kind=ast,
+# ]
 def _slice_group_public_view(group: dict, active_id: str | None) -> dict:
     """Project one canonical group dict into the agent-facing record.
 
@@ -24733,9 +24859,9 @@ def _short_name_collisions(
 
 # @beacon[
 #   id=slice-groups@_resolve_slice_group_id,
-#   slice_labels=f8-expand,nexus--config,core-v1-keep,
+#   slice_labels=f8-expand,nexus--config,core-v1-keep,handle-resolution,
 #   kind=ast,
-#   comment=Resolve an agent-supplied slice-group id against the in-hand groups list, with the SAME hallucinated-UUID prefix backtracking used everywhere else (anchor/snippet/SCRY) via the SHARED _resolve_uuid_with_prefix_fallback -- but with key_prefix='grp-' since group ids are 'grp-'+uuid4().hex (not in the /nodes-export cache; matched against the slice-group config instead). Returns (index, error_dict): exact id wins; else a UNIQUE prefix match is adopted silently; a MULTI prefix match returns an error with candidate ids; no match returns a not-found error. None error => index valid.
+#   comment=Resolve an agent-supplied slice-group id against the in-hand groups list, with the SAME hallucinated-UUID prefix backtracking used everywhere else (anchor/snippet/SCRY) via the SHARED _resolve_uuid_with_prefix_fallback -- but with key_prefix='grp-' since group ids are 'grp-'+uuid4().hex (not in the /nodes-export cache; matched against the slice-group config instead). Returns (index, error_dict): exact id wins; else a UNIQUE prefix match is adopted silently; a MULTI prefix match returns an error with candidate ids; no match returns a not-found error. None error => index valid.,
 # ]
 def _resolve_slice_group_id(groups: list[dict], supplied_id: str):
     """Resolve ``supplied_id`` to an index into ``groups`` (prefix-tolerant).
@@ -24797,9 +24923,9 @@ def _resolve_slice_group_id(groups: list[dict], supplied_id: str):
 
 # @beacon[
 #   id=slice-groups@_resolve_slice_group_handle,
-#   slice_labels=f8-expand,nexus--config,core-v1-keep,
+#   slice_labels=f8-expand,nexus--config,core-v1-keep,slices,handle-resolution,
 #   kind=ast,
-#   comment=Layer-1 shared slice-group HANDLE resolver ([ap:9QK4MV] refactor; semantic short names added 2026). Resolve an agent-supplied slice_group handle against an in-hand groups list, returning (group_dict|None, error|None). Resolution order: (1) exact id; (2) unique 'grp-' prefix via _resolve_slice_group_id; (3) case-insensitive FULL stored-name match (pipe path + trailing [n] included); (4) case-insensitive semantic SHORT-name match -- the final pipe segment, index-stripped, via the ONE grammar parser parse_slice_group_name; LEAF groups only, the supplied handle participates only when it parses as a bare leaf (a trailing [n] ON THE HANDLE is tolerated), empty short names never match. At every name stage: 1 hit -> adopt; >1 -> colliding_ids error (never auto-pick); a stage-3 full-name hit outranks stage-4 short-name hits. Pure: no network/cache/I/O. This is the ONE home for 'resolve a slice-group handle' -- every render/CRUD/purge site AND the LensSpec group-atom resolver (via its raise-style adapter) route through here, so the handle grammar can never drift between surfaces.
+#   comment=Layer-1 shared slice-group HANDLE resolver ([ap:9QK4MV] refactor; semantic short names added 2026). Resolve an agent-supplied slice_group handle against an in-hand groups list, returning (group_dict|None, error|None). Resolution order: (1) exact id; (2) unique 'grp-' prefix via _resolve_slice_group_id; (3) case-insensitive FULL stored-name match (pipe path + trailing [n] included); (4) case-insensitive semantic SHORT-name match -- the final pipe segment, index-stripped, via the ONE grammar parser parse_slice_group_name; LEAF groups only, the supplied handle participates only when it parses as a bare leaf (a trailing [n] ON THE HANDLE is tolerated), empty short names never match. At every name stage: 1 hit -> adopt; >1 -> colliding_ids error (never auto-pick); a stage-3 full-name hit outranks stage-4 short-name hits. Pure: no network/cache/I/O. This is the ONE home for 'resolve a slice-group handle' -- every render/CRUD/purge site AND the LensSpec group-atom resolver (via its raise-style adapter) route through here, so the handle grammar can never drift between surfaces.,
 # ]
 def _resolve_slice_group_handle(groups: list[dict], supplied: str):
     """Resolve a slice-group id-OR-name handle to its group dict.
@@ -24930,9 +25056,9 @@ def _resolve_slice_group_handle(groups: list[dict], supplied: str):
 )
 # @beacon[
 #   id=note-sessions@tool_list_note_sessions,
-#   slice_labels=nexus--note-sessions,ra-websocket,nexus--tags,core-v1-keep,
+#   slice_labels=nexus--note-sessions,ra-websocket,nexus--tags,core-v1-keep,nexus--anchors,
 #   kind=ast,
-#   comment=MCP tool wrapper: resolve live config from the target tab, then delegate to client.list_note_sessions (cache walk + nested-priority DFS). Exposed publicly as 'list_anchors' (anchor = the user-facing name for what the internals still call note_session).
+#   comment=MCP tool wrapper: resolve live config from the target tab, then delegate to client.list_note_sessions (cache walk + nested-priority DFS). Exposed publicly as 'list_anchors' (anchor = the user-facing name for what the internals still call note_session).,
 # ]
 async def list_anchors(
     target_tab: str | None = None,
@@ -24966,9 +25092,9 @@ async def list_anchors(
 # @beacon[
 #   id=anchor-widget@list-anchors-internal,
 #   role=async _list_anchors_internal(target_tab=None, tree_view=False, show_local_anchors=False, include_raw_text=False, favorites_only=False),
-#   slice_labels=nexus--note-sessions,nexus--glimpse-extension,ra-websocket,nexus--config,
+#   slice_labels=nexus--note-sessions,nexus--glimpse-extension,ra-websocket,nexus--config,nexus--anchors,
 #   kind=ast,
-#   comment=Internal anchor listing wrapper: public list_anchors calls it with default flags; the private widget endpoint passes tree/raw/local/favorites flags. Keeps live config resolution + client.list_note_sessions delegation in one place while preserving the public MCP tool signature. favorites_only defaults to FALSE here so the legacy list_anchors tool (all flags False) is unchanged; the public anchor.dock.list default (true) lives in _anchor_dock_list_impl alone.
+#   comment=Internal anchor listing wrapper: public list_anchors calls it with default flags; the private widget endpoint passes tree/raw/local/favorites flags. Keeps live config resolution + client.list_note_sessions delegation in one place while preserving the public MCP tool signature. favorites_only defaults to FALSE here so the legacy list_anchors tool (all flags False) is unchanged; the public anchor.dock.list default (true) lives in _anchor_dock_list_impl alone.,
 # ]
 async def _list_anchors_internal(
     *,
@@ -25081,9 +25207,9 @@ async def list_canonical_tags(target_tab: str | None = None) -> dict:
 )
 # @beacon[
 #   id=note-sessions@tool_create_note_session,
-#   slice_labels=nexus--note-sessions,ra-websocket,nexus--tags,core-v1-keep,
+#   slice_labels=nexus--note-sessions,ra-websocket,nexus--tags,core-v1-keep,nexus--anchors,
 #   kind=ast,
-#   comment=MCP tool wrapper: resolve default parent + anchor tag(s) from the target tab when not passed, then delegate to client.create_note_session (single ETCH). Fails loudly with no silent root fallback. local=True -> resolve the FIRST configured local postfix (via _local_anchor_postfixes_from_reply) and pass it as local_postfix so the anchor tag becomes base--local (a LOCAL anchor: hidden from list_anchors but still a descendants boundary). Exposed publicly as 'create_anchor' with exposed kwarg anchor_tag (internals still say note_session / session_tags).
+#   comment=MCP tool wrapper: resolve default parent + anchor tag(s) from the target tab when not passed, then delegate to client.create_note_session (single ETCH). Fails loudly with no silent root fallback. local=True -> resolve the FIRST configured local postfix (via _local_anchor_postfixes_from_reply) and pass it as local_postfix so the anchor tag becomes base--local (a LOCAL anchor: hidden from list_anchors but still a descendants boundary). Exposed publicly as 'create_anchor' with exposed kwarg anchor_tag (internals still say note_session / session_tags).,
 # ]
 async def create_anchor(
     description: str,
@@ -25224,9 +25350,9 @@ async def create_anchor(
 )
 # @beacon[
 #   id=note-sessions@tool_update_note_session,
-#   slice_labels=nexus--note-sessions,ra-websocket,nexus--tags,core-v1-keep,
+#   slice_labels=nexus--note-sessions,ra-websocket,nexus--tags,core-v1-keep,nexus--anchors,
 #   kind=ast,
-#   comment=MCP tool wrapper: resolve live anchor tags from the target tab, guard the 'note session' terminology rule, then delegate to client.update_note_session (rename base name preserving tags / replace note; mapped-subtree advisory surfaced for the agent to report). Exposed publicly as 'update_anchor' (internals still say note_session).
+#   comment=MCP tool wrapper: resolve live anchor tags from the target tab, guard the 'note session' terminology rule, then delegate to client.update_note_session (rename base name preserving tags / replace note; mapped-subtree advisory surfaced for the agent to report). Exposed publicly as 'update_anchor' (internals still say note_session).,
 # ]
 async def update_anchor(
     node_id: str,
@@ -25323,9 +25449,9 @@ async def update_anchor(
 # @beacon[
 #   id=note-sessions@tool_add_to_anchor,
 #   role=⚡ add_to_anchor(parent_uuid: str, nodes, tags, target_tab, note_file, content, name),
-#   slice_labels=nexus--note-sessions,nexus--capture-curation,core-v1-keep,
+#   slice_labels=nexus--note-sessions,nexus--capture-curation,core-v1-keep,nexus--anchors,
 #   kind=ast,
-#   comment=MCP tool wrapper: validate the EXACTLY-ONE payload contract (nodes XOR note_file XOR content; loud on both/neither/all; checked FIRST, before any live config read), then delegate to client.add_to_anchor (placement-guarded ETCH). The guard (folder + non-Markdown-file rejection) is the only value-add over workflowy_etch; dialect-neutral capture primitive for anchors. note_file: absolute-path UTF-8 text file -> exactly ONE node (file stem = name, raw text = note). content: raw string with required name= -> exactly ONE node (name = NAME, content = NOTE). name: optional override with note_file (skips stem as name).
+#   comment=MCP tool wrapper: validate the EXACTLY-ONE payload contract (nodes XOR note_file XOR content; loud on both/neither/all; checked FIRST, before any live config read), then delegate to client.add_to_anchor (placement-guarded ETCH). The guard (folder + non-Markdown-file rejection) is the only value-add over workflowy_etch; dialect-neutral capture primitive for anchors. note_file: absolute-path UTF-8 text file -> exactly ONE node (file stem = name, raw text = note). content: raw string with required name= -> exactly ONE node (name = NAME, content = NOTE). name: optional override with note_file (skips stem as name).,
 # ]
 async def add_to_anchor(
     parent_uuid: str,
@@ -25512,7 +25638,7 @@ async def add_to_anchor(
 # @beacon[
 #   id=auto-beacon@scry-ktij,
 #   role=⚡ scry(node_id: str, depth, size_limit: int, output_file, allow_anchor_dock),
-#   slice_labels=nexus--glimpse-extension,core-v1-keep,
+#   slice_labels=nexus--glimpse-extension,core-v1-keep,glimpse-render,node-ops,
 #   kind=ast,
 # ]
 async def _node_scry_impl(
@@ -25603,7 +25729,7 @@ async def _node_scry_impl(
 # @beacon[
 #   id=mcp-api@node-ancestors,
 #   role=⚡ _node_ancestors_impl(node_handle, uuids, markers, metrics, detail, target_tab),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus-path-resolution-logic,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus-path-resolution-logic,node-ops,
 #   kind=ast,
 #   comment=node.ancestors: the extension's F3 ancestor chain as a real MCP verb — 'where does this node live in the full document, and is it inside a mapped file/folder?'. Pure cache read through the existing operation boundary (NO new transport): resolve handle against the pinned snapshot, walk + compose via ancestor_path.build_ancestor_path_document (the ONE core the F3/F2 WS handler delegates to, so the two homes can never drift; the WS frame-sending _resolve_uuid_path_and_respond is NEVER called from here), Dock-marker vocabulary via the ONE established Direction-A config read (skipped entirely when markers=false). detail='compact' returns the raw Markdown document (key line + chain + → uuid tail); detail='full' adds structured rows (title/tags/dock flags/completed/map_state/metrics + ap_id via the ONE shared leading-AP splitter) beside the same markdown.,
 # ]
@@ -25720,9 +25846,9 @@ _LIGHTNING_ROD_LEGACY_TOOL_DECORATOR = _legacy_tool(
 # @beacon[
 #   id=lightning-rod@lightning_rod_tool,
 #   role=⚡ lightning_rod(mode, root_uuid, tags, query, query_mode, tag_match, postfix_policy, as_markdown, sort_by, sort_direction, headings_only, since, output_file),
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,glimpse-render,
 #   kind=ast,
-#   comment=LIGHTNING ROD public MCP tool. Thin wrapper over the internal _lightning_rod_from_cache orchestrator: rate-limit acquire, then dispatch. Modes: gather (discover tags under a root -> feeds render_tags), render_tags (Option-B prefix-family tag filter; NO deprecation/suppress/expand semantics by DEFAULT -- the opt-in postfix_policy='slice' (ap:IMPPTX) instead routes it through the FULL Stage-1 funnel build_stage1_base_tree with the live postfix words + the real f8_global_never_expand_tags list), render_search (shlex 'smart' boolean/glob OR 'regex' free-text filter), render_symbols (dynamic tag-free beacon slice from a UUID/symbol/AP-ID list). Mutation modes: ensure_beacons/remove_beacon_tags (Q3 DISK beacons) and mutate_node_tags (Q4 batch Workflowy #tag add/remove/rename on NODES by UUID/[ap:CORE] handle -- operations-only; a thin ledger wrapper over the per-node tag primitives). Render modes are cache-only; no WebSocket (except one postfix config read for render_tags 'slice'), no slice-group persistence, no Workflowy-UI. Shared render knobs mirror glimpse and flow through render_stage2_filter_sort. since='curated' rejected (no slice tag set); live-GUI-sync never supported. The grammar docstring here is the AGENT-FACING interface (the caller is an LLM building the query from natural language, so it is small+explicit+deterministic with normative examples). PUSH-TO-MODAL: push_to_modal=True + target_tab route through the SAME _glimpse_push_slice_to_modal channel the GLIMPSE tool uses (the 4th push scope cell -> apply_slice_in_dock carrying a `lightning` scope -> the ONE shared applySliceGroupIntoDock apply path), so a pushed Lightning Rod render is identical to a ribbon-triggered one; as_markdown/output_file are inapplicable to a push (returns a small ack, not content). Only the injected predicate (or, under postfix_policy='slice', the shared funnel) differs from the other cache-projection + push scopes -- the same universal pipeline.
+#   comment=LIGHTNING ROD public MCP tool. Thin wrapper over the internal _lightning_rod_from_cache orchestrator: rate-limit acquire, then dispatch. Modes: gather (discover tags under a root -> feeds render_tags), render_tags (Option-B prefix-family tag filter; NO deprecation/suppress/expand semantics by DEFAULT -- the opt-in postfix_policy='slice' (ap:IMPPTX) instead routes it through the FULL Stage-1 funnel build_stage1_base_tree with the live postfix words + the real f8_global_never_expand_tags list), render_search (shlex 'smart' boolean/glob OR 'regex' free-text filter), render_symbols (dynamic tag-free beacon slice from a UUID/symbol/AP-ID list). Mutation modes: ensure_beacons/remove_beacon_tags (Q3 DISK beacons) and mutate_node_tags (Q4 batch Workflowy #tag add/remove/rename on NODES by UUID/[ap:CORE] handle -- operations-only; a thin ledger wrapper over the per-node tag primitives). Render modes are cache-only; no WebSocket (except one postfix config read for render_tags 'slice'), no slice-group persistence, no Workflowy-UI. Shared render knobs mirror glimpse and flow through render_stage2_filter_sort. since='curated' rejected (no slice tag set); live-GUI-sync never supported. The grammar docstring here is the AGENT-FACING interface (the caller is an LLM building the query from natural language, so it is small+explicit+deterministic with normative examples). PUSH-TO-MODAL: push_to_modal=True + target_tab route through the SAME _glimpse_push_slice_to_modal channel the GLIMPSE tool uses (the 4th push scope cell -> apply_slice_in_dock carrying a `lightning` scope -> the ONE shared applySliceGroupIntoDock apply path), so a pushed Lightning Rod render is identical to a ribbon-triggered one; as_markdown/output_file are inapplicable to a push (returns a small ack, not content). Only the injected predicate (or, under postfix_policy='slice', the shared funnel) differs from the other cache-projection + push scopes -- the same universal pipeline.,
 # ]
 async def _lightning_rod_legacy_impl(
     mode: str,
@@ -26262,6 +26388,12 @@ async def _lightning_rod_legacy_impl(
 
 
 @_LIGHTNING_ROD_LEGACY_TOOL_DECORATOR
+# @beacon[
+#   id=auto-beacon@lightning_rod-ryn0,
+#   role=lightning_rod,
+#   slice_labels=glimpse-render,
+#   kind=ast,
+# ]
 async def lightning_rod(
     mode: str,
     root_uuid: str | None = None,
@@ -26329,7 +26461,7 @@ async def lightning_rod(
 # @beacon[
 #   id=server@etch,
 #   role=⚡ etch(parent_id: str, nodes, nodes_file),
-#   slice_labels=nexus-core-v1,core-v1-keep,
+#   slice_labels=nexus-core-v1,core-v1-keep,node-ops,
 #   kind=ast,
 # ]
 async def _node_etch_sync_impl(
@@ -26476,7 +26608,7 @@ async def _node_etch_sync_impl(
 # @beacon[
 #   id=server@etch_async,
 #   role=⚡ etch_async(parent_id: str, nodes, nodes_file),
-#   slice_labels=nexus-core-v1,core-v1-keep,
+#   slice_labels=nexus-core-v1,core-v1-keep,node-ops,
 #   kind=ast,
 # ]
 async def _node_etch_async_impl(
@@ -26669,6 +26801,12 @@ async def export_node(node_id: str | None = None) -> dict:
     return await _node_export_impl(node_id)
 
 
+# @beacon[
+#   id=auto-beacon@scry-pzfp,
+#   role=scry,
+#   slice_labels=glimpse-render,
+#   kind=ast,
+# ]
 async def scry(
     node_id: str,
     depth: int | None = None,
@@ -26698,9 +26836,9 @@ async def workflowy_rename_tag(
 # @beacon[
 #   id=mcp-api@node-etch-impl,
 #   role=⚡ _node_etch_impl(parent_handle, nodes, nodes_file, execution),
-#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   slice_labels=nexus--mcp-api,nexus--architecture,node-ops,
 #   kind=ast,
-#   comment=Canonical Node-family ETCH front. Selects the existing synchronous or asynchronous ETCH primitive, standardizes sync mutation acknowledgements, and converts async legacy job handles into the shared family job envelope without changing ETCH payload semantics.
+#   comment=Canonical Node-family ETCH front. Selects the existing synchronous or asynchronous ETCH primitive, standardizes sync mutation acknowledgements, and converts async legacy job handles into the shared family job envelope without changing ETCH payload semantics.,
 # ]
 async def _node_etch_impl(
     parent_handle: str,
@@ -26793,9 +26931,9 @@ def _result_warnings(result: Any) -> tuple[Any, ...]:
 
 # @beacon[
 #   id=mcp-api@node-search,
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,node-ops,
 #   kind=ast,
-#   comment=Node-as-a-file paged grep front: single-node search delegates to the existing ONE live read and decoder; subtree search consumes the operation-pinned canonical map and established ordered scope walker, never live publisher state or per-descendant GETs. Pure matched-line offset/paging/formatting lives in note_lines; each call uses the standard family boundary/finalizer for adoption and advisories. No retained snapshot, cache writes, transport fork, or renderer.
+#   comment=Node-as-a-file paged grep front: single-node search delegates to the existing ONE live read and decoder; subtree search consumes the operation-pinned canonical map and established ordered scope walker, never live publisher state or per-descendant GETs. Pure matched-line offset/paging/formatting lives in note_lines; each call uses the standard family boundary/finalizer for adoption and advisories. No retained snapshot, cache writes, transport fork, or renderer.,
 # ]
 async def _node_search_impl(
     query: str, *, node_handle: str | None = None, root_handle: str | None = None,
@@ -26864,9 +27002,9 @@ async def _node_search_impl(
 # @beacon[
 #   id=mcp-api@build-node-registry,
 #   role=ƒ build_node_registry(),
-#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   slice_labels=nexus--mcp-api,nexus--architecture,node-ops,
 #   kind=ast,
-#   comment=Assembly point for the consolidated public Node family. Thin handlers re-front lifecycle primitives, node-as-a-file read/search, and AP-aware leading-emoji mutations while the registry remains the sole authority for canonical verbs, role-named handles, transition aliases, schemas, effects, async metadata, and describe output.
+#   comment=Assembly point for the consolidated public Node family. Thin handlers re-front lifecycle primitives, node-as-a-file read/search, and AP-aware leading-emoji mutations while the registry remains the sole authority for canonical verbs, role-named handles, transition aliases, schemas, effects, async metadata, and describe output.,
 # ]
 def build_node_registry() -> OperationRegistry:
     """Build the public ``node`` family registry."""
@@ -28028,9 +28166,9 @@ async def _write_slice_group_config(
 # @beacon[
 #   id=mcp-api@slice-group-delete-impl,
 #   role=⚡ _slice_group_delete_impl(group_handle, target_tab),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--config,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--config,slices,
 #   kind=ast,
-#   comment=Config-only Slice Group deletion. Resolves through the shared id/prefix/name resolver, clears active_group_id atomically when needed, persists once, and never touches Workflowy tags.
+#   comment=Config-only Slice Group deletion. Resolves through the shared id/prefix/name resolver, clears active_group_id atomically when needed, persists once, and never touches Workflowy tags.,
 # ]
 async def _slice_group_delete_impl(
     group_handle: str, target_tab: str | None = None
@@ -28075,9 +28213,9 @@ def _merge_persist_report_failure(
 # @beacon[
 #   id=mcp-api@merge-persist-lens-impl,
 #   role=⚡ _merge_persist_lens_impl(params),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--tags,nexus--config,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--tags,nexus--config,slices,
 #   kind=ast,
-#   comment=Recursive LensSpec merge persistence orchestrator. Evaluates once against the immutable S06 T1 snapshot, materializes the authoritative tree, preflights reproducibility/identity/collisions, reuses the shipped plan-simulate-Q4-verify compiler, then performs a fresh T2 config identity check and atomic create/reuse update.
+#   comment=Recursive LensSpec merge persistence orchestrator. Evaluates once against the immutable S06 T1 snapshot, materializes the authoritative tree, preflights reproducibility/identity/collisions, reuses the shipped plan-simulate-Q4-verify compiler, then performs a fresh T2 config identity check and atomic create/reuse update.,
 # ]
 async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
     from .tag_purge_policy import normalize_base_tag_family
@@ -28405,6 +28543,12 @@ async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
     return report
 
 
+# @beacon[
+#   id=auto-beacon@_purge_preview_impl-mo1u,
+#   role=_purge_preview_impl,
+#   slice_labels=slices,
+#   kind=ast,
+# ]
 async def _purge_preview_impl(
     *,
     family: str | None = None,
@@ -28502,9 +28646,9 @@ async def _purge_preview_impl(
 # @beacon[
 #   id=mcp-api@purge-apply-impl,
 #   role=⚡ _purge_apply_impl(...),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--tags,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--tags,slices,
 #   kind=ast,
-#   comment=Shared low-level/group-aware purge apply orchestrator. Recomputes and fingerprint-gates the preview, refuses shared families by default, delegates exact removals to Q4, rebuilds the eager-patched cache, and verifies no mutable family occurrence remains.
+#   comment=Shared low-level/group-aware purge apply orchestrator. Recomputes and fingerprint-gates the preview, refuses shared families by default, delegates exact removals to Q4, rebuilds the eager-patched cache, and verifies no mutable family occurrence remains.,
 # ]
 async def _purge_apply_impl(
     *,
@@ -28925,6 +29069,12 @@ class _FullDumpRootCacheMiss(RuntimeError):
         self.extra = extra
 
 
+# @beacon[
+#   id=auto-beacon@_read_anchor_dock_vocabulary-v52q,
+#   role=_read_anchor_dock_vocabulary,
+#   slice_labels=nexus--anchors,
+#   kind=ast,
+# ]
 async def _read_anchor_dock_vocabulary(
     target_tab: str | None,
 ) -> tuple[list[str], dict[str, list[str]]]:
@@ -28949,9 +29099,9 @@ async def _read_anchor_dock_vocabulary(
 # @beacon[
 #   id=mcp-api@anchor-dock-root-guard,
 #   role=⚡ _anchor_dock_root_guard(root_handle, target_tab, tool_label, anchor_vocabulary),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,nexus--anchors,
 #   kind=ast,
-#   comment=Shared Anchor-Dock root guard behind the two IN-BAND full-dump returns (node.scry and the bare-root_handle glimpse raw dump). Resolves the handle (UUID / unique prefix / [ap:CORE]) and classifies the root node's NAME tags against ONE welded snapshot (the resolver's echoed cache map + ONE live Dock-vocabulary read, optionally injected so the stop_at_child_anchors boundary shares it). Verdicts: root IS an Anchor Dock (global or local) -> raise _AnchorDockRootDetected with a peek/render teaching message; root ABSENT from the cache -> raise _FullDumpRootCacheMiss (FAIL CLOSED -- an unclassifiable in-band full-dump root is refused, never allowed to fall through to the API subtree fetch; the message points at system.cache.refresh); otherwise return {resolved, anchor_vocabulary} so the caller's downstream resolution and boundary predicate reuse the same operands. The live extension-settings WS read is FIRST-CLASS (the historical 'scry never touches the WebSocket' doctrine is retracted: node CONTENTS come from the cache/API, the Dock-tag VOCABULARY from the tab; a failed config read is loud, never a silent skip). Out-of-band deliveries (output_file, push_to_modal) are exempt by caller placement, never by this helper; allow_anchor_dock=true skips the guard wholesale at each caller.
+#   comment=Shared Anchor-Dock root guard behind the two IN-BAND full-dump returns (node.scry and the bare-root_handle glimpse raw dump). Resolves the handle (UUID / unique prefix / [ap:CORE]) and classifies the root node's NAME tags against ONE welded snapshot (the resolver's echoed cache map + ONE live Dock-vocabulary read, optionally injected so the stop_at_child_anchors boundary shares it). Verdicts: root IS an Anchor Dock (global or local) -> raise _AnchorDockRootDetected with a peek/render teaching message; root ABSENT from the cache -> raise _FullDumpRootCacheMiss (FAIL CLOSED -- an unclassifiable in-band full-dump root is refused, never allowed to fall through to the API subtree fetch; the message points at system.cache.refresh); otherwise return {resolved, anchor_vocabulary} so the caller's downstream resolution and boundary predicate reuse the same operands. The live extension-settings WS read is FIRST-CLASS (the historical 'scry never touches the WebSocket' doctrine is retracted: node CONTENTS come from the cache/API, the Dock-tag VOCABULARY from the tab; a failed config read is loud, never a silent skip). Out-of-band deliveries (output_file, push_to_modal) are exempt by caller placement, never by this helper; allow_anchor_dock=true skips the guard wholesale at each caller.,
 # ]
 async def _anchor_dock_root_guard(
     root_handle: str,
@@ -29075,9 +29225,9 @@ def _anchor_leading_ap_core(name: Any) -> str | None:
 # @beacon[
 #   id=mcp-api@generate-ap-core,
 #   role=ƒ generate_ap_core(existing_check, tries=8),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,nexus--anchors,
 #   kind=ast,
-#   comment=Pure six-character uppercase-base36 AP-ID generator. Retries against an injected collision predicate and fails loudly after the bounded attempt budget; allocation locking and reservation live in the caller.
+#   comment=Pure six-character uppercase-base36 AP-ID generator. Retries against an injected collision predicate and fails loudly after the bounded attempt budget; allocation locking and reservation live in the caller.,
 # ]
 def generate_ap_core(existing_check: Callable[[str], bool], tries: int = 8) -> str:
     """Generate one collision-checked six-character uppercase base36 AP core."""
@@ -29096,6 +29246,12 @@ def generate_ap_core(existing_check: Callable[[str], bool], tries: int = 8) -> s
     )
 
 
+# @beacon[
+#   id=auto-beacon@_anchor_reserve_ap_core-z0d0,
+#   role=_anchor_reserve_ap_core,
+#   slice_labels=nexus--anchors,
+#   kind=ast,
+# ]
 async def _anchor_reserve_ap_core(
     requested: str,
     *,
@@ -29148,6 +29304,12 @@ async def _anchor_reserve_ap_core(
         return core
 
 
+# @beacon[
+#   id=auto-beacon@_anchor_finish_ap_reservation-0864,
+#   role=_anchor_finish_ap_reservation,
+#   slice_labels=nexus--anchors,
+#   kind=ast,
+# ]
 async def _anchor_finish_ap_reservation(core: str, *, committed: bool) -> None:
     async with _ANCHOR_AP_ID_ALLOCATION_LOCK:
         _ANCHOR_AP_ID_RESERVED_CORES.discard(core)
@@ -29246,9 +29408,9 @@ def _dock_peek_description_excerpt(root_note: Any) -> str | None:
 # @beacon[
 #   id=mcp-api@render-dock-peek-raw-text,
 #   role=ƒ _render_dock_peek_raw_text(dock_name, root_note, rows, show_ids, show_counts, show_description, max_chars, max_description_chars, root_metrics, recursive, descend_policy, selection, sort),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,nexus--anchors,
 #   kind=ast,
-#   comment=Pure compact Dock-peek serializer. One globally padded AP-only column over visible rows; blank for missing APs, no column if none. Names are shown in full (trailing #tags included) -- max_chars is an opt-in middle-ellipsis budget, 0/None = unlimited. The Dock's own '> …' description excerpt is budgeted SEPARATELY (max_description_chars, default 256, CF-MST-015; the name budget never touches it and show_description=false still suppresses it entirely). Only the trimmed body indents (four spaces per real node depth) and only while the rows are the plain document-order walk: a recent-N selection or a timestamp sort renders FLAT (a timestamp order is not a tree order; depth stays in the JSON). The header names the selection/order, including 'N completed hidden' whenever the default completed-exclusion removed rows (recency views AND the plain inventory alike, U6/J11). Optional UUID prefixes live in the body, not the AP column. Four source metrics and Dock/favorite/local/completed flags (marker order ⚓ ⭐ Ⓛ ✓; ⭐ only on a Dock row) with a policy-aware legend. No acquisition, source mutation, document rendering or traversal decisions.
+#   comment=Pure compact Dock-peek serializer. One globally padded AP-only column over visible rows; blank for missing APs, no column if none. Names are shown in full (trailing #tags included) -- max_chars is an opt-in middle-ellipsis budget, 0/None = unlimited. The Dock's own '> …' description excerpt is budgeted SEPARATELY (max_description_chars, default 256, CF-MST-015; the name budget never touches it and show_description=false still suppresses it entirely). Only the trimmed body indents (four spaces per real node depth) and only while the rows are the plain document-order walk: a recent-N selection or a timestamp sort renders FLAT (a timestamp order is not a tree order; depth stays in the JSON). The header names the selection/order, including 'N completed hidden' whenever the default completed-exclusion removed rows (recency views AND the plain inventory alike, U6/J11). Optional UUID prefixes live in the body, not the AP column. Four source metrics and Dock/favorite/local/completed flags (marker order ⚓ ⭐ Ⓛ ✓; ⭐ only on a Dock row) with a policy-aware legend. No acquisition, source mutation, document rendering or traversal decisions.,
 # ]
 def _render_dock_peek_raw_text(
     *,
@@ -29425,7 +29587,7 @@ def _render_slice_group_inventory_raw_text(
 # @beacon[
 #   id=mcp-api@anchor-dock-list,
 #   role=⚡ _anchor_dock_list_impl(include_local, target_tab, detail, max_chars, favorites_only),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,nexus--anchors,
 #   kind=ast,
 #   comment=Anchor Dock inventory front. detail='compact' (THE default everywhere -- consolidated registry, impl, and the legacy list_anchors delegate) returns ONE raw-text inventory string from one _list_anchors_internal(tree_view=True) acquisition, serialized by the ONE shared _render_anchor_tree_raw_text compact mode; detail='full' is the explicit escape hatch returning the established structured payload (rows gain is_favorite; the favorites echo keys ride along). favorites_only defaults TRUE HERE (the public shortlist default; _list_anchors_internal and the legacy tool stay False): the ⭐ favorites shortlist with the zero-favorites fallback, compact header counts taken from the echoed shown_global_count/shown_local_count so the arithmetic is correct under favorites. An inventory serializer, never a document render: no RenderProjectionSpec, no Stage 1/2, no composer.,
 # ]
@@ -29512,7 +29674,7 @@ async def _anchor_dock_list_impl(
 # @beacon[
 #   id=mcp-api@anchor-dock-create,
 #   role=⚡ _anchor_dock_create_impl(topic, description, parent_handle, local, extra_tags, target_tab, favorite),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,nexus--anchors,
 #   kind=ast,
 # ]
 async def _anchor_dock_create_impl(
@@ -29577,9 +29739,9 @@ async def _anchor_dock_create_impl(
 # @beacon[
 #   id=mcp-api@anchor-dock-update,
 #   role=⚡ _anchor_dock_update_impl(dock_handle, topic, description, local, target_tab, favorite, families),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,nexus--anchors,
 #   kind=ast,
-#   comment=Atomic Dock update front. All name work goes through _node_edit_core + the ONE protected-name composer from ONE live GET snapshot (title, AP-ID, and the tag list the attribute transform rewrites never mix cache/live). Topic follows the public protected-name rules (supplied tags/AP changes rejected); explicit local/favorite attribute writes are the ONLY tag rewrite, delivered via the narrow _tag_transform channel as a per-FAMILY set/unset-ONE-attribute transform (I6/I7): for each targeted family it removes ONLY that family's proper tags and re-inserts one canonical tag per remaining attribute (fixed order local, favorite; existing words preserved; bare base when the last attribute is unset -- Dock identity is never deleted), leaving every other family's tags, every --deprecated tag, every unknown-postfix tag and every unrelated tag byte-for-byte in place. NEVER canonicalises to base_tags[0] (the old family-switch bug). families= names the family to write when the node carries more than one (dock_families_ambiguous otherwise; a family without a proper tag on the node is dock_family_not_on_node; --deprecated-only does not count as present). Zero writes on any validation error. One live GET, at most one write.
+#   comment=Atomic Dock update front. All name work goes through _node_edit_core + the ONE protected-name composer from ONE live GET snapshot (title, AP-ID, and the tag list the attribute transform rewrites never mix cache/live). Topic follows the public protected-name rules (supplied tags/AP changes rejected); explicit local/favorite attribute writes are the ONLY tag rewrite, delivered via the narrow _tag_transform channel as a per-FAMILY set/unset-ONE-attribute transform (I6/I7): for each targeted family it removes ONLY that family's proper tags and re-inserts one canonical tag per remaining attribute (fixed order local, favorite; existing words preserved; bare base when the last attribute is unset -- Dock identity is never deleted), leaving every other family's tags, every --deprecated tag, every unknown-postfix tag and every unrelated tag byte-for-byte in place. NEVER canonicalises to base_tags[0] (the old family-switch bug). families= names the family to write when the node carries more than one (dock_families_ambiguous otherwise; a family without a proper tag on the node is dock_family_not_on_node; --deprecated-only does not count as present). Zero writes on any validation error. One live GET, at most one write.,
 # ]
 async def _anchor_dock_update_impl(
     dock_handle: str,
@@ -29881,7 +30043,7 @@ async def _anchor_dock_update_impl(
 # @beacon[
 #   id=mcp-api@anchor-dock-promote,
 #   role=⚡ _anchor_dock_promote_impl(node_handle, local, target_tab, favorite),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,nexus--anchors,
 #   kind=ast,
 # ]
 async def _anchor_dock_promote_impl(
@@ -29957,7 +30119,7 @@ async def _anchor_dock_promote_impl(
 # @beacon[
 #   id=mcp-api@anchor-dock-demote,
 #   role=⚡ _anchor_dock_demote_impl(dock_handle, target_tab),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,nexus--anchors,
 #   kind=ast,
 # ]
 async def _anchor_dock_demote_impl(
@@ -30016,9 +30178,9 @@ async def _anchor_dock_demote_impl(
 # @beacon[
 #   id=mcp-api@anchor-dock-peek,
 #   role=⚡ _anchor_dock_peek_impl(dock_handle, target_tab, detail, show_ids, show_counts, show_description, max_chars, recursive, descend_policy, recent, recent_by, sort_by, sort_direction, include_completed),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,nexus--anchors,
 #   kind=ast,
-#   comment=Dock-peek read-only inventory front: existing one config read/resolver/pinned map and owned source-metrics index. Direct children remain default; recursive=true uses real node depth and stops at nested Docks unless descend_policy='all' explicitly opens them (global and local alike). Rows carry the FULL node name verbatim (trailing #tags included; title/tags split alongside) plus the item's own created_at/modified_at. recent=N selects the N newest walked rows on recent_by (default modified) and sort_by/sort_direction order the whole inventory -- one pure policy (apply_dock_peek_recency) applied between the walk and BOTH renderers so compact and detail='full' select identical items; neither knob given = document order, unchanged. Completed rows are marked but HIDDEN by default on EVERY view -- recency, timestamp sort, and the plain document-order inventory alike (U6/J11; include_completed=true opts back in) -- the filter lives solely inside the policy. detail='full' additionally carries the Dock's untruncated one-line 'description'; the compact '> …' excerpt budgets it at 256 chars. Totals always cover the full subtree. No new live reads, mutation claims, cache publication, renderer or broker path.
+#   comment=Dock-peek read-only inventory front: existing one config read/resolver/pinned map and owned source-metrics index. Direct children remain default; recursive=true uses real node depth and stops at nested Docks unless descend_policy='all' explicitly opens them (global and local alike). Rows carry the FULL node name verbatim (trailing #tags included; title/tags split alongside) plus the item's own created_at/modified_at. recent=N selects the N newest walked rows on recent_by (default modified) and sort_by/sort_direction order the whole inventory -- one pure policy (apply_dock_peek_recency) applied between the walk and BOTH renderers so compact and detail='full' select identical items; neither knob given = document order, unchanged. Completed rows are marked but HIDDEN by default on EVERY view -- recency, timestamp sort, and the plain document-order inventory alike (U6/J11; include_completed=true opts back in) -- the filter lives solely inside the policy. detail='full' additionally carries the Dock's untruncated one-line 'description'; the compact '> …' excerpt budgets it at 256 chars. Totals always cover the full subtree. No new live reads, mutation claims, cache publication, renderer or broker path.,
 # ]
 async def _anchor_dock_peek_impl(
     dock_handle: str,
@@ -30229,9 +30391,9 @@ async def _anchor_dock_peek_impl(
 # @beacon[
 #   id=mcp-api@anchor-dock-render,
 #   role=⚡ _anchor_dock_render_impl(dock_handle, sort_by, sort_direction, recent, headings_only, as_markdown, output_file, push_to_modal, target_tab),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,nexus--md-preview,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,nexus--md-preview,nexus--anchors,
 #   kind=ast,
-#   comment=Named raw-root GLIMPSE preset for an Anchor Dock. Reuses the existing root projection/modal-push paths while hard-wiring the child-Dock traversal boundary and mapping the public most-recent token `recent` (legacy `tail`/`since` accepted as silent aliases at the registry) to the existing SinceSpec edge.
+#   comment=Named raw-root GLIMPSE preset for an Anchor Dock. Reuses the existing root projection/modal-push paths while hard-wiring the child-Dock traversal boundary and mapping the public most-recent token `recent` (legacy `tail`/`since` accepted as silent aliases at the registry) to the existing SinceSpec edge.,
 # ]
 async def _anchor_dock_render_impl(
     dock_handle: str,
@@ -30313,9 +30475,9 @@ async def _anchor_dock_render_impl(
 # @beacon[
 #   id=mcp-api@anchor-point-capture,
 #   role=⚡ _anchor_point_capture_impl(parent_handle, nodes, tags, target_tab, note_file, content, name, ap_id),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,nexus--capture-curation,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,nexus--capture-curation,nexus--anchors,
 #   kind=ast,
-#   comment=Canonical Anchor Point capture front. Preserves all guarded add_to_anchor payload/tag behavior and optionally reserves plus injects a collision-checked AP-ID before the one ETCH, preventing post-create partial state.
+#   comment=Canonical Anchor Point capture front. Preserves all guarded add_to_anchor payload/tag behavior and optionally reserves plus injects a collision-checked AP-ID before the one ETCH, preventing post-create partial state.,
 # ]
 async def _anchor_point_capture_impl(
     parent_handle: str,
@@ -30475,9 +30637,9 @@ async def _anchor_point_capture_impl(
 
 # @beacon[
 #   id=mcp-api@anchor-point-extract,
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,nexus--anchors,
 #   kind=ast,
-#   comment=MOVE-only single/batch note-range extraction. ONE live source snapshot and the shared note_lines planner; captures run in document order through _anchor_point_capture_impl, EVERY success/root-id acknowledgement is checked before ONE whole-note _node_edit_core call with the original snapshot injected. No direct cache edits or parallel mutation transport. Failure ledger distinguishes source-not-written from an uncertain update outcome and preserves typed coherence refusals.
+#   comment=MOVE-only single/batch note-range extraction. ONE live source snapshot and the shared note_lines planner; captures run in document order through _anchor_point_capture_impl, EVERY success/root-id acknowledgement is checked before ONE whole-note _node_edit_core call with the original snapshot injected. No direct cache edits or parallel mutation transport. Failure ledger distinguishes source-not-written from an uncertain update outcome and preserves typed coherence refusals.,
 # ]
 async def _anchor_point_extract_impl(
     node_handle: str, parent_handle: str, *,
@@ -30636,9 +30798,9 @@ async def _anchor_point_extract_impl(
 # @beacon[
 #   id=mcp-api@anchor-point-assign-id,
 #   role=⚡ _anchor_point_assign_id_impl(node_handle, ap_id),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,nexus--anchors,
 #   kind=ast,
-#   comment=Assign a collision-checked AP-ID to an existing point via the narrow _assign_ap_core channel of _node_edit_core -- the composer's assign leg preserves the existing title and trailing tags automatically (no more raw prefix-string splice). Existing IDs are never replaced; a process-local lock plus reservation ledger closes same-server allocation races.
+#   comment=Assign a collision-checked AP-ID to an existing point via the narrow _assign_ap_core channel of _node_edit_core -- the composer's assign leg preserves the existing title and trailing tags automatically (no more raw prefix-string splice). Existing IDs are never replaced; a process-local lock plus reservation ledger closes same-server allocation races.,
 # ]
 async def _anchor_point_assign_id_impl(
     node_handle: str,
@@ -30695,9 +30857,9 @@ async def _anchor_point_assign_id_impl(
 # @beacon[
 #   id=mcp-api@anchor-point-remove-id,
 #   role=⚡ _anchor_point_remove_id_impl(node_handle),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,nexus--anchors,
 #   kind=ast,
-#   comment=Dedicated idempotent AP-ID removal path. Resolves the node handle before mutation (so the AP-ID itself may be used to target the node), performs one live structured read, then delegates through _node_edit_core's narrow _remove_ap_id channel using that SAME snapshot. The pure composer removes only the leading AP token while preserving leading decoration, ordinary title, trailing tags, and one-layer entity semantics. Returns the removed handle + a loud citation-invalidation warning; an AP-less node is a true no-op with zero write. The removed core is deliberately NOT released from the process-local allocation ledger -- immediate same-process reuse would make old citations resolve to the wrong node.
+#   comment=Dedicated idempotent AP-ID removal path. Resolves the node handle before mutation (so the AP-ID itself may be used to target the node), performs one live structured read, then delegates through _node_edit_core's narrow _remove_ap_id channel using that SAME snapshot. The pure composer removes only the leading AP token while preserving leading decoration, ordinary title, trailing tags, and one-layer entity semantics. Returns the removed handle + a loud citation-invalidation warning; an AP-less node is a true no-op with zero write. The removed core is deliberately NOT released from the process-local allocation ledger -- immediate same-process reuse would make old citations resolve to the wrong node.,
 # ]
 async def _anchor_point_remove_id_impl(node_handle: str) -> dict:
     """Remove one leading AP-ID while preserving every other NAME region.
@@ -30766,7 +30928,7 @@ async def _anchor_point_remove_id_impl(node_handle: str) -> dict:
 # @beacon[
 #   id=mcp-api@anchor-point-resolve,
 #   role=⚡ _anchor_point_resolve_impl(ap_id),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,nexus--anchors,
 #   kind=ast,
 # ]
 async def _anchor_point_resolve_impl(ap_id: str) -> dict:
@@ -30831,9 +30993,9 @@ def _touch_order_ok(
 # @beacon[
 #   id=mcp-api@anchor-point-touch,
 #   role=⚡ _anchor_point_touch_impl(handles, allow_docks, target_tab),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,nexus--anchors,
 #   kind=ast,
-#   comment=anchor.point.touch: ordered batch, content-preserving modifiedAt advance so a chosen working set surfaces FIRST in dock.peek recent_by='modified'. handles[0] = highest priority = newest afterwards, achieved by touching in REVERSE input order, one governed write per item (~1 s each) through _node_edit_core's narrow _touch channel (layoutMode echo, name-identity fallback; never composes text). Preflight: duplicate handles (literal or same resolved UUID) = batch REFUSE, zero writes; unresolvable / not-in-cache / mapped (non-'unmapped' _classify_node_map_state -- disk is truth) / Anchor Dock (unless allow_docks) = per-item SKIP, batch continues. Execution: live GET before, write, verify content fingerprint unchanged and modifiedAt strictly increasing (one re-touch after a short sleep on a tie); an unknown write outcome, a content change or a non-advancing timestamp STOPS the batch (remaining rows not_run, never re-sent). Complete ledger in INPUT order + summary with order_established; success only when every row touched; partial_success on mixed outcomes.
+#   comment=anchor.point.touch: ordered batch, content-preserving modifiedAt advance so a chosen working set surfaces FIRST in dock.peek recent_by='modified'. handles[0] = highest priority = newest afterwards, achieved by touching in REVERSE input order, one governed write per item (~1 s each) through _node_edit_core's narrow _touch channel (layoutMode echo, name-identity fallback; never composes text). Preflight: duplicate handles (literal or same resolved UUID) = batch REFUSE, zero writes; unresolvable / not-in-cache / mapped (non-'unmapped' _classify_node_map_state -- disk is truth) / Anchor Dock (unless allow_docks) = per-item SKIP, batch continues. Execution: live GET before, write, verify content fingerprint unchanged and modifiedAt strictly increasing (one re-touch after a short sleep on a tie); an unknown write outcome, a content change or a non-advancing timestamp STOPS the batch (remaining rows not_run, never re-sent). Complete ledger in INPUT order + summary with order_established; success only when every row touched; partial_success on mixed outcomes.,
 # ]
 async def _anchor_point_touch_impl(
     handles: list[str],
@@ -31239,6 +31401,12 @@ def _promote_normalize_tags(tags: Any, *, where: str) -> list[str]:
     return out
 
 
+# @beacon[
+#   id=auto-beacon@normalize_promote_items-275c,
+#   role=normalize_promote_items,
+#   slice_labels=nexus--anchors,
+#   kind=ast,
+# ]
 def normalize_promote_items(
     *,
     items: Any = None,
@@ -31395,6 +31563,12 @@ def _promote_title(nodes_by_id: Mapping[str, Any], node_id: str | None) -> str:
     return title or "(untitled)"
 
 
+# @beacon[
+#   id=auto-beacon@nearest_anchor_dock_ancestor-8b8e,
+#   role=nearest_anchor_dock_ancestor,
+#   slice_labels=nexus--anchors,
+#   kind=ast,
+# ]
 def nearest_anchor_dock_ancestor(
     nodes_by_id: Mapping[str, Any],
     node_id: str,
@@ -31462,6 +31636,12 @@ def _promote_origin_label(origin: Mapping[str, Any]) -> str:
     return f"{origin.get('title') or '(untitled)'} ({short})"
 
 
+# @beacon[
+#   id=auto-beacon@_promote_trail_line-4byr,
+#   role=_promote_trail_line,
+#   slice_labels=nexus--anchors,
+#   kind=ast,
+# ]
 def _promote_trail_line(
     origin: Mapping[str, Any], *, mode: str, date: str,
     source_uuid: str | None = None, source_ap_id: str | None = None,
@@ -31552,9 +31732,9 @@ def _promote_layout_mode(node: Mapping[str, Any]) -> str | None:
 # @beacon[
 #   id=mcp-api@anchor-point-promote,
 #   role=⚡ _anchor_point_promote_impl(items, handles, destination, tags, mode, children, include_completed, target_tab),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,nexus--capture-curation,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,nexus--capture-curation,nexus--anchors,
 #   kind=ast,
-#   comment=anchor.point.promote: the curation pass made atomic -- batch move-with-provenance (mode: move, default) and promote-as-COPY (mode: derivative). Two grammars (items=[{handle, destination, tags?, mode?, children?}] | handles=[...] + destination + tags? + mode? + children?) normalized by the pure normalize_promote_items before any I/O. Per item: resolve handle + destination through the generic resolver against ONE pinned cache map; origin = nearest ancestor Anchor Dock (global or local; else the immediate parent) via nearest_anchor_dock_ancestor; STRUCTURAL mapped-node refusal on source AND destination (_classify_node_map_state != 'unmapped' -- stricter than capture's guard, Markdown included) plus the first-line ^(AST_QUALNAME:|MD_PATH:|BEACON \() content check. Batch grammar modelled on beacon.tags.ensure: per-item SKIP (unresolvable, not in cache, mapped) continues; batch REFUSE with zero writes (malformed, duplicate handles literal or same resolved UUID, destination inside the source's own subtree); STOP on any ambiguous post-send outcome (remaining rows not_run, nothing re-sent). MOVE = _node_move_impl(src, dest, 'bottom') + ONE _node_edit_core(note=trail+old, _tag_transform=add, _current_node=live) = 2 governed writes; the trail line '↩ moved from <origin> (<uuid8>) · <date>' is plain text, newest on top. DERIVATIVE = ONE subtree ETCH (_node_etch_sync_impl) built from the pinned cache with a fresh AP core reserved for the root and every AP-bearing descendant BEFORE the create (zero transient duplicate AP-IDs), decoded wire text, the '↩ derived from … · source [ap:X] <uuid8>' line baked into the root note and the tags into the root name; completed descendants skipped unless include_completed (then re-completed after the create via list_nodes + complete_node); children:false copies the root alone; the source is never written. Ledger in input order + summary; success only when every row landed; partial_success on mixed outcomes.
+#   comment=anchor.point.promote: the curation pass made atomic -- batch move-with-provenance (mode: move, default) and promote-as-COPY (mode: derivative). Two grammars (items=[{handle, destination, tags?, mode?, children?}] | handles=[...] + destination + tags? + mode? + children?) normalized by the pure normalize_promote_items before any I/O. Per item: resolve handle + destination through the generic resolver against ONE pinned cache map; origin = nearest ancestor Anchor Dock (global or local; else the immediate parent) via nearest_anchor_dock_ancestor; STRUCTURAL mapped-node refusal on source AND destination (_classify_node_map_state != 'unmapped' -- stricter than capture's guard, Markdown included) plus the first-line ^(AST_QUALNAME:|MD_PATH:|BEACON \() content check. Batch grammar modelled on beacon.tags.ensure: per-item SKIP (unresolvable, not in cache, mapped) continues; batch REFUSE with zero writes (malformed, duplicate handles literal or same resolved UUID, destination inside the source's own subtree); STOP on any ambiguous post-send outcome (remaining rows not_run, nothing re-sent). MOVE = _node_move_impl(src, dest, 'bottom') + ONE _node_edit_core(note=trail+old, _tag_transform=add, _current_node=live) = 2 governed writes; the trail line '↩ moved from <origin> (<uuid8>) · <date>' is plain text, newest on top. DERIVATIVE = ONE subtree ETCH (_node_etch_sync_impl) built from the pinned cache with a fresh AP core reserved for the root and every AP-bearing descendant BEFORE the create (zero transient duplicate AP-IDs), decoded wire text, the '↩ derived from … · source [ap:X] <uuid8>' line baked into the root note and the tags into the root name; completed descendants skipped unless include_completed (then re-completed after the create via list_nodes + complete_node); children:false copies the root alone; the source is never written. Ledger in input order + summary; success only when every row landed; partial_success on mixed outcomes.,
 # ]
 async def _anchor_point_promote_impl(
     *,
@@ -32114,9 +32294,9 @@ async def _anchor_point_promote_impl(
 # @beacon[
 #   id=mcp-api@build-anchor-registry,
 #   role=ƒ build_anchor_registry(),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,nexus--anchors,
 #   kind=ast,
-#   comment=Assembly point for the public Anchor family. Re-fronts Dock/Point primitives, verified-before-delete range extraction, bounded peek/render presets, and collision-checked AP-ID allocation while the registry remains the sole dispatch/describe/schema/effects authority.
+#   comment=Assembly point for the public Anchor family. Re-fronts Dock/Point primitives, verified-before-delete range extraction, bounded peek/render presets, and collision-checked AP-ID allocation while the registry remains the sole dispatch/describe/schema/effects authority.,
 # ]
 def build_anchor_registry() -> OperationRegistry:
     """Build the public Anchor Dock / Anchor Point registry."""
@@ -33286,9 +33466,9 @@ def _render_lens_empty_result(
 # @beacon[
 #   id=mcp-api@project-render-lens-from-cache,
 #   role=⚡ _project_render_lens_from_cache(selection, snapshot),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--md-preview,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--md-preview,slices,glimpse-render,
 #   kind=ast,
-#   comment=Transport-free shared LensSpec projection core. Both the MCP family path and the docked-modal handler inject one already-read Lens Stage-0 snapshot, then reuse this single normalize/evaluate/materialize/sift implementation so canonical adoption, leaf algebra, and cache identity cannot drift. Threads the surface match_scope as the default for lens atoms that omit their own (recipe render = the surface value, default name-only; sift = 'name' for tag atoms while the query keeps its own name_and_note scope).
+#   comment=Transport-free shared LensSpec projection core. Both the MCP family path and the docked-modal handler inject one already-read Lens Stage-0 snapshot, then reuse this single normalize/evaluate/materialize/sift implementation so canonical adoption, leaf algebra, and cache identity cannot drift. Threads the surface match_scope as the default for lens atoms that omit their own (recipe render = the surface value, default name-only; sift = 'name' for tag atoms while the query keeps its own name_and_note scope).,
 # ]
 async def _project_render_lens_from_cache(
     selection: Mapping[str, Any] | None,
@@ -33382,9 +33562,9 @@ async def _project_render_lens_from_cache(
 # @beacon[
 #   id=mcp-api@lightning-rod-render-lens,
 #   role=⚡ _lightning_rod_render_lens(spec, output_file, target_tab, operation_spec),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--md-preview,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--md-preview,slices,glimpse-render,
 #   kind=ast,
-#   comment=Thin MCP-origin consumer of the shared render_lens projector. It performs the ordinary tab-agnostic config read, builds one Lens Stage-0 snapshot, delegates normalize/evaluate/materialize/sift to _project_render_lens_from_cache, then uses the shared Stage-2 render/file tail.
+#   comment=Thin MCP-origin consumer of the shared render_lens projector. It performs the ordinary tab-agnostic config read, builds one Lens Stage-0 snapshot, delegates normalize/evaluate/materialize/sift to _project_render_lens_from_cache, then uses the shared Stage-2 render/file tail.,
 # ]
 async def _lightning_rod_render_lens(
     spec: RenderProjectionSpec,
@@ -33478,9 +33658,9 @@ _SLICE_GROUP_HANDLE_GRAMMAR = (
 # @beacon[
 #   id=mcp-api@build-slice-group-registry,
 #   role=ƒ build_slice_group_registry(),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--config,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--config,slices,
 #   kind=ast,
-#   comment=Slice Group registry and existing render-recipe origin. Render/sift/merge.render lower simple forms through ONE pure grammar and snapshot interpretation before the unchanged render_lens pipeline; formal lens requests and merge.persist retain their grammar. Schemas/describe/errors remain registry-owned; recipe match_scope defaults name, sift query defaults name_and_note. Render/sift/merge.render return through _shape_glimpse_family_return: raw Markdown by default, the structured result without rows when as_markdown=false.
+#   comment=Slice Group registry and existing render-recipe origin. Render/sift/merge.render lower simple forms through ONE pure grammar and snapshot interpretation before the unchanged render_lens pipeline; formal lens requests and merge.persist retain their grammar. Schemas/describe/errors remain registry-owned; recipe match_scope defaults name, sift query defaults name_and_note. Render/sift/merge.render return through _shape_glimpse_family_return: raw Markdown by default, the structured result without rows when as_markdown=false.,
 # ]
 def build_slice_group_registry() -> OperationRegistry:
     """Build the S07 ``slice_group`` registry, including merge and purge."""
@@ -34102,6 +34282,12 @@ def _beacon_error_result(
     )
 
 
+# @beacon[
+#   id=auto-beacon@_beacon_source_error_extra-e007,
+#   role=_beacon_source_error_extra,
+#   slice_labels=handle-resolution,
+#   kind=ast,
+# ]
 def _beacon_source_error_extra(exc: Exception) -> dict[str, Any]:
     """Preserve useful structured resolver detail without parsing messages."""
 
@@ -34115,6 +34301,12 @@ def _beacon_source_error_extra(exc: Exception) -> dict[str, Any]:
     return extra
 
 
+# @beacon[
+#   id=auto-beacon@_looks_like_uuid_source_handle-quhp,
+#   role=_looks_like_uuid_source_handle,
+#   slice_labels=handle-resolution,
+#   kind=ast,
+# ]
 def _looks_like_uuid_source_handle(value: str) -> bool:
     candidate = str(value or "").strip()
     return bool(
@@ -34127,9 +34319,9 @@ def _looks_like_uuid_source_handle(value: str) -> bool:
 # @beacon[
 #   id=mcp-api@beacon-snippet-impl,
 #   role=async _beacon_snippet_impl(source_handle, file_path, symbol_kind, view),
-#   slice_labels=nexus--mcp-api,nexus--architecture,ra-read-text-snippet,
+#   slice_labels=nexus--mcp-api,nexus--architecture,ra-read-text-snippet,handle-resolution,
 #   kind=ast,
-#   comment=Unified S08 live source reader behind beacon.snippet. UUID-shaped handles keep the forgiving UUID-first/symbol-fallback posture; source symbols use the existing client resolver with retry-without-file_path. Resolves live with context=0 (no engine padding — context is a render-layer knob), then returns the numbered, length-guarded snippet view from snippet_view.render_snippet_view.
+#   comment=Unified S08 live source reader behind beacon.snippet. UUID-shaped handles keep the forgiving UUID-first/symbol-fallback posture; source symbols use the existing client resolver with retry-without-file_path. Resolves live with context=0 (no engine padding — context is a render-layer knob), then returns the numbered, length-guarded snippet view from snippet_view.render_snippet_view.,
 # ]
 async def _beacon_snippet_impl(
     source_handle: str,
@@ -34235,9 +34427,9 @@ async def _beacon_snippet_impl(
 # @beacon[
 #   id=mcp-api@beacon-resolve-impl,
 #   role=async _beacon_resolve_impl(source_handle, file_path, symbol_kind),
-#   slice_labels=nexus--mcp-api,nexus--architecture,ra-read-text-snippet,
+#   slice_labels=nexus--mcp-api,nexus--architecture,ra-read-text-snippet,handle-resolution,
 #   kind=ast,
-#   comment=S08 source-code symbol resolver behind beacon.resolve. Preserves the existing structured non-raising 0/1/N candidate contract and retry-without-file_path posture.
+#   comment=S08 source-code symbol resolver behind beacon.resolve. Preserves the existing structured non-raising 0/1/N candidate contract and retry-without-file_path posture.,
 # ]
 async def _beacon_resolve_impl(
     source_handle: str,
@@ -34289,9 +34481,9 @@ async def _beacon_resolve_impl(
 # @beacon[
 #   id=mcp-api@beacon-tags-mutate-impl,
 #   role=async _beacon_tags_mutate_impl(mode, operations, symbols, tags, comment, root_handles, favor),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--tags,carto-rev-markdown-quick,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--tags,carto-rev-markdown-quick,beacon-writeback,
 #   kind=ast,
-#   comment=Shared S08 Q3 re-front for beacon.tags.ensure/remove. Every request flows through LightningRodMutationSpec.normalize_from_tool_args and the unchanged disk-only preflight/JIT/CAS orchestrator.
+#   comment=Shared S08 Q3 re-front for beacon.tags.ensure/remove. Every request flows through LightningRodMutationSpec.normalize_from_tool_args and the unchanged disk-only preflight/JIT/CAS orchestrator.,
 # ]
 async def _beacon_tags_mutate_impl(
     mode: str,
@@ -34323,6 +34515,12 @@ async def _beacon_tags_mutate_impl(
     return await _lightning_rod_mutate_beacons(spec=spec)
 
 
+# @beacon[
+#   id=auto-beacon@_resolve_beacon_graph_handle-h7sw,
+#   role=_resolve_beacon_graph_handle,
+#   slice_labels=handle-resolution,
+#   kind=ast,
+# ]
 def _resolve_beacon_graph_handle(node_handle: str) -> tuple[str | None, dict[str, Any]]:
     """Resolve UUID/prefix/AP-ID against one cache snapshot for Beacon fronts."""
 
@@ -34350,7 +34548,7 @@ def _governance_jobs_root() -> str:
 
 # @beacon[
 #   id=carto-governance@single-target-q3-lease,
-#   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,carto-rev-markdown-quick,nexus--tags,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,carto-rev-markdown-quick,nexus--tags,beacon-writeback,
 #   kind=ast,
 #   comment=Single-target Q3 lease boundary shared by beacon.sync_node and the retained legacy direct wrapper; resolves path/graph footprint before the disk-only writer.,
 # ]
@@ -34373,6 +34571,12 @@ async def _acquire_single_beacon_q3_lease(node_id: str) -> list[dict[str, Any]]:
     )
 
 
+# @beacon[
+#   id=auto-beacon@_release_q3_leases_preserving_primary-659q,
+#   role=_release_q3_leases_preserving_primary,
+#   slice_labels=beacon-writeback,
+#   kind=ast,
+# ]
 async def _release_q3_leases_preserving_primary(
     leases: Iterable[Mapping[str, Any]],
     *,
@@ -34394,9 +34598,9 @@ async def _release_q3_leases_preserving_primary(
 # @beacon[
 #   id=mcp-api@beacon-sync-node-impl,
 #   role=async _beacon_sync_node_impl(node_handle),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--tags,carto-rev-markdown-quick,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--tags,carto-rev-markdown-quick,beacon-writeback,
 #   kind=ast,
-#   comment=S08 node-handle-only disk beacon writer. Resolves the graph handle, performs one live structured node read, decodes the note exactly once into semantic bytes, then calls the literally disk-only low-level writer; no Workflowy/cache mutation follows.
+#   comment=S08 node-handle-only disk beacon writer. Resolves the graph handle, performs one live structured node read, decodes the note exactly once into semantic bytes, then calls the literally disk-only low-level writer; no Workflowy/cache mutation follows.,
 # ]
 async def _beacon_sync_node_impl(node_handle: str) -> dict[str, Any]:
     """Write one node's current live semantic name/note to its disk beacon."""
@@ -34946,9 +35150,9 @@ def build_beacon_registry() -> OperationRegistry:
 # @beacon[
 #   id=mcp-api@render-family-result-or-error,
 #   role=_render_family_result_or_error(registry, verb, result),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--glimpse-extension,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--glimpse-extension,glimpse-render,
 #   kind=ast,
-#   comment=Shared render-family error boundary. Successes pass through byte-identically; success:false retains the whole payload under error.extra.legacy_result and honors a string code only when that operation declares it, otherwise the historical family failure code. No changed execution/admission path.
+#   comment=Shared render-family error boundary. Successes pass through byte-identically; success:false retains the whole payload under error.extra.legacy_result and honors a string code only when that operation declares it, otherwise the historical family failure code. No changed execution/admission path.,
 # ]
 def _render_family_result_or_error(
     registry: OperationRegistry, verb: str, result: Any
@@ -35767,9 +35971,9 @@ def _mcp_exception_mapper(spec: Any, exc: BaseException) -> Any:
 # @beacon[
 #   id=mcp-api@glimpse-family-tool,
 #   role=glimpse_family_tool(verb, params),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--glimpse-extension,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--glimpse-extension,live-dom,
 #   kind=ast,
-#   comment=UNREGISTERED S09 progressive-disclosure wrapper. This is the only family allowed to normalize an absent or blank verb to run, preserving both bare live-DOM GLIMPSE and verb-less params-only calls without weakening the strict shared dispatcher.
+#   comment=UNREGISTERED S09 progressive-disclosure wrapper. This is the only family allowed to normalize an absent or blank verb to run, preserving both bare live-DOM GLIMPSE and verb-less params-only calls without weakening the strict shared dispatcher.,
 # ]
 async def glimpse_family_tool(
     verb: Any = None, params: dict | str | None = None
@@ -35905,6 +36109,12 @@ _BEACON_TOOL_DESCRIPTION = (
 
 
 @mcp.tool(name="slice_group", description=_SLICE_GROUP_TOOL_DESCRIPTION)
+# @beacon[
+#   id=auto-beacon@slice_group-30tr,
+#   role=slice_group,
+#   slice_labels=slices,
+#   kind=ast,
+# ]
 async def slice_group(verb: str, params: dict | str | None = None):  # type: ignore[no-untyped-def]
     """Dispatch one progressively-disclosed public slice-group operation."""
 
@@ -35921,6 +36131,12 @@ async def slice_group(verb: str, params: dict | str | None = None):  # type: ign
 
 
 @mcp.tool(name="node", description=_NODE_TOOL_DESCRIPTION)
+# @beacon[
+#   id=auto-beacon@node-rct1,
+#   role=node,
+#   slice_labels=node-ops,
+#   kind=ast,
+# ]
 async def node(verb: str, params: dict | str | None = None):  # type: ignore[no-untyped-def]
     """Dispatch one progressively-disclosed public node operation."""
 
@@ -35953,6 +36169,12 @@ async def tag(verb: str, params: dict | str | None = None):  # type: ignore[no-u
 
 
 @mcp.tool(name="anchor", description=_ANCHOR_TOOL_DESCRIPTION)
+# @beacon[
+#   id=auto-beacon@anchor-291z,
+#   role=anchor,
+#   slice_labels=nexus--anchors,
+#   kind=ast,
+# ]
 async def anchor(verb: str, params: dict | str | None = None):  # type: ignore[no-untyped-def]
     """Dispatch one progressively-disclosed public Anchor Dock/Point operation."""
 
@@ -35987,9 +36209,9 @@ async def beacon(verb: str, params: dict | str | None = None):  # type: ignore[n
 # @beacon[
 #   id=auto-beacon@_read_text_snippet_result_impl-x7qa,
 #   role=⚡ _read_text_snippet_result_impl(input_str: str, context: int),
-#   slice_labels=nexus-md-header-path,ra-snippet-range,f9-f12-handlers,ra-reconcile,ra-read-text-snippet,core-v1-keep,
+#   slice_labels=nexus-md-header-path,ra-snippet-range,f9-f12-handlers,ra-reconcile,ra-read-text-snippet,core-v1-keep,handle-resolution,
 #   kind=ast,
-#   comment=THE ONE snippet-resolution body (auto/UUID routing, rate-limiter handling, UUID-first with symbol fallback, ambiguity and not-found errors) behind beacon.snippet, read_text_snippet and read_text_snippet_by_uuid. Returns the CLIENT RESULT DICT (file_path, start/end/core lines, snippet, and since U01 file_lines) so the caller can render the numbered, length-guarded view or extract the legacy raw text.
+#   comment=THE ONE snippet-resolution body (auto/UUID routing, rate-limiter handling, UUID-first with symbol fallback, ambiguity and not-found errors) behind beacon.snippet, read_text_snippet and read_text_snippet_by_uuid. Returns the CLIENT RESULT DICT (file_path, start/end/core lines, snippet, and since U01 file_lines) so the caller can render the numbered, length-guarded view or extract the legacy raw text.,
 # ]
 async def _read_text_snippet_result_impl(
     input_str: str,
@@ -36359,7 +36581,7 @@ async def read_text_snippet_by_uuid(
 # @beacon[
 #   id=auto-beacon@read_text_snippet_by_symbol-ewti,
 #   role=⚡ read_text_snippet_by_symbol(symbol: str, file_path, symbol_kind: str, context: int),
-#   slice_labels=f9-f12-handlers,nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,core-v1-keep,
+#   slice_labels=f9-f12-handlers,nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,core-v1-keep,handle-resolution,
 #   kind=ast,
 # ]
 async def read_text_snippet_by_symbol(
@@ -36477,7 +36699,7 @@ async def read_text_snippet_by_symbol(
 # @beacon[
 #   id=auto-beacon@read_uuid_from_symbol-uuidsym,
 #   role=⚡ read_uuid_from_symbol(symbol: str, file_path, symbol_kind: str),
-#   slice_labels=f9-f12-handlers,nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,core-v1-keep,
+#   slice_labels=f9-f12-handlers,nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,core-v1-keep,handle-resolution,
 #   kind=ast,
 # ]
 async def read_uuid_from_symbol(
@@ -36602,7 +36824,7 @@ async def read_uuid_from_symbol(
 # @beacon[
 #   id=note-sessions@read_uuid_from_anchor_point-apid,
 #   role=⚡ read_uuid_from_anchor_point(ap_id: str),
-#   slice_labels=nexus--note-sessions,nexus-path-resolution-logic,ra-workflowy-cache,core-v1-keep,
+#   slice_labels=nexus--note-sessions,nexus-path-resolution-logic,ra-workflowy-cache,core-v1-keep,handle-resolution,
 #   kind=ast,
 # ]
 async def read_uuid_from_anchor_point(ap_id: str) -> dict:
@@ -36668,7 +36890,7 @@ async def read_uuid_from_anchor_point(ap_id: str) -> dict:
 # @beacon[
 #   id=auto-beacon@update_beacon_from_node-kiam,
 #   role=⚡ update_beacon_from_node(node_id: str, name: str, note: str),
-#   slice_labels=f9-f12-handlers,ra-reconcile,carto-rev-markdown-quick,core-v1-keep,nexus--tags,
+#   slice_labels=f9-f12-handlers,ra-reconcile,carto-rev-markdown-quick,core-v1-keep,nexus--tags,beacon-writeback,
 #   kind=ast,
 # ]
 async def update_beacon_from_node(
@@ -36903,9 +37125,9 @@ async def _slice_group_list_impl(
 )
 # @beacon[
 #   id=slice-groups@tool_list_slice_groups,
-#   slice_labels=f8-expand,nexus--config,ra-websocket,core-v1-keep,
+#   slice_labels=f8-expand,nexus--config,ra-websocket,core-v1-keep,slices,
 #   kind=ast,
-#   comment=MCP tool: read live slice-group config from the target tab and return the slice-group inventory. COMPACT DEFAULT (2026): detail omitted/'compact' returns one raw-text nested outline (▾ categories, bare 8-hex group prefixes, ✅ active, tag prefixes capped at four); detail='full' returns every group's full record + active_group_id + postfixes byte-for-byte.
+#   comment=MCP tool: read live slice-group config from the target tab and return the slice-group inventory. COMPACT DEFAULT (2026): detail omitted/'compact' returns one raw-text nested outline (▾ categories, bare 8-hex group prefixes, ✅ active, tag prefixes capped at four); detail='full' returns every group's full record + active_group_id + postfixes byte-for-byte.,
 # ]
 async def list_slice_groups(
     target_tab: str | None = None,
@@ -37021,9 +37243,9 @@ async def get_slice_group(
 )
 # @beacon[
 #   id=slice-groups@tool_create_slice_group,
-#   slice_labels=f8-expand,nexus--config,ra-websocket,core-v1-keep,
+#   slice_labels=f8-expand,nexus--config,ra-websocket,core-v1-keep,slices,
 #   kind=ast,
-#   comment=MCP tool: mint a new slice group (uuid4 id), normalize tags to base prefixes via the LIVE postfixes, canonicalize the stored default_sort_by/default_sort_direction, append to the array, optionally make active, persist via set_slice_groups, return the created record + collapsed/dropped report.
+#   comment=MCP tool: mint a new slice group (uuid4 id), normalize tags to base prefixes via the LIVE postfixes, canonicalize the stored default_sort_by/default_sort_direction, append to the array, optionally make active, persist via set_slice_groups, return the created record + collapsed/dropped report.,
 # ]
 async def _slice_group_create_core(
     name: str,
@@ -37204,9 +37426,9 @@ def _reattach_stored_order_index(stored_name: str, new_name: str) -> str:
 )
 # @beacon[
 #   id=slice-groups@tool_update_slice_group,
-#   slice_labels=f8-expand,nexus--config,ra-websocket,core-v1-keep,
+#   slice_labels=f8-expand,nexus--config,ra-websocket,core-v1-keep,slices,
 #   kind=ast,
-#   comment=MCP tool: resolve a group by id/name, apply ONLY the supplied fields (name/description/tags[replace, normalized]/root_uuid/default sort/make_active), persist the whole array via set_slice_groups, return the updated record. Omitted fields unchanged.
+#   comment=MCP tool: resolve a group by id/name, apply ONLY the supplied fields (name/description/tags[replace, normalized]/root_uuid/default sort/make_active), persist the whole array via set_slice_groups, return the updated record. Omitted fields unchanged.,
 # ]
 async def _slice_group_update_core(
     group_id: str | None = None,

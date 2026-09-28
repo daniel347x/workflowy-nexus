@@ -67,9 +67,9 @@ METRICS_LEGEND_LINE = (
 
 # @beacon[
 #   id=ancestor-path@walk,
-#   slice_labels=nexus-path-resolution-logic,ra-workflowy-cache,nexus--mcp-api,
+#   slice_labels=nexus-path-resolution-logic,ra-workflowy-cache,nexus--mcp-api,node-ops,
 #   kind=ast,
-#   comment=Pure root→target parent-chain walk over a pinned /nodes-export map — the F3 walk lifted verbatim out of the WS handler (512-hop cap, visited-set cycle guard, HTML-entity-decoded names) so the F3 hotkey and the node.ancestors verb share ONE walk. Returns [] when the target is absent; a broken parent link truncates at the last resolvable ancestor. Source node dicts are never mutated (the decoded name rides on owned entries — the pre-lift handler wrote _decoded_name back into cache dicts; this core does not).
+#   comment=Pure root→target parent-chain walk over a pinned /nodes-export map — the F3 walk lifted verbatim out of the WS handler (512-hop cap, visited-set cycle guard, HTML-entity-decoded names) so the F3 hotkey and the node.ancestors verb share ONE walk. Returns [] when the target is absent; a broken parent link truncates at the last resolvable ancestor. Source node dicts are never mutated (the decoded name rides on owned entries — the pre-lift handler wrote _decoded_name back into cache dicts; this core does not).,
 # ]
 def walk_ancestor_chain(
     target_uuid: str,
@@ -108,9 +108,9 @@ def walk_ancestor_chain(
 
 # @beacon[
 #   id=ancestor-path@document,
-#   slice_labels=nexus-path-resolution-logic,nexus--mcp-api,nexus--architecture,
+#   slice_labels=nexus-path-resolution-logic,nexus--mcp-api,nexus--architecture,node-ops,
 #   kind=ast,
-#   comment=The ONE ancestor-chain document composer shared by the F3/F2 WS handler and the node.ancestors verb (they can never drift): heading per ancestor with ⦿/• bullets, key line + dock.peek-verbatim metrics legend at the top of every standalone render, right-side markers in peek's compact order (⚓ ⭐ Ⓛ ✓) plus 🗺️ mapped folder / 📄 mapped file via the existing _classify_node_map_state authority, four source metrics via build_dock_peek_index rooted at the chain's topmost ancestor (ONE post-order pass). uuids: 'leaf' (F3 → `uuid` tail) | 'every-level' (F2 per-node UUID lines + Use Leaf UUID tail) | 'none'. standalone=False composes a fragment (no key/legend/tail — the WS handler's mirror-context block). Pure: callers pass the pinned map; source nodes never mutated; Dock classification runs only with the caller-supplied configured vocabulary (base_tags AND postfix kwargs — never defaulted per site).
+#   comment=The ONE ancestor-chain document composer shared by the F3/F2 WS handler and the node.ancestors verb (they can never drift): heading per ancestor with ⦿/• bullets, key line + dock.peek-verbatim metrics legend at the top of every standalone render, right-side markers in peek's compact order (⚓ ⭐ Ⓛ ✓) plus 🗺️ mapped folder / 📄 mapped file via the existing _classify_node_map_state authority, four source metrics via build_dock_peek_index rooted at the chain's topmost ancestor (ONE post-order pass). uuids: 'leaf' (F3 → `uuid` tail) | 'every-level' (F2 per-node UUID lines + Use Leaf UUID tail) | 'none'. standalone=False composes a fragment (no key/legend/tail — the WS handler's mirror-context block). Pure: callers pass the pinned map; source nodes never mutated; Dock classification runs only with the caller-supplied configured vocabulary (base_tags AND postfix kwargs — never defaulted per site).,
 # ]
 def build_ancestor_path_document(
     path_nodes: Sequence[Mapping[str, Any]],

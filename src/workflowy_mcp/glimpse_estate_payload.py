@@ -56,6 +56,12 @@ _FENCE_RE = re.compile(r"```[ \t]*([A-Za-z0-9_+.-]*)[ \t]*\r?\n(.*?)```", re.DOT
 
 
 @dataclass(frozen=True)
+# @beacon[
+#   id=auto-beacon@EstateEntry-2rtc,
+#   role=EstateEntry,
+#   slice_labels=saved-tabs,glimpse-render,
+#   kind=ast,
+# ]
 class EstateEntry:
     """One parsed estate entry, in payload order.
 
@@ -102,6 +108,12 @@ class EstateEntry:
         return f"entry {self.index}"
 
 
+# @beacon[
+#   id=auto-beacon@_looks_like_spec_blob-xvd4,
+#   role=_looks_like_spec_blob,
+#   slice_labels=saved-tabs,
+#   kind=ast,
+# ]
 def _looks_like_spec_blob(data: Any) -> bool:
     """Recognize a BARE render_spec blob by an explicit kind or scope field.
 
@@ -121,6 +133,12 @@ def _looks_like_spec_blob(data: Any) -> bool:
     )
 
 
+# @beacon[
+#   id=auto-beacon@_coerce_entry-64up,
+#   role=_coerce_entry,
+#   slice_labels=saved-tabs,
+#   kind=ast,
+# ]
 def _coerce_entry(raw: Any, index: int) -> EstateEntry:
     """Coerce ONE payload element into an :class:`EstateEntry` (never raises).
 
@@ -200,6 +218,12 @@ def _coerce_entry(raw: Any, index: int) -> EstateEntry:
     )
 
 
+# @beacon[
+#   id=auto-beacon@parse_estate_payload-vbdl,
+#   role=parse_estate_payload,
+#   slice_labels=saved-tabs,glimpse-render,
+#   kind=ast,
+# ]
 def parse_estate_payload(data: Any) -> "tuple[list[EstateEntry] | None, str | None]":
     """Parse an already-JSON-decoded estate payload into entries.
 
@@ -278,6 +302,12 @@ def parse_estate_payload(data: Any) -> "tuple[list[EstateEntry] | None, str | No
     )
 
 
+# @beacon[
+#   id=auto-beacon@_scan_bare_json_values-15vk,
+#   role=_scan_bare_json_values,
+#   slice_labels=saved-tabs,
+#   kind=ast,
+# ]
 def _scan_bare_json_values(text: str) -> list[tuple[str, str]]:
     """Scan ``text`` for balanced top-level JSON values.
 
@@ -366,6 +396,12 @@ def _scan_bare_json_values(text: str) -> list[tuple[str, str]]:
     return values + strings
 
 
+# @beacon[
+#   id=auto-beacon@extract_estate_json_candidates-a49f,
+#   role=extract_estate_json_candidates,
+#   slice_labels=saved-tabs,
+#   kind=ast,
+# ]
 def extract_estate_json_candidates(note_text: str) -> list[tuple[str, str]]:
     """Ordered ``(label, candidate_json_text)`` pairs from a note's Markdown.
 
@@ -396,6 +432,12 @@ def extract_estate_json_candidates(note_text: str) -> list[tuple[str, str]]:
     return candidates
 
 
+# @beacon[
+#   id=auto-beacon@_json_loads_tolerant-colq,
+#   role=_json_loads_tolerant,
+#   slice_labels=saved-tabs,
+#   kind=ast,
+# ]
 def _json_loads_tolerant(text: str) -> Any:
     """``json.loads`` with ONE NBSP-mangling fallback.
 
@@ -418,9 +460,9 @@ def _json_loads_tolerant(text: str) -> Any:
 
 # @beacon[
 #   id=saved-tabs@estate-payload-parser,
-#   slice_labels=nexus--mcp-api,nexus--glimpse-extension,nexus--md-preview,
+#   slice_labels=nexus--mcp-api,nexus--glimpse-extension,nexus--md-preview,saved-tabs,glimpse-render,
 #   kind=ast,
-#   comment=Pure estate note extraction: fenced/bare JSON retains the Saved-Tabs grammar; single-line names and handles plus simple-form items use normalize_simple_form, the ONE grammar authority. No I/O or Dock classification; resolution happens before rendering.
+#   comment=Pure estate note extraction: fenced/bare JSON retains the Saved-Tabs grammar; single-line names and handles plus simple-form items use normalize_simple_form, the ONE grammar authority. No I/O or Dock classification; resolution happens before rendering.,
 # ]
 def parse_estate_note(note_text: str) -> "tuple[list[EstateEntry] | None, str | None]":
     """Extract + parse the estate payload from a note's Markdown text.

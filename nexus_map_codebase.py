@@ -1914,6 +1914,12 @@ def _strip_disallowed_markdown_control_chars(text: str | None) -> str:
     return _MARKDOWN_DISALLOWED_CONTROL_CHARS_RE.sub(_replace, text)
 
 
+# @beacon[
+#   id=auto-beacon@_sanitize_markdown_lines-4tow,
+#   role=_sanitize_markdown_lines,
+#   slice_labels=beacon-writeback,
+#   kind=ast,
+# ]
 def _sanitize_markdown_lines(lines: list[str]) -> list[str]:
     """Strip illegal C0 controls from already-split Markdown lines."""
     return [_strip_disallowed_markdown_control_chars(line) for line in (lines or [])]
@@ -1978,9 +1984,9 @@ def repair_markdown_c0_controls_on_disk(
 # @beacon[
 #   id=auto-beacon@SourceChangedSincePlanError-cas1,
 #   role=SourceChangedSincePlanError,
-#   slice_labels=carto-rev-markdown-quick,
+#   slice_labels=carto-rev-markdown-quick,beacon-writeback,
 #   kind=ast,
-#   comment=CAS fingerprint mismatch at the atomic source writer. Raised by _write_markdown_lines_sanitized when the optional expected_sha256 compare-and-swap check fails: the on-disk raw bytes changed after the caller computed its plan, so the planned write must NOT land. The file is left byte-for-byte untouched (zero write). The Lightning Rod mutation commit seam maps this to error_kind='source_changed_since_plan' (distinct from 'plan_mismatch', which covers every OTHER plan/disk divergence).
+#   comment=CAS fingerprint mismatch at the atomic source writer. Raised by _write_markdown_lines_sanitized when the optional expected_sha256 compare-and-swap check fails: the on-disk raw bytes changed after the caller computed its plan, so the planned write must NOT land. The file is left byte-for-byte untouched (zero write). The Lightning Rod mutation commit seam maps this to error_kind='source_changed_since_plan' (distinct from 'plan_mismatch', which covers every OTHER plan/disk divergence).,
 # ]
 class SourceChangedSincePlanError(Exception):
     """CAS fingerprint mismatch at the atomic source writer.
@@ -1998,9 +2004,9 @@ class SourceChangedSincePlanError(Exception):
 # @beacon[
 #   id=auto-beacon@_write_markdown_lines_sanitized-atom,
 #   role=_write_markdown_lines_sanitized,
-#   slice_labels=carto-rev-markdown-quick,
+#   slice_labels=carto-rev-markdown-quick,beacon-writeback,
 #   kind=ast,
-#   comment=THE mandatory beacon write path for ALL language helpers -- now an ATOMIC REPLACE (build sanitized output in memory -> temp file in the same directory -> write -> flush+os.fsync -> shutil.copymode(source,temp) [permissions only, NOT timestamps -- a successful mutation always leaves a fresh mtime] -> os.replace -> temp cleanup on failure). Optional expected_sha256 CAS: mismatch raises SourceChangedSincePlanError with ZERO bytes written. Zero-preliminary-writes invariant: a planned beacon commit performs no disk write before its one final atomic replacement.
+#   comment=THE mandatory beacon write path for ALL language helpers -- now an ATOMIC REPLACE (build sanitized output in memory -> temp file in the same directory -> write -> flush+os.fsync -> shutil.copymode(source,temp) [permissions only, NOT timestamps -- a successful mutation always leaves a fresh mtime] -> os.replace -> temp cleanup on failure). Optional expected_sha256 CAS: mismatch raises SourceChangedSincePlanError with ZERO bytes written. Zero-preliminary-writes invariant: a planned beacon commit performs no disk write before its one final atomic replacement.,
 # ]
 def _write_markdown_lines_sanitized(
     file_path: str,
@@ -10623,7 +10629,7 @@ def _indent_beacon_block(block_lines: list[str], source_lines: list[str], insert
 # @beacon[
 #   id=auto-beacon@_generate_auto_beacon_hash-22qn,
 #   role=_generate_auto_beacon_hash,
-#   slice_labels=carto-fwd-source,
+#   slice_labels=carto-fwd-source,beacon-writeback,
 #   kind=ast,
 # ]
 def _generate_auto_beacon_hash() -> str:
@@ -10646,7 +10652,7 @@ def _generate_auto_beacon_hash() -> str:
 # @beacon[
 #   id=auto-beacon@_parse_disk_beacons_for_language-pdsk,
 #   role=_parse_disk_beacons_for_language(language, source_path),
-#   slice_labels=carto-rev-markdown-quick,
+#   slice_labels=carto-rev-markdown-quick,beacon-writeback,
 #   kind=ast,
 #   comment=PURE disk read+beacon-parse for the Lightning Rod mutation plan seam (SPEC v5 §5 step 4). Returns (lines, beacons) for any of the 7 beacon languages. The Markdown control-char sanitize is IN-MEMORY ONLY here (zero preliminary writes, §7) and parse_markdown_structure (which may rewrite its input) is NEVER called from this path. Vue files are parsed with BOTH the JS parser (script // + style /* */ forms) and the Markdown parser (template <!-- --> form) so id-cardinality checks see every beacon in the file.,
 # ]
@@ -10697,7 +10703,7 @@ _BEACON_EXTENT_LINE_PREFIX = {
 # @beacon[
 #   id=auto-beacon@_beacon_block_extent_for_language-ext1,
 #   role=_beacon_block_extent_for_language(language, lines, beacon),
-#   slice_labels=carto-rev-markdown-quick,
+#   slice_labels=carto-rev-markdown-quick,beacon-writeback,
 #   kind=ast,
 #   comment=Compute the 0-based inclusive (start_idx, end_idx) extent of one parsed beacon block. Markdown/HTML: comment_line is the @beacon[ line; the block runs from the nearest preceding <!-- (blank-line tolerant) through the matching -->. Line-comment languages (python/js_ts/vue-script/sql/shell/yaml): the block runs from the @beacon[ line through the line whose prefix-stripped body is exactly ]. Shared by the plan seam's anchor reconciliation and the commit seam's verification.,
 # ]
@@ -10838,7 +10844,7 @@ def _python_decorator_line_ranges(
 # @beacon[
 #   id=auto-beacon@_find_anchor_matched_beacons-anch,
 #   role=_find_anchor_matched_beacons(language, lines, beacons, target_idx0),
-#   slice_labels=carto-rev-markdown-quick,
+#   slice_labels=carto-rev-markdown-quick,beacon-writeback,
 #   kind=ast,
 #   comment=Shared physical-block anchor matcher for preflight/JIT identity reconciliation and legacy writer idempotency. Python gaps may cross only AST-owned decorator syntax ranges (including stacked/multiline/parenthesized decorators); beacons before, between, or after decorators retain their identity. All other gap rules and cardinality checks stay unchanged: unrelated code is never crossed, and a block embedded inside a decorator expression is not a leading beacon.,
 # ]
@@ -10891,7 +10897,7 @@ def _find_anchor_matched_beacons(
 # @beacon[
 #   id=auto-beacon@_resolve_anchor_target_line-resa,
 #   role=_resolve_anchor_target_line(language, source_path, lines, ast_qualname, md_path, occurrence),
-#   slice_labels=carto-rev-markdown-quick,
+#   slice_labels=carto-rev-markdown-quick,beacon-writeback,
 #   kind=ast,
 #   comment=Resolve a node's anchor target to a 0-based line (AST def line via the PURE outline builders; Markdown heading via _find_markdown_heading_insert_idx with the occurrence ordinal). Returns (idx0, ambiguous): (None, False) = unresolvable (exact-ID identity branch), (None, True) = ambiguous outline match (fail closed). Never writes; never calls a mutating parser.,
 # ]
@@ -10958,7 +10964,7 @@ def _assert_write_intent_plan_pair(write_intent, write_plan) -> None:
 # @beacon[
 #   id=auto-beacon@_build_beacon_block_for_language-bbfl,
 #   role=_build_beacon_block_for_language(language, bid, role, slice_labels, kind, show_span, comment_text, start_snippet, end_snippet, section),
-#   slice_labels=carto-rev-markdown-quick,
+#   slice_labels=carto-rev-markdown-quick,beacon-writeback,
 #   kind=ast,
 #   comment=Module-level beacon block renderer for the commit-seam plan branch (§6). Covers every language grammar: python/shell/yaml (#), js_ts/vue-script (//), sql (--), markdown/vue-template (<!-- -->), vue-style (/* */). Unlike the legacy per-writer closures it ALSO preserves start_snippet/end_snippet (a labels-only mutation can never drop a span beacon's anchors, §5 step 10) and it SKIPS the note-derived decoration strip / transport-entity decode (explicit plan-resolved values only, §3 fixpoint rules).,
 # ]
@@ -11028,7 +11034,7 @@ def _build_beacon_block_for_language(
 # @beacon[
 #   id=auto-beacon@_find_beacon_close_block_extent-fbce,
 #   role=_find_beacon_close_block_extent(language, lines, bid, search_from_idx),
-#   slice_labels=carto-rev-markdown-quick,
+#   slice_labels=carto-rev-markdown-quick,beacon-writeback,
 #   kind=ast,
 #   comment=Find the @beacon-close[ ... ] block whose id matches bid and return its 0-based (start, end) extent. §6 ALL-writers DELETE semantics: when deleting a kind=span beacon, a matching close block is deleted too (no orphaned closers).,
 # ]
@@ -11097,6 +11103,12 @@ def _find_beacon_close_block_extent(
     return None
 
 
+# @beacon[
+#   id=auto-beacon@_vue_beacon_section_for_extent-rjjx,
+#   role=_vue_beacon_section_for_extent,
+#   slice_labels=beacon-writeback,
+#   kind=ast,
+# ]
 def _vue_beacon_section_for_extent(lines: list[str], start_idx: int) -> str:
     """Classify a Vue beacon block's comment style from its opener line."""
     opener = (lines[start_idx] if 0 <= start_idx < len(lines) else "").lstrip()
@@ -11110,7 +11122,7 @@ def _vue_beacon_section_for_extent(lines: list[str], start_idx: int) -> str:
 # @beacon[
 #   id=auto-beacon@_execute_beacon_write_plan-exec,
 #   role=_execute_beacon_write_plan(language, file_path, name, note, write_intent, write_plan, occurrence),
-#   slice_labels=carto-rev-markdown-quick,
+#   slice_labels=carto-rev-markdown-quick,beacon-writeback,
 #   kind=ast,
 #   comment=THE shared plan-branch execution engine for every language helper (SPEC v5 §6). VERIFIES the plan against live disk state (dispatch path, planned operation, plan-selected physical target, raw-bytes sha256 CAS) -- a sha divergence is source_changed_since_plan, every OTHER divergence is plan_mismatch, both with ZERO write. Then executes the planned operation with the plan-resolved comment, sourcing metadata per §5 step 10: slice_labels + comment from the plan; role/kind/show_span/start/end snippets from the FRESH DISK PARSE (a labels-only mutation never rewrites them). fill_if_empty carries the existing_comment_present defense-in-depth. Span deletes also remove the matching @beacon-close[ block. Exactly ONE atomic replacement via _write_markdown_lines_sanitized(expected_sha256=...).,
 # ]
@@ -11354,7 +11366,7 @@ def _execute_beacon_write_plan(
 # @beacon[
 #   id=auto-beacon@update_beacon_from_node_python-1svv,
 #   role=update_beacon_from_node_python,
-#   slice_labels=carto-rev-markdown-quick,
+#   slice_labels=carto-rev-markdown-quick,beacon-writeback,
 #   kind=ast,
 # ]
 def update_beacon_from_node_python(
@@ -11903,7 +11915,7 @@ def update_beacon_from_node_python(
 # @beacon[
 #   id=auto-beacon@update_beacon_from_node_js_ts-d5kl,
 #   role=update_beacon_from_node_js_ts,
-#   slice_labels=carto-rev-markdown-quick,
+#   slice_labels=carto-rev-markdown-quick,beacon-writeback,
 #   kind=ast,
 # ]
 def update_beacon_from_node_js_ts(
@@ -12401,7 +12413,7 @@ def update_beacon_from_node_js_ts(
 # @beacon[
 #   id=auto-beacon@_find_vue_beacon_block_by_exact_id-vue1,
 #   role=_find_vue_beacon_block_by_exact_id(lines, bid),
-#   slice_labels=carto-rev-markdown-quick,
+#   slice_labels=carto-rev-markdown-quick,beacon-writeback,
 #   kind=ast,
 #   comment=Locate a @beacon[ block in a .vue file whose PARSED id EQUALS bid (never a prefix/substring test -- the id=foo vs id=foo2 collision fix, SPEC v5 §6). Skips @beacon-close[ blocks. Returns (start_idx, end_idx) or None.,
 # ]
@@ -12442,7 +12454,7 @@ def _find_vue_beacon_block_by_exact_id(lines: list[str], bid: str) -> Optional[t
 # @beacon[
 #   id=auto-beacon@update_beacon_from_node_vue,
 #   role=ƒ update_beacon_from_node_vue(file_path: str, name: str, note: str),
-#   slice_labels=f9-f12-handlers,ra-reconcile,carto-rev-markdown-quick,nexus--tags,
+#   slice_labels=f9-f12-handlers,ra-reconcile,carto-rev-markdown-quick,nexus--tags,beacon-writeback,
 #   kind=ast,
 # ]
 def update_beacon_from_node_vue(
@@ -13027,7 +13039,7 @@ def update_beacon_from_node_vue(
 # @beacon[
 #   id=auto-beacon@update_beacon_from_node_markdown-mdast,
 #   role=ƒ update_beacon_from_node_markdown(file_path: str, name: str, note: str),
-#   slice_labels=f9-f12-handlers,ra-reconcile,ra-bulk-visible-apply,nexus-md-header-path,carto-js-ts-beacons,carto-rev-markdown-quick,carto-fwd-markdown,nexus--tags,
+#   slice_labels=f9-f12-handlers,ra-reconcile,ra-bulk-visible-apply,nexus-md-header-path,carto-js-ts-beacons,carto-rev-markdown-quick,carto-fwd-markdown,nexus--tags,beacon-writeback,
 #   kind=ast,
 #   comment=Per-node Markdown beacon write helper called once for EVERY bulk-apply candidate during F12+3 step [3]. Cases 1a/1b/1c handle update/recreate/delete; Case 2 handles tag-driven creation with idempotency guard (Fix A from commit d80b3df). Per-call cost dominates F12+3 wall-clock time when bulk-apply touches all ~533 candidates.,
 # ]
@@ -13783,7 +13795,7 @@ def update_beacon_from_node_markdown(
 # @beacon[
 #   id=auto-beacon@update_beacon_from_node_sql-eybf,
 #   role=ƒ update_beacon_from_node_sql(file_path: str, name: str, note: str),
-#   slice_labels=f9-f12-handlers,ra-reconcile,carto-rev-markdown-quick,nexus--tags,
+#   slice_labels=f9-f12-handlers,ra-reconcile,carto-rev-markdown-quick,nexus--tags,beacon-writeback,
 #   kind=ast,
 # ]
 def update_beacon_from_node_sql(
@@ -14021,7 +14033,7 @@ def update_beacon_from_node_sql(
 # @beacon[
 #   id=auto-beacon@update_beacon_from_node_shell-vult,
 #   role=ƒ update_beacon_from_node_shell(file_path: str, name: str, note: str),
-#   slice_labels=f9-f12-handlers,ra-reconcile,carto-rev-markdown-quick,nexus--tags,
+#   slice_labels=f9-f12-handlers,ra-reconcile,carto-rev-markdown-quick,nexus--tags,beacon-writeback,
 #   kind=ast,
 # ]
 def update_beacon_from_node_shell(
@@ -14257,7 +14269,7 @@ def update_beacon_from_node_shell(
 # @beacon[
 #   id=auto-beacon@update_beacon_from_node_yaml-ykv1,
 #   role=ƒ update_beacon_from_node_yaml(file_path: str, name: str, note: str),
-#   slice_labels=f9-f12-handlers,ra-reconcile,carto-rev-markdown-quick,nexus--tags,
+#   slice_labels=f9-f12-handlers,ra-reconcile,carto-rev-markdown-quick,nexus--tags,beacon-writeback,
 #   kind=ast,
 # ]
 def update_beacon_from_node_yaml(
