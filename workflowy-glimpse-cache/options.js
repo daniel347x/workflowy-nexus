@@ -41,6 +41,7 @@ const mdPreviewWidthInput = document.getElementById('md-preview-width-px');
 const mdPreviewMaxCharsInput = document.getElementById('md-preview-max-chars');
 const mdModalPrerenderMaxCharsInput = document.getElementById('md-modal-prerender-max-chars');
 const mdPreviewDockTopOffsetInput = document.getElementById('md-preview-dock-top-offset-px');
+const savedTabsDriveDelayInput = document.getElementById('saved-tabs-drive-delay-seconds');
 // NOTE (Dan, July 2026): the old 'Expand-tag prefixes (F8)' options field was
 // removed. F8 now acts on the ACTIVE expand GROUP's prefixes, managed in the
 // UUID Explorer widget's 'Groups' section, not here. The flat
@@ -157,6 +158,10 @@ function renderSettings() {
       ? Number(currentSettings.md_preview_dock_top_offset_px)
       : 100;
     mdPreviewDockTopOffsetInput.value = String(off);
+  }
+  if (savedTabsDriveDelayInput) {
+    const d = Number(currentSettings.saved_tabs_drive_delay_seconds);
+    savedTabsDriveDelayInput.value = Number.isFinite(d) ? String(d) : '';
   }
   if (markerTagsInput) {
     const markers = Array.isArray(currentSettings.marker_tags)
@@ -491,6 +496,23 @@ if (mdPreviewDockTopOffsetInput) {
   mdPreviewDockTopOffsetInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       mdPreviewDockTopOffsetInput.blur();
+    }
+  });
+}
+
+if (savedTabsDriveDelayInput) {
+  savedTabsDriveDelayInput.addEventListener('change', () => {
+    const raw = String(savedTabsDriveDelayInput.value || '').trim();
+    const n = Number(raw);
+    if (!raw || !Number.isFinite(n)) {
+      renderSettings();
+      return;
+    }
+    persistSettings({ saved_tabs_drive_delay_seconds: n });
+  });
+  savedTabsDriveDelayInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      savedTabsDriveDelayInput.blur();
     }
   });
 }

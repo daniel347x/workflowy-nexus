@@ -400,6 +400,13 @@
     // correct regardless). Default 30. Clamped to a sane [5, 600] range in the
     // merge; 0 is NOT allowed (a zero-timeout watcher would never fire).
     slice_watcher_timeout_seconds: 30,
+    // ── Saved Tabs import: pause between tab opens (Dan, 2026-09-28, U01) ──
+    // Seconds the Tier-2 drive waits between opening one tab and the next
+    // (Dan's theory: opening Workflowy tabs too fast can trigger its
+    // desktop-variant re-login). Whole seconds, clamped to [0, 60] in the
+    // merge; 0 = no delay. Editable on the Options page and with the import
+    // dialog's stepper; the drive re-reads it at every gap.
+    saved_tabs_drive_delay_seconds: 5,
     // ── WSLIVE STEP 4 instrumentation toggle (Dan, 2026) ─────────────────
     // Opt-in-verbose correlated diagnostics for the broker/endpoint-liveness
     // path, mirrored from this synced setting into BOTH the service worker
@@ -940,6 +947,13 @@
       const swt = Number(userSettings.slice_watcher_timeout_seconds);
       if (Number.isFinite(swt)) {
         out.slice_watcher_timeout_seconds = Math.max(5, Math.min(600, Math.round(swt)));
+      }
+      // Saved Tabs drive inter-tab delay (seconds, U01). Clamp to [0, 60]:
+      // 0 = no delay; a one-minute ceiling so a stray value can't stall a
+      // ten-tab import for ten minutes. Garbage falls back to the shipped 5 s.
+      const stdd = Number(userSettings.saved_tabs_drive_delay_seconds);
+      if (Number.isFinite(stdd)) {
+        out.saved_tabs_drive_delay_seconds = Math.max(0, Math.min(60, Math.round(stdd)));
       }
       // WSLIVE STEP 4 instrumentation toggle (boolean). Preserve an explicit
       // user value; absent -> the shipped default (false). Anything truthy

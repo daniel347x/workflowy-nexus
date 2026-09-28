@@ -36,8 +36,11 @@ const BG_FILE = path.join(__dirname, '..', '..',
   'workflowy-glimpse-cache', 'background.js');
 const CLIENT_FILE = path.join(__dirname, '..', '..',
   'workflowy-glimpse-cache', 'glimpse-cache-client.js');
+const HOTKEYS_FILE = path.join(__dirname, '..', '..',
+  'workflowy-glimpse-cache', 'hotkeys-shared.js');
 const bgSrc = fs.readFileSync(BG_FILE, 'utf8');
 const clientSrc = fs.readFileSync(CLIENT_FILE, 'utf8');
+const hsSrc = fs.readFileSync(HOTKEYS_FILE, 'utf8');
 
 // --- tiny assert harness (the tests/js idiom) -------------------------------
 let passed = 0;
@@ -1229,6 +1232,32 @@ function lastResponse(posted) {
     ok(tcs[1].opts.windowId === 500,
       'entry 2 re-resolved the remembered window (still open) and created into it');
     eqJson(mod.getLastWindowId(), 500, 'the remembered window is unchanged by the failed create');
+  }
+
+  // -------------------------------------------------------------------------
+  console.log('\n== group 10 — the delay SETTING: one default + one clamp, the real merge (U01 §6.2/§9.3) ==');
+  {
+    // The REAL hotkeys-shared.js evaluated under node — the delay's ONE
+    // default (DEFAULT_EXTENSION_SETTINGS) and ONE clamp
+    // (mergeExtensionSettings) live there and nowhere else (§6.2/§6.8-5).
+    const hsApi = new Function(
+      hsSrc + '\nreturn (typeof self !== \'undefined\' ? self : this).GlimpseHotkeys;'
+    ).call({}, {});
+    const merge = hsApi.mergeExtensionSettings;
+    const d = (u) => merge(u).saved_tabs_drive_delay_seconds;
+    eqJson(d({}), 5, 'merge({}) → the shipped default 5');
+    eqJson(d({ saved_tabs_drive_delay_seconds: 7.4 }), 7, '7.4 → 7 (whole seconds)');
+    eqJson(d({ saved_tabs_drive_delay_seconds: -3 }), 0, '-3 → 0 (floored at 0 = no delay)');
+    eqJson(d({ saved_tabs_drive_delay_seconds: 999 }), 60, '999 → 60 (the one-minute ceiling)');
+    eqJson(d({ saved_tabs_drive_delay_seconds: 'x' }), 5, "garbage ('x') → the shipped 5");
+    eqJson(d({ saved_tabs_drive_delay_seconds: 0 }), 0, 'an explicit 0 is preserved (0 = no delay)');
+    // The literal default occurs exactly once, inside DEFAULT_EXTENSION_SETTINGS.
+    eqJson(countOcc(hsSrc, 'saved_tabs_drive_delay_seconds: 5,'), 1,
+      'exactly ONE default literal in hotkeys-shared.js');
+    eqJson(countOcc(hsSrc, 'userSettings.saved_tabs_drive_delay_seconds'), 1,
+      'exactly ONE clamp site in mergeExtensionSettings');
+    ok(hsSrc.indexOf('Math.max(0, Math.min(60, Math.round(stdd)))') >= 0,
+      'the clamp expression is Math.max(0, Math.min(60, …)) (§6.2)');
   }
 
   // -------------------------------------------------------------------------
