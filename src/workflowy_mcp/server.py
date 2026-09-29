@@ -16658,7 +16658,7 @@ def _normalize_render_symbols_items(raw_symbols: "list[Any] | None") -> dict[str
 #   id=lightning-rod@_lightning_rod_render_symbols,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,glimpse-render,
 #   kind=ast,
-#   comment=DYNAMIC TAG-FREE BEACON SLICE (Lightning Rod mode='render_symbols'). Resolves a mixed list of UUIDs and/or symbols (function/class/beacon names) per-item, UUID-first then symbol-fallback (favor flag), scopes to REQUIRED root_uuids (single or list), applies ABSOLUTE global-suppression filtering (option B) then buckets survivors resolved(1)/ambiguous(N)/unresolved(0)/out-of-scope. PER-ITEM EXPAND (ap:EXPSWP): a `symbols` element may be an object {uuid|symbol, expand:true} -- unwrapped/validated by the ONE shared _normalize_render_symbols_items on ALL THREE entry surfaces (MCP return / docked modal / push). A cleanly-resolved flagged item's whole cache subtree is swept into the Stage-1 member set (member_ids ⊇ resolved_ids) via collect_subtree_ids -- suppression-guarded at sweep time, completed-pruned by Phase 1 at admit time, boundary-free; a flagged-but-not-cleanly-resolved item is INERT (no partial expansion). Still NO Phase 2/3/4 machinery. Builds the render from the member set (resolved ∪ swept) + LCA connective root via build_selected_subtree_from_cache and the SHARED render_stage2_filter_sort tail (Phase-1 SELECTION only; no Phase 2/3/4). Markdown-only (no bracketed mode). Non-fatal: problem items are reported BOTH in-band (appended '## WARNING Unresolved/ambiguous symbols' section) AND out-of-band (resolution_report + warning). ONE WebSocket touch (unlike other Lightning Rod modes): the tab-agnostic get_slice_group_config read to obtain f8_global_never_expand_tags (the wfy-suppress list). Resolution uses ONLY the shared resolvers (resolve_uuid_like_node_handle + client.read_uuid_from_symbol + resolve_uuid_or_anchor_point_handle for GATED [ap:CORE] anchor-point items, ap:APSYMB) -- no bespoke resolution logic. Where the symbol list comes from: a phase-1 architect agent that read a larger slice and passes forward exactly the symbols/UUIDs the phase-2 session should see. | SHARED render-symbols projection core (the anti-seam extraction). The SINGLE resolve->scope->suppress->bucket->LCA implementation, called by BOTH the MCP-return path (_lightning_rod_render_symbols) AND the docked-modal push cell (_handle_render_slice_modal's render_symbols branch), so the two can NEVER drift on resolution semantics. PURE of transport: it takes an already-loaded cache_by_id + an already-resolved suppress_tags list (each caller reads those in its own way -- the MCP path via _resolve_slice_group_config(None), the modal path via its own nested get_slice_group_config read) and returns {ok, error?, lca_root, resolved_ids (explicit-only; NEVER polluted by the sweep), member_ids (resolved ∪ swept -- the Stage-1 member set the callers' predicate tests), expand_ids, resolution_report (+ expand_ids/swept_count), report_markdown, warning}. Uses ONLY the shared resolvers (resolve_uuid_like_node_handle + client.read_uuid_from_symbol + resolve_uuid_or_anchor_point_handle for GATED [ap:CORE] anchor-point items, ap:APSYMB) -- no bespoke resolution logic -- and the shared _symbol_report_row for rich ambiguity rows. No render, no WebSocket, no disk here; the callers own the render tail + reporting placement.,
+#   comment=DYNAMIC TAG-FREE BEACON SLICE (Lightning Rod mode='render_symbols'). Resolves a mixed list of UUIDs and/or symbols (function/class/beacon names) per-item, UUID-first then symbol-fallback (favor flag), scopes to REQUIRED root_uuids (single or list), applies ABSOLUTE global-suppression filtering (option B) then buckets survivors resolved(1)/ambiguous(N)/unresolved(0)/out-of-scope. PER-ITEM EXPAND (ap:EXPSWP): a `symbols` element may be an object {uuid|symbol, expand:true} -- unwrapped/validated by the ONE shared _normalize_render_symbols_items on ALL THREE entry surfaces (MCP return / docked modal / push). A cleanly-resolved flagged item's whole cache subtree is swept into the Stage-1 member set (member_ids ⊇ resolved_ids) via collect_subtree_ids -- suppression-guarded at sweep time, completed-pruned by Phase 1 at admit time, boundary-free; a flagged-but-not-cleanly-resolved item is INERT (no partial expansion). Still NO Phase 2/3/4 machinery. Builds the render from the member set (resolved ∪ swept) + LCA connective root via build_selected_subtree_from_cache and the SHARED render_stage2_filter_sort tail (Phase-1 SELECTION only; no Phase 2/3/4). Markdown-only (no bracketed mode). Non-fatal: problem items are reported BOTH in-band (appended '## WARNING Unresolved/ambiguous symbols' section) AND out-of-band (resolution_report + warning). ONE WebSocket touch (unlike other Lightning Rod modes): the tab-agnostic get_slice_group_config read to obtain f8_global_never_expand_tags (the wfy-suppress list). Resolution uses ONLY the shared resolvers (resolve_uuid_like_node_handle + client.read_uuid_from_symbol + resolve_uuid_or_anchor_point_handle for GATED [ap:CORE] anchor-point items, ap:APSYMB) -- no bespoke resolution logic. Where the symbol list comes from: a phase-1 architect agent that read a larger slice and passes forward exactly the symbols/UUIDs the phase-2 session should see. | SHARED render-symbols projection core (the anti-seam extraction). The SINGLE resolve->scope->suppress->bucket->LCA implementation, called by BOTH the MCP-return path (_lightning_rod_render_symbols) AND the docked-modal push cell (_handle_render_slice_modal's render_symbols branch), so the two can NEVER drift on resolution semantics. PURE of transport: it takes an already-loaded cache_by_id + an already-resolved suppress_tags list (each caller reads those in its own way -- the MCP path via _resolve_slice_group_config(None), the modal path via its own nested get_slice_group_config read) and returns {ok, error?, lca_root, resolved_ids (explicit-only; NEVER polluted by the sweep), member_ids (resolved ∪ swept -- the Stage-1 member set the callers' predicate tests), expand_ids, resolution_report (+ expand_ids/swept_count), report_markdown, warning}. Uses ONLY the shared resolvers (resolve_uuid_like_node_handle + client.read_uuid_from_symbol + resolve_uuid_or_anchor_point_handle for GATED [ap:CORE] anchor-point items, ap:APSYMB) -- no bespoke resolution logic -- and the shared _symbol_report_row for rich ambiguity rows. No render, no WebSocket, no disk here; the callers own the render tail + reporting placement. NBBW follow-up: the per-item resolution runs in a worker thread on a private loop (cache-only; the pinned snapshot rides the copied context), so a large render never blocks the daemon.,
 # ]
 async def _project_render_symbols_from_cache(
     *,
@@ -16707,15 +16707,24 @@ async def _project_render_symbols_from_cache(
     unaffected (anchor points are created once and READ in bulk; batch
     mutation is meaningless for them).
     """
-    core = await _resolve_lightning_rod_symbol_items_from_cache(
-        cache_by_id=cache_by_id,
-        symbols=symbols,
-        resolved_roots=resolved_roots,
-        suppress_tags=suppress_tags,
-        favor=favor,
-        # ap:APSYMB -- the ONE allow_anchor_points=True call site (render-only
-        # gate); the beacon-mutation modes keep the default False.
-        allow_anchor_points=True,
+    # OFF THE EVENT LOOP (NBBW follow-up): the per-item resolution (symbol
+    # pipeline, scope/suppression checks, report rows) runs in a worker thread
+    # on its own private loop -- the same pattern as the Q3 batch's Phase B --
+    # so a render of many names never blocks the daemon. Both callers (the MCP
+    # return path and the docked-modal push cell) come through here. Cache-
+    # only: the pinned operation snapshot rides the copied context.
+    core = await asyncio.to_thread(
+        asyncio.run,
+        _resolve_lightning_rod_symbol_items_from_cache(
+            cache_by_id=cache_by_id,
+            symbols=symbols,
+            resolved_roots=resolved_roots,
+            suppress_tags=suppress_tags,
+            favor=favor,
+            # ap:APSYMB -- the ONE allow_anchor_points=True call site (render-only
+            # gate); the beacon-mutation modes keep the default False.
+            allow_anchor_points=True,
+        ),
     )
     if not core.get("ok"):
         return core
@@ -34649,7 +34658,7 @@ async def _release_q3_leases_preserving_primary(
 #   role=async _beacon_sync_node_impl(node_handle),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--tags,carto-rev-markdown-quick,beacon-writeback,
 #   kind=ast,
-#   comment=S08 node-handle-only disk beacon writer. Resolves the graph handle, performs one live structured node read, decodes the note exactly once into semantic bytes, then calls the literally disk-only low-level writer; no Workflowy/cache mutation follows.,
+#   comment=S08 node-handle-only disk beacon writer. Resolves the graph handle, performs one live structured node read, decodes the note exactly once into semantic bytes, then calls the literally disk-only low-level writer; no Workflowy/cache mutation follows. NBBW follow-up: the writer runs in a worker thread that is never abandoned (_await_thread_to_completion), inside the Q3 lease.,
 # ]
 async def _beacon_sync_node_impl(node_handle: str) -> dict[str, Any]:
     """Write one node's current live semantic name/note to its disk beacon."""
@@ -34676,10 +34685,18 @@ async def _beacon_sync_node_impl(node_handle: str) -> dict[str, Any]:
     primary_error: BaseException | None = None
     try:
         leases = await _acquire_single_beacon_q3_lease(resolved)
-        result = await client.update_beacon_from_node(
-            node_id=resolved,
-            name=live_name,
-            note=live_note,
+        # OFF THE EVENT LOOP (NBBW follow-up): the writer's cache map build,
+        # file parse and atomic write run on a private loop in a worker thread
+        # that is never abandoned, so the lease release below follows the write.
+        from .client.api_client_nexus import _await_thread_to_completion
+
+        result = await _await_thread_to_completion(
+            asyncio.run,
+            client.update_beacon_from_node(
+                node_id=resolved,
+                name=live_name,
+                note=live_note,
+            ),
         )
     except asyncio.CancelledError as exc:
         primary_error = exc
@@ -34967,8 +34984,9 @@ def build_beacon_registry() -> OperationRegistry:
                 "header (size, line range, token estimate) with no body. "
                 "EFFICIENCY: IF YOU KNOW THE NODE, PASS THE UUID SEGMENT (the first "
                 "8-hex segment of its UUID, e.g. '1edcc8a4') - NEAR-INSTANT; "
-                "SYMBOL-NAME RESOLUTION IS SLOWER. (Try render_symbols for the "
-                "batch equivalent.)"
+                "symbol names resolve through an index rebuilt once per cache change "
+                "(the first lookup after a change takes about a second, later ones "
+                "milliseconds). (Try render_symbols for the batch equivalent.)"
             ),
             side_effects=("pure_read",),
             async_mode="never",

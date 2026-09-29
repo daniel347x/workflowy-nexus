@@ -8,6 +8,7 @@ import sys
 import os
 import re
 import hashlib
+import threading
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Callable, Literal
 from datetime import datetime
@@ -1079,6 +1080,964 @@ async def _await_thread_to_completion(func: Callable[..., Any], /, *args: Any) -
     if cancelled:
         raise asyncio.CancelledError()
     return fut.result()
+
+
+# @beacon[
+#   id=auto-beacon@WorkFlowyClientNexus.read_text_snippet_by_symbol._is_hide_cartographer_node-9s4h,
+#   role=_symres_is_hide_cartographer_node,
+#   slice_labels=ra-snippet-range,ra-read-text-snippet,
+#   kind=ast,
+# ]
+def _symres_is_hide_cartographer_node(node: dict[str, Any]) -> bool:
+    raw_name = str(node.get("name") or "")
+    name = raw_name.strip()
+    if not name:
+        return False
+    tokens = name.split()
+    # Drop trailing #tags.
+    while tokens and str(tokens[-1]).startswith("#"):
+        tokens.pop()
+    if not tokens:
+        return False
+    core = " ".join(tokens).strip().lower()
+    return core == "hide cartographer"
+
+
+# @beacon[
+#   id=auto-beacon@WorkFlowyClientNexus.read_text_snippet_by_symbol._canonical_path-0zpv,
+#   role=_symres_canonical_path,
+#   slice_labels=ra-notes,
+#   kind=ast,
+# ]
+def _symres_canonical_path(path: str) -> str:
+    return os.path.normcase(os.path.normpath(path))
+
+
+def _symres_normalize_note_path(p: str) -> str:
+    # normalize to forward slashes for comparison
+    p2 = (p or "").strip().replace("\\", "/")
+    while p2.startswith("./"):
+        p2 = p2[2:]
+    return p2
+
+
+# @beacon[
+#   id=auto-beacon@WorkFlowyClientNexus.read_text_snippet_by_symbol._extract_beacon_fields-gb8d,
+#   role=_symres_extract_beacon_fields,
+#   slice_labels=f9-f12-handlers,ra-reconcile,ra-read-text-snippet,
+#   kind=ast,
+# ]
+def _symres_extract_beacon_fields(note_str: str) -> tuple[str | None, str | None]:
+    beacon_id_val: str | None = None
+    role_val: str | None = None
+    if "BEACON (" not in note_str and "@beacon[" not in note_str:
+        return None, None
+    for line in note_str.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("id:"):
+            beacon_id_val = stripped.split(":", 1)[1].strip()
+        elif stripped.startswith("role:"):
+            role_val = stripped.split(":", 1)[1].strip()
+    return beacon_id_val or None, role_val or None
+
+
+# @beacon[
+#   id=auto-beacon@WorkFlowyClientNexus.read_text_snippet_by_symbol._extract_ast_qualname-0hpl,
+#   role=_symres_extract_ast_qualname,
+#   slice_labels=f9-f12-handlers,ra-reconcile,ra-read-text-snippet,
+#   kind=ast,
+# ]
+def _symres_extract_ast_qualname(note_str: str) -> str | None:
+    for line in note_str.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("AST_QUALNAME:"):
+            return stripped.split(":", 1)[1].strip() or None
+    return None
+
+
+# @beacon[
+#   id=auto-beacon@WorkFlowyClientNexus.read_text_snippet_by_symbol._normalize_node_name-rkap,
+#   role=_symres_normalize_node_name,
+#   slice_labels=f9-f12-handlers,ra-reconcile,ra-read-text-snippet,
+#   kind=ast,
+# ]
+def _symres_normalize_node_name(raw_name: str | None) -> str:
+    if not raw_name:
+        return ""
+    name = str(raw_name)
+    # Strip leading decoration/emoji until alnum/underscore/dollar.
+    i = 0
+    while i < len(name) and not (name[i].isalnum() or name[i] in {"_", "$"}):
+        i += 1
+    name = name[i:].strip()
+    if not name:
+        return ""
+    tokens = name.split()
+    # Drop trailing #tags.
+    while tokens and str(tokens[-1]).startswith("#"):
+        tokens.pop()
+    if not tokens:
+        return ""
+    # Drop structural prefixes like "ƒ", "class", "function", "method".
+    #
+    # NOTE: Vue-mapped nodes commonly appear as: "ƒ function updateScrollState()"
+    # so we need to drop *multiple* consecutive structural tokens.
+    while tokens and tokens[0] in {
+        "ƒ",
+        "class",
+        "function",
+        "method",
+        "def",
+        "async",
+        "export",
+        "default",
+    }:
+        tokens = tokens[1:]
+    if not tokens:
+        return ""
+    core = " ".join(tokens)
+    # Strip parameters after '('.
+    paren = core.find("(")
+    if paren != -1:
+        core = core[:paren].strip()
+    return core
+
+
+# @beacon[
+#   id=snippet-symbol@read_text_snippet_by_symbol._normalize_markdown_heading_name,
+#   slice_labels=ra-read-text-snippet,nexus-md-header-path,ra-snippet-range,nexus-path-resolution-logic,
+#   kind=ast,
+#   comment=Markdown-only symbol normalization: trim leading decoration and trailing tags without source-code fuzzy splitting,
+# ]
+def _symres_normalize_markdown_heading_name(raw_name: str | None) -> str:
+    """Normalize a Markdown heading/symbol without source-code fuzziness.
+
+    Markdown headings are prose, not identifiers.  Keep the cleanup to the
+    two user-facing conveniences that are safe for prose headings:
+    leading decoration/emoji removal and trailing #tag removal.  In
+    particular, do NOT take the last whitespace-delimited word and do NOT
+    strip parenthesized text; both are too broad for Markdown headings and
+    can create enormous ambiguity reports across the whole vault.
+    """
+    if not raw_name:
+        return ""
+    name = str(raw_name)
+    i = 0
+    while i < len(name) and not (name[i].isalnum() or name[i] in {"_", "$"}):
+        i += 1
+    name = name[i:].strip()
+    if not name:
+        return ""
+    tokens = name.split()
+    while tokens and str(tokens[-1]).startswith("#"):
+        tokens.pop()
+    return " ".join(tokens).strip()
+
+
+# @beacon[
+#   id=snippet-symbol@read_text_snippet_by_symbol._is_markdownish_path,
+#   slice_labels=ra-read-text-snippet,nexus-md-header-path,ra-snippet-range,nexus-path-resolution-logic,
+#   kind=ast,
+#   comment=Markdown-only symbol resolution guard: detect Markdown-like file paths,
+# ]
+def _symres_is_markdownish_path(path: str | None) -> bool:
+    p = _symres_normalize_note_path(path or "").lower()
+    return p.endswith((".md", ".markdown", ".mdx"))
+
+
+# @beacon[
+#   id=snippet-symbol@read_text_snippet_by_symbol._node_looks_markdown,
+#   slice_labels=ra-read-text-snippet,nexus-md-header-path,ra-snippet-range,nexus-path-resolution-logic,
+#   kind=ast,
+#   comment=Markdown-only symbol resolution guard: detect Markdown nodes even when scanning from a Root folder,
+# ]
+def _symres_node_looks_markdown(note_str: str, owner_path: str | None) -> bool:
+    if _symres_is_markdownish_path(owner_path):
+        return True
+    if "MD_PATH:" in note_str:
+        return True
+    hdr = _extract_path_header_from_note(note_str)
+    return bool(hdr and hdr[0] == "Path" and _symres_is_markdownish_path(hdr[1]))
+
+
+# @beacon[
+#   id=handle-resolution@_SymbolResolutionIndex,
+#   role=class _SymbolResolutionIndex,
+#   slice_labels=handle-resolution,ra-read-text-snippet,ra-workflowy-cache,
+#   kind=ast,
+#   comment=ONE per cache generation (NBBW follow-up): everything the symbol resolver used to rebuild on every call -- the {uuid: node} map, HIDE CARTOGRAPHER filtering, the FILE nodes with their resolved absolute paths, the children index, every FILE root's subtree walk in the original order (visits), per-node pre-extracted fields (beacon id/role, AST_QUALNAME and its short name, code and Markdown normalized names, Path header, basename/stem, Markdown-ness) and one exact-key map (key -> node ids) that is a superset of every exact match. Built from the immutable nodes list of the pinned CacheView; keyed on that list's identity (every refresh, journal adoption and local COW publication makes a new list). Pure, read-only after build.,
+# ]
+class _SymbolResolutionIndex:
+    """Precomputed symbol-resolution state for ONE immutable nodes list."""
+
+    def __init__(self, all_nodes: list) -> None:
+        self.nodes_ref = all_nodes
+        self.nodes_by_id: dict[str, dict[str, Any]] = {
+            str(n.get("id")): n for n in all_nodes if n.get("id")
+        }
+        nodes_by_id = self.nodes_by_id
+        # (file_node, path_header, abs_path) in the original scan order.
+        self.file_nodes: list[tuple[dict[str, Any], str, str | None]] = []
+        # Per FILE root position: owner_path_for_record and its Markdown-ness.
+        self.root_owner: list[str] = []
+        self.root_owner_md: list[bool] = []
+        # nid -> [(global_visit_position, root_position), ...] in scan order.
+        self.node_visits: dict[str, list[tuple[int, int]]] = {}
+        # Every visit in the original full-scan order: (nid, root_position).
+        self.all_visits: list[tuple[str, int]] = []
+        # nid -> pre-extracted fields tuple (see _fields_for).
+        self.fields: dict[str, tuple] = {}
+        # exact key -> node ids whose beacon id/role, AST_QUALNAME, short AST
+        # name, code/Markdown normalized name, or Path basename/stem equals it.
+        self.keys: dict[str, set[str]] = {}
+        if not nodes_by_id:
+            return
+
+        # HIDE CARTOGRAPHER sentinels (unchanged semantics).
+        parent_by_id: dict[str, str] = {}
+        for n in all_nodes:
+            nid = n.get("id")
+            pid = n.get("parent_id") or n.get("parentId")
+            if nid and pid:
+                parent_by_id[str(nid)] = str(pid)
+        hide_ids: set[str] = set()
+        for n in nodes_by_id.values():
+            if _symres_is_hide_cartographer_node(n):
+                nid = n.get("id")
+                if nid:
+                    hide_ids.add(str(nid))
+
+        def _is_under_hidden_subtree(node_id: str) -> bool:
+            cur = node_id
+            visited: set[str] = set()
+            while cur and cur not in visited:
+                if cur in hide_ids:
+                    return True
+                visited.add(cur)
+                cur = parent_by_id.get(cur)
+            return False
+
+        # FILE nodes via Path:/Root: headers, resolved to absolute paths once
+        # per generation (portability PR1.1 semantics unchanged).
+        for n in nodes_by_id.values():
+            n_note = n.get("note") or n.get("no") or ""
+            path_header = parse_path_or_root_from_note(str(n_note))
+            if not path_header:
+                continue
+            nid = n.get("id")
+            sid = str(nid) if nid else None
+            if sid and _is_under_hidden_subtree(sid):
+                continue
+            abs_path: str | None = None
+            if sid:
+                try:
+                    resolved = resolve_cartographer_path_from_node(
+                        node_id=sid,
+                        nodes_by_id=nodes_by_id,
+                    )
+                    abs_path = str(resolved.get("abs_path") or "") or None
+                except Exception:
+                    abs_path = None
+            self.file_nodes.append((n, path_header, abs_path))
+
+        children_by_parent: dict[str, list[dict[str, Any]]] = {}
+        for n in all_nodes:
+            pid = n.get("parent_id") or n.get("parentId")
+            if pid:
+                children_by_parent.setdefault(str(pid), []).append(n)
+
+        pos = 0
+        for root_pos, (file_node, owner_path, owner_abs_path) in enumerate(self.file_nodes):
+            owner_path_for_record = owner_abs_path or owner_path
+            self.root_owner.append(owner_path_for_record)
+            self.root_owner_md.append(_symres_is_markdownish_path(owner_path_for_record))
+            root_id = str(file_node.get("id")) if file_node.get("id") else None
+            if not root_id:
+                continue
+            # The original _iter_subtree walk, verbatim (stack DFS, per-root visited).
+            stack = [root_id]
+            visited: set[str] = set()
+            while stack:
+                nid = stack.pop()
+                if nid in visited:
+                    continue
+                visited.add(nid)
+                node = nodes_by_id.get(nid)
+                if not node:
+                    continue
+                self.all_visits.append((nid, root_pos))
+                self.node_visits.setdefault(nid, []).append((pos, root_pos))
+                pos += 1
+                if nid not in self.fields:
+                    self.fields[nid] = self._fields_for(node)
+                for child in children_by_parent.get(nid, []) or []:
+                    cid = child.get("id")
+                    if cid:
+                        stack.append(str(cid))
+
+        keys = self.keys
+        for nid, f in self.fields.items():
+            for k in f[_F_KEYS]:
+                if k:
+                    keys.setdefault(k, set()).add(nid)
+
+    @staticmethod
+    def _fields_for(node: dict[str, Any]) -> tuple:
+        note_str = str(node.get("note") or node.get("no") or "")
+        bid, role = _symres_extract_beacon_fields(note_str)
+        ast_q = _symres_extract_ast_qualname(note_str)
+        short = _symres_short_ast_name(ast_q) if ast_q else None
+        norm_code = _symres_normalize_node_name(node.get("name"))
+        norm_md = _symres_normalize_markdown_heading_name(node.get("name"))
+        hdr = _extract_path_header_from_note(note_str)
+        hdr_base = hdr_stem = None
+        if hdr and hdr[0] == "Path":
+            hdr_base = os.path.basename(_symres_normalize_note_path(hdr[1]))
+            hdr_stem = Path(hdr_base).stem
+        node_md = _symres_node_looks_markdown(note_str, None)
+        exact_keys = (bid, role, ast_q, short, norm_code, norm_md, hdr_base, hdr_stem)
+        return (note_str, bid, role, ast_q, short, norm_code, norm_md, hdr, hdr_base, hdr_stem, node_md, exact_keys)
+
+
+# Field positions in _SymbolResolutionIndex.fields tuples.
+(
+    _F_NOTE, _F_BID, _F_ROLE, _F_AST, _F_SHORT, _F_NORM_CODE, _F_NORM_MD,
+    _F_HDR, _F_HDR_BASE, _F_HDR_STEM, _F_NODE_MD, _F_KEYS,
+) = range(12)
+
+
+def _symres_short_ast_name(q: str) -> str:
+    # Python: WorkFlowyClientNexus.read_text_snippet_by_symbol
+    # Vue:    vue:script0:updateScrollState
+    # JS/TS:  may include either '.' or ':' depending on the mapper
+    s = (q or "").strip()
+    if ":" in s:
+        s = s.rsplit(":", 1)[-1]
+    if "." in s:
+        s = s.rsplit(".", 1)[-1]
+    return s
+
+
+_SYMBOL_INDEX_LOCK = threading.Lock()
+_SYMBOL_INDEX_SLOT: "list[_SymbolResolutionIndex]" = []
+
+
+# @beacon[
+#   id=handle-resolution@_symbol_resolution_index_for,
+#   role=_symbol_resolution_index_for(all_nodes),
+#   slice_labels=handle-resolution,ra-read-text-snippet,ra-workflowy-cache,
+#   kind=ast,
+#   comment=The ONE accessor for the per-generation symbol index: a single slot keyed on the identity of the pinned CacheView's immutable nodes list (strong reference held, so identity is sound); a new generation rebuilds and replaces it under one lock. Called from worker threads only (the build walks the whole cache). No TTL, no knob.,
+# ]
+def _symbol_resolution_index_for(all_nodes: list) -> _SymbolResolutionIndex:
+    with _SYMBOL_INDEX_LOCK:
+        if _SYMBOL_INDEX_SLOT and _SYMBOL_INDEX_SLOT[0].nodes_ref is all_nodes:
+            return _SYMBOL_INDEX_SLOT[0]
+        index = _SymbolResolutionIndex(all_nodes)
+        _SYMBOL_INDEX_SLOT[:] = [index]
+        return index
+
+
+# @beacon[
+#   id=handle-resolution@_resolve_symbol_candidates_sync,
+#   role=_resolve_symbol_candidates_sync(all_nodes, file_path, symbol, symbol_kind, *, return_candidates_only, suppress_tags),
+#   slice_labels=handle-resolution,ra-read-text-snippet,ra-snippet-range,nexus-path-resolution-logic,
+#   kind=ast,
+#   comment=THE symbol-resolution pipeline behind read_text_snippet_by_symbol / read_uuid_from_symbol (beacon.resolve, beacon.snippet by name, the Q3 batch Phase B, render_symbols), synchronous so callers run it in a worker thread. Same steps and results as before the index (file_path narrowing, beacon/ast/name exact scan, dotted-tail, contains and cross-kind fallbacks, #wfy-suppress filter before 0/1/N, descriptors, errors); the per-visit match block runs only over the visits of nodes whose exact keys can match a symbol variant (a superset of every exact hit), and over every visit, exactly as before, only when the requested kinds find no exact hit. Returns the candidates-only dict, or ('resolved', target_id, nodes_by_id, requested_symbol_kind, node_to_file_path) for the snippet path; raises NetworkError on none / many.,
+# ]
+def _resolve_symbol_candidates_sync(
+    all_nodes: list,
+    file_path: str | None,
+    symbol: str,
+    symbol_kind: str,
+    *,
+    return_candidates_only: bool,
+    suppress_tags: "list[str] | None",
+) -> Any:
+    index = _symbol_resolution_index_for(all_nodes)
+    nodes_by_id = index.nodes_by_id
+    if not nodes_by_id:
+        raise NetworkError(
+            "read_text_snippet_by_symbol: /nodes-export snapshot is empty; cannot resolve symbol",
+        )
+    file_nodes = index.file_nodes
+    if not file_nodes:
+        raise NetworkError(
+            "read_text_snippet_by_symbol: no Cartographer-mapped FILE nodes with Path:/Root: found",
+        )
+    # 3) Restrict FILE set by file_path when provided.
+    #
+    # - If file_path is absolute, match against resolved abs_path.
+    # - If file_path is relative with separators, match against the note header.
+    # - If file_path is a basename, match by basename of the note header.
+    search_roots: list[tuple[dict[str, Any], str, str | None]]
+    if file_path:
+        fp = file_path.strip()
+        if not fp:
+            search_roots = file_nodes
+        else:
+            is_abs = _looks_absolute_path(fp)
+            fp_norm = _symres_normalize_note_path(fp)
+
+            matches: list[tuple[dict[str, Any], str, str | None]] = []
+            if is_abs:
+                target_norm = _symres_canonical_path(fp)
+                matches = [
+                    (n, p, ap) for (n, p, ap) in file_nodes
+                    if ap and _symres_canonical_path(ap) == target_norm
+                ]
+            else:
+                if "/" in fp_norm or "\\" in fp:
+                    # Relative path filter.
+                    #
+                    # Cartographer FILE nodes often store only a basename in their
+                    # note header ("Path: RecordComparisonDisplay.vue") even when
+                    # the caller provides a repo-relative path
+                    # ("frontend/src/components/RecordComparisonDisplay.vue").
+                    #
+                    # Therefore we match against either:
+                    #   1) the literal Path:/Root: header, OR
+                    #   2) the resolved on-disk absolute path (suffix match).
+                    matches = [
+                        (n, p, ap)
+                        for (n, p, ap) in file_nodes
+                        if _symres_normalize_note_path(p) == fp_norm
+                        or (ap and _symres_normalize_note_path(ap).endswith(fp_norm))
+                    ]
+                else:
+                    # Basename filter.
+                    #
+                    # Accept either an exact basename ("WidgetTile.vue") or an
+                    # extensionless stem ("WidgetTile") when unambiguous.
+                    matches = [
+                        (n, p, ap)
+                        for (n, p, ap) in file_nodes
+                        if os.path.basename(p) == fp
+                        or Path(os.path.basename(p)).stem == fp
+                        or (ap and Path(os.path.basename(ap)).stem == fp)
+                    ]
+
+            if not matches:
+                raise NetworkError(
+                    "read_text_snippet_by_symbol: no FILE node with Path:/Root: matching "
+                    f"{file_path!r} was found",
+                )
+
+            # Prefer matches that correspond to real files on disk.
+            existing_matches = [
+                (n, p, ap)
+                for (n, p, ap) in matches
+                if ap and os.path.isfile(ap)
+            ]
+            if existing_matches:
+                matches = existing_matches
+
+            paths = sorted({(ap or p) for _, p, ap in matches})
+            if len(paths) > 1:
+                raise NetworkError(
+                    "read_text_snippet_by_symbol: ambiguous file_path; matches: "
+                    + ", ".join(repr(p) for p in paths),
+                )
+            search_roots = matches
+
+    else:
+        search_roots = file_nodes
+
+    # Build symbol variants for robust matching.
+    #
+    # Example:
+    #   symbol="class WorkFlowyNode" should match AST_QUALNAME="WorkFlowyNode".
+    symbol_norm = _symres_normalize_node_name(symbol)
+    symbol_tail = symbol.split()[-1].strip() if symbol.split() else ""
+    if symbol_tail:
+        # Strip parameters and common trailing punctuation.
+        if "(" in symbol_tail:
+            symbol_tail = symbol_tail.split("(", 1)[0].strip()
+        symbol_tail = symbol_tail.strip(":,;{}[]")
+
+    symbol_variants: list[str] = []
+    for v in (symbol, symbol_norm, symbol_tail):
+        vv = (v or "").strip()
+        if vv and vv not in symbol_variants:
+            symbol_variants.append(vv)
+
+    # Markdown-specific variants intentionally exclude symbol_tail.  A prose
+    # heading like "Project Database Migration - Final Cleanup" must not turn
+    # into a vault-wide substring/exact search for just "Cleanup".
+    markdown_symbol_norm = _symres_normalize_markdown_heading_name(symbol)
+    markdown_symbol_variants: list[str] = []
+    for v in (symbol, markdown_symbol_norm):
+        vv = (v or "").strip()
+        if vv and vv not in markdown_symbol_variants:
+            markdown_symbol_variants.append(vv)
+
+    # Buckets for matches by strategy.
+    node_to_file_path: dict[str, str] = {}
+    beacon_hits: set[str] = set()
+    ast_hits: set[str] = set()
+    name_hits: set[str] = set()
+
+    # Contains-based fallback buckets (only consulted if no exact matches).
+    # These help when the caller passes a descriptive symbol like:
+    #   "class WorkFlowyNode"
+    # or includes emoji/tag noise.
+    contains_beacon_hits: set[str] = set()
+    contains_ast_hits: set[str] = set()
+    contains_name_hits: set[str] = set()
+
+    # Needles for substring search. We keep this conservative:
+    # - Use symbol_variants (original + normalized + tail)
+    # - Ignore very short tokens (<3 chars)
+    contains_needles = [v for v in symbol_variants if len(v) >= 3]
+    contains_needles_lc = [v.lower() for v in contains_needles]
+
+    # @beacon[
+    #   id=auto-beacon@WorkFlowyClientNexus.read_text_snippet_by_symbol._record_hit-oous,
+    #   role=WorkFlowyClientNexus.read_text_snippet_by_symbol._record_hit,
+    #   slice_labels=f9-f12-handlers,ra-reconcile,ra-read-text-snippet,
+    #   kind=ast,
+    # ]
+    def _record_hit(node: dict[str, Any], owner_path: str, bucket: str) -> None:
+        nid = node.get("id")
+        if not nid:
+            return
+        s_nid = str(nid)
+        node_to_file_path.setdefault(s_nid, owner_path)
+        if bucket == "beacon":
+            beacon_hits.add(s_nid)
+        elif bucket == "ast":
+            ast_hits.add(s_nid)
+        elif bucket == "name":
+            name_hits.add(s_nid)
+
+    # @beacon[
+    #   id=snippet-symbol@read_text_snippet_by_symbol._record_contains_hit,
+    #   role=read_text_snippet_by_symbol._record_contains_hit,
+    #   slice_labels=f9-f12-handlers,ra-reconcile,ra-read-text-snippet,ra-snippet-range,
+    #   kind=ast,
+    #   comment=Helper: record a candidate match based on contains-substring fallback,
+    # ]
+    def _record_contains_hit(node: dict[str, Any], owner_path: str, bucket: str) -> None:
+        nid = node.get("id")
+        if not nid:
+            return
+        s_nid = str(nid)
+        node_to_file_path.setdefault(s_nid, owner_path)
+        if bucket == "beacon":
+            contains_beacon_hits.add(s_nid)
+        elif bucket == "ast":
+            contains_ast_hits.add(s_nid)
+        elif bucket == "name":
+            contains_name_hits.add(s_nid)
+
+    # Determine which strategies are enabled.
+    #
+    # Accept a few human-friendly aliases so callers can use values like
+    # "function" (common mental model) instead of our internal "name".
+    requested_symbol_kind_raw = (symbol_kind or "auto").strip().lower()
+    symbol_kind_aliases: dict[str, str] = {
+        "auto": "auto",
+        "beacon": "beacon",
+        "ast": "ast",
+        "name": "name",
+        # Friendly aliases
+        "function": "name",
+        "method": "name",
+        "class": "name",
+        "identifier": "name",
+        "qualname": "ast",
+    }
+    requested_symbol_kind = symbol_kind_aliases.get(
+        requested_symbol_kind_raw,
+        requested_symbol_kind_raw,
+    )
+    if requested_symbol_kind not in {"auto", "beacon", "ast", "name"}:
+        # Soft fallback for unknown kinds: treat as 'auto' rather than
+        # failing hard. This keeps callers resilient to arbitrary labels
+        # while preserving explicit behavior for known kinds.
+        requested_symbol_kind = "auto"
+
+    use_beacon = requested_symbol_kind in {"auto", "beacon"}
+    use_ast = requested_symbol_kind in {"auto", "ast"}
+    use_name = requested_symbol_kind in {"auto", "name"}
+
+    # Always collect all strategy buckets during the scan so we can
+    # transparently fallback to cross-kind resolution if the requested
+    # kind yields no match.
+    collect_beacon = True
+    collect_ast = True
+    collect_name = True
+
+    # 4-5) Scan (INDEXED). The per-visit block below is the original scan
+    # body over pre-extracted fields; it runs, in the original visit order,
+    # over (a) only the visits of nodes whose exact keys can equal a symbol
+    # variant (every exact hit is such a node), or (b) every visit, when the
+    # requested kinds find no exact hit and the contains / cross-kind
+    # fallbacks need the complete buckets.
+    root_pos_by_node = {id(n): i for i, (n, _p, _ap) in enumerate(file_nodes)}
+    allowed_roots = {root_pos_by_node[id(n)] for (n, _p, _ap) in search_roots}
+    fields_by_id = index.fields
+    root_owner = index.root_owner
+    root_owner_md = index.root_owner_md
+
+    def _scan_visit(nid: str, root_pos: int) -> None:
+        node = nodes_by_id[nid]
+        f = fields_by_id[nid]
+        note_str = f[_F_NOTE]
+        owner_path_for_record = root_owner[root_pos]
+        node_is_markdown = root_owner_md[root_pos] or f[_F_NODE_MD]
+        exact_variants = markdown_symbol_variants if node_is_markdown else symbol_variants
+
+        if collect_beacon:
+            beacon_id_val, role_val = f[_F_BID], f[_F_ROLE]
+            if (beacon_id_val and beacon_id_val in exact_variants) or (
+                role_val and role_val in exact_variants
+            ):
+                _record_hit(node, owner_path_for_record, "beacon")
+
+        if collect_ast:
+            ast_q = f[_F_AST]
+            if ast_q:
+                # Qualified variant ('.' or ':') -> exact equality; otherwise
+                # match the final segment of the qualname.
+                short = f[_F_SHORT]
+                matched = False
+                for v in exact_variants:
+                    if not v:
+                        continue
+                    if "." in v or ":" in v:
+                        if ast_q == v:
+                            matched = True
+                            break
+                    else:
+                        if short == v:
+                            matched = True
+                            break
+                if matched:
+                    _record_hit(node, owner_path_for_record, "ast")
+
+        if collect_name:
+            norm_name = f[_F_NORM_MD] if node_is_markdown else f[_F_NORM_CODE]
+            if norm_name:
+                if norm_name in exact_variants:
+                    _record_hit(node, owner_path_for_record, "name")
+                else:
+                    # Convenience: allow resolving FILE nodes by filename/stem.
+                    hdr_base = f[_F_HDR_BASE]
+                    if hdr_base is not None:
+                        if hdr_base in exact_variants or f[_F_HDR_STEM] in exact_variants:
+                            _record_hit(node, owner_path_for_record, "name")
+
+        # Contains-based fallbacks (Markdown deliberately excluded).
+        if contains_needles_lc and not node_is_markdown:
+            raw_name_lc = str(node.get("name") or "").lower()
+            note_lc = note_str.lower()
+
+            if collect_beacon:
+                beacon_id_val, role_val = f[_F_BID], f[_F_ROLE]
+                if beacon_id_val or role_val:
+                    bid_lc = (beacon_id_val or "").lower()
+                    role_lc = (role_val or "").lower()
+                    if any(n in bid_lc for n in contains_needles_lc) or any(
+                        n in role_lc for n in contains_needles_lc
+                    ):
+                        _record_contains_hit(node, owner_path_for_record, "beacon")
+
+            if collect_ast:
+                ast_q = f[_F_AST]
+                if ast_q:
+                    ast_lc = ast_q.lower()
+                    if any(n in ast_lc for n in contains_needles_lc):
+                        _record_contains_hit(node, owner_path_for_record, "ast")
+
+            if collect_name:
+                if any(n in raw_name_lc for n in contains_needles_lc):
+                    _record_contains_hit(node, owner_path_for_record, "name")
+
+                hdr = f[_F_HDR]
+                if hdr and hdr[0] in {"Path", "Root"}:
+                    hdr_lc = str(hdr[1] or "").lower()
+                    if any(n in hdr_lc for n in contains_needles_lc):
+                        _record_contains_hit(node, owner_path_for_record, "name")
+
+            if any(n in note_lc for n in contains_needles_lc):
+                ast_q = f[_F_AST]
+                if collect_ast and ast_q:
+                    _record_contains_hit(node, owner_path_for_record, "ast")
+                elif collect_name:
+                    _record_contains_hit(node, owner_path_for_record, "name")
+
+    def _keyed_visits(key_values) -> list[tuple[int, int, str]]:
+        cand: set[str] = set()
+        for v in key_values:
+            if v:
+                cand.update(index.keys.get(v, ()))
+        visits = [
+            (gpos, rpos, nid)
+            for nid in cand
+            for (gpos, rpos) in index.node_visits.get(nid, ())
+            if rpos in allowed_roots
+        ]
+        visits.sort()
+        return visits
+
+    def _main_pass(full: bool) -> None:
+        for bucket in (
+            beacon_hits, ast_hits, name_hits,
+            contains_beacon_hits, contains_ast_hits, contains_name_hits,
+        ):
+            bucket.clear()
+        node_to_file_path.clear()
+        if full:
+            for nid, rpos in index.all_visits:
+                if rpos in allowed_roots:
+                    _scan_visit(nid, rpos)
+        else:
+            main_keys = list(symbol_variants) + list(markdown_symbol_variants)
+            if "." in symbol:
+                # Nodes the dotted-tail fallback can hit get their main-pass
+                # records (contains buckets, first owner) exactly as before.
+                main_keys.append(symbol.rsplit(".", 1)[-1].strip())
+            for _gpos, rpos, nid in _keyed_visits(main_keys):
+                _scan_visit(nid, rpos)
+
+    _main_pass(full=False)
+
+    # 6) Compute union of hits across enabled strategies and enforce uniqueness.
+    active_sets: list[set[str]] = []
+    if use_beacon:
+        active_sets.append(beacon_hits)
+    if use_ast:
+        active_sets.append(ast_hits)
+    if use_name:
+        active_sets.append(name_hits)
+
+    union_ids: set[str] = set()
+    for s in active_sets:
+        union_ids.update(s)
+
+    # Robust fallback: if caller provided a dotted symbol like
+    # "WorkFlowyClientNexus._is_cartographer_parse_error_sentinel" but the Cartographer node
+    # is module-level ("_is_cartographer_parse_error_sentinel"), retry once using the final
+    # segment. This is a common agent failure mode.
+    #
+    # Safety:
+    # - We only do this when the symbol contains a dot.
+    # - We do NOT guess further than the last segment.
+    # - We still raise ambiguity if multiple matches exist.
+    def _dotted_tail_pass() -> None:
+        if "." not in symbol:
+            return
+        tail = symbol.rsplit(".", 1)[-1].strip()
+        if not tail or tail == symbol:
+            return
+        for _gpos, rpos, nid in _keyed_visits([tail]):
+            node = nodes_by_id[nid]
+            f = fields_by_id[nid]
+            owner_path_for_record = root_owner[rpos]
+            if root_owner_md[rpos] or f[_F_NODE_MD]:
+                # Dotted-tail fallback is identifier-oriented. For Markdown,
+                # periods are normal prose punctuation and should not trigger
+                # a second broad search on the final sentence fragment.
+                continue
+
+            if use_beacon:
+                if f[_F_BID] == tail or f[_F_ROLE] == tail:
+                    _record_hit(node, owner_path_for_record, "beacon")
+
+            if use_ast:
+                ast_q = f[_F_AST]
+                if ast_q:
+                    if "." in tail or ":" in tail:
+                        if ast_q == tail:
+                            _record_hit(node, owner_path_for_record, "ast")
+                    else:
+                        if f[_F_SHORT] == tail:
+                            _record_hit(node, owner_path_for_record, "ast")
+
+            if use_name:
+                norm_name = f[_F_NORM_CODE]
+                if norm_name and norm_name == tail:
+                    _record_hit(node, owner_path_for_record, "name")
+
+    if not union_ids:
+        _dotted_tail_pass()
+        # Recompute union with the updated hit sets.
+        union_ids = set()
+        for s in active_sets:
+            union_ids.update(s)
+
+    if not union_ids:
+        # (b) No exact hit for the requested kinds: rebuild EVERY bucket over
+        # EVERY visit, exactly as the pre-index full scan, then the dotted
+        # tail again, so the contains / cross-kind fallbacks below see the
+        # complete buckets.
+        _main_pass(full=True)
+        _dotted_tail_pass()
+        union_ids = set()
+        for s in active_sets:
+            union_ids.update(s)
+
+    if not union_ids:
+        # Last resort: contains-based fallback.
+        # This is only used when exact matching fails. It searches for the
+        # symbol (or its normalized/tail variants) as a substring in:
+        # - node name
+        # - AST_QUALNAME line
+        # - beacon id/role
+        # - Path/Root header
+        # - note text (bucketed as AST when AST_QUALNAME exists)
+        active_contains: list[set[str]] = []
+        if use_beacon:
+            active_contains.append(contains_beacon_hits)
+        if use_ast:
+            active_contains.append(contains_ast_hits)
+        if use_name:
+            active_contains.append(contains_name_hits)
+
+        for s in active_contains:
+            union_ids.update(s)
+
+    if not union_ids and requested_symbol_kind != "auto":
+        # Fallback requested by UX: if the requested kind produced no
+        # match, try cross-kind resolution before failing.
+        fallback_exact = beacon_hits | ast_hits | name_hits
+        if fallback_exact:
+            union_ids.update(fallback_exact)
+        else:
+            union_ids.update(
+                contains_beacon_hits
+                | contains_ast_hits
+                | contains_name_hits,
+            )
+
+    # GLOBAL SUPPRESSION (Dan's ruling, [ap:7ORCPL]): drop every candidate
+    # under a #wfy-suppress'd ancestor AFTER all fallbacks and BEFORE the
+    # 0/1/N decision below -- the same post-filter render_symbols applies.
+    if suppress_tags and union_ids:
+        union_ids = {
+            nid
+            for nid in union_ids
+            if not node_has_suppress_ancestor(nodes_by_id, nid, suppress_tags)
+        }
+
+    # Shared per-candidate descriptor builder. Used by BOTH the ambiguity
+    # report (string form) and the candidates-only structured return, so a
+    # single match and one row of a multi-match report carry identical
+    # fields. Returns a dict; the string form is rendered from it below.
+    # @beacon[
+    #   id=snippet-symbol@read_text_snippet_by_symbol._build_candidate_descriptor,
+    #   slice_labels=ra-read-text-snippet,ra-snippet-range,nexus-path-resolution-logic,
+    #   kind=ast,
+    #   comment=Shared per-candidate descriptor builder (uuid/name/file_path/ast_qualname/line/via) used by BOTH the ambiguity report and read_uuid_from_symbol's candidates-only return, so a single match and one ambiguity row are byte-identical.
+    # ]
+    def _build_candidate_descriptor(nid: str) -> dict[str, Any]:
+        node = nodes_by_id.get(nid) or {}
+        nname = node.get("name") or "(no name)"
+        fpath = node_to_file_path.get(nid)
+        note_str = str(node.get("note") or node.get("no") or "")
+        ast_q = _symres_extract_ast_qualname(note_str)
+        line_no = node.get("orig_lineno_start_unused")
+        if not isinstance(line_no, int):
+            line_no = node.get("line") if isinstance(node.get("line"), int) else None
+        if not isinstance(line_no, int) and ast_q:
+            # Fallback for Vue/JS synthetic lambda scopes where line metadata
+            # may be absent in cached nodes, e.g.:
+            #   vue:script0:__lambda_320_3.tintOpts
+            m_lambda = re.search(r"__lambda_(\d+)_(\d+)", ast_q)
+            if m_lambda:
+                try:
+                    line_no = int(m_lambda.group(1))
+                except Exception:  # noqa: BLE001
+                    line_no = None
+
+        buckets: list[str] = []
+        if nid in beacon_hits:
+            buckets.append("beacon")
+        if nid in ast_hits:
+            buckets.append("ast")
+        if nid in name_hits:
+            buckets.append("name")
+        if nid in contains_beacon_hits:
+            buckets.append("beacon~contains")
+        if nid in contains_ast_hits:
+            buckets.append("ast~contains")
+        if nid in contains_name_hits:
+            buckets.append("name~contains")
+
+        return {
+            "uuid": nid,
+            "name": nname,
+            "file_path": fpath,
+            "ast_qualname": ast_q,
+            "line": line_no if isinstance(line_no, int) else None,
+            "via": buckets,
+        }
+
+    # @beacon[
+    #   id=snippet-symbol@read_text_snippet_by_symbol._render_candidate_line,
+    #   slice_labels=ra-read-text-snippet,ra-snippet-range,nexus-path-resolution-logic,
+    #   kind=ast,
+    #   comment=Render one candidate descriptor as the canonical ambiguity-report line (id=.. line=.. ast=.. name=.. file=.. via=..), preserving the exact pre-refactor string format.
+    # ]
+    def _render_candidate_line(desc: dict[str, Any]) -> str:
+        ast_q = desc.get("ast_qualname") or "(none)"
+        fpath = desc.get("file_path") or "(unknown Path)"
+        line_no = desc.get("line")
+        line_repr = str(line_no) if isinstance(line_no, int) else "?"
+        return (
+            f"id={desc['uuid']} line={line_repr} ast={ast_q!r} "
+            f"name={desc['name']!r} file={fpath!r} via={'+'.join(desc.get('via') or [])}"
+        )
+
+    # CANDIDATES-ONLY SHORT-CIRCUIT (read_uuid_from_symbol engine).
+    # When the caller only wants resolved UUID(s), return the structured
+    # candidate list now -- BEFORE any file read -- covering all three
+    # outcomes (0 / 1 / N) without raising. The snippet path below is
+    # untouched and only runs when return_candidates_only is False.
+    if return_candidates_only:
+        max_candidates = 80
+        sorted_union_ids = sorted(union_ids)
+        descriptors = [
+            _build_candidate_descriptor(nid)
+            for nid in sorted_union_ids[:max_candidates]
+        ]
+        return {
+            "success": True,
+            "match_count": len(union_ids),
+            "resolved_symbol": symbol,
+            "resolved_symbol_kind": requested_symbol_kind,
+            "resolved_symbol_kind_input": symbol_kind,
+            "candidates": descriptors,
+            "truncated": max(0, len(sorted_union_ids) - max_candidates),
+        }
+
+    if not union_ids:
+        raise NetworkError(
+            "read_text_snippet_by_symbol: no matching node found for symbol "
+            f"{symbol!r} (symbol_kind={symbol_kind!r})",
+        )
+
+    if len(union_ids) > 1:
+        # Build a concise ambiguity report. Cap the emitted detail lines so
+        # even a genuinely broad exact match cannot flood/crash the caller.
+        details: list[str] = []
+        max_ambiguity_details = 80
+        sorted_union_ids = sorted(union_ids)
+        for nid in sorted_union_ids[:max_ambiguity_details]:
+            details.append(_render_candidate_line(_build_candidate_descriptor(nid)))
+        if len(sorted_union_ids) > max_ambiguity_details:
+            details.append(
+                f"... truncated {len(sorted_union_ids) - max_ambiguity_details} additional candidates; "
+                "refine file_path or symbol to narrow the search."
+            )
+        raise NetworkError(
+            "read_text_snippet_by_symbol: symbol is ambiguous; candidates:\n"
+            + "\n".join(details),
+        )
+
+    target_id = next(iter(union_ids))
+    return ("resolved", target_id, nodes_by_id, requested_symbol_kind, node_to_file_path)
 
 
 # CORE/LAB BOUNDARY PLAN:
@@ -11417,8 +12376,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # to the Layer-4 extraction method, which owns the canonical-UUID start,
         # the ancestor walk -> enclosing FILE (Path:) resolve, and the
         # language-specific snippet. beacon_get_code_snippet is now L1 + L4.
-        return await self.get_code_snippet_for_resolved_node(
-            beacon_node_id, beacon_node, nodes_by_id, context
+        # Layer-4 extraction reads and parses the source file synchronously:
+        # run it OFF THE EVENT LOOP (NBBW follow-up) on a private loop in a
+        # worker thread. Pure read; nothing to finish on cancellation.
+        return await asyncio.to_thread(
+            asyncio.run,
+            self.get_code_snippet_for_resolved_node(
+                beacon_node_id, beacon_node, nodes_by_id, context
+            ),
         )
 
     # @beacon[
@@ -12190,829 +13155,21 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # 1) Load /nodes-export snapshot (cached if available).
         raw = await export_nodes_impl(self, node_id=None, use_cache=True, force_refresh=False)
         all_nodes = raw.get("nodes", []) or []
-        nodes_by_id: dict[str, dict[str, Any]] = {
-            str(n.get("id")): n for n in all_nodes if n.get("id")
-        }
-        if not nodes_by_id:
-            raise NetworkError(
-                "read_text_snippet_by_symbol: /nodes-export snapshot is empty; cannot resolve symbol",
-            )
 
-        # Build parent map and detect HIDE CARTOGRAPHER sentinels so we can
-        # ignore entire Cartographer mappings that live under those nodes.
-        parent_by_id: dict[str, str] = {}
-        for n in all_nodes:
-            nid = n.get("id")
-            pid = n.get("parent_id") or n.get("parentId")
-            if nid and pid:
-                parent_by_id[str(nid)] = str(pid)
-
-        # @beacon[
-        #   id=auto-beacon@WorkFlowyClientNexus.read_text_snippet_by_symbol._is_hide_cartographer_node-9s4h,
-        #   role=WorkFlowyClientNexus.read_text_snippet_by_symbol._is_hide_cartographer_node,
-        #   slice_labels=ra-snippet-range,ra-read-text-snippet,
-        #   kind=ast,
-        # ]
-        def _is_hide_cartographer_node(node: dict[str, Any]) -> bool:
-            raw_name = str(node.get("name") or "")
-            name = raw_name.strip()
-            if not name:
-                return False
-            tokens = name.split()
-            # Drop trailing #tags.
-            while tokens and str(tokens[-1]).startswith("#"):
-                tokens.pop()
-            if not tokens:
-                return False
-            core = " ".join(tokens).strip().lower()
-            return core == "hide cartographer"
-
-        hide_ids: set[str] = set()
-        for n in nodes_by_id.values():
-            if _is_hide_cartographer_node(n):
-                nid = n.get("id")
-                if nid:
-                    hide_ids.add(str(nid))
-
-        # @beacon[
-        #   id=auto-beacon@WorkFlowyClientNexus.read_text_snippet_by_symbol._is_under_hidden_subtree-y3qp,
-        #   role=WorkFlowyClientNexus.read_text_snippet_by_symbol._is_under_hidden_subtree,
-        #   slice_labels=ra-snippet-range,ra-read-text-snippet,
-        #   kind=ast,
-        # ]
-        def _is_under_hidden_subtree(node_id: str) -> bool:
-            cur = node_id
-            visited: set[str] = set()
-            while cur and cur not in visited:
-                if cur in hide_ids:
-                    return True
-                visited.add(cur)
-                cur = parent_by_id.get(cur)
-            return False
-
-        # @beacon[
-        #   id=auto-beacon@WorkFlowyClientNexus.read_text_snippet_by_symbol._canonical_path-0zpv,
-        #   role=WorkFlowyClientNexus.read_text_snippet_by_symbol._canonical_path,
-        #   slice_labels=ra-notes,
-        #   kind=ast,
-        # ]
-        def _canonical_path(path: str) -> str:
-            return os.path.normcase(os.path.normpath(path))
-
-        # 2) Identify Cartographer FILE nodes via Path:/Root: headers,
-        # excluding any that live under a "HIDE CARTOGRAPHER" sentinel.
-        #
-        # Portability (PR1.1): we resolve each Path:/Root: to an on-disk absolute
-        # path so symbol resolution continues to work when Path: becomes relative.
-        file_nodes: list[tuple[dict[str, Any], str, str | None]] = []
-        for n in nodes_by_id.values():
-            n_note = n.get("note") or n.get("no") or ""
-            path_header = parse_path_or_root_from_note(str(n_note))
-            if not path_header:
-                continue
-            nid = n.get("id")
-            sid = str(nid) if nid else None
-            if sid and _is_under_hidden_subtree(sid):
-                continue
-
-            abs_path: str | None = None
-            if sid:
-                try:
-                    resolved = resolve_cartographer_path_from_node(
-                        node_id=sid,
-                        nodes_by_id=nodes_by_id,
-                    )
-                    abs_path = str(resolved.get("abs_path") or "") or None
-                except Exception:
-                    abs_path = None
-
-            file_nodes.append((n, path_header, abs_path))
-
-        if not file_nodes:
-            raise NetworkError(
-                "read_text_snippet_by_symbol: no Cartographer-mapped FILE nodes with Path:/Root: found",
-            )
-
-        def _normalize_note_path(p: str) -> str:
-            # normalize to forward slashes for comparison
-            p2 = (p or "").strip().replace("\\", "/")
-            while p2.startswith("./"):
-                p2 = p2[2:]
-            return p2
-
-        # 3) Restrict FILE set by file_path when provided.
-        #
-        # - If file_path is absolute, match against resolved abs_path.
-        # - If file_path is relative with separators, match against the note header.
-        # - If file_path is a basename, match by basename of the note header.
-        search_roots: list[tuple[dict[str, Any], str, str | None]]
-        if file_path:
-            fp = file_path.strip()
-            if not fp:
-                search_roots = file_nodes
-            else:
-                is_abs = _looks_absolute_path(fp)
-                fp_norm = _normalize_note_path(fp)
-
-                matches: list[tuple[dict[str, Any], str, str | None]] = []
-                if is_abs:
-                    target_norm = _canonical_path(fp)
-                    matches = [
-                        (n, p, ap) for (n, p, ap) in file_nodes
-                        if ap and _canonical_path(ap) == target_norm
-                    ]
-                else:
-                    if "/" in fp_norm or "\\" in fp:
-                        # Relative path filter.
-                        #
-                        # Cartographer FILE nodes often store only a basename in their
-                        # note header ("Path: RecordComparisonDisplay.vue") even when
-                        # the caller provides a repo-relative path
-                        # ("frontend/src/components/RecordComparisonDisplay.vue").
-                        #
-                        # Therefore we match against either:
-                        #   1) the literal Path:/Root: header, OR
-                        #   2) the resolved on-disk absolute path (suffix match).
-                        matches = [
-                            (n, p, ap)
-                            for (n, p, ap) in file_nodes
-                            if _normalize_note_path(p) == fp_norm
-                            or (ap and _normalize_note_path(ap).endswith(fp_norm))
-                        ]
-                    else:
-                        # Basename filter.
-                        #
-                        # Accept either an exact basename ("WidgetTile.vue") or an
-                        # extensionless stem ("WidgetTile") when unambiguous.
-                        matches = [
-                            (n, p, ap)
-                            for (n, p, ap) in file_nodes
-                            if os.path.basename(p) == fp
-                            or Path(os.path.basename(p)).stem == fp
-                            or (ap and Path(os.path.basename(ap)).stem == fp)
-                        ]
-
-                if not matches:
-                    raise NetworkError(
-                        "read_text_snippet_by_symbol: no FILE node with Path:/Root: matching "
-                        f"{file_path!r} was found",
-                    )
-
-                # Prefer matches that correspond to real files on disk.
-                existing_matches = [
-                    (n, p, ap)
-                    for (n, p, ap) in matches
-                    if ap and os.path.isfile(ap)
-                ]
-                if existing_matches:
-                    matches = existing_matches
-
-                paths = sorted({(ap or p) for _, p, ap in matches})
-                if len(paths) > 1:
-                    raise NetworkError(
-                        "read_text_snippet_by_symbol: ambiguous file_path; matches: "
-                        + ", ".join(repr(p) for p in paths),
-                    )
-                search_roots = matches
-
-        else:
-            search_roots = file_nodes
-
-        # 4) Build children index for subtree walks.
-        children_by_parent: dict[str, list[dict[str, Any]]] = {}
-        for n in all_nodes:
-            pid = n.get("parent_id") or n.get("parentId")
-            if pid:
-                children_by_parent.setdefault(str(pid), []).append(n)
-
-        # @beacon[
-        #   id=auto-beacon@WorkFlowyClientNexus.read_text_snippet_by_symbol._iter_subtree-gums,
-        #   role=WorkFlowyClientNexus.read_text_snippet_by_symbol._iter_subtree,
-        #   slice_labels=f9-f12-handlers,ra-reconcile,ra-read-text-snippet,
-        #   kind=ast,
-        # ]
-        def _iter_subtree(root_id: str):
-            stack = [str(root_id)]
-            visited: set[str] = set()
-            while stack:
-                nid = stack.pop()
-                if nid in visited:
-                    continue
-                visited.add(nid)
-                node = nodes_by_id.get(nid)
-                if not node:
-                    continue
-                yield node
-                for child in children_by_parent.get(nid, []) or []:
-                    cid = child.get("id")
-                    if cid:
-                        stack.append(str(cid))
-
-        # @beacon[
-        #   id=auto-beacon@WorkFlowyClientNexus.read_text_snippet_by_symbol._extract_beacon_fields-gb8d,
-        #   role=WorkFlowyClientNexus.read_text_snippet_by_symbol._extract_beacon_fields,
-        #   slice_labels=f9-f12-handlers,ra-reconcile,ra-read-text-snippet,
-        #   kind=ast,
-        # ]
-        def _extract_beacon_fields(note_str: str) -> tuple[str | None, str | None]:
-            beacon_id_val: str | None = None
-            role_val: str | None = None
-            if "BEACON (" not in note_str and "@beacon[" not in note_str:
-                return None, None
-            for line in note_str.splitlines():
-                stripped = line.strip()
-                if stripped.startswith("id:"):
-                    beacon_id_val = stripped.split(":", 1)[1].strip()
-                elif stripped.startswith("role:"):
-                    role_val = stripped.split(":", 1)[1].strip()
-            return beacon_id_val or None, role_val or None
-
-        # @beacon[
-        #   id=auto-beacon@WorkFlowyClientNexus.read_text_snippet_by_symbol._extract_ast_qualname-0hpl,
-        #   role=WorkFlowyClientNexus.read_text_snippet_by_symbol._extract_ast_qualname,
-        #   slice_labels=f9-f12-handlers,ra-reconcile,ra-read-text-snippet,
-        #   kind=ast,
-        # ]
-        def _extract_ast_qualname(note_str: str) -> str | None:
-            for line in note_str.splitlines():
-                stripped = line.strip()
-                if stripped.startswith("AST_QUALNAME:"):
-                    return stripped.split(":", 1)[1].strip() or None
-            return None
-
-        # @beacon[
-        #   id=auto-beacon@WorkFlowyClientNexus.read_text_snippet_by_symbol._normalize_node_name-rkap,
-        #   role=WorkFlowyClientNexus.read_text_snippet_by_symbol._normalize_node_name,
-        #   slice_labels=f9-f12-handlers,ra-reconcile,ra-read-text-snippet,
-        #   kind=ast,
-        # ]
-        def _normalize_node_name(raw_name: str | None) -> str:
-            if not raw_name:
-                return ""
-            name = str(raw_name)
-            # Strip leading decoration/emoji until alnum/underscore/dollar.
-            i = 0
-            while i < len(name) and not (name[i].isalnum() or name[i] in {"_", "$"}):
-                i += 1
-            name = name[i:].strip()
-            if not name:
-                return ""
-            tokens = name.split()
-            # Drop trailing #tags.
-            while tokens and str(tokens[-1]).startswith("#"):
-                tokens.pop()
-            if not tokens:
-                return ""
-            # Drop structural prefixes like "ƒ", "class", "function", "method".
-            #
-            # NOTE: Vue-mapped nodes commonly appear as: "ƒ function updateScrollState()"
-            # so we need to drop *multiple* consecutive structural tokens.
-            while tokens and tokens[0] in {
-                "ƒ",
-                "class",
-                "function",
-                "method",
-                "def",
-                "async",
-                "export",
-                "default",
-            }:
-                tokens = tokens[1:]
-            if not tokens:
-                return ""
-            core = " ".join(tokens)
-            # Strip parameters after '('.
-            paren = core.find("(")
-            if paren != -1:
-                core = core[:paren].strip()
-            return core
-
-        # @beacon[
-        #   id=snippet-symbol@read_text_snippet_by_symbol._normalize_markdown_heading_name,
-        #   slice_labels=ra-read-text-snippet,nexus-md-header-path,ra-snippet-range,nexus-path-resolution-logic,
-        #   kind=ast,
-        #   comment=Markdown-only symbol normalization: trim leading decoration and trailing tags without source-code fuzzy splitting,
-        # ]
-        def _normalize_markdown_heading_name(raw_name: str | None) -> str:
-            """Normalize a Markdown heading/symbol without source-code fuzziness.
-
-            Markdown headings are prose, not identifiers.  Keep the cleanup to the
-            two user-facing conveniences that are safe for prose headings:
-            leading decoration/emoji removal and trailing #tag removal.  In
-            particular, do NOT take the last whitespace-delimited word and do NOT
-            strip parenthesized text; both are too broad for Markdown headings and
-            can create enormous ambiguity reports across the whole vault.
-            """
-            if not raw_name:
-                return ""
-            name = str(raw_name)
-            i = 0
-            while i < len(name) and not (name[i].isalnum() or name[i] in {"_", "$"}):
-                i += 1
-            name = name[i:].strip()
-            if not name:
-                return ""
-            tokens = name.split()
-            while tokens and str(tokens[-1]).startswith("#"):
-                tokens.pop()
-            return " ".join(tokens).strip()
-
-        # @beacon[
-        #   id=snippet-symbol@read_text_snippet_by_symbol._is_markdownish_path,
-        #   slice_labels=ra-read-text-snippet,nexus-md-header-path,ra-snippet-range,nexus-path-resolution-logic,
-        #   kind=ast,
-        #   comment=Markdown-only symbol resolution guard: detect Markdown-like file paths,
-        # ]
-        def _is_markdownish_path(path: str | None) -> bool:
-            p = _normalize_note_path(path or "").lower()
-            return p.endswith((".md", ".markdown", ".mdx"))
-
-        # @beacon[
-        #   id=snippet-symbol@read_text_snippet_by_symbol._node_looks_markdown,
-        #   slice_labels=ra-read-text-snippet,nexus-md-header-path,ra-snippet-range,nexus-path-resolution-logic,
-        #   kind=ast,
-        #   comment=Markdown-only symbol resolution guard: detect Markdown nodes even when scanning from a Root folder,
-        # ]
-        def _node_looks_markdown(note_str: str, owner_path: str | None) -> bool:
-            if _is_markdownish_path(owner_path):
-                return True
-            if "MD_PATH:" in note_str:
-                return True
-            hdr = _extract_path_header_from_note(note_str)
-            return bool(hdr and hdr[0] == "Path" and _is_markdownish_path(hdr[1]))
-
-        # Build symbol variants for robust matching.
-        #
-        # Example:
-        #   symbol="class WorkFlowyNode" should match AST_QUALNAME="WorkFlowyNode".
-        symbol_norm = _normalize_node_name(symbol)
-        symbol_tail = symbol.split()[-1].strip() if symbol.split() else ""
-        if symbol_tail:
-            # Strip parameters and common trailing punctuation.
-            if "(" in symbol_tail:
-                symbol_tail = symbol_tail.split("(", 1)[0].strip()
-            symbol_tail = symbol_tail.strip(":,;{}[]")
-
-        symbol_variants: list[str] = []
-        for v in (symbol, symbol_norm, symbol_tail):
-            vv = (v or "").strip()
-            if vv and vv not in symbol_variants:
-                symbol_variants.append(vv)
-
-        # Markdown-specific variants intentionally exclude symbol_tail.  A prose
-        # heading like "Project Database Migration - Final Cleanup" must not turn
-        # into a vault-wide substring/exact search for just "Cleanup".
-        markdown_symbol_norm = _normalize_markdown_heading_name(symbol)
-        markdown_symbol_variants: list[str] = []
-        for v in (symbol, markdown_symbol_norm):
-            vv = (v or "").strip()
-            if vv and vv not in markdown_symbol_variants:
-                markdown_symbol_variants.append(vv)
-
-        # Buckets for matches by strategy.
-        node_to_file_path: dict[str, str] = {}
-        beacon_hits: set[str] = set()
-        ast_hits: set[str] = set()
-        name_hits: set[str] = set()
-
-        # Contains-based fallback buckets (only consulted if no exact matches).
-        # These help when the caller passes a descriptive symbol like:
-        #   "class WorkFlowyNode"
-        # or includes emoji/tag noise.
-        contains_beacon_hits: set[str] = set()
-        contains_ast_hits: set[str] = set()
-        contains_name_hits: set[str] = set()
-
-        # Needles for substring search. We keep this conservative:
-        # - Use symbol_variants (original + normalized + tail)
-        # - Ignore very short tokens (<3 chars)
-        contains_needles = [v for v in symbol_variants if len(v) >= 3]
-        contains_needles_lc = [v.lower() for v in contains_needles]
-
-        # @beacon[
-        #   id=auto-beacon@WorkFlowyClientNexus.read_text_snippet_by_symbol._record_hit-oous,
-        #   role=WorkFlowyClientNexus.read_text_snippet_by_symbol._record_hit,
-        #   slice_labels=f9-f12-handlers,ra-reconcile,ra-read-text-snippet,
-        #   kind=ast,
-        # ]
-        def _record_hit(node: dict[str, Any], owner_path: str, bucket: str) -> None:
-            nid = node.get("id")
-            if not nid:
-                return
-            s_nid = str(nid)
-            node_to_file_path.setdefault(s_nid, owner_path)
-            if bucket == "beacon":
-                beacon_hits.add(s_nid)
-            elif bucket == "ast":
-                ast_hits.add(s_nid)
-            elif bucket == "name":
-                name_hits.add(s_nid)
-
-        # @beacon[
-        #   id=snippet-symbol@read_text_snippet_by_symbol._record_contains_hit,
-        #   role=read_text_snippet_by_symbol._record_contains_hit,
-        #   slice_labels=f9-f12-handlers,ra-reconcile,ra-read-text-snippet,ra-snippet-range,
-        #   kind=ast,
-        #   comment=Helper: record a candidate match based on contains-substring fallback,
-        # ]
-        def _record_contains_hit(node: dict[str, Any], owner_path: str, bucket: str) -> None:
-            nid = node.get("id")
-            if not nid:
-                return
-            s_nid = str(nid)
-            node_to_file_path.setdefault(s_nid, owner_path)
-            if bucket == "beacon":
-                contains_beacon_hits.add(s_nid)
-            elif bucket == "ast":
-                contains_ast_hits.add(s_nid)
-            elif bucket == "name":
-                contains_name_hits.add(s_nid)
-
-        # Determine which strategies are enabled.
-        #
-        # Accept a few human-friendly aliases so callers can use values like
-        # "function" (common mental model) instead of our internal "name".
-        requested_symbol_kind_raw = (symbol_kind or "auto").strip().lower()
-        symbol_kind_aliases: dict[str, str] = {
-            "auto": "auto",
-            "beacon": "beacon",
-            "ast": "ast",
-            "name": "name",
-            # Friendly aliases
-            "function": "name",
-            "method": "name",
-            "class": "name",
-            "identifier": "name",
-            "qualname": "ast",
-        }
-        requested_symbol_kind = symbol_kind_aliases.get(
-            requested_symbol_kind_raw,
-            requested_symbol_kind_raw,
+        # 2-6) Resolve OFF THE EVENT LOOP (NBBW follow-up) through the ONE
+        # pipeline, over the per-cache-generation symbol index.
+        outcome = await asyncio.to_thread(
+            _resolve_symbol_candidates_sync,
+            all_nodes,
+            file_path,
+            symbol,
+            symbol_kind,
+            return_candidates_only=return_candidates_only,
+            suppress_tags=suppress_tags,
         )
-        if requested_symbol_kind not in {"auto", "beacon", "ast", "name"}:
-            # Soft fallback for unknown kinds: treat as 'auto' rather than
-            # failing hard. This keeps callers resilient to arbitrary labels
-            # while preserving explicit behavior for known kinds.
-            requested_symbol_kind = "auto"
-
-        use_beacon = requested_symbol_kind in {"auto", "beacon"}
-        use_ast = requested_symbol_kind in {"auto", "ast"}
-        use_name = requested_symbol_kind in {"auto", "name"}
-
-        # Always collect all strategy buckets during the scan so we can
-        # transparently fallback to cross-kind resolution if the requested
-        # kind yields no match.
-        collect_beacon = True
-        collect_ast = True
-        collect_name = True
-
-        # 5) Scan selected FILE subtrees and collect matches.
-        for file_node, owner_path, owner_abs_path in search_roots:
-            root_id = str(file_node.get("id")) if file_node.get("id") else None
-            if not root_id:
-                continue
-            owner_path_for_record = owner_abs_path or owner_path
-            for node in _iter_subtree(root_id):
-                note_str = str(node.get("note") or node.get("no") or "")
-                node_is_markdown = _node_looks_markdown(note_str, owner_path_for_record)
-                exact_variants = markdown_symbol_variants if node_is_markdown else symbol_variants
-
-                if collect_beacon:
-                    beacon_id_val, role_val = _extract_beacon_fields(note_str)
-                    if (beacon_id_val and beacon_id_val in exact_variants) or (
-                        role_val and role_val in exact_variants
-                    ):
-                        _record_hit(node, owner_path_for_record, "beacon")
-
-                if collect_ast:
-                    ast_q = _extract_ast_qualname(note_str)
-                    if ast_q:
-                        # If the caller provided a qualified name (contains '.' or ':'),
-                        # require exact equality. Otherwise match against the final
-                        # segment of the qualname.
-                        def _short_ast_name(q: str) -> str:
-                            # Python: WorkFlowyClientNexus.read_text_snippet_by_symbol
-                            # Vue:    vue:script0:updateScrollState
-                            # JS/TS:  may include either '.' or ':' depending on the mapper
-                            s = (q or "").strip()
-                            if ":" in s:
-                                s = s.rsplit(":", 1)[-1]
-                            if "." in s:
-                                s = s.rsplit(".", 1)[-1]
-                            return s
-
-                        short = _short_ast_name(ast_q)
-                        matched = False
-                        for v in exact_variants:
-                            if not v:
-                                continue
-                            if "." in v or ":" in v:
-                                if ast_q == v:
-                                    matched = True
-                                    break
-                            else:
-                                if short == v:
-                                    matched = True
-                                    break
-                        if matched:
-                            _record_hit(node, owner_path_for_record, "ast")
-
-                if collect_name:
-                    norm_name = (
-                        _normalize_markdown_heading_name(node.get("name"))
-                        if node_is_markdown
-                        else _normalize_node_name(node.get("name"))
-                    )
-                    if norm_name:
-                        if norm_name in exact_variants:
-                            _record_hit(node, owner_path_for_record, "name")
-                        else:
-                            # Convenience: allow resolving FILE nodes by filename/stem.
-                            hdr = _extract_path_header_from_note(note_str)
-                            if hdr and hdr[0] == "Path":
-                                hdr_base = os.path.basename(_normalize_note_path(hdr[1]))
-                                if hdr_base in exact_variants or Path(hdr_base).stem in exact_variants:
-                                    _record_hit(node, owner_path_for_record, "name")
-
-                # Contains-based fallbacks (only used if no exact matches found).
-                # We record likely buckets so the usual uniqueness/ambiguity logic applies.
-                #
-                # Markdown is deliberately excluded: prose headings can contain many
-                # common words, and substring fallback can explode into thousands of
-                # candidates across unrelated mapped Markdown files. Source-code
-                # behavior is unchanged.
-                if contains_needles_lc and not node_is_markdown:
-                    raw_name_lc = str(node.get("name") or "").lower()
-                    note_lc = note_str.lower()
-
-                    # beacon id/role "contains"
-                    if collect_beacon:
-                        beacon_id_val, role_val = _extract_beacon_fields(note_str)
-                        if beacon_id_val or role_val:
-                            bid_lc = (beacon_id_val or "").lower()
-                            role_lc = (role_val or "").lower()
-                            if any(n in bid_lc for n in contains_needles_lc) or any(
-                                n in role_lc for n in contains_needles_lc
-                            ):
-                                _record_contains_hit(node, owner_path_for_record, "beacon")
-
-                    # AST_QUALNAME "contains"
-                    if collect_ast:
-                        ast_q = _extract_ast_qualname(note_str)
-                        if ast_q:
-                            ast_lc = ast_q.lower()
-                            if any(n in ast_lc for n in contains_needles_lc):
-                                _record_contains_hit(node, owner_path_for_record, "ast")
-
-                    # Name "contains"
-                    if collect_name:
-                        if any(n in raw_name_lc for n in contains_needles_lc):
-                            _record_contains_hit(node, owner_path_for_record, "name")
-
-                        # Path header "contains" (lets filename-like symbols resolve FILE nodes)
-                        hdr = _extract_path_header_from_note(note_str)
-                        if hdr and hdr[0] in {"Path", "Root"}:
-                            hdr_lc = str(hdr[1] or "").lower()
-                            if any(n in hdr_lc for n in contains_needles_lc):
-                                _record_contains_hit(node, owner_path_for_record, "name")
-
-                    # Note text "contains" – if it contains the needle and the node also
-                    # has AST_QUALNAME metadata, bucket as AST.
-                    if any(n in note_lc for n in contains_needles_lc):
-                        ast_q = _extract_ast_qualname(note_str)
-                        if collect_ast and ast_q:
-                            _record_contains_hit(node, owner_path_for_record, "ast")
-                        elif collect_name:
-                            _record_contains_hit(node, owner_path_for_record, "name")
-
-        # 6) Compute union of hits across enabled strategies and enforce uniqueness.
-        active_sets: list[set[str]] = []
-        if use_beacon:
-            active_sets.append(beacon_hits)
-        if use_ast:
-            active_sets.append(ast_hits)
-        if use_name:
-            active_sets.append(name_hits)
-
-        union_ids: set[str] = set()
-        for s in active_sets:
-            union_ids.update(s)
-
-        if not union_ids:
-            # Robust fallback: if caller provided a dotted symbol like
-            # "WorkFlowyClientNexus._is_cartographer_parse_error_sentinel" but the Cartographer node
-            # is module-level ("_is_cartographer_parse_error_sentinel"), retry once using the final
-            # segment. This is a common agent failure mode.
-            #
-            # Safety:
-            # - We only do this when the symbol contains a dot.
-            # - We do NOT guess further than the last segment.
-            # - We still raise ambiguity if multiple matches exist.
-            if "." in symbol:
-                tail = symbol.rsplit(".", 1)[-1].strip()
-                if tail and tail != symbol:
-                    for file_node, owner_path, owner_abs_path in search_roots:
-                        root_id = str(file_node.get("id")) if file_node.get("id") else None
-                        if not root_id:
-                            continue
-                        owner_path_for_record = owner_abs_path or owner_path
-                        for node in _iter_subtree(root_id):
-                            note_str = str(node.get("note") or node.get("no") or "")
-                            if _node_looks_markdown(note_str, owner_path_for_record):
-                                # Dotted-tail fallback is identifier-oriented. For Markdown,
-                                # periods are normal prose punctuation and should not trigger
-                                # a second broad search on the final sentence fragment.
-                                continue
-
-                            if use_beacon:
-                                beacon_id_val, role_val = _extract_beacon_fields(note_str)
-                                if beacon_id_val == tail or role_val == tail:
-                                    _record_hit(node, owner_path_for_record, "beacon")
-
-                            if use_ast:
-                                ast_q = _extract_ast_qualname(note_str)
-                                if ast_q:
-                                    if "." in tail or ":" in tail:
-                                        if ast_q == tail:
-                                            _record_hit(node, owner_path_for_record, "ast")
-                                    else:
-                                        short = ast_q
-                                        if ":" in short:
-                                            short = short.rsplit(":", 1)[-1]
-                                        if "." in short:
-                                            short = short.rsplit(".", 1)[-1]
-                                        if short == tail:
-                                            _record_hit(node, owner_path_for_record, "ast")
-
-                            if use_name:
-                                norm_name = _normalize_node_name(node.get("name"))
-                                if norm_name and norm_name == tail:
-                                    _record_hit(node, owner_path_for_record, "name")
-
-                    # Recompute union with the updated hit sets.
-                    union_ids = set()
-                    for s in active_sets:
-                        union_ids.update(s)
-
-        if not union_ids:
-            # Last resort: contains-based fallback.
-            # This is only used when exact matching fails. It searches for the
-            # symbol (or its normalized/tail variants) as a substring in:
-            # - node name
-            # - AST_QUALNAME line
-            # - beacon id/role
-            # - Path/Root header
-            # - note text (bucketed as AST when AST_QUALNAME exists)
-            active_contains: list[set[str]] = []
-            if use_beacon:
-                active_contains.append(contains_beacon_hits)
-            if use_ast:
-                active_contains.append(contains_ast_hits)
-            if use_name:
-                active_contains.append(contains_name_hits)
-
-            for s in active_contains:
-                union_ids.update(s)
-
-        if not union_ids and requested_symbol_kind != "auto":
-            # Fallback requested by UX: if the requested kind produced no
-            # match, try cross-kind resolution before failing.
-            fallback_exact = beacon_hits | ast_hits | name_hits
-            if fallback_exact:
-                union_ids.update(fallback_exact)
-            else:
-                union_ids.update(
-                    contains_beacon_hits
-                    | contains_ast_hits
-                    | contains_name_hits,
-                )
-
-        # GLOBAL SUPPRESSION (Dan's ruling, [ap:7ORCPL]): drop every candidate
-        # under a #wfy-suppress'd ancestor AFTER all fallbacks and BEFORE the
-        # 0/1/N decision below -- the same post-filter render_symbols applies.
-        if suppress_tags and union_ids:
-            union_ids = {
-                nid
-                for nid in union_ids
-                if not node_has_suppress_ancestor(nodes_by_id, nid, suppress_tags)
-            }
-
-        # Shared per-candidate descriptor builder. Used by BOTH the ambiguity
-        # report (string form) and the candidates-only structured return, so a
-        # single match and one row of a multi-match report carry identical
-        # fields. Returns a dict; the string form is rendered from it below.
-        # @beacon[
-        #   id=snippet-symbol@read_text_snippet_by_symbol._build_candidate_descriptor,
-        #   slice_labels=ra-read-text-snippet,ra-snippet-range,nexus-path-resolution-logic,
-        #   kind=ast,
-        #   comment=Shared per-candidate descriptor builder (uuid/name/file_path/ast_qualname/line/via) used by BOTH the ambiguity report and read_uuid_from_symbol's candidates-only return, so a single match and one ambiguity row are byte-identical.
-        # ]
-        def _build_candidate_descriptor(nid: str) -> dict[str, Any]:
-            node = nodes_by_id.get(nid) or {}
-            nname = node.get("name") or "(no name)"
-            fpath = node_to_file_path.get(nid)
-            note_str = str(node.get("note") or node.get("no") or "")
-            ast_q = _extract_ast_qualname(note_str)
-            line_no = node.get("orig_lineno_start_unused")
-            if not isinstance(line_no, int):
-                line_no = node.get("line") if isinstance(node.get("line"), int) else None
-            if not isinstance(line_no, int) and ast_q:
-                # Fallback for Vue/JS synthetic lambda scopes where line metadata
-                # may be absent in cached nodes, e.g.:
-                #   vue:script0:__lambda_320_3.tintOpts
-                m_lambda = re.search(r"__lambda_(\d+)_(\d+)", ast_q)
-                if m_lambda:
-                    try:
-                        line_no = int(m_lambda.group(1))
-                    except Exception:  # noqa: BLE001
-                        line_no = None
-
-            buckets: list[str] = []
-            if nid in beacon_hits:
-                buckets.append("beacon")
-            if nid in ast_hits:
-                buckets.append("ast")
-            if nid in name_hits:
-                buckets.append("name")
-            if nid in contains_beacon_hits:
-                buckets.append("beacon~contains")
-            if nid in contains_ast_hits:
-                buckets.append("ast~contains")
-            if nid in contains_name_hits:
-                buckets.append("name~contains")
-
-            return {
-                "uuid": nid,
-                "name": nname,
-                "file_path": fpath,
-                "ast_qualname": ast_q,
-                "line": line_no if isinstance(line_no, int) else None,
-                "via": buckets,
-            }
-
-        # @beacon[
-        #   id=snippet-symbol@read_text_snippet_by_symbol._render_candidate_line,
-        #   slice_labels=ra-read-text-snippet,ra-snippet-range,nexus-path-resolution-logic,
-        #   kind=ast,
-        #   comment=Render one candidate descriptor as the canonical ambiguity-report line (id=.. line=.. ast=.. name=.. file=.. via=..), preserving the exact pre-refactor string format.
-        # ]
-        def _render_candidate_line(desc: dict[str, Any]) -> str:
-            ast_q = desc.get("ast_qualname") or "(none)"
-            fpath = desc.get("file_path") or "(unknown Path)"
-            line_no = desc.get("line")
-            line_repr = str(line_no) if isinstance(line_no, int) else "?"
-            return (
-                f"id={desc['uuid']} line={line_repr} ast={ast_q!r} "
-                f"name={desc['name']!r} file={fpath!r} via={'+'.join(desc.get('via') or [])}"
-            )
-
-        # CANDIDATES-ONLY SHORT-CIRCUIT (read_uuid_from_symbol engine).
-        # When the caller only wants resolved UUID(s), return the structured
-        # candidate list now -- BEFORE any file read -- covering all three
-        # outcomes (0 / 1 / N) without raising. The snippet path below is
-        # untouched and only runs when return_candidates_only is False.
         if return_candidates_only:
-            max_candidates = 80
-            sorted_union_ids = sorted(union_ids)
-            descriptors = [
-                _build_candidate_descriptor(nid)
-                for nid in sorted_union_ids[:max_candidates]
-            ]
-            return {
-                "success": True,
-                "match_count": len(union_ids),
-                "resolved_symbol": symbol,
-                "resolved_symbol_kind": requested_symbol_kind,
-                "resolved_symbol_kind_input": symbol_kind,
-                "candidates": descriptors,
-                "truncated": max(0, len(sorted_union_ids) - max_candidates),
-            }
-
-        if not union_ids:
-            raise NetworkError(
-                "read_text_snippet_by_symbol: no matching node found for symbol "
-                f"{symbol!r} (symbol_kind={symbol_kind!r})",
-            )
-
-        if len(union_ids) > 1:
-            # Build a concise ambiguity report. Cap the emitted detail lines so
-            # even a genuinely broad exact match cannot flood/crash the caller.
-            details: list[str] = []
-            max_ambiguity_details = 80
-            sorted_union_ids = sorted(union_ids)
-            for nid in sorted_union_ids[:max_ambiguity_details]:
-                details.append(_render_candidate_line(_build_candidate_descriptor(nid)))
-            if len(sorted_union_ids) > max_ambiguity_details:
-                details.append(
-                    f"... truncated {len(sorted_union_ids) - max_ambiguity_details} additional candidates; "
-                    "refine file_path or symbol to narrow the search."
-                )
-            raise NetworkError(
-                "read_text_snippet_by_symbol: symbol is ambiguous; candidates:\n"
-                + "\n".join(details),
-            )
-
-        target_id = next(iter(union_ids))
+            return outcome
+        _resolved, target_id, nodes_by_id, requested_symbol_kind, node_to_file_path = outcome
         logger.info(
             "read_text_snippet_by_symbol: resolved symbol %r (kind=%r) to node %s",
             symbol,
@@ -13028,11 +13185,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # the shape Commit 2 formalized: extraction from an already-resolved
         # node. (Falls back to a bare {} node dict defensively; the ancestor
         # walk in L4 keys off nodes_by_id by id anyway.)
-        result = await self.get_code_snippet_for_resolved_node(
-            target_id,
-            nodes_by_id.get(target_id) or {"id": target_id},
-            nodes_by_id,
-            context,
+        # Layer-4 extraction (synchronous file read + parse) OFF THE EVENT LOOP.
+        result = await asyncio.to_thread(
+            asyncio.run,
+            self.get_code_snippet_for_resolved_node(
+                target_id,
+                nodes_by_id.get(target_id) or {"id": target_id},
+                nodes_by_id,
+                context,
+            ),
         )
 
         if not isinstance(result, dict) or not result.get("success"):

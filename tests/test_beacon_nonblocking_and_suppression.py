@@ -402,3 +402,72 @@ def test_phase_b_resolver_thread_sees_the_callers_operation_cache_snapshot(tmp_p
     assert seen["main_thread"] is False
     assert seen["suppress_tags"] == []
     assert [r["status"] for r in res["results"]] == ["unresolved"]
+
+
+# ---------------------------------------------------------------------------
+# follow-up: render_symbols resolution, snippet extraction, sync_node writer
+# all run off the event loop
+# ---------------------------------------------------------------------------
+
+
+def test_render_symbols_resolution_runs_off_the_event_loop(tmp_path, monkeypatch):
+    _path, ids, nodes = _one_file_fixture(tmp_path)
+    _install(monkeypatch, nodes)
+    cache_by_id = {n["id"]: n for n in nodes}
+    seen = []
+    real = srv._resolve_lightning_rod_symbol_items_from_cache
+
+    async def recording(**kwargs):
+        seen.append(threading.current_thread() is threading.main_thread())
+        return await real(**kwargs)
+
+    monkeypatch.setattr(srv, "_resolve_lightning_rod_symbol_items_from_cache", recording)
+    proj = asyncio.run(srv._project_render_symbols_from_cache(
+        cache_by_id=cache_by_id, symbols=list(ids), resolved_roots=[_ROOT],
+        suppress_tags=[], favor="symbol", expand_handles=()))
+    assert seen == [False]
+    assert proj["ok"] is True and set(proj["resolved_ids"]) == set(ids.values())
+
+
+def test_snippet_extraction_runs_off_the_event_loop(tmp_path, monkeypatch):
+    _path, _ids, nodes = _one_file_fixture(tmp_path, names=("alpha",))
+    client = _install(monkeypatch, nodes)
+    seen = []
+    real = acn.WorkFlowyClientNexus.get_code_snippet_for_resolved_node
+
+    async def recording(self, *args, **kwargs):
+        seen.append(threading.current_thread() is threading.main_thread())
+        return await real(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(client), "get_code_snippet_for_resolved_node", recording)
+    out = asyncio.run(dispatch_operation(srv.build_beacon_registry(), "snippet", {"source_handle": "alpha"}))
+    assert isinstance(out, str) and "def alpha" in out
+    assert seen == [False]
+
+
+def test_sync_node_writer_runs_off_the_loop_inside_the_lease(tmp_path, monkeypatch):
+    events = []
+
+    class Client:
+        async def update_beacon_from_node(self, *, node_id, name, note):
+            events.append(("write", threading.current_thread() is threading.main_thread()))
+            return {"success": True, "operation": "updated_beacon"}
+
+    async def read(_handle, as_raw_node=False):
+        return SimpleNamespace(name="alpha #x", note="AST_QUALNAME: alpha\n")
+
+    async def lease(_node_id):
+        events.append("acquire")
+        return [{"lease_id": "t"}]
+
+    async def release(leases, *, primary_error=None):
+        events.append("release")
+
+    monkeypatch.setattr(srv, "get_client", lambda: Client())
+    monkeypatch.setattr(srv, "_resolve_beacon_graph_handle", lambda h: ("node-1", {}))
+    monkeypatch.setattr(srv, "_node_read_impl", read)
+    monkeypatch.setattr(srv, "_acquire_single_beacon_q3_lease", lease)
+    monkeypatch.setattr(srv, "_release_q3_leases_preserving_primary", release)
+    ack = asyncio.run(srv._beacon_sync_node_impl("node-1"))
+    assert ack["changed"] is True
+    assert events == ["acquire", ("write", False), "release"]
