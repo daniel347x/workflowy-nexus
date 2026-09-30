@@ -1,6 +1,6 @@
 # @beacon[
 #   id=transforms@module,
-#   slice_labels=core-v1-keep,nexus-loading-flow,
+#   slice_labels=nexus-loading-flow,
 #   kind=ast,
 #   comment=Server-level FastMCP transforms applied at startup; hosts the
 #     Claude-Desktop-Windows outputSchema workaround and the mode-selected
@@ -70,10 +70,9 @@ except ImportError:
 
 # @beacon[
 #   id=transforms@StripOutputSchemaTransform,
-#   slice_labels=core-v1-keep,nexus-loading-flow,
+#   slice_labels=nexus-loading-flow,
 #   kind=ast,
-#   comment=Claude-Desktop-Windows workaround: strip outputSchema from every tool
-#     before tools/list serialization (Anthropic bug mcpb#174),
+#   comment=Claude-Desktop-Windows workaround: strip outputSchema from every tool before tools/list serialization (Anthropic bug mcpb#174),
 # ]
 class StripOutputSchemaTransform(Transform):  # type: ignore[misc, valid-type]
     """Strip ``output_schema`` from every tool before ``tools/list`` is sent.
@@ -108,7 +107,7 @@ class StripOutputSchemaTransform(Transform):  # type: ignore[misc, valid-type]
 
 # @beacon[
 #   id=transforms@apply_strip_output_schema_workaround,
-#   slice_labels=core-v1-keep,nexus-loading-flow,
+#   slice_labels=nexus-loading-flow,
 #   kind=ast,
 #   comment=Version-aware activator for the outputSchema strip; no-ops on FastMCP 2.x,
 # ]
@@ -200,12 +199,9 @@ OBJECT_PARAMS_SCHEMA: dict[str, Any] = {
 
 # @beacon[
 #   id=transforms@ParamsSchemaTransform,
-#   slice_labels=core-v1-keep,nexus-loading-flow,nexus--mcp-api,
+#   slice_labels=nexus-loading-flow,nexus--mcp-api,
 #   kind=ast,
-#   comment=Published-schema-only override: in object mode advertise params as a
-#     REQUIRED open object on the six family tools (anchor/node/tag/beacon/system/
-#     slice_group); runtime acceptance (dict | JSON-string-of-object | null) is
-#     untouched because FastMCP validates from the signature, not from Tool.parameters,
+#   comment=Published-schema-only override: in object mode advertise params as a REQUIRED open object on the six family tools (anchor/node/tag/beacon/system/slice_group); runtime acceptance (dict | JSON-string-of-object | null) is untouched because FastMCP validates from the signature, not from Tool.parameters,
 # ]
 class ParamsSchemaTransform(Transform):  # type: ignore[misc, valid-type]
     """Advertise ``params`` as a required open object on the six family tools.
@@ -233,11 +229,9 @@ class ParamsSchemaTransform(Transform):  # type: ignore[misc, valid-type]
 
 # @beacon[
 #   id=transforms@apply_params_schema_transform,
-#   slice_labels=core-v1-keep,nexus-loading-flow,nexus--mcp-api,
+#   slice_labels=nexus-loading-flow,nexus--mcp-api,
 #   kind=ast,
-#   comment=Version-aware activator for the params-schema override: attaches
-#     ParamsSchemaTransform only when mode == 'object' and the Transform API exists;
-#     no-ops (False + stderr line) on FastMCP 2.x, mirroring apply_strip_output_schema_workaround,
+#   comment=Version-aware activator for the params-schema override: attaches ParamsSchemaTransform only when mode == 'object' and the Transform API exists; no-ops (False + stderr line) on FastMCP 2.x, mirroring apply_strip_output_schema_workaround,
 # ]
 def apply_params_schema_transform(mcp, mode: str) -> bool:
     """Attach :class:`ParamsSchemaTransform` to ``mcp`` when ``mode == 'object'``.

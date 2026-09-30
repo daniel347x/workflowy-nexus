@@ -1,6 +1,6 @@
 # @beacon[
 #   id=f8policy@module,
-#   slice_labels=f8-expand,nexus--glimpse-extension,
+#   slice_labels=slices,
 #   kind=ast,
 #   comment=Pure server-side F8 slice-policy core: Phase 1 (simplified search
 #     evaluator + minimal-subtree builder), Phase 0 (UUID-MEMBERSHIP-ONLY DOM-vs-cache
