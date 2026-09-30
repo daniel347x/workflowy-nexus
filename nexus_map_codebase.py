@@ -73,7 +73,7 @@ if sys.platform == 'win32':
 # @beacon[
 #   id=auto-beacon@_warn_name-ts8n,
 #   role=ƒ _warn_name(base: str),
-#   slice_labels=f9-f12-handlers,ra-reconcile,carto-js-ts,carto-fwd-source,
+#   slice_labels=ra-reconcile,carto-js-ts,carto-fwd-source,
 #   kind=ast,
 # ]
 def _warn_name(base: str) -> str:
@@ -83,152 +83,35 @@ def _warn_name(base: str) -> str:
 
 # --- Configuration (Synced) ---
 
-# @beacon[
-#   id=auto-beacon@EMOJI_FOLDER-1o5m,
-#   role=EMOJI_FOLDER — 📂 folder,
-#   slice_labels=ra-notes,
-#   kind=span,
-# ]
 EMOJI_FOLDER = "📂"
-# @beacon-close[
-#   id=auto-beacon@EMOJI_FOLDER-1o5m,
-# ]
 
-# @beacon[
-#   id=auto-beacon@EMOJI_FILE-0c0j,
-#   role=EMOJI_FILE — 📄 file,
-#   slice_labels=ra-notes,
-#   kind=span,
-# ]
 EMOJI_FILE = "📄"
-# @beacon-close[
-#   id=auto-beacon@EMOJI_FILE-0c0j,
-# ]
 
-# @beacon[
-#   id=auto-beacon@EMOJI_PYTHON-pp3q,
-#   role=EMOJI_PYTHON — 🐍 .py,
-#   slice_labels=ra-notes,
-#   kind=span,
-# ]
 EMOJI_PYTHON = "🐍"
-# @beacon-close[
-#   id=auto-beacon@EMOJI_PYTHON-pp3q,
-# ]
 
-# @beacon[
-#   id=auto-beacon@EMOJI_MARKDOWN-nq2i,
-#   role=EMOJI_MARKDOWN — 📘 .md,
-#   slice_labels=ra-notes,
-#   kind=span,
-# ]
 EMOJI_MARKDOWN = "📘"
-# @beacon-close[
-#   id=auto-beacon@EMOJI_MARKDOWN-nq2i,
-# ]
 
-# @beacon[
-#   id=auto-beacon@EMOJI_SQL-1x3e,
-#   role=EMOJI_SQL — 🗄️ .sql,
-#   slice_labels=ra-notes,
-#   kind=span,
-# ]
 EMOJI_SQL = "🗄️"
-# @beacon-close[
-#   id=auto-beacon@EMOJI_SQL-1x3e,
-# ]
 
-# @beacon[
-#   id=auto-beacon@EMOJI_SHELL-n7l1,
-#   role=EMOJI_SHELL — 🐚 shell,
-#   slice_labels=ra-notes,
-#   kind=span,
-# ]
 EMOJI_SHELL = "🐚"
-# @beacon-close[
-#   id=auto-beacon@EMOJI_SHELL-n7l1,
-# ]
 
-# @beacon[
-#   id=auto-beacon@EMOJI_CLASS-td8j,
-#   role=EMOJI_CLASS — 📦 class,
-#   slice_labels=ra-notes,
-#   kind=span,
-# ]
 EMOJI_CLASS = "📦"
-# @beacon-close[
-#   id=auto-beacon@EMOJI_CLASS-td8j,
-# ]
 
-# @beacon[
-#   id=auto-beacon@EMOJI_FUNC-l9m0,
-#   role=EMOJI_FUNC — ƒ function,
-#   slice_labels=ra-notes,
-#   kind=span,
-# ]
 EMOJI_FUNC = "ƒ"
-# @beacon-close[
-#   id=auto-beacon@EMOJI_FUNC-l9m0,
-# ]
 
-# @beacon[
-#   id=auto-beacon@EMOJI_ASYNC-zx2s,
-#   role=EMOJI_ASYNC — ⚡ async,
-#   slice_labels=ra-notes,
-#   kind=span,
-# ]
 EMOJI_ASYNC = "⚡"
-# @beacon-close[
-#   id=auto-beacon@EMOJI_ASYNC-zx2s,
-# ]
 
-# @beacon[
-#   id=auto-beacon@EMOJI_CONST-4qzz,
-#   role=EMOJI_CONST — 💎 const,
-#   slice_labels=ra-notes,
-#   kind=span,
-# ]
 EMOJI_CONST = "💎"
-# @beacon-close[
-#   id=auto-beacon@EMOJI_CONST-4qzz,
-# ]
 
-# @beacon[
-#   id=auto-beacon@EMOJI_JS-y6yc,
-#   role=EMOJI_JS — 🟨 .js,
-#   slice_labels=ra-notes,
-#   kind=span,
-# ]
 EMOJI_JS = "🟨"
-# @beacon-close[
-#   id=auto-beacon@EMOJI_JS-y6yc,
-# ]
 
-# @beacon[
-#   id=auto-beacon@EMOJI_TS-98pq,
-#   role=EMOJI_TS — 🟦 .ts,
-#   slice_labels=ra-notes,
-#   kind=span,
-# ]
 EMOJI_TS = "🟦"
-# @beacon-close[
-#   id=auto-beacon@EMOJI_TS-98pq,
-# ]
 
-# @beacon[
-#   id=auto-beacon@EMOJI_VUE-m8x1,
-#   role=EMOJI_VUE — 🟩 .vue,
-#   slice_labels=ra-notes,
-#   kind=span,
-# ]
 EMOJI_VUE = "🟩"
-# @beacon-close[
-#   id=auto-beacon@EMOJI_VUE-m8x1,
-# ]
 
 # @beacon[
 #   id=auto-beacon@TRIDENT-tridnt,
-#   slice_labels=ra-notes,nexus--tags,carto-fwd-source,
+#   slice_labels=nexus--tags,carto-fwd-source,
 #   kind=span,
 #   comment=Canonical trident decoration symbol + the single blacklist of leading node-type/decoration symbols that must never be carried inside a beacon role/comment into a generated Workflowy node NAME. Cartographer adds the trident (and AST-type emoji) deterministically; agents sometimes paste them into role=/comment=, which then compounds on every F12 refresh. strip_leading_decoration_symbols() removes any leading run of these symbols so only the deterministic decoration survives.,
 # ]
@@ -923,7 +806,7 @@ def arbitrary_hash_markdown_lines_to_nexus_tree(
 # @beacon[
 #   id=carto-js-ts@parse_markdown_beacon_blocks,
 #   role=🔱 carto-js-ts,
-#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,nexus-md-header-path,carto-fwd-source,
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,nexus-md-header-path,carto-fwd-source,
 #   kind=span,
 # ]
 # Phase 2 JS/TS: Markdown beacon parser template.
@@ -1374,7 +1257,7 @@ def _extract_markdown_beacon_context(
 # @beacon[
 #   id=auto-beacon@apply_markdown_beacons-mdast,
 #   role=ƒ apply_markdown_beacons(lines: list[str], root_children, beacons),
-#   slice_labels=nexus-md-header-path,ra-snippet-range-ast-md,f9-f12-handlers,ra-reconcile,carto-js-ts-beacons,carto-fwd-markdown,
+#   slice_labels=nexus-md-header-path,ra-snippet-range-ast-md,ra-reconcile,carto-js-ts-beacons,carto-fwd-markdown,
 #   kind=ast,
 #   comment=Attach Markdown beacons under headings or decorate headings directly. Writes BEACON (MD AST) blocks into Workflowy heading notes — ANY field-ordering or whitespace difference between cache and on-disk reapply triggers spurious UPDATE in node_data_equal. F12+3 phase 8 reads, this writes (during F12 ingest path).,
 # ]
@@ -1927,7 +1810,7 @@ def _sanitize_markdown_lines(lines: list[str]) -> list[str]:
 
 # @beacon[
 #   id=carto-governance@claimed-markdown-c0-repair,
-#   slice_labels=carto-governance,ra-reconcile,ra-carto-jobs,f9-f12-handlers,carto-fwd-markdown,
+#   slice_labels=carto-governance,ra-reconcile,ra-carto-jobs,carto-fwd-markdown,
 #   kind=ast,
 #   comment=Explicit claimed Markdown C0 repair authority: pure in-memory transform, cancellation check before one same-directory fsync/copymode/os.replace commit, evidence logging, and zero-write no-op.,
 # ]
@@ -1984,7 +1867,7 @@ def repair_markdown_c0_controls_on_disk(
 # @beacon[
 #   id=auto-beacon@SourceChangedSincePlanError-cas1,
 #   role=SourceChangedSincePlanError,
-#   slice_labels=carto-rev-markdown-quick,beacon-writeback,
+#   slice_labels=beacon-writeback,
 #   kind=ast,
 #   comment=CAS fingerprint mismatch at the atomic source writer. Raised by _write_markdown_lines_sanitized when the optional expected_sha256 compare-and-swap check fails: the on-disk raw bytes changed after the caller computed its plan, so the planned write must NOT land. The file is left byte-for-byte untouched (zero write). The Lightning Rod mutation commit seam maps this to error_kind='source_changed_since_plan' (distinct from 'plan_mismatch', which covers every OTHER plan/disk divergence).,
 # ]
@@ -2004,7 +1887,7 @@ class SourceChangedSincePlanError(Exception):
 # @beacon[
 #   id=auto-beacon@_write_markdown_lines_sanitized-atom,
 #   role=_write_markdown_lines_sanitized,
-#   slice_labels=carto-rev-markdown-quick,beacon-writeback,
+#   slice_labels=beacon-writeback,
 #   kind=ast,
 #   comment=THE mandatory beacon write path for ALL language helpers -- now an ATOMIC REPLACE (build sanitized output in memory -> temp file in the same directory -> write -> flush+os.fsync -> shutil.copymode(source,temp) [permissions only, NOT timestamps -- a successful mutation always leaves a fresh mtime] -> os.replace -> temp cleanup on failure). Optional expected_sha256 CAS: mismatch raises SourceChangedSincePlanError with ZERO bytes written. Zero-preliminary-writes invariant: a planned beacon commit performs no disk write before its one final atomic replacement.,
 # ]
@@ -2124,7 +2007,7 @@ def _markdown_source_lines(text: str | None) -> list[str]:
 # @beacon[
 #   id=auto-beacon@parse_markdown_structure-z918,
 #   role=parse_markdown_structure(file_path: str),
-#   slice_labels=nexus-md-header-path,ra-snippet-range-ast-md,f9-f12-handlers,ra-reconcile,carto-fwd-markdown,nexus--md-preview,
+#   slice_labels=nexus-md-header-path,ra-snippet-range-ast-md,ra-reconcile,carto-fwd-markdown,nexus--md-preview,
 #   kind=ast,
 #   comment=Parses Markdown into NEXUS node tree (AST). Phase 8 of F12+3 (post-write reconcile reads back from disk via this) — emits MD_PATH metadata for every heading. Suspect for spurious-UPDATE generation if MD_PATH ordering or whitespace round-trips differ from cache.,
 # ]
@@ -2378,7 +2261,7 @@ def whiten_text_for_header_compare(text: str | None, *, collapse_whitespace: boo
 # @beacon[
 #   id=auto-beacon@whiten_note_for_compare-9f2a,
 #   role=whiten_note_for_compare(text),
-#   slice_labels=nexus-md-header-path,ra-reconcile,f9-f12-handlers,carto-fwd-source,nexus--md-preview,
+#   slice_labels=nexus-md-header-path,ra-reconcile,carto-fwd-source,nexus--md-preview,
 #   kind=ast,
 #   comment=Note-comparison twin of whiten_text_for_header_compare: identical junk-stripping (markup/backtick/HTML-entity/quote/emoji), but whitespace is PRESERVED (collapse_whitespace=False). Used for NOTE no-op suppression in reconcile_trees_cartographer so a whitespace-only edit to a slurped comment/docstring (e.g. '#nexus' -> '# nexus') is still seen as a real on-disk change and propagated by F12+1. Fixes the silent skipped-update where the header whitener collapsed the lone inserted space and declared the note unchanged.,
 # ]
@@ -2406,7 +2289,7 @@ def whiten_note_for_compare(text: str | None) -> str:
 # @beacon[
 #   id=auto-beacon@_extract_beacon_id_from_note-ovd8,
 #   role=_extract_beacon_id_from_note,
-#   slice_labels=ra-reconcile,f9-f12-handlers,
+#   slice_labels=ra-reconcile,
 #   kind=ast,
 # ]
 def _extract_beacon_id_from_note(note: str | None) -> str | None:
@@ -2428,7 +2311,7 @@ def _extract_beacon_id_from_note(note: str | None) -> str | None:
 # @beacon[
 #   id=auto-beacon@_extract_slice_labels_from_beacon_block-2nx9,
 #   role=ƒ _extract_slice_labels_from_beacon_block(note),
-#   slice_labels=ra-reconcile,f9-f12-handlers,ra-bulk-visible-apply,nexus--tags,
+#   slice_labels=ra-reconcile,ra-bulk-visible-apply,nexus--tags,
 #   kind=ast,
 #   comment=Sibling of _extract_beacon_id_from_note. Reads the slice_labels: line out of the BEACON (...) block in a node note. Used by the F12+3 step [3] bulk-apply pre-filter to detect nodes whose name #tags already match the on-disk beacon block (skipping the ~480ms MarkdownIt parse for those nodes).,
 # ]
@@ -2459,7 +2342,7 @@ def _extract_slice_labels_from_beacon_block(note: str | None) -> str | None:
 # @beacon[
 #   id=auto-beacon@_extract_role_from_beacon_block-7d4q,
 #   role=_extract_role_from_beacon_block,
-#   slice_labels=ra-reconcile,f9-f12-handlers,ra-bulk-visible-apply,
+#   slice_labels=ra-reconcile,ra-bulk-visible-apply,
 #   kind=ast,
 #   comment=Sibling of _extract_beacon_id_from_note. Reads the role: line out of the BEACON (...) block in a node note. Used by the F12+3 step [3] bulk-apply pre-filter to detect nodes whose decoration-stripped name matches the on-disk beacon block's role (e.g. catches Workflowy heading renames that need a disk write).,
 # ]
@@ -2489,7 +2372,7 @@ def _extract_role_from_beacon_block(note: str | None) -> str | None:
 # @beacon[
 #   id=auto-beacon@_extract_ast_qualname_from_note-gzzl,
 #   role=_extract_ast_qualname_from_note,
-#   slice_labels=f9-f12-handlers,ra-reconcile,
+#   slice_labels=ra-reconcile,
 #   kind=ast,
 # ]
 def _extract_ast_qualname_from_note(note: str | None) -> str | None:
@@ -2507,7 +2390,7 @@ def _extract_ast_qualname_from_note(note: str | None) -> str | None:
 # @beacon[
 #   id=carto-js-ts@_is_meaningful_js_local_name-p7m2,
 #   role=ƒ _is_meaningful_js_local_name(var_name),
-#   slice_labels=carto-js-ts,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+#   slice_labels=carto-js-ts,ra-reconcile,carto-fwd-source,
 #   kind=ast,
 #   comment=Heuristic filter for noisy JS/TS local variables so F12 maps meaningful locals without single-letter spam.,
 # ]
@@ -2534,7 +2417,7 @@ def _is_meaningful_js_local_name(var_name: str | None) -> bool:
 # @beacon[
 #   id=carto-js-ts@_new_js_scope_state-w1f9,
 #   role=ƒ _new_js_scope_state(),
-#   slice_labels=carto-js-ts,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+#   slice_labels=carto-js-ts,ra-reconcile,carto-fwd-source,
 #   kind=ast,
 #   comment=Create per-scope JS/TS parser state so anonymous lambda identities and local occurrence counters stay stable across formatting-only edits.,
 # ]
@@ -2550,7 +2433,7 @@ def _new_js_scope_state(*, is_lambda: bool) -> dict[str, Any]:
 # @beacon[
 #   id=carto-js-ts@_js_next_anonymous_scope_name-x6c2,
 #   role=ƒ _js_next_anonymous_scope_name(scope_state),
-#   slice_labels=carto-js-ts,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+#   slice_labels=carto-js-ts,ra-reconcile,carto-fwd-source,
 #   kind=ast,
 #   comment=Assign stable parent-local ordinal identities to anonymous JS/TS lambda scopes instead of using file line numbers.,
 # ]
@@ -2567,7 +2450,7 @@ def _js_next_anonymous_scope_name(scope_state: dict[str, Any] | None) -> str:
 # @beacon[
 #   id=carto-js-ts@_js_next_lambda_local_suffix-r3d7,
 #   role=ƒ _js_next_lambda_local_suffix(scope_state, var_name: str),
-#   slice_labels=carto-js-ts,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+#   slice_labels=carto-js-ts,ra-reconcile,carto-fwd-source,
 #   kind=ast,
 #   comment=Assign stable occurrence-index suffixes to meaningful lambda-local declarations so comments and whitespace do not churn AST_QUALNAMEs.,
 # ]
@@ -2640,7 +2523,7 @@ def _extract_md_path_from_note(note: str | None) -> list[str] | None:
 # @beacon[
 #   id=auto-beacon@_find_markdown_heading_insert_idx-6t3r,
 #   role=ƒ _find_markdown_heading_insert_idx(lines: list[str], md_path_lines: list[str]),
-#   slice_labels=nexus-md-header-path,ra-snippet-range-ast-md,f9-f12-handlers,ra-reconcile,carto-fwd-markdown,
+#   slice_labels=nexus-md-header-path,ra-snippet-range-ast-md,ra-reconcile,carto-fwd-markdown,
 #   kind=ast,
 # ]
 def _find_markdown_heading_insert_idx(
@@ -2771,12 +2654,6 @@ def _find_markdown_heading_insert_idx(
     return None
 
 
-# @beacon[
-#   id=auto-beacon@_extract_vue_section_key_from_note-9t0b,
-#   role=_extract_vue_section_key_from_note,
-#   slice_labels=carto-rev-markdown-quick,
-#   kind=ast,
-# ]
 def _extract_vue_section_key_from_note(note: str | None) -> str | None:
     """Extract a stable identity key for Vue section nodes.
 
@@ -3219,7 +3096,7 @@ def seed_cartographer_ids_by_identity_any_depth(
 # @beacon[
 #   id=auto-beacon@reconcile_trees_cartographer-2hsq,
 #   role=reconcile_trees_cartographer,
-#   slice_labels=ra-snippet-range-ast-md,ra-reconcile,f9-f12-handlers,nexus-md-header-path,
+#   slice_labels=ra-snippet-range-ast-md,ra-reconcile,nexus-md-header-path,
 #   kind=ast,
 # ]
 def reconcile_trees_cartographer(
@@ -3698,7 +3575,7 @@ def reconcile_trees_cartographer(
 # @beacon[
 #   id=auto-beacon@_slice_label_tags-vxd4,
 #   role=ƒ _slice_label_tags(slice_labels: str),
-#   slice_labels=f9-f12-handlers,ra-reconcile,carto-fwd-source,nexus--tags,
+#   slice_labels=ra-reconcile,carto-fwd-source,nexus--tags,
 #   kind=ast,
 # ]
 def _slice_label_tags(slice_labels: str) -> str:
@@ -3725,7 +3602,7 @@ def _slice_label_tags(slice_labels: str) -> str:
 # @beacon[
 #   id=auto-beacon@_strip_workflowy_tag_underline_markup,
 #   role=ƒ _strip_workflowy_tag_underline_markup(text: str),
-#   slice_labels=f9-f12-handlers,ra-reconcile,carto-fwd-source,nexus--tags,
+#   slice_labels=ra-reconcile,carto-fwd-source,nexus--tags,
 #   kind=ast,
 #   comment=Strip Workflowy presentation-only underline markup from tag tokens. Workflowy may expose rendered tags through /nodes-export as #<u>tag</u> or #tag<u>-emoji</u>; those <u> wrappers are visual styling, not tag content. Also removes the interim malformed <-u> artifact created by the emoji-preserving sanitizer before this fix.,
 # ]
@@ -3770,7 +3647,7 @@ def _strip_workflowy_tag_underline_markup(text: str) -> str:
 # @beacon[
 #   id=auto-beacon@_sanitize_slice_label_token,
 #   role=ƒ _sanitize_slice_label_token(part: str),
-#   slice_labels=f9-f12-handlers,ra-reconcile,carto-fwd-source,nexus--tags,
+#   slice_labels=ra-reconcile,carto-fwd-source,nexus--tags,
 #   kind=ast,
 #   comment=Per-token slice-label sanitizer. Converts STRUCTURAL separators/punctuation (whitespace, : . / \ , # |) to hyphens but PRESERVES Unicode letters and emoji, because Workflowy tags fully support emoji (e.g. #nexus--curation-🏷️). Also strips Workflowy's presentation-only <u> tag-underlining wrappers when they leak through /nodes-export. The previous ASCII-only allow-list [^A-Za-z0-9_-] silently ate every emoji/Unicode codepoint, which mangled or deleted emoji-bearing tags on F12+2/F12+3 write and the following F12+1 reconcile. Single source of truth shared by _canonicalize_slice_labels and _canonicalize_slice_labels_union.,
 # ]
@@ -3805,7 +3682,7 @@ def _sanitize_slice_label_token(part: str) -> str:
 # @beacon[
 #   id=auto-beacon@_canonicalize_slice_labels-zpcy,
 #   role=ƒ _canonicalize_slice_labels(slice_labels, role),
-#   slice_labels=f9-f12-handlers,ra-reconcile,carto-fwd-source,nexus--tags,
+#   slice_labels=ra-reconcile,carto-fwd-source,nexus--tags,
 #   kind=ast,
 # ]
 def _canonicalize_slice_labels(slice_labels: str | None, role: str | None) -> str:
@@ -3843,7 +3720,7 @@ def _canonicalize_slice_labels(slice_labels: str | None, role: str | None) -> st
 # @beacon[
 #   id=carto-js-ts@_coerce_boolish-jb5p,
 #   role=ƒ _coerce_boolish(val),
-#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,nexus-md-header-path,carto-fwd-source,
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,nexus-md-header-path,carto-fwd-source,
 #   kind=ast,
 # ]
 def _coerce_boolish(val: Any | None) -> Optional[bool]:
@@ -3873,7 +3750,7 @@ def _coerce_boolish(val: Any | None) -> Optional[bool]:
 # @beacon[
 #   id=carto-js-ts@_parse_show_span_fields-5i6q,
 #   role=ƒ _parse_show_span_fields(fields),
-#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,nexus-md-header-path,carto-fwd-source,
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,nexus-md-header-path,carto-fwd-source,
 #   kind=ast,
 # ]
 def _parse_show_span_fields(fields: dict[str, str]) -> tuple[bool, bool]:
@@ -3892,7 +3769,7 @@ def _parse_show_span_fields(fields: dict[str, str]) -> tuple[bool, bool]:
 # @beacon[
 #   id=carto-js-ts@_beacon_show_span-8v9u,
 #   role=ƒ _beacon_show_span(beacon),
-#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,carto-fwd-source,
 #   kind=ast,
 # ]
 def _beacon_show_span(beacon: dict[str, Any]) -> tuple[bool, bool]:
@@ -3910,7 +3787,7 @@ def _beacon_show_span(beacon: dict[str, Any]) -> tuple[bool, bool]:
 # @beacon[
 #   id=carto-js-ts@_extract_show_span_from_note-1q2w,
 #   role=ƒ _extract_show_span_from_note(note),
-#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,carto-fwd-source,
 #   kind=ast,
 #   show_span=false,
 # ]
@@ -3934,7 +3811,7 @@ def _extract_show_span_from_note(note: str | None) -> Optional[bool]:
 # @beacon[
 #   id=carto-js-ts@_strip_beacon_meta_blocks_from_context-m8k3,
 #   role=ƒ _strip_beacon_meta_blocks_from_context(context_lines: list[str]),
-#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,nexus-md-header-path,carto-fwd-source,
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,nexus-md-header-path,carto-fwd-source,
 #   kind=ast,
 # ]
 def _strip_beacon_meta_blocks_from_context(context_lines: list[str]) -> list[str]:
@@ -4034,7 +3911,7 @@ def _strip_beacon_meta_blocks_from_context(context_lines: list[str]) -> list[str
 # @beacon[
 #   id=carto-js-ts@parse_python_beacon_blocks,
 #   role=carto-js-ts,
-#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,
 #   kind=span,
 # ]
 # Phase 2 JS/TS: Python beacon parser template.
@@ -4233,7 +4110,7 @@ def parse_python_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
 # @beacon[
 #   id=carto-hygiene@_is_numeric_suffix_beacon_id,
 #   role=ƒ _is_numeric_suffix_beacon_id(beacon_id),
-#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,carto-fwd-source,
 #   kind=ast,
 #   comment=Helper: True iff id looks like prefix@000123 (digits after @). Used by F12 beacon normalization.,
 # ]
@@ -4307,7 +4184,7 @@ def _canonicalize_slice_labels_union(labels: list[str]) -> str:
 # @beacon[
 #   id=carto-hygiene@normalize_duplicate_ast_beacons_in_file,
 #   role=ƒ normalize_duplicate_ast_beacons_in_file(file_path: str),
-#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,carto-fwd-source,
 #   kind=ast,
 #   comment=F12 hygiene: merge duplicate AST beacon blocks targeting the same AST header (Python/JS/TS/Vue).,
 # ]
@@ -4348,7 +4225,7 @@ def normalize_duplicate_ast_beacons_in_file(file_path: str) -> dict[str, Any]:
 # @beacon[
 #   id=carto-hygiene@_normalize_duplicate_ast_beacons_markdown,
 #   role=ƒ _normalize_duplicate_ast_beacons_markdown(file_path: str),
-#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,nexus-md-header-path,carto-fwd-markdown,
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,nexus-md-header-path,carto-fwd-markdown,
 #   kind=ast,
 #   comment=Markdown implementation for normalize_duplicate_ast_beacons_in_file: groups by next-heading anchor and merges duplicate '<!-- @beacon[...] -->' blocks targeting the same heading.,
 # ]
@@ -4564,7 +4441,7 @@ def _normalize_duplicate_ast_beacons_markdown(file_path: str) -> dict[str, Any]:
 # @beacon[
 #   id=carto-hygiene@_normalize_duplicate_ast_beacons_python,
 #   role=ƒ _normalize_duplicate_ast_beacons_python(file_path: str),
-#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,carto-fwd-source,
 #   kind=ast,
 #   comment=Python implementation for normalize_duplicate_ast_beacons_in_file (anchor skips blank/#comments/@decorators).,
 # ]
@@ -4765,7 +4642,7 @@ def _normalize_duplicate_ast_beacons_python(file_path: str) -> dict[str, Any]:
 # @beacon[
 #   id=carto-hygiene@_normalize_duplicate_ast_beacons_js_ts,
 #   role=ƒ _normalize_duplicate_ast_beacons_js_ts(file_path: str),
-#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,carto-fwd-source,
 #   kind=ast,
 #   comment=JS/TS/Vue implementation for normalize_duplicate_ast_beacons_in_file (anchor skips blank/comments/@decorators).,
 # ]
@@ -5040,7 +4917,7 @@ def _find_enclosing_ast_node_for_line(
 # @beacon[
 #   id=carto-js-ts@apply_python_beacons,
 #   role=carto-js-ts,
-#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-snippet-range-ast-beacon-py,f9-f12-handlers,ra-reconcile,
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-snippet-range-ast-beacon-py,ra-reconcile,
 #   kind=span,
 # ]
 # Phase 2 JS/TS: Python beacon attachment template.
@@ -5164,7 +5041,7 @@ def apply_python_beacons(
     # @beacon[
     #   id=carto-beacon-order@py-node-source-order-line,
     #   role=ƒ _node_source_order_line(node),
-    #   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+    #   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,carto-fwd-source,
     #   kind=ast,
     # ]
     def _node_source_order_line(node: dict[str, Any]) -> int:
@@ -5179,7 +5056,7 @@ def apply_python_beacons(
     # @beacon[
     #   id=carto-beacon-order@py-insert-child-in-source-order,
     #   role=ƒ _insert_child_in_source_order(siblings, child_node, sort_line: int),
-    #   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+    #   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,carto-fwd-source,
     #   kind=ast,
     # ]
     def _insert_child_in_source_order(
@@ -5849,7 +5726,7 @@ def parse_file_outline(file_path: str) -> List[Dict[str, Any]]:
         # @beacon[
         #   id=carto-parser@should-map-python-assigned-name,
         #   role=ƒ _should_map_python_assigned_name(name: str),
-        #   slice_labels=carto-js-ts,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+        #   slice_labels=carto-js-ts,ra-reconcile,carto-fwd-source,
         #   kind=ast,
         #   comment=Select Python assigned names that should become Cartographer outline nodes, including module-level dunder globals like __version__ and __all__,
         # ]
@@ -5868,7 +5745,7 @@ def parse_file_outline(file_path: str) -> List[Dict[str, Any]]:
         # @beacon[
         #   id=carto-parser@assigned-name-note-label,
         #   role=ƒ _assigned_name_note_label(name: str),
-        #   slice_labels=carto-js-ts,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+        #   slice_labels=carto-js-ts,ra-reconcile,carto-fwd-source,
         #   kind=ast,
         #   comment=Choose the note label for mapped Python assigned names, distinguishing module-level dunder globals from regular constants,
         # ]
@@ -5880,7 +5757,7 @@ def parse_file_outline(file_path: str) -> List[Dict[str, Any]]:
         # @beacon[
         #   id=carto-parser@iter-nested-statement-bodies-py,
         #   role=ƒ _iter_nested_statement_bodies(stmt: AST),
-        #   slice_labels=carto-js-ts,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+        #   slice_labels=carto-js-ts,ra-reconcile,carto-fwd-source,
         #   kind=ast,
         # ]
         def _iter_nested_statement_bodies(stmt: ast.AST) -> List[List[ast.AST]]:
@@ -6412,7 +6289,7 @@ def _js_callee_simple_name(v: Any, source_bytes: bytes) -> str:
 # @beacon[
 #   id=carto-js-ts@_js_find_function_wrapper_body-phaseB1,
 #   role=ƒ _js_find_function_wrapper_body(v, source_bytes),
-#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,carto-fwd-source,
 #   kind=ast,
 #   comment=Module-level helper lifted in Phase B.1 consolidation: detect wrapper calls like computed(() => ...) so nested computed declarations appear in Workflowy AST maps. Shared by parse_js_ts_outline and _parse_js_ts_outline_from_source.,
 # ]
@@ -6448,7 +6325,7 @@ def _js_find_function_wrapper_body(v: Any, source_bytes: bytes) -> Any:
 # @beacon[
 #   id=carto-js-ts@_js_find_define_store_setup_body-phaseB1,
 #   role=ƒ _js_find_define_store_setup_body(v, source_bytes),
-#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,carto-fwd-source,
 #   kind=ast,
 #   comment=Module-level helper lifted in Phase B.1 consolidation: return the BODY node of the setup function passed to defineStore (Pinia setup-store form), else None. Shared by parse_js_ts_outline and _parse_js_ts_outline_from_source.,
 # ]
@@ -6490,7 +6367,7 @@ def _js_find_define_store_setup_body(v: Any, source_bytes: bytes) -> Any:
 # @beacon[
 #   id=carto-js-ts@_js_find_define_store_options_object-phaseB1,
 #   role=ƒ _js_find_define_store_options_object(v, source_bytes),
-#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,carto-fwd-source,
 #   kind=ast,
 #   comment=Module-level helper lifted in Phase B.1 consolidation: return the options object passed to defineStore (Pinia options-store form), else None. Shared by parse_js_ts_outline and _parse_js_ts_outline_from_source.,
 # ]
@@ -7896,7 +7773,7 @@ def map_codebase(
     # @beacon[
     #   id=auto-beacon@map_codebase._collect_nexusignore_patterns-3h3e,
     #   role=ƒ _collect_nexusignore_patterns(),
-    #   slice_labels=f9-f12-handlers,nexus-path-resolution-logic,carto-fwd-source,
+    #   slice_labels=nexus-path-resolution-logic,carto-fwd-source,
     #   kind=ast,
     # ]
     def _collect_nexusignore_patterns(
@@ -8006,7 +7883,7 @@ def map_codebase(
     # @beacon[
     #   id=auto-beacon@map_codebase.should_include-td2v,
     #   role=ƒ should_include(name: str),
-    #   slice_labels=f9-f12-handlers,carto-fwd-source,
+    #   slice_labels=carto-fwd-source,
     #   kind=ast,
     # ]
     def should_include(name: str) -> bool:
@@ -8028,7 +7905,7 @@ def map_codebase(
     # @beacon[
     #   id=auto-beacon@map_codebase.scan_dir-k123,
     #   role=ƒ scan_dir(current_path: str),
-    #   slice_labels=f9-f12-handlers,carto-fwd-source,
+    #   slice_labels=carto-fwd-source,
     #   kind=ast,
     # ]
     def scan_dir(current_path: str) -> List[Dict[str, Any]]:
@@ -8244,7 +8121,7 @@ def map_codebase(
 # @beacon[
 #   id=auto-beacon@parse_sql_beacon_blocks-xpb1,
 #   role=parse_sql_beacon_blocks,
-#   slice_labels=ra-reconcile,f9-f12-handlers,
+#   slice_labels=ra-reconcile,
 #   kind=ast,
 # ]
 def parse_sql_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
@@ -8416,7 +8293,7 @@ def parse_sql_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
 # @beacon[
 #   id=carto-js-ts@parse_js_beacon_blocks,
 #   role=carto-js-ts,
-#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,
 #   kind=span,
 # ]
 # Phase 2 JS/TS: JS/TS beacon parser.
@@ -8624,7 +8501,7 @@ def parse_js_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
 # @beacon[
 #   id=carto-js-ts@parse_sh_beacon_blocks,
 #   role=🔱 carto-js-ts,
-#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,f9-f12-handlers,carto-fwd-source,
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,carto-fwd-source,
 #   kind=span,
 # ]
 # Phase 2 JS/TS: shell beacon parser example.
@@ -8795,7 +8672,7 @@ def parse_sh_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
 # @beacon[
 #   id=carto-js-ts@parse_yaml_beacon_blocks,
 #   role=carto-js-ts,
-#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,f9-f12-handlers,
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,
 #   kind=span,
 # ]
 # @beacon[
@@ -8963,7 +8840,7 @@ def parse_yaml_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
 # @beacon[
 #   id=auto-beacon@_extract_sql_beacon_context-9w82,
 #   role=ƒ _extract_sql_beacon_context(lines: list[str], comment_line: int, beacon_id: Optional[str]),
-#   slice_labels=ra-reconcile,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+#   slice_labels=ra-reconcile,ra-reconcile,carto-fwd-source,
 #   kind=ast,
 # ]
 def _extract_sql_beacon_context(
@@ -9232,7 +9109,7 @@ def apply_sql_beacons(
 # @beacon[
 #   id=auto-beacon@_extract_sh_beacon_context-s7r8,
 #   role=ƒ _extract_sh_beacon_context(lines: list[str], comment_line: int, beacon_id: Optional[str]),
-#   slice_labels=ra-reconcile,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+#   slice_labels=ra-reconcile,ra-reconcile,carto-fwd-source,
 #   kind=ast,
 # ]
 def _extract_sh_beacon_context(
@@ -9749,7 +9626,7 @@ def apply_yaml_beacons(
 # @beacon[
 #   id=carto-js-ts@apply_js_beacons,
 #   role=🔱 carto-js-ts,
-#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-snippet-range-ast-beacon-js-ts,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-snippet-range-ast-beacon-js-ts,ra-reconcile,carto-fwd-source,
 #   kind=span,
 # ]
 # Phase 2 JS/TS: JS/TS beacon attachment.
@@ -9813,7 +9690,7 @@ def apply_js_beacons(
     # @beacon[
     #   id=carto-beacon-order@js-node-source-order-line,
     #   role=ƒ _node_source_order_line(node),
-    #   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+    #   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,carto-fwd-source,
     #   kind=ast,
     # ]
     def _node_source_order_line(node: dict[str, Any]) -> int:
@@ -9828,7 +9705,7 @@ def apply_js_beacons(
     # @beacon[
     #   id=carto-beacon-order@js-insert-child-in-source-order,
     #   role=ƒ _insert_child_in_source_order(siblings, child_node, sort_line: int),
-    #   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+    #   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,carto-fwd-source,
     #   kind=ast,
     # ]
     def _insert_child_in_source_order(
@@ -10242,7 +10119,7 @@ def apply_js_beacons(
 # @beacon[
 #   id=carto-js-ts@split_name_and_tags,
 #   role=🔱 carto-js-ts,
-#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,nexus--tags,
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,nexus--tags,
 #   kind=span,
 # ]
 # Utility: split a Workflowy node name into base text and trailing #tags.
@@ -10361,7 +10238,7 @@ def split_name_and_tags(raw_name: str) -> tuple[str, list[str]]:
 # @beacon[
 #   id=auto-beacon@normalize_beacon_comment_field_aliases_in_file-9q2m,
 #   role=ƒ normalize_beacon_comment_field_aliases_in_file(file_path: str),
-#   slice_labels=f9-f12-handlers,ra-reconcile,carto-js-ts-beacons,carto-fwd-source,
+#   slice_labels=ra-reconcile,carto-js-ts-beacons,carto-fwd-source,
 #   kind=ast,
 #   comment=Canonicalize legacy beacon metadata alias comments= to comment= during F12 flows.,
 # ]
@@ -10652,7 +10529,7 @@ def _generate_auto_beacon_hash() -> str:
 # @beacon[
 #   id=auto-beacon@_parse_disk_beacons_for_language-pdsk,
 #   role=_parse_disk_beacons_for_language(language, source_path),
-#   slice_labels=carto-rev-markdown-quick,beacon-writeback,
+#   slice_labels=beacon-writeback,
 #   kind=ast,
 #   comment=PURE disk read+beacon-parse for the Lightning Rod mutation plan seam (SPEC v5 §5 step 4). Returns (lines, beacons) for any of the 7 beacon languages. The Markdown control-char sanitize is IN-MEMORY ONLY here (zero preliminary writes, §7) and parse_markdown_structure (which may rewrite its input) is NEVER called from this path. Vue files are parsed with BOTH the JS parser (script // + style /* */ forms) and the Markdown parser (template <!-- --> form) so id-cardinality checks see every beacon in the file.,
 # ]
@@ -10703,7 +10580,7 @@ _BEACON_EXTENT_LINE_PREFIX = {
 # @beacon[
 #   id=auto-beacon@_beacon_block_extent_for_language-ext1,
 #   role=_beacon_block_extent_for_language(language, lines, beacon),
-#   slice_labels=carto-rev-markdown-quick,beacon-writeback,
+#   slice_labels=beacon-writeback,
 #   kind=ast,
 #   comment=Compute the 0-based inclusive (start_idx, end_idx) extent of one parsed beacon block. Markdown/HTML: comment_line is the @beacon[ line; the block runs from the nearest preceding <!-- (blank-line tolerant) through the matching -->. Line-comment languages (python/js_ts/vue-script/sql/shell/yaml): the block runs from the @beacon[ line through the line whose prefix-stripped body is exactly ]. Shared by the plan seam's anchor reconciliation and the commit seam's verification.,
 # ]
@@ -10764,7 +10641,7 @@ def _beacon_block_extent_for_language(
 
 # @beacon[
 #   id=carto-python@decorator-ranges-by-definition,
-#   slice_labels=carto-fwd-source,carto-rev-markdown-quick,
+#   slice_labels=carto-fwd-source,
 #   kind=ast,
 #   comment=ONE pure Python decorator-syntax authority shared by forward beacon attachment, outline/comment-context starts, and reverse beacon identity matching. AST ownership plus tokenizer logical-line boundaries covers stacked/multiline/parenthesized decorators. Builds a whole-file index once; callers may supply the AST from the same source snapshot to avoid reparsing. No I/O, evaluation, mutation, or attachment policy.,
 # ]
@@ -10844,7 +10721,7 @@ def _python_decorator_line_ranges(
 # @beacon[
 #   id=auto-beacon@_find_anchor_matched_beacons-anch,
 #   role=_find_anchor_matched_beacons(language, lines, beacons, target_idx0),
-#   slice_labels=carto-rev-markdown-quick,beacon-writeback,
+#   slice_labels=beacon-writeback,
 #   kind=ast,
 #   comment=Shared physical-block anchor matcher for preflight/JIT identity reconciliation and legacy writer idempotency. Python gaps may cross only AST-owned decorator syntax ranges (including stacked/multiline/parenthesized decorators); beacons before, between, or after decorators retain their identity. All other gap rules and cardinality checks stay unchanged: unrelated code is never crossed, and a block embedded inside a decorator expression is not a leading beacon.,
 # ]
@@ -10897,7 +10774,7 @@ def _find_anchor_matched_beacons(
 # @beacon[
 #   id=auto-beacon@_resolve_anchor_target_line-resa,
 #   role=_resolve_anchor_target_line(language, source_path, lines, ast_qualname, md_path, occurrence),
-#   slice_labels=carto-rev-markdown-quick,beacon-writeback,
+#   slice_labels=beacon-writeback,
 #   kind=ast,
 #   comment=Resolve a node's anchor target to a 0-based line (AST def line via the PURE outline builders; Markdown heading via _find_markdown_heading_insert_idx with the occurrence ordinal). Returns (idx0, ambiguous): (None, False) = unresolvable (exact-ID identity branch), (None, True) = ambiguous outline match (fail closed). Never writes; never calls a mutating parser.,
 # ]
@@ -10964,7 +10841,7 @@ def _assert_write_intent_plan_pair(write_intent, write_plan) -> None:
 # @beacon[
 #   id=auto-beacon@_build_beacon_block_for_language-bbfl,
 #   role=_build_beacon_block_for_language(language, bid, role, slice_labels, kind, show_span, comment_text, start_snippet, end_snippet, section),
-#   slice_labels=carto-rev-markdown-quick,beacon-writeback,
+#   slice_labels=beacon-writeback,
 #   kind=ast,
 #   comment=Module-level beacon block renderer for the commit-seam plan branch (§6). Covers every language grammar: python/shell/yaml (#), js_ts/vue-script (//), sql (--), markdown/vue-template (<!-- -->), vue-style (/* */). Unlike the legacy per-writer closures it ALSO preserves start_snippet/end_snippet (a labels-only mutation can never drop a span beacon's anchors, §5 step 10) and it SKIPS the note-derived decoration strip / transport-entity decode (explicit plan-resolved values only, §3 fixpoint rules).,
 # ]
@@ -11034,7 +10911,7 @@ def _build_beacon_block_for_language(
 # @beacon[
 #   id=auto-beacon@_find_beacon_close_block_extent-fbce,
 #   role=_find_beacon_close_block_extent(language, lines, bid, search_from_idx),
-#   slice_labels=carto-rev-markdown-quick,beacon-writeback,
+#   slice_labels=beacon-writeback,
 #   kind=ast,
 #   comment=Find the @beacon-close[ ... ] block whose id matches bid and return its 0-based (start, end) extent. §6 ALL-writers DELETE semantics: when deleting a kind=span beacon, a matching close block is deleted too (no orphaned closers).,
 # ]
@@ -11122,7 +10999,7 @@ def _vue_beacon_section_for_extent(lines: list[str], start_idx: int) -> str:
 # @beacon[
 #   id=auto-beacon@_execute_beacon_write_plan-exec,
 #   role=_execute_beacon_write_plan(language, file_path, name, note, write_intent, write_plan, occurrence),
-#   slice_labels=carto-rev-markdown-quick,beacon-writeback,
+#   slice_labels=beacon-writeback,
 #   kind=ast,
 #   comment=THE shared plan-branch execution engine for every language helper (SPEC v5 §6). VERIFIES the plan against live disk state (dispatch path, planned operation, plan-selected physical target, raw-bytes sha256 CAS) -- a sha divergence is source_changed_since_plan, every OTHER divergence is plan_mismatch, both with ZERO write. Then executes the planned operation with the plan-resolved comment, sourcing metadata per §5 step 10: slice_labels + comment from the plan; role/kind/show_span/start/end snippets from the FRESH DISK PARSE (a labels-only mutation never rewrites them). fill_if_empty carries the existing_comment_present defense-in-depth. Span deletes also remove the matching @beacon-close[ block. Exactly ONE atomic replacement via _write_markdown_lines_sanitized(expected_sha256=...).,
 # ]
@@ -11349,7 +11226,7 @@ def _execute_beacon_write_plan(
 # @beacon[
 #   id=carto-js-ts@update_beacon_from_node_python,
 #   role=🔱 🔱 carto-js-ts,
-#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,carto-rev-markdown-quick,nexus--tags,
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,nexus--tags,
 #   kind=span,
 # ]
 # Python: update/create/delete a beacon for a single AST/beacon node
@@ -11366,7 +11243,7 @@ def _execute_beacon_write_plan(
 # @beacon[
 #   id=auto-beacon@update_beacon_from_node_python-1svv,
 #   role=update_beacon_from_node_python,
-#   slice_labels=carto-rev-markdown-quick,beacon-writeback,
+#   slice_labels=beacon-writeback,
 #   kind=ast,
 # ]
 def update_beacon_from_node_python(
@@ -11461,12 +11338,6 @@ def update_beacon_from_node_python(
     beacons = parse_python_beacon_blocks(lines)
 
     # Helper: locate beacon block by id and return (start_idx,end_idx,comment_line).
-    # @beacon[
-    #   id=auto-beacon@update_beacon_from_node_python._find_beacon_block_by_id-h0rd,
-    #   role=update_beacon_from_node_python._find_beacon_block_by_id,
-    #   slice_labels=carto-rev-markdown-quick,
-    #   kind=ast,
-    # ]
     def _find_beacon_block_by_id(bid: str) -> Optional[tuple[int, int, int]]:
         bid = (bid or "").strip()
         if not bid:
@@ -11502,12 +11373,6 @@ def update_beacon_from_node_python(
         return None
 
     # Helper: rebuild a beacon block for a given id/role/slice_labels/comment.
-    # @beacon[
-    #   id=auto-beacon@update_beacon_from_node_python._build_beacon_block-z61c,
-    #   role=update_beacon_from_node_python._build_beacon_block,
-    #   slice_labels=carto-rev-markdown-quick,
-    #   kind=ast,
-    # ]
     def _build_beacon_block(
         bid: str,
         role: str,
@@ -11662,12 +11527,6 @@ def update_beacon_from_node_python(
     # We intentionally fail closed: if we cannot unambiguously map the
     # AST_QUALNAME to exactly one AST node (with a BEACON block in its note),
     # we do not delete anything.
-    # @beacon[
-    #   id=auto-beacon@update_beacon_from_node_python._delete_beacon_for_ast_qualname-lk0v,
-    #   role=update_beacon_from_node_python._delete_beacon_for_ast_qualname,
-    #   slice_labels=carto-rev-markdown-quick,
-    #   kind=ast,
-    # ]
     def _delete_beacon_for_ast_qualname(target_ast_qualname: str) -> Optional[str]:
         try:
             outline_nodes = parse_file_outline(file_path)
@@ -11782,12 +11641,6 @@ def update_beacon_from_node_python(
         target_line: Optional[int] = None
         if outline_nodes:
             # Walk outline to find node with matching AST_QUALNAME.
-            # @beacon[
-            #   id=auto-beacon@update_beacon_from_node_python._iter_nodes-qsrx,
-            #   role=update_beacon_from_node_python._iter_nodes,
-            #   slice_labels=carto-rev-markdown-quick,
-            #   kind=ast,
-            # ]
             def _iter_nodes(nodes_list: list[dict[str, Any]]):
                 for n in nodes_list:
                     if isinstance(n, dict):
@@ -11906,7 +11759,7 @@ def update_beacon_from_node_python(
 # @beacon[
 #   id=carto-js-ts@update_beacon_from_node_js_ts,
 #   role=🔱 🔱 carto-js-ts,
-#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,carto-rev-markdown-quick,nexus--tags,
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,nexus--tags,
 #   kind=span,
 # ]
 # JS/TS: update/create/delete a beacon for a single AST/beacon node based
@@ -11915,7 +11768,7 @@ def update_beacon_from_node_python(
 # @beacon[
 #   id=auto-beacon@update_beacon_from_node_js_ts-d5kl,
 #   role=update_beacon_from_node_js_ts,
-#   slice_labels=carto-rev-markdown-quick,beacon-writeback,
+#   slice_labels=beacon-writeback,
 #   kind=ast,
 # ]
 def update_beacon_from_node_js_ts(
@@ -11980,12 +11833,6 @@ def update_beacon_from_node_js_ts(
 
     beacons = parse_js_beacon_blocks(lines)
 
-    # @beacon[
-    #   id=auto-beacon@update_beacon_from_node_js_ts._find_beacon_block_by_id-17og,
-    #   role=update_beacon_from_node_js_ts._find_beacon_block_by_id,
-    #   slice_labels=carto-rev-markdown-quick,
-    #   kind=ast,
-    # ]
     def _find_beacon_block_by_id(bid: str) -> Optional[tuple[int, int, int]]:
         bid = (bid or "").strip()
         if not bid:
@@ -12017,12 +11864,6 @@ def update_beacon_from_node_js_ts(
             return start_idx, end_idx, cl
         return None
 
-    # @beacon[
-    #   id=auto-beacon@update_beacon_from_node_js_ts._build_beacon_block-ucis,
-    #   role=update_beacon_from_node_js_ts._build_beacon_block,
-    #   slice_labels=carto-rev-markdown-quick,
-    #   kind=ast,
-    # ]
     def _build_beacon_block(
         bid: str,
         role: str,
@@ -12182,12 +12023,6 @@ def update_beacon_from_node_js_ts(
     #
     # As with Python, we fail closed: ambiguous or missing mappings result in
     # no deletion.
-    # @beacon[
-    #   id=auto-beacon@update_beacon_from_node_js_ts._delete_beacon_for_ast_qualname_js_ts-c39b,
-    #   role=update_beacon_from_node_js_ts._delete_beacon_for_ast_qualname_js_ts,
-    #   slice_labels=carto-rev-markdown-quick,
-    #   kind=ast,
-    # ]
     def _delete_beacon_for_ast_qualname_js_ts(target_ast_qualname: str) -> Optional[str]:
         try:
             outline_nodes = parse_js_ts_outline(file_path)
@@ -12297,12 +12132,6 @@ def update_beacon_from_node_js_ts(
             outline_nodes = []
 
         if outline_nodes:
-            # @beacon[
-            #   id=auto-beacon@update_beacon_from_node_js_ts._iter_nodes-fun4,
-            #   role=update_beacon_from_node_js_ts._iter_nodes,
-            #   slice_labels=carto-rev-markdown-quick,
-            #   kind=ast,
-            # ]
             def _iter_nodes(nodes_list: list[dict[str, Any]]):
                 for n in nodes_list:
                     if isinstance(n, dict):
@@ -12413,7 +12242,7 @@ def update_beacon_from_node_js_ts(
 # @beacon[
 #   id=auto-beacon@_find_vue_beacon_block_by_exact_id-vue1,
 #   role=_find_vue_beacon_block_by_exact_id(lines, bid),
-#   slice_labels=carto-rev-markdown-quick,beacon-writeback,
+#   slice_labels=beacon-writeback,
 #   kind=ast,
 #   comment=Locate a @beacon[ block in a .vue file whose PARSED id EQUALS bid (never a prefix/substring test -- the id=foo vs id=foo2 collision fix, SPEC v5 §6). Skips @beacon-close[ blocks. Returns (start_idx, end_idx) or None.,
 # ]
@@ -12454,7 +12283,7 @@ def _find_vue_beacon_block_by_exact_id(lines: list[str], bid: str) -> Optional[t
 # @beacon[
 #   id=auto-beacon@update_beacon_from_node_vue,
 #   role=ƒ update_beacon_from_node_vue(file_path: str, name: str, note: str),
-#   slice_labels=f9-f12-handlers,ra-reconcile,carto-rev-markdown-quick,nexus--tags,beacon-writeback,
+#   slice_labels=ra-reconcile,nexus--tags,beacon-writeback,
 #   kind=ast,
 # ]
 def update_beacon_from_node_vue(
@@ -12590,12 +12419,6 @@ def update_beacon_from_node_vue(
     # If we have a note beacon id but no AST_QUALNAME, we don't know which section;
     # we fall back to searching the whole file for the id.
 
-    # @beacon[
-    #   id=auto-beacon@update_beacon_from_node_vue._write_lines-s8dj,
-    #   role=update_beacon_from_node_vue._write_lines,
-    #   slice_labels=carto-rev-markdown-quick,
-    #   kind=ast,
-    # ]
     def _write_lines(new_lines: list[str]) -> bool:
         try:
             _write_markdown_lines_sanitized(file_path, new_lines)
@@ -12607,12 +12430,6 @@ def update_beacon_from_node_vue(
     # ------------------------------
     # Helper: update an existing beacon block by id within a window.
     # ------------------------------
-    # @beacon[
-    #   id=auto-beacon@update_beacon_from_node_vue._update_block_in_window-bdvo,
-    #   role=update_beacon_from_node_vue._update_block_in_window,
-    #   slice_labels=carto-rev-markdown-quick,
-    #   kind=ast,
-    # ]
     def _update_block_in_window(
         *,
         window_lo: int,
@@ -12958,12 +12775,6 @@ def update_beacon_from_node_vue(
 
         # Find matching script node
         found_id: str | None = None
-        # @beacon[
-        #   id=auto-beacon@update_beacon_from_node_vue._iter-b192,
-        #   role=update_beacon_from_node_vue._iter,
-        #   slice_labels=carto-rev-markdown-quick,
-        #   kind=ast,
-        # ]
         def _iter(nodes):
             for n in nodes or []:
                 if isinstance(n, dict):
@@ -13030,7 +12841,7 @@ def update_beacon_from_node_vue(
 # @beacon[
 #   id=carto-js-ts@update_beacon_from_node_markdown,
 #   role=🔱 🔱 carto-js-ts,
-#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,nexus-md-header-path,carto-rev-markdown-quick,nexus--tags,
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,nexus-md-header-path,nexus--tags,
 #   kind=span,
 # ]
 # Markdown: update/create/delete a beacon for a single heading/beacon node
@@ -13039,7 +12850,7 @@ def update_beacon_from_node_vue(
 # @beacon[
 #   id=auto-beacon@update_beacon_from_node_markdown-mdast,
 #   role=ƒ update_beacon_from_node_markdown(file_path: str, name: str, note: str),
-#   slice_labels=f9-f12-handlers,ra-reconcile,ra-bulk-visible-apply,nexus-md-header-path,carto-js-ts-beacons,carto-rev-markdown-quick,carto-fwd-markdown,nexus--tags,beacon-writeback,
+#   slice_labels=ra-reconcile,ra-bulk-visible-apply,nexus-md-header-path,carto-js-ts-beacons,carto-fwd-markdown,nexus--tags,beacon-writeback,
 #   kind=ast,
 #   comment=Per-node Markdown beacon write helper called once for EVERY bulk-apply candidate during F12+3 step [3]. Cases 1a/1b/1c handle update/recreate/delete; Case 2 handles tag-driven creation with idempotency guard (Fix A from commit d80b3df). Per-call cost dominates F12+3 wall-clock time when bulk-apply touches all ~533 candidates.,
 # ]
@@ -13130,12 +12941,6 @@ def update_beacon_from_node_markdown(
 
     beacons = parse_markdown_beacon_blocks(lines)
 
-    # @beacon[
-    #   id=auto-beacon@update_beacon_from_node_markdown._find_beacon_block_by_id-nuti,
-    #   role=update_beacon_from_node_markdown._find_beacon_block_by_id,
-    #   slice_labels=carto-rev-markdown-quick,
-    #   kind=ast,
-    # ]
     def _find_beacon_block_by_id(bid: str) -> Optional[tuple[int, int, int]]:
         bid = (bid or "").strip()
         if not bid:
@@ -13172,12 +12977,6 @@ def update_beacon_from_node_markdown(
             return start_idx, end_idx, cl
         return None
 
-    # @beacon[
-    #   id=auto-beacon@update_beacon_from_node_markdown._build_beacon_block-tpra,
-    #   role=update_beacon_from_node_markdown._build_beacon_block,
-    #   slice_labels=carto-rev-markdown-quick,
-    #   kind=ast,
-    # ]
     def _build_beacon_block(
         bid: str,
         role: str,
@@ -13421,12 +13220,6 @@ def update_beacon_from_node_markdown(
     # We intentionally fail closed: if we cannot unambiguously map the MD_PATH
     # to exactly one heading node (with a BEACON block in its note), we do not
     # delete anything.
-    # @beacon[
-    #   id=auto-beacon@update_beacon_from_node_markdown._delete_beacon_for_md_path-302y,
-    #   role=update_beacon_from_node_markdown._delete_beacon_for_md_path,
-    #   slice_labels=carto-rev-markdown-quick,
-    #   kind=ast,
-    # ]
     def _delete_beacon_for_md_path(md_path_lines: list[str]) -> Optional[str]:
         if not md_path_lines:
             return None
@@ -13444,12 +13237,6 @@ def update_beacon_from_node_markdown(
         if not outline_nodes:
             return None
 
-        # @beacon[
-        #   id=auto-beacon@update_beacon_from_node_markdown._delete_beacon_for_md_path._iter_nodes-6uaj,
-        #   role=update_beacon_from_node_markdown._delete_beacon_for_md_path._iter_nodes,
-        #   slice_labels=carto-rev-markdown-quick,
-        #   kind=ast,
-        # ]
         def _iter_nodes(nodes_list: list[dict[str, Any]]):
             for n in nodes_list:
                 if isinstance(n, dict):
@@ -13510,12 +13297,6 @@ def update_beacon_from_node_markdown(
 
         current_beacons = parse_markdown_beacon_blocks(current_lines)
 
-        # @beacon[
-        #   id=auto-beacon@update_beacon_from_node_markdown._delete_beacon_for_md_path._find_block_by_id-me0x,
-        #   role=update_beacon_from_node_markdown._delete_beacon_for_md_path._find_block_by_id,
-        #   slice_labels=carto-rev-markdown-quick,
-        #   kind=ast,
-        # ]
         def _find_block_by_id(local_bid: str) -> Optional[tuple[int, int, int]]:
             local_bid = (local_bid or "").strip()
             if not local_bid:
@@ -13795,7 +13576,7 @@ def update_beacon_from_node_markdown(
 # @beacon[
 #   id=auto-beacon@update_beacon_from_node_sql-eybf,
 #   role=ƒ update_beacon_from_node_sql(file_path: str, name: str, note: str),
-#   slice_labels=f9-f12-handlers,ra-reconcile,carto-rev-markdown-quick,nexus--tags,beacon-writeback,
+#   slice_labels=ra-reconcile,nexus--tags,beacon-writeback,
 #   kind=ast,
 # ]
 def update_beacon_from_node_sql(
@@ -13893,12 +13674,6 @@ def update_beacon_from_node_sql(
         else ""
     )
 
-    # @beacon[
-    #   id=auto-beacon@update_beacon_from_node_sql._find_beacon_block_by_id-rq5e,
-    #   role=update_beacon_from_node_sql._find_beacon_block_by_id,
-    #   slice_labels=carto-rev-markdown-quick,
-    #   kind=ast,
-    # ]
     def _find_beacon_block_by_id(bid: str) -> Optional[tuple[int, int, str]]:
         bid = (bid or "").strip()
         if not bid:
@@ -13971,12 +13746,6 @@ def update_beacon_from_node_sql(
         )
         return result
 
-    # @beacon[
-    #   id=auto-beacon@update_beacon_from_node_sql._build_beacon_block-a5sh,
-    #   role=update_beacon_from_node_sql._build_beacon_block,
-    #   slice_labels=carto-rev-markdown-quick,
-    #   kind=ast,
-    # ]
     def _build_beacon_block(
         bid: str,
         role: str,
@@ -14033,7 +13802,7 @@ def update_beacon_from_node_sql(
 # @beacon[
 #   id=auto-beacon@update_beacon_from_node_shell-vult,
 #   role=ƒ update_beacon_from_node_shell(file_path: str, name: str, note: str),
-#   slice_labels=f9-f12-handlers,ra-reconcile,carto-rev-markdown-quick,nexus--tags,beacon-writeback,
+#   slice_labels=ra-reconcile,nexus--tags,beacon-writeback,
 #   kind=ast,
 # ]
 def update_beacon_from_node_shell(
@@ -14104,12 +13873,6 @@ def update_beacon_from_node_shell(
             existing_show_span = bool(b.get("show_span"))
         break
 
-    # @beacon[
-    #   id=auto-beacon@update_beacon_from_node_shell._find_beacon_block_by_id-6k55,
-    #   role=update_beacon_from_node_shell._find_beacon_block_by_id,
-    #   slice_labels=carto-rev-markdown-quick,
-    #   kind=ast,
-    # ]
     def _find_beacon_block_by_id(bid: str) -> Optional[tuple[int, int, str]]:
         bid = (bid or "").strip()
         if not bid:
@@ -14207,12 +13970,6 @@ def update_beacon_from_node_shell(
         )
         return result
 
-    # @beacon[
-    #   id=auto-beacon@update_beacon_from_node_shell._build_beacon_block-lks6,
-    #   role=update_beacon_from_node_shell._build_beacon_block,
-    #   slice_labels=carto-rev-markdown-quick,
-    #   kind=ast,
-    # ]
     def _build_beacon_block(
         bid: str,
         role: str,
@@ -14269,7 +14026,7 @@ def update_beacon_from_node_shell(
 # @beacon[
 #   id=auto-beacon@update_beacon_from_node_yaml-ykv1,
 #   role=ƒ update_beacon_from_node_yaml(file_path: str, name: str, note: str),
-#   slice_labels=f9-f12-handlers,ra-reconcile,carto-rev-markdown-quick,nexus--tags,beacon-writeback,
+#   slice_labels=ra-reconcile,nexus--tags,beacon-writeback,
 #   kind=ast,
 # ]
 def update_beacon_from_node_yaml(
@@ -14340,12 +14097,6 @@ def update_beacon_from_node_yaml(
             existing_show_span = bool(b.get("show_span"))
         break
 
-    # @beacon[
-    #   id=auto-beacon@update_beacon_from_node_yaml._find_beacon_block_by_id-u4s6,
-    #   role=update_beacon_from_node_yaml._find_beacon_block_by_id,
-    #   slice_labels=carto-rev-markdown-quick,
-    #   kind=ast,
-    # ]
     def _find_beacon_block_by_id(bid: str) -> Optional[tuple[int, int, str]]:
         bid = (bid or "").strip()
         if not bid:
@@ -14441,12 +14192,6 @@ def update_beacon_from_node_yaml(
         )
         return result
 
-    # @beacon[
-    #   id=auto-beacon@update_beacon_from_node_yaml._build_beacon_block-k95i,
-    #   role=update_beacon_from_node_yaml._build_beacon_block,
-    #   slice_labels=carto-rev-markdown-quick,
-    #   kind=ast,
-    # ]
     def _build_beacon_block(
         bid: str,
         role: str,
@@ -14537,7 +14282,7 @@ def reconcile_trees(source_node: Dict[str, Any], ether_node: Dict[str, Any]) -> 
 # @beacon[
 #   id=auto-beacon@load_existing_map-kat3,
 #   role=load_existing_map,
-#   slice_labels=f9-f12-handlers,ra-reconcile,
+#   slice_labels=ra-reconcile,
 #   kind=ast,
 # ]
 def load_existing_map(file_path: str) -> Optional[Dict[str, Any]]:

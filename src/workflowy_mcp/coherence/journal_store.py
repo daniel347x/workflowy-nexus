@@ -448,7 +448,7 @@ _RETIREMENT_MUTEX_TIMEOUT_SECONDS = 0.0
 
 # @beacon[
 #   id=coherence@journal-retirement,
-#   slice_labels=nexus--architecture,ra-coherence,ra-coherence-journal,carto-governance,core-v1-keep,mci-journal-tail,
+#   slice_labels=ra-coherence,ra-coherence-journal,carto-governance,mci-journal-tail,
 #   kind=ast,
 #   comment=S04 physical journal retirement (§10.7): under the coherence mutex read the CURRENT durable floor and capture exact below-floor record paths; delete outside the mutex, exact-path/sequence re-checked against the captured floor (the floor never moves backward; adopters hold the mutex while copying; a Windows sharing failure merely leaves retryable residue). Cleanup failure warns, never hard-dirties — the published epoch is already coherent. Retires residue from checkpoint, full-refresh, and compat-patch cuts alike (A5). S05 Remediation A2: physical retirement is DEFERRED for incorporated records whose transaction IDs a sent/verified mutation lease still references (staged, non-nested admission-mutex reference collection AFTER the coherence-mutex floor capture; defer-all fail-closed on an unclassifiable lease artifact) — exact dead-owner journal proof remains recoverable until the lease reaches journaled or disappears, then ordinary maintenance retires the residue. Remediation Round 2 (F1): the staged admission-mutex reference collection is NON-BLOCKING (timeout_seconds=0) — a busy mutex defers the whole warning-only pass to the next run rather than stalling the async checkpoint/refresh callers' event loop. Remediation Chain 2 (A1): the coherence-mutex floor-capture attempt is NON-BLOCKING too — this warning-only path runs inline from async checkpoint/refresh/compat-patch bodies, so a busy mutex defers the ENTIRE pass with a distinct diagnostic rather than polling behind the contention ceiling.,
 # ]
@@ -606,7 +606,7 @@ def retire_incorporated_journal_records(
 
 # @beacon[
 #   id=coherence@journal-append,
-#   slice_labels=nexus--architecture,carto-governance,core-v1-keep,mci-journal-commit,
+#   slice_labels=carto-governance,mci-journal-commit,
 #   kind=ast,
 #   comment=S01 physical journal commit protocol: locked validate/recover/allocate/write-record/advance-head; manifest never points past a missing record; deterministic orphan adoption/quarantine with F2 epoch-lineage rule; the ATTEMPTED SEQUENCE is stamped onto every post-record publication failure (type preserved) so the S04 sealer's recovery can identify the exact transaction, and PHASE-AWARE exact-record durability evidence (record_durable: True exactly when the failure phase proves the exact record occupied the attempted sequence) rides with it so sequence allocation alone can never manufacture committed recovery (Remediation Chain 2, Rounds 1–2); CALLER-SUPPLIED effect-validation / verified-record-construction failures are stamped (verified_record_construction_failed) so the sealer hard-dirties them as verified_effect_unpublishable before the failure returns, never confused with EXISTING-lineage typed errors which propagate unstamped under invariant 6 (Remediation Chain 3); the append's in-lock LINEAGE CONTEXT (actual pre-attempt manifest journal head + account/epoch, plus the attempted sequence as a distinct value) is stamped onto every caller-supplied failure so the sealer's DirtyBarrierPublicationError carries real lineage coordinates with no second manifest read (Remediation Chain 4).,
 # ]

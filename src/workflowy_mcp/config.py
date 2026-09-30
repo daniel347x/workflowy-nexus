@@ -164,7 +164,7 @@ def get_cartographer_file_refresh_dir() -> Path:
 
 # @beacon[
 #   id=carto-jobstatus@terminal-vocabulary,
-#   slice_labels=ra-carto-jobs,ra-workflowy-cache,f9-f12-handlers,core-v1-keep,
+#   slice_labels=ra-carto-jobs,ra-workflowy-cache,
 #   kind=span,
 #   show_span=true,
 #   comment=Single shared source of truth for CARTO job-status classification: CARTO_TERMINAL_STATUSES (the complete set of DONE states) and CARTO_GC_ELIGIBLE_STATUSES (the clean-exit subset the age-based GC may auto-delete), plus is_carto_job_terminal()/is_carto_job_active(). Consumed by _gc_carto_jobs AND _clear_carto_job_history so 'is this job still running?' is answered in ONE place. DENY-BY-DEFAULT: any unrecognized/blank/future status is NON-terminal => treated as active => never deleted; it simply surfaces in the widget until we knowingly add it here.,
@@ -259,7 +259,7 @@ def _select_carto_status(disk_status: str, incoming_status: str) -> str:
 
 # @beacon[
 #   id=carto-jobstatus@merge_write,
-#   slice_labels=ra-carto-jobs,ra-workflowy-cache,f9-f12-handlers,core-v1-keep,
+#   slice_labels=ra-carto-jobs,ra-workflowy-cache,
 #   kind=ast,
 #   comment=Sentinel-sealed guarded merge-write for CARTO job JSON status. Applies the exact terminal/cancelling precedence table, forces non-terminal writes to cancelling while the job-scoped sentinel exists, and performs one bounded post-replace corrective write. Shared by server and workers; best-effort and never raises.,
 # ]

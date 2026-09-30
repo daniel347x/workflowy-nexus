@@ -503,7 +503,7 @@ class WorkFlowyClientCore:
 
     # @beacon[
     #   id=coherence@client-lineage-adoption,
-    #   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,mci-cache-seams,
+    #   slice_labels=ra-coherence,ra-workflowy-cache,mci-cache-seams,
     #   kind=ast,
     #   comment=S03 client cache-view integration: _publish_lineage_view = the ONE real-adoption adapter (warm start / S02 refresh + compat-patch / job-basis / worker bootstrap) — builds a CacheView with NEW markers and publishes it regression-guarded with atomic timestamp/dirty bookkeeping; publish_local_cache_view = the §6.2 transition COW bridge for legacy eager patchers; _adopt_coherence_head = the §7.1 operation-boundary adoption adapter. S03-CR-02 (sparse repair, supersedes the 4fb06a1 ID-only overlay): a strict-newer lineage offer rebases through the ONE shared sparse merge authority (merge_offer_with_transition_effects) — per-field reflect/stale-carry/conflict-offer-wins with legacy-dirty evidence on every non-clean resolution, the surviving effect store committing atomically with the swap. WO-S03-CLOSURE-F5-1 threads snapshot publication kind into the merge: only two successive full-refresh absences retire an orphaned CREATE; compat-patch/checkpoint/job-basis offers carry it without advancing evidence.,
     # ]
@@ -643,7 +643,7 @@ class WorkFlowyClientCore:
 
     # @beacon[
     #   id=coherence@client-capture-view-and-dirty,
-    #   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,mci-cache-seams,
+    #   slice_labels=ra-coherence,ra-workflowy-cache,mci-cache-seams,
     #   kind=ast,
     #   comment=S03-B B1.1 welded view+dirty READ capture: ONE publisher-synchronized section returns (current view, frozenset(dirty_ids)) so an operation boundary never pins half-transitioned content/bookkeeping; legacy dirt retires in S16.,
     # ]
@@ -1081,12 +1081,6 @@ class WorkFlowyClientCore:
         return segments
 
     @staticmethod
-    # @beacon[
-    #   id=auto-beacon@WorkFlowyClientCore._extract_whitener_mode-kaw6,
-    #   role=WorkFlowyClientCore._extract_whitener_mode,
-    #   slice_labels=carto-fwd,
-    #   kind=ast,
-    # ]
     def _extract_whitener_mode(value: str | None) -> tuple[str | None, str | None]:
         """Detect and strip a per-value WORKFLOWY_WHITENER_MODE directive.
 
@@ -1254,7 +1248,7 @@ class WorkFlowyClientCore:
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientCore.encode_for_workflowy_api-x7tw,
     #   role=WorkFlowyClientCore.encode_for_workflowy_api,
-    #   slice_labels=carto-fwd,node-ops,
+    #   slice_labels=node-ops,
     #   kind=ast,
     # ]
     def encode_for_workflowy_api(
@@ -1591,7 +1585,7 @@ class WorkFlowyClientCore:
 
     # @beacon[
     #   id=carto-governance@write-send-authority,
-    #   slice_labels=ra-carto-jobs,nexus-core-v1,f9-f12-handlers,core-v1-keep,
+    #   slice_labels=ra-carto-jobs,nexus-core-v1,
     #   kind=ast,
     #   comment=The sole Workflowy mutating HTTP transport authority: account-wide ticket pacing, final breaker recheck, one send, exhaustive WFB/probe/429 outcomes, and raw-response handoff to ordinary mapping.,
     # ]
@@ -1988,7 +1982,7 @@ class WorkFlowyClientCore:
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientCore.update_cached_node_name-c84o,
     #   role=⚡ update_cached_node_name(self, node_id: str, new_name: str),
-    #   slice_labels=f9-f12-handlers,ra-reconcile,ra-workflowy-cache,nexus--tags,
+    #   slice_labels=ra-reconcile,ra-workflowy-cache,nexus--tags,
     #   kind=ast,
     # ]
     async def update_cached_node_name(self, node_id: str, new_name: str) -> bool:
@@ -2044,7 +2038,7 @@ class WorkFlowyClientCore:
 
     # @beacon[
     #   id=carto-rev-mat@update_cached_node_note,
-    #   slice_labels=f9-f12-handlers,ra-reconcile,ra-workflowy-cache,carto-rev-markdown-materialize,core-v1-keep,
+    #   slice_labels=ra-reconcile,ra-workflowy-cache,carto-rev-markdown-materialize,
     #   kind=ast,
     #   comment=Patch a single node's NOTE in the in-memory /nodes-export cache WITHOUT calling the Workflowy API. Sibling of update_cached_node_name. Used by F12+4 so the detached CARTO worker (which warm-starts from the on-disk cache snapshot) sees the freshly-written 'Path:' FILE header without a rate-limited /nodes-export refresh. Returns True iff a node was patched.,
     # ]
@@ -2102,7 +2096,7 @@ class WorkFlowyClientCore:
 
     # @beacon[
     #   id=carto-rev-mat@_nodes_export_snapshot_lock,
-    #   slice_labels=ra-workflowy-cache,nexus--broker,carto-rev-markdown-materialize,core-v1-keep,
+    #   slice_labels=ra-workflowy-cache,nexus--broker,carto-rev-markdown-materialize,
     #   kind=ast,
     #   comment=RETIRED cross-process advisory lock (S02). Formerly guarded the read-latest -> patch -> write-new critical section for on-disk /nodes-export snapshots with a FAIL-OPEN posture; S02 excised both proceed-unlocked branches — acquisition trouble now raises (fail-closed). The transitional patch bridge it once served now serializes through the coherence epoch-publication claim. No production callers remain; kept only so misuse fails loudly.,
     # ]
@@ -2170,7 +2164,7 @@ class WorkFlowyClientCore:
 
     # @beacon[
     #   id=carto-rev-mat@_find_latest_nodes_export_snapshot_path,
-    #   slice_labels=ra-workflowy-cache,carto-rev-markdown-materialize,core-v1-keep,
+    #   slice_labels=ra-workflowy-cache,carto-rev-markdown-materialize,
     #   kind=ast,
     #   comment=Return the path to the newest on-disk /nodes-export snapshot (lexicographically maximal, which equals chronological by the timestamp+pid filename scheme), or None when none exist. Shared discovery used by both warm-start loading and the patch-latest critical section.,
     # ]
@@ -2202,7 +2196,7 @@ class WorkFlowyClientCore:
     # @beacon[
     #   id=carto-rev-mat@patch_nodes_export_snapshot_on_disk,
     #   role=⚡ patch_nodes_export_snapshot_on_disk(self, patches),
-    #   slice_labels=ra-workflowy-cache,nexus--broker,f9-f12-handlers,carto-rev-markdown-materialize,core-v1-keep,mci-epoch-seams,
+    #   slice_labels=ra-workflowy-cache,nexus--broker,carto-rev-markdown-materialize,mci-epoch-seams,
     #   kind=ast,
     #   comment=TRANSITIONAL mini epoch publication for narrow name/note patches (S02 §12). Acquires the same epoch-publication claim as a full refresh (compat_patch kind, never deduped), materializes the active manifest base PLUS journal through the captured head, applies validated patches all-or-none through the S01 effect reducer, and publishes the result as epoch E+1 — clearing NO barrier or external-dirt generations. Fail-closed: any failure returns a structured refresh_required result so the transition terminal-refresh healer repairs lineage. S16 retires it once these updates become ordinary journaled effects.,
     # ]
@@ -2981,7 +2975,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
     # @beacon[
     #   id=core-crud@workflowy_add_tag,
     #   role=⚡ workflowy_add_tag(self, node_id: str, tag, max_retries: int),
-    #   slice_labels=nexus-core-v1,ra-workflowy-cache,f9-f12-handlers,nexus--tags,
+    #   slice_labels=nexus-core-v1,ra-workflowy-cache,nexus--tags,
     #   kind=ast,
     #   comment=Append one or more #tags to the trailing tag region of a node's NAME field. Idempotent (skips tags already present at the trailing end). Operates only on the NAME field; never touches the note or BEACON metadata. Reuses update_node so cache patching + retry/backoff behavior is inherited for free.,
     # ]
@@ -3137,7 +3131,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
     # @beacon[
     #   id=core-crud@workflowy_remove_tag,
     #   role=⚡ workflowy_remove_tag(self, node_id: str, tag, max_retries: int),
-    #   slice_labels=nexus-core-v1,ra-workflowy-cache,f9-f12-handlers,nexus--tags,
+    #   slice_labels=nexus-core-v1,ra-workflowy-cache,nexus--tags,
     #   kind=ast,
     #   comment=Remove one or more #tags from the trailing tag region of a node's NAME field. Idempotent (silently no-op on tags that aren't present). Operates only on the NAME field; never touches the note or BEACON metadata. Reuses update_node so cache patching + retry/backoff behavior is inherited for free.,
     # ]
@@ -3279,7 +3273,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
     # @beacon[
     #   id=core-crud@workflowy_rename_tag,
     #   role=WorkFlowyClientCore.workflowy_rename_tag,
-    #   slice_labels=nexus-core-v1,ra-workflowy-cache,f9-f12-handlers,nexus--tags,
+    #   slice_labels=nexus-core-v1,ra-workflowy-cache,nexus--tags,
     #   kind=ast,
     #   comment=Rename a single #tag (old_tag -> new_tag) in the trailing tag region of a node's NAME field, for THIS node only (not a document-wide rename). Idempotent + sanity-checked: no-op when old absent or old==new; collapses multiple old occurrences to one; when new already present, just removes old (never duplicates new); preserves position of the first old occurrence and byte-for-byte base text. Operates only on the NAME field; never touches the note or BEACON metadata. Reuses update_node so cache patching + retry/backoff are inherited.,
     # ]

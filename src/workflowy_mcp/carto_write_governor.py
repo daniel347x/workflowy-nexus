@@ -373,7 +373,7 @@ class CartoWriteGovernor:
 
     # @beacon[
     #   id=carto-governance@write-ticket,
-    #   slice_labels=ra-carto-jobs,nexus-core-v1,f9-f12-handlers,core-v1-keep,mci-lease-governor,
+    #   slice_labels=ra-carto-jobs,nexus-core-v1,mci-lease-governor,
     #   kind=ast,
     #   comment=Account-wide ticket issuance with breaker/probe decision in one write-slot transaction, bounded no-advance refusal, and cancel-aware sleeping only after mutex release.,
     # ]
@@ -501,7 +501,7 @@ class CartoWriteGovernor:
 
     # @beacon[
     #   id=carto-governance@breaker-transitions,
-    #   slice_labels=ra-carto-jobs,nexus-core-v1,f9-f12-handlers,core-v1-keep,mci-lease-governor,
+    #   slice_labels=ra-carto-jobs,nexus-core-v1,mci-lease-governor,
     #   kind=ast,
     #   comment=Token-safe WFB breaker transitions and exhaustive probe outcomes, including atomic matching-probe 429 close plus governor max-merge under one write-slot hold.,
     # ]

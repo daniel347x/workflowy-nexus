@@ -154,7 +154,7 @@ def _plan_warnings(plan: Mapping[str, Any] | None) -> tuple[str, ...]:
 # @beacon[
 #   id=mcp-api@evaluate-lens,
 #   role=ƒ evaluate_lens(node, ctx),
-#   slice_labels=nexus--mcp-api,nexus--architecture,slices,
+#   slice_labels=nexus--mcp-api,slices,
 #   kind=ast,
 #   comment=Pure recursive LensSpec evaluator. Resolves every atom once against injected snapshots, delegates group/tags/subtree meaning to the canonical Stage-1 primitives, extracts effective leaves, performs union/intersection/ordered-difference algebra over leaf IDs only, and returns a canonicalized recipe plus exact per-atom diagnostics. A group/tags atom that OMITS its own match_scope takes ctx.default_match_scope (the surface threads 'name' for a recipe render, 'name' for sift tag atoms); an explicit per-atom match_scope always wins.,
 # ]
@@ -387,7 +387,7 @@ def evaluate_lens(node: LensNode, ctx: LensEvalContext) -> LensEvaluation:
 # @beacon[
 #   id=mcp-api@build-lens-result-tree,
 #   role=ƒ build_lens_result_tree(effective_leaf_ids, ctx),
-#   slice_labels=nexus--mcp-api,nexus--architecture,slices,
+#   slice_labels=nexus--mcp-api,slices,
 #   kind=ast,
 #   comment=Post-algebra LensSpec materializer. Empty selections become a typed zero-root result; non-empty leaf sets compute one real LCA, reject phantom/disjoint roots, and rebuild the minimal connective tree through the canonical cache selection primitive while re-enforcing completed exclusion.,
 # ]

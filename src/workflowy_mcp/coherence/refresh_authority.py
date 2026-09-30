@@ -247,7 +247,7 @@ def _ensure_manifest(paths: CoherencePaths, *, snapshot_dir: str | os.PathLike[s
 
 # @beacon[
 #   id=coherence@legacy-bootstrap,
-#   slice_labels=nexus--architecture,ra-workflowy-cache,carto-governance,core-v1-keep,mci-epoch-authority,
+#   slice_labels=ra-workflowy-cache,carto-governance,mci-epoch-authority,
 #   kind=ast,
 #   comment=S02 one-time no-manifest bootstrap: newest usable legacy wrapper adopted as a wrapped lineage base (JOURNAL_SEMANTIC profile — never re-dewhitened), first-writer manifest convergence, unreferenced loser candidates left for GC.,
 # ]
@@ -514,7 +514,7 @@ async def _acquire_or_join(
 
 # @beacon[
 #   id=coherence@refresh-authority,
-#   slice_labels=nexus--architecture,ra-workflowy-cache,carto-governance,f9-f12-handlers,core-v1-keep,mci-epoch-authority,
+#   slice_labels=ra-workflowy-cache,carto-governance,mci-epoch-authority,
 #   kind=ast,
 #   comment=S02 full-refresh orchestration: machine-wide claim dedupe/successor serialization, cut-before-settle ordering, private fetch, materialization through one captured contiguous journal head, single-authority epoch publication, exact-generation clearing, real local adoption payload.,
 # ]
@@ -908,7 +908,7 @@ async def _terminalize_failed(
 
 # @beacon[
 #   id=coherence@compat-patch,
-#   slice_labels=nexus--architecture,ra-workflowy-cache,carto-governance,f9-f12-handlers,core-v1-keep,mci-epoch-authority,
+#   slice_labels=ra-workflowy-cache,carto-governance,mci-epoch-authority,
 #   kind=ast,
 #   comment=S02 transitional mini epoch publication: same claim authority as full refresh (never deduped), materialize active base + journal through the captured head, all-or-none narrow name/note patches via the S01 effect reducer, publish E+1 clearing NO barrier/dirt generations, fail closed with refresh_required.,
 # ]

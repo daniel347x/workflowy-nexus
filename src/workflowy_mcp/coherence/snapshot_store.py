@@ -132,7 +132,7 @@ def _fail(message: str, *, path: Any = None) -> None:
 
 # @beacon[
 #   id=coherence@snapshot-store,
-#   slice_labels=nexus--architecture,ra-workflowy-cache,carto-governance,core-v1-keep,mci-epoch-snapshot,
+#   slice_labels=ra-workflowy-cache,carto-governance,mci-epoch-snapshot,
 #   kind=ast,
 #   comment=S02 snapshot envelope authority: durable candidate writes, strict v1 lineage validation (legacy accepted bootstrap-only), manifest-base materialization with journal replay, GC protected-set computation, CARTO job lineage dictionaries.,
 # ]
@@ -366,7 +366,7 @@ def _stat_identity(target: Path) -> tuple[int, int, int, int]:
 
 # @beacon[
 #   id=coherence@snapshot-proof,
-#   slice_labels=nexus--architecture,ra-workflowy-cache,carto-governance,core-v1-keep,mci-epoch-snapshot,
+#   slice_labels=ra-workflowy-cache,carto-governance,mci-epoch-snapshot,
 #   kind=ast,
 #   comment=Stage2-16 candidate TOCTOU proof: full candidate-envelope reparse moved OUT of the coherence mutex (the 0.20 s under-mutex span); the mutex verifies only the immutable file identity (device/inode/size/mtime_ns) before lineage validation on the already-parsed envelope — publication is byte-identical to validation, with fail-closed mismatch/deletion detection and error precedence preserved by deferred re-raise.,
 # ]

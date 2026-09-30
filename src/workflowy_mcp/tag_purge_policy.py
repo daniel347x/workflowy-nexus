@@ -28,7 +28,7 @@ from .f8_slice_policy import (
 # @beacon[
 #   id=mcp-api@normalize-base-tag-family,
 #   role=ƒ normalize_base_tag_family(raw),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--tags,slices,
+#   slice_labels=nexus--mcp-api,nexus--tags,slices,
 #   kind=ast,
 #   comment=Strict pure base-family normalizer shared by merge.persist and purge. Accepts one optional leading #, preserves semantic internal double-hyphen vocabularies, and rejects empty bodies, embedded #, whitespace, empty -- tails, and trailing LIVE operation postfixes.,
 # ]
@@ -133,7 +133,7 @@ def _matching_family_tags(
 # @beacon[
 #   id=mcp-api@scan-tag-family-occurrences,
 #   role=ƒ scan_tag_family_occurrences(cache_by_id, start_ids, family, live_postfixes),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--tags,slices,
+#   slice_labels=nexus--mcp-api,nexus--tags,slices,
 #   kind=ast,
 #   comment=Pure completed-and-suppression-inclusive descendant scan for one strict tag family. Classifies exact matching variants independently as mutable trailing-name tags or report-only inline-name/note occurrences.,
 # ]
@@ -198,7 +198,7 @@ def scan_tag_family_occurrences(
 # @beacon[
 #   id=mcp-api@plan-tag-family-purge,
 #   role=ƒ plan_tag_family_purge(cache_by_id, start_ids, families, live_postfixes),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--tags,slices,
+#   slice_labels=nexus--mcp-api,nexus--tags,slices,
 #   kind=ast,
 #   comment=Pure multi-family purge compiler. De-duplicates overlapping families and batches every exact trailing variant on one node into exactly one Q4 remove operation, while preserving report-only rows and deterministic counts.,
 # ]
@@ -269,7 +269,7 @@ def plan_tag_family_purge(
 # @beacon[
 #   id=mcp-api@find-purge-shared-use,
 #   role=ƒ find_purge_shared_use(families, groups_cfg, excluded_group_ids, live_postfixes),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--tags,nexus--config,slices,
+#   slice_labels=nexus--mcp-api,nexus--tags,nexus--config,slices,
 #   kind=ast,
 #   comment=Pure bidirectional overlap detector for purge consent. Reports every other persisted slice-group prefix that shares any requested family, excluding only explicitly selected group ids.,
 # ]
@@ -324,7 +324,7 @@ def find_purge_shared_use(
 # @beacon[
 #   id=mcp-api@purge-fingerprint,
 #   role=ƒ purge_fingerprint(scope, families, plan, shared_use, live_postfixes),
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--tags,slices,
+#   slice_labels=nexus--mcp-api,nexus--tags,slices,
 #   kind=ast,
 #   comment=Deterministic sha256 consent fingerprint over only semantic purge state: resolved roots, families normalized against the live postfix vocabulary, exact mutable/report-only occurrences, exact planned operations, and canonical persisted shared-use rows.,
 # ]

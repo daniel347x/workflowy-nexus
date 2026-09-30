@@ -460,7 +460,7 @@ def _json_loads_tolerant(text: str) -> Any:
 
 # @beacon[
 #   id=saved-tabs@estate-payload-parser,
-#   slice_labels=nexus--mcp-api,nexus--glimpse-extension,nexus--md-preview,saved-tabs,glimpse-render,
+#   slice_labels=nexus--mcp-api,nexus--md-preview,saved-tabs,glimpse-render,
 #   kind=ast,
 #   comment=Pure estate note extraction: fenced/bare JSON retains the Saved-Tabs grammar; single-line names and handles plus simple-form items use normalize_simple_form, the ONE grammar authority. No I/O or Dock classification; resolution happens before rendering.,
 # ]

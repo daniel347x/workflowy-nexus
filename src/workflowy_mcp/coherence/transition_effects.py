@@ -428,7 +428,7 @@ class TransitionMerge:
 
 # @beacon[
 #   id=coherence@merge-transition-effects,
-#   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,mci-cache-cow,
+#   slice_labels=ra-coherence,ra-workflowy-cache,mci-cache-cow,
 #   kind=ast,
 #   comment=S03 transition sparse-merge authority, including WO-S03-CLOSURE-F5-1 publication-kind evidence: an absent CREATE carries across non-authoritative offers and the first full refresh, then retires dirty on the second successive full-refresh absence; every new local write resets that evidence. Existing field authority and root-scoped DELETE semantics remain unchanged.,
 # ]
@@ -637,7 +637,7 @@ def apply_transition_effects_to_nodes(
 
 # @beacon[
 #   id=coherence@transition-effect-policy,
-#   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,mci-cache-cow,
+#   slice_labels=ra-coherence,ra-workflowy-cache,mci-cache-cow,
 #   kind=ast,
 #   comment=S03 transition-effect authority (Family-5 compound + F-3 + WO-S03-CLOSURE-F5-1 closure): one pure merge + one per-publisher policy consumed by EVERY epoch/lineage publication route, including CF-S03CR-10 recovery. Creation/existence is distinct from sparse post-create writes; absent creates carry across non-authoritative offers and one full-refresh race window, then retire dirty on a second successive full-refresh absence; repeated fields retain intermediate local values; delete authority is ROOT-SCOPED subtree absence over the OFFERED topology — escaped descendants (offered alive outside every tombstoned root) are never removed or pinned, while unknown added descendants beneath a root are removed. Non-clean resolution always leaves legacy-dirty evidence; store mutation remains atomic with the view swap.,
 # ]

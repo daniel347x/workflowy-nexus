@@ -28,7 +28,7 @@ _current_weave_context = {"json_file": None}
 # @beacon[
 #   id=auto-beacon@_log_to_file_helper-epud,
 #   role=_log_to_file_helper,
-#   slice_labels=ra-logging,f9-f12-handlers,ra-reconcile,ra-carto-jobs,
+#   slice_labels=ra-logging,ra-reconcile,ra-carto-jobs,
 #   kind=ast,
 #   comment=Writes per-tag debug log entries (reconcile_debug.log / etch_debug.log / nexus_debug.log). For F12+3, the per-file F12 reconcile_debug.log under cartographer_file_refresh/ is produced here — this is the writer counterpart to the log files Step 1 of the F12+3 timeout investigation reads. Routes to tag-specific dir when _current_weave_context['json_file'] is set, else falls back to global temp/.,
 # ]
@@ -1114,7 +1114,7 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
 
 # @beacon[
 #   id=coherence@fetch-nodes-export-uncached,
-#   slice_labels=ra-workflowy-cache,carto-governance,f9-f12-handlers,core-v1-keep,mci-epoch-seams,
+#   slice_labels=ra-workflowy-cache,carto-governance,mci-epoch-seams,
 #   kind=ast,
 #   comment=S02 H3(a) single fetch path: the ONLY production code that issues/retries/validates an explicit /nodes-export network fetch; returns the RAW wire payload — no cache assignment, no dirty-ID clearing, no legacy snapshot write, no dewhitening (the coherence authority canonicalizes exactly once through FULL_EXPORT_REPLACE).,
 # ]
@@ -1411,9 +1411,9 @@ async def export_nodes_impl(
 
 # @beacon[
 #   id=scry@bulk-export-root-note,
-#   slice_labels=nexus--glimpse-extension,core-v1-keep,
+#   slice_labels=node-ops,
 #   kind=ast,
-#   comment=Existing SCRY file-export authority: preserves the children-only terrain layout and preview identities while carrying the root note as export_root_note and in the companion Markdown. Root content comes from the same exported subtree, never an extra live read; existing advisory and backup handling are unchanged.
+#   comment=Existing SCRY file-export authority: preserves the children-only terrain layout and preview identities while carrying the root note as export_root_note and in the companion Markdown. Root content comes from the same exported subtree, never an extra live read; existing advisory and backup handling are unchanged.,
 # ]
 async def bulk_export_to_file_impl(
     client: WorkFlowyClientCore,

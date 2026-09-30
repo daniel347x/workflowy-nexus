@@ -242,7 +242,7 @@ def test_raw_dump_per_row_echoes_same_render_scope(monkeypatch):
 # ---------------------------------------------------------------------------
 # @beacon[
 #   id=render-spec@test-focus-round-trips-and-wins,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,core-v1-keep,
+#   slice_labels=nexus--md-preview,
 #   kind=ast,
 #   comment=row-as-render-primitive lock: _handle_render_slice_modal derives per-row focus ONLY from render_spec.focus (the blob); there is NO flat data.get('row') read at all, so a contradictory flat row is inert and the blob focus is authoritative; guards the exact migration seam where the clicked row moved from a flat transport field into the opaque render_spec blob (and that the flat fallback was fully REMOVED, not merely deprioritized),
 # ]
@@ -427,7 +427,7 @@ def test_raw_dump_sort_flows_through_spec(monkeypatch):
 # ---------------------------------------------------------------------------
 # @beacon[
 #   id=render-spec@test-since-item-count-blob,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,core-v1-keep,
+#   slice_labels=nexus--md-preview,
 #   kind=ast,
 #   comment=regression lock: _handle_render_slice_modal sources `since` from the render_spec blob (incoming_spec), NOT a flat frame field -- guards the exact E6 near-miss where the wire went blob-only but `since` was still read from a now-absent flat data.get('since'), silently dropping the filter,
 # ]
@@ -459,7 +459,7 @@ def test_since_item_count_flows_through_blob(monkeypatch):
 
 # @beacon[
 #   id=render-spec@test-raw-dump-curated-since-rejected,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,core-v1-keep,
+#   slice_labels=nexus--md-preview,
 #   kind=ast,
 #   comment=regression lock: raw-root render_slice_modal requests must reject since='curated' because the curation cursor requires a slice group's tag vocabulary; guards the modal/spec path from degrading to the misleading 'no curated pivot -> whole subtree' no-op,
 # ]
@@ -506,7 +506,7 @@ def test_raw_dump_modal_since_curated_is_rejected(monkeypatch):
 # ---------------------------------------------------------------------------
 # @beacon[
 #   id=render-spec@test-contradictory-flat-fields-ignored,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,core-v1-keep,
+#   slice_labels=nexus--md-preview,
 #   kind=ast,
 #   comment=E6 verification lock: _handle_render_slice_modal sources EVERY scope/view knob (root_uuid/since/headings_only/descend_policy) from the render_spec blob and IGNORES contradictory flat top-level frame fields -- the robustness guarantee of the opaque-wire spec contract; a reintroduced flat data.get on any of these knobs fails exactly one of these tests,
 # ]

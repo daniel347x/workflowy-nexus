@@ -426,7 +426,7 @@ class _HeldOSLock:
 
 # @beacon[
 #   id=carto-governance@os-lock,
-#   slice_labels=ra-carto-jobs,nexus-core-v1,f9-f12-handlers,core-v1-keep,
+#   slice_labels=ra-carto-jobs,nexus-core-v1,
 #   kind=ast,
 #   comment=Cross-platform OS mutex authority with per-attempt handles, non-blocking errno-aware contention classification, bounded cancellation-aware sync/async polling, and Windows one-byte locking.,
 # ]
@@ -675,7 +675,7 @@ async def async_os_lock(
 
 # @beacon[
 #   id=carto-governance@identity-keys,
-#   slice_labels=ra-carto-jobs,nexus-core-v1,core-v1-keep,
+#   slice_labels=ra-carto-jobs,nexus-core-v1,
 #   kind=ast,
 #   comment=Canonical JSON-array hashing authority for account scopes, region/artifact identities, preparation digests, and the closed semantic CARTO dedupe key.,
 # ]
@@ -836,7 +836,7 @@ def _node_parent_id(node: Mapping[str, Any]) -> str | None:
 
 # @beacon[
 #   id=carto-governance@footprint-overlap,
-#   slice_labels=ra-carto-jobs,nexus-core-v1,f9-f12-handlers,core-v1-keep,
+#   slice_labels=ra-carto-jobs,nexus-core-v1,
 #   kind=ast,
 #   comment=Fail-closed cache ancestor-chain footprint builder plus symmetric machine-wide disk and same-account Workflowy-graph overlap predicate, including explicit cross-drive non-overlap.,
 # ]
@@ -1080,7 +1080,7 @@ def validate_q3_lease(value: Mapping[str, Any]) -> dict[str, Any]:
 
 # @beacon[
 #   id=carto-governance@durable-writer,
-#   slice_labels=ra-carto-jobs,nexus-core-v1,carto-governance,core-v1-keep,mci-epoch-paths,
+#   slice_labels=ra-carto-jobs,nexus-core-v1,carto-governance,mci-epoch-paths,
 #   kind=ast,
 #   comment=THE one durable JSON writer: same-dir temp + flush + fsync + atomic replace with bounded Windows PermissionError retry, own-temp cleanup, never in-place. W2-extended in place with injectable DurableFileOps seams (the coherence fault harness's named fault points) and an opt-in best-effort parent-directory durability sync; all defaults preserve the historical two-argument contract byte-for-byte.,
 # ]
@@ -1607,7 +1607,7 @@ class StoredOwnerIdentity:
 
 # @beacon[
 #   id=carto-governance@pid-liveness,
-#   slice_labels=ra-carto-jobs,nexus-core-v1,core-v1-keep,
+#   slice_labels=ra-carto-jobs,nexus-core-v1,
 #   kind=ast,
 #   comment=THE one clock-independent owner-liveness classifier (U01): exact integer start-ticks and boot-id comparison, no epsilon (the retired 1 ms epoch-epsilon classifier is gone); the stored epoch create_time is never consulted; unknown (legacy artifact, unreadable identity, unprobeable current) is treated as live by every caller.,
 # ]
@@ -1804,7 +1804,7 @@ def _job_by_id(
 
 # @beacon[
 #   id=carto-governance@finalize-claim,
-#   slice_labels=ra-carto-jobs,nexus-core-v1,f9-f12-handlers,core-v1-keep,
+#   slice_labels=ra-carto-jobs,nexus-core-v1,
 #   kind=ast,
 #   comment=The one token-safe claim exit door: locked and acquiring variants verify claim_id, max-merge a cooldown tombstone, and only then delete the claim; tombstone failure preserves ownership fail-closed.,
 # ]
@@ -2025,7 +2025,7 @@ def _legacy_job_age(job: Mapping[str, Any], now_epoch: float) -> float | None:
 
 # @beacon[
 #   id=carto-governance@shared-sweep,
-#   slice_labels=ra-carto-jobs,nexus-core-v1,f9-f12-handlers,core-v1-keep,mci-lease-carto,
+#   slice_labels=ra-carto-jobs,nexus-core-v1,mci-lease-carto,
 #   kind=ast,
 #   comment=Single locked sweep implementation for all future admission/watcher/startup triggers: claims, Q3 leases, tombstones, spawn grace, terminal preservation, claimless fallback, and deny-by-default malformed-artifact preservation.,
 # ]
@@ -2234,7 +2234,7 @@ def _read_job_payload(path: str | os.PathLike[str]) -> dict[str, Any]:
 
 # @beacon[
 #   id=carto-governance@scanner-liveness-authority,
-#   slice_labels=carto-governance,ra-carto-jobs,ra-workflowy-cache,f9-f12-handlers,core-v1-keep,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-workflowy-cache,
 #   kind=ast,
 #   comment=Read-oriented CARTO job view classifier: claim owner PID identity outranks the job mirror, claimless legacy fallback is degraded conservatively, spawn grace is honored, and sentinel plus live claim overlays cancelling without persisting.,
 # ]
@@ -2438,7 +2438,7 @@ def _exact_job_file_in_cmdline(cmdline: Sequence[Any], job_file: Path) -> bool:
 
 # @beacon[
 #   id=carto-governance@cancellation-controller,
-#   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-workflowy-cache,f9-f12-handlers,core-v1-keep,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-workflowy-cache,
 #   kind=ast,
 #   comment=Shared sentinel-first CARTO cancellation controller for MCP and WebSocket fronts: cancelling persistence, cooperative claim/PID poll, mandatory post-poll ownership reread, launcher kill refusal, exact detached PID argv verification, terminate-to-kill escalation, and shared-sweep forced-death reap.,
 # ]
@@ -2627,7 +2627,7 @@ async def cancel_carto_job(
 
 # @beacon[
 #   id=carto-governance@auxiliary-artifact-cleanup,
-#   slice_labels=carto-governance,ra-carto-jobs,ra-workflowy-cache,core-v1-keep,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-workflowy-cache,
 #   kind=ast,
 #   comment=Claim-aware sentinel and heartbeat cleanup authority: terminal no-claim cleanup, true-orphan grace cleanup, and deny-by-default preservation when any claim artifact is unclassifiable.,
 # ]
@@ -2699,7 +2699,7 @@ def cleanup_carto_auxiliary_artifacts(
 
 # @beacon[
 #   id=carto-governance@q3-leases,
-#   slice_labels=ra-carto-jobs,nexus-core-v1,f9-f12-handlers,core-v1-keep,
+#   slice_labels=ra-carto-jobs,nexus-core-v1,
 #   kind=ast,
 #   comment=All-or-nothing multi-target Q3 lease acquisition/release substrate: shared sweep, symmetric claim/lease overlap checks, atomic writes, and same-transaction partial-create rollback before any caller mutation.,
 # ]
@@ -2845,7 +2845,7 @@ def acquire_q3_leases_locked(
 
 # @beacon[
 #   id=carto-governance@q3-async-acquire,
-#   slice_labels=carto-governance,ra-carto-jobs,nexus-core-v1,f9-f12-handlers,core-v1-keep,mci-lease-carto,
+#   slice_labels=carto-governance,ra-carto-jobs,nexus-core-v1,mci-lease-carto,
 #   kind=ast,
 #   comment=Async Q3 admission boundary: acquires admission.mutex with cancel-aware asyncio polling, then runs only the small synchronous locked lease transaction.,
 # ]
@@ -3168,7 +3168,7 @@ def _queue_claim_finalize_obligation(
 
 # @beacon[
 #   id=carto-governance@q3-release-recovery,
-#   slice_labels=carto-governance,ra-carto-jobs,nexus-core-v1,f9-f12-handlers,core-v1-keep,
+#   slice_labels=carto-governance,ra-carto-jobs,nexus-core-v1,
 #   kind=ast,
 #   comment=Live-owner Q3 release authority with async lock acquisition, bounded immediate retry, loud residual-artifact failure, exact-token outcomes, and one persistent process-local cleanup supervisor per obligation.,
 # ]
@@ -3278,7 +3278,7 @@ async def release_q3_leases_async(
 
 # @beacon[
 #   id=carto-governance@claim-finalize-recovery,
-#   slice_labels=carto-governance,ra-carto-jobs,nexus-core-v1,f9-f12-handlers,core-v1-keep,mci-lease-carto,
+#   slice_labels=carto-governance,ra-carto-jobs,nexus-core-v1,mci-lease-carto,
 #   kind=ast,
 #   comment=Live-owner CARTO claim finalization authority with explicit released/already-absent/token-mismatch/blocked outcomes, async lock acquisition, tombstone-before-delete, bounded immediate retry, and persistent fail-closed cleanup supervision.,
 # ]
@@ -3612,7 +3612,7 @@ def _raise_for_sweep_blockers(sweep: SweepResult) -> None:
 
 # @beacon[
 #   id=carto-governance@admission-authority,
-#   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-workflowy-cache,f9-f12-handlers,core-v1-keep,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-workflowy-cache,
 #   kind=ast,
 #   comment=Phase-C admission authority: negative-only exact-intent gate plus the one mutex-serialized sweep/dedupe/overlap/cooldown/co-claim/claim-and-job transaction.,
 # ]
@@ -4537,7 +4537,7 @@ def _isolated_task_factory(coro: Any) -> Any:
 
 # @beacon[
 #   id=carto-governance@refresh-launch-authority,
-#   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-workflowy-cache,f9-f12-handlers,core-v1-keep,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-workflowy-cache,
 #   kind=ast,
 #   comment=Only CARTO_REFRESH detached-worker launch authority: exact negative gate, PRE/B0/INHERIT freshness, admission, prepared background task, structured launcher rollback with exact blocked-cleanup supervision, public governance_cleanup_required classification with blocking artifacts, universal finalize, and launcher-to-worker handoff; the prepared task terminalizes a coherence hard-stop refusal as typed coherence_barrier_active diagnostics + exact-token finalize with zero preparation side effects and no worker spawn (S04 Remediation Chain 2).,
 # ]
@@ -4905,7 +4905,7 @@ async def launch_carto_refresh_job(
 
 # @beacon[
 #   id=carto-governance@worker-claim-adoption,
-#   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,f9-f12-handlers,core-v1-keep,mci-lease-carto,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,mci-lease-carto,
 #   kind=ast,
 #   comment=Detached-worker first-action claim adoption by job-id suffix plus claim-id verification, serialized against sweep/reap before client construction or cache bootstrap.,
 # ]

@@ -105,7 +105,7 @@ def _unique_id_list(value: Any, what: str) -> list[str]:
 
 # @beacon[
 #   id=coherence@semantic-effects,
-#   slice_labels=nexus--architecture,carto-governance,core-v1-keep,mci-journal-effects,
+#   slice_labels=carto-governance,mci-journal-effects,
 #   kind=ast,
 #   comment=S01 closed semantic-effect union with per-effect field authority (Axiom 7), strict envelope validation, and pure all-or-none reducers in publication_strict / replay_authoritative modes.,
 # ]

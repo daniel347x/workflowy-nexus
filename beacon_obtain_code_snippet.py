@@ -457,7 +457,7 @@ def _resolve_ast_node_heuristic_shared(
 # @beacon[
 #   id=carto-js-ts@_python_resolve_ast_node_heuristic,
 #   role=🔱 carto-js-ts,
-#   slice_labels=carto-js-ts,carto-js-ts-snippets,ra-snippet-range-ast-py,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+#   slice_labels=carto-js-ts,carto-js-ts-snippets,ra-snippet-range-ast-py,ra-reconcile,carto-fwd-source,
 #   kind=span,
 # ]
 # Phase 3 JS/TS: Python AST heuristic template.
@@ -496,7 +496,7 @@ def _python_resolve_ast_node_heuristic(
     # @beacon[
     #   id=carto-js-ts@_python_resolve_ast_node_heuristic-TEST,
     #   role=🔱 carto-js-ts-TEST,
-    #   slice_labels=carto-js-ts,carto-js-ts-snippets,ra-snippet-range-ast-py,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+    #   slice_labels=carto-js-ts,carto-js-ts-snippets,ra-snippet-range-ast-py,ra-reconcile,carto-fwd-source,
     #   kind=span,
     # ]
     # Span anchor preserved across the consolidation refactor. Used by the
@@ -519,7 +519,7 @@ def _python_resolve_ast_node_heuristic(
 # @beacon[
 #   id=carto-js-ts@_js_ts_resolve_ast_node_heuristic,
 #   role=🔱 carto-js-ts,
-#   slice_labels=carto-js-ts,carto-js-ts-snippets,ra-snippet-range-ast-js-ts,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+#   slice_labels=carto-js-ts,carto-js-ts-snippets,ra-snippet-range-ast-js-ts,ra-reconcile,carto-fwd-source,
 #   kind=span,
 # ]
 # Phase 3 JS/TS: JS/TS AST heuristic helper.
@@ -2514,7 +2514,7 @@ def _sh_snippet_for_beacon(
 # @beacon[
 #   id=carto-js-ts@get_snippet_for_ast_qualname,
 #   role=🔱 carto-js-ts,
-#   slice_labels=carto-js-ts,carto-js-ts-snippets,ra-snippet-range-ast-py,f9-f12-handlers,ra-read-text-snippet,carto-fwd-source,
+#   slice_labels=carto-js-ts,carto-js-ts-snippets,ra-snippet-range-ast-py,ra-read-text-snippet,carto-fwd-source,
 #   kind=span,
 # ]
 # Phase 3 JS/TS: AST-qualname snippet template.
@@ -2616,7 +2616,7 @@ def get_snippet_for_ast_qualname(
 # @beacon[
 #   id=carto-js-ts@get_snippet_for_ast_qualname_js_ts,
 #   role=🔱 carto-js-ts,
-#   slice_labels=carto-js-ts,carto-js-ts-snippets,ra-snippet-range-ast-js-ts,f9-f12-handlers,ra-read-text-snippet,carto-fwd-source,
+#   slice_labels=carto-js-ts,carto-js-ts-snippets,ra-snippet-range-ast-js-ts,ra-read-text-snippet,carto-fwd-source,
 #   kind=span,
 # ]
 # JS/TS AST-qualname snippet helper.
@@ -2992,7 +2992,7 @@ def _vue_snippet_for_beacon(
 # @beacon[
 #   id=carto-js-ts@get_snippet_data,
 #   role=🔱 carto-js-ts,
-#   slice_labels=carto-js-ts,carto-js-ts-snippets,nexus-md-header-path,ra-snippet-range,f9-f12-handlers,ra-read-text-snippet,carto-fwd-source,
+#   slice_labels=carto-js-ts,carto-js-ts-snippets,nexus-md-header-path,ra-snippet-range,ra-read-text-snippet,carto-fwd-source,
 #   kind=span,
 # ]
 # Phase 3 JS/TS: central dispatch point for snippet resolution.
@@ -3174,7 +3174,7 @@ if __name__ == "__main__":  # pragma: no cover
 # @beacon[
 #   id=auto-beacon@get_snippet_for_md_path-8iyg,
 #   role=ƒ _md_beacon_has_brief_label(file_path: str, heading_line: int),
-#   slice_labels=nexus-md-header-path,ra-snippet-range-ast-md,f9-f12-handlers,ra-read-text-snippet,carto-fwd-markdown,
+#   slice_labels=nexus-md-header-path,ra-snippet-range-ast-md,ra-read-text-snippet,carto-fwd-markdown,
 #   kind=ast,
 # ]
 def _md_beacon_has_brief_label(file_path: str, heading_line: int) -> bool:

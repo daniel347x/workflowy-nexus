@@ -62,7 +62,7 @@ __all__ = [
 
 # @beacon[
 #   id=merge@collect-effective-slice-leaf-ids,
-#   slice_labels=nexus--architecture,nexus--tags,f8-expand,slices,
+#   slice_labels=nexus--tags,slices,
 #   kind=ast,
 #   comment=A1: THE effective-leaf extractor for a projected slice final tree. A final-tree leaf L is EFFECTIVE iff DIRECTLY LIVE (is_slice_member with the SAME operands Phase 1 used) OR EXPANSION-ADMITTED (L's root-to-leaf branch passes through a surviving plan['expand'] target). The root-as-lone-leaf case fails BOTH tests -> correctly empty (a no-hit group contributes nothing, NOT {root}). Fixes the false-member bug where collect_leaf_branches alone reports the connective root as a 'leaf' when the funnel unconditionally keeps it. Pure; reuses collect_leaf_branches + is_slice_member verbatim -- no new membership engine.,
 # ]
@@ -131,7 +131,7 @@ def collect_effective_slice_leaf_ids(
 
 # @beacon[
 #   id=merge@compute-merge-full-cover,
-#   slice_labels=nexus--architecture,nexus--tags,f8-expand,slices,
+#   slice_labels=nexus--tags,slices,
 #   kind=ast,
 #   comment=A2: bottom-up coverage set -- the workhorse compute_merge_tag_plan calls. Returns the set of node ids B where EVERY visible TERMINAL leaf under B is in merged_leaf_ids (recursive). 'Visible' = NOT suppression-invisible (name_has_global_never_tag on the CHILD, root-exempt) and, when skip_completed=True, NOT completed (CHILD-only test, root-exempt) -- mirroring the Phase-3 HYDSUP hydration seals so a later render of the expand tag reproduces exactly the covered set. O(N) per start subtree; the children-by-parent index mirrors collect_subtree_ids' construction.,
 # ]
@@ -209,7 +209,7 @@ def compute_merge_full_cover(
 
 # @beacon[
 #   id=merge@compute-merge-tag-plan,
-#   slice_labels=nexus--architecture,nexus--tags,f8-expand,slices,
+#   slice_labels=nexus--tags,slices,
 #   kind=ast,
 #   comment=A7: the MERGE TAG PLANNER (Phases C+D+E of the goal spec). Given the merged leaf set + the LCA root (or top-level start_ids for vault-root), walks the cache top-down and locates the HIGHEST-LEVEL fully-covered branches (expand_nodes -- tagged once with tag+--expand) and the remaining uncovered merged leaves (plain_nodes -- tagged with just the tag). 'Highest-level' falls out by construction: full_cover is tested BEFORE descending; an expand node ends the walk beneath it. The PLANNER COMPLETENESS ASSERTION (A7) verifies every merged leaf ends up in (union of expand-covered sets) OR plain_nodes; on assertion failure the result carries spine_blockers naming any completed/global-never node(s) strictly between a start root and a blocked leaf (A6 diagnostics). Pure; no I/O.,
 # ]
@@ -400,7 +400,7 @@ def compute_merge_tag_plan(
 
 # @beacon[
 #   id=merge@find-tag-family-collisions,
-#   slice_labels=nexus--architecture,nexus--tags,f8-expand,slices,
+#   slice_labels=nexus--tags,slices,
 #   kind=ast,
 #   comment=A3/A4: the Ruling-3 SAFETY CHECKER with the A3.2 CONGRUENT-RESIDUE rule folded INSIDE the walk. Walks every descendant of each start_id IGNORING global suppression (suppression must not hide a collision) and skipping completed nodes CHILD-ONLY (Ruling A + A5: completed DESCENDANTS are invisible; an explicit start ROOT stays completion-exempt). For every node the name is split FIRST via the canonical _resolve_split_name_and_tags and the THREE regions are scanned INDEPENDENTLY (trailing NAME tags / non-trailing base NAME text / NOTE body) -- extract_node_tags dedupes name+note, which would let a congruent trailing copy hide a duplicate note/inline occurrence of the same tag (post-audit fix). A match is TOLERATED as congruent resume residue ONLY when the node is in planned_node_forms AND the matched tag equals the exact required form (target_tag | expand_form) AND sits in the trailing NAME region. Every base-NAME or NOTE occurrence, a wrong form, an unplanned node, or an unrelated family variant is NONCONGRUENT. Counting happens DURING the full walk (never from a capped report): returns {count (true noncongruent total), collisions (first max_rows rows, document order, each with a source field), truncated, congruent_count}. Pure; no I/O.,
 # ]
@@ -558,7 +558,7 @@ def find_tag_family_collisions(
 
 # @beacon[
 #   id=merge@build-merge-overlay-cache,
-#   slice_labels=nexus--architecture,nexus--tags,f8-expand,slices,
+#   slice_labels=nexus--tags,slices,
 #   kind=ast,
 #   comment=A7: build an in-memory OVERLAY cache for the pre-mutation dry-run. Shallow dict-copy of the affected node entries with the planned tags appended to their NAMEs (rendered exactly as workflowy_add_tag would append them). The overlay is a full cache_by_id dict so build_stage1_base_tree can project against it identically. Pure; no I/O.,
 # ]
@@ -609,7 +609,7 @@ def build_merge_overlay_cache(
 
 # @beacon[
 #   id=merge@simulate-merge-projection,
-#   slice_labels=nexus--architecture,nexus--tags,f8-expand,slices,
+#   slice_labels=nexus--tags,slices,
 #   kind=ast,
 #   comment=A7: run a PRE-MUTATION DRY-RUN projection of the generated family through build_stage1_base_tree over the overlay cache. Returns the projected NODE SET (spine + leaves). The caller compares this against the expected set (spine ∪ merged leaves) -- mismatch catches spine-blocked merges (A6), compiler bugs, and postfix-generation mistakes BEFORE a single tag is written. For the vault-root case (lca=None), simulates once per top-level start root and unions the node sets. Pure; no I/O.,
 # ]
@@ -675,7 +675,7 @@ def simulate_merge_projection(
 
 # @beacon[
 #   id=merge@verify-merge-projection,
-#   slice_labels=nexus--architecture,nexus--tags,f8-expand,slices,
+#   slice_labels=nexus--tags,slices,
 #   kind=ast,
 #   comment=A3.4: POST-MUTATION VERIFICATION. After a fully-successful mutation, re-project the generated family from the (patched) cache via build_stage1_base_tree and compare the node set against expected (spine ∪ merged leaves). Returns {matched: bool, missing: [...], unexpected: [...]} so the orchestrator can gate persistence and emit the verification block (A12). Shares the comparison core with the dry-run (simulate_merge_projection). Pure; no I/O.,
 # ]

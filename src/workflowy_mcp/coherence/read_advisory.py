@@ -131,7 +131,7 @@ def apply_coherence_advisory_to_text(
 
 # @beacon[
 #   id=coherence@read-advisory,
-#   slice_labels=nexus--architecture,ra-coherence,ra-workflowy-cache,core-v1-keep,mci-barrier-advisory,
+#   slice_labels=ra-coherence,ra-workflowy-cache,mci-barrier-advisory,
 #   kind=ast,
 #   comment=S04 ONE hard-barrier read-advisory authority (H1(b)): the exact frozen warning literal at one definition site; idempotent per-shape application (raw string, preview_markdown/preview_text render dicts, generic structured dicts); errors never double-wrapped; pure live/API or disk reads and clean runs byte-identical; consumes only the operation's CAPTURED CoherenceBoundaryStatus (H4); the advisory is a CACHE-PROVENANCE claim — callers declare cache-free browser-captured content explicitly via cache_sourced=False (frozen DOM captures, genuinely DOM-frozen Scoped Lightning) while cache-derived renders stay advised, one literal + one shaping authority with provenance carried explicitly (Remediation Chain 4).,
 # ]

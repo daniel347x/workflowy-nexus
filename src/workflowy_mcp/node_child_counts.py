@@ -12,7 +12,7 @@ from typing import Any
 
 # @beacon[
 #   id=node-children@count-index,
-#   slice_labels=nexus--mcp-api,nexus--md-preview,nexus--architecture,glimpse-render,
+#   slice_labels=nexus--mcp-api,nexus--md-preview,glimpse-render,
 #   kind=ast,
 #   comment=ONE pure direct-child count index over the caller's full pinned cache map. Includes completed/suppressed/out-of-slice children; known leaf is zero, absent node is unknown. Shared by headings-only presentation, Dock peek and complete/uncomplete acknowledgements. Never counts the filtered render forest or mutates cache data.,
 # ]

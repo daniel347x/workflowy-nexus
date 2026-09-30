@@ -95,7 +95,7 @@ def _reject_unknown_keys(
 # @beacon[
 #   id=mcp-api@parse-lens-spec,
 #   role=ƒ parse_lens_spec(raw),
-#   slice_labels=nexus--mcp-api,nexus--architecture,slices,
+#   slice_labels=nexus--mcp-api,slices,
 #   kind=ast,
 #   comment=The one pure closed-key LensSpec parser. Accepts either Dock-stop spelling at subtree ingress, storing the historical stop_at_child_docks engine token; no default change. Frozen nodes, depth/atom budgets and exact-path failures remain unchanged.,
 # ]

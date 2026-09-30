@@ -36,28 +36,28 @@ try {
 // @beacon[
 //   id=auto-beacon@WS_URL-ww96,
 //   role=WS_URL,
-//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   slice_labels=nexus--broker,
 //   kind=ast,
 // ]
 const WS_URL = 'ws://localhost:8765';
 // @beacon[
 //   id=auto-beacon@RECONNECT_DELAY_MS-vj5w,
 //   role=RECONNECT_DELAY_MS,
-//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   slice_labels=nexus--broker,
 //   kind=ast,
 // ]
 const RECONNECT_DELAY_MS = 3000;
 // @beacon[
 //   id=auto-beacon@HOTKEY_STORAGE_KEY-fv39,
 //   role=const HOTKEY_STORAGE_KEY,
-//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,f12-popup,
+//   slice_labels=nexus--broker,f12-popup,
 //   kind=ast,
 // ]
 const HOTKEY_STORAGE_KEY = 'hotkey_config';
 // @beacon[
 //   id=auto-beacon@SETTINGS_STORAGE_KEY-s4qp,
 //   role=SETTINGS_STORAGE_KEY,
-//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   slice_labels=nexus--broker,
 //   kind=ast,
 // ]
 const SETTINGS_STORAGE_KEY = 'extension_settings';
@@ -78,7 +78,7 @@ const SETTINGS_STORAGE_KEY = 'extension_settings';
 // @beacon[
 //   id=auto-beacon@EXPAND_GROUPS_LOCAL_KEY,
 //   role=EXPAND_GROUPS_LOCAL_KEY,
-//   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+//   slice_labels=nexus--config,
 //   kind=ast,
 //   comment=chrome.storage.LOCAL key for F8 slice-group defs (expand_groups+active_group); moved out of the 8192-byte-capped sync SETTINGS blob so long tag lists no longer silently fail to persist,
 // ]
@@ -96,14 +96,14 @@ const ANCHOR_VIEWS_LOCAL_KEY = 'anchor_views_local';
 // @beacon[
 //   id=auto-beacon@BROKER_PROTOCOL_NAME-3zth,
 //   role=BROKER_PROTOCOL_NAME,
-//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   slice_labels=nexus--broker,
 //   kind=ast,
 // ]
 const BROKER_PROTOCOL_NAME = 'workflowy-glimpse-broker';
 // @beacon[
 //   id=auto-beacon@BROKER_PROTOCOL_VERSION-eb94,
 //   role=BROKER_PROTOCOL_VERSION,
-//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   slice_labels=nexus--broker,
 //   kind=ast,
 // ]
 const BROKER_PROTOCOL_VERSION = 1;
@@ -124,7 +124,7 @@ const BROKER_PROTOCOL_VERSION = 1;
 // @beacon[
 //   id=auto-beacon@BROKER_TOKEN_STORAGE_KEY-1ejb,
 //   role=BROKER_TOKEN_STORAGE_KEY,
-//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   slice_labels=nexus--broker,
 //   kind=ast,
 // ]
 const BROKER_TOKEN_STORAGE_KEY = 'broker_token';
@@ -134,7 +134,7 @@ const BROKER_TOKEN_STORAGE_KEY = 'broker_token';
 // @beacon[
 //   id=auto-beacon@BROKER_CONNECTION_ID_KEY-76xb,
 //   role=BROKER_CONNECTION_ID_KEY,
-//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   slice_labels=nexus--broker,
 //   kind=ast,
 // ]
 const BROKER_CONNECTION_ID_KEY = 'broker_connection_id';
@@ -165,14 +165,14 @@ const BROKER_CONNECTION_ID_KEY = 'broker_connection_id';
 // @beacon[
 //   id=auto-beacon@KEEPALIVE_ALARM_NAME-u7ln,
 //   role=KEEPALIVE_ALARM_NAME,
-//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   slice_labels=nexus--broker,
 //   kind=ast,
 // ]
 const KEEPALIVE_ALARM_NAME = 'glimpse-keepalive';
 // @beacon[
 //   id=auto-beacon@KEEPALIVE_PERIOD_MINUTES-9148,
 //   role=KEEPALIVE_PERIOD_MINUTES,
-//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   slice_labels=nexus--broker,
 //   kind=ast,
 // ]
 const KEEPALIVE_PERIOD_MINUTES = 0.5; // 30 seconds (MV3 minimum)
@@ -180,7 +180,7 @@ const KEEPALIVE_PERIOD_MINUTES = 0.5; // 30 seconds (MV3 minimum)
 // @beacon[
 //   id=auto-beacon@ensureKeepaliveAlarm-w7qv,
 //   role=ensureKeepaliveAlarm,
-//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   slice_labels=nexus--broker,
 //   kind=ast,
 // ]
 function ensureKeepaliveAlarm() {
@@ -239,7 +239,7 @@ let rosterSettlingUntil = 0; // epoch ms; roster is authoritative once now >= th
 // @beacon[
 //   id=broker-ext@current-endpoint-roster,
 //   role=currentEndpointRoster(): snapshot the SW's live endpoint->tab map for the broker,
-//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   slice_labels=nexus--broker,
 //   kind=ast,
 // ]
 function currentEndpointRoster() {
@@ -256,7 +256,7 @@ function currentEndpointRoster() {
 // @beacon[
 //   id=broker-ext@roster-is-authoritative,
 //   role=rosterIsAuthoritative(): true once the post-(re)connect settling window has elapsed,
-//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   slice_labels=nexus--broker,
 //   kind=ast,
 // ]
 function rosterIsAuthoritative() {
@@ -269,7 +269,7 @@ function rosterIsAuthoritative() {
 // @beacon[
 //   id=broker-ext@get-connection-id,
 //   role=getBrokerConnectionId(): resolve/create the per-profile broker connection_id,
-//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   slice_labels=nexus--broker,
 //   kind=ast,
 // ]
 async function getBrokerConnectionId() {
@@ -300,7 +300,7 @@ async function getBrokerConnectionId() {
 // @beacon[
 //   id=broker-ext@get-token,
 //   role=getBrokerToken(): read broker shared-secret token from chrome.storage (local-first),
-//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   slice_labels=nexus--broker,
 //   kind=ast,
 // ]
 async function getBrokerToken() {
@@ -348,7 +348,7 @@ function logWslive(msg, ...rest) {
 // @beacon[
 //   id=auto-beacon@broadcastToTabs-59kx,
 //   role=broadcastToTabs,
-//   slice_labels=nexus--glimpse-extension,nexus--broker,
+//   slice_labels=nexus--broker,
 //   kind=ast,
 // ]
 async function broadcastToTabs(payload) {
@@ -383,7 +383,7 @@ async function broadcastToTabs(payload) {
 // @beacon[
 //   id=auto-beacon@clearReconnectTimer-04hv,
 //   role=clearReconnectTimer,
-//   slice_labels=nexus--glimpse-extension,nexus--broker,
+//   slice_labels=nexus--broker,
 //   kind=ast,
 // ]
 function clearReconnectTimer() {
@@ -396,7 +396,7 @@ function clearReconnectTimer() {
 // @beacon[
 //   id=auto-beacon@scheduleReconnect-ojt9,
 //   role=scheduleReconnect,
-//   slice_labels=nexus--glimpse-extension,nexus--broker,
+//   slice_labels=nexus--broker,
 //   kind=ast,
 // ]
 function scheduleReconnect() {
@@ -410,7 +410,7 @@ function scheduleReconnect() {
 // @beacon[
 //   id=auto-beacon@connectWebSocket-zwgn,
 //   role=connectWebSocket,
-//   slice_labels=nexus--glimpse-extension,nexus--broker,
+//   slice_labels=nexus--broker,
 //   kind=ast,
 // ]
 function connectWebSocket() {
@@ -580,7 +580,7 @@ function connectWebSocket() {
 // @beacon[
 //   id=broker-ext@send-to-tab,
 //   role=sendToTab(): deliver an endpoint-targeted frame to one Workflowy tab,
-//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   slice_labels=nexus--broker,
 //   kind=ast,
 // ]
 async function sendToTab(tabId, payload) {
@@ -606,7 +606,7 @@ async function sendToTab(tabId, payload) {
 // @beacon[
 //   id=broker-ext@emit-unknown-endpoint,
 //   role=emitUnknownEndpointToBroker(): reply unknown_endpoint on a targeted-frame drop (WSLIVE AMENDMENT A),
-//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   slice_labels=nexus--broker,
 //   kind=ast,
 // ]
 function emitUnknownEndpointToBroker(msg, errorText) {
@@ -675,7 +675,7 @@ const pendingSavedTabsCollections = new Map(); // request_id -> { state, finish 
 // @beacon[
 //   id=saved-tabs@collect-orchestrator,
 //   role=collectSavedTabsSpecs(sendResponse): survey every Workflowy tab for its stored modal render spec,
-//   slice_labels=nexus--glimpse-extension,nexus--broker,saved-tabs,
+//   slice_labels=nexus--broker,saved-tabs,
 //   kind=ast,
 //   comment=Saved-Tabs EXPORT orchestrator (SW half): chrome.tabs.query the workflowy.com tabs (url/title LIVE from chrome.tabs — the broker roster's urls are register-time and go stale), send each tab a saved_tabs_spec_request over the existing sw-to-page relay, collect the page-world saved_tabs_spec_response replies (endpoint_id/alias/stored render_spec blob VERBATIM) into rows keyed per tab, and answer the originating widget when every tab responded or the collection window elapsed; read-only survey — never purges broker routing state, never touches the server wire,
 // ]
@@ -1120,7 +1120,7 @@ function handleSavedTabsDriveRequest(message, sender, sendResponse) {
 // @beacon[
 //   id=saved-tabs@drive-orchestrator,
 //   role=runSavedTabsDrive(drive): the sequential per-entry create → await-ready → deliver → settle state machine,
-//   slice_labels=nexus--glimpse-extension,nexus--broker,saved-tabs,
+//   slice_labels=nexus--broker,saved-tabs,
 //   kind=ast,
 //   comment=Saved-Tabs Tier-2 DRIVE orchestrator (SW half, spec [ap:7S217K] §6/§8; U01 per contract [ap:08ZEAO]): strictly sequential (A5/G6) — per entry: STEP 0 the configurable inter-tab delay (saved_tabs_drive_delay_seconds re-read per gap via loadExtensionSettings — a mid-drive change takes effect at the next tab; interruptible; never before this drive's first create), the cancel check (a stopped drive reports this and every remaining entry skipped-cancelled, then the summary), STEP 3 create at PLAIN https://workflowy.com/ (SAVED_TABS_DRIVE_TAB_URL — the entry's saved page url is IGNORED since U02 [ap:DLGU66]; no url admission, no entry ever fails over its url) — REUSING the previous drive's window when it still exists (savedTabsDriveLastWindowId via chrome.windows.get; otherwise ONE new window: first entry chrome.windows.create unfocused, later entries chrome.tabs.create in that window, active:false — G1/D5 rev-2 as amended; a failed create unbinds and the next entry re-resolves), STEP 4 await THAT tab's endpoint_register observation via pendingTabReadiness RACED against the drive's cancel signal (the ONE hook in the frame-inspection branch — never a timer/poll, G2/D2; the caps are liveness hygiene; a stop tears the waiter down and reports the entry failed with a cancelled reason — its tab stays open), deliver alias+spec in ONE saved_tabs_drive_apply frame via sendToTab (spec by object identity — A1/G4), STEP 6 await the correlated saved_tabs_drive_apply_response raced against the cancel signal the same way; a failing entry never aborts the rest (D7 — every failure named with phase+reason); progress frames per transition to the ORIGIN tab (D4; origin death now STOPS the drive at once via stopSavedTabsDrive — cancellation semantics, D8 amended); a delaying progress frame announces each inter-tab gap; terminal summary (G7/G8), then singleton + eviction marker cleared; entered via the saved_tabs_drive_request branch (handleSavedTabsDriveRequest — acceptance ack; a concurrent request SUPERSEDES the running drive instead of being refused); extension-INTERNAL kinds only — never the broker wire (A2),
 // ]
@@ -1502,7 +1502,7 @@ async function checkSavedTabsDriveEvictionMarker() {
 // ---------------------------------------------------------------------------
 // @beacon[
 //   id=glimpse-ext@outbound-queue,
-//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   slice_labels=nexus--broker,
 //   kind=ast,
 //   comment=Outbound frame queue + TTL for the cold-SW race: frames sent while the broker socket is not yet OPEN are buffered here and flushed on hello_ack-accepted instead of being dropped,
 // ]
@@ -1512,7 +1512,7 @@ const OUTBOUND_QUEUE_MAX = 200; // hard cap so a wedged socket can't grow it unb
 
 // @beacon[
 //   id=glimpse-ext@flush-outbound-queue,
-//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   slice_labels=nexus--broker,
 //   kind=ast,
 //   comment=Flush the outbound queue once the broker handshake is live: sends every non-expired buffered frame in order; called from the hello_ack-accepted branch,
 // ]
@@ -1555,7 +1555,7 @@ function flushOutboundQueue() {
 // @beacon[
 //   id=auto-beacon@sendToServer-65kn,
 //   role=sendToServer,
-//   slice_labels=nexus--glimpse-extension,nexus--broker,ra-websocket,
+//   slice_labels=nexus--broker,
 //   kind=ast,
 // ]
 function sendToServer(jsonString) {
@@ -1590,7 +1590,7 @@ function sendToServer(jsonString) {
 // @beacon[
 //   id=auto-beacon@loadHotkeyConfig-skm1,
 //   role=function loadHotkeyConfig(),
-//   slice_labels=nexus--glimpse-extension,f12-popup,
+//   slice_labels=f12-popup,
 //   kind=ast,
 // ]
 async function loadHotkeyConfig() {
@@ -1618,7 +1618,7 @@ async function loadHotkeyConfig() {
 // @beacon[
 //   id=auto-beacon@broadcastHotkeyConfig-qggc,
 //   role=function broadcastHotkeyConfig(),
-//   slice_labels=nexus--glimpse-extension,f12-popup,
+//   slice_labels=f12-popup,
 //   kind=ast,
 // ]
 async function broadcastHotkeyConfig() {
@@ -1627,12 +1627,6 @@ async function broadcastHotkeyConfig() {
 }
 
 
-// @beacon[
-//   id=auto-beacon@loadExtensionSettings-r5yi,
-//   role=loadExtensionSettings,
-//   slice_labels=nexus--glimpse-extension,
-//   kind=ast,
-// ]
 async function loadExtensionSettings() {
   return new Promise((resolve) => {
     // Merge the sync SETTINGS blob with the chrome.storage.LOCAL slice-group
@@ -1719,12 +1713,6 @@ async function loadExtensionSettings() {
   });
 }
 
-// @beacon[
-//   id=auto-beacon@broadcastExtensionSettings-s7bp,
-//   role=broadcastExtensionSettings,
-//   slice_labels=nexus--glimpse-extension,
-//   kind=ast,
-// ]
 async function broadcastExtensionSettings() {
   const settings = await loadExtensionSettings();
   syncWsliveVerbose(settings);

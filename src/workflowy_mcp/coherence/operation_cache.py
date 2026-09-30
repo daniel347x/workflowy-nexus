@@ -282,7 +282,7 @@ async def rebase_during_admission(
 
 # @beacon[
 #   id=coherence@operation-boundary,
-#   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,mci-cache-boundary,
+#   slice_labels=ra-coherence,ra-workflowy-cache,mci-cache-boundary,
 #   kind=ast,
 #   comment=S03 operation-boundary authority (§7): one adoption per cache-backed operation via a ContextVar snapshot; nested reuse; cancellation-safe set/reset; create_isolated_context_task clears the snapshot for NEW-operation spawns (asyncio.create_task copies context by default); publish_local_cache_view COW bridge with task-scoped read-your-writes overlay (§6.3/W1). S05 §12.4 admission-phase seams (establish_admission_snapshot / rebase_during_admission) are fenced to the mutation-lease revalidated orchestrator.,
 # ]
@@ -347,7 +347,7 @@ def create_isolated_context_task(coro: Any, *, name: str | None = None) -> async
 
 # @beacon[
 #   id=coherence@pin-worker-operation-cache,
-#   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,mci-cache-boundary,
+#   slice_labels=ra-coherence,ra-workflowy-cache,mci-cache-boundary,
 #   kind=ast,
 #   comment=S03-B Gate (c) worker-scope pin (§7.1 bullet 3): capture + pin the operation snapshot for a process-lifetime worker/job scope (detached CARTO/MARKDOWN workers) where the process IS the operation and no nested reset exists; interactive/async operations use cache_operation_boundary (automatic reset) instead.,
 # ]
@@ -374,7 +374,7 @@ async def pin_worker_operation_cache(
 
 # @beacon[
 #   id=coherence@publish-local-cache-view,
-#   slice_labels=ra-coherence,ra-workflowy-cache,nexus--architecture,core-v1-keep,mci-cache-boundary,
+#   slice_labels=ra-coherence,ra-workflowy-cache,mci-cache-boundary,
 #   kind=ast,
 #   comment=S03 transition COW bridge (§6.2): legacy eager patchers run against a private clone (bridge copies containers, transforms clone nodes before mutation), publish atomically with unchanged adopted markers + atomic dirty-ID commit, bounded CAS rebase on race (§12.4), and the §6.3 task-scoped read-your-writes snapshot overlay on success. S03-B audit amendments: A1 — the post-commit dirty sample is captured INSIDE the publisher critical section (commit wrapper -> attempt-local buffer, reset per CAS retry); A2 — the task-snapshot advance requires the publishing authority to match the snapshot owner (B1.2), never borrowing a foreign publisher's equal-marker COW chain. S03-CR-02 (sparse repair, supersedes the 4fb06a1 ID-only overlay + forward advance): the winning attempt's SPARSE transition effects (before/after field mask, canonical create record, tombstones) are derived per attempt and passed to the effect-aware commit INSIDE the critical section (the client's TransitionEffectPolicy accumulator); the task-snapshot advance now applies ONLY the operation's own sparse effect onto its PINNED view — markers NEVER move (Contracts A/B), never importing an unrelated newer generation.,
 # ]

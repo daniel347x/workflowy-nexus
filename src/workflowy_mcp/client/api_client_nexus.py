@@ -96,7 +96,7 @@ from ..f8_slice_policy import node_has_suppress_ancestor
 # @beacon[
 #   id=auto-beacon@AmbiguousMarkdownNodeError-amb3,
 #   role=AmbiguousMarkdownNodeError,
-#   slice_labels=nexus-md-header-path,f9-f12-handlers,nexus-path-resolution-logic,core-v1-keep,handle-resolution,
+#   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,handle-resolution,
 #   kind=ast,
 # ]
 class AmbiguousMarkdownNodeError(NetworkError):
@@ -120,7 +120,7 @@ class AmbiguousMarkdownNodeError(NetworkError):
 # @beacon[
 #   id=auto-beacon@_compute_same_name_sibling_ordinal-amb4,
 #   role=_compute_same_name_sibling_ordinal(nodes_by_id, node),
-#   slice_labels=nexus-md-header-path,f9-f12-handlers,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,nexus--note-sessions,
+#   slice_labels=nexus-md-header-path,ra-workflowy-cache,nexus-path-resolution-logic,
 #   kind=ast,
 # ]
 def _compute_same_name_sibling_ordinal(
@@ -275,7 +275,7 @@ def _import_cartographer_module():
 # @beacon[
 #   id=auto-beacon@_resolve_beacon_target_from_cache-rbtc,
 #   role=_resolve_beacon_target_from_cache(nodes_by_id, node_id),
-#   slice_labels=carto-rev-markdown-quick,beacon-writeback,
+#   slice_labels=beacon-writeback,
 #   kind=ast,
 #   comment=THE ONE target-resolution implementation for every beacon write path (SPEC v5 §5 step 3): node lookup -> enclosing FILE node ancestor walk (first-line Path:/Root: header) -> portability-model absolute path resolution -> ext/language classification -> lazy nexus_map_codebase import. Used by the legacy writer (which translates failures into its historic NetworkError messages), the plan seam, and the commit seam. Retires the mutation path's hand-rolled ancestor walk.,
 # ]
@@ -402,7 +402,7 @@ def _canonical_label_tokens(carto: Any, raw: Any) -> list:
 # @beacon[
 #   id=auto-beacon@_compute_beacon_write_plan-cbwp,
 #   role=_compute_beacon_write_plan(nodes_by_id, node_id, operation, mode, include_fingerprint),
-#   slice_labels=carto-rev-markdown-quick,beacon-writeback,
+#   slice_labels=beacon-writeback,
 #   kind=ast,
 #   comment=THE ONE shared preflight/JIT-plan computation (SPEC v5 §5 steps 1-11; PURE -- zero disk writes). Implements the independent ID/anchor reconciliation truth table (carried-identity applicability split, occurrence-aware MD matching, cardinality-aware lookups incl. ambiguous_beacon_id), the comment resolver, the end-state/noop rules, the conservative capability matrix, and the target_key contract (canonical realpath + case-normalized). include_fingerprint=False -> the Phase-C preflight artifact; True -> the Phase-D executable plan with the raw-bytes sha256 CAS.,
 # ]
@@ -1103,12 +1103,6 @@ def _symres_is_hide_cartographer_node(node: dict[str, Any]) -> bool:
     return core == "hide cartographer"
 
 
-# @beacon[
-#   id=auto-beacon@WorkFlowyClientNexus.read_text_snippet_by_symbol._canonical_path-0zpv,
-#   role=_symres_canonical_path,
-#   slice_labels=ra-notes,
-#   kind=ast,
-# ]
 def _symres_canonical_path(path: str) -> str:
     return os.path.normcase(os.path.normpath(path))
 
@@ -1124,7 +1118,7 @@ def _symres_normalize_note_path(p: str) -> str:
 # @beacon[
 #   id=auto-beacon@WorkFlowyClientNexus.read_text_snippet_by_symbol._extract_beacon_fields-gb8d,
 #   role=_symres_extract_beacon_fields,
-#   slice_labels=f9-f12-handlers,ra-reconcile,ra-read-text-snippet,
+#   slice_labels=ra-reconcile,ra-read-text-snippet,
 #   kind=ast,
 # ]
 def _symres_extract_beacon_fields(note_str: str) -> tuple[str | None, str | None]:
@@ -1144,7 +1138,7 @@ def _symres_extract_beacon_fields(note_str: str) -> tuple[str | None, str | None
 # @beacon[
 #   id=auto-beacon@WorkFlowyClientNexus.read_text_snippet_by_symbol._extract_ast_qualname-0hpl,
 #   role=_symres_extract_ast_qualname,
-#   slice_labels=f9-f12-handlers,ra-reconcile,ra-read-text-snippet,
+#   slice_labels=ra-reconcile,ra-read-text-snippet,
 #   kind=ast,
 # ]
 def _symres_extract_ast_qualname(note_str: str) -> str | None:
@@ -1158,7 +1152,7 @@ def _symres_extract_ast_qualname(note_str: str) -> str | None:
 # @beacon[
 #   id=auto-beacon@WorkFlowyClientNexus.read_text_snippet_by_symbol._normalize_node_name-rkap,
 #   role=_symres_normalize_node_name,
-#   slice_labels=f9-f12-handlers,ra-reconcile,ra-read-text-snippet,
+#   slice_labels=ra-reconcile,ra-read-text-snippet,
 #   kind=ast,
 # ]
 def _symres_normalize_node_name(raw_name: str | None) -> str:
@@ -1594,7 +1588,7 @@ def _resolve_symbol_candidates_sync(
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.read_text_snippet_by_symbol._record_hit-oous,
     #   role=WorkFlowyClientNexus.read_text_snippet_by_symbol._record_hit,
-    #   slice_labels=f9-f12-handlers,ra-reconcile,ra-read-text-snippet,
+    #   slice_labels=ra-reconcile,ra-read-text-snippet,
     #   kind=ast,
     # ]
     def _record_hit(node: dict[str, Any], owner_path: str, bucket: str) -> None:
@@ -1613,7 +1607,7 @@ def _resolve_symbol_candidates_sync(
     # @beacon[
     #   id=snippet-symbol@read_text_snippet_by_symbol._record_contains_hit,
     #   role=read_text_snippet_by_symbol._record_contains_hit,
-    #   slice_labels=f9-f12-handlers,ra-reconcile,ra-read-text-snippet,ra-snippet-range,
+    #   slice_labels=ra-reconcile,ra-read-text-snippet,ra-snippet-range,
     #   kind=ast,
     #   comment=Helper: record a candidate match based on contains-substring fallback,
     # ]
@@ -2051,12 +2045,6 @@ def _resolve_symbol_candidates_sync(
 #   kind=span,
 #   show_span=false,
 # ]
-# @beacon[
-#   id=auto-beacon@_log_glimpse_to_file-97lr,
-#   role=ƒ _log_glimpse_to_file(operation_type: str, node_id: str, result),
-#   slice_labels=nexus--glimpse-extension,core-v1-keep,
-#   kind=ast,
-# ]
 def _log_glimpse_to_file(operation_type: str, node_id: str, result: dict[str, Any]) -> None:
     """Deprecated no-op.
 
@@ -2083,7 +2071,7 @@ def _log_glimpse_to_file(operation_type: str, node_id: str, result: dict[str, An
 # @beacon[
 #   id=auto-beacon@parse_path_or_root_from_note-cw31,
 #   role=parse_path_or_root_from_note(note_str),
-#   slice_labels=nexus-md-header-path,ra-notes,nexus-path-resolution-logic,core-v1-keep,nexus--note-sessions,
+#   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,
 #   kind=ast,
 # ]
 def parse_path_or_root_from_note(note_str: str | None) -> str | None:
@@ -2178,7 +2166,7 @@ def _extract_dummy_path_from_metadata_block(note_str: str | None) -> str | None:
 
 # @beacon[
 #   id=carto-rev-mat@_extract_filebase_from_note,
-#   slice_labels=nexus-md-header-path,ra-notes,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,
+#   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,
 #   kind=ast,
 #   comment=Parse a FILEBASE: value from a note's leading metadata block for F12+4 filename construction. Metadata block = lines from the top until the first blank line OR a '---' line (an optional leading '---' front-matter opener is skipped). FILEBASE: may appear on ANY line in that block (first occurrence wins); the value is everything after the colon, right-stripped of any trailing run of #tags / emoji. Additive + forward-looking (YAML-front-matter-ish); does NOT touch the first-line-only Path:/Root: path-walking contract.,
 # ]
@@ -2299,7 +2287,7 @@ _EMOJI_BASES_REQUIRING_VS16_FALLBACK = frozenset(
 
 # @beacon[
 #   id=note-sessions@_emoji_component_end,
-#   slice_labels=nexus--note-sessions,nexus-core-v1,core-v1-keep,
+#   slice_labels=nexus-core-v1,
 #   kind=ast,
 #   comment=THE ONE shared emoji/symbol component scanner for node names. Returns the end index of one recognized emoji component/sequence at a position -- trident, ZWJ/variation selectors, supplementary-plane codepoints, So/Sk/Mn/Cs categories, digit/#/* keycap sequences, and the targeted VS16-fallback bases (accepted only with an immediately-following U+FE0F). Consumed by both left-edge name scanners (_split_leading_name_emoji_run, _lstrip_leading_ws_and_emoji) and the right-edge FILEBASE token predicate, so the definition of 'emoji decoration' can never drift between edges.,
 # ]
@@ -2340,7 +2328,7 @@ def _emoji_component_end(text: str, index: int) -> int | None:
 
 # @beacon[
 #   id=carto-rev-mat@_strip_trailing_tags_and_emoji,
-#   slice_labels=nexus-md-header-path,ra-notes,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,
+#   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,
 #   kind=ast,
 #   comment=Right-strip a trailing run of #tags, the trident decoration, and standalone emoji tokens from a FILEBASE value so they never leak into the constructed .md filename. Whitespace-token based: pops trailing whitespace-split tokens that are #tags / trident / pure-emoji until a real content token remains. Emoji classification is delegated to the ONE shared _emoji_component_end scanner (VS16-fallback bases and keycap sequences included), so the right edge can never drift from the left-edge name scanners.,
 # ]
@@ -2388,7 +2376,7 @@ def _strip_trailing_tags_and_emoji(value: str | None) -> str:
 
 # @beacon[
 #   id=carto-rev-mat@find_filebase_from_ancestors,
-#   slice_labels=nexus-md-header-path,f9-f12-handlers,ra-notes,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,
+#   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,
 #   kind=ast,
 #   comment=Walk the ANCESTOR chain (the node itself first, then up via parent_id) and return the nearest FILEBASE: value found in any ancestor's note metadata block. Used by F12+4 to prefix the new .md filename with a contextual base (e.g. a Curation-Capsule-root FILEBASE) independent of any capsule terminology/template. Returns None when no ancestor carries a FILEBASE.,
 # ]
@@ -2423,7 +2411,7 @@ def find_filebase_from_ancestors(
 # @beacon[
 #   id=auto-beacon@_cleanse_cartographer_path_value-7m0d,
 #   role=ƒ _cleanse_cartographer_path_value(file_path),
-#   slice_labels=nexus-md-header-path,ra-notes,nexus-path-resolution-logic,core-v1-keep,
+#   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,
 #   kind=ast,
 # ]
 def _cleanse_cartographer_path_value(file_path: str | None) -> str | None:
@@ -2447,7 +2435,7 @@ def _cleanse_cartographer_path_value(file_path: str | None) -> str | None:
 # @beacon[
 #   id=auto-beacon@_extract_path_header_from_note-vp2c,
 #   role=_extract_path_header_from_note(note_str),
-#   slice_labels=nexus-md-header-path,ra-notes,nexus-path-resolution-logic,core-v1-keep,nexus--note-sessions,
+#   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,
 #   kind=ast,
 # ]
 def _extract_path_header_from_note(note_str: str | None) -> tuple[str, str] | None:
@@ -2472,9 +2460,9 @@ def _extract_path_header_from_note(note_str: str | None) -> tuple[str, str] | No
 
 # @beacon[
 #   id=note-sessions@_path_value_looks_like_any_file,
-#   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,ra-notes,core-v1-keep,nexus--note-sessions,
+#   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,
 #   kind=ast,
-#   comment=Stateless predicate: does a Cartographer Path: value name a FILE (has a filename extension) rather than a bare FOLDER segment? A folder node's Path: is a bare segment (e.g. 'client', 'src/workflowy_mcp') with no extension; a file node's value ends in an extension (.md/.py/.js...). Root: values are always directories (caller passes kind). MOVED here from server.py (June 2026) to be the single source of truth co-located with _extract_path_header_from_note and the new _classify_node_map_state; server.py keeps a thin local-import wrapper. Self-contained (os only) so the move inverts no dependency.
+#   comment=Stateless predicate: does a Cartographer Path: value name a FILE (has a filename extension) rather than a bare FOLDER segment? A folder node's Path: is a bare segment (e.g. 'client', 'src/workflowy_mcp') with no extension; a file node's value ends in an extension (.md/.py/.js...). Root: values are always directories (caller passes kind). MOVED here from server.py (June 2026) to be the single source of truth co-located with _extract_path_header_from_note and the new _classify_node_map_state; server.py keeps a thin local-import wrapper. Self-contained (os only) so the move inverts no dependency.,
 # ]
 def _path_value_looks_like_any_file(value: str) -> bool:
     """Return True iff ``value`` (a Path: header value) names a file (has an extension).
@@ -2495,7 +2483,7 @@ def _path_value_looks_like_any_file(value: str) -> bool:
 # @beacon[
 #   id=note-sessions@_classify_node_map_state,
 #   role=_classify_node_map_state(node_id: str, nodes_by_id),
-#   slice_labels=nexus--note-sessions,nexus-path-resolution-logic,ra-workflowy-cache,nexus-md-header-path,core-v1-keep,nexus--md-preview,
+#   slice_labels=nexus-path-resolution-logic,ra-workflowy-cache,nexus-md-header-path,nexus--md-preview,
 #   kind=ast,
 #   comment=Read-only classifier of a node's relationship to the Cartographer file/folder map, used as the mutation guard for the note-session tools (first consumer). Walks parent_id UP the /nodes-export cache (node itself first; cycle-guarded; ~512-hop cap), stopping at the FIRST node carrying a first-line Path:/Root: header (nearest-header-wins; header-less ancestors skipped). Classifies into UNMAPPED (no header anywhere) | FILE (header on the node ITSELF, Path: with a file extension) | INSIDE_FILE (header on an ANCESTOR, Path: with a file extension) | FOLDER (Root: anywhere, or a bare extension-less Path: anywhere). Composes ONLY on the two vetted, now-co-located helpers _extract_path_header_from_note + _path_value_looks_like_any_file. Mutates nothing, no disk, no API. Re-run live on every mutation so moving nodes in Workflowy can't leave a stale verdict.,
 # ]
@@ -2593,7 +2581,7 @@ def _classify_node_map_state(
 # @beacon[
 #   id=note-sessions@_anchor_target_guard_error,
 #   role=_anchor_target_guard_error(verdict),
-#   slice_labels=nexus--note-sessions,nexus-path-resolution-logic,nexus-md-header-path,core-v1-keep,nexus--anchors,
+#   slice_labels=nexus-path-resolution-logic,nexus-md-header-path,nexus--anchors,
 #   kind=ast,
 #   comment=Shared anchor/capture placement guard used by create_note_session AND add_to_anchor. Given a _classify_node_map_state verdict it returns an actionable error string when the target is a BAD home for an anchor/capture else None. Rejects FOLDER nodes and NON-Markdown mapped files (and inside such files) because those cannot be persisted to disk via F12+3 (Markdown-only) so the node would be wiped on the next F12+1. A Markdown / inside-Markdown / unmapped target returns None (allowed); the caller still surfaces the mapped_subtree F12+3 advisory for the Markdown-file case.,
 # ]
@@ -2638,7 +2626,7 @@ def _anchor_target_guard_error(verdict: dict[str, Any]) -> str | None:
 # @beacon[
 #   id=note-sessions@_resolve_uuid_with_prefix_fallback,
 #   role=_resolve_uuid_with_prefix_fallback(supplied_uuid: str, nodes_by_id),
-#   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,f8-expand,handle-resolution,
+#   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,handle-resolution,
 #   kind=ast,
 #   comment=SHARED UUID-prefix fallback resolver (tool-neutral). The single implementation of UUID-hallucination tolerance for the whole MCP surface: anchor tools (add_to_anchor / update_note_session), the snippet resolver (beacon_get_code_snippet), and SCRY (workflowy_scry) all call this on an exact /nodes-export cache MISS. Hyphen-normalize, then character-backtrack the supplied UUID from full length down to 8 chars (the full first segment), and at the FIRST prefix length that yields >=1 match, stop. Returns {resolved_uuid} on a UNIQUE match (caller adopts it silently), or {candidates:[{uuid,name}...]} capped at 25 on a MULTI match (caller raises a disambiguation 'did you mean?' error -- NEVER auto-picks), or {} on no match. Exists because agents hallucinate UUIDs (correct first segment, fabricated tail) far more than expected, and a bare cache-miss reads like a staleness problem without this guard. (Formerly _resolve_anchor_uuid_with_prefix_fallback -- renamed July 2026 when it was generalized beyond the anchor tools.),
 # ]
@@ -2724,7 +2712,7 @@ def _resolve_uuid_with_prefix_fallback(
 
 # @beacon[
 #   id=note-sessions@load_nodes_by_id_from_cache,
-#   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,mci-cache-seams,handle-resolution,
+#   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,mci-cache-seams,handle-resolution,
 #   kind=ast,
 #   comment=SHARED /nodes-export cache-map builder. The ONE place that turns the in-memory /nodes-export snapshot into a {uuid: node} dict, replacing the three hand-rolled idioms scattered across callers (export_nodes_impl(use_cache,no-refresh) / self.export_nodes(use_cache=True) / _get_nodes_export_cache_nodes() each followed by its own dict-comprehension). Built on the strict synchronous cache-only accessor client._get_nodes_export_cache_nodes() -- NO API call, NO refresh, cache-only (matches Dan's explicit-refresh-only discipline). For the whole-vault load these three idioms are equivalent (the cache is already dewhitened when populated and export_nodes_impl returns _nodes_export_cache verbatim on a use_cache hit; the only surface difference was RuntimeError vs NetworkError on a missing cache). Raises on a missing/malformed cache -- callers keep their own try/except framing (tag path swallows to {}, root_uuid returns a structured error, anchors let it raise). Pure/read-only.,
 # ]
@@ -2779,7 +2767,7 @@ _BRACKETED_UUID_HANDLE_RE = re.compile(
 
 # @beacon[
 #   id=note-sessions@unwrap_bracketed_uuid_handle,
-#   slice_labels=nexus--note-sessions,nexus-path-resolution-logic,core-v1-keep,handle-resolution,
+#   slice_labels=nexus-path-resolution-logic,handle-resolution,
 #   kind=ast,
 #   comment=BRACKETED-UUID HANDLE UNWRAPPER (Dan, 2026) -- the ONE pure edge normalizer for an AP-ID-style square-bracket wrapper around a UUID or its first-segment prefix ('[a2e552e3]' / '[a2e552e3-eb42-...]'), the form an agent produces when it conflates the two bracketed handle grammars. Unwraps ONLY when the whole (whitespace-stripped) candidate is [...] -wrapped AND the interior is pure hex (+ optional hyphens) with >= 8 normalized chars -- the full first segment, matching the prefix kernel's min_prefix_len floor -- so short bracketed hex cores (<8) and bracketed NON-hex AP cores ('[K7M2QF]') stay AP-ID-domain exclusive, and '[ap:CORE]' (colon => non-hex) is never touched. Returns any non-matching or non-string candidate VERBATIM (no str-coercion, no strip side effect): a pure pass-through for every other input shape. Consumed by exactly TWO originators -- the Layer-1 wrapper (resolve_uuid_like_node_handle, so EVERY funnel inherits: anchor dock verbs via _resolve_generic_node_handle / resolve_uuid_or_anchor_point_handle, Layer-3 resolve_node_handle, glimpse roots, scry, grace-resolve) and the render_symbols per-item ROUTER (_resolve_lightning_rod_symbol_items_from_cache, whose _uuid_shaped classification runs BEFORE Layer-1) -- so the bracket leniency is ONE grammar with no per-site drift.,
 # ]
@@ -2831,7 +2819,7 @@ def unwrap_bracketed_uuid_handle(candidate: Any) -> Any:
 # @beacon[
 #   id=note-sessions@resolve_uuid_like_node_handle,
 #   role=resolve_uuid_like_node_handle(supplied_uuid: str, nodes_by_id),
-#   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,f8-expand,handle-resolution,
+#   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,handle-resolution,
 #   kind=ast,
 #   comment=LAYER-1 UUID PRIMITIVE -- the single confluence point for ALL UUID-like node-handle resolution. Folds the EXACT-hit check and the shared prefix kernel (_resolve_uuid_with_prefix_fallback) into ONE pure function used by beacon_get_code_snippet / workflowy_scry / add_to_anchor / update_note_session / root_uuid GLIMPSE / the tag path. HYBRID CACHE LOAD (Commit 1.5, per Opus+GPT-5.5+Dan): nodes_by_id is OPTIONAL. If a caller already holds the cache map (because it needs it AFTER resolution -- ancestor walk, node classification, subtree projection), it PASSES the map and there is NO double read. If a caller only needs resolution (the tag path), it passes client= and nodes_by_id=None, and the primitive self-loads via the shared load_nodes_by_id_from_cache helper. EITHER WAY the primitive RETURNS the nodes_by_id it used, so a self-loading caller can reuse the exact same map downstream. Exactly one of {nodes_by_id, client} must be provided. Still does NOT render error strings (callers keep their own miss-policy: beacon SWALLOWS ambiguous into a generic not-found; anchors SURFACE _anchor_uuid_cache_miss_error; scry SURFACES on ambiguous, FALLS THROUGH on no-match). Tri-state return + nodes_by_id: {success:True, resolved_uuid, input_kind:'exact_uuid'|'uuid_prefix', nodes_by_id} on hit; {success:False, candidates, matched_prefix_len, truncated, input_kind:None, nodes_by_id} on ambiguous; {success:False, input_kind:None, nodes_by_id} on unresolved. key_prefix passes to the kernel (slice-group 'grp-' parity); the slice-group resolver stays OUT of this wrapper by design (matches the config map, not the nodes cache). BRACKETED-UUID LENIENCY (Dan, 2026): the candidate passes through unwrap_bracketed_uuid_handle FIRST -- an AP-ID-style bracket wrapper around a pure-hex >=8-char body ('[a2e552e3]' / '[full-uuid]') is stripped ONCE here so EVERY funnel surface inherits the leniency with no per-site branching; '[ap:CORE]' and bracketed non-hex cores are never unwrapped and stay AP-leg territory.,
 # ]
@@ -2952,7 +2940,7 @@ def resolve_uuid_like_node_handle(
 
 # @beacon[
 #   id=note-sessions@_lstrip_leading_ws_and_emoji,
-#   slice_labels=nexus--note-sessions,nexus-path-resolution-logic,core-v1-keep,
+#   slice_labels=nexus-path-resolution-logic,
 #   kind=ast,
 #   comment=Left-strip a leading run of whitespace and pure-emoji/symbol CHARACTERS from a node name, so a leading decoration (a lightning bolt, a bullet emoji, etc.) never blocks a leading-anchored match. Character-level (NOT whitespace-token based) on purpose: an AP-ID handle like '[ap:K7M2QF]' can sit flush against a leading emoji with no space (e.g. '\U0001f3f7\ufe0f[ap:...]'), so a token-splitter would miss it. Every component decision is delegated to the ONE shared _emoji_component_end scanner (the v1 'predicate lives in three places' ARCH NOTE is RETIRED: here, _split_leading_name_emoji_run, and the _strip_trailing_tags_and_emoji token predicate all consume that single authority).,
 # ]
@@ -3040,7 +3028,7 @@ RESOLUTION_DOMAIN_ORDER = ("uuid", "anchor_point", "symbol")
 
 # @beacon[
 #   id=note-sessions@_normalize_ap_id_input,
-#   slice_labels=nexus--note-sessions,nexus-path-resolution-logic,core-v1-keep,handle-resolution,
+#   slice_labels=nexus-path-resolution-logic,handle-resolution,
 #   kind=ast,
 #   comment=Normalize a caller-supplied AP-ID argument into its bare uppercase base36 core, accepting lenient forms ('[ap:APRSLV3]', 'ap:APRSLV3', bare 'APRSLV3', with/without brackets, any case). Core length is VARIABLE (>=3 base36 chars): the live vault carries mnemonic cores like APRSLV3/APCHILD/APFAMILY2 alongside the doc's canonical 6-char hash, so a fixed {6} would fail to resolve them. Returns None for anything that is not a valid base36 core after stripping the optional [ap:]/[ ]/ap: wrappers -- this is INPUT normalization only (no fuzzy matching), keeping the resolver a strict 100% WHOLE-core exact match.,
 # ]
@@ -3263,7 +3251,7 @@ def _normalize_supplied_emoji_run(
 
 # @beacon[
 #   id=note-sessions@_replace_leading_name_emojis,
-#   slice_labels=nexus--note-sessions,nexus-core-v1,core-v1-keep,node-ops,
+#   slice_labels=nexus-core-v1,node-ops,
 #   kind=ast,
 #   comment=THE ONE pure leading-name-emoji update policy behind node.update_emoji. Validates via the ONE shared _normalize_supplied_emoji_run (blank = remove here, loudly rejected by the prepend/append sibling policy; multiple glyphs/ZWJ/keycaps/VS16-fallback bases allowed; ordinary text rejected with invalid_emoji_value), then replaces ONLY the leading emoji run of the ordinary name section. AP-ID splitting happens outside this helper, so legacy decoration before an AP token is untouched; middle/right emojis remain in the remainder; output uses one separating space. Pure; no I/O.,
 # ]
@@ -3283,7 +3271,7 @@ def _replace_leading_name_emojis(title: str, supplied: str) -> tuple[str, str]:
 
 # @beacon[
 #   id=note-sessions@_insert_leading_name_emojis,
-#   slice_labels=nexus--note-sessions,nexus-core-v1,core-v1-keep,node-ops,
+#   slice_labels=nexus-core-v1,node-ops,
 #   kind=ast,
 #   comment=THE ONE pure leading-name-emoji insertion policy behind node.prepend_emoji and node.append_emoji. Validates via the shared _normalize_supplied_emoji_run (blank LOUDLY rejected -- removal belongs to node.update_emoji), then inserts the supplied run BEFORE (prepend) or AFTER (append) the existing leading emoji run of the ordinary name section, always left of the title; existing leading emojis are preserved, middle/right emojis are ordinary remainder content never touched, and with no existing run the two positions coincide. Output joins regions with one canonical space. Returns (new_title, resulting full run, added run). Pure; no I/O.,
 # ]
@@ -3318,7 +3306,7 @@ def _insert_leading_name_emojis(
 
 # @beacon[
 #   id=note-sessions@_compose_protected_name,
-#   slice_labels=nexus--note-sessions,nexus--tags,nexus-core-v1,core-v1-keep,node-ops,
+#   slice_labels=nexus--tags,nexus-core-v1,node-ops,
 #   kind=ast,
 #   comment=THE ONE protected-name policy for every free-form rename surface (node.edit / anchor.dock.update / legacy update_anchor) and every dedicated protected-region mutation. Composes final NAME = protected leading prefix + ordinary title + trailing #tags, parsing BOTH names only via the canonical emoji/trident-aware _resolve_split_name_and_tags and the ONE leading-AP grammar (_split_leading_ap_handle). Rules: supplied trailing #tags -> ProtectedNameViolation(tags_in_name_rejected), even when identical to current; a supplied leading [ap:] absent-from or different-than current -> ProtectedNameViolation(ap_id_mutation_rejected); an IDENTICAL existing AP-ID may be repeated and is emitted exactly once in stored spelling; omitted AP-ID/tags auto-preserve. Validation order is deterministic: tags first, then AP-ID. Narrow internal channels only (never a generic bypass): tag_transform rewrites Dock locality; assign_ap_core adds a reserved AP core; remove_ap_id removes only the leading AP token; leading_emoji_mutation carries the typed replace/prepend/append request of the node emoji verbs (update_emoji / prepend_emoji / append_emoji) against only the leading emoji run of the ordinary name section after any AP. A mid-title [ap:X] or middle/right emoji is ordinary title content. Pure; no I/O.,
 # ]
@@ -3548,7 +3536,7 @@ def _compose_protected_name(
 # @beacon[
 #   id=note-sessions@resolve_uuid_from_anchor_point,
 #   role=resolve_uuid_from_anchor_point(supplied_ap_id: str, nodes_by_id),
-#   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,handle-resolution,
+#   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,handle-resolution,
 #   kind=ast,
 #   comment=THE SHARED AP-ID PRIMITIVE ([ap:APRSLV3]) -- resolve a Mechanical-Convention-1 anchor-point handle ([ap:CORE], variable-length base36 core) to its Workflowy UUID(s), for PURE-Workflowy (non-disk-backed) nodes that read_uuid_from_symbol (correctly) cannot resolve. Deliberately DEAD SIMPLE per Dan's v1 spec: a single EXACT WHOLE-core match (uppercased; VARIABLE length -- the live vault mixes 6-char hashes with mnemonic cores like APRSLV3/APCHILD/APFAMILY2, so no fixed {6}), found ONLY at the LEADING edge of a node NAME after whitespace+emoji left-strip (leading-only avoids matching notes that merely REFERENCE an AP-ID). NO prefix/fuzzy fallback, NO ancestor/suppression walk (unlike the UUID Layer-1 resolver). Lenient INPUT (brackets/ap: prefix optional, any case) via _normalize_ap_id_input. Returns the read_uuid_from_symbol candidate shape {success, match_count, candidates:[{uuid,name}]} -- 0/1/N, N>1 only on a duplicated handle (never auto-picked, returned as ambiguities with UUID+name, the richest reporting meaningful here since there are no file paths). HYBRID cache load like resolve_uuid_like_node_handle: pass nodes_by_id (caller-owned) OR client (self-load via load_nodes_by_id_from_cache); exactly one. This ONE function backs both the MCP tool and the forthcoming anchor-point family generalization ([ap:APFAMILY2]) + add_to_anchor-by-AP-ID ([ap:APCHILD]).,
 # ]
@@ -3664,7 +3652,7 @@ def resolve_uuid_from_anchor_point(
 # @beacon[
 #   id=note-sessions@resolve_uuid_or_anchor_point_handle,
 #   role=resolve_uuid_or_anchor_point_handle(candidate: str, nodes_by_id),
-#   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,handle-resolution,
+#   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,handle-resolution,
 #   kind=ast,
 #   comment=NARROW PURE-WORKFLOWY handle resolver: UUID-or-AP-ID ONLY (NO source-code symbol domain), for the Layer-1-direct callers that scope/target a GENERIC Workflowy node -- GLIMPSE root_uuid (raw-dump + slice-override), SCRY, add_to_anchor/ETCH parent, update_anchor -- where a code symbol is semantically meaningless. It is the shared home for 'try UUID, else AP-ID' so that conversion is NOT copy-pasted inline at each call site (GPT-5.5's design: a named narrow sibling to the Layer-3 resolve_node_handle, which is the WIDER UUID|AP-ID|symbol boundary). Preserves resolve_uuid_like_node_handle's EXACT tri-state shape byte-for-byte (success/resolved_uuid/input_kind/candidates/matched_prefix_len/truncated/nodes_by_id) so existing callers that branch on it need ZERO changes; it ONLY adds an AP-ID fallback on the UUID leg's UNRESOLVED branch (UUID exact/prefix wins first; an ambiguous UUID prefix STILL STOPS with its candidates and never falls through -- same stop-on-success-or-ambiguity invariant as Layer 3). Adds one extra key resolved_via ('uuid'|'anchor_point') for callers that care; ignore it and the shape is identical to Layer 1. HYBRID cache load like its siblings (pass nodes_by_id OR client; exactly one; the map used is echoed back). NO symbol leg by design -- callers wanting symbols use resolve_node_handle instead.,
 # ]
@@ -3796,7 +3784,7 @@ def resolve_uuid_or_anchor_point_handle(
 
 # @beacon[
 #   id=note-sessions@_anchor_uuid_cache_miss_error,
-#   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,handle-resolution,
+#   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,handle-resolution,
 #   kind=ast,
 #   comment=Build the actionable cache-miss error message for an anchor UUID that did not resolve exactly. Leads with the hallucination/mistype hypothesis (the dominant real cause -- agents fabricate the UUID tail from the first segment) rather than the old 'refresh the cache' staleness framing. When prefix-fallback candidates exist (the supplied UUID's prefix matched MULTIPLE nodes) it appends a 'did you mean?' list of full real UUIDs + node names so the agent self-corrects in one step instead of refreshing-and-retrying the same bad UUID. When there are no candidates it falls back to suggesting a cache refresh (genuine staleness / wrong vault).,
 # ]
@@ -3896,7 +3884,7 @@ def _read_note_file_text(note_file: str, *, context: str) -> tuple["PathResoluti
 # @beacon[
 #   id=note-sessions@_node_payload_from_note_file,
 #   role=_node_payload_from_note_file(note_file, name_override=None),
-#   slice_labels=nexus--note-sessions,nexus--capture-curation,nexus-path-resolution-logic,core-v1-keep,node-ops,
+#   slice_labels=nexus-path-resolution-logic,node-ops,
 #   kind=ast,
 #   comment=note_file ingestion for add_to_anchor: read a UTF-8 text file through the ONE host-aware path resolver (tool_path_resolution: translated where a mapping exists, refused loudly where none does) and normalize it into the standard single-node ETCH payload [{name: file STEM (extension deliberately dropped so the node is never mistaken for a Cartographer-mapped file), note: raw text}] -- the guarded capture funnel downstream (resolver -> guard -> parse-peek -> etch -> tags) then runs byte-for-byte unchanged. LOUD failures (NetworkError): empty/relative path, missing file, directory, non-UTF-8 (never errors='replace' -- the note is ingested verbatim). Newlines normalized CRLF/CR -> LF via universal-newlines read (the system's pure-LF note convention). A Workflowy trailing-#tag region in the STEM is REJECTED via the canonical split_name_and_tags (note_file tags MUST go through tags=, never the filename -- enforced, not advisory). AP-ID FILENAME CONVENTION (Dan, 2026): a leading '[ap_CORE]' handle in the stem -- the colon of '[ap:CORE]' is illegal in Windows filenames -- is canonicalized to '[ap:CORE]' (lowercase ap + uppercased core, matching _AP_ID_LEADING_RE so the handle resolves); echoed via meta['ap_id_transformed']. OPTIONAL name_override (Dan, 2026): when supplied, the override (stripped, non-empty) is used as the node name VERBATIM, and the stem-derived behaviors that exist ONLY to produce a name (tag-region rejection + AP-ID transform) are SKIPPED -- the name comes from the caller, not the filename. meta gains name_override=True (False when absent).,
 # ]
@@ -4029,7 +4017,7 @@ def _node_payload_from_note_file(
 # @beacon[
 #   id=note-sessions@_node_payload_from_content,
 #   role=_node_payload_from_content(name, content),
-#   slice_labels=nexus--note-sessions,nexus--capture-curation,core-v1-keep,node-ops,
+#   slice_labels=node-ops,
 #   kind=ast,
 #   comment=content-string ingestion for add_to_anchor: normalize (name, content) into the standard single-node ETCH payload [{name: name, note: content}] -- the guarded capture funnel downstream (resolver -> guard -> parse-peek -> etch -> tags) then runs byte-for-byte unchanged. Sibling of _node_payload_from_note_file but with no file I/O -- name comes directly from the caller (stripped, non-empty; a trailing #tag region is ALLOWED since name is a directly-authored string, unlike a filename). Newlines normalized CRLF/CR -> LF (the system's pure-LF note convention). content="" is legal (a subject-only capture with an empty note); presence is `is not None`.,
 # ]
@@ -4072,7 +4060,7 @@ def _node_payload_from_content(
 # @beacon[
 #   id=auto-beacon@_looks_absolute_path-6aj1,
 #   role=_looks_absolute_path(path_str: str),
-#   slice_labels=nexus-md-header-path,ra-notes,nexus-path-resolution-logic,core-v1-keep,nexus--note-sessions,
+#   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,
 #   kind=ast,
 # ]
 def _looks_absolute_path(path_str: str) -> bool:
@@ -4095,12 +4083,6 @@ def _looks_absolute_path(path_str: str) -> bool:
     return os.path.isabs(p)
 
 
-# @beacon[
-#   id=auto-beacon@_to_portable_relpath-x4ma,
-#   role=_to_portable_relpath,
-#   slice_labels=core-v1-keep,
-#   kind=ast,
-# ]
 def _to_portable_relpath(rel_path: str) -> str:
     """Convert a relpath to a portable note form (forward slashes)."""
     return rel_path.replace("\\", "/")
@@ -4109,7 +4091,7 @@ def _to_portable_relpath(rel_path: str) -> str:
 # @beacon[
 #   id=auto-beacon@_rewrite_note_path_or_root_header-7b4e,
 #   role=ƒ _rewrite_note_path_or_root_header(note_text: str, new_value: str),
-#   slice_labels=nexus-md-header-path,ra-notes,nexus-path-resolution-logic,core-v1-keep,
+#   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,
 #   kind=ast,
 # ]
 def _rewrite_note_path_or_root_header(note_text: str, new_value: str, *, prefer: str = "Path") -> str:
@@ -4148,7 +4130,7 @@ def _rewrite_note_path_or_root_header(note_text: str, new_value: str, *, prefer:
 # @beacon[
 #   id=auto-beacon@resolve_cartographer_path_from_node-0yq8,
 #   role=resolve_cartographer_path_from_node(),
-#   slice_labels=nexus-md-header-path,f9-f12-handlers,ra-reconcile,ra-notes,nexus--config,nexus-path-resolution-logic,core-v1-keep,nexus--note-sessions,nexus--md-preview,
+#   slice_labels=nexus-md-header-path,ra-reconcile,nexus--config,nexus-path-resolution-logic,nexus--md-preview,
 #   kind=ast,
 # ]
 def resolve_cartographer_path_from_node(
@@ -4178,7 +4160,7 @@ def resolve_cartographer_path_from_node(
     # @beacon[
     #   id=auto-beacon@resolve_cartographer_path_from_node._segment_from_node_name-r8w7,
     #   role=resolve_cartographer_path_from_node._segment_from_node_name,
-    #   slice_labels=nexus-md-header-path,ra-notes,nexus-path-resolution-logic,
+    #   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,
     #   kind=ast,
     # ]
     def _segment_from_node_name(raw_name: str) -> str:
@@ -4204,7 +4186,7 @@ def resolve_cartographer_path_from_node(
         # @beacon[
         #   id=auto-beacon@resolve_cartographer_path_from_node._segment_from_node_name-r8w7-inner,
         #   role=LIST OF _cosmetic_marker_cps EMOJIS,
-        #   slice_labels=ra-notes,nexus--config,
+        #   slice_labels=nexus--config,
         #   kind=span,
         # ]
         # STRICT suffix cutoff for cosmetic markers in names.
@@ -4226,7 +4208,7 @@ def resolve_cartographer_path_from_node(
             # @beacon[
             #   id=auto-beacon@resolve_cartographer_path_from_node._segment_from_node_name-r8w7-inner2,
             #   role=LIST OF cosmetic_prefixes,
-            #   slice_labels=ra-notes,nexus--config,
+            #   slice_labels=nexus--config,
             #   kind=span,
             # ]
             cosmetic_prefixes = CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS
@@ -4415,7 +4397,7 @@ def resolve_cartographer_path_from_node(
 
 # @beacon[
 #   id=carto-rev-mat@resolve_new_markdown_dir_from_ancestors,
-#   slice_labels=nexus-md-header-path,f9-f12-handlers,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,
+#   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,
 #   kind=ast,
 #   comment=F12+4 materialize-note-as-Markdown: resolve the on-disk DIRECTORY (and the note Path: value form) for a brand-new FILE node from its ANCESTORS, since the node itself has no Path:/Root: header yet. Reuses resolve_cartographer_path_from_node ancestor mechanics on the nearest header-bearing ancestor; falls back to the extension's default_markdown_folder when no Root:/Path: ancestor exists. SPECIAL CASE: when the nearest header-bearing ancestor is itself a mapped MARKDOWN FILE node (Path: resolves to .md), returns is_temporary=True + source=temp_default_folder so the caller writes a THROWAWAY .md to the default folder (errors if none configured), splits the node via an override-path F12+1, then deletes the temp file — avoiding unsupported mapped-Markdown-inside-mapped-Markdown nesting.,
 # ]
@@ -4616,7 +4598,7 @@ def resolve_new_markdown_dir_from_ancestors(
 # @beacon[
 #   id=auto-beacon@normalize_cartographer_path-vw5a,
 #   role=ƒ normalize_cartographer_path(file_path),
-#   slice_labels=nexus-md-header-path,f9-f12-handlers,ra-reconcile,ra-notes,nexus--config,nexus-path-resolution-logic,core-v1-keep,
+#   slice_labels=nexus-md-header-path,ra-reconcile,nexus--config,nexus-path-resolution-logic,
 #   kind=ast,
 # ]
 def normalize_cartographer_path(file_path: str | None) -> str | None:
@@ -4704,7 +4686,7 @@ _WARN_NAME_TIMESTAMP_SUFFIX_RE = re.compile(
 
 # @beacon[
 #   id=auto-beacon@_is_cartographer_parse_error_sentinel-s06b,
-#   slice_labels=ra-reconcile,f9-f12-handlers,
+#   slice_labels=ra-reconcile,
 #   kind=ast,
 #   comment=ƒ _is_cartographer_parse_error_sentinel(name): narrow pure diagnostic predicate (S06) — producer-exact match against the Cartographer-generated parse-error sentinel name grammar (the five _warn_name forms in nexus_map_codebase, with optional '[YYYY-MM-DD HH:MM:SS]' timestamp suffix), replacing the retired broad Notes emoji whitelist in the folder-refresh parse-error promotion. Never classifies arbitrary user nodes, including same-emoji (⚠️) user headings.,
 # ]
@@ -4733,7 +4715,7 @@ def _is_cartographer_parse_error_sentinel(name: str) -> bool:
 # @beacon[
 #   id=auto-beacon@_extract_beacon_id_from_note_local,
 #   role=_extract_beacon_id_from_note_local(note_str),
-#   slice_labels=ra-reconcile,f9-f12-handlers,ra-logging,core-v1-keep,
+#   slice_labels=ra-reconcile,ra-logging,
 #   kind=ast,
 #   comment=Self-contained reader of the BEACON (AST|SPAN) block 'id:' line from a Workflowy node note. Duplicate of nexus_map_codebase._extract_beacon_id_from_note kept local so the duplicate-beacon-id detector needs no cross-module import; semantics must stay identical (first 'id:' line inside a BEACON (.../@beacon[ note).,
 # ]
@@ -4761,7 +4743,7 @@ def _extract_beacon_id_from_note_local(note_str: str | None) -> str | None:
 # @beacon[
 #   id=auto-beacon@_detect_duplicate_ether_beacon_ids,
 #   role=_detect_duplicate_ether_beacon_ids(flat_nodes),
-#   slice_labels=ra-reconcile,f9-f12-handlers,ra-logging,ra-carto-jobs,core-v1-keep,
+#   slice_labels=ra-reconcile,ra-logging,ra-carto-jobs,
 #   kind=ast,
 #   comment=File-scoped detector for the intra-file duplicate-beacon-id hazard that causes non-idempotent F12+1 (endless CREATE+DELETE+reorder churn). Given the EXISTING Workflowy FILE subtree's flat node list, groups nodes by their note's BEACON id: and returns {beacon_id: [{id,name,parent_id}...]} for every id claimed by 2+ nodes. Beacon ids are only required unique WITHIN one file, so this is exactly the poison condition reconcile_trees_cartographer's id-keyed match cannot resolve. Read-only; consumed by refresh_file_node_beacons to emit a non-fatal WARNING that surfaces as completed_with_warnings in the widget.,
 # ]
@@ -4804,7 +4786,7 @@ def _detect_duplicate_ether_beacon_ids(
 # @beacon[
 #   id=auto-beacon@_detect_duplicate_source_beacon_ids,
 #   role=_detect_duplicate_source_beacon_ids(nodes),
-#   slice_labels=ra-reconcile,f9-f12-handlers,ra-logging,ra-carto-jobs,carto-fwd-source,core-v1-keep,
+#   slice_labels=ra-reconcile,ra-logging,ra-carto-jobs,carto-fwd-source,
 #   kind=ast,
 #   comment=Current-disk duplicate-beacon-id detector for F12+1 warnings. Traverses the freshly parsed Cartographer source tree (not the pre-refresh Workflowy export) and groups generated BEACON ids so warnings describe this run's on-disk file state with no one-refresh lag.,
 # ]
@@ -4868,7 +4850,7 @@ def _detect_duplicate_source_beacon_ids(
 # @beacon[
 #   id=inventory@short-handle-prefix,
 #   role=ƒ _short_handle_prefix(raw_id, key_prefix='', length=8),
-#   slice_labels=nexus--mcp-api,nexus--architecture,handle-resolution,
+#   slice_labels=nexus--mcp-api,handle-resolution,
 #   kind=ast,
 #   comment=Pure short-handle display primitive for the compact inventory views: strip an optional literal key prefix ('grp-' for slice-group ids), hyphen-normalize, and return the first 8 characters -- exactly the prefix form the shared resolvers (_resolve_uuid_with_prefix_fallback / _resolve_slice_group_id) already accept, so a displayed short handle can be pasted back as a handle. Deliberately never labeled 'unique': a colliding prefix resolves to a loud candidate list, never a wrong pick.,
 # ]
@@ -4894,7 +4876,7 @@ def _short_handle_prefix(raw_id: Any, *, key_prefix: str = "", length: int = 8) 
 # @beacon[
 #   id=inventory@middle-ellipsis,
 #   role=ƒ _middle_ellipsis(text, max_chars),
-#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   slice_labels=nexus--mcp-api,
 #   kind=ast,
 #   comment=THE shared middle-ellipsis truncation for the compact inventory views: when len(text) > max_chars, emit exactly max_chars characters as head...tail with a 60/40 head bias (floor(budget*0.60) head, remainder tail); max_chars 0/None disables truncation and 1 yields a bare ellipsis. Both cut boundaries are adjusted through the ONE _emoji_component_end authority so a recognized emoji/ZWJ/variation-selector component is never bisected (a straddling component is dropped from the head entirely; the tail never begins mid-component). Pure; no I/O.,
 # ]
@@ -4952,7 +4934,7 @@ def _middle_ellipsis(text: Any, max_chars: int | None) -> str:
 # @beacon[
 #   id=anchor-widget@render-anchor-tree-raw-text,
 #   role=_render_anchor_tree_raw_text(anchor_tree, global_count, local_count, show_local, compact, max_chars, favorites_only, favorites_fallback, favorite_count, total_dock_count, favorite_tag_hint),
-#   slice_labels=nexus--note-sessions,nexus--glimpse-extension,ra-workflowy-cache,nexus--anchors,
+#   slice_labels=ra-workflowy-cache,nexus--anchors,
 #   kind=ast,
 #   comment=Pure anchor-inventory raw-text serializer: renders the anchor-only tree as a UUID-left / indented-name-right text outline. Domain serializer like Lightning Rod gather, deliberately NOT a Markdown/node-tree render or Stage-1/Stage-2 path. TWO modes: legacy (the defaults -- byte-for-byte the established widget clipboard format: full 36-char UUID column, blank line per row, '  [local]' suffix) and compact=True (the consolidated anchor.dock.list default: an 8-char resolver-compatible [prefix] column that NEVER indents -- only the Dock name receives two spaces per Dock-ancestry level -- plus ' ⭐' favorite (BEFORE ' Ⓛ') and ' Ⓛ' local markers, no blank spacer rows, and a one-line teaching header ending detail='full' for JSON). The favorites kwargs (favorites_only EFFECTIVE value, favorites_fallback, favorite_count, total_dock_count, favorite_tag_hint) drive the compact header grammar ONLY -- fallback header says 'no favorites configured: showing all' + the composed #base--word hint; an effective favorites header reports shown/favorites/hidden counts with the 'favorites_only=false to show' teaching. Legacy mode IGNORES every favorites kwarg (byte-identical).,
 # ]
@@ -5110,12 +5092,6 @@ def _render_anchor_tree_raw_text(
 class WorkFlowyClientNexus(WorkFlowyClientEtch):
     """NEXUS pipeline operations - extends Etch."""
 
-    # @beacon[
-    #   id=auto-beacon@WorkFlowyClientNexus._get_nexus_dir-wr37,
-    #   role=ƒ _get_nexus_dir(self, nexus_tag: str),
-    #   slice_labels=nexus--glimpse-extension,core-v1-keep,
-    #   kind=ast,
-    # ]
     def _get_nexus_dir(self, nexus_tag: str) -> str:
         """Resolve base directory for a CORINTHIAN NEXUS run."""
         base_dir = get_nexus_runs_base_dir()
@@ -5155,7 +5131,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.workflowy_glimpse-yqpd,
     #   role=_strip_cartographer_metadata_from_note_for_preview(note: str),
-    #   slice_labels=nexus--glimpse-extension,core-v1-keep,nexus--md-preview,
+    #   slice_labels=nexus--md-preview,
     #   kind=ast,
     #   comment=Ignite,
     # ]
@@ -5280,7 +5256,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus._strip_workflowy_dom_markup_for_preview-9582,
     #   role=WorkFlowyClientNexus._strip_workflowy_dom_markup_for_preview,
-    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+    #   slice_labels=nexus--md-preview,
     #   kind=ast,
     # ]
     def _strip_workflowy_dom_markup_for_preview(
@@ -5344,7 +5320,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     @staticmethod
     # @beacon[
     #   id=carto-rev-md-preview@fence-structural-hazards,
-    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+    #   slice_labels=nexus--md-preview,
     #   kind=ast,
     #   comment=Hazard-fence literal heading-like body lines (^ {0,3}#{1,64} + ws/eol) in the structural branch of the markdown-preview walk so a note's '#'/'##' line (e.g. a source-file '#'-comment) cannot masquerade as a real heading and corrupt the fused hierarchy. Fence-aware (respects existing fences), start-of-line #tags left alone, dynamic backtick fence length. This is the §5 source-comment-fencing keeper.,
     # ]
@@ -5441,7 +5417,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus._strip_cartographer_metadata_from_tree_for_preview-l13j,
     #   role=WorkFlowyClientNexus._strip_cartographer_metadata_from_tree_for_preview,
-    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+    #   slice_labels=nexus--md-preview,
     #   kind=ast,
     # ]
     def _strip_cartographer_metadata_from_tree_for_preview(cls, node: dict[str, Any]) -> None:
@@ -5461,7 +5437,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus._md_depth_from_note_for_preview-l063,
     #   role=WorkFlowyClientNexus._md_depth_from_note_for_preview,
-    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,glimpse-render,
+    #   slice_labels=nexus--md-preview,glimpse-render,
     #   kind=ast,
     # ]
     def _md_depth_from_note_for_preview(cls, note: str) -> int | None:
@@ -5530,7 +5506,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     @staticmethod
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus._is_markdown_heading_reset_sentinel,
-    #   slice_labels=nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+    #   slice_labels=nexus--md-preview,
     #   kind=ast,
     #   comment=MARKDOWN heading-level reset sentinel detector for the unified markdown-preview walk; leading token == 'MARKDOWN' (all caps, ':'/'-'/ws delimited) after left/right decoration strip. Sole renderer (the JS twin was deleted July 2026),
     # ]
@@ -5601,7 +5577,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     @classmethod
     # @beacon[
     #   id=glimpse-path@_build_abs_path_map_for_preview,
-    #   slice_labels=nexus--glimpse-extension,nexus--md-preview,nexus-path-resolution-logic,core-v1-keep,
+    #   slice_labels=nexus--md-preview,nexus-path-resolution-logic,
     #   kind=ast,
     #   comment=Build a flat {uuid: abs_path} map for Cartographer FILE/FOLDER/ROOT nodes in a GLIMPSE preview tree, used by FULL (UUID/JSON) mode to surface on-disk paths inline. Resolves via resolve_cartographer_path_from_node over shadow copies (synthesized parent_id); never mutates the source tree,
     # ]
@@ -5659,9 +5635,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     @classmethod
     # @beacon[
     #   id=carto-rev-md-preview@compute-rebase-policy-for-forest,
-    #   slice_labels=nexus--glimpse-extension,nexus--md-preview,core-v1-keep,build-v1,
+    #   slice_labels=nexus--md-preview,
     #   kind=ast,
-    #   comment=Phase 0.5 Step 4 (ap:EXECLDG) rebase-baseline PRODUCER: precompute the per-file / per-heading H1 rebase baseline for a forest ONCE, keyed by the RENDER-FOREST _index_path (same coordinate system _build_markdown_preview_from_tree / _iter_markdown_focus_rows use -- (top_index,) seed, index_path+(ci,) per child, ALL children incl. sentinels enumerated). Records _min_md_depth_in_subtree(node) at every node the composer's two rebase call-sites query -- a Cartographer file/folder/root node (parse_path_or_root_from_note) OR an md-heading node (_md_depth_from_note_for_preview>0) -- but ONLY when that shallowest depth is a REAL int, so a source/no-md-heading subtree stores NO entry and the composer's inline-None fallback matches byte-for-byte (no None-value vs absent-key ambiguity). Computed from the UNPRUNED document_forest so a later focus prune cannot shift the shallowest-visible depth (hazard-b immune by construction, v3.3 #2 covers BOTH root kinds). Returns a frozen RenderPolicy carrying ONLY the rebase map (body-suppression sets stay empty until Steps 6/7). Pure/read-only; the input forest is never mutated.
+    #   comment=Phase 0.5 Step 4 (ap:EXECLDG) rebase-baseline PRODUCER: precompute the per-file / per-heading H1 rebase baseline for a forest ONCE, keyed by the RENDER-FOREST _index_path (same coordinate system _build_markdown_preview_from_tree / _iter_markdown_focus_rows use -- (top_index,) seed, index_path+(ci,) per child, ALL children incl. sentinels enumerated). Records _min_md_depth_in_subtree(node) at every node the composer's two rebase call-sites query -- a Cartographer file/folder/root node (parse_path_or_root_from_note) OR an md-heading node (_md_depth_from_note_for_preview>0) -- but ONLY when that shallowest depth is a REAL int, so a source/no-md-heading subtree stores NO entry and the composer's inline-None fallback matches byte-for-byte (no None-value vs absent-key ambiguity). Computed from the UNPRUNED document_forest so a later focus prune cannot shift the shallowest-visible depth (hazard-b immune by construction, v3.3 #2 covers BOTH root kinds). Returns a frozen RenderPolicy carrying ONLY the rebase map (body-suppression sets stay empty until Steps 6/7). Pure/read-only; the input forest is never mutated.,
     # ]
     def _compute_rebase_policy_for_forest(
         cls, nodes: list[dict[str, Any]] | None
@@ -5770,9 +5746,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     @staticmethod
     # @beacon[
     #   id=carto-rev-md-preview@clone-forest-preserving-notes,
-    #   slice_labels=nexus--glimpse-extension,nexus--md-preview,core-v1-keep,build-v1,
+    #   slice_labels=nexus--md-preview,
     #   kind=ast,
-    #   comment=Phase 0.5 Step 5 hygiene helper: deep-ish clone a render/document forest into fresh node dicts + fresh child lists, preserving id/name/note/metadata byte-for-byte and never mutating/aliasing the caller's input. Used by materialize_from_document_forest so MaterializedRenderDocument owns its internal forests instead of merely holding a shallow list copy of the caller's mutable node dicts -- keeping the 'server-internal immutable result / input never mutated' invariant honest. Iterative (explicit stack) to avoid recursion limits on very deep Workflowy trees. Non-dict children are ignored, matching the renderer/enumerator's dict-child semantics.
+    #   comment=Phase 0.5 Step 5 hygiene helper: deep-ish clone a render/document forest into fresh node dicts + fresh child lists, preserving id/name/note/metadata byte-for-byte and never mutating/aliasing the caller's input. Used by materialize_from_document_forest so MaterializedRenderDocument owns its internal forests instead of merely holding a shallow list copy of the caller's mutable node dicts -- keeping the 'server-internal immutable result / input never mutated' invariant honest. Iterative (explicit stack) to avoid recursion limits on very deep Workflowy trees. Non-dict children are ignored, matching the renderer/enumerator's dict-child semantics.,
     # ]
     def _clone_forest_preserving_notes(
         nodes: list[dict[str, Any]] | None,
@@ -5814,7 +5790,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     @classmethod
     # @beacon[
     #   id=carto-rev-md-preview@materialize-from-document-forest,
-    #   slice_labels=nexus--glimpse-extension,nexus--md-preview,core-v1-keep,build-v1,glimpse-render,
+    #   slice_labels=nexus--md-preview,glimpse-render,
     #   kind=ast,
     #   comment=Phase 0.5 Step 5 (ap:EXECLDG) the SHARED MATERIALIZER CORE: build a MaterializedRenderDocument from a concrete document_forest + a (canonical or None) focus. This is the ONE place row construction, focus resolution (exact-or-error), render_forest construction, and render-forest-keyed policy live -- the producers (render_stage2_filter_sort, _render_slice_row_view, compose_markdown_modal_view, the DOM-capture dispatch, and -- Unit C, ap:W53A69 -- the bare live-DOM GLIMPSE compose in workflowy_glimpse, BOTH its in-memory and output_file-fallback sites) differ ONLY in how they obtain document_forest and converge here. OWNS: (1) document_rows via _iter_markdown_focus_rows over the UNPRUNED document_forest (focus never shrinks the top-half list); (2) focus resolution via _resolve_focus_index_path + _node_uuid_at_index_path round-trip -- a canonical focus that fails to resolve raises FocusResolutionError (exact-or-error §5-Correction#3/§9; NO whole-document / first-occurrence / uuid-set degrade), a root-row focus (top-level node, empty ancestor_path) is treated as the whole rooted document, and None renders the whole document; (3) render_forest via a NOTE-PRESERVING option-Y builder (_focused_render_forest_with_origin) that keeps every retained note INTACT (v3.1 hazard-a) and records each render node's ORIGIN document index_path so policy can be re-keyed exactly; (4) policy_by_occurrence: rebase VALUES computed from the UNPRUNED document_forest (hazard-b immune) then RE-KEYED to render-forest coords via the origin map (v3.3 #2) -- NOT recomputed over the pruned tree (which would lose an off-path sibling's shallower depth) -- PLUS the cause-labeled body-suppression sets: breadcrumb (focus spine, occurrence-keyed), deprecated (uuid-keyed), and, when the producer passes chronological=True, the U6 CHRONOLOGICAL-ANCESTOR cause (ap:E03BN3, Dan's ruling 'any chronological sort of any form never displays ancestor notes'): the occurrence/index-path-keyed STRICT PREFIXES of collect_leaf_branches(render_forest) -- every non-leaf of the FINAL forest (root included when non-leaf) renders heading-only, leaf notes print, computed ONLY here (never uuid-keyed, never producer-side; the ancestor_notes teaching opt-out is folded into the boolean by the producer); (5) focused node_count/depth over render_forest. Pure: builds shadow dicts; the input document_forest is never mutated. WIRED since Phase 0.5 Steps 6-12b (ap:S12BREMAIN / ap:S12BSURG): every production render path materializes through it, and the composer (_build_markdown_preview_from_tree) is focus-agnostic, consuming render_forest + policy_by_occurrence.,
     # ]
@@ -6222,7 +6198,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     @staticmethod
     # @beacon[
     #   id=carto-rev-md-preview@focused-render-forest-with-origin,
-    #   slice_labels=nexus--glimpse-extension,nexus--md-preview,core-v1-keep,build-v1,glimpse-render,
+    #   slice_labels=nexus--md-preview,glimpse-render,
     #   kind=ast,
     #   comment=Phase 0.5 Step 5 helper: build the NOTE-PRESERVING option-Y render_forest for a resolved focus_index_path AND record each render node's ORIGIN document index_path (the render->document coordinate bridge the materializer uses to re-key the rebase policy). Unlike the legacy _prune_forest_to_focus_index_path -- which BLANKS breadcrumb notes (note='') and so both violates the v3.1 hazard-a no-blank invariant AND destroys the Path:/MD_PATH: header the rebase baseline + abs-path leader need -- this keeps EVERY retained note byte-for-byte intact (body suppression is a render POLICY, applied later, not a tree mutation). Shape is identical option-Y: nodes strictly ABOVE the focused node N keep only their single on-path child; N keeps its FULL subtree. Returns (render_forest, render_ip->doc_ip map) where both index_paths are list-rooted in their OWN forest's coordinate system (render coords for the new tree, document coords for the original). Pure: shadow dicts, input never mutated.,
     # ]
@@ -6304,9 +6280,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     @staticmethod
     # @beacon[
     #   id=carto-rev-md-preview@multi-focus-render-forest-with-origin,
-    #   slice_labels=nexus--glimpse-extension,nexus--md-preview,core-v1-keep,build-v1,f8-expand,
+    #   slice_labels=nexus--md-preview,
     #   kind=ast,
-    #   comment=Phase 1 multi-select (ap:MULTISEL) MINIMAL-COVERING-SUBTREE builder -- the multi-row sibling of _focused_render_forest_with_origin. Given a SET of occurrence-exact focus_index_paths resolved over the SAME document_forest, build the note-preserving render_forest that is the UNION of every selected row's option-Y breadcrumb spine (shared prefixes coalesce naturally), where every SELECTED node keeps its FULL occurrence-specific subtree and every strictly-above breadcrumb ancestor keeps ONLY its on-path children. ANCESTOR-ABSORBS-DESCENDANT: a selected index_path that is a strict prefix of another selected index_path is a FULL node whose subtree already contains the deeper selection, so the deeper one is subsumed (rendered inside the ancestor's full subtree, never double-rendered, never treated as breadcrumb). Notes preserved byte-for-byte (v3.1 hazard-a; body suppression is render policy). Returns (render_forest, render_ip->doc_ip map) exactly like the single-focus sibling so the materializer re-keys the rebase policy + computes the breadcrumb-suppression union identically. Pure: shadow dicts, input never mutated. mode='row' single-select deliberately still uses the single-focus helper (byte-identical regression anchor); this runs ONLY for mode='rows'.
+    #   comment=Phase 1 multi-select (ap:MULTISEL) MINIMAL-COVERING-SUBTREE builder -- the multi-row sibling of _focused_render_forest_with_origin. Given a SET of occurrence-exact focus_index_paths resolved over the SAME document_forest, build the note-preserving render_forest that is the UNION of every selected row's option-Y breadcrumb spine (shared prefixes coalesce naturally), where every SELECTED node keeps its FULL occurrence-specific subtree and every strictly-above breadcrumb ancestor keeps ONLY its on-path children. ANCESTOR-ABSORBS-DESCENDANT: a selected index_path that is a strict prefix of another selected index_path is a FULL node whose subtree already contains the deeper selection, so the deeper one is subsumed (rendered inside the ancestor's full subtree, never double-rendered, never treated as breadcrumb). Notes preserved byte-for-byte (v3.1 hazard-a; body suppression is render policy). Returns (render_forest, render_ip->doc_ip map) exactly like the single-focus sibling so the materializer re-keys the rebase policy + computes the breadcrumb-suppression union identically. Pure: shadow dicts, input never mutated. mode='row' single-select deliberately still uses the single-focus helper (byte-identical regression anchor); this runs ONLY for mode='rows'.,
     # ]
     def _multi_focus_render_forest_with_origin(
         document_forest: list[dict[str, Any]],
@@ -6481,7 +6457,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus._build_markdown_preview_from_tree-1m02,
     #   role=ƒ _build_markdown_preview_from_tree(cls, nodes),
-    #   slice_labels=nexus--glimpse-extension,nexus--md-preview,core-v1-keep,glimpse-render,
+    #   slice_labels=nexus--md-preview,glimpse-render,
     #   kind=ast,
     #   comment=Unified interleaved markdown-preview walk for GLIMPSE markdown mode + output_file write AND the docked Markdown modal (via compose_markdown_modal_view). Renders Markdown-mapped files (per-file H1 rebase) AND non-Markdown structural subtrees in one pass, with file-exit re-anchoring and MARKDOWN reset sentinel. The root_in_non_md_file seed (default False) lets a caller mark the render ROOT as living inside a non-Markdown source file when its FILE node is above the received tree (zoom-inside-.py fix) so source '#'-comment notes are not mis-promoted to headings; visible in-tree file boundaries still re-seed their own subtrees. SOLE renderer (the JS twin collectVisibleMarkdownTree was deleted July 2026),
     # ]
@@ -7809,7 +7785,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     @staticmethod
     # @beacon[
     #   id=carto-rev-md-modal@normalize-visible-tree,
-    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,live-dom,
+    #   slice_labels=nexus--md-preview,live-dom,
     #   kind=ast,
     #   comment=Coerce the browser's docked-modal payload ({root,children} or a nested root) into one nested root node dict for the markdown-preview composer; returns None when unusable.,
     # ]
@@ -7843,7 +7819,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     @staticmethod
     # @beacon[
     #   id=carto-rev-md-modal@flatten-tree,
-    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+    #   slice_labels=nexus--md-preview,
     #   kind=ast,
     #   comment=DFS pre-order flatten of the docked-modal visible tree -> (ordered uuid/node pairs, by_id with synthesized parent_id, parent_of); drives option-Y focus paths, the root match, and the UUID-set membership staleness intersect.,
     # ]
@@ -7884,7 +7860,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=carto-rev-md-modal@iter-row-records,
-    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,glimpse-render,
+    #   slice_labels=nexus--md-preview,glimpse-render,
     #   kind=ast,
     #   comment=THE SINGLE SOURCE OF TRUTH for modal row identity + occurrence. One preorder DFS over the render forest (list of top-level nodes) that, for every non-empty-uuid node (Workflowy 'Home'/sentinel nodes are transparent: skipped as rows, NOT added to ancestor_path, but DO consume an index slot so the structural index_path still routes through them), emits a record carrying BOTH the PUBLIC identity triple (uuid, ancestor_path[non-empty uuids only], occurrence[per-(uuid,ancestor_path) run-length ordinal]) AND a PRIVATE list-rooted _index_path (child-index route from the forest down to the node, INCLUDING sentinel hops). _build_modal_rows strips the private field; the focused composer resolves a clicked triple to its exact _index_path and prunes positionally -- so the row list, the server match, and the rendered focus can never disagree on which occurrence a click means (drift-proof by construction). LIST-ROOTED: index_path[0] selects the top-level node in `nodes`.,
     # ]
@@ -7971,7 +7947,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=carto-rev-md-modal@resolve-focus-index-path,
-    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,glimpse-render,
+    #   slice_labels=nexus--md-preview,glimpse-render,
     #   kind=ast,
     #   comment=Resolve a clicked PUBLIC row identity (uuid + root-first ancestor_path + occurrence) to its PRIVATE list-rooted _index_path by matching against _iter_markdown_focus_rows over the SAME forest the composer will render. The single bridge between 'what the user clicked' and 'which exact node the composer focuses', so occurrence can never be mis-resolved. Returns the index_path list, or None when no row matches (caller renders whole-tree / stale message).,
     # ]
@@ -8009,9 +7985,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     @staticmethod
     # @beacon[
     #   id=carto-rev-md-modal@node-uuid-at-index-path,
-    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+    #   slice_labels=nexus--md-preview,
     #   kind=ast,
-    #   comment=Round-trip verifier for occurrence-exact focus: follow a list-rooted index_path (index_path[0] selects the top-level node in `nodes`, the rest are child indices) back down the SAME forest and return the landed node's uuid (or None if the path runs off the tree). Callers assert this equals the clicked uuid before trusting focus_index_path, so a resolved path that does not land on the expected node fails loud (falls back to whole-tree) rather than silently focusing the wrong node.
+    #   comment=Round-trip verifier for occurrence-exact focus: follow a list-rooted index_path (index_path[0] selects the top-level node in `nodes`, the rest are child indices) back down the SAME forest and return the landed node's uuid (or None if the path runs off the tree). Callers assert this equals the clicked uuid before trusting focus_index_path, so a resolved path that does not land on the expected node fails loud (falls back to whole-tree) rather than silently focusing the wrong node.,
     # ]
     def _node_uuid_at_index_path(
         nodes: list[dict[str, Any]] | None,
@@ -8039,9 +8015,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=carto-rev-md-modal@clone-subtree-at-index-path,
-    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,f8-expand,build-v1,
+    #   slice_labels=nexus--md-preview,
     #   kind=ast,
-    #   comment=JOB B (Phase 0.5 Step 10, ap:EXECLDG section 6): the DOMAIN RE-ROOT primitive for the Scoped Lightning Rod occurrence-exact re-root pre-step. Follows a resolved list-rooted index_path and returns a shadow-cloned copy of the LANDED node WITH its full subtree (all notes intact) and NO breadcrumb ancestors -- the exact-occurrence subtree, nothing above it. This is deliberately DISTINCT from JOB A (the render-focus option-Y projection -- the shared materializer's _focused_render_forest_with_origin -- which KEEPS the modal-root breadcrumb heading-only above N because a rendered focused view needs that context). Job B narrows a SEARCH DOMAIN and wants ONLY the occurrence's subtree, so a separate narrowly-named primitive keeps the two jobs from sharing one helper (separating them IS the point -- reusing one helper for both would preserve the seam under a new name). NOTE (Steps 12a/12b): the earlier full/UUID-mode Job-A helper _prune_forest_to_focus_index_path was deleted (Step 12a) once the materializer core took over full-mode focus, and the composer's own in-walk focus pruning was deleted (Step 12b sub-commit 3b) -- so Job A now lives SOLELY in the shared materializer (materialize_from_document_forest -> _focused_render_forest_with_origin) and Job A / Job B are fully separate surfaces. Pure: shadow dicts + fresh child lists; the input forest is never mutated. Returns None on a None/empty/out-of-range index_path (the caller guards on isinstance(dict)).
+    #   comment=JOB B (Phase 0.5 Step 10, ap:EXECLDG section 6): the DOMAIN RE-ROOT primitive for the Scoped Lightning Rod occurrence-exact re-root pre-step. Follows a resolved list-rooted index_path and returns a shadow-cloned copy of the LANDED node WITH its full subtree (all notes intact) and NO breadcrumb ancestors -- the exact-occurrence subtree, nothing above it. This is deliberately DISTINCT from JOB A (the render-focus option-Y projection -- the shared materializer's _focused_render_forest_with_origin -- which KEEPS the modal-root breadcrumb heading-only above N because a rendered focused view needs that context). Job B narrows a SEARCH DOMAIN and wants ONLY the occurrence's subtree, so a separate narrowly-named primitive keeps the two jobs from sharing one helper (separating them IS the point -- reusing one helper for both would preserve the seam under a new name). NOTE (Steps 12a/12b): the earlier full/UUID-mode Job-A helper _prune_forest_to_focus_index_path was deleted (Step 12a) once the materializer core took over full-mode focus, and the composer's own in-walk focus pruning was deleted (Step 12b sub-commit 3b) -- so Job A now lives SOLELY in the shared materializer (materialize_from_document_forest -> _focused_render_forest_with_origin) and Job A / Job B are fully separate surfaces. Pure: shadow dicts + fresh child lists; the input forest is never mutated. Returns None on a None/empty/out-of-range index_path (the caller guards on isinstance(dict)).,
     # ]
     @staticmethod
     def clone_subtree_at_index_path(
@@ -8113,7 +8089,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=carto-rev-md-modal@build-rows,
-    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+    #   slice_labels=nexus--md-preview,
     #   kind=ast,
     #   comment=Build the ORDERED flat row list the docked-modal TOP-HALF tree view renders. Thin wrapper over _iter_markdown_focus_rows (the SINGLE occurrence authority): runs it over [render_root] and strips the private _index_path, leaving each row's PUBLIC identity triple (uuid, ancestor_path, occurrence) + depth + display name. Sharing the enumerator with the focused composer's index-path resolver guarantees the row list and the rendered focus can never disagree on occurrence. name is DOM-markup-stripped for display; the browser supplies its own per-uuid kind/halo (child-visibility is a DOM concern), so this row carries order + structure + identity; and (Aug 2026) when cache_by_id is passed it ALSO stamps each row's own created/modified epoch-seconds (joined from the /nodes-export cache) -- additive presentation-only metadata for the client's per-row hover tooltip + leaf-driven day-change timeline, NEVER part of selection/occurrence identity.,
     # ]
@@ -8191,9 +8167,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=slice-groups@render-slice-row-view,
-    #   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+    #   slice_labels=nexus--md-preview,
     #   kind=ast,
-    #   comment=Render ONE Apply-slice tree-view row's option-Y view from an already-projected (and optionally sorted) slice tree. STEP 12b (ap:S12BREMAIN): MATERIALIZER-DRIVEN -- mints a CANONICAL row focus from the clicked (uuid, ancestor_path, occurrence) triple (only when it resolves occurrence-exactly + round-trips), calls the ONE shared materializer core materialize_from_document_forest to get the NOTE-PRESERVING render_forest + render-forest-keyed policy, then renders via _build_markdown_preview_from_tree with render_policy and NO loose focus_*/body_suppressed_ids side channels. Occurrence-exactness + breadcrumb (occurrence-keyed) + surviving---deprecated (uuid-keyed, via deprecated_ids=body_suppressed_ids) body suppression are all owned by the policy. A root/falsy/unresolvable focus degrades to focus=None (whole tree) -- unchanged here (the exact-or-error flip is a later sub-commit; per-row is guarded exact-triple-or-stale upstream in _handle_render_slice_modal). Used by BOTH the snapshot pre-render (per row, keyed by _slice_row_key) and the single on-demand render_slice_row path.
+    #   comment=Render ONE Apply-slice tree-view row's option-Y view from an already-projected (and optionally sorted) slice tree. STEP 12b (ap:S12BREMAIN): MATERIALIZER-DRIVEN -- mints a CANONICAL row focus from the clicked (uuid, ancestor_path, occurrence) triple (only when it resolves occurrence-exactly + round-trips), calls the ONE shared materializer core materialize_from_document_forest to get the NOTE-PRESERVING render_forest + render-forest-keyed policy, then renders via _build_markdown_preview_from_tree with render_policy and NO loose focus_*/body_suppressed_ids side channels. Occurrence-exactness + breadcrumb (occurrence-keyed) + surviving---deprecated (uuid-keyed, via deprecated_ids=body_suppressed_ids) body suppression are all owned by the policy. A root/falsy/unresolvable focus degrades to focus=None (whole tree) -- unchanged here (the exact-or-error flip is a later sub-commit; per-row is guarded exact-triple-or-stale upstream in _handle_render_slice_modal). Used by BOTH the snapshot pre-render (per row, keyed by _slice_row_key) and the single on-demand render_slice_row path.,
     # ]
     @classmethod
     def _render_slice_row_view(
@@ -8328,9 +8304,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=slice-groups@leaf-count-from-row,
-    #   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+    #   slice_labels=nexus--md-preview,
     #   kind=ast,
-    #   comment=Feature LEAF COUNT: over the FINAL rendered slice forest, count the LEAF nodes from a clicked tree-view row DOWN to the end of the render order -- exactly the `since='last N'` value a user would pass to keep 'this row and everything below it'. Single-sourced on the SAME primitives everything else uses: collect_leaf_branches (the ONE leaf definition, shared with the sort / since window / since item-count) supplies the ordered leaf branches, and the occurrence authority _iter_markdown_focus_rows (via _resolve_focus_index_path) resolves the clicked (uuid, ancestor_path, occurrence) triple to the exact focused node object. 'From the row down' = leaves whose branch passes THROUGH the focused node (its subtree, a contiguous DFS run) plus every leaf after it = total_leaves - (index of the first leaf-branch containing the focused node, by object identity). focus None / root -> the whole document's leaf count. Returns None on a stale/unresolvable focus so the caller omits the label rather than showing a wrong number.
+    #   comment=Feature LEAF COUNT: over the FINAL rendered slice forest, count the LEAF nodes from a clicked tree-view row DOWN to the end of the render order -- exactly the `since='last N'` value a user would pass to keep 'this row and everything below it'. Single-sourced on the SAME primitives everything else uses: collect_leaf_branches (the ONE leaf definition, shared with the sort / since window / since item-count) supplies the ordered leaf branches, and the occurrence authority _iter_markdown_focus_rows (via _resolve_focus_index_path) resolves the clicked (uuid, ancestor_path, occurrence) triple to the exact focused node object. 'From the row down' = leaves whose branch passes THROUGH the focused node (its subtree, a contiguous DFS run) plus every leaf after it = total_leaves - (index of the first leaf-branch containing the focused node, by object identity). focus None / root -> the whole document's leaf count. Returns None on a stale/unresolvable focus so the caller omits the label rather than showing a wrong number.,
     # ]
     @classmethod
     def _leaf_count_from_row(
@@ -8426,7 +8402,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=carto-rev-md-modal@cache-nodes-by-id,
-    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+    #   slice_labels=nexus--md-preview,
     #   kind=ast,
     #   comment=Build the zoom-proof uuid->node map from the /nodes-export cache for the docked-modal render context; fail-soft to {} only for genuinely unavailable cache reads. S03-CR-03: a missing operation boundary (CacheViewError) is a migration bug and now fails CLOSED — never silently render the modal without cache context.,
     # ]
@@ -8453,7 +8429,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     @staticmethod
     # @beacon[
     #   id=carto-rev-md-modal@root-regime-seed,
-    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,nexus-path-resolution-logic,core-v1-keep,
+    #   slice_labels=nexus--md-preview,nexus-path-resolution-logic,
     #   kind=ast,
     #   comment=Shared root-regime seed for the markdown-preview composer (zoom-inside-source-file fix). Returns True iff root_uuid classifies (via the zoom-proof cache walk _classify_node_map_state) as INSIDE a non-Markdown source file (state='inside_file', non-.md/.markdown file_path). Single source of truth used by BOTH the docked modal (_build_modal_render_context) and the as_markdown GLIMPSE path so GLIMPSE==modal output is preserved; fail-soft False on FILE/FOLDER/UNMAPPED/inside-.md roots and on any cache miss.,
     # ]
@@ -8509,7 +8485,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=carto-rev-md-modal@abs-path-overrides,
-    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,nexus-path-resolution-logic,core-v1-keep,
+    #   slice_labels=nexus--md-preview,nexus-path-resolution-logic,
     #   kind=ast,
     #   comment=Resolve zoom-proof absolute on-disk path leaders {uuid: abs_path} for visible Path:/Root: file/folder nodes against the cache (full ancestry) via resolve_cartographer_path_from_node; best-effort, unresolved nodes omitted. This is why a file leader survives even when the modal is zoomed BELOW the Root:/folder ancestors.,
     # ]
@@ -8549,7 +8525,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     @staticmethod
     # @beacon[
     #   id=carto-rev-md-modal@staleness-phase1,
-    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+    #   slice_labels=nexus--md-preview,
     #   kind=ast,
     #   comment=Membership staleness gate for the docked modal (the ONLY staleness check; there is no node-content comparison): returns the DOM-only UUIDs absent from the /nodes-export cache (a structural add the cache hasn't ingested). Any such UUID => stale. Inverse direction (hidden cache nodes) is deliberately NOT staleness. No refresh forced (detect+warn); fail-soft [] when cache unavailable.,
     # ]
@@ -8584,7 +8560,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     @staticmethod
     # @beacon[
     #   id=carto-rev-md-modal@intersection-root,
-    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+    #   slice_labels=nexus--md-preview,
     #   kind=ast,
     #   comment=Best-effort intersection render tree for the docked modal's phase-1 UUID-MISMATCH case: prunes the DOM tree so the rendered LEAF set is a SUBSET of the DOM leaf set (keep cache-matched leaves + their DOM ancestors, prune dead branches, prefer DOM-sent name/note). Returns None when nothing survives so the caller can message the refresh-cache case.,
     # ]
@@ -8666,9 +8642,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     @staticmethod
     # @beacon[
     #   id=carto-rev-md-modal@branch-timestamp-key,
-    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,f8-expand,
+    #   slice_labels=nexus--md-preview,
     #   kind=ast,
-    #   comment=THE single branch-date rule shared by the timestamp SORT (_reorder_tree_by_timestamp) and the GLIMPSE `since` window/curation-cursor pivot. Given a root->leaf branch as a list of (uuid, node) and the sort_by ('created' | 'modified'), returns the branch's comparison timestamp: created = the LEAF's own createdAt; modified = max(modifiedAt) over EVERY node on the branch. Returns None when the timestamp is unavailable (uuid absent from cache / no int value). Factored out so the sort and the `since` filter can NEVER drift on what a branch's date means -- both call this.
+    #   comment=THE single branch-date rule shared by the timestamp SORT (_reorder_tree_by_timestamp) and the GLIMPSE `since` window/curation-cursor pivot. Given a root->leaf branch as a list of (uuid, node) and the sort_by ('created' | 'modified'), returns the branch's comparison timestamp: created = the LEAF's own createdAt; modified = max(modifiedAt) over EVERY node on the branch. Returns None when the timestamp is unavailable (uuid absent from cache / no int value). Factored out so the sort and the `since` filter can NEVER drift on what a branch's date means -- both call this.,
     # ]
     def _branch_timestamp_key_static(
         branch: list[tuple[str, dict[str, Any]]],
@@ -8705,7 +8681,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     @staticmethod
     # @beacon[
     #   id=carto-rev-md-modal@reorder-by-timestamp,
-    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+    #   slice_labels=nexus--md-preview,
     #   kind=ast,
     #   comment=SHARED timestamp-sort pre-pass for the Markdown modal AND as_markdown GLIMPSE. Reorders a visible node tree by leaf createdAt (created sort) or branch-max modifiedAt (modified sort), then trie-merges the sorted root->leaf branches so a shared ancestor straddled by an out-of-cluster branch correctly RE-EMITS its file leader/breadcrumb. sort_by=None is identity passthrough (current behavior). Returns a NEW shadow tree (inputs never mutated); the composer's regime-threading + file-rebase + md-in-md all stay correct by construction because every leaf keeps its FULL ancestor path. Keys are joined from the /nodes-export cache by UUID (the DOM payload has no timestamps); a UUID absent from the cache sinks last (defensive; the modal already flags true desync via membership staleness). Branch-date rule delegated to _branch_timestamp_key_static so the SORT and the GLIMPSE `since` pivot share ONE definition.,
     # ]
@@ -8756,7 +8732,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=carto-rev-md-modal@render-context,
-    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,nexus-path-resolution-logic,core-v1-keep,
+    #   slice_labels=nexus--md-preview,nexus-path-resolution-logic,
     #   kind=ast,
     #   comment=The heart of the DOM<->cache sync layer for the docked Markdown modal: computes ALL tree-global render invariants ONCE (normalized root, flatten, cache map, zoom-proof abs-path overrides, root-regime seed, membership-staleness UUID-set verdict, intersection-pruned render_root) so both the single-view and snapshot composer paths reuse it. Reconciles the visible-only DOM tree against the zoom-proof /nodes-export cache without forcing a rate-limited refresh. NOTE: staleness is a UUID-SET MEMBERSHIP check only -- there is NO node content (NAME/NOTE) comparison (removed as unwinnable; see TODO anchor). Accepts an optional sort_by/sort_direction that reorders render_root (and re-flattens render_ordered/by_id/parent_of) via _reorder_tree_by_timestamp so option-Y focus paths + snapshot rows + the composer all see the SAME sorted tree.,
     # ]
@@ -9069,7 +9045,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=carto-rev-md-modal@compose-view,
-    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+    #   slice_labels=nexus--md-preview,
     #   kind=ast,
     #   comment=Compose ONE docked-modal row's option-Y Markdown view server-side (the canonical single source of truth shared with as_markdown GLIMPSE). Builds the shared render context (or reuses a prebuilt one), resolves the clicked focus occurrence-exactly (sorted branch from the supplied ancestor_path+occurrence; unsorted branch via the Step-9 scalar-focus bridge over render_parent_of, canonicalized occurrence=0), FAILS LOUD (focus_unresolved) on a requested-but-unresolvable leaf. STEP 12b (ap:S12BREMAIN): MATERIALIZER-DRIVEN -- mints a CANONICAL row focus from the resolved focus_index_path and routes through the ONE shared materializer core materialize_from_document_forest, feeding the composer render_forest + render_policy (breadcrumb body suppression occurrence/index-path keyed) with NO loose focus_* side channels; abs_path_overrides still forwarded (zoom-proof leaders survive over the note-preserving render_forest). Returns markdown + truncated + root_matched + membership-staleness cache_stale/stale_nodes (UUID-set check only; no content comparison). Unmatched focus_leaf on a stale/pruned tree -> empty + actionable refresh message.,
     # ]
@@ -9460,7 +9436,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=carto-rev-md-modal@compose-snapshot,
-    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+    #   slice_labels=nexus--md-preview,
     #   kind=ast,
     #   comment=Pre-render EVERY visible row's option-Y view (below-threshold path) returning {uuid:{markdown,truncated}} the browser caches for instant row clicks. Builds the tree-global render context ONCE (cache map / abs-path overrides / UUID-set membership staleness / intersection prune) and reuses it per row, so only the irreducible O(N) per-row render walk remains (the prior per-row context rebuild was gratuitously quadratic-plus).,
     # ]
@@ -9610,9 +9586,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=carto-rev-md-modal@compose-rows-only,
-    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,f8-expand,core-v1-keep,
+    #   slice_labels=nexus--md-preview,
     #   kind=ast,
-    #   comment=ROWS-ONLY docked-modal response (FIX 2 corollary ⑥b): build the SAME render context the snapshot/single paths build (sort + since prune -> render_root) and emit ONLY the ordered tree-view rows via the shared _build_modal_rows authority -- NO per-row markdown compose, so it is O(N) and never triggers the FROZEN-DOM-SINGLE freeze hang. Feeds the frozen top-half list + the occurrence triples that make each subsequent single render occurrence-exact. Reuses _build_modal_render_context + _build_modal_rows verbatim, so row identity cannot drift from the snapshot/single paths.
+    #   comment=ROWS-ONLY docked-modal response (FIX 2 corollary ⑥b): build the SAME render context the snapshot/single paths build (sort + since prune -> render_root) and emit ONLY the ordered tree-view rows via the shared _build_modal_rows authority -- NO per-row markdown compose, so it is O(N) and never triggers the FROZEN-DOM-SINGLE freeze hang. Feeds the frozen top-half list + the occurrence triples that make each subsequent single render occurrence-exact. Reuses _build_modal_render_context + _build_modal_rows verbatim, so row identity cannot drift from the snapshot/single paths.,
     # ]
     def compose_markdown_modal_rows(
         self,
@@ -9701,7 +9677,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.workflowy_glimpse-33h8,
     #   role=workflowy_glimpse(self, node_id, use_efficient_traversal: bool, output_file, suppress_metadata: bool, as_markdown: bool, target_tab, sort_by, sort_direction, headings_only, since, _ws_connection, _ws_queue),
-    #   slice_labels=nexus--glimpse-extension,carto-glimpse-response,core-v1-keep,nexus--md-preview,f8-expand,live-dom,
+    #   slice_labels=nexus--md-preview,live-dom,
     #   kind=ast,
     # ]
     async def workflowy_glimpse(
@@ -10281,9 +10257,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=wslive@raise-if-unknown-endpoint,
-    #   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,core-v1-keep,
+    #   slice_labels=nexus--broker,
     #   kind=ast,
-    #   comment=STEP 3 (WSLIVE) helper: inspect a correlated Direction-A reply and, if it carries the unified endpoint-liveness ghost code 'unknown_endpoint' (emitted by the broker on a targeted resolve-miss / dead forward, or by the SW on a targeted-frame map-miss/purge -- AMENDMENT A), raise a distinct actionable NetworkError naming the ghost + the remedy (the tab was asked to re-register; retry). No auto-retry here (REV3): the broker's detection-site re-register broadcast is the heal and the next identical call is the retry. A non-ghost reply passes through untouched.
+    #   comment=STEP 3 (WSLIVE) helper: inspect a correlated Direction-A reply and, if it carries the unified endpoint-liveness ghost code 'unknown_endpoint' (emitted by the broker on a targeted resolve-miss / dead forward, or by the SW on a targeted-frame map-miss/purge -- AMENDMENT A), raise a distinct actionable NetworkError naming the ghost + the remedy (the tab was asked to re-register; retry). No auto-retry here (REV3): the broker's detection-site re-register broadcast is the heal and the next identical call is the retry. A non-ghost reply passes through untouched.,
     # ]
     def _raise_if_unknown_endpoint(
         self, reply: dict[str, Any] | None, action: str
@@ -10317,7 +10293,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=note-sessions@_ws_request_response,
-    #   slice_labels=nexus--note-sessions,nexus--glimpse-extension,ra-websocket,core-v1-keep,live-dom,nexus--broker,
+    #   slice_labels=live-dom,nexus--broker,
     #   kind=ast,
     #   comment=Generic MCP-initiated WS request/response over the broker: stamps a unique request_id, sends the frame (optionally target_tab OR target_endpoint_id), and consumes ONLY the matching reply off the shared queue (dropping foreign frames). Extracted from workflowy_glimpse so every Direction-A call (GLIMPSE, get_extension_settings, ...) shares one correlation impl. STEP 3 (WSLIVE): a correlated reply carrying code:'unknown_endpoint' is raised as a distinct actionable NetworkError via _raise_if_unknown_endpoint (never returned as data). WSLIVE2 (caller-intent routing): a caller holding a REAL endpoint_id passes target_endpoint_id (NOT laundered through target_tab), so the broker routes via resolve_target_endpoint and a miss is the unknown_browser_endpoint liveness ghost (heal + re-register) rather than an unknown_target_tab routing error; target_endpoint_id wins over target_tab if both are passed.,
     # ]
@@ -10484,9 +10460,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=note-sessions@get_extension_settings,
-    #   slice_labels=nexus--note-sessions,nexus--glimpse-extension,nexus--config,ra-websocket,core-v1-keep,
+    #   slice_labels=nexus--config,
     #   kind=ast,
-    #   comment=MCP-initiated Direction-A WS call: ask the target Workflowy tab for its LIVE extension settings (note-session tags, global tags, default note-sessions parent UUID). Fails loudly if no tab. The second-ever MCP->browser request after GLIMPSE.
+    #   comment=MCP-initiated Direction-A WS call: ask the target Workflowy tab for its LIVE extension settings (note-session tags, global tags, default note-sessions parent UUID). Fails loudly if no tab. The second-ever MCP->browser request after GLIMPSE.,
     # ]
     async def get_extension_settings(
         self,
@@ -10528,9 +10504,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=note-sessions@_collect_descendant_tags,
-    #   slice_labels=nexus--note-sessions,nexus--tags,ra-workflowy-cache,core-v1-keep,
+    #   slice_labels=nexus--tags,ra-workflowy-cache,
     #   kind=ast,
-    #   comment=Gather ALL trailing #tags found by walking a session node's descendants, using the canonical emoji-aware split_name_and_tags parser (NEVER reads the note field). Returns a de-duped, first-seen-ordered list including the note-session tag(s) themselves.
+    #   comment=Gather ALL trailing #tags found by walking a session node's descendants, using the canonical emoji-aware split_name_and_tags parser (NEVER reads the note field). Returns a de-duped, first-seen-ordered list including the note-session tag(s) themselves.,
     # ]
     def _collect_descendant_tags(
         self,
@@ -10580,9 +10556,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=note-sessions@_build_path_lines_from_cache,
-    #   slice_labels=nexus--note-sessions,nexus-path-resolution-logic,ra-workflowy-cache,core-v1-keep,
+    #   slice_labels=nexus-path-resolution-logic,ra-workflowy-cache,
     #   kind=ast,
-    #   comment=Pure root->node Show-Path renderer reusing the same cache parent-chain walk as _resolve_uuid_path_and_respond (server), returning a list of name lines (HTML-unescaped) instead of sending a WS frame. Shared by list_note_sessions output.
+    #   comment=Pure root->node Show-Path renderer reusing the same cache parent-chain walk as _resolve_uuid_path_and_respond (server), returning a list of name lines (HTML-unescaped) instead of sending a WS frame. Shared by list_note_sessions output.,
     # ]
     def _build_path_lines_from_cache(
         self,
@@ -10617,7 +10593,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=note-sessions@list_note_sessions,
-    #   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus--tags,nexus-path-resolution-logic,core-v1-keep,nexus--anchors,
+    #   slice_labels=ra-workflowy-cache,nexus--tags,nexus-path-resolution-logic,nexus--anchors,
     #   kind=ast,
     #   comment=Return anchors in Workflowy VISUAL order via a nested-priority DFS of the cache. Default/public mode enumerates GLOBAL anchors only (local anchors are recognized but hidden); private widget flags can include local anchors and add an anchor-only tree + raw-text inventory. Anchor-hood + attributes (local/favorite) are decided by the ONE shared classify_anchor_tags matcher over the FULL family vocabulary (local/favorite/deprecated word lists; --deprecated never confers Dock identity), so listing and boundary can never drift. favorites_only=True switches membership to the ⭐ shortlist: every favorite (global OR local, regardless of show_local), PLUS -- with show_local -- locals reachable from a favorite through an UNBROKEN chain of local Docks (an intervening non-favorite GLOBAL Dock cuts the chain and is connective; non-local non-favorite descendants of a favorite are hidden). Zero favorites in the vault -> favorites_fallback: the full list, flagged, with a composed favorite_tag_hint + favorites_notice. Rows/tree nodes carry is_favorite; the result echoes favorite_count / total_dock_count / shown counts. This is anchor inventory, NOT a Stage-1/Stage-2 render.,
     # ]
@@ -11085,7 +11061,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=note-sessions@create_note_session,
-    #   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus--tags,nexus-path-resolution-logic,core-v1-keep,nexus--anchors,
+    #   slice_labels=ra-workflowy-cache,nexus--tags,nexus-path-resolution-logic,nexus--anchors,
     #   kind=ast,
     #   comment=Create one plain note-session node (name = description + trailing union of session tag(s) + extra_tags; note = detail) under parent_uuid via ETCH. No metadata block, no children. Attribute tags are ONE per attribute (family encoding): when local_postfix / favorite_postfix WORDS are given, _attribute_tags emits <SEP><word> variants as SEPARATE tags appended to EACH anchor/session tag only (NOT extra_tags) -- #wfy-ns--local and/or #wfy-ns--fav -- producing a LOCAL anchor (hidden from list_anchors, still a descendants boundary) and/or a FAVORITE anchor (the dock.list ⭐ shortlist); neither word -> the bare tag, byte-for-byte the prior behavior. Guards the PARENT via _classify_node_map_state: a FOLDER parent is REJECTED with an actionable message (map to a FILE first); FILE/INSIDE_FILE parents are allowed but carry a mapped_subtree_warning (F12+3 to persist); UNMAPPED (the normal case for a plain note-sessions parent) is allowed silently. Returns whatever ETCH returns.,
     # ]
@@ -11235,9 +11211,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # @beacon[
     #   id=note-sessions@add_to_anchor,
     #   role=⚡ add_to_anchor(self, parent_uuid: str, nodes, tags, note_file, content, name),
-    #   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,
+    #   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Guarded capture wrapper around workflowy_etch: etch one or many nodes under an anchor (parent_uuid) AFTER the shared placement guard (_anchor_target_guard_error) confirms the target is not a FOLDER and not a NON-Markdown mapped file. Fails CLOSED on an uncached parent. Surfaces a mapped_subtree F12+3 advisory when the parent is a Markdown file / inside Markdown. This is the ONLY value-add over calling workflowy_etch directly (the guard); dialect-neutral by design (the anchor's dialect -- todo/note/brainstorm/etc -- is unknown at call time). THREE payload forms, EXACTLY ONE required (loud on both/neither -- deliberately unlike workflowy_etch's nodes_file, which silently WINS over inline nodes): `nodes` (an ETCH forest) XOR `note_file` (an absolute-path UTF-8 text file -> exactly ONE node: file STEM = NAME, raw text = NOTE, normalized at the edge via _node_payload_from_note_file so the funnel is untouched; filename-embedded #tags REJECTED -- tags must go through tags=; a leading '[ap_CORE]' filename handle is canonicalized to '[ap:CORE]') XOR `content` (a raw string -- write_file-parity -- with REQUIRED `name`; normalized at the edge via _node_payload_from_content into ONE node: name = NAME verbatim, content = NOTE verbatim; a trailing #tag in name is ALLOWED since it is directly authored). OPTIONAL `name` with note_file: overrides the stem as the node name (stem-derived tag-region check + AP-ID transform SKIPPED).
+    #   comment=Guarded capture wrapper around workflowy_etch: etch one or many nodes under an anchor (parent_uuid) AFTER the shared placement guard (_anchor_target_guard_error) confirms the target is not a FOLDER and not a NON-Markdown mapped file. Fails CLOSED on an uncached parent. Surfaces a mapped_subtree F12+3 advisory when the parent is a Markdown file / inside Markdown. This is the ONLY value-add over calling workflowy_etch directly (the guard); dialect-neutral by design (the anchor's dialect -- todo/note/brainstorm/etc -- is unknown at call time). THREE payload forms, EXACTLY ONE required (loud on both/neither -- deliberately unlike workflowy_etch's nodes_file, which silently WINS over inline nodes): `nodes` (an ETCH forest) XOR `note_file` (an absolute-path UTF-8 text file -> exactly ONE node: file STEM = NAME, raw text = NOTE, normalized at the edge via _node_payload_from_note_file so the funnel is untouched; filename-embedded #tags REJECTED -- tags must go through tags=; a leading '[ap_CORE]' filename handle is canonicalized to '[ap:CORE]') XOR `content` (a raw string -- write_file-parity -- with REQUIRED `name`; normalized at the edge via _node_payload_from_content into ONE node: name = NAME verbatim, content = NOTE verbatim; a trailing #tag in name is ALLOWED since it is directly authored). OPTIONAL `name` with note_file: overrides the stem as the node name (stem-derived tag-region check + AP-ID transform SKIPPED).,
     # ]
     async def add_to_anchor(
         self,
@@ -11519,7 +11495,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=note-sessions@update_note_session,
-    #   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus--tags,nexus-path-resolution-logic,core-v1-keep,nexus--anchors,
+    #   slice_labels=ra-workflowy-cache,nexus--tags,nexus-path-resolution-logic,nexus--anchors,
     #   kind=ast,
     #   comment=Edit an existing anchor: rename its TOPIC and/or replace its DESCRIPTION (note). The rename runs the ONE protected-name composer on ONE live snapshot (never a stale cache name): supplied trailing #tags or an added/changed leading [ap:] handle are loud errors; existing tags + AP-ID are preserved automatically. Refuses non-anchor nodes via the ONE shared classify_anchor_tags matcher on is_anchor -- so a LOCAL anchor (#wfy-ns--local) is editable exactly like a global one (locality only hides it from list_anchors, never from editing). Leaves any Cartographer metadata untouched and flags when the node lives in a mapped subtree (advise F12+3) -- never reconciles disk.,
     # ]
@@ -11722,9 +11698,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=slice-groups@get_slice_group_config,
-    #   slice_labels=f8-expand,nexus--config,nexus--glimpse-extension,ra-websocket,
+    #   slice_labels=nexus--config,
     #   kind=ast,
-    #   comment=MCP-initiated Direction-A WS read: ask the target tab for its LIVE slice-group config (expand_groups [each {id,name,prefixes,root_uuid,description}], active_group, the three F8 postfix words, the global-never-expand list, and the tiny Anchor Dock tag/local-postfix vocabulary needed by one-read LensSpec Stage 0). Same page-side handler the F8 copy button's nested read uses; the server is the single settings reader for the slice-group MCP tools.
+    #   comment=MCP-initiated Direction-A WS read: ask the target tab for its LIVE slice-group config (expand_groups [each {id,name,prefixes,root_uuid,description}], active_group, the three F8 postfix words, the global-never-expand list, and the tiny Anchor Dock tag/local-postfix vocabulary needed by one-read LensSpec Stage 0). Same page-side handler the F8 copy button's nested read uses; the server is the single settings reader for the slice-group MCP tools.,
     # ]
     async def get_slice_group_config(
         self,
@@ -11774,7 +11750,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=broker@get_broker_status_client,
-    #   slice_labels=ra-websocket,nexus--broker,nexus--config,
+    #   slice_labels=nexus--broker,nexus--config,
     #   kind=ast,
     #   comment=MCP-initiated Direction-A WS read answered by the BROKER ITSELF (not a tab): stamps a request_id and sends action=broker_status; the broker replies broker_status_result with its live registry snapshot (browser connections, endpoints incl. seconds_since_seen + is_default, default endpoint, MCP clients incl. is_primary, primary id). Rides the same request_id correlation rail as GLIMPSE. NOT tab-specific -- there is no target_tab and no tab_optional; the broker answers directly (like ping->pong), so it works even with zero browser tabs connected. Backs the workflowy_broker_status observability tool.,
     # ]
@@ -11813,9 +11789,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=slice-groups@set_slice_groups,
-    #   slice_labels=f8-expand,nexus--config,nexus--glimpse-extension,ra-websocket,
+    #   slice_labels=nexus--config,
     #   kind=ast,
-    #   comment=MCP-initiated Direction-A WS write: hand the target tab the FULL canonical expand_groups array + active_group id to persist (the server did all policy/normalization). The tab persists via its own persistExpandGroups path (atomic storage write + broadcast) and ACKs with the re-normalized groups. The ONLY server->tab write path for slice groups.
+    #   comment=MCP-initiated Direction-A WS write: hand the target tab the FULL canonical expand_groups array + active_group id to persist (the server did all policy/normalization). The tab persists via its own persistExpandGroups path (atomic storage write + broadcast) and ACKs with the re-normalized groups. The ONLY server->tab write path for slice groups.,
     # ]
     async def set_slice_groups(
         self,
@@ -11863,9 +11839,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.workflowy_scry-77wt,
     #   role=⚡ workflowy_scry(self, node_id: str, use_efficient_traversal: bool, depth, size_limit: int, output_file),
-    #   slice_labels=nexus--glimpse-extension,core-v1-keep,
+    #   slice_labels=node-ops,
     #   kind=ast,
-    #   comment=SCRY includes the requested root and its note. Size truncation explicitly reserves the root before retaining descendants (flat export order is not traversal order); file output delegates to the existing bulk exporter, which retains the root note alongside root identity. No second root fetch or cache path.
+    #   comment=SCRY includes the requested root and its note. Size truncation explicitly reserves the root before retaining descendants (flat export order is not traversal order); file output delegates to the existing bulk exporter, which retains the root note alongside root identity. No second root fetch or cache path.,
     # ]
     async def workflowy_scry(
         self,
@@ -12183,7 +12159,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus._write_glimpse_as_terrain-wp97,
     #   role=WorkFlowyClientNexus._write_glimpse_as_terrain,
-    #   slice_labels=core-v1-keep,live-dom,
+    #   slice_labels=live-dom,
     #   kind=ast,
     # ]
     async def _write_glimpse_as_terrain(
@@ -12276,7 +12252,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.beacon_get_code_snippet-c2ov,
     #   role=⚡ beacon_get_code_snippet(self, beacon_node_id: str, context: int),
-    #   slice_labels=nexus-md-header-path,ra-snippet-range,f9-f12-handlers,ra-reconcile,ra-read-text-snippet,nexus-path-resolution-logic,core-v1-keep,
+    #   slice_labels=nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,nexus-path-resolution-logic,
     #   kind=ast,
     # ]
     async def beacon_get_code_snippet(
@@ -12388,9 +12364,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=note-sessions@get_code_snippet_for_resolved_node,
-    #   slice_labels=nexus-md-header-path,ra-snippet-range,f9-f12-handlers,ra-reconcile,ra-read-text-snippet,nexus-path-resolution-logic,core-v1-keep,
+    #   slice_labels=nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=LAYER-4 snippet EXTRACTION -- the back half split out of beacon_get_code_snippet (Commit 2). Given an ALREADY-RESOLVED node (resolved via Layer 1 by the caller), it owns everything downstream of handle resolution: parse the node's BEACON/AST_QUALNAME/MD_PATH note, walk ancestors over nodes_by_id to the enclosing FILE (Path:) node, resolve the on-disk absolute path, and delegate to beacon_obtain_code_snippet for language-specific (AST/span/MD_PATH/text) snippet extraction. Holds NO handle-resolution logic (that is Layer 1). beacon_node_id is passed through purely for provenance/error framing; beacon_node is the resolved node dict; nodes_by_id is the SAME map used to resolve (no reload). This is the shape the step-7 site inside read_text_snippet_by_symbol already needed: extraction from an already-resolved UUID.
+    #   comment=LAYER-4 snippet EXTRACTION -- the back half split out of beacon_get_code_snippet (Commit 2). Given an ALREADY-RESOLVED node (resolved via Layer 1 by the caller), it owns everything downstream of handle resolution: parse the node's BEACON/AST_QUALNAME/MD_PATH note, walk ancestors over nodes_by_id to the enclosing FILE (Path:) node, resolve the on-disk absolute path, and delegate to beacon_obtain_code_snippet for language-specific (AST/span/MD_PATH/text) snippet extraction. Holds NO handle-resolution logic (that is Layer 1). beacon_node_id is passed through purely for provenance/error framing; beacon_node is the resolved node dict; nodes_by_id is the SAME map used to resolve (no reload). This is the shape the step-7 site inside read_text_snippet_by_symbol already needed: extraction from an already-resolved UUID.,
     # ]
     async def get_code_snippet_for_resolved_node(
         self,
@@ -13062,7 +13038,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.read_text_snippet_by_symbol-ozt9,
     #   role=⚡ read_text_snippet_by_symbol(self, file_path, symbol: str, symbol_kind: str, context: int),
-    #   slice_labels=f9-f12-handlers,nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,nexus-path-resolution-logic,core-v1-keep,handle-resolution,
+    #   slice_labels=nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,nexus-path-resolution-logic,handle-resolution,
     #   kind=ast,
     # ]
     async def read_text_snippet_by_symbol(
@@ -13214,7 +13190,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.read_uuid_from_symbol-uuidsym,
     #   role=⚡ read_uuid_from_symbol(self, file_path, symbol: str, symbol_kind: str),
-    #   slice_labels=f9-f12-handlers,nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,nexus-path-resolution-logic,core-v1-keep,handle-resolution,
+    #   slice_labels=nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,nexus-path-resolution-logic,handle-resolution,
     #   kind=ast,
     # ]
     async def read_uuid_from_symbol(
@@ -13278,7 +13254,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # @beacon[
     #   id=note-sessions@WorkFlowyClientNexus.read_uuid_from_anchor_point,
     #   role=⚡ read_uuid_from_anchor_point(self, ap_id: str),
-    #   slice_labels=nexus--note-sessions,nexus-path-resolution-logic,ra-workflowy-cache,core-v1-keep,handle-resolution,
+    #   slice_labels=nexus-path-resolution-logic,ra-workflowy-cache,handle-resolution,
     #   kind=ast,
     #   comment=Thin client method for the AP-ID resolver ([ap:APRSLV3]). The pure-Workflowy twin of read_uuid_from_symbol: resolves an [ap:XXXXXX] anchor-point handle to its Workflowy UUID(s) for plain (non-disk-backed) nodes that the symbol resolver correctly cannot match. Delegates VERBATIM to the shared module-level resolve_uuid_from_anchor_point(client=self) so the single resolution pipeline is reused everywhere (MCP tool + forthcoming [ap:APFAMILY2] anchor-point family + [ap:APCHILD] add_to_anchor-by-AP-ID). Cache-only, read-only.,
     # ]
@@ -13314,7 +13290,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=note-sessions@resolve_node_handle,
-    #   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus-path-resolution-logic,ra-read-text-snippet,core-v1-keep,handle-resolution,
+    #   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,ra-read-text-snippet,handle-resolution,
     #   kind=ast,
     #   comment=LAYER-3 UNIVERSAL BOUNDARY RESOLVER. The single arbitration point for node handles that could be a UUID, a source-code SYMBOL, or an AP-ID anchor-point handle ([ap:CORE]) -- used by the boundary sites that accept more than one (the snippet tools, the tag tools, the mutator tools, and the UUID-or-AP-ID pure-Workflowy sites like GLIMPSE root_uuid / SCRY / add_to_anchor). It holds NO resolution logic of its own; it DELEGATES: the UUID leg calls the Layer-1 primitive resolve_uuid_like_node_handle, the symbol leg calls the Layer-2 engine read_text_snippet_by_symbol(return_candidates_only=True), the anchor_point leg calls the shared resolve_uuid_from_anchor_point. Neither leg calls back up, so there is no recursion. THREE DOMAINS now (uuid | anchor_point | symbol), each gated by its own allow_* flag; prefer is REQUIRED and names which allowed domain runs FIRST (no default -- a silent default is exactly how the by-symbol asymmetry crept in). PRECEDENCE: run the preferred allowed domain, then the remaining allowed domains in the fixed RESOLUTION_DOMAIN_ORDER (uuid, anchor_point, symbol); SUCCESS or AMBIGUITY stops immediately; only UNRESOLVED falls through. AP-ID is a first-class domain (NOT bolted on last): its [ap: shape is an unambiguous discriminator so order barely matters, but it sits second in the default order by design. Contradictions raise (prefer a disallowed domain; nothing allowed). Returns a unified tri-state {success, resolved_uuid, resolved_via:'uuid'|'anchor_point'|'symbol'|None, input_kind, candidates?, candidates_via?, match_count?} so every caller branches the same way. UUID-ONLY lower-layer callers that never want symbol/AP-ID may still call Layer 1 directly.,
     # ]
@@ -13573,7 +13549,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.refresh_file_node_beacons-wgth,
     #   role=⚡ refresh_file_node_beacons(self, file_node_id: str),
-    #   slice_labels=ra-notes,ra-notes-cartographer,ra-reconcile,f9-f12-handlers,ra-logging,ra-carto-jobs,nexus--config,nexus-path-resolution-logic,core-v1-keep,
+    #   slice_labels=ra-reconcile,ra-logging,ra-carto-jobs,nexus--config,nexus-path-resolution-logic,
     #   kind=ast,
     #   comment=Per-file F12+1 refresh implementation (both processes run THIS code). FAIL-CLOSED GUARDS (U5, spec [ap:HFYAG2]): (1) root-validity — raises NetworkError when the resolved source path does not exist, regardless of dry_run, including the unmounted case; a directory Path reroutes to refresh_folder_cartographer_sync which refuses on the same terms. (2b) delete threshold — its one live reconcile_tree call is armed with max_delete_threshold=governance.carto_reconcile_delete_threshold and the per-run force flag, so an emptied/truncated source file cannot delete the FILE node's whole symbol subtree without an explicit override. force is explicit per-run and never defaults True.,
     # ]
@@ -14280,7 +14256,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # @beacon[
             #   id=carto-progress@refresh_file_node_beacons._carto_flush_progress,
             #   role=refresh_file_node_beacons _carto_flush_progress,
-            #   slice_labels=ra-carto-jobs,ra-reconcile,f9-f12-handlers,
+            #   slice_labels=ra-carto-jobs,ra-reconcile,
             #   kind=ast,
             #   comment=Flush apply-phase node counters + phase into CARTO job JSON (best-effort),
             # ]
@@ -14439,7 +14415,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # @beacon[
                 #   id=weave-journal@refresh_file_node_beacons.log_weave_entry_fn,
                 #   role=refresh_file_node_beacons.log_weave_entry_fn,
-                #   slice_labels=ra-logging,f9-f12-handlers,ra-reconcile,ra-carto-jobs,ra-bulk-visible-apply,
+                #   slice_labels=ra-logging,ra-reconcile,ra-carto-jobs,ra-bulk-visible-apply,
                 #   kind=ast,
                 #   comment=Per-node F12 journal entry writer. Appends timestamped entries to <source_json>.weave_journal.json under cartographer_file_refresh/. PRIMARY DIAGNOSTIC TARGET for F12+3 timeout investigation: first-entry vs last-entry timestamp delta tells you whether the per-node reconcile loop itself was slow or finished fast (and the timeout is downstream WebSocket/quiescence).,
                 # ]
@@ -14463,7 +14439,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # @beacon[
                 #   id=carto-cancel@refresh_file_node_beacons.reconcile_tree_cancel_callback,
                 #   role=refresh_file_node_beacons passes cancel_callback into reconcile_tree,
-                #   slice_labels=ra-carto-jobs,ra-reconcile,f9-f12-handlers,
+                #   slice_labels=ra-carto-jobs,ra-reconcile,
                 #   kind=span,
                 # ]
                 # U5 guard 2b (spec [ap:HFYAG2] §6): arm reconcile_tree's
@@ -14635,7 +14611,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.update_beacon_from_node-enct,
     #   role=⚡ update_beacon_from_node(self, node_id: str, name: str, note: str),
-    #   slice_labels=f9-f12-handlers,ra-reconcile,nexus-path-resolution-logic,carto-rev-markdown-quick,core-v1-keep,nexus--tags,beacon-writeback,
+    #   slice_labels=ra-reconcile,nexus-path-resolution-logic,nexus--tags,beacon-writeback,
     #   kind=ast,
     # ]
     async def update_beacon_from_node(
@@ -14800,7 +14776,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.preflight_beacon_write_from_node-pfbw,
     #   role=⚡ preflight_beacon_write_from_node(self, node_id, operation, mode),
-    #   slice_labels=carto-rev-markdown-quick,beacon-writeback,
+    #   slice_labels=beacon-writeback,
     #   kind=ast,
     # ]
     async def preflight_beacon_write_from_node(self, node_id: str, operation: Any, mode: str) -> dict:
@@ -14851,7 +14827,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.plan_beacon_write_from_node-plbw,
     #   role=⚡ plan_beacon_write_from_node(self, node_id, operation, mode),
-    #   slice_labels=carto-rev-markdown-quick,beacon-writeback,
+    #   slice_labels=beacon-writeback,
     #   kind=ast,
     # ]
     async def plan_beacon_write_from_node(self, node_id: str, operation: Any, mode: str) -> "BeaconWritePlan":
@@ -14876,7 +14852,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.commit_beacon_write_plan-cbwp,
     #   role=⚡ commit_beacon_write_plan(self, *, plan, note),
-    #   slice_labels=carto-rev-markdown-quick,beacon-writeback,
+    #   slice_labels=beacon-writeback,
     #   kind=ast,
     # ]
     async def commit_beacon_write_plan(self, *, plan: "BeaconWritePlan", note: str) -> dict:
@@ -14904,7 +14880,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.refresh_folder_cartographer_sync-62ih,
     #   role=⚡ refresh_folder_cartographer_sync(self, folder_node_id: str),
-    #   slice_labels=ra-notes,ra-notes-cartographer,f9-f12-handlers,ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,core-v1-keep,
+    #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
     #   kind=ast,
     #   comment=Folder-subtree F12+1 sync implementation (both processes run THIS code). FAIL-CLOSED GUARDS (U5, spec [ap:HFYAG2]): (1) root-validity — raises NetworkError before any write when no Root:/Path: resolved or the resolved root is missing/not a directory/unmounted; fires on dry_run too; there is NO force bypass for an invalid root. (2a) FILE-node delete threshold — after the FILE-scan collection loop and before the per-file refresh loop and the deletion sweep, a missing_count above governance.carto_folder_file_delete_threshold refuses with zero writes unless the run carries an explicit per-run force. The per-file refreshes inside the 2a loop pass force through to refresh_file_node_beacons. force is explicit per-run and never defaults True.,
     # ]
@@ -14993,12 +14969,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         root_node = node_by_id.get(str(folder_node_id))
         note_text_root = str(root_node.get("note") or "") if root_node else ""
 
-        # @beacon[
-        #   id=auto-beacon@WorkFlowyClientNexus.refresh_folder_cartographer_sync._parse_path_from_note-cm7o,
-        #   role=WorkFlowyClientNexus.refresh_folder_cartographer_sync._parse_path_from_note,
-        #   slice_labels=ra-notes,
-        #   kind=ast,
-        # ]
         def _parse_path_from_note(note_str: str) -> str | None:
             # A node is only a Path/Root node when the VERY FIRST LINE of its
             # note has, as its first whitespace-delimited token, exactly
@@ -15014,22 +14984,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 return first_line.split(":", 1)[1].strip() or None
             return None
 
-        # @beacon[
-        #   id=auto-beacon@WorkFlowyClientNexus.refresh_folder_cartographer_sync._is_folder_node-6j3u,
-        #   role=WorkFlowyClientNexus.refresh_folder_cartographer_sync._is_folder_node,
-        #   slice_labels=ra-notes,
-        #   kind=ast,
-        # ]
         def _is_folder_node(node: dict[str, Any]) -> bool:
             name = str(node.get("name") or "").strip()
             return name.startswith("📂")
 
-        # @beacon[
-        #   id=auto-beacon@WorkFlowyClientNexus.refresh_folder_cartographer_sync._canonical_path-z2s0,
-        #   role=WorkFlowyClientNexus.refresh_folder_cartographer_sync._canonical_path,
-        #   slice_labels=ra-notes,
-        #   kind=ast,
-        # ]
         def _canonical_path(path: str) -> str:
             return os.path.normcase(os.path.normpath(path))
 
@@ -15111,29 +15069,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # When deriving filesystem segments from node names, treat any suffix that
                 # starts with a '#tag' or a Notes/diagnostic emoji (whitelist) as cosmetic.
                 # We truncate at the FIRST occurrence (character-wise), not just at the end.
-                # @beacon[
-                #   id=auto-beacon@refresh_folder_cartographer_sync-r800-inner1,
-                #   role=LIST OF _cosmetic_marker_cps,
-                #   slice_labels=ra-notes,
-                #   kind=span,
-                # ]
                 _cosmetic_marker_cps = CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS
                 for _i, _ch in enumerate(s):
                     if _ch == "#" or _ch in _cosmetic_marker_cps:
                         s = s[:_i].rstrip()
                         break
                 return s
-                # @beacon-close[
-                #   id=auto-beacon@refresh_folder_cartographer_sync-r800-inner1,
-                # ]
 
                 tokens = s.split()
-                # @beacon[
-                #   id=auto-beacon@refresh_folder_cartographer_sync-r800-inner2,
-                #   role=LIST OF cosmetic_prefixes,
-                #   slice_labels=ra-notes,
-                #   kind=span,
-                # ]
                 if tokens:
                     cosmetic_prefixes = CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS
 
@@ -15149,9 +15092,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         break
 
                     tokens = tokens[:cut]
-                    # @beacon-close[
-                    #   id=auto-beacon@refresh_folder_cartographer_sync-r800-inner2,
-                    # ]
 
                 s2 = " ".join(tokens).strip() if tokens else s.strip()
 
@@ -15483,7 +15423,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # @beacon[
         #   id=auto-beacon@refresh_folder_cartographer_sync._discover_nexusignore_sources-g9d4,
         #   role=refresh_folder_cartographer_sync._discover_nexusignore_sources,
-        #   slice_labels=ra-notes,ra-notes-cartographer,f9-f12-handlers,ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
+        #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
         #   kind=ast,
         #   comment=.nexusignore v2 helper: discover ignore sources via ancestor walk,
         # ]
@@ -15517,7 +15457,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # @beacon[
         #   id=auto-beacon@refresh_folder_cartographer_sync._load_nexusignore_patterns-7m1p,
         #   role=refresh_folder_cartographer_sync._load_nexusignore_patterns,
-        #   slice_labels=ra-notes,ra-notes-cartographer,f9-f12-handlers,ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
+        #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
         #   kind=ast,
         #   comment=.nexusignore v2 helper: parse patterns into segment vs path pattern lists,
         # ]
@@ -15533,7 +15473,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # @beacon[
             #   id=auto-beacon@refresh_folder_cartographer_sync._read_ignore_lines_best_effort-w6p1,
             #   role=refresh_folder_cartographer_sync._read_ignore_lines_best_effort,
-            #   slice_labels=ra-notes,ra-notes-cartographer,f9-f12-handlers,ra-carto-jobs,ra-reconcile,nexus--config,
+            #   slice_labels=ra-carto-jobs,ra-reconcile,nexus--config,
             #   kind=ast,
             #   comment=.nexusignore helper: read ignore file lines with BOM/UTF-16 tolerance,
             # ]
@@ -15737,7 +15677,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # @beacon[
         #   id=auto-beacon@refresh_folder_cartographer_sync._safe_relpath-v3c2,
         #   role=refresh_folder_cartographer_sync._safe_relpath,
-        #   slice_labels=ra-notes,ra-notes-cartographer,f9-f12-handlers,ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
+        #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
         #   kind=ast,
         #   comment=.nexusignore v2 helper: safe relpath + in-tree guard (commonpath),
         # ]
@@ -15756,7 +15696,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # @beacon[
         #   id=auto-beacon@refresh_folder_cartographer_sync._match_segment-2f4q,
         #   role=refresh_folder_cartographer_sync._match_segment,
-        #   slice_labels=ra-notes,ra-notes-cartographer,f9-f12-handlers,ra-logging,ra-carto-jobs,ra-reconcile,
+        #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,
         #   kind=ast,
         #   comment=.nexusignore v2 helper: segment (no-slash) pattern match,
         # ]
@@ -15771,7 +15711,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # @beacon[
         #   id=auto-beacon@refresh_folder_cartographer_sync._match_path-5h8n,
         #   role=refresh_folder_cartographer_sync._match_path,
-        #   slice_labels=ra-notes,ra-notes-cartographer,f9-f12-handlers,ra-logging,ra-carto-jobs,ra-reconcile,
+        #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,
         #   kind=ast,
         #   comment=.nexusignore v2 helper: slash-pattern (relpath) match (anchored + unanchored),
         # ]
@@ -15788,7 +15728,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # @beacon[
         #   id=auto-beacon@refresh_folder_cartographer_sync.is_ignored_path-0r7k,
         #   role=refresh_folder_cartographer_sync.is_ignored_path,
-        #   slice_labels=ra-notes,ra-notes-cartographer,f9-f12-handlers,ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
+        #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
         #   kind=ast,
         #   comment=.nexusignore v2 helper: unified ignore decision + reason string,
         # ]
@@ -15925,7 +15865,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # @beacon[
             #   id=carto-cancel@refresh_folder_cartographer_sync.per_file_cancel_check,
             #   role=refresh_folder_cartographer_sync per-file cancel check,
-            #   slice_labels=ra-carto-jobs,f9-f12-handlers,
+            #   slice_labels=ra-carto-jobs,
             #   kind=span,
             # ]
             if cancel_callback is not None:
@@ -16301,12 +16241,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                 # When deriving filesystem segments from node names, treat any suffix that
                                 # starts with a '#tag' or a Notes/diagnostic emoji (whitelist) as cosmetic.
                                 # We truncate at the FIRST occurrence (character-wise), not just at the end.
-                                # @beacon[
-                                #   id=auto-beacon@refresh_folder_cartographer_sync-r800-inner4,
-                                #   role=LIST OF _cosmetic_marker_cps,
-                                #   slice_labels=ra-notes,
-                                #   kind=span,
-                                # ]
                                 _cosmetic_marker_cps = CARTOGRAPHER_COSMETIC_SUFFIX_FIRST_CODEPOINTS
                                 _cut_base = base
                                 for _i, _ch in enumerate(_cut_base):
@@ -16314,9 +16248,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                         _cut_base = _cut_base[:_i].rstrip()
                                         break
                                 folder_seg = _cut_base
-                                # @beacon-close[
-                                #   id=auto-beacon@refresh_folder_cartographer_sync-r800-inner4,
-                                # ]
 
                             if folder_seg:
                                 segments.append(folder_seg)
@@ -16345,7 +16276,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # @beacon[
                 #   id=carto-progress@refresh_folder_cartographer_sync._carto_bump,
                 #   role=refresh_folder_cartographer_sync _carto_bump,
-                #   slice_labels=ra-carto-jobs,f9-f12-handlers,
+                #   slice_labels=ra-carto-jobs,
                 #   kind=ast,
                 #   comment=Bump disk-create phase progress (nodes_created + current_phase) into CARTO job JSON (throttled),
                 # ]

@@ -1,7 +1,7 @@
 # @beacon[
 #   id=daemon@module,
 #   role=single-daemon HTTP transport: URL/token resolution, liveness probe, ensure-running spawn, and the HTTP run entrypoint,
-#   slice_labels=nexus-loading-flow,nexus--daemon,nexus--architecture,
+#   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=span,
 #   show_span=true,
 #   comment=The one Workflowy MCP execution domain as a standalone Streamable-HTTP listener; stdio shims and HTTP-native hosts both attach here,
@@ -176,7 +176,7 @@ def _log(msg: str) -> None:
 # @beacon[
 #   id=daemon@ensure-running,
 #   role=ensure_daemon_running(): probe-or-spawn the detached singleton daemon (the broker pattern applied to the server),
-#   slice_labels=nexus-loading-flow,nexus--daemon,nexus--architecture,
+#   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
 #   comment=Spawns `python -m workflowy_mcp --transport http` with the SAME interpreter/env (no second uv resolution; inherits WORKFLOWY_API_KEY / WORKFLOWY_NEXUS_CONFIG from the host blob); on Windows in its own visible console so the human sees it like the broker,
 # ]
@@ -260,7 +260,7 @@ def ensure_daemon_running(*, wait: bool = True, timeout_s: float | None = None) 
 # @beacon[
 #   id=daemon@run-http,
 #   role=run_http_daemon(): attach bearer auth and run the FastMCP app as the Streamable-HTTP daemon,
-#   slice_labels=nexus-loading-flow,nexus--daemon,nexus--architecture,
+#   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
 #   comment=The transport switch itself: same `mcp` object server.py builds, same lifespan, different transport; auth is attached here so server.py construction is untouched,
 # ]

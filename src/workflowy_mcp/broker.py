@@ -1,7 +1,7 @@
 # @beacon[
 #   id=broker@module-overview,
 #   role=singleton localhost websocket broker between browser extension(s) and many MCP servers,
-#   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--broker,
+#   slice_labels=nexus--broker,
 #   kind=span,
 #   show_span=false,
 #   comment=Endpoint-based broker: owns ws://127.0.0.1:8765; routes by request_id + originating MCP socket, and (browser side) by logical tab ENDPOINT multiplexed over one physical per-extension connection. Supports many tabs, many browsers/profiles, many MCP clients.,
@@ -221,7 +221,7 @@ def _log(msg: str) -> None:
 
 # @beacon[
 #   id=broker@ws-is-live,
-#   slice_labels=ra-websocket,nexus--broker,
+#   slice_labels=nexus--broker,
 #   kind=ast,
 #   comment=Liveness probe for a browser/MCP websocket. True only when the connection's State is OPEN (websockets>=10 exposes .state; older builds expose .closed/.open). Tolerant by design: an UNKNOWN/unreadable state is treated as LIVE so we never falsely prune a usable socket -- pruning is a targeted fix for demonstrably-CLOSED sockets, not a guess.,
 # ]
@@ -262,7 +262,7 @@ def _ws_is_live(ws: Any) -> bool:
 # @beacon[
 #   id=broker@endpoint-dataclass,
 #   role=BrowserEndpoint: one logical Workflowy tab behind a browser connection,
-#   slice_labels=ra-websocket,nexus--broker,
+#   slice_labels=nexus--broker,
 #   kind=ast,
 # ]
 class BrowserEndpoint:
@@ -317,7 +317,7 @@ class BrowserEndpoint:
 # @beacon[
 #   id=broker@connection-dataclass,
 #   role=BrowserConnection: one physical per-extension socket owning many endpoints,
-#   slice_labels=ra-websocket,nexus--broker,
+#   slice_labels=nexus--broker,
 #   kind=ast,
 # ]
 class BrowserConnection:
@@ -337,7 +337,7 @@ class BrowserConnection:
 
 # @beacon[
 #   id=broker@class-state,
-#   slice_labels=ra-websocket,nexus--broker,
+#   slice_labels=nexus--broker,
 #   kind=ast,
 #   comment=Broker registry: browser connections, endpoints, MCP clients, request->origin routing, and the designated PRIMARY WORKER for browser-initiated Direction-B work frames (primary_mcp_id + self-healing primary_mcp_ws()),
 # ]
@@ -471,7 +471,7 @@ class Broker:
 
     # @beacon[
     #   id=broker@set-default-endpoint,
-    #   slice_labels=ra-websocket,nexus--broker,
+    #   slice_labels=nexus--broker,
     #   kind=ast,
     #   comment=Designate (or clear) the user's DEFAULT GLIMPSE tab by endpoint_id (set via the 'Set default' button in a tab's UUID Explorer widget). A transient in-memory routing preference: when a GLIMPSE arrives with no target_tab and 2+ tabs are connected, resolve_target_endpoint routes to this default instead of erroring. Refuses to point at a non-live endpoint; _clear_default_if_stale drops it when its tab closes.,
     # ]
@@ -519,7 +519,7 @@ class Broker:
 
     # @beacon[
     #   id=broker@prune-dead-endpoints,
-    #   slice_labels=ra-websocket,nexus--broker,
+    #   slice_labels=nexus--broker,
     #   kind=ast,
     #   comment=Registry hygiene: drop every endpoint whose owning browser socket is no longer OPEN (via _ws_is_live), remove any browser connection thereby emptied, and self-clear a now-stale default. Invoked at the TOP of resolve_target_endpoint so single-tab auto-select and multi-tab ambiguity both operate on LIVE endpoints only -- fixes the single-open-tab GLIMPSE 15s timeout where a dead-but-registered endpoint (autoping is disabled on the listener) was auto-selected and the send silently black-holed.,
     # ]
@@ -573,7 +573,7 @@ class Broker:
 
     # @beacon[
     #   id=broker@reconcile-browser-roster,
-    #   slice_labels=ra-websocket,nexus--broker,
+    #   slice_labels=nexus--broker,
     #   kind=ast,
     #   comment=Option B endpoint-liveness reconcile. The service worker (the only component that can observe which Workflowy tabs exist behind its one connection) reports its live endpoint roster on each keepalive ping. This refreshes last_seen for every rostered endpoint on the reporting connection, and -- ONLY when roster_complete is True (post-settling-window, authoritative) -- REAPS endpoints registered on that connection but absent from the roster (ghosts from a killed tab whose endpoint_unregister was lost). Reap is by roster-ABSENCE, never by age, so an idle-for-hours-but-live tab is never dropped. A non-authoritative roster refreshes last_seen but prunes nothing. Scoped to the reporting connection only -- never touches endpoints on OTHER browser connections.,
     # ]
@@ -821,7 +821,7 @@ class Broker:
 
     # @beacon[
     #   id=broker@primary-worker-select,
-    #   slice_labels=ra-websocket,nexus--broker,
+    #   slice_labels=nexus--broker,
     #   kind=ast,
     #   comment=Direction-B PRIMARY WORKER selector. Returns the websocket of the single MCP client that should execute browser-initiated work frames (F12/CARTO/cache-refresh/windsurf/markdown-gen/uuid-path/bulk-apply). Self-healing: if the recorded primary_mcp_id is stale/disconnected it promotes any remaining MCP client; returns None only when NO MCP client is connected. Election happens in register_mcp (first client wins); promote-on-disconnect happens in unregister.,
     # ]
@@ -955,7 +955,7 @@ class Broker:
 
     # @beacon[
     #   id=broker@describe-state,
-    #   slice_labels=ra-websocket,nexus--broker,
+    #   slice_labels=nexus--broker,
     #   kind=ast,
     #   comment=Live, in-memory broker registry snapshot for the workflowy_broker_status observability tool: browser connections (id, legacy, ws_open, endpoint_count), every endpoint (id, alias, title, url, connection_id, seconds_since_seen, is_default), the default endpoint id, and MCP clients (id, ws_open, is_primary) + the primary id. Reads nothing from disk and mutates nothing (a pure read of the registries), so it is safe to answer inline in the broker's frame loop exactly like ping->pong. This is the surface that would have made the ghost-endpoint bug visible instantly.,
     # ]
@@ -1006,7 +1006,7 @@ class Broker:
 
     # @beacon[
     #   id=broker@resolve-target-tab,
-    #   slice_labels=ra-websocket,nexus--broker,
+    #   slice_labels=nexus--broker,
     #   kind=ast,
     #   comment=Resolve the SINGLE public 'target_tab' token (the one the glimpse MCP tool exposes) to one browser endpoint, ALIAS-FIRST then endpoint_id fallback (no format-sniffing). None -> single-tab default / actionable multi-tab error via resolve_target_endpoint. Replaces the confusing two-field target_endpoint_id/target_alias surface for callers; the two-field resolver remains for internal/back-compat use.,
     # ]
@@ -1214,9 +1214,9 @@ class Broker:
 
     # @beacon[
     #   id=broker@miss-is-liveness-ghost,
-    #   slice_labels=ra-websocket,nexus--broker,
+    #   slice_labels=nexus--broker,
     #   kind=ast,
-    #   comment=WSLIVE2 DoD-A: the SINGLE broker-owned endpoint-liveness ghost classifier. Returns True iff a resolve-miss error dict is the 'socket-alive-but-endpoint-ghost' class (code=='unknown_browser_endpoint' -- a TARGETED endpoint_id absent from the registry), False for every ordinary routing/config code (unknown_browser_alias / ambiguous_browser_alias / no_browser_connected / ambiguous_browser_target / unknown_target_tab). Every MCP->browser resolve-miss site consults THIS instead of re-deriving ghost-ness inline, so the heal-vs-ordinary-error decision can never drift across the 5+ sites. Behavior-IDENTICAL to the prior inline err_code=='unknown_browser_endpoint' check -- this is the architectural CONSOLIDATION; the behavioral symptom-3 heal is caller-intent routing (target_endpoint_id) putting stale-endpoint misses onto this exact code.
+    #   comment=WSLIVE2 DoD-A: the SINGLE broker-owned endpoint-liveness ghost classifier. Returns True iff a resolve-miss error dict is the 'socket-alive-but-endpoint-ghost' class (code=='unknown_browser_endpoint' -- a TARGETED endpoint_id absent from the registry), False for every ordinary routing/config code (unknown_browser_alias / ambiguous_browser_alias / no_browser_connected / ambiguous_browser_target / unknown_target_tab). Every MCP->browser resolve-miss site consults THIS instead of re-deriving ghost-ness inline, so the heal-vs-ordinary-error decision can never drift across the 5+ sites. Behavior-IDENTICAL to the prior inline err_code=='unknown_browser_endpoint' check -- this is the architectural CONSOLIDATION; the behavioral symptom-3 heal is caller-intent routing (target_endpoint_id) putting stale-endpoint misses onto this exact code.,
     # ]
     def miss_is_liveness_ghost(self, err: dict[str, Any] | None) -> bool:
         """Return True iff a resolve-miss ``err`` is an endpoint-liveness ghost.
@@ -1248,7 +1248,7 @@ class Broker:
     # @beacon[
     #   id=broker@frame-is-liveness-ghost,
     #   role=ƒ frame_is_liveness_ghost(frame): wire-frame twin of miss_is_liveness_ghost -- classifies an INBOUND SW reverse-map ghost reply,
-    #   slice_labels=ra-websocket,nexus--broker,
+    #   slice_labels=nexus--broker,
     #   kind=ast,
     # ]
     def frame_is_liveness_ghost(self, frame: dict[str, Any] | None) -> bool:
@@ -1299,7 +1299,7 @@ class Broker:
 # @beacon[
 #   id=broker@safe-send,
 #   role=⚡ _safe_send(ws, obj): error-swallowing JSON send used by all broker routing,
-#   slice_labels=ra-websocket,nexus--broker,
+#   slice_labels=nexus--broker,
 #   kind=ast,
 # ]
 async def _safe_send(ws: Any, obj: dict[str, Any]) -> bool:
@@ -1326,7 +1326,7 @@ async def _safe_send(ws: Any, obj: dict[str, Any]) -> bool:
 
 # @beacon[
 #   id=broker@broadcast-default-endpoint,
-#   slice_labels=ra-websocket,nexus--broker,
+#   slice_labels=nexus--broker,
 #   kind=ast,
 #   comment=Fan a 'default_endpoint_changed' frame out to every browser connection so each tab's UUID Explorer widget can render the correct 'Default tab' / 'Set default' button label after the designated default GLIMPSE tab changes (set, cleared, or self-cleared on tab close).,
 # ]
@@ -1352,7 +1352,7 @@ async def _broadcast_default_endpoint(broker: "Broker") -> None:
 
 # @beacon[
 #   id=broker@broadcast-request-endpoint-register,
-#   slice_labels=ra-websocket,nexus--broker,
+#   slice_labels=nexus--broker,
 #   kind=ast,
 #   comment=AMENDMENT B (WSLIVE): on a DETECTED endpoint-liveness ghost (a targeted MCP->browser miss / dead forward / SW map-miss), fan an untargeted 'broker_request_endpoint_register' frame out to every browser connection so every live tab re-announces its endpoint. Reuses the EXACT frame the SW already broadcasts to its tabs on its own reconnect: an untargeted broker->SW frame hits the SW's final else branch and is fanned to all tabs via broadcastToTabs, and each page client's existing broker_request_endpoint_register handler calls registerBrokerEndpoint(). ZERO new client mechanism; idempotent for already-live tabs (register_endpoint just refreshes last_seen). Rate-limited per endpoint_id by Broker.reregister_broadcast_allowed so a ghost-hit burst cannot storm it.,
 # ]
@@ -1397,7 +1397,7 @@ async def _broadcast_request_endpoint_register(broker: "Broker") -> None:
 
 # @beacon[
 #   id=broker@handle-connection,
-#   slice_labels=ra-websocket,nexus--broker,
+#   slice_labels=nexus--broker,
 #   kind=ast,
 #   comment=Per-connection handler: hello handshake then role-based routing. MCP->browser frames resolve a target endpoint (GLIMPSE: request_id + single public target_tab via resolve_target_tab, or legacy target_endpoint_id/target_alias) OR fan a no-target result/status frame out to all browser connections. browser->MCP frames either resolve a correlated reply by request_id OR (no request_id = Direction-B work: F12/CARTO/cache-refresh/etc.) route to the single designated PRIMARY WORKER via broker.primary_mcp_ws() instead of broadcasting — preventing duplicate detached workers / dueling disk writes under multi-server.,
 # ]
@@ -2037,7 +2037,7 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
 # @beacon[
 #   id=broker@serve,
 #   role=⚡ run_broker(): bind the singleton port and serve forever,
-#   slice_labels=ra-websocket,nexus--broker,
+#   slice_labels=nexus--broker,
 #   kind=ast,
 # ]
 async def run_broker() -> None:
@@ -2153,7 +2153,7 @@ async def run_broker() -> None:
 # @beacon[
 #   id=broker@main,
 #   role=main(): console-script entry point for workflowy-glimpse-broker,
-#   slice_labels=ra-websocket,nexus--broker,nexus-loading-flow,
+#   slice_labels=nexus--broker,nexus-loading-flow,
 #   kind=ast,
 # ]
 def main() -> None:

@@ -59,7 +59,7 @@ Node = Dict
 # @beacon[
 #   id=auto-beacon@reconcile_tree-v8e1,
 #   role=reconcile_tree,
-#   slice_labels=ra-reconcile,f9-f12-handlers,ra-logging,mci-lease-seams,
+#   slice_labels=ra-reconcile,ra-logging,mci-lease-seams,
 #   kind=ast,
 # ]
 async def reconcile_tree(
@@ -156,7 +156,7 @@ async def reconcile_tree(
     # @beacon[
     #   id=carto-cancel@reconcile_tree._check_cancel,
     #   role=reconcile_tree._check_cancel,
-    #   slice_labels=ra-carto-jobs,ra-reconcile,f9-f12-handlers,
+    #   slice_labels=ra-carto-jobs,ra-reconcile,
     #   kind=ast,
     #   comment=Cooperative cancellation check used during long apply loops (CREATE/MOVE/REORDER/UPDATE/DELETE),
     # ]
@@ -360,7 +360,7 @@ async def reconcile_tree(
     # @beacon[
     #   id=auto-beacon@reconcile_tree.index_source-jaao,
     #   role=reconcile_tree.index_source,
-    #   slice_labels=ra-reconcile,f9-f12-handlers,
+    #   slice_labels=ra-reconcile,
     #   kind=ast,
     # ]
     def index_source(nodes: List[Node], parent_id: Optional[str] = None, order_acc: Optional[List[Node]] = None) -> List[Node]:
@@ -377,7 +377,7 @@ async def reconcile_tree(
     # @beacon[
     #   id=auto-beacon@reconcile_tree.snapshot_target-es3t,
     #   role=reconcile_tree.snapshot_target,
-    #   slice_labels=ra-reconcile,f9-f12-handlers,
+    #   slice_labels=ra-reconcile,
     #   kind=ast,
     # ]
     async def snapshot_target(root_parent: str, use_efficient_traversal: bool = False, export_func = None):
@@ -450,7 +450,7 @@ async def reconcile_tree(
         # @beacon[
         #   id=auto-beacon@reconcile_tree.snapshot_target._priority_of-ysdx,
         #   role=reconcile_tree.snapshot_target._priority_of,
-        #   slice_labels=ra-reconcile,f9-f12-handlers,
+        #   slice_labels=ra-reconcile,
         #   kind=ast,
         # ]
         def _priority_of(cid: str) -> int:
@@ -474,7 +474,7 @@ async def reconcile_tree(
     # @beacon[
     #   id=auto-beacon@reconcile_tree.desired_maps-sss8,
     #   role=reconcile_tree.desired_maps,
-    #   slice_labels=ra-reconcile,f9-f12-handlers,
+    #   slice_labels=ra-reconcile,
     #   kind=ast,
     # ]
     def desired_maps(source_nodes_local: List[Node], root_parent: str):
@@ -522,7 +522,7 @@ async def reconcile_tree(
     # @beacon[
     #   id=auto-beacon@reconcile_tree.compute_delete_roots-sn31,
     #   role=reconcile_tree.compute_delete_roots,
-    #   slice_labels=ra-reconcile,f9-f12-handlers,
+    #   slice_labels=ra-reconcile,
     #   kind=ast,
     # ]
     def compute_delete_roots(to_delete: Iterable[str], Parent_T_map: Dict[str, Optional[str]]):
@@ -540,12 +540,6 @@ async def reconcile_tree(
                 roots.add(d)
         return roots
 
-    # @beacon[
-    #   id=auto-beacon@reconcile_tree.normalize_html_entities-ytk0,
-    #   role=reconcile_tree.normalize_html_entities,
-    #   slice_labels=f9-f12-handlers,
-    #   kind=ast,
-    # ]
     def normalize_html_entities(s: str | None) -> str | None:
         """Decode a small set of HTML entities for semantic comparison.
 
@@ -578,7 +572,7 @@ async def reconcile_tree(
     # @beacon[
     #   id=auto-beacon@reconcile_tree.node_data_equal-n4rn,
     #   role=reconcile_tree.node_data_equal,
-    #   slice_labels=ra-reconcile,f9-f12-handlers,
+    #   slice_labels=ra-reconcile,
     #   kind=ast,
     # ]
     def node_data_equal(src: Optional[Node], tgt: Optional[Node]) -> bool:
@@ -631,7 +625,7 @@ async def reconcile_tree(
     # @beacon[
     #   id=auto-beacon@reconcile_tree.preorder-ay4u,
     #   role=reconcile_tree.preorder,
-    #   slice_labels=f9-f12-handlers,ra-reconcile,
+    #   slice_labels=ra-reconcile,
     #   kind=ast,
     # ]
     def preorder(nodes: List[Node]):
@@ -696,7 +690,7 @@ async def reconcile_tree(
     # @beacon[
     #   id=auto-beacon@reconcile_tree.ensure_created-u4k9,
     #   role=reconcile_tree.ensure_created,
-    #   slice_labels=ra-reconcile,f9-f12-handlers,
+    #   slice_labels=ra-reconcile,
     #   kind=ast,
     # ]
     async def ensure_created(nodes: List[Node], desired_parent: Optional[str], source_path_prefix: List[int] | None = None):
@@ -1002,7 +996,7 @@ async def reconcile_tree(
             # @beacon[
             #   id=auto-beacon@reconcile_tree._priority_of-i27e,
             #   role=reconcile_tree._priority_of,
-            #   slice_labels=ra-reconcile,f9-f12-handlers,
+            #   slice_labels=ra-reconcile,
             #   kind=ast,
             # ]
             def _priority_of(nid: str) -> int:
@@ -1208,7 +1202,7 @@ async def reconcile_tree(
     # @beacon[
     #   id=auto-beacon@reconcile_tree.is_hidden_descendant-ka59,
     #   role=reconcile_tree.is_hidden_descendant,
-    #   slice_labels=f9-f12-handlers,ra-reconcile,
+    #   slice_labels=ra-reconcile,
     #   kind=ast,
     # ]
     def is_hidden_descendant(node_id: str, truncated_roots: set[str], parent_map: Dict[str, Optional[str]]) -> bool:
@@ -1222,7 +1216,7 @@ async def reconcile_tree(
     # @beacon[
     #   id=auto-beacon@reconcile_tree.parent_all_children_known-3vk8,
     #   role=reconcile_tree.parent_all_children_known,
-    #   slice_labels=f9-f12-handlers,ra-reconcile,
+    #   slice_labels=ra-reconcile,
     #   kind=ast,
     # ]
     def parent_all_children_known(
@@ -1264,7 +1258,7 @@ async def reconcile_tree(
     # @beacon[
     #   id=auto-beacon@reconcile_tree.can_delete_candidate-p99v,
     #   role=reconcile_tree.can_delete_candidate,
-    #   slice_labels=f9-f12-handlers,ra-reconcile,
+    #   slice_labels=ra-reconcile,
     #   kind=ast,
     # ]
     def can_delete_candidate(tid: str) -> bool:

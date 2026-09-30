@@ -105,7 +105,7 @@ def _mapped(
 # @beacon[
 #   id=mcp-api@legacy-tool-mapping,
 #   role=LEGACY_TOOL_MAPPING,
-#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   slice_labels=nexus--mcp-api,
 #   kind=ast,
 #   comment=Complete 37-tool capability audit for the mutually-exclusive legacy and consolidated FastMCP registration profiles; mega-tool selectors are explicit so no mode can hide inside a tool-level row,
 # ]

@@ -76,9 +76,9 @@ _DIRECTION_VERBS = {"write": "written to", "read": "read from"}
 
 # @beacon[
 #   id=path-resolution@ToolPathError,
-#   slice_labels=nexus-path-resolution-logic,core-v1-keep,
+#   slice_labels=nexus-path-resolution-logic,
 #   kind=ast,
-#   comment=The loud teaching refusal (I3 — never silent): a ValueError subclass carrying the COMPLETE teaching message (offending path · daemon host · why the form cannot work · what to pass instead). Raised BEFORE any side effect — a refused path writes zero bytes anywhere. Consumers surface it through their ESTABLISHED error shapes (NetworkError at the note_file reader, the kernel operation_failed envelope at node.read, the {success:false,error(s)} dicts at the render tails/etch/estate) — never a new envelope.
+#   comment=The loud teaching refusal (I3 — never silent): a ValueError subclass carrying the COMPLETE teaching message (offending path · daemon host · why the form cannot work · what to pass instead). Raised BEFORE any side effect — a refused path writes zero bytes anywhere. Consumers surface it through their ESTABLISHED error shapes (NetworkError at the note_file reader, the kernel operation_failed envelope at node.read, the {success:false,error(s)} dicts at the render tails/etch/estate) — never a new envelope.,
 # ]
 class ToolPathError(ValueError):
     """A tool file-path parameter the daemon's host cannot honour.
@@ -92,9 +92,9 @@ class ToolPathError(ValueError):
 
 # @beacon[
 #   id=path-resolution@PathResolution,
-#   slice_labels=nexus-path-resolution-logic,core-v1-keep,
+#   slice_labels=nexus-path-resolution-logic,
 #   kind=ast,
-#   comment=The structured echo every path-consuming acknowledgement carries (I5): as_dict() IS the path_record payload — requested (the path exactly as supplied, stripped) · resolved (the path actually used on the daemon host) · translated (False ⇔ resolved is byte-identical to requested) · host (windows|wsl|linux) — in this key order. P3 echo rule: argument-echo ack fields carry `requested` byte-identically; `resolved` lives in path_record and in derived-path fields. Frozen dataclass — the record is immutable once minted.
+#   comment=The structured echo every path-consuming acknowledgement carries (I5): as_dict() IS the path_record payload — requested (the path exactly as supplied, stripped) · resolved (the path actually used on the daemon host) · translated (False ⇔ resolved is byte-identical to requested) · host (windows|wsl|linux) — in this key order. P3 echo rule: argument-echo ack fields carry `requested` byte-identically; `resolved` lives in path_record and in derived-path fields. Frozen dataclass — the record is immutable once minted.,
 # ]
 @dataclass(frozen=True)
 class PathResolution:
@@ -123,9 +123,9 @@ class PathResolution:
 
 # @beacon[
 #   id=path-resolution@_detect_host_raw,
-#   slice_labels=nexus-path-resolution-logic,core-v1-keep,
+#   slice_labels=nexus-path-resolution-logic,
 #   kind=ast,
-#   comment=The ONE host-detection probe reader (the monkeypatch seam — tests patch THIS). In order: os.name/sys.platform → 'windows'; else WSL iff /proc/sys/kernel/osrelease (read failures → empty string) contains 'microsoft' case-insensitively (catches WSL1 '…-Microsoft' and WSL2 '…-microsoft-standard-WSL2') OR WSL_DISTRO_NAME/WSL_INTEROP is present in the environment; else 'linux'. Darwin falls through to 'linux' (POSIX semantics). Stateless — no cache. The ONLY osrelease/WSL_* reader in the package (spec postcondition P2d).
+#   comment=The ONE host-detection probe reader (the monkeypatch seam — tests patch THIS). In order: os.name/sys.platform → 'windows'; else WSL iff /proc/sys/kernel/osrelease (read failures → empty string) contains 'microsoft' case-insensitively (catches WSL1 '…-Microsoft' and WSL2 '…-microsoft-standard-WSL2') OR WSL_DISTRO_NAME/WSL_INTEROP is present in the environment; else 'linux'. Darwin falls through to 'linux' (POSIX semantics). Stateless — no cache. The ONLY osrelease/WSL_* reader in the package (spec postcondition P2d).,
 # ]
 def _detect_host_raw() -> str:
     """Read the host-family probes; the monkeypatch seam for host simulation."""
@@ -145,9 +145,9 @@ def _detect_host_raw() -> str:
 
 # @beacon[
 #   id=path-resolution@detect_host,
-#   slice_labels=nexus-path-resolution-logic,core-v1-keep,
+#   slice_labels=nexus-path-resolution-logic,
 #   kind=ast,
-#   comment=The daemon's runtime host family — exactly one of 'windows' | 'wsl' | 'linux'. Stateless (reads the probes via _detect_host_raw() on every call; no cache, no TTL); nothing is hard-coded to today's topology. WSL and plain Linux ARE distinguishable (the osrelease 'microsoft' marker / WSL_* environment).
+#   comment=The daemon's runtime host family — exactly one of 'windows' | 'wsl' | 'linux'. Stateless (reads the probes via _detect_host_raw() on every call; no cache, no TTL); nothing is hard-coded to today's topology. WSL and plain Linux ARE distinguishable (the osrelease 'microsoft' marker / WSL_* environment).,
 # ]
 def detect_host() -> str:
     """Return the daemon's host family: ``windows`` | ``wsl`` | ``linux``."""
@@ -246,9 +246,9 @@ def _refuse(
 
 # @beacon[
 #   id=path-resolution@resolve_tool_path,
-#   slice_labels=nexus-path-resolution-logic,core-v1-keep,
+#   slice_labels=nexus-path-resolution-logic,
 #   kind=ast,
-#   comment=THE ONE host-aware path authority: every agent-supplied tool file-path parameter (output_file, note_file, nodes_file) resolves here BEFORE any open(), existence check, temp-file creation, or path-derived side effect. PURE — path in, PathResolution or ToolPathError out; no I/O, no display text beyond the refusal builder. Classification is REGEX-driven (§6.2 C1–C7, first match wins; never os.path.isabs). Action table (§6.3, host × class): windows passes UNC/drive forms verbatim and translates /mnt/<drive>/rest → <UPPER>:\rest, refusing every other POSIX-absolute path (WSL-only locations like /tmp would silently resolve under the daemon's current drive), drive-relative, ~ and relative forms; wsl translates X:\rest|X:/rest → /mnt/<lower>/rest, passes /mnt/<drive> and POSIX absolute verbatim, refuses UNC (no /mnt equivalent), drive-relative, ~ and relative; linux passes /mnt/<drive> and POSIX absolute verbatim and refuses every Windows form, drive-relative, ~ and relative. Translation is prefix-mechanical and byte-faithful (no normpath/probing/symlinks/case-folding beyond the drive letter); an already-correct path passes through byte-identically with translated=False. direction ('write'|'read') selects ONLY the refusal-message verb, never the action. Refusals are loud, teaching (offending path · daemon host · why · what to pass instead), side-effect-free, and prefixed '{context} {param}' exactly as the established note_file messages are.
+#   comment=THE ONE host-aware path authority: every agent-supplied tool file-path parameter (output_file, note_file, nodes_file) resolves here BEFORE any open(), existence check, temp-file creation, or path-derived side effect. PURE — path in, PathResolution or ToolPathError out; no I/O, no display text beyond the refusal builder. Classification is REGEX-driven (§6.2 C1–C7, first match wins; never os.path.isabs). Action table (§6.3, host × class): windows passes UNC/drive forms verbatim and translates /mnt/<drive>/rest → <UPPER>:\rest, refusing every other POSIX-absolute path (WSL-only locations like /tmp would silently resolve under the daemon's current drive), drive-relative, ~ and relative forms; wsl translates X:\rest|X:/rest → /mnt/<lower>/rest, passes /mnt/<drive> and POSIX absolute verbatim, refuses UNC (no /mnt equivalent), drive-relative, ~ and relative; linux passes /mnt/<drive> and POSIX absolute verbatim and refuses every Windows form, drive-relative, ~ and relative. Translation is prefix-mechanical and byte-faithful (no normpath/probing/symlinks/case-folding beyond the drive letter); an already-correct path passes through byte-identically with translated=False. direction ('write'|'read') selects ONLY the refusal-message verb, never the action. Refusals are loud, teaching (offending path · daemon host · why · what to pass instead), side-effect-free, and prefixed '{context} {param}' exactly as the established note_file messages are.,
 # ]
 def resolve_tool_path(
     path: str,
@@ -380,9 +380,9 @@ def _display_path(resolution: PathResolution) -> str:
 
 # @beacon[
 #   id=path-resolution@read_tool_text_file,
-#   slice_labels=nexus-path-resolution-logic,core-v1-keep,
+#   slice_labels=nexus-path-resolution-logic,
 #   kind=ast,
-#   comment=The ONE shared read shape for tool file-path parameters (note_file, nodes_file): resolve_tool_path FIRST (loud teaching ToolPathError before any side effect), then os.path.isfile on the RESOLVED path (missing/directory → ToolPathError with the established 'not an existing file' wording class), then strict UTF-8 with universal newlines (CRLF/CR → LF; never errors='replace'). Returns (PathResolution, text) so the caller can attach the path_record. UnicodeDecodeError/OSError from the read itself propagate for the consumer's established error mapping (NetworkError at the note_file reader; the etch error dicts).
+#   comment=The ONE shared read shape for tool file-path parameters (note_file, nodes_file): resolve_tool_path FIRST (loud teaching ToolPathError before any side effect), then os.path.isfile on the RESOLVED path (missing/directory → ToolPathError with the established 'not an existing file' wording class), then strict UTF-8 with universal newlines (CRLF/CR → LF; never errors='replace'). Returns (PathResolution, text) so the caller can attach the path_record. UnicodeDecodeError/OSError from the read itself propagate for the consumer's established error mapping (NetworkError at the note_file reader; the etch error dicts).,
 # ]
 def read_tool_text_file(
     path: str,
@@ -404,9 +404,9 @@ def read_tool_text_file(
 
 # @beacon[
 #   id=path-resolution@_write_resolved_text_file,
-#   slice_labels=nexus-path-resolution-logic,core-v1-keep,
+#   slice_labels=nexus-path-resolution-logic,
 #   kind=ast,
-#   comment=The ONE exact-byte text writer (rehomed from server.py's _glimpse_estate_write_bytes — move, not copy; exactly one definition site per spec postcondition P2c). newline='' suppresses Windows CRLF translation, so the file holds the EXACT composed bytes and the returned count equals len(Path(resolved).read_bytes()) on every platform. Takes an ALREADY-RESOLVED path string (callers reach it through resolve_tool_path / write_tool_text_file, or hold a resolution-derived companion path); it performs no resolution of its own.
+#   comment=The ONE exact-byte text writer (rehomed from server.py's _glimpse_estate_write_bytes — move, not copy; exactly one definition site per spec postcondition P2c). newline='' suppresses Windows CRLF translation, so the file holds the EXACT composed bytes and the returned count equals len(Path(resolved).read_bytes()) on every platform. Takes an ALREADY-RESOLVED path string (callers reach it through resolve_tool_path / write_tool_text_file, or hold a resolution-derived companion path); it performs no resolution of its own.,
 # ]
 def _write_resolved_text_file(resolved: str, text: str) -> int:
     """Exact-byte write to an already-resolved path; returns bytes written."""
@@ -417,9 +417,9 @@ def _write_resolved_text_file(resolved: str, text: str) -> int:
 
 # @beacon[
 #   id=path-resolution@write_tool_text_file,
-#   slice_labels=nexus-path-resolution-logic,core-v1-keep,
+#   slice_labels=nexus-path-resolution-logic,
 #   kind=ast,
-#   comment=The ONE shared write shape for tool output_file parameters whose byte contract is the plain exact-byte text write: resolve_tool_path FIRST (a refusal writes ZERO bytes anywhere — never a silent write to a location the caller cannot see), then the single exact-byte writer (_write_resolved_text_file, newline=''). Returns (PathResolution, bytes_written) so the caller can attach the path_record and keep bytes_written == len(Path(resolved).read_bytes()). Sites with a unique write shape (node.read's atomic temp+os.replace, the json.dump fan-outs) resolve through resolve_tool_path and open the RESOLVED string themselves.
+#   comment=The ONE shared write shape for tool output_file parameters whose byte contract is the plain exact-byte text write: resolve_tool_path FIRST (a refusal writes ZERO bytes anywhere — never a silent write to a location the caller cannot see), then the single exact-byte writer (_write_resolved_text_file, newline=''). Returns (PathResolution, bytes_written) so the caller can attach the path_record and keep bytes_written == len(Path(resolved).read_bytes()). Sites with a unique write shape (node.read's atomic temp+os.replace, the json.dump fan-outs) resolve through resolve_tool_path and open the RESOLVED string themselves.,
 # ]
 def write_tool_text_file(
     path: str,

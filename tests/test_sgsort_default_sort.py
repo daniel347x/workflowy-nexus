@@ -102,7 +102,7 @@ def test_sgsort_render_scope_guard_rejects_unresolved_slice_sort():
 # @beacon[
 #   id=auto-beacon@test_sgsort_push_path_preserves_explicit_none_vs_inherit-ug93,
 #   role=test_sgsort_push_path_preserves_explicit_none_vs_inherit,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,build-v1,
+#   slice_labels=nexus--md-preview,
 #   kind=ast,
 # ]
 def test_sgsort_push_path_preserves_explicit_none_vs_inherit(monkeypatch):
@@ -165,7 +165,7 @@ def test_sgsort_push_path_preserves_explicit_none_vs_inherit(monkeypatch):
 # @beacon[
 #   id=auto-beacon@test_sgsort_dispatch_slice_passes_raw_sort_by,
 #   role=test_sgsort_dispatch_slice_passes_raw_sort_by,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,build-v1,
+#   slice_labels=nexus--md-preview,
 #   kind=ast,
 # ]
 def test_sgsort_dispatch_slice_passes_raw_sort_by_not_internal(monkeypatch):
@@ -205,7 +205,7 @@ def test_sgsort_dispatch_slice_passes_raw_sort_by_not_internal(monkeypatch):
 # @beacon[
 #   id=auto-beacon@test_sgsort_update_preserves_default_sort,
 #   role=test_sgsort_update_preserves_default_sort,
-#   slice_labels=f8-expand,nexus--config,build-v1,
+#   slice_labels=nexus--config,
 #   kind=ast,
 # ]
 def test_sgsort_update_slice_group_preserves_default_sort(monkeypatch):
@@ -270,7 +270,7 @@ def test_sgsort_update_slice_group_preserves_default_sort(monkeypatch):
 # @beacon[
 #   id=auto-beacon@test_sgsort_update_edits_default_sort,
 #   role=test_sgsort_update_edits_default_sort,
-#   slice_labels=f8-expand,nexus--config,build-v1,
+#   slice_labels=nexus--config,
 #   kind=ast,
 # ]
 def test_sgsort_update_slice_group_edits_only_supplied_default_sort_fields(monkeypatch):
@@ -323,7 +323,7 @@ def test_sgsort_update_slice_group_edits_only_supplied_default_sort_fields(monke
 # @beacon[
 #   id=auto-beacon@test_sgsort_resolved_slice_writeback_happy_path,
 #   role=test_sgsort_resolved_slice_writeback_happy_path,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,build-v1,
+#   slice_labels=nexus--md-preview,
 #   kind=ast,
 # ]
 def test_sgsort_resolved_slice_sort_writeback_passes_guard():

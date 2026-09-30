@@ -13,7 +13,7 @@ from .node_child_counts import build_direct_child_counts
 
 # @beacon[
 #   id=dock-peek@source-index,
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,nexus--anchors,
+#   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
 #   comment=Pure Dock-peek source index: existing direct-child authority plus priority-ordered ID lists and iterative bottom-up descendant/title+note UTF-8 byte totals beneath one root. Totals include completed/suppressed nodes and content behind nested Dock signposts; display traversal owns Dock boundaries separately. No source aliases in output, cache publication, live reads, or renderer changes.,
 # ]
@@ -110,7 +110,7 @@ def node_timestamp(node: Mapping[str, Any], basis: str) -> int | None:
 
 # @beacon[
 #   id=dock-peek@recency-selection,
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,nexus--anchors,
+#   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
 #   comment=Pure Dock-peek recency policy shared by compact AND detail='full' so both select identical items: recent=N keeps the N newest walked rows on the ITEM's own created_at/modified_at (recent_by, default modified; ancestors are never injected or counted), then the whole result is ordered by sort_by/sort_direction (recent implies sort_by=recent_by unless overridden; ascending is the default direction EVERYWHERE -- desc is an explicit sort_direction opt-in, SSVIC9; 'none' keeps document order). THE completed filter for dock.peek lives HERE and nowhere else: rows already flagged completed are excluded from the candidate pool by default on EVERY path -- recency views (recent=N or a timestamp sort_by) AND the plain document-order inventory -- unless include_completed=true opts back in (U6/J11: the inventory no longer lists ✓ rows by default). Peek's walk marks completed via the shared _node_is_completed predicate; this policy only consumes the row flag. Missing timestamps sink last under either direction; ties keep document order. Returns owned row copies plus a selection/sort description (selection carries completed_excluded) for the header and JSON.,
 # ]

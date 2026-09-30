@@ -8,21 +8,15 @@
 (function() {
   'use strict';
 
-  // @beacon[
-  //   id=auto-beacon@__lambdao_1.GLIMPSE_VERSION@1-6n9o,
-  //   role=__lambdao_1.GLIMPSE_VERSION@1,
-  //   slice_labels=nexus--glimpse-extension,
-  //   kind=ast,
-  // ]
   const GLIMPSE_VERSION = '3.51.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
   // @beacon[
   //   id=glimpse-ext@interactive-reply-timeout,
-  //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--md-preview,f8-expand,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=SINGLE source of truth for the interactive client<->server WS reply-timeout (how long a client-initiated round trip waits for its correlated reply before resolve(null)). Shared by ALL SIX interactive round-trip helpers -- requestSliceModalRender (Apply/per-row/multi-select), requestMarkdownModalRender (live-DOM modal), requestCompileSliceSearch, requestAnchorListForWidget, the scoped Lightning Rod, and the F8 expansion plan -- so the ceiling can never drift between them. Raised from 12s to 30s (Dan) because a genuinely large server render can legitimately exceed 12s. DISTINCT from: the push path's generous 180000ms leak-cap (a ~minute-long render is decoupled from the MCP ack), and MODAL_KEEPALIVE_MS=12000 (the SW keepalive, which MUST stay < ~30s MV3 idle-eviction and is NOT a reply timeout).
+  //   comment=SINGLE source of truth for the interactive client<->server WS reply-timeout (how long a client-initiated round trip waits for its correlated reply before resolve(null)). Shared by ALL SIX interactive round-trip helpers -- requestSliceModalRender (Apply/per-row/multi-select), requestMarkdownModalRender (live-DOM modal), requestCompileSliceSearch, requestAnchorListForWidget, the scoped Lightning Rod, and the F8 expansion plan -- so the ceiling can never drift between them. Raised from 12s to 30s (Dan) because a genuinely large server render can legitimately exceed 12s. DISTINCT from: the push path's generous 180000ms leak-cap (a ~minute-long render is decoupled from the MCP ack), and MODAL_KEEPALIVE_MS=12000 (the SW keepalive, which MUST stay < ~30s MV3 idle-eviction and is NOT a reply timeout).,
   // ]
   const INTERACTIVE_WS_REPLY_TIMEOUT_MS = 30000;
   // Shared absolute ceiling for generated cache renders (large lens refreshes,
@@ -87,20 +81,8 @@
   // constants like WebSocket.OPEN are read from the global WebSocket class,
   // unchanged.
   // ─────────────────────────────────────────────────────────────────────────
-  // @beacon[
-  //   id=auto-beacon@__lambdao_1.BRIDGE_SENTINEL@1-875c,
-  //   role=__lambdao_1.BRIDGE_SENTINEL@1,
-  //   slice_labels=nexus--glimpse-extension,
-  //   kind=ast,
-  // ]
   const BRIDGE_SENTINEL = '__glimpse_bridge__';
 
-  // @beacon[
-  //   id=auto-beacon@__lambdao_1.BridgeSocket-orob,
-  //   role=__lambdao_1.BridgeSocket,
-  //   slice_labels=nexus--glimpse-extension,
-  //   kind=ast,
-  // ]
   class BridgeSocket {
     constructor() {
       this.readyState = WebSocket.CONNECTING;
@@ -286,7 +268,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.matchesHotkey-8w6o,
   //   role=function matchesHotkey(event, binding),
-  //   slice_labels=nexus--glimpse-extension,f12-popup,
+  //   slice_labels=f12-popup,
   //   kind=ast,
   // ]
   function matchesHotkey(event, binding) {
@@ -302,7 +284,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.requestHotkeyConfig-bcte,
   //   role=function requestHotkeyConfig(),
-  //   slice_labels=nexus--glimpse-extension,f12-popup,
+  //   slice_labels=f12-popup,
   //   kind=ast,
   // ]
   function requestHotkeyConfig() {
@@ -341,7 +323,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.adoptHotkeyConfig-5odg,
   //   role=function adoptHotkeyConfig(incoming),
-  //   slice_labels=nexus--glimpse-extension,f12-popup,
+  //   slice_labels=f12-popup,
   //   kind=ast,
   // ]
   function adoptHotkeyConfig(incoming) {
@@ -370,7 +352,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.adoptExtensionSettings-y85j,
   //   role=function adoptExtensionSettings(incoming),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,nexus--note-sessions,
+  //   slice_labels=nexus--config,
   //   kind=ast,
   // ]
   function adoptExtensionSettings(incoming) {
@@ -526,7 +508,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.extractItemIdFromDomNode-c4c2,
   //   role=__lambdao_1.extractItemIdFromDomNode,
-  //   slice_labels=nexus--glimpse-extension,live-dom,
+  //   slice_labels=live-dom,
   //   kind=ast,
   // ]
   function extractItemIdFromDomNode(node) {
@@ -552,7 +534,7 @@
   // @beacon[
   //   id=auto-beacon@getExpandTagPrefixes,
   //   role=function getExpandTagPrefixes(),
-  //   slice_labels=nexus--glimpse-extension,f8-expand,slices,live-dom,
+  //   slice_labels=slices,live-dom,
   //   kind=ast,
   // ]
   function getExpandTagPrefixes() {
@@ -597,7 +579,7 @@
   // @beacon[
   //   id=auto-beacon@tagTokenMatchesExpandPrefix,
   //   role=function tagTokenMatchesExpandPrefix(token),
-  //   slice_labels=nexus--glimpse-extension,f8-expand,slices,live-dom,
+  //   slice_labels=slices,live-dom,
   //   kind=ast,
   //   comment=Test whether one tag token begins with any configured F8 expand prefix (strips a leading '#' before comparing),
   // ]
@@ -626,7 +608,7 @@
   // @beacon[
   //   id=auto-beacon@nameHasNexusExpandTag,
   //   role=function nameHasNexusExpandTag(nameText),
-  //   slice_labels=nexus--glimpse-extension,f8-expand,live-dom,
+  //   slice_labels=live-dom,
   //   kind=ast,
   //   comment=Plain-text-name check for F8 expansion: true when any whitespace-split tag token matches a configured expand prefix,
   // ]
@@ -642,7 +624,7 @@
 // @beacon[
 //   id=extract-node-name@22225,
 //   role=function rowHasNexusExpandTag(row),
-//   slice_labels=nexus--glimpse-extension,f8-expand,live-dom,
+//   slice_labels=live-dom,
 //   kind=ast,
 //   comment=foo,
 // ]
@@ -678,7 +660,7 @@
   // @beacon[
   //   id=auto-beacon@findVisibleNexusExpandNodes-rlf8,
   //   role=function findVisibleNexusExpandNodes(),
-  //   slice_labels=nexus--glimpse-extension,f8-expand,live-dom,
+  //   slice_labels=live-dom,
   //   kind=ast,
   // ]
   function findVisibleNexusExpandNodes() {
@@ -703,7 +685,7 @@
 // @beacon[
 //   id=auto-beacon@pruneNestedNexusRoots,
 //   role=function pruneNestedNexusRoots(nodes),
-//   slice_labels=nexus--glimpse-extension,f8-expand,live-dom,
+//   slice_labels=live-dom,
 //   kind=ast,
 // ]
   function pruneNestedNexusRoots(nodes) {
@@ -750,7 +732,7 @@
 // @beacon[
 //   id=auto-beacon@expandAllVisibleNexusRoots,
 //   role=function expandAllVisibleNexusRoots(options),
-//   slice_labels=nexus--glimpse-extension,f8-expand,live-dom,
+//   slice_labels=live-dom,
 //   kind=ast,
 // ]
   function expandAllVisibleNexusRoots(options) {
@@ -838,12 +820,6 @@
   // Return the active list of marker tags (canonical, '#'-less form), read
   // live from the user-configurable extension settings. Falls back to the
   // shipped default if settings are somehow unpopulated.
-  // @beacon[
-  //   id=auto-beacon@getMarkerTags,
-  //   slice_labels=nexus--glimpse-extension,
-  //   kind=ast,
-  //   comment=Live-read the user-configurable F10 marker-tag list from extensionSettings; falls back to the shipped default,
-  // ]
   function getMarkerTags() {
     const tags = extensionSettings && Array.isArray(extensionSettings.marker_tags)
       ? extensionSettings.marker_tags
@@ -860,12 +836,6 @@
   // If the marker tag occurs one or more times in the tag region, ALL
   // occurrences are removed. Otherwise one occurrence is appended at the far
   // right of the tag region. Idempotent round-trip; all other tags untouched.
-  // @beacon[
-  //   id=auto-beacon@toggleMarkerTagOnItem,
-  //   slice_labels=nexus--glimpse-extension,
-  //   kind=ast,
-  //   comment=Add/remove a marker tag on an item's trailing tag region via WF.setItemName; preserves base text and all other tags,
-  // ]
   function toggleMarkerTagOnItem(item, markerCanonical) {
     if (!item || !markerCanonical) return;
     const markerTag = '#' + markerCanonical;
@@ -932,7 +902,7 @@
   // @beacon[
   //   id=auto-beacon@handleMarkerTagToggleHotkey,
   //   role=function handleMarkerTagToggleHotkey(),
-  //   slice_labels=nexus--glimpse-extension,f12-popup,
+  //   slice_labels=f12-popup,
   //   kind=ast,
   //   comment=F10 entrypoint: resolve hovered node, then toggle the single configured marker tag or show a picker popup for 2+,
   // ]
@@ -1017,7 +987,7 @@
   // @beacon[
   //   id=auto-beacon@showMarkerTagPickerPopup,
   //   role=function showMarkerTagPickerPopup(projectEl, item, markers),
-  //   slice_labels=nexus--glimpse-extension,f12-popup,
+  //   slice_labels=f12-popup,
   //   kind=ast,
   //   comment=Inline numbered picker popup for choosing which marker tag F10 should toggle when 2+ are configured (keys 1-9 and 0 for the 10th; click for any),
   // ]
@@ -1104,7 +1074,7 @@
   // so the server's explicit-line fast path opens WindSurf at the right spot.
   // @beacon[
   //   id=f9-ambiguous-md-picker@glimpse-ext,
-  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-md-header-path,f12-popup,
+  //   slice_labels=nexus-md-header-path,f12-popup,
   //   kind=span,
   //   comment=F9 duplicate-sibling MD_PATH picker UI + selection->explicit-line re-dispatch (Option C client completion),
   // ]
@@ -1267,7 +1237,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.isSearchActive-4s0g,
   //   role=__lambdao_1.isSearchActive,
-  //   slice_labels=nexus--glimpse-extension,live-dom,
+  //   slice_labels=live-dom,
   //   kind=ast,
   // ]
   function isSearchActive() {
@@ -1303,7 +1273,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.findScrollableAncestor-k9ph,
   //   role=__lambdao_1.findScrollableAncestor,
-  //   slice_labels=nexus--glimpse-extension,live-dom,
+  //   slice_labels=live-dom,
   //   kind=ast,
   // ]
   function findScrollableAncestor(el) {
@@ -1329,7 +1299,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.getScrollMetrics-xciz,
   //   role=__lambdao_1.getScrollMetrics,
-  //   slice_labels=nexus--glimpse-extension,live-dom,
+  //   slice_labels=live-dom,
   //   kind=ast,
   // ]
   function getScrollMetrics(scroller) {
@@ -1358,7 +1328,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.detectScrollBottomRequirement-dijg,
   //   role=__lambdao_1.detectScrollBottomRequirement,
-  //   slice_labels=nexus--glimpse-extension,live-dom,
+  //   slice_labels=live-dom,
   //   kind=ast,
   // ]
   function detectScrollBottomRequirement(rootElement) {
@@ -1386,7 +1356,7 @@
 // @beacon[
 //   id=extract-dom-tree@glimpse-ext,
 //   role=ƒ function extractDOMTree(nodeId),
-//   slice_labels=f9-f12-handlers,nexus--glimpse-extension,live-dom,
+//   slice_labels=live-dom,
 //   kind=ast,
 //   comment=Main DOM extraction - converts visible Workflowy tree to JSON for MCP server,
 // ]
@@ -1476,12 +1446,6 @@
     }
   }
 
-  // @beacon[
-  //   id=auto-beacon@__lambdao_1.extractVisibleActionTree-9at3,
-  //   role=__lambdao_1.extractVisibleActionTree,
-  //   slice_labels=nexus--glimpse-extension,
-  //   kind=ast,
-  // ]
   function extractVisibleActionTree(nodeId) {
     console.log('[GLIMPSE Cache] 🏷️ Extracting visible action tree for node:', nodeId);
 
@@ -1531,17 +1495,10 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.extractNodeName-t1fa,
   //   role=function extractNodeName(element),
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,live-dom,
+  //   slice_labels=nexus--md-preview,live-dom,
   //   kind=ast,
   // ]
   function extractNodeName(element) {
-    // @beacon[
-    //   id=extract-node-name@glimpse-ext,
-    //   role=🔱 extract-node-name,
-    //   slice_labels=nexus--glimpse-extension,
-    //   kind=span,
-    //   comment=Extract node name text from Workflowy DOM element,
-    // ]
     // SPAN DEMO START: lines inside function, wrapped by span beacon
     const spanDemoData = [
       'SPAN_DEMO_01',
@@ -1571,9 +1528,6 @@
       'SPAN_DEMO_25',
     ];
     void spanDemoData;
-    // @beacon-close[
-    //   id=extract-node-name@glimpse-ext,
-    // ]
     // SPAN DEMO END
     const nameContainer = element.querySelector(':scope > .name > .content > .innerContentContainer');
     return nameContainer ? nameContainer.textContent.trim() : 'Untitled';
@@ -1582,7 +1536,7 @@
 // @beacon[
 //   id=extract-node-note@glimpse-ext,
 //   role=function extractNodeNote(element),
-//   slice_labels=nexus--glimpse-extension,nexus--md-preview,live-dom,
+//   slice_labels=nexus--md-preview,live-dom,
 //   kind=ast,
 //   comment=Extract node note text from Workflowy DOM element,
 // ]
@@ -1598,7 +1552,7 @@
   // @beacon[
   //   id=auto-beacon@dewhitenText-ol8k,
   //   role=function dewhitenText(text),
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
   // ]
   function dewhitenText(text) {
@@ -1610,7 +1564,7 @@
 // @beacon[
 //   id=auto-beacon@extractNodeNameHtml,
 //   role=function extractNodeNameHtml(element),
-//   slice_labels=nexus--glimpse-extension,nexus--md-preview,live-dom,
+//   slice_labels=nexus--md-preview,live-dom,
 //   kind=ast,
 // ]
   function extractNodeNameHtml(element) {
@@ -1629,7 +1583,7 @@
   // @beacon[
   //   id=auto-beacon@extractNodeNoteHtml,
   //   role=function extractNodeNoteHtml(element),
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,live-dom,
+  //   slice_labels=nexus--md-preview,live-dom,
   //   kind=ast,
   // ]
   function extractNodeNoteHtml(element) {
@@ -1653,7 +1607,7 @@
   // @beacon[
   //   id=auto-beacon@extractSearchResults-v534,
   //   role=ƒ function extractSearchResults(rootElement, useHtml = false),
-  //   slice_labels=nexus--glimpse-extension,live-dom,
+  //   slice_labels=live-dom,
   //   kind=ast,
   // ]
   function extractSearchResults(rootElement, useHtml = false) {
@@ -1724,7 +1678,7 @@
 // @beacon[
 //   id=auto-beacon@extractChildren,
 //   role=ƒ function extractChildren(parentElement, useHtml = false),
-//   slice_labels=nexus--glimpse-extension,live-dom,
+//   slice_labels=live-dom,
 //   kind=ast,
 // ]
   function extractChildren(parentElement, useHtml = false) {
@@ -1766,12 +1720,6 @@
     return children;
   }
   
-// @beacon[
-//   id=auto-beacon@countNodesRecursive,
-//   role=ƒ function countNodesRecursive(nodes),
-//   slice_labels=nexus--glimpse-extension,
-//   kind=ast,
-// ]
   function countNodesRecursive(nodes) {
     let count = nodes.length;
     nodes.forEach(node => {
@@ -1782,12 +1730,6 @@
     return count;
   }
   
-  // @beacon[
-  //   id=auto-beacon@__lambdao_1.calculateDepth-0q5d,
-  //   role=__lambdao_1.calculateDepth,
-  //   slice_labels=nexus--glimpse-extension,
-  //   kind=ast,
-  // ]
   function calculateDepth(nodes, currentDepth = 1) {
     if (!nodes || nodes.length === 0) {
       return currentDepth - 1;
@@ -1804,12 +1746,6 @@
     return maxDepth;
   }
   
-  // @beacon[
-  //   id=auto-beacon@__lambdao_1.printTree-qrlj,
-  //   role=__lambdao_1.printTree,
-  //   slice_labels=nexus--glimpse-extension,
-  //   kind=ast,
-  // ]
   function printTree(nodes, level) {
     const indent = '    '.repeat(level);
     nodes.forEach(node => {
@@ -1945,7 +1881,7 @@
   // @beacon[
   //   id=broker-ext@get-endpoint-id,
   //   role=getEndpointId(): stable per-tab endpoint_id from sessionStorage (create if absent),
-  //   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+  //   slice_labels=nexus--broker,
   //   kind=ast,
   // ]
   function getEndpointId() {
@@ -1961,7 +1897,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.regenerateEndpointId-ra8z,
   //   role=__lambdao_1.regenerateEndpointId,
-  //   slice_labels=nexus--glimpse-extension,ra-websocket,nexus--broker,
+  //   slice_labels=nexus--broker,
   //   kind=ast,
   // ]
   function regenerateEndpointId() {
@@ -1983,7 +1919,7 @@
   // @beacon[
   //   id=broker-ext@set-endpoint-alias,
   //   role=function setEndpointAlias(alias),
-  //   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,nexus--explorer,saved-tabs,
+  //   slice_labels=nexus--broker,nexus--explorer,saved-tabs,
   //   kind=ast,
   // ]
   function setEndpointAlias(alias) {
@@ -2082,7 +2018,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.renderDefaultTabBtnLabel-oe1q,
   //   role=function renderDefaultTabBtnLabel(),
-  //   slice_labels=nexus--glimpse-extension,nexus--broker,nexus--explorer,
+  //   slice_labels=nexus--broker,nexus--explorer,
   //   kind=ast,
   // ]
   function renderDefaultTabBtnLabel() {
@@ -2130,7 +2066,7 @@
   // @beacon[
   //   id=broker-ext@set-default-tab-star,
   //   role=function setThisTabAsDefault(),
-  //   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--broker,nexus--explorer,
   //   kind=ast,
   // ]
   function setThisTabAsDefault() {
@@ -2156,7 +2092,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.applyDefaultTabState-qs7o,
   //   role=function applyDefaultTabState(defaultEndpointId),
-  //   slice_labels=nexus--glimpse-extension,nexus--broker,nexus--explorer,
+  //   slice_labels=nexus--broker,nexus--explorer,
   //   kind=ast,
   // ]
   function applyDefaultTabState(defaultEndpointId) {
@@ -2171,7 +2107,7 @@
   // @beacon[
   //   id=broker-ext@toggle-default-tab,
   //   role=function toggleDefaultTab(),
-  //   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--broker,nexus--explorer,
   //   kind=ast,
   // ]
   function toggleDefaultTab() {
@@ -2372,7 +2308,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.applyTabTitleFromAlias-c59w,
   //   role=function applyTabTitleFromAlias(),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--explorer,
   //   kind=ast,
   // ]
   function applyTabTitleFromAlias() {
@@ -2423,7 +2359,7 @@
   // @beacon[
   //   id=broker-ext@register-endpoint,
   //   role=registerBrokerEndpoint(): announce this tab to the broker as an addressable endpoint,
-  //   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+  //   slice_labels=nexus--broker,
   //   kind=ast,
   // ]
   function registerBrokerEndpoint() {
@@ -2453,7 +2389,7 @@
 
   // @beacon[
   //   id=glimpse-ext@page-connect-websocket,
-  //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--broker,f8-expand,live-dom,
+  //   slice_labels=nexus--broker,live-dom,
   //   kind=ast,
   //   comment=THE PAGE-WORLD (main-world content script) connectWebSocket -- distinct from the SW-side background.js connectWebSocket (nexus--broker). It constructs the BridgeSocket polyfill (page proxy to the SW's real socket), wires ws.onopen (endpoint register + ping + CARTO poll), the giant ws.onmessage Direction-A dispatch (extract_dom / get_extension_settings / get_slice_group_config / render_slice_modal_result / render_slice_row_result / the apply_slice_in_dock push receiver IIFE / etc.), ws.onerror, and ws.onclose (reconnect loop). ⭐ G3 EDIT SITE for the async dock-render-task refactor: ws.onclose here is where pending pendingSliceModalRenders promises must be REJECTED (liveness cleanup) so a socket drop mid-render routes through the ONE G2 error sink instead of hanging until a wall-clock timeout. Beaconed to DISAMBIGUATE from the SW-side twin (an agent told 'edit connectWebSocket's onclose for G3' must land HERE, in the page world, NOT background.js).,
   // ]
@@ -2520,7 +2456,7 @@
       // @beacon[
       //   id=ws-onmessage@glimpse-ext,
       //   role=WebSocket message handler - dispatches MCP server requests to client handlers,
-      //   slice_labels=f9-f12-handlers,ra-websocket,nexus--broker,
+      //   slice_labels=nexus--broker,
       //   kind=span,
       //   comment=WebSocket message handler - dispatches MCP server requests to client handlers,
       // ]
@@ -2791,7 +2727,7 @@
           } else if (request.action === 'get_current_modal_render_spec') {
             // @beacon[
             //   id=glimpse-md-dock@ws-get-current-modal-render-spec,
-            //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,ra-websocket,
+            //   slice_labels=nexus--md-preview,
             //   kind=span,
             //   comment=MCP-initiated Direction-A LEAF query backing glimpse(render_spec='modal') -- the 'GLIMPSE exactly what I'm looking at in the docked modal' capability. The server asks THIS tab for the scope+focus it is CURRENTLY showing; we answer from the ONE shared helper currentDockRenderSpecWithSelectedFocus(), which reads in-memory dock state ONLY (no compute, no nested round-trip, so NO deadlock note applies): dockedSliceContext.render_spec (the server-adopted RenderProjectionSpec the dock last rendered) with the currently-selected tree-view row (dockedListRows[dockedSelectedIndex]) merged in as the occurrence-exact focus field. Only well-defined for a cache-sourced SLICE render (dockedRenderSource==='slice'); a live-DOM dock has no server-side scope to reproduce, so we reply success:false with actionable guidance. The agent types ZERO UUIDs -- the blob is the tab's OWN server-canonical scope -- so this eliminates focus-UUID hallucination at the source. Echoes request_id so the broker routes the reply to ONLY the originating MCP server (generic request_id rail).,
             // ]
@@ -3189,9 +3125,9 @@
               || request.action === 'materialize_markdown_file_result') {
             // @beacon[
             //   id=carto-launch-feedback@ws-result-branches,
-            //   slice_labels=f9-f12-handlers,ra-carto-jobs,nexus--glimpse-extension,ra-websocket,
+            //   slice_labels=ra-carto-jobs,
             //   kind=span,
-            //   comment=Dispatch the four single-shot CARTO launch result actions (F12+1 file/folder, F12+3 single, F12+4/+5) to the ONE shared refusal/ack handler. Before this branch these replies were dropped silently, so an overlap/cooldown refusal appeared to do nothing.
+            //   comment=Dispatch the four single-shot CARTO launch result actions (F12+1 file/folder, F12+3 single, F12+4/+5) to the ONE shared refusal/ack handler. Before this branch these replies were dropped silently, so an overlap/cooldown refusal appeared to do nothing.,
             // ]
             handleCartoLaunchResult(request);
             // @beacon-close[
@@ -3207,7 +3143,7 @@
           } else if (request.action === 'expand_nexus_roots') {
             // @beacon[
             //   id=f8@ws-action-handler,
-            //   slice_labels=f8-expand,nexus--glimpse-extension,ra-websocket,
+            //   slice_labels=live-dom,
             //   kind=span,
             //   comment=Browser-side WebSocket receiver for the agent/remote 'expand_nexus_roots' action: runs the same F8 expand-all-visible-roots over the live DOM and replies expand_nexus_roots_result. This is the latent hook for automating GLIMPSE-this-topic without a human pressing F8; there is currently no server/MCP sender of this action.,
             // ]
@@ -3334,7 +3270,7 @@
   // ───────────────────────────────────────────────────────────────────────
   // @beacon[
   //   id=glimpse-ext@ensure-socket-ready,
-  //   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,f9-f12-handlers,
+  //   slice_labels=nexus--broker,
   //   kind=ast,
   //   comment=Awaitable cold-SW reconnect helper: triggers connectWebSocket and resolves true once the BridgeSocket reports OPEN (polling), false on timeout; lets F12/F9 handlers wake an evicted MV3 service worker instead of failing fast,
   // ]
@@ -3445,7 +3381,7 @@
   // @beacon[
   //   id=auto-beacon@ensureUuidTooltipElement-pm6x,
   //   role=function ensureUuidTooltipElement(),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--explorer,
   //   kind=ast,
   // ]
   function ensureUuidTooltipElement() {
@@ -3626,7 +3562,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.ensureF12ActionPopup-rcxo,
   //   role=function ensureF12ActionPopup(),
-  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,f12-popup,
+  //   slice_labels=f12-popup,
   //   kind=ast,
   // ]
   function ensureF12ActionPopup() {
@@ -3656,7 +3592,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.hideF12ActionPopup-g2d0,
   //   role=function hideF12ActionPopup(),
-  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,f12-popup,
+  //   slice_labels=f12-popup,
   //   kind=ast,
   // ]
   function hideF12ActionPopup() {
@@ -3669,7 +3605,7 @@
   // @beacon[
   //   id=glimpse-path@getCartographerHeaderInfo,
   //   role=function getCartographerHeaderInfo(noteText),
-  //   slice_labels=f9-f12-handlers,nexus--glimpse-extension,nexus-path-resolution-logic,f12-popup,
+  //   slice_labels=nexus-path-resolution-logic,f12-popup,
   //   kind=ast,
   //   comment=Parse the first Path:/Root: header and LINE COUNT metadata used by extension-side F12 routing,
   // ]
@@ -3717,7 +3653,7 @@
   // @beacon[
   //   id=glimpse-path@pathHeaderLooksLikeFile,
   //   role=function pathHeaderLooksLikeFile(firstHeader, nameText),
-  //   slice_labels=f9-f12-handlers,nexus--glimpse-extension,nexus-path-resolution-logic,f12-popup,
+  //   slice_labels=nexus-path-resolution-logic,f12-popup,
   //   kind=ast,
   //   comment=Infer file-vs-folder semantics from a Path: header and visible node name for F12 action routing,
   // ]
@@ -3746,7 +3682,7 @@
   // @beacon[
   //   id=glimpse-path@classifyF12Target,
   //   role=function classifyF12Target(nameText, noteText),
-  //   slice_labels=f9-f12-handlers,nexus--glimpse-extension,nexus-path-resolution-logic,f12-popup,
+  //   slice_labels=nexus-path-resolution-logic,f12-popup,
   //   kind=ast,
   //   comment=Classify a hovered Workflowy node as folder/file/node from Path:/Root: and Cartographer note headers,
   // ]
@@ -3780,7 +3716,7 @@
   // @beacon[
   //   id=glimpse-path@noteHasDummyPathBlock,
   //   role=function noteHasDummyPathBlock(noteText),
-  //   slice_labels=f9-f12-handlers,nexus--glimpse-extension,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-materialize,
+  //   slice_labels=nexus-path-resolution-logic,f12-popup,carto-rev-markdown-materialize,
   //   kind=ast,
   //   comment=Detect the F12+4 "saved generated file" dummy metadata block: first line exactly 'MD_PATH:' with a 'Path:' line inside the block (before its closing '---'). Mirrors the Python _extract_dummy_path_from_metadata_block contract so classifyF12Target can route a saved-regime node to the 'file' action set rather than the generic 'node' set.,
   // ]
@@ -3815,7 +3751,7 @@
   // @beacon[
   //   id=glimpse-path@dispatchF12RefreshAction,
   //   role=function dispatchF12RefreshAction(state, cartoAsync, force),
-  //   slice_labels=f9-f12-handlers,nexus--glimpse-extension,nexus-path-resolution-logic,f12-popup,
+  //   slice_labels=nexus-path-resolution-logic,f12-popup,
   //   kind=ast,
   //   comment=Route extension-side F12 actions to file vs folder refresh requests based on classified Path:/Root: semantics. U5: a confirmed force=true (only ever sent by the popup's two-step override row) rides in the WS payload so the daemon threads the explicit per-run fail-closed-guard override into the job JSON; absent = normal guarded run and old daemons ignore the key.,
   // ]
@@ -3858,7 +3794,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.dispatchF12BulkApplyAction-ye7w,
   //   role=function dispatchF12BulkApplyAction(state),
-  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,
+  //   slice_labels=nexus-path-resolution-logic,f12-popup,
   //   kind=ast,
   // ]
   function dispatchF12BulkApplyAction(state) {
@@ -3895,7 +3831,7 @@
   // @beacon[
   //   id=glimpse-path@findEnclosingFileFromNode,
   //   role=function findEnclosingFileFromNode(state),
-  //   slice_labels=f9-f12-handlers,nexus--glimpse-extension,nexus-path-resolution-logic,f12-popup,
+  //   slice_labels=nexus-path-resolution-logic,f12-popup,
   //   kind=ast,
   //   comment=Walk DOM ancestors from an AST/beacon node to find the enclosing FILE node by Path:/Root: header,
   // ]
@@ -3941,7 +3877,7 @@
   // @beacon[
   //   id=glimpse-path@dispatchF12BulkApplyForContainingFile,
   //   role=function dispatchF12BulkApplyForContainingFile(state),
-  //   slice_labels=f9-f12-handlers,nexus--glimpse-extension,nexus-path-resolution-logic,f12-popup,
+  //   slice_labels=nexus-path-resolution-logic,f12-popup,
   //   kind=ast,
   //   comment=Run F12+2 bulk visible apply targeting the AST node's enclosing FILE - safe to invoke when the file node is scrolled out of view,
   // ]
@@ -4245,7 +4181,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.executeF12PopupAction-b3zu,
   //   role=function executeF12PopupAction(selectionKey),
-  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,f12-popup,
+  //   slice_labels=f12-popup,
   //   kind=ast,
   // ]
   async function executeF12PopupAction(selectionKey) {
@@ -4341,7 +4277,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.showF12ActionPopup-eiu6,
   //   role=function showF12ActionPopup(projectEl),
-  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,
+  //   slice_labels=nexus-path-resolution-logic,f12-popup,
   //   kind=ast,
   // ]
   function showF12ActionPopup(projectEl) {
@@ -4677,18 +4613,18 @@
   // @beacon[
   //   id=glimpse-path@__bulkMatVerdicts,
   //   role=const pendingBulkMaterializeVerdicts,
-  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-materialize,
+  //   slice_labels=nexus-path-resolution-logic,f12-popup,carto-rev-markdown-materialize,
   //   kind=ast,
-  //   comment=Correlation map for the F12+4 bulk eligibility round-trip. Keyed by node_id -> {resolve, timer}. requestBulkMaterializeVerdict registers an entry and sends classify_bulk_materialize; handleClassifyBulkMaterializeResult resolves it. This is the FIRST server-queried F12 menu-visibility check; all other menu items remain client-side.
+  //   comment=Correlation map for the F12+4 bulk eligibility round-trip. Keyed by node_id -> {resolve, timer}. requestBulkMaterializeVerdict registers an entry and sends classify_bulk_materialize; handleClassifyBulkMaterializeResult resolves it. This is the FIRST server-queried F12 menu-visibility check; all other menu items remain client-side.,
   // ]
   const pendingBulkMaterializeVerdicts = new Map();
 
   // @beacon[
   //   id=glimpse-path@handleClassifyBulkMaterializeResult,
   //   role=function handleClassifyBulkMaterializeResult(message),
-  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-materialize,
+  //   slice_labels=nexus-path-resolution-logic,f12-popup,carto-rev-markdown-materialize,
   //   kind=ast,
-  //   comment=Resolve the pending F12+4 bulk eligibility promise for message.node_id with the server verdict {show,mode,visible_option_enabled,all_option_enabled,...}.
+  //   comment=Resolve the pending F12+4 bulk eligibility promise for message.node_id with the server verdict {show,mode,visible_option_enabled,all_option_enabled,...}.,
   // ]
   function handleClassifyBulkMaterializeResult(message) {
     const nid = message && message.node_id;
@@ -4702,19 +4638,19 @@
 
   // @beacon[
   //   id=glimpse-path@__bulkF12p3Verdicts,
-  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-full,
+  //   slice_labels=nexus-path-resolution-logic,f12-popup,carto-rev-markdown-full,
   //   kind=span,
   //   show_span=false,
-  //   comment=Correlation map for the BULK F12+3 eligibility round-trip. Keyed by node_id -> {resolve, timer}. requestBulkF12p3Verdict registers an entry and sends classify_bulk_f12p3; handleClassifyBulkF12p3Result resolves it. Twin of the F12+4 pendingBulkMaterializeVerdicts map.
+  //   comment=Correlation map for the BULK F12+3 eligibility round-trip. Keyed by node_id -> {resolve, timer}. requestBulkF12p3Verdict registers an entry and sends classify_bulk_f12p3; handleClassifyBulkF12p3Result resolves it. Twin of the F12+4 pendingBulkMaterializeVerdicts map.,
   // ]
   const pendingBulkF12p3Verdicts = new Map();
 
   // @beacon[
   //   id=glimpse-path@handleClassifyBulkF12p3Result,
   //   role=function handleClassifyBulkF12p3Result(message),
-  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-full,
+  //   slice_labels=nexus-path-resolution-logic,f12-popup,carto-rev-markdown-full,
   //   kind=ast,
-  //   comment=Resolve the pending BULK F12+3 eligibility promise for message.node_id with the server verdict {show,mode,reason,classification}. Twin of handleClassifyBulkMaterializeResult.
+  //   comment=Resolve the pending BULK F12+3 eligibility promise for message.node_id with the server verdict {show,mode,reason,classification}. Twin of handleClassifyBulkMaterializeResult.,
   // ]
   function handleClassifyBulkF12p3Result(message) {
     const nid = message && message.node_id;
@@ -4729,9 +4665,9 @@
   // @beacon[
   //   id=glimpse-path@requestBulkF12p3Verdict,
   //   role=function requestBulkF12p3Verdict(uuid),
-  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-full,
+  //   slice_labels=nexus-path-resolution-logic,f12-popup,carto-rev-markdown-full,
   //   kind=ast,
-  //   comment=Fire the BULK F12+3 eligibility query (classify_bulk_f12p3) and return a Promise that resolves with the server verdict (or null on timeout). Unlike the F12+4 twin it needs NO child-visibility booleans (F12+3 bulk has no availability submenu). The server walks the cache ancestor chain (zoom-proof). Used on F12-popup open.
+  //   comment=Fire the BULK F12+3 eligibility query (classify_bulk_f12p3) and return a Promise that resolves with the server verdict (or null on timeout). Unlike the F12+4 twin it needs NO child-visibility booleans (F12+3 bulk has no availability submenu). The server walks the cache ancestor chain (zoom-proof). Used on F12-popup open.,
   // ]
   function requestBulkF12p3Verdict(uuid) {
     return new Promise((resolve) => {
@@ -4765,9 +4701,9 @@
   // @beacon[
   //   id=glimpse-path@requestBulkMaterializeVerdict,
   //   role=function requestBulkMaterializeVerdict(uuid, hasVisibleChildren, hasHiddenChildren),
-  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-materialize,
+  //   slice_labels=nexus-path-resolution-logic,f12-popup,carto-rev-markdown-materialize,
   //   kind=ast,
-  //   comment=Fire the F12+4 bulk eligibility query (classify_bulk_materialize) and return a Promise that resolves with the server verdict (or null on timeout). The server walks the cache ancestor chain (zoom-proof) using the client-reported visible/hidden child booleans. Used on F12-popup open.
+  //   comment=Fire the F12+4 bulk eligibility query (classify_bulk_materialize) and return a Promise that resolves with the server verdict (or null on timeout). The server walks the cache ancestor chain (zoom-proof) using the client-reported visible/hidden child booleans. Used on F12-popup open.,
   // ]
   function requestBulkMaterializeVerdict(uuid, hasVisibleChildren, hasHiddenChildren) {
     return new Promise((resolve) => {
@@ -4804,9 +4740,9 @@
   // @beacon[
   //   id=glimpse-path@nodeChildVisibility,
   //   role=function nodeChildVisibility(projectEl),
-  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-materialize,
+  //   slice_labels=nexus-path-resolution-logic,f12-popup,carto-rev-markdown-materialize,
   //   kind=ast,
-  //   comment=Return {hasVisible, hasHidden} for a node's children from the DOM. hasVisible = >=1 rendered child row. hasHidden = node is collapsed OR shows an expand toggle (children exist but are not rendered). The server cannot know visible-vs-hidden (it's pure DOM/expansion state), so the client must report it for the F12+4 bulk sub-option enable/disable decision.
+  //   comment=Return {hasVisible, hasHidden} for a node's children from the DOM. hasVisible = >=1 rendered child row. hasHidden = node is collapsed OR shows an expand toggle (children exist but are not rendered). The server cannot know visible-vs-hidden (it's pure DOM/expansion state), so the client must report it for the F12+4 bulk sub-option enable/disable decision.,
   // ]
   function nodeChildVisibility(projectEl) {
     if (!projectEl) return { hasVisible: false, hasHidden: false };
@@ -4826,9 +4762,9 @@
   // @beacon[
   //   id=glimpse-path@dispatchF12BulkMaterialize,
   //   role=function dispatchF12BulkMaterialize(state, walkMode, persistFiles),
-  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-materialize,
+  //   slice_labels=nexus-path-resolution-logic,f12-popup,carto-rev-markdown-materialize,
   //   kind=ast,
-  //   comment=Send the F12+4 bulk execution frame (bulk_materialize_markdown). walkMode 'visible' attaches the client visible-DOM subtree payload (extractVisibleActionTree); 'all' sends only the root UUID so the server walks the cache (incl. hidden). Carries persist_files + the live DOM ancestor chain + default_markdown_folder, mirroring the single-node F12+4 payload.
+  //   comment=Send the F12+4 bulk execution frame (bulk_materialize_markdown). walkMode 'visible' attaches the client visible-DOM subtree payload (extractVisibleActionTree); 'all' sends only the root UUID so the server walks the cache (incl. hidden). Carries persist_files + the live DOM ancestor chain + default_markdown_folder, mirroring the single-node F12+4 payload.,
   // ]
   function dispatchF12BulkMaterialize(state, walkMode, persistFiles) {
     if (!state || !state.uuid || !ws || ws.readyState !== WebSocket.OPEN) {
@@ -4882,9 +4818,9 @@
   // @beacon[
   //   id=glimpse-path@showF12BulkGeneratePopup,
   //   role=function showF12BulkGeneratePopup(state, verdict),
-  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-full,
+  //   slice_labels=nexus-path-resolution-logic,f12-popup,carto-rev-markdown-full,
   //   kind=ast,
-  //   comment=Second-stage BULK F12+3 sub-popup. Two choices: (1) recurse VISIBLE only and (2) recurse ALL incl. hidden. SIMPLER than the F12+4 bulk sub-popup -- NO persist checkbox (F12+3 just regenerates existing on-disk Markdown files in place; there is no temp/persist regime). Reuses f12PopupState.actions + executeF12PopupAction so the existing 1/2/ESC keydown handler drives it.
+  //   comment=Second-stage BULK F12+3 sub-popup. Two choices: (1) recurse VISIBLE only and (2) recurse ALL incl. hidden. SIMPLER than the F12+4 bulk sub-popup -- NO persist checkbox (F12+3 just regenerates existing on-disk Markdown files in place; there is no temp/persist regime). Reuses f12PopupState.actions + executeF12PopupAction so the existing 1/2/ESC keydown handler drives it.,
   // ]
   function showF12BulkGeneratePopup(state, verdict) {
     if (!state) return false;
@@ -4988,9 +4924,9 @@
   // @beacon[
   //   id=glimpse-path@dispatchF12BulkGenerate,
   //   role=function dispatchF12BulkGenerate(state, walkMode),
-  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-full,
+  //   slice_labels=nexus-path-resolution-logic,f12-popup,carto-rev-markdown-full,
   //   kind=ast,
-  //   comment=Send the BULK F12+3 execution frame (bulk_generate_markdown). walkMode 'visible' attaches the client visible-DOM subtree payload (extractVisibleActionTree); 'all' sends only the root UUID so the server walks the cache (incl. hidden). No persist/ancestor/default-folder fields needed -- F12+3 regenerates files already mapped on disk. Twin shape of dispatchF12BulkMaterialize minus the F12+4-only fields.
+  //   comment=Send the BULK F12+3 execution frame (bulk_generate_markdown). walkMode 'visible' attaches the client visible-DOM subtree payload (extractVisibleActionTree); 'all' sends only the root UUID so the server walks the cache (incl. hidden). No persist/ancestor/default-folder fields needed -- F12+3 regenerates files already mapped on disk. Twin shape of dispatchF12BulkMaterialize minus the F12+4-only fields.,
   // ]
   function dispatchF12BulkGenerate(state, walkMode) {
     if (!state || !state.uuid || !ws || ws.readyState !== WebSocket.OPEN) {
@@ -5046,9 +4982,9 @@
 
   // @beacon[
   //   id=carto-launch-feedback@handleCartoLaunchResult,
-  //   slice_labels=f9-f12-handlers,ra-carto-jobs,nexus--glimpse-extension,ra-websocket,
+  //   slice_labels=ra-carto-jobs,
   //   kind=ast,
-  //   comment=Shared refusal/ack feedback for the four single-shot CARTO launch results (F12+1 file/folder, F12+3 single, F12+4/+5). Surfaces governance outcomes that otherwise appear to do nothing: cooldown_active (with retry_after), overlap_conflict (with conflicting job id), dedupe reuse, governance_state_unclassifiable, launch_preflight_failed, and success acks. Writes a DEDICATED child line at the top of cartoJobsEl (not textContent, which the ~1Hz poll repaint would stomp); the poll re-inserts the line each repaint so the message survives. Transient: fades after ~8s; never fabricates a persistent job row.
+  //   comment=Shared refusal/ack feedback for the four single-shot CARTO launch results (F12+1 file/folder, F12+3 single, F12+4/+5). Surfaces governance outcomes that otherwise appear to do nothing: cooldown_active (with retry_after), overlap_conflict (with conflicting job id), dedupe reuse, governance_state_unclassifiable, launch_preflight_failed, and success acks. Writes a DEDICATED child line at the top of cartoJobsEl (not textContent, which the ~1Hz poll repaint would stomp); the poll re-inserts the line each repaint so the message survives. Transient: fades after ~8s; never fabricates a persistent job row.,
   // ]
   function handleCartoLaunchResult(message) {
     if (!message) return;
@@ -5112,9 +5048,9 @@
   // @beacon[
   //   id=glimpse-path@handleBulkGenerateMarkdownResult,
   //   role=function handleBulkGenerateMarkdownResult(message),
-  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-full,
+  //   slice_labels=nexus-path-resolution-logic,f12-popup,carto-rev-markdown-full,
   //   kind=ast,
-  //   comment=Feedback handler for the BULK F12+3 execution result: reports file_count / launched job count (and any errors) via the CARTO jobs widget status line; the N per-file F12+3 jobs each show their own status line as usual. Twin of handleBulkMaterializeMarkdownResult.
+  //   comment=Feedback handler for the BULK F12+3 execution result: reports file_count / launched job count (and any errors) via the CARTO jobs widget status line; the N per-file F12+3 jobs each show their own status line as usual. Twin of handleBulkMaterializeMarkdownResult.,
   // ]
   function handleBulkGenerateMarkdownResult(message) {
     console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] bulk_generate_markdown_result:`, message);
@@ -5160,9 +5096,9 @@
   // @beacon[
   //   id=glimpse-path@handleBulkMaterializeMarkdownResult,
   //   role=function handleBulkMaterializeMarkdownResult(message),
-  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-materialize,
+  //   slice_labels=nexus-path-resolution-logic,f12-popup,carto-rev-markdown-materialize,
   //   kind=ast,
-  //   comment=Feedback handler for the F12+4 bulk execution result: reports leaf_count / launched job count (and any errors) via the CARTO jobs widget status line; the N per-leaf F12+1 jobs each show their own status line as usual.
+  //   comment=Feedback handler for the F12+4 bulk execution result: reports leaf_count / launched job count (and any errors) via the CARTO jobs widget status line; the N per-leaf F12+1 jobs each show their own status line as usual.,
   // ]
   function handleBulkMaterializeMarkdownResult(message) {
     console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] bulk_materialize_markdown_result:`, message);
@@ -5205,9 +5141,9 @@
   // @beacon[
   //   id=glimpse-path@showF12BulkMaterializePopup,
   //   role=function showF12BulkMaterializePopup(state, verdict),
-  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-materialize,
+  //   slice_labels=nexus-path-resolution-logic,f12-popup,carto-rev-markdown-materialize,
   //   kind=ast,
-  //   comment=Second-stage F12+4 BULK sub-popup. Two primary choices: (1) recurse VISIBLE only (enabled iff verdict.visible_option_enabled) and (2) recurse ALL incl. hidden (always enabled in bulk). Plus a two-line 'Persist backing .md files' checkbox (default OFF) whose sub-line states it ONLY applies to Markdown-in-Markdown leaves (a leaf already inside a mapped .md); plain Workflowy nodes are unmapped and always produce a kept .md so the toggle is a no-op for them. Reuses f12PopupState.actions + executeF12PopupAction so the existing 1/2/ESC keydown handler drives it. The checkbox state is read live at dispatch time.
+  //   comment=Second-stage F12+4 BULK sub-popup. Two primary choices: (1) recurse VISIBLE only (enabled iff verdict.visible_option_enabled) and (2) recurse ALL incl. hidden (always enabled in bulk). Plus a two-line 'Persist backing .md files' checkbox (default OFF) whose sub-line states it ONLY applies to Markdown-in-Markdown leaves (a leaf already inside a mapped .md); plain Workflowy nodes are unmapped and always produce a kept .md so the toggle is a no-op for them. Reuses f12PopupState.actions + executeF12PopupAction so the existing 1/2/ESC keydown handler drives it. The checkbox state is read live at dispatch time.,
   // ]
   function showF12BulkMaterializePopup(state, verdict) {
     if (!state) return false;
@@ -5364,7 +5300,7 @@
   // @beacon[
   //   id=glimpse-path@showF12MaterializeSavePopup,
   //   role=function showF12MaterializeSavePopup(state),
-  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-materialize,
+  //   slice_labels=nexus-path-resolution-logic,f12-popup,carto-rev-markdown-materialize,
   //   kind=ast,
   //   comment=Second-stage F12+4 sub-popup for the markdown-inside-markdown case. Forces the user to choose Save (keep the generated subset .md permanently, node gets a dummy MD_PATH: Path: block) vs Delete (throwaway split-vehicle, historical default). Reuses the same popup element + f12PopupState.actions so the existing 1/2/ESC keydown handler and executeF12PopupAction route the choice. Carries the workflow-explanation paragraph the user asked for.,
   // ]
@@ -5499,7 +5435,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.copyUuidForElement-kekt,
   //   role=function copyUuidForElement(el, includeAllUuids),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--explorer,
   //   kind=ast,
   // ]
   function copyUuidForElement(el, includeAllUuids) {
@@ -5588,7 +5524,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.buildMarkdownPathFromDom-8py4,
   //   role=function buildMarkdownPathFromDom(el),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--explorer,
   //   kind=ast,
   // ]
   function buildMarkdownPathFromDom(el) {
@@ -5641,7 +5577,7 @@
   // @beacon[
   //   id=glimpse-path@resolveCartographerRelPathFromDom,
   //   role=function resolveCartographerRelPathFromDom(el),
-  //   slice_labels=nexus--glimpse-extension,nexus-path-resolution-logic,ra-carto-jobs,nexus--explorer,
+  //   slice_labels=nexus-path-resolution-logic,ra-carto-jobs,nexus--explorer,
   //   kind=ast,
   //   comment=DOM-ancestor Path:/Root: walk returning the REPO-ROOT-RELATIVE path (root prefix omitted) for the CARTO jobs file= status tail; bare basename when the file node has its own absolute Path: and no relative chain; null when no Cartographer header is found.,
   // ]
@@ -5747,7 +5683,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.isValidUuid-aicu,
   //   role=function isValidUuid(str),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--explorer,
   //   kind=ast,
   // ]
   function isValidUuid(str) {
@@ -5763,7 +5699,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.extractUuidFromText-os4c,
   //   role=function extractUuidFromText(text),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--explorer,
   //   kind=ast,
   // ]
   function extractUuidFromText(text) {
@@ -5811,7 +5747,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.applyUuidNavigatorMinimizeState-jtop,
   //   role=function applyUuidNavigatorMinimizeState(),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--explorer,
   //   kind=ast,
   // ]
   function applyUuidNavigatorMinimizeState() {
@@ -5895,7 +5831,7 @@
   // user left it. When not minimized, we reproduce the original reveal.
   // @beacon[
   //   id=uuidnav-async-reveal@glimpse-ext,
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--explorer,
   //   kind=span,
   //   comment=Minimize-respecting reveal for INCOMING async status updates (cache refresh / bulk apply / watchdog). Silently updates text while minimized instead of popping the widget open; used by handleRefreshCacheStatus/Result, handleBulkApplyVisibleResult, and the refresh watchdog.,
   // ]
@@ -5919,9 +5855,9 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.initializeUuidNavigator-as01,
   //   role=function initializeUuidNavigator(),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--explorer,
   //   kind=ast,
-  //   comment=Build the UUID Explorer widget. The title and seven primary utility controls share one compact real-button header row; Global Tags renders as a taller comma-delimited read-only field; minimized mode is CSS-guarded so no asynchronous status update can reveal body content or widen the star+arrow strip.
+  //   comment=Build the UUID Explorer widget. The title and seven primary utility controls share one compact real-button header row; Global Tags renders as a taller comma-delimited read-only field; minimized mode is CSS-guarded so no asynchronous status update can reveal body content or widen the star+arrow strip.,
   // ]
   function initializeUuidNavigator() {
     if (uuidNavigatorEl) return;
@@ -6358,7 +6294,7 @@
     // precedent.
     // @beacon[
     //   id=saved-tabs@uuid-widget-ui,
-    //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+    //   slice_labels=nexus--explorer,
     //   kind=span,
     //   comment=Saved Tabs (tab render-state export/import) section UI in the UUID Explorer widget: header row (Export/Import/Pick dock buttons — Import Shift+click = file picker) + persistent status line,
     // ]
@@ -6816,7 +6752,7 @@
     // @beacon[
     //   id=expand-groups@uuid-widget-ui,
     //   role=expand-groups,
-    //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+    //   slice_labels=nexus--config,
     //   kind=span,
     //   comment=F8 expand-tag-prefix GROUP manager UI (selector + editable table) in the UUID Explorer widget,
     // ]
@@ -7580,7 +7516,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.renderUuidNavigatorPath-6epl,
   //   role=function renderUuidNavigatorPath(text),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--explorer,
   //   kind=ast,
   // ]
   function renderUuidNavigatorPath(text) {
@@ -7697,7 +7633,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.copyUuidNavigatorOutputToClipboard-38kh,
   //   role=function copyUuidNavigatorOutputToClipboard(),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--explorer,
   //   kind=ast,
   // ]
   function copyUuidNavigatorOutputToClipboard() {
@@ -7730,7 +7666,7 @@
   // @beacon[
   //   id=f9-open-result-handler@glimpse-ext,
   //   role=function handleOpenNodeInWindsurfResult(message),
-  //   slice_labels=ra-websocket,f9-f12-handlers,nexus--glimpse-extension,nexus-md-header-path,f12-popup,nexus--explorer,
+  //   slice_labels=nexus-md-header-path,f12-popup,nexus--explorer,
   //   kind=ast,
   //   comment=F9 result handler. On error_code 'ambiguous_md_path' (duplicate same-named sibling headings, Option C) shows the candidate picker; on other failure surfaces the error tooltip; on success clears the 'Opening...' tooltip. Pairs with the explicit-line fast path in server._handle_open_node_in_windsurf.,
   // ]
@@ -7770,7 +7706,7 @@
   // @beacon[
   //   id=auto-beacon@handleUuidPathResult-96tu,
   //   role=function handleUuidPathResult(message),
-  //   slice_labels=ra-websocket,f9-f12-handlers,nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--explorer,
   //   kind=ast,
   //   comment=F2/F3 hover + UUID-Navigator click result handler. Receives {action:'uuid_path_result'} from server after _resolve_uuid_path_and_respond walks ancestor chain via /nodes-export cache. Not directly part of F12+3 timeout pipeline, but listed alongside other ws.onmessage dispatch handlers for completeness in the GUI handler beacon slice.,
   // ]
@@ -7859,7 +7795,7 @@
   // @beacon[
   //   id=auto-beacon@handleRefreshCacheStatus-fxm12,
   //   role=function clearRefreshCacheStatusWatchdog(),
-  //   slice_labels=ra-websocket,f9-f12-handlers,nexus--glimpse-extension,ra-workflowy-cache,nexus--explorer,
+  //   slice_labels=ra-workflowy-cache,nexus--explorer,
   //   kind=ast,
   //   comment=Cache-refresh STATUS handler (queued/running). Receives {action:'refresh_nodes_export_cache_status'} pushes from server during F12+3 step [1] preflight + step [4] quiescence wait. UI lifecycle: shows 'Refreshing /nodes-export cache...' in widget. NOTE: previously had a misplaced beacon block (id=...handleRefreshCacheResult-ppk6) anchored here — that beacon was for handleRefreshCacheResult below; corrected May 2026.,
   // ]
@@ -7928,7 +7864,7 @@
   // @beacon[
   //   id=auto-beacon@handleRefreshCacheResult-ppk6,
   //   role=function handleRefreshCacheResult(message),
-  //   slice_labels=ra-websocket,f9-f12-handlers,nexus--glimpse-extension,ra-workflowy-cache,nexus--explorer,
+  //   slice_labels=ra-workflowy-cache,nexus--explorer,
   //   kind=ast,
   //   comment=Cache-refresh RESULT handler (final completion). Receives {action:'refresh_nodes_export_cache_result'} after server-side cache settles. UI lifecycle: 'Cache refreshed successfully. nodes=N'. HYPOTHESIS (unverified): if this never fires after F12+3, the widget would show 'in progress' indefinitely — worth checking against the F12+3 timeout symptom Dan reports.,
   // ]
@@ -7962,7 +7898,7 @@
   // @beacon[
   //   id=auto-beacon@handleBulkApplyVisibleResult-bvr1,
   //   role=function handleBulkApplyVisibleResult(message),
-  //   slice_labels=ra-websocket,f9-f12-handlers,ra-bulk-visible-apply,nexus--glimpse-extension,ra-carto-jobs,nexus--explorer,
+  //   slice_labels=ra-bulk-visible-apply,ra-carto-jobs,nexus--explorer,
   //   kind=ast,
   //   comment=Bulk-apply RESULT handler. Receives {action:'bulk_apply_visible_nodes_result'} after _start_carto_bulk_visible_apply_job returns its job_id. UI lifecycle: 'Bulk apply queued: <job_id>'. This is the QUEUE acknowledgment only — actual completion would be reported separately via handleCartoJobsResult polling. HYPOTHESIS (unverified): the persistent 'in progress' widget state during F12+3 timeout may originate from continuing carto_list_jobs polls finding the job in 'running' state, not from this handler.,
   // ]
@@ -7989,7 +7925,7 @@
 
   // @beacon[
   //   id=carto-widget@heartbeat-triage,
-  //   slice_labels=ra-websocket,f9-f12-handlers,ra-carto-jobs,nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=ra-carto-jobs,nexus--explorer,
   //   kind=ast,
   //   comment=Compact neutral formatter for additive detached-worker heartbeat diagnostics. Missing legacy fields preserve the old row byte-for-byte; stale/missing/invalid text never replaces or escalates the authoritative job status.,
   // ]
@@ -8027,7 +7963,7 @@
   // @beacon[
   //   id=auto-beacon@handleCartoJobsResult-cjr1,
   //   role=function handleCartoJobsResult(message),
-  //   slice_labels=ra-websocket,f9-f12-handlers,ra-bulk-visible-apply,ra-carto-jobs,nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=ra-bulk-visible-apply,ra-carto-jobs,nexus--explorer,
   //   kind=ast,
   //   comment=CARTO jobs polling RESULT handler. Renders active CARTO_REFRESH + CARTO_BULK_APPLY jobs with authoritative status/progress plus compact additive heartbeat triage for detached workers. Heartbeat text is neutral diagnostics only and never replaces status, failure, cancellation, or lifecycle authority.,
   // ]
@@ -8445,10 +8381,10 @@
     // other popup families retain their existing behavior unchanged.
     // @beacon[
     //   id=f12-popup@keydown-dispatch,
-    //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,f12-popup,nexus--explorer,
+    //   slice_labels=f12-popup,nexus--explorer,
     //   kind=span,
     //   show_span=true,
-    //   comment=Central document_idle capture-phase dispatcher for numbered extension popups: slice Apply first, then F9/F10/F12. For slice Apply this is a FALLBACK only: the primary path is the dialog's focused real 'Shortcut' text input (page-command layers like Vimium consume bare digits against a non-editable focus but step aside for editable controls). F9/F10/F12 numeric behavior is unchanged.
+    //   comment=Central document_idle capture-phase dispatcher for numbered extension popups: slice Apply first, then F9/F10/F12. For slice Apply this is a FALLBACK only: the primary path is the dialog's focused real 'Shortcut' text input (page-command layers like Vimium consume bare digits against a non-editable focus but step aside for editable controls). F9/F10/F12 numeric behavior is unchanged.,
     // ]
     document.addEventListener('keydown', (event) => {
       // UUID Explorer slice-group Apply dialog. State is published by
@@ -8673,7 +8609,7 @@
 
       // @beacon[
       //   id=f8@keydown-handler,
-      //   slice_labels=f8-expand,nexus--glimpse-extension,f12-popup,
+      //   slice_labels=f12-popup,
       //   kind=span,
       //   comment=The F8 keypress entry point: when the configured expand_nexus_roots hotkey (default F8) fires, run the SERVER-DRIVEN expansion plan (runF8Expansion -> serialize visible tree -> f8_expansion_plan round-trip -> execute collapse/expand). Replaced the old client-side expandAllVisibleNexusRoots engine (July 2026): ALL slice policy now lives on the server (f8_slice_policy.py), the client is a thin realizer, and there is NO fallback. The keypress trigger for the whole F8 slice-policy engine; lives in the shared global keydown listener alongside the F9/F10/F12 branches.,
       // ]
@@ -8759,7 +8695,7 @@
       // reserves bare F12 for DevTools so the default must be modified).
       // @beacon[
       //   id=f12-popup@keyup-open,
-      //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,f12-popup,
+      //   slice_labels=f12-popup,
       //   kind=span,
       //   show_span=true,
       //   comment=The keyup branch matching hotkeyConfig.cartographer_popup (default Ctrl+F12) - the actual invocation that OPENS the F12 action popup. Resolves the node under the cursor (elementFromPoint -> closest div[projectid]), requires a live WebSocket, then calls showF12ActionPopup(projectEl) when F12_POPUP_ENABLED (else falls back to a direct dispatchF12RefreshAction). Bare F12 is reserved by Chrome for DevTools, hence the Ctrl+F12 default.,
@@ -8842,7 +8778,7 @@
   // @beacon[
   //   id=auto-beacon@initializeMutationNotifications-twd1,
   //   role=function initializeMutationNotifications(),
-  //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--explorer,
   //   kind=ast,
   // ]
   function initializeMutationNotifications() {
@@ -8850,12 +8786,6 @@
     let debounceTimer = null;
     const DEBOUNCE_MS = 800;
 
-    // @beacon[
-    //   id=auto-beacon@initializeMutationNotifications.scheduleNotify-tmwo,
-    //   role=initializeMutationNotifications.scheduleNotify,
-    //   slice_labels=ra-websocket,
-    //   kind=ast,
-    // ]
     function scheduleNotify(uuid) {
       if (!uuid) return;
       pending.add(uuid);
@@ -8987,7 +8917,7 @@
   // @beacon[
   //   id=glimpse-md-preview@module,
   //   role=markdown-preview-popup,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--md-preview,
   //   kind=span,
   //   show_span=false,
   //   comment=Markdown preview popup module: toggle state, popup element, position logic, click/focus listener,
@@ -9212,9 +9142,9 @@
   //
   // @beacon[
   //   id=md-dock@render-generation-counter,
-  //   slice_labels=nexus--md-preview,nexus--glimpse-extension,f8-expand,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=THE single monotonic RENDER-GENERATION counter for the docked modal -- the keystone of the dock's async-render supersession model. A new render INTENT (a genuine selection change in setDockedSelection, a root-set/Refresh in prepareDockedServerRender, and -- as of the async dock-render-task refactor -- a slice APPLY/PUSH via displaySliceInDock) claims a fresh generation by ++dockedRenderGeneration; each async request captures the value it was fired under and acts ONLY if it still equals the current one at reply/paint time, so EVERY stale reply (success, failure, null, timeout) is dropped by ONE rule and a superseded render can never clobber a newer view. ONE shared clock governs BOTH the DOM-render path and the slice/push paint path (most-recent intent wins the paint chokepoint, independent of which async render finishes first). Historically unbeaconed, which hid it from the f8-expand/md-preview slice and led an architecture session to propose a NEW counter instead of extending this one; beaconed now so the next agent to touch async-render correctness sees it. NOTE: a bare top-level `let` is not symbol-addressable via read_text_snippet_by_symbol, so this block is also the read handle for the counter.
+  //   comment=THE single monotonic RENDER-GENERATION counter for the docked modal -- the keystone of the dock's async-render supersession model. A new render INTENT (a genuine selection change in setDockedSelection, a root-set/Refresh in prepareDockedServerRender, and -- as of the async dock-render-task refactor -- a slice APPLY/PUSH via displaySliceInDock) claims a fresh generation by ++dockedRenderGeneration; each async request captures the value it was fired under and acts ONLY if it still equals the current one at reply/paint time, so EVERY stale reply (success, failure, null, timeout) is dropped by ONE rule and a superseded render can never clobber a newer view. ONE shared clock governs BOTH the DOM-render path and the slice/push paint path (most-recent intent wins the paint chokepoint, independent of which async render finishes first). Historically unbeaconed, which hid it from the f8-expand/md-preview slice and led an architecture session to propose a NEW counter instead of extending this one; beaconed now so the next agent to touch async-render correctness sees it. NOTE: a bare top-level `let` is not symbol-addressable via read_text_snippet_by_symbol, so this block is also the read handle for the counter.,
   // ]
   let dockedRenderGeneration = 0;
   // Request_id correlation for the modal render WS round trip. FIRST
@@ -9310,7 +9240,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.isDockedPanelShown-2cw7,
   //   role=__lambdao_1.isDockedPanelShown,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
   // ]
   function isDockedPanelShown() {
@@ -9339,7 +9269,7 @@
   // ───────────────────────────────────────────────────────────────────────
   // @beacon[
   //   id=glimpse-ext@modal-keepalive,
-  //   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--broker,nexus--md-preview,
   //   kind=ast,
   //   comment=While the docked Markdown modal is visible, ping the broker every ~12s so the MV3 service worker never idle-evicts during long modal reads (belt-and-suspenders for the cold-SW race),
   // ]
@@ -9368,7 +9298,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.setDockToggleLabel-ao23,
   //   role=__lambdao_1.setDockToggleLabel,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
   // ]
   function setDockToggleLabel(on) {
@@ -9391,7 +9321,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.persistMdPreviewSetting-827x,
   //   role=__lambdao_1.persistMdPreviewSetting,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,nexus--config,
+  //   slice_labels=nexus--md-preview,nexus--config,
   //   kind=ast,
   // ]
   function persistMdPreviewSetting(key, value) {
@@ -9663,9 +9593,9 @@
 
   // @beacon[
   //   id=anchor-widget@render-anchor-from-popup,
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,nexus--note-sessions,nexus--md-preview,
+  //   slice_labels=nexus--explorer,nexus--md-preview,
   //   kind=ast,
-  //   comment=Anchors-popup Render action. Claims the shared dock render generation at intent time, closes the popup, minimizes the UUID Explorer just like slice-group Apply, and delegates a raw-root RenderProjectionSpec to the ONE applySliceGroupIntoDock pipeline with the persisted descend-through-child-Docks preference and the established long-render timeout. No new endpoint, render kind, or composer path.
+  //   comment=Anchors-popup Render action. Claims the shared dock render generation at intent time, closes the popup, minimizes the UUID Explorer just like slice-group Apply, and delegates a raw-root RenderProjectionSpec to the ONE applySliceGroupIntoDock pipeline with the persisted descend-through-child-Docks preference and the established long-render timeout. No new endpoint, render kind, or composer path.,
   // ]
   function _renderAnchorFromPopup(rawUuid) {
     const uid = String(rawUuid || '').trim();
@@ -9719,7 +9649,7 @@
   // no tag and resolves no handle -- the server owns all semantics.
   // @beacon[
   //   id=anchor-widget@make-anchor-favorite-button,
-  //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--explorer,nexus--architecture,nexus--anchors,
+  //   slice_labels=nexus--explorer,nexus--anchors,
   //   kind=ast,
   //   comment=Per-row ⭐/☆ favorite toggle button for the Anchors popup (tree + flat renderers). Reflects node.is_favorite from the server-supplied row; onClick fires _toggleAnchorFavorite, which sends favorite=!is_favorite (intent only) via requestAnchorDockUpdate. No tag composition, no handle resolution, no name reads. Disabled while its request is in flight.,
   // ]
@@ -10015,7 +9945,7 @@
   // @beacon[
   //   id=anchor-widget@show-anchor-list-popup,
   //   role=function showAnchorListPopup(res, rawText, copied, showLocalAnchors, favoritesOnly),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,nexus--note-sessions,nexus--md-preview,nexus--anchors,
+  //   slice_labels=nexus--explorer,nexus--md-preview,nexus--anchors,
   //   kind=ast,
   //   comment=Clickable DOM popup for the UUID Explorer Anchors button. Displays the server-authoritative nested Anchor Dock inventory, click-to-copy UUID/name cells, a per-row Render button, the show/hide-local toggle, the favorites-only/all toggle (re-requests with favorites_only flipped; NOT persisted -- the popup opens on the shortlist by default, the show-local precedent), the persisted descend-through-child-Docks toggle, and the server-composed favorites_notice line (fallback when nothing is starred). Render delegates to the ONE raw-root apply pipeline; anchor classification stays server-side.,
   // ]
@@ -10206,7 +10136,7 @@
   // @beacon[
   //   id=anchor-widget@open-anchor-list-popup,
   //   role=async function openAnchorListPopupFromServer(opts),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,nexus--note-sessions,ra-websocket,nexus--anchors,
+  //   slice_labels=nexus--explorer,nexus--anchors,
   //   kind=ast,
   //   comment=Slice-group header List anchors button orchestration: requestAnchorListForWidget({treeView,showLocalAnchors,favoritesOnly,includeRawText}) -> copy raw text to clipboard -> show clickable DOM popup (tree or flat). Client is display-only; server delegates to list_anchors. favoritesOnly DEFAULTS TRUE here (the Anchors popup expresses the public favorites shortlist default by SENDING favorites_only:true); pass {favoritesOnly:false} for the full inventory.,
   // ]
@@ -10244,7 +10174,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.buildSliceGroupsExportJson,
   //   role=function buildSliceGroupsExportJson(),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+  //   slice_labels=nexus--config,
   //   kind=ast,
   //   comment=Build the re-importable slice-group export JSON (kind/version header + active_group + full expand_groups) for the widget Export button; the loss-protection belt for the machine-local storage.local defs,
   // ]
@@ -10267,7 +10197,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.setSliceGroupStatus,
   //   role=function setSliceGroupStatus(message, ok),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+  //   slice_labels=nexus--config,
   //   kind=ast,
   //   comment=Single writer of the slice-group section status line (green success / red error); shared by the save-status and import-status paths,
   // ]
@@ -10283,7 +10213,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.showSliceGroupSaveStatus,
   //   role=function showSliceGroupSaveStatus(ok, error),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+  //   slice_labels=nexus--config,
   //   kind=ast,
   //   comment=Paint the slice-group save-status line via setSliceGroupStatus: success shows the machine-only (storage.local) caveat, failure shows the error verbatim,
   // ]
@@ -10305,7 +10235,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.parseSliceGroupsImport,
   //   role=function parseSliceGroupsImport(text),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+  //   slice_labels=nexus--config,
   //   kind=ast,
   //   comment=Parse+validate an imported slice-groups JSON blob (export wrapper or bare array) into {groups,active}; throws with an actionable message on bad JSON / missing expand_groups,
   // ]
@@ -10367,7 +10297,7 @@
   // @beacon[
   //   id=saved-tabs@spec-kind,
   //   role=function savedTabsSpecKind(spec),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
+  //   slice_labels=nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=Derive a saved-tabs entry's spec kind for labeling/triage, mirroring normalizeRenderScopeToSpec's (lightning|group_id+root_uuid|group_id|raw_root) presence truth table; display-only — apply normalizes authoritatively,
   // ]
@@ -10394,7 +10324,7 @@
   // @beacon[
   //   id=saved-tabs@classify-row,
   //   role=function savedTabsClassifyRow(row),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
+  //   slice_labels=nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=Classify one collected saved-tabs row: exportable (cache_render_spec blob present) or not, with a short human reason for the four not-exportable cases (unfrozen live-DOM refusal, nothing-applied refusal, frozen-DOM ephemeral capture, non-responding tab); pure — the not-exportable list is NAMED in the export UI per Ask 1, never silently dropped,
   // ]
@@ -10458,7 +10388,7 @@
   // @beacon[
   //   id=saved-tabs@group-id-exists,
   //   role=function savedTabsGroupIdExists(groupId, groups),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--explorer,
   //   kind=ast,
   //   comment=Import pre-validation kernel: EXACT-string membership of a spec's group_id in the stored slice-group defs — deliberately no prefix/hyphen tolerance, mirroring _handle_render_slice_modal's exact match so a stale/foreign id is refused in the UI instead of riding the server's silent active/first-group fallback,
   // ]
@@ -10487,7 +10417,7 @@
   // @beacon[
   //   id=saved-tabs@build-export-payload,
   //   role=function buildSavedTabsExportPayload(rows, selectedIds),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
+  //   slice_labels=nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=THE Saved-Tabs payload assembly (pure, Tier-1-reusable): collected SW rows + endpoint_id selection -> the canonical [{alias,title,spec}] array (no page url since U02 — older url-carrying payloads still import, url ignored) with the stored render_spec blob VERBATIM (all three group_id flavors round-trip byte-exact; never re-minted/re-prefixed); a not-exportable row contributes only NAME-ONLY ({alias,title,spec:null}) and only when its tab has an alias (follow-up 2),
   // ]
@@ -10540,7 +10470,7 @@
   // @beacon[
   //   id=saved-tabs@build-export-json,
   //   role=function buildSavedTabsExportJson(rows, selectedIds),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
+  //   slice_labels=nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=THE ONE Saved-Tabs payload serializer — JSON.stringify(buildSavedTabsExportPayload(...)) COMPACT single-line (paste-safe: the Workflowy UI note editor NBSP-mangles the leading indent spaces of multi-line pastes and JSON.parse rejects NBSP); every export medium (clipboard, file, dock-run notes) calls this so the bytes are identical everywhere; legacy pretty payloads still import (the parser is whitespace-agnostic),
   // ]
@@ -10563,7 +10493,7 @@
   // @beacon[
   //   id=saved-tabs@parse-import,
   //   role=function parseSavedTabsImport(text),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
+  //   slice_labels=nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=Tolerant Saved-Tabs import parse (wrapper-OR-bare precedent): canonical [{alias,title,url,spec}] array, a single wrapper object, or a bare render_spec blob; per-entry validity flags; actionable throws on bad JSON / wrong shape / a slice-groups or anchor-views export pasted into the wrong Import,
   // ]
@@ -10639,7 +10569,7 @@
   // @beacon[
   //   id=saved-tabs@entry-label,
   //   role=function savedTabsEntryLabel(entry),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
+  //   slice_labels=nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=Human-friendly short label for one imported saved-tabs entry: slice kinds -> group_name (else group_id, slice_override appends the short root); raw_root -> wrapper alias/title else kind+short root_uuid (no cheap client-side node-title lookup exists, so the wrapper fields are the honest fallback); lightning -> mode-specific selection label,
   // ]
@@ -10723,7 +10653,7 @@
   // @beacon[
   //   id=saved-tabs@set-status,
   //   role=function setSavedTabsStatus(message, ok),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
+  //   slice_labels=nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=Single writer of the Saved-Tabs section status line (green/red, ribbon-style); collect progress, the NAMED could-not-export list, and import-apply outcomes all route through it,
   // ]
@@ -10817,7 +10747,7 @@
   // @beacon[
   //   id=saved-tabs@open-export-popup,
   //   role=async function openSavedTabsExportPopup(),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
+  //   slice_labels=nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=Saved-Tabs EXPORT entry point: requestSavedTabsCollection (widget -> SW -> chrome.tabs.query + per-tab page-world builder round-trip) -> status line naming every could-NOT-export tab -> multi-select popup (Select All/None, rows keyed by endpoint_id; a not-exportable tab WITH an alias is a selectable NAME-ONLY row, exported as {alias,title,spec:null} — follow-up 2) -> clipboard JSON array of {alias,title,spec} with each spec VERBATIM; Shift+click on Copy JSON downloads the SAME built bytes as a timestamped .json file (savedTabsExportFilename + downloadTextFile — the Tier-1 file route, one serializer everywhere),
   // ]
@@ -11345,7 +11275,7 @@
   // @beacon[
   //   id=saved-tabs@apply-entry,
   //   role=async function applySavedTabsEntry(entry, hooks),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
+  //   slice_labels=nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=Saved-Tabs IMPORT apply: validate (savedTabsValidateEntrySpec — exact group_id pre-validation) then drive the ONE shared apply funnel in-page (normalizeRenderScopeToSpec -> applySliceGroupIntoDock, push-receiver opts minus renderGeneration); saved row-focus RE-SELECTED after the paint via restoreSavedTabsRowFocus (E2 — fail-soft to the full document + a loud status line), url never applied, failures loud via surfaceRenderFailure + the status hook,
   // ]
@@ -11428,7 +11358,7 @@
   // @beacon[
   //   id=saved-tabs@open-import-dialog,
   //   role=function openSavedTabsImportDialog(opts),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
+  //   slice_labels=nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=Saved-Tabs IMPORT entry point: paste dialog -> parseSavedTabsImport (tolerant; actionable throws) -> labeled entry list (savedTabsEntryLabel, followed in parentheses by the tab's saved name — its alias — when that differs; a spec-less entry WITH a saved name is a drivable 🏷️ NAME-ONLY row under an info bar at the top of the list — Go opens a plain workflowy.com tab and only sets its name, never a row-click apply, follow-up 2; an older payload's url shown, never applied — the drive opens plain workflowy.com, U02) -> click -> savedTabsValidateEntrySpec pre-validation (exact group_id, refusal keeps the dialog open) -> close/minimize -> applySavedTabsEntry into THIS tab's modal. Tier-1 additions: opts prefill/auto-list (file route), the From-file button (openSavedTabsFileImport inline), and Latest-from-dock (cache-render scan of the last-used dock's newest 'Saved Tabs Export' runs -> payload -> the SAME listing path). U01 additions (contract [ap:08ZEAO]): the header DELAY STEPPER — the saved_tabs_drive_delay_seconds extension option read from the page's merged mirror and written through the ONE writer persistMdPreviewSetting, clamped by the ONE authority GlimpseHotkeys.mergeExtensionSettings, usable during a drive — and endDriveConsole: after any drive's summary/aborted frame the dialog returns to its editable selection list with the SETTLED entries unticked (failed/cancelled/skipped stay ticked, so Go (N) re-drives the rest),
   // ]
@@ -12180,7 +12110,7 @@
   // @beacon[
   //   id=saved-tabs@drive-console,
   //   role=async function openSavedTabsDriveConsole(ctx, selectedIndices),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
+  //   slice_labels=nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=Saved-Tabs Tier-2 DRIVE console opener (page world of the ORIGIN tab, spec [ap:7S217K] §6/§9, unit T2B; U01 per contract [ap:08ZEAO]): build the drive entries in LIST order with each spec BY OBJECT IDENTITY from the parsed payload (A1/G4 — never cloned, re-keyed or mutated), mint the drive_id, turn the import dialog into the drive console, and post saved_tabs_drive_request through the requestSavedTabsCollection bridge idiom (P10); a refused ack ({ok:false} — the SW's remaining refusals, or the 12 s no-response timeout) paints LOUDLY in the dialog + the ONE status writer and REVERTS to the selection list; the SW never refuses because another drive runs — a concurrent request SUPERSEDES it, and the accepted status surfaces the ack's superseded_drive_id when one was stopped first; an acceptance registers the module console session (the dialog row map keyed by drive entry_index + the cancel-once flag + U01's sel (drive entry -> list row), settled (entry indices that settled) and endConsole (gives the dialog back when the drive ends) — permitted internals) that handleSavedTabsDriveProgress paints into,
   // ]
@@ -12389,7 +12319,7 @@
 
   // @beacon[
   //   id=saved-tabs@last-dock-storage,
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--explorer,
   //   kind=span,
   //   comment=Last-used Anchor Dock memory for the Saved-Tabs dock routes: ONE localStorage key (glimpse_saved_tabs_last_dock — page-world localStorage beside the anchor-popup/slice-apply opts precedent; deliberately NOT the extension settings blob) + tolerant read/write helpers storing {uuid, name, saved_at}. Ephemeral by design (Dan: fine if lost); the storage object is injected for unit tests and defaults to localStorage.,
   // ]
@@ -12485,7 +12415,7 @@
   // @beacon[
   //   id=saved-tabs@pick-recent-dock-runs,
   //   role=function savedTabsPickRecentDockRuns(rows, limit),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
+  //   slice_labels=nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=Saved-Tabs dock-scan kernel (PURE): render_slice_modal rows of the remembered dock -> its DIRECT children (depth===1) whose name matches the 'Saved Tabs Export' prefix after savedTabsStripNameDecoration, newest-first by Workflowy `created` (preferred over `modified`; undated rows sort last, stable in document order), capped at ~10. Works at the DOCK level — never remembers an AP.,
   // ]
@@ -12562,7 +12492,7 @@
   // @beacon[
   //   id=saved-tabs@extract-payload-from-markdown,
   //   role=function savedTabsExtractPayloadFromMarkdown(markdown),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
+  //   slice_labels=nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=Extract the canonical saved-tabs payload from a dock-run AP's COMPOSED markdown (the raw_root render the cache path returns) — the TOLERANT grammar (E3, [ap:DW0GV8] §3 — the SAME grammar the paste import and the E1 estate parser glimpse_estate_payload use): (1) the FIRST ```json fenced block, inner bytes verbatim (fence-aware CommonMark-ish scan mirroring the server's hazard-fencer: closing fence = same char, length >= opening; the composer passes existing fences through verbatim — hazard-fencing is fence-aware, heading-rewrite only touches #-lines outside fences — so the payload bytes survive the round trip); (2) ELSE the note's text as a BARE payload — the first balanced bare JSON value (savedTabsBareJsonCandidates) that the ONE existing tolerant parser (parseSavedTabsImport) ACCEPTS, strict parse first then ONE U+00A0→space retry (the Workflowy note-editor paste mangling, Ledger ST-007), returned in the form that parses so the listing path re-parses byte-cleanly; (3) null when NOTHING parseable exists — the caller surfaces an actionable message and applies NOTHING.,
   // ]
@@ -12616,7 +12546,7 @@
   // @beacon[
   //   id=saved-tabs@recent-dock-scan,
   //   role=async function requestSavedTabsRecentDockRuns(),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
+  //   slice_labels=nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=Saved-Tabs "most recent from the last-used Anchor Dock" SCAN (read-only): savedTabsReadLastDock -> requestSliceModalRender(makeRawRootRenderSpec(dock, headings_only)) — the EXISTING cache-render wire action through the client's ONE spec factory, nothing painted, no DOM scraping — -> savedTabsPickRecentDockRuns over the reply's rows (which carry the server-joined created/modified stamps). Actionable {ok:false,error} on no remembered dock / transport failure / unresolvable dock; {ok:true,dock,runs} otherwise (runs may be empty — the caller says so).,
   // ]
@@ -12704,7 +12634,7 @@
   // @beacon[
   //   id=saved-tabs@open-dock-picker,
   //   role=async function openSavedTabsDockPicker(opts),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
+  //   slice_labels=nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=Saved-Tabs Anchor-Dock PICKER (read-only, 3b): requestAnchorListForWidget — the widget Anchors button's OWN server-computed nested inventory (list_anchors_for_widget; NO parallel inventory, NO new server surface) — rendered in the SAME nested DFS order/indent as the Anchors popup; click a Dock to remember it as the last-used dock (savedTabsWriteLastDock → localStorage), the scan target of the "Latest from dock" import route and the save target once dock-save ships. Show/hide-local toggle mirrors the Anchors-popup precedent. Rows paint ⭐ from the server-supplied is_favorite (kept OUT of nameStr, which the tooltip/status/last-used text reuse); the Favorites only ON/OFF toggle re-requests with favorites_only — the picker's default lives HERE, once: OFF (full inventory — the picker selects ANY Dock; the Anchors popup is the shortlist browser), and the server-composed favorites_notice paints verbatim when present.,
   // ]
@@ -12987,7 +12917,7 @@
   // @beacon[
   //   id=saved-tabs@file-import,
   //   role=function openSavedTabsFileImport(opts),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,saved-tabs,
+  //   slice_labels=nexus--explorer,saved-tabs,
   //   kind=ast,
   //   comment=Saved-Tabs FILE-import route (3a): the slice-groups Import Shift+click file-picker idiom (transient input[type=file] + FileReader) feeding the SAME dialog and the SAME tolerant parseSavedTabsImport as the paste route — by default the file's bytes prefill the textarea and auto-list; an opts.onText/onError callback pair lets the already-open dialog read a file inline instead. One payload format everywhere: a file exported by the Export popup's Shift+click (the ONE serializer's bytes) re-imports here verbatim.,
   // ]
@@ -13105,7 +13035,7 @@
   // @beacon[
   //   id=auto-beacon@persistAnchorViews,
   //   role=function persistAnchorViews(views),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   slice_labels=nexus--config,
   //   kind=ast,
   //   comment=Persist the whole anchor_views array to chrome.storage.LOCAL via the set_anchor_views SW handler; parallels persistExpandGroups,
   // ]
@@ -13168,7 +13098,7 @@
   // @beacon[
   //   id=auto-beacon@currentAnchorViewsCopy,
   //   role=function currentAnchorViewsCopy(),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   slice_labels=nexus--config,
   //   kind=ast,
   //   comment=Return a defensive copy of the current normalized anchor views so widget edits never mutate in-memory settings before persist; parallels currentExpandGroupsCopy,
   // ]
@@ -13200,7 +13130,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.downloadTextFile,
   //   role=function downloadTextFile(text, filename),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+  //   slice_labels=nexus--config,
   //   kind=ast,
   //   comment=Trigger a browser file download of a text blob (Blob+objectURL+transient <a download>); backs the Export button's Shift+click file-export path,
   // ]
@@ -13291,7 +13221,7 @@
   // @beacon[
   //   id=auto-beacon@persistExpandGroups,
   //   role=function persistExpandGroups(groups, activeId),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+  //   slice_labels=nexus--config,
   //   kind=ast,
   //   comment=Persist the whole expand_groups array + active_group id (normalized first) over the set_extension_setting bridge and update extensionSettings in place so F8 reacts on the next press,
   // ]
@@ -13367,7 +13297,7 @@
   // @beacon[
   //   id=auto-beacon@currentExpandGroupsCopy,
   //   role=function currentExpandGroupsCopy(),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+  //   slice_labels=nexus--config,
   //   kind=ast,
   //   comment=Return a defensive copy of the current normalized expand groups (prefixes sliced) so widget edits never mutate in-memory settings before persist,
   // ]
@@ -13410,7 +13340,7 @@
   // @beacon[
   //   id=auto-beacon@currentActiveGroupId,
   //   role=function currentActiveGroupId(),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+  //   slice_labels=nexus--config,
   //   kind=ast,
   //   comment=Resolve the current active-group id from extensionSettings via the shared helper (normalize + resolve-by-id), with a raw-field fallback,
   // ]
@@ -13467,9 +13397,9 @@
   // @beacon[
   //   id=auto-beacon@flashGroupRowGlow,
   //   role=function flashGroupRowGlow(gid),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   slice_labels=nexus--config,
   //   kind=ast,
-  //   comment=Transient ~10s fade-out cyan glow on the Apply/Copy-acted-on slice-group row; the feedback that replaced the removed active-group radio. Finds the row by data-group-id; restart-safe.
+  //   comment=Transient ~10s fade-out cyan glow on the Apply/Copy-acted-on slice-group row; the feedback that replaced the removed active-group radio. Finds the row by data-group-id; restart-safe.,
   // ]
   function flashGroupRowGlow(gid) {
     if (!gid || !expandGroupsTableBodyEl) return;
@@ -13533,7 +13463,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.parseSliceGroupName,
   //   role=function parseSliceGroupName(name),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,slices,
+  //   slice_labels=nexus--config,slices,
   //   kind=ast,
   //   comment=Parse a slice-group name into {isExpander,segments,index}: leading [n] => category/expander row (terminal order), else leaf with optional trailing [n] order on the last segment; pure display convention over the unchanged flat storage,
   // ]
@@ -13563,7 +13493,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.sliceGroupDisplayName,
   //   role=function sliceGroupDisplayName(name),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+  //   slice_labels=nexus--config,
   //   kind=ast,
   //   comment=Compact-surface display name for a slice group: the SEMANTIC short name (final pipe segment, trailing [n] order index stripped) derived via the ONE grammar parser (parseSliceGroupName), so the dock status footer and the Apply toast read 'extension' instead of 'nexus|glimpse|extension [2]'. Display-only -- the authoritative render_scope keeps the full stored name; falls back to the trimmed raw name when no leaf can be derived (so malformed names still paint honestly).,
   // ]
@@ -13602,7 +13532,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.openSliceGroupPathPopup,
   //   role=function openSliceGroupPathPopup(anchorEl, g),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+  //   slice_labels=nexus--config,
   //   kind=ast,
   //   comment=Floating popup to edit a leaf slice-group's full pipe-delimited path (the green leaf label only shows the leaf name); Save persists via persistExpandGroups and re-renders the nested table,
   // ]
@@ -13850,9 +13780,9 @@
 
   // @beacon[
   //   id=explorer@slice-apply-dialog,
-  //   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,nexus--explorer,
+  //   slice_labels=nexus--md-preview,nexus--explorer,
   //   kind=ast,
-  //   comment=UUID-EXPLORER slice-group APPLY options dialog (Dan, 2026). Single APPLY opens two persisted checkboxes, actions 1=Apply / 2=Apply+make-default, and Copy. NO native title attributes; click-only '?' buttons reveal custom help. FINAL KEYBOARD DESIGN after exhaustive live debugging: bare digits typed against a NON-EDITABLE focus are consumed by page-command layers (Vimium; B opened its bookmark Vomnibar) before any page listener — even index-0 MAIN/document_start — sees them, while digits type normally into real editable controls (why F12+1/2 works from Workflowy's editor). The dialog therefore focuses a genuine 'Shortcut' text input on open; keydown is primary, the 'input' event is the text-entry fallback, and only 1/2/Escape act (all other printable chars are suppressed). The central document dispatch remains a harmless fallback. Apply/Copy close+collapse Explorer immediately.
+  //   comment=UUID-EXPLORER slice-group APPLY options dialog (Dan, 2026). Single APPLY opens two persisted checkboxes, actions 1=Apply / 2=Apply+make-default, and Copy. NO native title attributes; click-only '?' buttons reveal custom help. FINAL KEYBOARD DESIGN after exhaustive live debugging: bare digits typed against a NON-EDITABLE focus are consumed by page-command layers (Vimium; B opened its bookmark Vomnibar) before any page listener — even index-0 MAIN/document_start — sees them, while digits type normally into real editable controls (why F12+1/2 works from Workflowy's editor). The dialog therefore focuses a genuine 'Shortcut' text input on open; keydown is primary, the 'input' event is the text-entry fallback, and only 1/2/Escape act (all other printable chars are suppressed). The central document dispatch remains a harmless fallback. Apply/Copy close+collapse Explorer immediately.,
   // ]
   function openSliceApplyDialog(group, anchorEl, flashApply) {
     closeSliceApplyDialog();
@@ -14379,7 +14309,7 @@
   // @beacon[
   //   id=auto-beacon@buildNestedDisplayItems,
   //   role=function buildNestedDisplayItems(items, parseName, expandedPaths, expandAll),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+  //   slice_labels=nexus--config,
   //   kind=ast,
   //   comment=GENERIC nested-display tree builder shared by slice groups AND anchor views. Walks the flat array, interprets each name as a pipe-delimited path via parseName, auto-vivifies intermediate category nodes, attaches leaves to their PARENT (not the leaf segment itself), and flattens to display order honoring per-path collapse. The ONE place nested-path display logic lives so the two sections can never drift.,
   // ]
@@ -14469,7 +14399,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.buildSliceGroupDisplayItems,
   //   role=function buildSliceGroupDisplayItems(groups),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+  //   slice_labels=nexus--config,
   //   kind=ast,
   //   comment=Build the ordered flattened display list (leaf + expander items with depth) for the nested slice-group tree from the flat array; delegates to the SHARED buildNestedDisplayItems so the nesting logic is identical to anchor views; honors per-path collapse; sibling order by bracket index (unindexed last, alpha tie),
   // ]
@@ -14487,7 +14417,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.buildSliceGroupExplainer,
   //   role=function buildSliceGroupExplainer(container),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+  //   slice_labels=nexus--config,
   //   kind=ast,
   //   comment=Render the live slice-group help-panel explanation: per-row full path string with the [n] order token highlighted green + an amber plain-language reason (order n / no index -> last / duplicate / auto-created),
   // ]
@@ -14574,7 +14504,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.openSliceGroupHelpPanel,
   //   role=function openSliceGroupHelpPanel(),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+  //   slice_labels=nexus--config,
   //   kind=ast,
   //   comment=Floating slice-group help panel: the pipe-path/[n]-order syntax rules plus buildSliceGroupExplainer's live parsed explanation of the current layout; opened by the header '?' button,
   // ]
@@ -14902,10 +14832,10 @@
       // reclaiming blank space for the click-anywhere-to-expand name cell.
       // @beacon[
       //   id=mdpreview@slice-group-apply-row,
-      //   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,nexus--explorer,
+      //   slice_labels=nexus--md-preview,nexus--explorer,
       //   kind=span,
       //   show_span=false,
-      //   comment=UUID-EXPLORER slice-group ROW action cell (anonymous per-row DOM-wiring inside renderExpandGroupsTable, NOT a named symbol -- this span is the jump-to handle). Builds the single [APPLY] button, opening openSliceApplyDialog with persisted matchScope + descendPolicy checkboxes, 1=Apply / 2=Apply+make-this-tab-default actions, and relocated Copy-search-terms flow. The old [T|T+B], APPLY-SA, and CPY row buttons were folded into the dialog; delete (x) remains a sibling cell.
+      //   comment=UUID-EXPLORER slice-group ROW action cell (anonymous per-row DOM-wiring inside renderExpandGroupsTable, NOT a named symbol -- this span is the jump-to handle). Builds the single [APPLY] button, opening openSliceApplyDialog with persisted matchScope + descendPolicy checkboxes, 1=Apply / 2=Apply+make-this-tab-default actions, and relocated Copy-search-terms flow. The old [T|T+B], APPLY-SA, and CPY row buttons were folded into the dialog; delete (x) remains a sibling cell.,
       // ]
       const tdApply = document.createElement('td');
       // Layout (Dan, July 2026): the table is width:auto with content-based
@@ -15248,7 +15178,7 @@
   // @beacon[
   //   id=auto-beacon@parseAnchorViewName,
   //   role=function parseAnchorViewName(name),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   slice_labels=nexus--config,
   //   kind=ast,
   //   comment=Parse an anchor-view name into {isExpander,segments,index}; direct alias to parseSliceGroupName since both share the same pipe-path/[n]-order syntax,
   // ]
@@ -15262,7 +15192,7 @@
   // @beacon[
   //   id=auto-beacon@buildAnchorViewDisplayItems,
   //   role=function buildAnchorViewDisplayItems(views, expandAll),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   slice_labels=nexus--config,
   //   kind=ast,
   //   comment=Build the flattened display list for anchor views via the SHARED buildNestedDisplayItems; parallels buildSliceGroupDisplayItems,
   // ]
@@ -15284,7 +15214,7 @@
   // @beacon[
   //   id=auto-beacon@appendAnchorViewExpanderHeader,
   //   role=function appendAnchorViewExpanderHeader(entry),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   slice_labels=nexus--config,
   //   kind=ast,
   //   comment=Render one collapsible category/expander header row for the anchor-views table; mirrors appendSliceGroupExpanderHeader but uses anchorViewExpandedPaths + persistAnchorViews; supports stored expander rows (editable/deletable) + synthetic categories + duplicate warning,
   // ]
@@ -15395,7 +15325,7 @@
   // @beacon[
   //   id=auto-beacon@renderAnchorViewsTable,
   //   role=function renderAnchorViewsTable(),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   slice_labels=nexus--config,
   //   kind=ast,
   //   comment=Render the anchor-views editor table (name | apply | delete) from current settings; delegates to the SHARED buildNestedDisplayItems for nesting; re-run after every mutation and settings adoption,
   // ]
@@ -15502,7 +15432,7 @@
       applyBtn.style.margin = '0 7px 0 0';
       // @beacon[
       //   id=mdpreview@anchor-view-apply-row,
-      //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+      //   slice_labels=nexus--md-preview,
       //   kind=span,
       //   comment=Anchor-view ROW APPLY handler: applySliceGroupIntoDock(null, {rootUuid, descendPolicy:'stop_at_child_anchors', sortBy, sortDir, headingsOnly, hooks}) -> the SAME shared apply pipeline the slice-group APPLY button uses. groupId=null routes through the raw-root Stage-1 cell (member_all=True) + the anchor boundary predicate. The ONE place a row-level anchor-view render is initiated. No new server endpoint, no new render kind — just a raw-root spec with a traversal knob.,
       // ]
@@ -15795,7 +15725,7 @@
   // @beacon[
   //   id=auto-beacon@openAnchorViewPathPopup,
   //   role=function openAnchorViewPathPopup(anchorEl, a),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   slice_labels=nexus--config,
   //   kind=ast,
   //   comment=Floating popup to edit a leaf or expander anchor-view's full pipe-delimited path; Save persists via persistAnchorViews and re-renders; mirrors openSliceGroupPathPopup,
   // ]
@@ -15933,7 +15863,7 @@
   // @beacon[
   //   id=auto-beacon@flashAnchorViewRowGlow,
   //   role=function flashAnchorViewRowGlow(viewId),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   slice_labels=nexus--config,
   //   kind=ast,
   //   comment=Transient ~10s fade-out glow on the Apply-acted-on anchor-view row; finds the row by data-anchor-view-id; uses the SAME glimpse-group-glow CSS class + ensureGroupGlowStyle as flashGroupRowGlow,
   // ]
@@ -15974,7 +15904,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.noteLooksLikeMarkdownAstNode-hzee,
   //   role=__lambdao_1.noteLooksLikeMarkdownAstNode,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
   // ]
   function noteLooksLikeMarkdownAstNode(rawNote) {
@@ -16146,9 +16076,9 @@
   // @beacon[
   //   id=glimpse-md-dock@require-since-from-wire,
   //   role=function requireSinceFromWire(v, context),
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Strict client adoption wrapper over the ONE since wire decoder. sinceFromWire remains the sole object/null wire decoder; this helper adds fail-closed adoption semantics by rejecting malformed non-null wire objects with a contextual error instead of letting adoption sites silently degrade the view knob.
+  //   comment=Strict client adoption wrapper over the ONE since wire decoder. sinceFromWire remains the sole object/null wire decoder; this helper adds fail-closed adoption semantics by rejecting malformed non-null wire objects with a contextual error instead of letting adoption sites silently degrade the view knob.,
   // ]
   function requireSinceFromWire(v, context) {
     const spec = sinceFromWire(v);
@@ -16161,9 +16091,9 @@
   // @beacon[
   //   id=glimpse-md-dock@surface-since-adoption-error,
   //   role=function surfaceSinceAdoptionError(error, context),
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Single yellow-bar surfacing path for invalid server-echo `since` adoption. Stashes the contextual error in dockedServerSinceError and repaints applyDockedServerWarning/status footer; deliberately does NOT use a toast-only path, so malformed interior wire shape is visible and fail-closed.
+  //   comment=Single yellow-bar surfacing path for invalid server-echo `since` adoption. Stashes the contextual error in dockedServerSinceError and repaints applyDockedServerWarning/status footer; deliberately does NOT use a toast-only path, so malformed interior wire shape is visible and fail-closed.,
   // ]
   function surfaceSinceAdoptionError(error, context) {
     const msg = error && error.message ? error.message : String(error || 'Invalid `since` wire object.');
@@ -16206,9 +16136,9 @@
   // @beacon[
   //   id=glimpse-md-dock@since-shape-state,
   //   role=function sinceShapeState(rawToken),
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Thin NON-AUTHORITATIVE client shape precheck for the dock ribbon `since` token, used ONLY to paint the live-typing mode/validity hint. It is a pure view over SinceCodec.fromTokenResult and contains NO token grammar of its own; the codec is the single owner of the human-token grammar. Returns 'empty' | 'ok-window' | 'ok-count' | 'ok-curated' | 'bad'.
+  //   comment=Thin NON-AUTHORITATIVE client shape precheck for the dock ribbon `since` token, used ONLY to paint the live-typing mode/validity hint. It is a pure view over SinceCodec.fromTokenResult and contains NO token grammar of its own; the codec is the single owner of the human-token grammar. Returns 'empty' | 'ok-window' | 'ok-count' | 'ok-curated' | 'bad'.,
   // ]
   function sinceShapeState(rawToken) {
     const result = SinceCodec.fromTokenResult(rawToken);
@@ -16357,9 +16287,9 @@
   // survives a hide → show cycle.
   // @beacon[
   //   id=glimpse-md-dock@hide-panel-full-teardown,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Full dock teardown (Ctrl+F1 / clean slate): hides the panel and clears ALL dock state — root, rows, selection, freeze, frozen-render cache, and render provenance (resets dockedRenderSource to 'dom' + clears dockedSliceContext; one of the three provenance write sites). Drops the widget toggle to OFF. Distinct from hideDockedMarkdownPanelVisualOnly, which preserves state across a hide->show cycle.
+  //   comment=Full dock teardown (Ctrl+F1 / clean slate): hides the panel and clears ALL dock state — root, rows, selection, freeze, frozen-render cache, and render provenance (resets dockedRenderSource to 'dom' + clears dockedSliceContext; one of the three provenance write sites). Drops the widget toggle to OFF. Distinct from hideDockedMarkdownPanelVisualOnly, which preserves state across a hide->show cycle.,
   // ]
   function hideDockedMarkdownPanel() {
     if (dockedPanelEl) {
@@ -16470,9 +16400,9 @@
   // Reflect current freeze state in the ribbon button label + the note bar.
   // @beacon[
   //   id=glimpse-md-dock@apply-freeze-ui,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Reflect freeze + render-provenance state in the ribbon freeze button label/tooltip and the under-ribbon note bar. SLICE mode (dockedRenderSource==='slice') relabels to 'Frozen (slice)' with slice-specific copy (edit Workflowy freely; refresh nodes cache + Refresh to re-apply; unfreeze to return to live DOM); the button stays a TRUE toggle in every mode (unfreeze in slice mode is the deliberate exit). Pure UI; reads dockedFrozen + dockedRenderSource, mutates only the button + note DOM.
+  //   comment=Reflect freeze + render-provenance state in the ribbon freeze button label/tooltip and the under-ribbon note bar. SLICE mode (dockedRenderSource==='slice') relabels to 'Frozen (slice)' with slice-specific copy (edit Workflowy freely; refresh nodes cache + Refresh to re-apply; unfreeze to return to live DOM); the button stays a TRUE toggle in every mode (unfreeze in slice mode is the deliberate exit). Pure UI; reads dockedFrozen + dockedRenderSource, mutates only the button + note DOM.,
   // ]
   function applyFreezeUi() {
     // SLICE mode is frozen-by-construction. The freeze button remains a TRUE
@@ -16538,7 +16468,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.buildFrozenSnapshot-h3cg,
   //   role=__lambdao_1.buildFrozenSnapshot,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
   // ]
   function buildFrozenSnapshot() {
@@ -16596,9 +16526,9 @@
   // snapshot and re-root/refresh from the live tree so tracking resumes.
   // @beacon[
   //   id=glimpse-md-dock@toggle-freeze,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=True-toggle freeze handler. FREEZE: build the in-memory all-rows render snapshot (paying one server snapshot render in above-threshold 'single' mode) so frozen navigation never round-trips, honoring sorted rows. UNFREEZE: drop the snapshot; if we were in SLICE mode, return provenance to 'dom' + clear dockedSliceContext and LEAVE the rendered slice on screen (no re-render — this is the deliberate slice exit; one of the three provenance write sites); otherwise resume live DOM tracking via refreshDockedMarkdownPanel.
+  //   comment=True-toggle freeze handler. FREEZE: build the in-memory all-rows render snapshot (paying one server snapshot render in above-threshold 'single' mode) so frozen navigation never round-trips, honoring sorted rows. UNFREEZE: drop the snapshot; if we were in SLICE mode, return provenance to 'dom' + clear dockedSliceContext and LEAVE the rendered slice on screen (no re-render — this is the deliberate slice exit; one of the three provenance write sites); otherwise resume live DOM tracking via refreshDockedMarkdownPanel.,
   // ]
   async function toggleDockFreeze() {
     if (!dockedPanelEl) return;
@@ -16789,7 +16719,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.classifyDockRowKind-bnra,
   //   role=__lambdao_1.classifyDockRowKind,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
   // ]
   function classifyDockRowKind(projectEl, rawNote) {
@@ -16833,7 +16763,7 @@
   // (which would otherwise re-target/hide the preview on internal clicks).
   // @beacon[
   //   id=glimpse-md-dock@ensure-panel,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
   //   comment=Builds the docked split MD-preview panel DOM once (ribbon width controls + refresh/close, yellow scroll warning bar, the render-divergence fine-print info row, flat list region, draggable splitter, rendered-markdown region) and wires splitter drag + arrow-key list nav; entry point for the dock subsystem's DOM/styles,
   // ]
@@ -17434,10 +17364,10 @@
 
     // @beacon[
     //   id=mdpreview@lightning-ribbon,
-    //   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,
+    //   slice_labels=nexus--md-preview,
     //   kind=span,
     //   show_span=false,
-    //   comment=DOCK RIBBON -- the Lightning Rod control row (anonymous DOM-wiring inside ensureDockedMarkdownPanel, NOT a named symbol, so symbol resolution can't target it -- this span is the jump-to handle). Builds the dedicated in-flow row under the main ribbon: the [Gather tags] button (mode=gather over the current modal root), the [Text|Tags] mode toggle (lightningBoxMode -> render_search vs render_tags), the [Title|Title+Body] SELECTION-scope toggle (lightningBoxScope -> match_scope: name vs name_and_note; Aug 2026), the single free-text box (verbatim to the smart parser, or split to tag stems), and the [->] Go button. All fire triggerLightningRod(mode, query, matchScope). No paste-a-UUID field by design (resolveLightningRodRootUuid uses the current modal root). A 🎯 Dyn slice button (right of [→] Go) opens triggerDynamicSliceGroup() — the Dynamic Slice Group dialog rooted at the ONE selected tree-view row.
+    //   comment=DOCK RIBBON -- the Lightning Rod control row (anonymous DOM-wiring inside ensureDockedMarkdownPanel, NOT a named symbol, so symbol resolution can't target it -- this span is the jump-to handle). Builds the dedicated in-flow row under the main ribbon: the [Gather tags] button (mode=gather over the current modal root), the [Text|Tags] mode toggle (lightningBoxMode -> render_search vs render_tags), the [Title|Title+Body] SELECTION-scope toggle (lightningBoxScope -> match_scope: name vs name_and_note; Aug 2026), the single free-text box (verbatim to the smart parser, or split to tag stems), and the [->] Go button. All fire triggerLightningRod(mode, query, matchScope). No paste-a-UUID field by design (resolveLightningRodRootUuid uses the current modal root). A 🎯 Dyn slice button (right of [→] Go) opens triggerDynamicSliceGroup() — the Dynamic Slice Group dialog rooted at the ONE selected tree-view row.,
     // ]
     // ---- Lightning Rod row (its OWN in-flow row, Dan Aug 2026) ----
     // A dedicated row directly under the main ribbon (kept SEPARATE on purpose
@@ -18542,7 +18472,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.renderDockedList-oxcg,
   //   role=__lambdao_1.renderDockedList,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
   // ]
   function renderDockedList() {
@@ -18720,9 +18650,9 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.setDockedSelection-kkji,
   //   role=__lambdao_1.setDockedSelection,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Selects a dock list row and (when renderSelection) re-renders the bottom pane. Bumps the shared monotonic dockedRenderGeneration on a genuine row change so any in-flight reply for the previous selection is discarded -- one of the render-intent claim sites of the ONE shared supersession clock (see dockedRenderGeneration). Tagged f8-expand for the async-render-correctness slice.
+  //   comment=Selects a dock list row and (when renderSelection) re-renders the bottom pane. Bumps the shared monotonic dockedRenderGeneration on a genuine row change so any in-flight reply for the previous selection is discarded -- one of the render-intent claim sites of the ONE shared supersession clock (see dockedRenderGeneration). Tagged f8-expand for the async-render-correctness slice.,
   // ]
   function setDockedSelection(index, renderSelection) {
     if (!dockedListRows.length) return;
@@ -18806,9 +18736,9 @@
   // single-row marker loop. Purely cosmetic; no render side effects.
   // @beacon[
   //   id=glimpse-md-dock@update-dock-row-markers,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Repaint the docked tree-view selection markers/highlight from the multi-select set dockedSelectedIndices (Phase 1 ap:MULTISEL), primary row scrolled into view. The set-aware twin of setDockedSelection's single-row marker loop; used by the Ctrl/Cmd-toggle + Shift-range click paths.
+  //   comment=Repaint the docked tree-view selection markers/highlight from the multi-select set dockedSelectedIndices (Phase 1 ap:MULTISEL), primary row scrolled into view. The set-aware twin of setDockedSelection's single-row marker loop; used by the Ctrl/Cmd-toggle + Shift-range click paths.,
   // ]
   function updateDockRowMarkers() {
     dockedListRows.forEach((row, idx) => {
@@ -18847,9 +18777,9 @@
   // (never render 'nothing').
   // @beacon[
   //   id=glimpse-md-dock@handle-dock-row-click,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Docked tree-view row-click router for Phase 1 multi-select (ap:MULTISEL): plain click -> single-select via setDockedSelection; Ctrl/Cmd-click -> toggle row in/out of dockedSelectedIndices; Shift-click -> contiguous range from dockedMultiAnchorIndex. Multi-select is SLICE-mode OR FROZEN-DOM-mode (rows carry the occurrence-exact triple); unfrozen-DOM modified clicks degrade to single-select. Dispatches renderDockedMultiSelection (slice) or renderFrozenDomMultiSelection (frozen-DOM) when >1 selected, else the normal single-row render.
+  //   comment=Docked tree-view row-click router for Phase 1 multi-select (ap:MULTISEL): plain click -> single-select via setDockedSelection; Ctrl/Cmd-click -> toggle row in/out of dockedSelectedIndices; Shift-click -> contiguous range from dockedMultiAnchorIndex. Multi-select is SLICE-mode OR FROZEN-DOM-mode (rows carry the occurrence-exact triple); unfrozen-DOM modified clicks degrade to single-select. Dispatches renderDockedMultiSelection (slice) or renderFrozenDomMultiSelection (frozen-DOM) when >1 selected, else the normal single-row render.,
   // ]
   function handleDockRowClick(idx, e) {
     if (!dockedListRows.length) return;
@@ -18950,9 +18880,9 @@
   // the render generation so a stale reply is dropped.
   // @beacon[
   //   id=glimpse-md-dock@render-dock-multi-selection,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,ra-websocket,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Phase 1 multi-select (ap:MULTISEL) covering-subtree renderer: builds a mode='rows' focus from the selected dock rows' occurrence-exact triples, folds it into a copy of the stored dockedSliceContext.render_spec, and fires a full-document requestSliceModalRender so the server composes the minimal covering subtree. Render-generation guarded; slice_row_stale surfaces the re-apply message. Leaves the top-half list intact.
+  //   comment=Phase 1 multi-select (ap:MULTISEL) covering-subtree renderer: builds a mode='rows' focus from the selected dock rows' occurrence-exact triples, folds it into a copy of the stored dockedSliceContext.render_spec, and fires a full-document requestSliceModalRender so the server composes the minimal covering subtree. Render-generation guarded; slice_row_stale surfaces the re-apply message. Leaves the top-half list intact.,
   // ]
   function renderDockedMultiSelection() {
     if (!dockedRenderEl) return;
@@ -19037,9 +18967,9 @@
   //     (frozen-single tree) (GUARDRAIL A).
   // @beacon[
   //   id=glimpse-md-dock@render-frozen-dom-multi-selection,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,ra-websocket,nexus--architecture,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Frozen-DOM multi-select covering-subtree renderer: builds a mode='rows' focus from the selected dock rows' occurrence-exact triples, sends the EPHEMERAL frozen captured tree through requestMarkdownModalRender(mode='rows') to _glimpse_dispatch_dom_capture, and paints the returned covering Markdown while leaving the top-half list and all provenance state untouched. This is the DOM-capture twin of renderDockedMultiSelection, deliberately NOT a RenderProjectionSpec/dockedSliceContext path.
+  //   comment=Frozen-DOM multi-select covering-subtree renderer: builds a mode='rows' focus from the selected dock rows' occurrence-exact triples, sends the EPHEMERAL frozen captured tree through requestMarkdownModalRender(mode='rows') to _glimpse_dispatch_dom_capture, and paints the returned covering Markdown while leaving the top-half list and all provenance state untouched. This is the DOM-capture twin of renderDockedMultiSelection, deliberately NOT a RenderProjectionSpec/dockedSliceContext path.,
   // ]
   function renderFrozenDomMultiSelection() {
     if (!dockedRenderEl) return;
@@ -19097,7 +19027,7 @@
   // fallback). Shared by the live and frozen render paths.
   // @beacon[
   //   id=carto-rev-md-modal@composed-md-to-html,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
   //   comment=Browser-side string->HTML render entry for the docked Markdown modal: takes the canonical Python composer's Markdown STRING and renders it to HTML via marked.parse (safe prewrapped-plain fallback on a marked error). The server returns Markdown, NEVER HTML; this is the sole HTML-rendering step, shared by the live and frozen render paths. SOURCE-VIEW branch (Dan, 2026): when the dock's dockedSourceViewMode is 'source', the SAME string is painted as escaped plain text through the dockedSourceHtml <pre> choke (find-in-source highlights applied) instead of marked.parse -- a strictly client-side presentation toggle; NOTHING upstream of this function changes (no spec / render_scope / wire field). MATH (2026): inline $...$ and display $$...$$ render via KaTeX -- a small pandoc-flavored marked extension defined in marked-katex-init.js is registered on the global marked instance at content-script load (throwOnError:false), so THIS call site stays byte-unchanged.,
   // ]
@@ -19483,9 +19413,9 @@
 
   // @beacon[
   //   id=glimpse-md-dock@show-dock-toast,
-  //   slice_labels=nexus--md-preview,nexus--glimpse-extension,f8-expand,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=The ONE dock toast lifecycle authority. Replaces/starts the transient top-center toast; manual click dismissal clears the timer and leaves controls immediately usable, while automatic timeout dismissal alone arms a 1000ms capture-phase click shield over interactive dock controls. This prevents the toast-vanished-before-mouseup race from accidentally clicking Freeze/Sync behind it without using pointer-events:none (which would pass clicks through to Workflowy). New toast display clears any prior shield. Pure client UI state; no persistence.
+  //   comment=The ONE dock toast lifecycle authority. Replaces/starts the transient top-center toast; manual click dismissal clears the timer and leaves controls immediately usable, while automatic timeout dismissal alone arms a 1000ms capture-phase click shield over interactive dock controls. This prevents the toast-vanished-before-mouseup race from accidentally clicking Freeze/Sync behind it without using pointer-events:none (which would pass clicks through to Workflowy). New toast display clears any prior shield. Pure client UI state; no persistence.,
   // ]
   function showDockToast(message, ms) {
     if (!dockedPanelEl) return;
@@ -19581,9 +19511,9 @@
   // @beacon[
   //   id=glimpse-md-dock@surface-render-failure,
   //   role=ƒ surfaceRenderFailure(res, opts): the single UI helper that turns a render/action reply into the right user-facing failure message,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,ra-websocket,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=The ONE place that converts a dock render/action reply into a user-facing failure, so every caller surfaces the server's actionable text identically instead of a bare 'ERR' flash or a silent blank. Distinguishes the three failure modes the endpoint-liveness work defined: res==null -> TRANSPORT failure (no reply / cold socket / timeout); res.code=='unknown_endpoint' -> endpoint-liveness GHOST (tab dropped on an MV3 SW reconnect, already asked to re-register in the background -> retry), preferring the server's own res.error; res.success!==true -> any other structured failure surfaced verbatim (fallback to the caller's fallbackMessage). Returns true iff a failure was surfaced (caller early-returns), false on a success to render. UI propagation ONLY: shows a toast, optionally paints the message into the supplied dock render element and clears the source/leaf-count -- it NEVER renders content and touches no protocol/routing/retry/broker behavior.
+  //   comment=The ONE place that converts a dock render/action reply into a user-facing failure, so every caller surfaces the server's actionable text identically instead of a bare 'ERR' flash or a silent blank. Distinguishes the three failure modes the endpoint-liveness work defined: res==null -> TRANSPORT failure (no reply / cold socket / timeout); res.code=='unknown_endpoint' -> endpoint-liveness GHOST (tab dropped on an MV3 SW reconnect, already asked to re-register in the background -> retry), preferring the server's own res.error; res.success!==true -> any other structured failure surfaced verbatim (fallback to the caller's fallbackMessage). Returns true iff a failure was surfaced (caller early-returns), false on a success to render. UI propagation ONLY: shows a toast, optionally paints the message into the supplied dock render element and clears the source/leaf-count -- it NEVER renders content and touches no protocol/routing/retry/broker behavior.,
   // ]
   function surfaceRenderFailure(res, opts) {
     const o = (opts && typeof opts === 'object') ? opts : {};
@@ -19652,7 +19582,7 @@
   // ---------------------------------------------------------------------------
   // @beacon[
   //   id=glimpse-md-dock@copy-node-id-search-string,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
   //   comment=Docked Markdown modal 'Copy ID' feature: copy a tree-view row's Workflowy SEARCH STRING `id:<uuid>` to the clipboard (via the shared navigator.clipboard->fallbackCopy path) and flash a showDockToast telling the user to paste it into Workflowy's search box to reveal the node. Invoked (toggle-gated on dockedCopyIdMode) from setDockedSelection so both click and arrow-key selection copy; the full search string is copied (not the bare UUID) so a single paste locates the node.,
   // ]
@@ -19892,7 +19822,7 @@
   // @beacon[
   //   id=saved-tabs@spec-request-responder,
   //   role=function handleSavedTabsSpecRequest(payload),
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,saved-tabs,
+  //   slice_labels=nexus--md-preview,saved-tabs,
   //   kind=ast,
   //   comment=Page-world responder for the SW's cross-tab Saved-Tabs export survey: answer with currentDockRenderSpecWithSelectedFocus()'s stored render_spec blob VERBATIM (cache_render_spec only; frozen-DOM/refusals reported as-is for the not-exportable list) plus this tab's endpoint_id/alias, over the page-to-sw bridge — never the server wire,
   // ]
@@ -19964,7 +19894,7 @@
   // @beacon[
   //   id=saved-tabs@drive-apply-receiver,
   //   role=handleSavedTabsDriveApply(payload): apply ONE drive-delivered entry (alias + spec) in this freshly created tab,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,saved-tabs,
+  //   slice_labels=nexus--md-preview,saved-tabs,
   //   kind=ast,
   //   comment=Saved-Tabs Tier-2 drive receiver (page world, spec [ap:7S217K] §6): non-empty alias -> setEndpointAlias FIRST (re-registers + retitles immediately, P4/G3); admission via savedTabsValidateEntrySpec (the SAME kernel as single-entry import — exact group_id pre-validation); apply through the ONE shared funnel applySliceGroupIntoDock with applySavedTabsEntry's receiver-identical opts (spec untouched by object identity — A1/G4, [ap:HVAWAF]; generation unclaimed — displaySliceInDock claims at paint and force-freezes, G5); a NAME-ONLY frame (spec null + non-empty alias, follow-up 2) stops after the alias-set and answers ok:true with nothing applied; the terminal saved_tabs_drive_apply_response rides the page-to-sw bridge and is ALWAYS sent (bounded by the long render timeout + the socket-death settle, P7); failures loud via the funnel's ONE sink + the Saved-Tabs status line,
   // ]
@@ -20091,9 +20021,9 @@
 
   // @beacon[
   //   id=glimpse-md-dock@copy-glimpse-focus,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,nexus--architecture,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Feature 2 dock affordance ('GLIMPSE what the modal is showing right now'): copy the FULL render_spec blob (scope + selected-row focus) as compact JSON to the clipboard, so the human hands it to an agent verbatim as workflowy_glimpse(render_spec=<blob>) to render EXACTLY this row's option-Y view server-side. Uses the SAME currentDockRenderSpecWithSelectedFocus() helper as the render_spec='modal' WS leaf query, preventing copy-vs-query drift. This closes the old scope gap from the bare focus triple: the blob carries group_id/root_uuid/match_scope/etc. AND the focus field. Reuses the shared navigator.clipboard->fallbackCopy idiom + showDockToast. Only meaningful for a cache-sourced SLICE render (dockedRenderSource==='slice'); in DOM mode it toasts guidance instead. One-shot (not a toggle).
+  //   comment=Feature 2 dock affordance ('GLIMPSE what the modal is showing right now'): copy the FULL render_spec blob (scope + selected-row focus) as compact JSON to the clipboard, so the human hands it to an agent verbatim as workflowy_glimpse(render_spec=<blob>) to render EXACTLY this row's option-Y view server-side. Uses the SAME currentDockRenderSpecWithSelectedFocus() helper as the render_spec='modal' WS leaf query, preventing copy-vs-query drift. This closes the old scope gap from the bare focus triple: the blob carries group_id/root_uuid/match_scope/etc. AND the focus field. Reuses the shared navigator.clipboard->fallbackCopy idiom + showDockToast. Only meaningful for a cache-sourced SLICE render (dockedRenderSource==='slice'); in DOM mode it toasts guidance instead. One-shot (not a toggle).,
   // ]
   function copyGlimpseFocusForSelectedRow() {
     // render_spec reproduction is only well-defined for a cache-sourced slice
@@ -20211,7 +20141,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.copyDockedAsMarkdown-t4fl,
   //   role=__lambdao_1.copyDockedAsMarkdown,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
   // ]
   function copyDockedAsMarkdown(onDone) {
@@ -20266,7 +20196,7 @@
   // { root, children, totalChars }.
   // @beacon[
   //   id=glimpse-md-dock@serialize-visible-tree,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,live-dom,
+  //   slice_labels=nexus--md-preview,live-dom,
   //   kind=ast,
   //   comment=Serialize the docked modal's VISIBLE DOM subtree into the nested {root,children} payload the server composer consumes, accumulating total visible name+note char size for the pre-render-threshold decision.,
   // ]
@@ -20325,9 +20255,9 @@
   // _handle_render_slice_modal in server.py.
   // @beacon[
   //   id=slice-groups@request-render-slice-modal,
-  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Fire a render_slice_modal WS request (client-minted request_id + this tab's endpoint_id + the group_id, plus the dock's current sort_by/sort_direction) and resolve with the server's cache-projected slice render {success, markdown, cache_sourced, node_count, warnings}, or null on cold-socket/timeout. Mirrors requestCompileSliceSearch / requestMarkdownModalRender exactly. The server composes the Markdown (single source of truth); the client only paints the returned string into the dock.
+  //   comment=Fire a render_slice_modal WS request (client-minted request_id + this tab's endpoint_id + the group_id, plus the dock's current sort_by/sort_direction) and resolve with the server's cache-projected slice render {success, markdown, cache_sourced, node_count, warnings}, or null on cold-socket/timeout. Mirrors requestCompileSliceSearch / requestMarkdownModalRender exactly. The server composes the Markdown (single source of truth); the client only paints the returned string into the dock.,
   // ]
   const pendingSliceModalRenders = new Map();  // request_id -> { resolve, timer }
   let sliceModalReqCounter = 0;
@@ -20353,9 +20283,9 @@
   // re-emits a straddled ancestor, hence the triple.
   // @beacon[
   //   id=slice-groups@slice-row-key-js,
-  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Browser twin of the server's _slice_row_key. Builds the stable string key for a tree-view row's (uuid, ancestor_path, occurrence) identity triple, MUST stay byte-for-byte identical to the Python side (same \x1f separators + layout) so a snapshot lookup (dockedSliceSnapshot keyed by this) and a re-projected server render agree. Cross-language contract point -- change both together.
+  //   comment=Browser twin of the server's _slice_row_key. Builds the stable string key for a tree-view row's (uuid, ancestor_path, occurrence) identity triple, MUST stay byte-for-byte identical to the Python side (same \x1f separators + layout) so a snapshot lookup (dockedSliceSnapshot keyed by this) and a re-projected server render agree. Cross-language contract point -- change both together.,
   // ]
   function sliceRowKey(row) {
     if (!row) return '';
@@ -20380,9 +20310,9 @@
   // @beacon[
   //   id=slice-groups@compute-cache-render-timeout,
   //   role=function computeCacheRenderTimeoutMs(rowCount),
-  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,nexus--architecture,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Shared generated timeout policy for cache-backed row renders. Grows from the interactive floor using the already-known final row count, caps at the established 180s long-render ceiling, and never inspects opaque LensSpec atoms; socket-close cleanup remains the immediate failure detector.
+  //   comment=Shared generated timeout policy for cache-backed row renders. Grows from the interactive floor using the already-known final row count, caps at the established 180s long-render ceiling, and never inspects opaque LensSpec atoms; socket-close cleanup remains the immediate failure detector.,
   // ]
   function computeCacheRenderTimeoutMs(rowCount) {
     const n = Number.isFinite(Number(rowCount))
@@ -20397,9 +20327,9 @@
   // @beacon[
   //   id=slice-groups@request-render-slice-row,
   //   role=async function requestSliceRowRender(spec, row, opts),
-  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,nexus--architecture,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Fire an occurrence-exact render_slice_row re-projection from the stored RenderProjectionSpec. The opaque scope (including a canonical render_lens recipe) and row focus ride in one render_spec blob; the request uses the shared row-count-generated cache timeout with an optional bounded override, while socket death still settles immediately through failAllPendingSliceRenders.
+  //   comment=Fire an occurrence-exact render_slice_row re-projection from the stored RenderProjectionSpec. The opaque scope (including a canonical render_lens recipe) and row focus ride in one render_spec blob; the request uses the shared row-count-generated cache timeout with an optional bounded override, while socket death still settles immediately through failAllPendingSliceRenders.,
   // ]
   async function requestSliceRowRender(spec, row, opts) {
     // The SOLE calling convention is a single RenderProjectionSpec object +
@@ -20702,9 +20632,9 @@
   // @beacon[
   //   id=cache-render-spec@normalize-render-scope-to-spec,
   //   role=function normalizeRenderScopeToSpec(scope),
-  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,nexus--architecture,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=CLIENT-side reconstruction of a RenderProjectionSpec from the SERVER's authoritative render_scope echo -- the single fan-in that makes the client half of the shared-object architecture work. adoptRenderScope calls this and stores the result as the SOLE field of dockedSliceContext (dockedSliceContext.render_spec), so the client Refresh (refreshDockedMarkdownPanel) and per-row re-render (requestSliceRowRender) reuse the EXACT scope the server just rendered -- kind / group_id / group_name / root_uuid / opaque lightning selection / match_scope / descend_policy / sort / since / headings_only / content_format / tree_mode. This IS the client's scope handle: there are no separate scalar mirrors beside it. Derives kind from scope.kind, falling back to the (lightning|group_id+root_uuid|group_id|else) presence truth table for a partial/older scope; preserves the opaque lightning selection verbatim (never interprets it -- the server routes by selection.mode). Tolerant of missing fields (each falls back to RENDER_SPEC_DEFAULTS). This is the JS twin of the Python RenderProjectionSpec normalizers; the small make{Slice,RawRoot,Lightning}RenderSpec factories (used by the human Apply / Lightning ribbon spec-build sites) sit just above and ride under this block. descend_policy round-trips through here, so Refresh/per-row preserve it for free.
+  //   comment=CLIENT-side reconstruction of a RenderProjectionSpec from the SERVER's authoritative render_scope echo -- the single fan-in that makes the client half of the shared-object architecture work. adoptRenderScope calls this and stores the result as the SOLE field of dockedSliceContext (dockedSliceContext.render_spec), so the client Refresh (refreshDockedMarkdownPanel) and per-row re-render (requestSliceRowRender) reuse the EXACT scope the server just rendered -- kind / group_id / group_name / root_uuid / opaque lightning selection / match_scope / descend_policy / sort / since / headings_only / content_format / tree_mode. This IS the client's scope handle: there are no separate scalar mirrors beside it. Derives kind from scope.kind, falling back to the (lightning|group_id+root_uuid|group_id|else) presence truth table for a partial/older scope; preserves the opaque lightning selection verbatim (never interprets it -- the server routes by selection.mode). Tolerant of missing fields (each falls back to RENDER_SPEC_DEFAULTS). This is the JS twin of the Python RenderProjectionSpec normalizers; the small make{Slice,RawRoot,Lightning}RenderSpec factories (used by the human Apply / Lightning ribbon spec-build sites) sit just above and ride under this block. descend_policy round-trips through here, so Refresh/per-row preserve it for free.,
   // ]
   function normalizeRenderScopeToSpec(scope) {
     const s = (scope && typeof scope === 'object') ? scope : {};
@@ -20754,9 +20684,9 @@
 
   // @beacon[
   //   id=slice-groups@fail-pending-slice-renders,
-  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=G3 liveness cleanup: settle EVERY in-flight render_slice_modal / render_slice_row promise on transport death (page-world BridgeSocket ws.onclose). Resolves each pending waiter with null -- the SAME 'render failed' signal the 180s leak-cap timeout and a cold-socket send use -- so the failure flows through the ONE existing G2 sink (the caller's `!res` branch: the push receiver's dock toast, the APPLY button's flash('ERR')) instead of hanging until a wall-clock timeout. GENERATION-AGNOSTIC by design: the transport is gone, so ALL pending renders are moot regardless of dockedRenderGeneration -- settle them all to avoid a promise/timer leak. NEVER-REJECT: resolve(null) (not reject) keeps the contract every caller already handles (a rejection would need new try/catch at each await site); the timers are cleared here so no stale resolve(null) fires later.
+  //   comment=G3 liveness cleanup: settle EVERY in-flight render_slice_modal / render_slice_row promise on transport death (page-world BridgeSocket ws.onclose). Resolves each pending waiter with null -- the SAME 'render failed' signal the 180s leak-cap timeout and a cold-socket send use -- so the failure flows through the ONE existing G2 sink (the caller's `!res` branch: the push receiver's dock toast, the APPLY button's flash('ERR')) instead of hanging until a wall-clock timeout. GENERATION-AGNOSTIC by design: the transport is gone, so ALL pending renders are moot regardless of dockedRenderGeneration -- settle them all to avoid a promise/timer leak. NEVER-REJECT: resolve(null) (not reject) keeps the contract every caller already handles (a rejection would need new try/catch at each await site); the timers are cleared here so no stale resolve(null) fires later.,
   // ]
   function failAllPendingSliceRenders(reason) {
     let n = 0;
@@ -20848,9 +20778,9 @@
 
   // @beacon[
   //   id=slice-groups@request-slice-modal-render,
-  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,nexus--architecture,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Fire a render_slice_modal WS request (the Apply-slice FULL-DOCUMENT render). SPEC-ONLY signature: the SOLE arg is a RenderProjectionSpec (+ an optional { renderTimeoutMs } opts bag); a non-spec 1st arg is a loud fail-fast (no positional fallback). The spec is unpacked at the top into the SAME locals the body uses -- group_id + this tab's endpoint_id are sent on the frame, and the spec's view fields drive the sort. SORT PRECEDENCE (now entirely spec-expressed): the spec's sort_by/sort_direction map onto the internal explicit-sortOverride branch, which ALWAYS wins over the internal forceDefaultSort (fixed false for a spec) and never reads/mutates the global md_preview_sort_* store -- so the agent/server push honors the GLIMPSE call's sort, and the human APPLY button expresses its 'default view' intent by BUILDING a spec with sort_by:'none'. The spec's `since` is forwarded verbatim ('' => no since on this render); the global dock since is never inherited here. The server RE-PROJECTS the slice from cache (build_stage1_base_tree) and returns the composed Markdown + tree-view rows + Tier-2 live-GUI-sync fields; resolves with the reply dict or null on cold-socket/timeout. Rides the generic request_id rail (handleRenderSliceModalResult resolves render_slice_modal_result AND render_slice_row_result).
+  //   comment=Fire a render_slice_modal WS request (the Apply-slice FULL-DOCUMENT render). SPEC-ONLY signature: the SOLE arg is a RenderProjectionSpec (+ an optional { renderTimeoutMs } opts bag); a non-spec 1st arg is a loud fail-fast (no positional fallback). The spec is unpacked at the top into the SAME locals the body uses -- group_id + this tab's endpoint_id are sent on the frame, and the spec's view fields drive the sort. SORT PRECEDENCE (now entirely spec-expressed): the spec's sort_by/sort_direction map onto the internal explicit-sortOverride branch, which ALWAYS wins over the internal forceDefaultSort (fixed false for a spec) and never reads/mutates the global md_preview_sort_* store -- so the agent/server push honors the GLIMPSE call's sort, and the human APPLY button expresses its 'default view' intent by BUILDING a spec with sort_by:'none'. The spec's `since` is forwarded verbatim ('' => no since on this render); the global dock since is never inherited here. The server RE-PROJECTS the slice from cache (build_stage1_base_tree) and returns the composed Markdown + tree-view rows + Tier-2 live-GUI-sync fields; resolves with the reply dict or null on cold-socket/timeout. Rides the generic request_id rail (handleRenderSliceModalResult resolves render_slice_modal_result AND render_slice_row_result).,
   // ]
   async function requestSliceModalRender(spec, opts) {
     // SPEC-ONLY signature (Phase D). The SOLE calling convention is a single
@@ -21349,9 +21279,9 @@
   // @beacon[
   //   id=lightning-rod@render-spec-into-dock,
   //   role=async function _renderLightningSpecIntoDock(spec, rootUuid),
-  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,nexus--architecture,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=SHARED render-into-dock tail for a Lightning Rod spec: requestSliceModalRender -> captureSinceFieldsFromResult -> surfaceRenderFailure -> displaySliceInDock with the standard group-less meta block (group_id:null, the lightning root, empty sync bundle). Extracted from triggerLightningRod's Global fork so the dynamic-slice-group dialog submit can reuse it byte-for-byte (STAGE-0 DOCTRINE: a duplicated pure block is the only Stage-0 crack).
+  //   comment=SHARED render-into-dock tail for a Lightning Rod spec: requestSliceModalRender -> captureSinceFieldsFromResult -> surfaceRenderFailure -> displaySliceInDock with the standard group-less meta block (group_id:null, the lightning root, empty sync bundle). Extracted from triggerLightningRod's Global fork so the dynamic-slice-group dialog submit can reuse it byte-for-byte (STAGE-0 DOCTRINE: a duplicated pure block is the only Stage-0 crack).,
   // ]
   async function _renderLightningSpecIntoDock(spec, rootUuid) {
     let res;
@@ -21395,9 +21325,9 @@
   // @beacon[
   //   id=lightning-rod@trigger,
   //   role=async function triggerLightningRod(mode, query, matchScope, scoped),
-  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,nexus--architecture,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Fire a Lightning Rod from the dock ribbon. mode is 'gather' | 'render_tags' | 'render_search'; the single text box feeds BOTH render modes (render_search verbatim as `query`, render_tags split on whitespace/commas into `tags`); matchScope ('name'|'name_and_note') rides inside the opaque lightning selection. Roots at resolveLightningRodRootUuid() (the current modal root; NO paste-a-UUID field). scoped (the 4th arg, ap:LRSCOPE/ap:LRHAND2) selects between TWO forks: (GLOBAL, scoped falsy) the original path -- build a kind='lightning_rod' RenderProjectionSpec and requestSliceModalRender -> displaySliceInDock, walking the WHOLE cache root; (SCOPED, scoped truthy) confine the search to the dock's CURRENT frozen artifact via requestScopedLightningDomCapture, producing an EPHEMERAL kind='dom_capture' result routed through displaySliceInDock -> the crack-closer -> displayScopedDomCaptureInDock (one-way door; the durable slice/raw origin is discarded, re-Apply to return). Scoped requires dockedFrozen; it sends the pinned captured tree (DOM-frozen) OR the durable base_render_spec + wasSlice (slice-frozen, server projects+filters), plus the optional occurrence-exact selected-row focus as the DOMAIN re-root pre-step (distinct from plain row-click navigation). Global is byte-for-byte the prior behavior.
+  //   comment=Fire a Lightning Rod from the dock ribbon. mode is 'gather' | 'render_tags' | 'render_search'; the single text box feeds BOTH render modes (render_search verbatim as `query`, render_tags split on whitespace/commas into `tags`); matchScope ('name'|'name_and_note') rides inside the opaque lightning selection. Roots at resolveLightningRodRootUuid() (the current modal root; NO paste-a-UUID field). scoped (the 4th arg, ap:LRSCOPE/ap:LRHAND2) selects between TWO forks: (GLOBAL, scoped falsy) the original path -- build a kind='lightning_rod' RenderProjectionSpec and requestSliceModalRender -> displaySliceInDock, walking the WHOLE cache root; (SCOPED, scoped truthy) confine the search to the dock's CURRENT frozen artifact via requestScopedLightningDomCapture, producing an EPHEMERAL kind='dom_capture' result routed through displaySliceInDock -> the crack-closer -> displayScopedDomCaptureInDock (one-way door; the durable slice/raw origin is discarded, re-Apply to return). Scoped requires dockedFrozen; it sends the pinned captured tree (DOM-frozen) OR the durable base_render_spec + wasSlice (slice-frozen, server projects+filters), plus the optional occurrence-exact selected-row focus as the DOMAIN re-root pre-step (distinct from plain row-click navigation). Global is byte-for-byte the prior behavior.,
   // ]
   async function triggerLightningRod(mode, query, matchScope, scoped) {
     const rootUuid = resolveLightningRodRootUuid();
@@ -21610,9 +21540,9 @@
   // @beacon[
   //   id=lightning-rod@trigger-dynamic-slice-group,
   //   role=async function triggerDynamicSliceGroup(),
-  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,nexus--architecture,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Trigger for the Dynamic Slice Group dialog. If exactly one row is selected, opens the dialog normally with that row as the root. If multiple rows are selected (or zero), opens the dialog with the main fields DISABLED — only the recent entries list is interactive, so the user can pick a recent definition to pre-populate and re-enable the fields.
+  //   comment=Trigger for the Dynamic Slice Group dialog. If exactly one row is selected, opens the dialog normally with that row as the root. If multiple rows are selected (or zero), opens the dialog with the main fields DISABLED — only the recent entries list is interactive, so the user can pick a recent definition to pre-populate and re-enable the fields.,
   // ]
   async function triggerDynamicSliceGroup() {
     // Try to resolve a single selected row.
@@ -21642,9 +21572,9 @@
   // @beacon[
   //   id=lightning-rod@open-dynamic-slice-group-dialog,
   //   role=function openDynamicSliceGroupDialog(row),
-  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,nexus--architecture,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Floating dialog for the Dynamic Slice Group feature. When row is non-null, the root UUID + name are shown as static text and all fields are enabled. When row is null (multi-select or no selection), the fields are DISABLED and only the recent entries list at the bottom is interactive — clicking a recent entry pre-populates the fields, updates the static root text, and re-enables everything. On Submit: builds a lightning {mode:'render_tags', tags, postfix_policy:'slice', match_scope} spec, saves the definition to localStorage (_saveDynSliceRecent), builds a RenderProjectionSpec via makeLightningRenderSpec, and delegates to _renderLightningSpecIntoDock. Esc = Cancel, Enter = Submit.
+  //   comment=Floating dialog for the Dynamic Slice Group feature. When row is non-null, the root UUID + name are shown as static text and all fields are enabled. When row is null (multi-select or no selection), the fields are DISABLED and only the recent entries list at the bottom is interactive — clicking a recent entry pre-populates the fields, updates the static root text, and re-enables everything. On Submit: builds a lightning {mode:'render_tags', tags, postfix_policy:'slice', match_scope} spec, saves the definition to localStorage (_saveDynSliceRecent), builds a RenderProjectionSpec via makeLightningRenderSpec, and delegates to _renderLightningSpecIntoDock. Esc = Cancel, Enter = Submit.,
   // ]
   function openDynamicSliceGroupDialog(row) {
     closeDynamicSliceGroupDialog();
@@ -22073,9 +22003,9 @@
 
   // @beacon[
   //   id=slice-groups@active-slice-watcher,
-  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=TIER-2 deferred-on-scroll live-GUI-sync watcher installed after an Apply-slice. Reissues the slice membership search, then fires each server pending expand/collapse op by UUID as its row materializes during natural reading-scroll (MutationObserver + scroll listener, rAF-coalesced). EXPAND fires freely (additive; recursive expandSubtreeSafeById -> cascade re-scan catches newly-materialized targets). COLLAPSE fires only when its gated_by expansion ancestors have ALL fired (asymmetric-merge gating; gated_by=[] fires freely). Full safety set after Sync starts: query-bound/tab-bound/keypress-disarm/new-slice-disarm/fire-once/getItemById-recheck/isExpanded-guard + configurable timeout (slice_watcher_timeout_seconds, default 30s, started by the Sync button -- NOT at Apply). While dormant before Sync, modal reading/navigation keypresses do NOT tear down the stored sync plan. Single global watcher; a new install tears down the prior one. Updates the dock status with a flashing GUI-sync countdown and a pending-ops remaining count.
+  //   comment=TIER-2 deferred-on-scroll live-GUI-sync watcher installed after an Apply-slice. Reissues the slice membership search, then fires each server pending expand/collapse op by UUID as its row materializes during natural reading-scroll (MutationObserver + scroll listener, rAF-coalesced). EXPAND fires freely (additive; recursive expandSubtreeSafeById -> cascade re-scan catches newly-materialized targets). COLLAPSE fires only when its gated_by expansion ancestors have ALL fired (asymmetric-merge gating; gated_by=[] fires freely). Full safety set after Sync starts: query-bound/tab-bound/keypress-disarm/new-slice-disarm/fire-once/getItemById-recheck/isExpanded-guard + configurable timeout (slice_watcher_timeout_seconds, default 30s, started by the Sync button -- NOT at Apply). While dormant before Sync, modal reading/navigation keypresses do NOT tear down the stored sync plan. Single global watcher; a new install tears down the prior one. Updates the dock status with a flashing GUI-sync countdown and a pending-ops remaining count.,
   // ]
   function installActiveSliceWatcher(meta) {
     // (d) New install disarms any prior watcher (single global watcher).
@@ -22492,9 +22422,9 @@
   // @beacon[
   //   id=slice-groups@adopt-render-scope,
   //   role=function adoptRenderScope(scope),
-  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,nexus--architecture,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=THE single client-side fan-out for a server-echoed render_scope (Option Y, Dan's 'server is the one choke point' model). Called by displaySliceInDock on EVERY successful cache-projected render, regardless of which SURFACE triggered it (a ribbon-widget click -> usually a no-op adopt of the client's own values; an MCP glimpse(push_to_modal=true) call -> a real update that lights up the ribbon). It (1) stores the whole scope in dockedRenderScope (footer display source), (2) mirrors scope IDENTITY into dockedSliceContext (the re-render/per-row scope handle: group_id + root_uuid), and (3) mirrors the VIEW params (sort_by/sort_direction/since/headings_only) into the per-tab render state via setTabModalState so the ribbon widgets + since field repaint to match. Adoption is fail-closed for invalid server-echo `since`: the scope is decoded before any state mutation, and a malformed/string wire value surfaces through the yellow bar and aborts adoption, preserving last-known-good state. Otherwise the since field's existing draft guard (refreshSinceHeadingsUi skips overwriting sinceInput while it is focused) is preserved so a reply landing mid-type never stomps the user's keystrokes. Pure UI/state fan-out; no I/O, no server round-trip.
+  //   comment=THE single client-side fan-out for a server-echoed render_scope (Option Y, Dan's 'server is the one choke point' model). Called by displaySliceInDock on EVERY successful cache-projected render, regardless of which SURFACE triggered it (a ribbon-widget click -> usually a no-op adopt of the client's own values; an MCP glimpse(push_to_modal=true) call -> a real update that lights up the ribbon). It (1) stores the whole scope in dockedRenderScope (footer display source), (2) mirrors scope IDENTITY into dockedSliceContext (the re-render/per-row scope handle: group_id + root_uuid), and (3) mirrors the VIEW params (sort_by/sort_direction/since/headings_only) into the per-tab render state via setTabModalState so the ribbon widgets + since field repaint to match. Adoption is fail-closed for invalid server-echo `since`: the scope is decoded before any state mutation, and a malformed/string wire value surfaces through the yellow bar and aborts adoption, preserving last-known-good state. Otherwise the since field's existing draft guard (refreshSinceHeadingsUi skips overwriting sinceInput while it is focused) is preserved so a reply landing mid-type never stomps the user's keystrokes. Pure UI/state fan-out; no I/O, no server round-trip.,
   // ]
   function adoptRenderScope(scope) {
     if (!scope || typeof scope !== 'object') return;
@@ -22569,9 +22499,9 @@
 
   // @beacon[
   //   id=lightning-rod@display-scoped-dom-capture-in-dock,
-  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=SCOPED LIGHTNING ROD (ap:LRSCOPE) EPHEMERAL display path — the destination of the crack-closer branch in displaySliceInDock for a kind='dom_capture' render_scope. It does NOT adoptRenderScope / normalizeRenderScopeToSpec / set dockedSliceContext.render_spec (that is exactly the launder the crack-closer prevents). Instead it RE-PINS the server-filtered forest as the dock's FROZEN-DOM-SINGLE captured tree (dockedRenderSource='dom', dockedFrozen=true, dockedFrozenSingleActive=true, dockedFrozenSingleTree/Rows set from meta.filtered_forest/rows), so EVERY downstream operation (per-row single render, sort/since via refreshFrozenDomAfterViewChange, frozenDomCapturedTree, resolveLightningRodRootUuid's DOM branch) is handled by the EXISTING frozen-DOM machinery with NO new per-consumer branching. This is the Lightning-within-Lightning wholesale forest replacement: the next Scoped run filters THIS pinned forest. Paints row 0's markdown immediately (raw_text for a gather outline, else marked); suppresses the scroll warning (complete by construction). Ephemeral by construction — nothing durable is stored, so it can never be Refreshed/re-projected as a cache scope.
+  //   comment=SCOPED LIGHTNING ROD (ap:LRSCOPE) EPHEMERAL display path — the destination of the crack-closer branch in displaySliceInDock for a kind='dom_capture' render_scope. It does NOT adoptRenderScope / normalizeRenderScopeToSpec / set dockedSliceContext.render_spec (that is exactly the launder the crack-closer prevents). Instead it RE-PINS the server-filtered forest as the dock's FROZEN-DOM-SINGLE captured tree (dockedRenderSource='dom', dockedFrozen=true, dockedFrozenSingleActive=true, dockedFrozenSingleTree/Rows set from meta.filtered_forest/rows), so EVERY downstream operation (per-row single render, sort/since via refreshFrozenDomAfterViewChange, frozenDomCapturedTree, resolveLightningRodRootUuid's DOM branch) is handled by the EXISTING frozen-DOM machinery with NO new per-consumer branching. This is the Lightning-within-Lightning wholesale forest replacement: the next Scoped run filters THIS pinned forest. Paints row 0's markdown immediately (raw_text for a gather outline, else marked); suppresses the scroll warning (complete by construction). Ephemeral by construction — nothing durable is stored, so it can never be Refreshed/re-projected as a cache scope.,
   // ]
   function displayScopedDomCaptureInDock(markdown, meta) {
     const md = (typeof markdown === 'string') ? markdown : '';
@@ -22744,9 +22674,9 @@
   // (complete by construction), the scroll-to-bottom warning is SUPPRESSED.
   // @beacon[
   //   id=slice-groups@display-slice-in-dock,
-  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,nexus--architecture,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Display an Apply-slice server render in the dock as a standalone, cache-sourced, inherently-FROZEN document. Sets render PROVENANCE to 'slice' (+ dockedSliceContext={group_id,group_name} so a SLICE-mode Refresh re-applies the same slice), force-FREEZES (dockedRootUuid stays null -- a slice is NOT a DOM view, so live Workflowy clicks must not re-walk it), and POPULATES the top-half tree-view from the server's ordered rows (each carrying the (uuid, ancestor_path, occurrence) identity triple) instead of blanking it. Records the slice render mode -- 'snapshot' (server pre-rendered every row's option-Y view, kept in dockedSliceSnapshot keyed by sliceRowKey -> instant row clicks) or 'single' (large slice -> requestSliceRowRender on demand). Paints the full-document markdown (row 0's view) immediately, selects row 0 without re-rendering, and SUPPRESSES the scroll warning (cache_sourced; wired through selectionProvablyComplete). Sets dockedPaneHasGoodContent + the rendered source for char-count/Copy-MD.
+  //   comment=Display an Apply-slice server render in the dock as a standalone, cache-sourced, inherently-FROZEN document. Sets render PROVENANCE to 'slice' (+ dockedSliceContext={group_id,group_name} so a SLICE-mode Refresh re-applies the same slice), force-FREEZES (dockedRootUuid stays null -- a slice is NOT a DOM view, so live Workflowy clicks must not re-walk it), and POPULATES the top-half tree-view from the server's ordered rows (each carrying the (uuid, ancestor_path, occurrence) identity triple) instead of blanking it. Records the slice render mode -- 'snapshot' (server pre-rendered every row's option-Y view, kept in dockedSliceSnapshot keyed by sliceRowKey -> instant row clicks) or 'single' (large slice -> requestSliceRowRender on demand). Paints the full-document markdown (row 0's view) immediately, selects row 0 without re-rendering, and SUPPRESSES the scroll warning (cache_sourced; wired through selectionProvablyComplete). Sets dockedPaneHasGoodContent + the rendered source for char-count/Copy-MD.,
   // ]
   function displaySliceInDock(markdown, meta) {
     // ═══════════════════════════════════════════════════════════════════════
@@ -23069,12 +22999,6 @@
   // it does a NESTED get_slice_group_config read back to THIS tab, then
   // compiles #P -#P--deprecated OR ... and replies. We just paste the result.
   // ---------------------------------------------------------------------------
-  // @beacon[
-  //   id=f8policy@request-compile-slice-search,
-  //   slice_labels=f8-expand,nexus--glimpse-extension,ra-websocket,
-  //   kind=ast,
-  //   comment=Fire a compile_slice_search WS request (client-minted request_id + this tab's endpoint_id + the group_id) and resolve with the server-compiled Workflowy membership search string, or null on cold-socket/timeout. The server compiles (single source of truth); the client only copies the returned expression to the clipboard.
-  // ]
   const pendingSliceSearches = new Map();  // request_id -> { resolve, timer }
   let sliceSearchReqCounter = 0;
   const pendingAnchorListRequests = new Map();  // request_id -> { resolve, timer }
@@ -23158,9 +23082,9 @@
   // Resolve the pending merge_slice_groups promise keyed on request_id.
   // @beacon[
   //   id=merge@handle-merge-slice-groups-result,
-  //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--tags,
+  //   slice_labels=nexus--tags,
   //   kind=ast,
-  //   comment=Resolve the pending merge_slice_groups promise keyed on request_id (the handleMutateNodeTagsResult analog). The reply carries the full merge report (root, tag counts, Q4 mutation ledger, verification block, persistence record) from the server handler.
+  //   comment=Resolve the pending merge_slice_groups promise keyed on request_id (the handleMutateNodeTagsResult analog). The reply carries the full merge report (root, tag counts, Q4 mutation ledger, verification block, persistence record) from the server handler.,
   // ]
   function handleMergeSliceGroupsResult(message) {
     const rid = message && message.request_id;
@@ -23174,9 +23098,9 @@
 
   // @beacon[
   //   id=lightning-rod@request-mutate-node-tags,
-  //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--tags,
+  //   slice_labels=nexus--tags,
   //   kind=ast,
-  //   comment=Q4 Lightning Rod batch tag-mutation wire helper (the section-9 wire contract). CALLED BY _submitTagMutation (the dock 🏷️ Tags… popup submit) -- the older "NO UI affordance calls this yet" note is stale. Fire a mutate_node_tags WS request {action, request_id, endpoint_id, v:1, operations:[{handle, operation:'add'|'remove', tags:[...]} | {handle, operation:'rename', old_tag, new_tag}]} (client-minted request_id) and resolve with the server's mutate_node_tags_result ledger, or null on cold-socket/timeout. OWN 180s timeout class (a batch runs tens of seconds) -- deliberately NOT the shared 30s INTERACTIVE_WS_REPLY_TIMEOUT_MS. Socket-drop settling rides failAllPendingSliceRenders (G3). The server handler runs the SAME WorkflowyTagMutationSpec.from_wire grammar core + _lightning_rod_mutate_tags orchestrator as the MCP boundary. The dock already has everything a future UI needs to harvest handles: occurrence-exact row UUID triples + multi-select (dockedSelectedIndices / handleDockRowClick / updateDockRowMarkers).
+  //   comment=Q4 Lightning Rod batch tag-mutation wire helper (the section-9 wire contract). CALLED BY _submitTagMutation (the dock 🏷️ Tags… popup submit) -- the older "NO UI affordance calls this yet" note is stale. Fire a mutate_node_tags WS request {action, request_id, endpoint_id, v:1, operations:[{handle, operation:'add'|'remove', tags:[...]} | {handle, operation:'rename', old_tag, new_tag}]} (client-minted request_id) and resolve with the server's mutate_node_tags_result ledger, or null on cold-socket/timeout. OWN 180s timeout class (a batch runs tens of seconds) -- deliberately NOT the shared 30s INTERACTIVE_WS_REPLY_TIMEOUT_MS. Socket-drop settling rides failAllPendingSliceRenders (G3). The server handler runs the SAME WorkflowyTagMutationSpec.from_wire grammar core + _lightning_rod_mutate_tags orchestrator as the MCP boundary. The dock already has everything a future UI needs to harvest handles: occurrence-exact row UUID triples + multi-select (dockedSelectedIndices / handleDockRowClick / updateDockRowMarkers).,
   // ]
   async function requestMutateNodeTags(operations) {
     // Same hardened cold-SW readiness model as the modal render / compile search.
@@ -23230,7 +23154,7 @@
   // Resolve the pending anchor_dock_update promise keyed on request_id.
   // @beacon[
   //   id=anchor-widget@handle-anchor-dock-update-result,
-  //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--explorer,nexus--architecture,nexus--anchors,
+  //   slice_labels=nexus--explorer,nexus--anchors,
   //   kind=ast,
   //   comment=Resolve the pending anchor_dock_update promise keyed on request_id (the handleMutateNodeTagsResult analog). The reply carries the canonical _anchor_dock_update_impl result (success, no_op, favorite, local, attributes, families_updated, tags, warnings) or a structured error (error_code + extra for dock_families_ambiguous).,
   // ]
@@ -23246,7 +23170,7 @@
 
   // @beacon[
   //   id=anchor-widget@request-anchor-dock-update,
-  //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--explorer,nexus--architecture,nexus--anchors,
+  //   slice_labels=nexus--explorer,nexus--anchors,
   //   kind=ast,
   //   comment=Fire an anchor_dock_update WS request (the section-9 wire contract) and resolve with the server's anchor_dock_update_result, or null on cold-socket/timeout. Carries INTENT ONLY: {action, request_id, endpoint_id, v:1, dock_handle, favorite?|local?, families?}. The client composes NO tag, resolves NO handle, picks NO postfix word. OWN pending map (pendingAnchorDockUpdate) + the shared 30s interactive timeout class; socket-drop settling rides failAllPendingSliceRenders. The server handler runs AnchorDockUpdateSpec.from_wire (transport shell only) + the ONE canonical _anchor_dock_update_impl seam the MCP anchor.dock.update tool uses.,
   // ]
@@ -23304,9 +23228,9 @@
   // { groups, error } — never throws.
   // @beacon[
   //   id=merge@normalize-merge-slice-groups-args,
-  //   slice_labels=nexus--tags,nexus--glimpse-extension,nexus--architecture,
+  //   slice_labels=nexus--tags,
   //   kind=ast,
-  //   comment=THE ONE client-side group-refs normalizer (the JS twin of Python _normalize_group_refs in merge_slice_groups_spec.py). Mirrors the Python checks: groups is a list of 2+ items; STRING items are named groups (id-or-name); OBJECT items are dynamic definitions with root_uuid + tags ('#'-stripped, de-duped, '--' postfix tails rejected). Returns {groups, error} — never throws. The server's from_wire remains the authoritative boundary; this is the client pre-flight twin (dual-normalizer doctrine).
+  //   comment=THE ONE client-side group-refs normalizer (the JS twin of Python _normalize_group_refs in merge_slice_groups_spec.py). Mirrors the Python checks: groups is a list of 2+ items; STRING items are named groups (id-or-name); OBJECT items are dynamic definitions with root_uuid + tags ('#'-stripped, de-duped, '--' postfix tails rejected). Returns {groups, error} — never throws. The server's from_wire remains the authoritative boundary; this is the client pre-flight twin (dual-normalizer doctrine).,
   // ]
   function normalizeMergeSliceGroupsArgs(raw) {
     if (!raw || typeof raw !== 'object') {
@@ -23391,7 +23315,7 @@
   // The makeTagMutationSpec analog: mint the normalized client-side merge spec.
   // @beacon[
   //   id=merge@make-merge-slice-groups-spec,
-  //   slice_labels=nexus--tags,nexus--glimpse-extension,nexus--architecture,slices,
+  //   slice_labels=nexus--tags,slices,
   //   kind=ast,
   //   comment=Mint the normalized client-side merge spec object (the JS twin of MergeSliceGroupsSpec). { groups, mode, tag } — frozen-by-convention. Consumed by requestMergeSliceGroups.,
   // ]
@@ -23416,7 +23340,7 @@
   // create_slice_group; the reply carries the persistence record.
   // @beacon[
   //   id=merge@request-merge-slice-groups,
-  //   slice_labels=nexus--tags,nexus--glimpse-extension,nexus--architecture,slices,
+  //   slice_labels=nexus--tags,slices,
   //   kind=ast,
   //   comment=THE wire helper for merge_slice_groups (the requestMutateNodeTags analog). Sends {action:'merge_slice_groups', request_id, endpoint_id, v:1, groups, mode, tag} with CANONICAL group refs (named = bare string; dynamic = {root_uuid, tags}) -- the Python _normalize_group_refs grammar, NOT the internal normalized refs. Timeout: args.timeout_seconds (an optional caller-declared wait deadline, e.g. set near a UI button) rides the frame as INTERIM transport metadata (NOT a spec field; REMOVED on the async-CARTO-job migration); fallback = conservative estimate (2.0 s x groups.length*20, 30 s floor; the true A8 value is server-side). Socket-drop settling rides failAllPendingSliceRenders. NO client-side persistence (A9): the server handler persists via create_slice_group; the reply carries the persistence record. NO UI affordance calls this in v1 (exactly how requestMutateNodeTags shipped).,
   // ]
@@ -23529,9 +23453,9 @@
   // Returns { operations, error } — never throws.
   // @beacon[
   //   id=lightning-rod@normalize-tag-mutation-operations,
-  //   slice_labels=nexus--tags,nexus--glimpse-extension,nexus--architecture,
+  //   slice_labels=nexus--tags,
   //   kind=ast,
-  //   comment=THE ONE client-side operations-grammar normalizer (the JS twin of Python _normalize_operations in lightning_rod_tag_mutation_spec.py). Mirrors the Python checks 1:1: non-empty list, per-verb allowed fields, handle required, duplicate handles rejected, add/remove need tags, rename needs old_tag+new_tag. Returns {operations, error} — never throws. Consumed by makeTagMutationSpec + buildTagMutationSpecFromDockSelection (the dock funnel). The server's from_wire remains the authoritative boundary; this is the client pre-flight twin (dual-normalizer doctrine, same as the render-spec precedent).
+  //   comment=THE ONE client-side operations-grammar normalizer (the JS twin of Python _normalize_operations in lightning_rod_tag_mutation_spec.py). Mirrors the Python checks 1:1: non-empty list, per-verb allowed fields, handle required, duplicate handles rejected, add/remove need tags, rename needs old_tag+new_tag. Returns {operations, error} — never throws. Consumed by makeTagMutationSpec + buildTagMutationSpecFromDockSelection (the dock funnel). The server's from_wire remains the authoritative boundary; this is the client pre-flight twin (dual-normalizer doctrine, same as the render-spec precedent).,
   // ]
   function normalizeTagMutationOperations(rawOps) {
     if (!Array.isArray(rawOps) || rawOps.length === 0) {
@@ -23660,9 +23584,9 @@
   // normalizes, fires the wire helper, surfaces results, and refreshes.
   // @beacon[
   //   id=lightning-rod@submit-tag-mutation,
-  //   slice_labels=nexus--tags,nexus--glimpse-extension,nexus--md-preview,ra-websocket,
+  //   slice_labels=nexus--tags,nexus--md-preview,
   //   kind=ast,
-  //   comment=The async submit handler for the dock-UI batch tag mutation popup. Fires the shipped requestMutateNodeTags wire helper (the section-9 frame, 180s timeout class), surfaces the result as a toast (committed/noop/failed or batch-abort error) + console ledger, and runs a provenance-aware post-mutation refresh: SLICE provenance auto-Refresh via refreshDockedMarkdownPanel (the server eagerly patches the /nodes-export cache, so the re-projection reflects tag changes including membership/policy effects); frozen-DOM provenance toasts a pinned-view note (does NOT fake freshness). This is the ONE place the mutate_node_tags wire round-trip meets the dock UI.
+  //   comment=The async submit handler for the dock-UI batch tag mutation popup. Fires the shipped requestMutateNodeTags wire helper (the section-9 frame, 180s timeout class), surfaces the result as a toast (committed/noop/failed or batch-abort error) + console ledger, and runs a provenance-aware post-mutation refresh: SLICE provenance auto-Refresh via refreshDockedMarkdownPanel (the server eagerly patches the /nodes-export cache, so the re-projection reflects tag changes including membership/policy effects); frozen-DOM provenance toasts a pinned-view note (does NOT fake freshness). This is the ONE place the mutate_node_tags wire round-trip meets the dock UI.,
   // ]
   async function _submitTagMutation(verb, fields, harvestResult) {
     // Close the popup.
@@ -24051,7 +23975,7 @@
   // @beacon[
   //   id=anchor-widget@request-anchor-list-for-widget,
   //   role=async function requestAnchorListForWidget(),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,nexus--note-sessions,ra-websocket,nexus--architecture,nexus--anchors,
+  //   slice_labels=nexus--explorer,nexus--anchors,
   //   kind=ast,
   //   comment=Client half of the UUID Explorer List anchors round-trip: mints request_id + endpoint_id, sends action=list_anchors_for_widget (with tree_view / show_local_anchors / include_raw_text / favorites_only flags), and resolves the correlated list_anchors_for_widget_result. Mirrors requestCompileSliceSearch; the server owns anchor enumeration. favorites_only rides beside show_local_anchors; the server treats an absent/false flag as the full inventory, so the Saved-Tabs Dock picker (which omits it) keeps seeing every Dock while the Anchors popup sends true for the favorites shortlist.,
   // ]
@@ -24123,9 +24047,9 @@
   // ---------------------------------------------------------------------------
   // @beacon[
   //   id=lightning-rod@request-scoped-dom-capture,
-  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Fire a render_lightning_dom_capture WS request (the client half of the Scoped Lightning Rod). Mirrors requestCompileSliceSearch's small self-contained round-trip (client-minted request_id, this tab's endpoint_id, ensureSocketReady, 12s timeout, single pending map pendingScopedLightning). Sends ONE of two payload shapes: DOM-frozen carries capturedTree (the pinned frozen forest from frozenDomCapturedTree().tree); slice-frozen carries baseRenderSpec (the durable dockedSliceContext.render_spec) + wasSlice=true and NO capturedTree, so the server projects the base slice to a tree then filters it. Forwards the opaque lightning selection, the optional occurrence-exact row focus (for the domain re-root pre-step), and the dock's current view knobs (as_markdown/headings_only/sort_by/sort_direction/since). Resolves with the reply dict (kind='dom_capture' ephemeral artifact) or null on cold-socket/timeout; the caller routes it through displaySliceInDock -> the crack-closer -> displayScopedDomCaptureInDock.
+  //   comment=Fire a render_lightning_dom_capture WS request (the client half of the Scoped Lightning Rod). Mirrors requestCompileSliceSearch's small self-contained round-trip (client-minted request_id, this tab's endpoint_id, ensureSocketReady, 12s timeout, single pending map pendingScopedLightning). Sends ONE of two payload shapes: DOM-frozen carries capturedTree (the pinned frozen forest from frozenDomCapturedTree().tree); slice-frozen carries baseRenderSpec (the durable dockedSliceContext.render_spec) + wasSlice=true and NO capturedTree, so the server projects the base slice to a tree then filters it. Forwards the opaque lightning selection, the optional occurrence-exact row focus (for the domain re-root pre-step), and the dock's current view knobs (as_markdown/headings_only/sort_by/sort_direction/since). Resolves with the reply dict (kind='dom_capture' ephemeral artifact) or null on cold-socket/timeout; the caller routes it through displaySliceInDock -> the crack-closer -> displayScopedDomCaptureInDock.,
   // ]
   const pendingScopedLightning = new Map();  // request_id -> { resolve, timer }
   let scopedLightningReqCounter = 0;
@@ -24212,12 +24136,6 @@
   // timeout); the broker echoes request_id back so the reply returns to ONLY
   // this tab.
   // ---------------------------------------------------------------------------
-  // @beacon[
-  //   id=f8policy@request-f8-expansion-plan,
-  //   slice_labels=f8-expand,nexus--glimpse-extension,ra-websocket,
-  //   kind=ast,
-  //   comment=Fire an f8_expansion_plan WS request (client-minted request_id + this tab's endpoint_id + the serialized visible tree) and resolve with the server-computed plan {collapse_suppressed, collapse_deprecated, expand, warnings}, or null on cold-socket/timeout. The server runs Phase 0 (validate) + Phase 2 (build_expansion_plan); the client only executes the returned UUID sets. No client-side policy, no fallback.
-  // ]
   const pendingF8Plans = new Map();  // request_id -> { resolve, timer }
   let f8PlanReqCounter = 0;
 
@@ -24305,7 +24223,7 @@
   // collapse sets intend.
   // @beacon[
   //   id=f8policy@collapse-subtree-root-by-id,
-  //   slice_labels=f8-expand,nexus--glimpse-extension,live-dom,
+  //   slice_labels=live-dom,
   //   kind=ast,
   //   comment=Defensive collapse helper for the F8 plan: resolves a UUID to a WF item and calls WF.collapseItem(item) if that API exists, else logs a loud console error and returns false (no silent no-op). Counterpart to expandSubtreeSafeById; collapsing a topmost target hides its whole subtree in one call.,
   // ]
@@ -24363,7 +24281,7 @@
   // future change and does not affect this one-shot path.)
   // @beacon[
   //   id=f8policy@execute-expansion-plan,
-  //   slice_labels=f8-expand,nexus--glimpse-extension,slices,live-dom,
+  //   slice_labels=slices,live-dom,
   //   kind=ast,
   //   comment=Mechanically apply a server F8 plan to the live DOM: expand (via expandSubtreeSafeById) FIRST, then collapse_suppressed then collapse_deprecated (via collapseSubtreeRootById), in that order. Expand-first so a contraction nested inside an expansion region survives (expanding first then collapsing the pocket sticks; the reverse would re-open it). Pure realizer of the returned UUID sets; no client-side policy. Logs any plan warnings.,
   // ]
@@ -24469,7 +24387,7 @@
   // extractors produced.
   // @beacon[
   //   id=f8policy@retag-tree-names-for-f8,
-  //   slice_labels=f8-expand,nexus--glimpse-extension,live-dom,
+  //   slice_labels=live-dom,
   //   kind=ast,
   //   comment=In-place post-pass over an extractSearchResults/extractChildren tree: for each node, look up its live DOM element by projectid and replace its name with extractNodeNameWithTagsForF8(el) so glued/'#'-less tags survive into the server's extract_name_tags. Structure (ids, parent nesting) is left exactly as the proven extractor produced it.,
   // ]
@@ -24511,7 +24429,7 @@
   // extractors use plain textContent, which can glue tags) via retagF8TreeNames.
   // @beacon[
   //   id=f8policy@serialize-visible-tree-for-f8,
-  //   slice_labels=f8-expand,nexus--glimpse-extension,live-dom,
+  //   slice_labels=live-dom,
   //   kind=ast,
   //   comment=F8 visible-DOM serializer. Delegates to the proven GLIMPSE extraction (extractSearchResults under active search, else extractChildren) rooted like extractDOMTree, so parent nesting is CANONICAL and matches the /nodes-export cache even in search mode (fixes the rootId=None 'Home' + edge-mismatch bug). Then runs retagF8TreeNames so the server's extract_name_tags sees tag-faithful names. Returns {success, root:{id,name,note}, children}.,
   // ]
@@ -24559,7 +24477,7 @@
   // view just like GLIMPSE's extractDOMTree('__current_zoom__') path.
   // @beacon[
   //   id=f8policy@resolve-f8-visible-root,
-  //   slice_labels=f8-expand,nexus--glimpse-extension,live-dom,
+  //   slice_labels=live-dom,
   //   kind=ast,
   //   comment=Resolve the DOM root for server-driven F8: prefer div.project.root[projectid] (the currently zoomed Workflowy root), falling back to the first visible project row. Deliberately does NOT use resolveCurrentPreviewNode, because rooting at the hovered/focused #...--expand node makes Phase 2 discard that node as root and yields expand=0.,
   // ]
@@ -24579,7 +24497,7 @@
   // expander.
   // @beacon[
   //   id=f8policy@run-f8-expansion,
-  //   slice_labels=f8-expand,nexus--glimpse-extension,ra-websocket,slices,live-dom,
+  //   slice_labels=slices,live-dom,
   //   kind=ast,
   //   comment=Top-level F8 keypress entry point (server-driven): resolve the currently-zoomed Workflowy root (resolveF8VisibleRootNode), serialize its visible DOM subtree tag-faithfully (serializeVisibleTreeForF8), await ensureSocketReady, request the server expansion plan (requestF8ExpansionPlan), and execute it (executeF8ExpansionPlan). Fail-loud, no client-side policy, no fallback.,
   // ]
@@ -24850,9 +24768,9 @@
   // and frozen-from-server code paths.
   // @beacon[
   //   id=md-dock@apply-server-markdown,
-  //   slice_labels=nexus--md-preview,nexus--glimpse-extension,f8-expand,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=THE success-paint primitive for the docked modal: renders a server-composed Markdown STRING into the bottom pane (truncation footer + Copy-MD source sync), sets dockedRenderedGoodUuid + dockedPaneHasGoodContent so a later transport failure preserves last-known-good, and returns true iff it painted non-empty. The single place 'good content is now on screen' is recorded; shared by the slice-snapshot, DOM-snapshot, DOM-single, and frozen code paths. Beaconed for the async-render-correctness slice (it is the paint half of the render-generation model + the intended success sink alongside renderDockedSelectionLocal).
+  //   comment=THE success-paint primitive for the docked modal: renders a server-composed Markdown STRING into the bottom pane (truncation footer + Copy-MD source sync), sets dockedRenderedGoodUuid + dockedPaneHasGoodContent so a later transport failure preserves last-known-good, and returns true iff it painted non-empty. The single place 'good content is now on screen' is recorded; shared by the slice-snapshot, DOM-snapshot, DOM-single, and frozen code paths. Beaconed for the async-render-correctness slice (it is the paint half of the render-generation model + the intended success sink alongside renderDockedSelectionLocal).,
   // ]
   function applyDockedServerMarkdown(markdown, truncated) {
     if (!dockedRenderEl) return;
@@ -24943,9 +24861,9 @@
   // @beacon[
   //   id=glimpse-md-dock@capture-since-fields,
   //   role=function captureSinceFieldsFromResult(result),
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Centralized capture of the `since` validation/empty-window signal from ANY docked-modal render reply (DOM or slice; snapshot, single, apply, refresh). On a since_error refusal (success:false + since_error) it stashes the human error string into dockedServerSinceError so applyDockedServerWarning paints the yellow bar at TOP priority (the render was refused -- supersedes the staleness/root bars); otherwise it clears the error and records empty_window (a VALID empty result -> an informational note, not an error). Also repaints the fine-print footer. Returns true iff a since_error was captured so callers can early-out (avoid the local-render fallback that would show stale content instead of teaching the invalid combination).
+  //   comment=Centralized capture of the `since` validation/empty-window signal from ANY docked-modal render reply (DOM or slice; snapshot, single, apply, refresh). On a since_error refusal (success:false + since_error) it stashes the human error string into dockedServerSinceError so applyDockedServerWarning paints the yellow bar at TOP priority (the render was refused -- supersedes the staleness/root bars); otherwise it clears the error and records empty_window (a VALID empty result -> an informational note, not an error). Also repaints the fine-print footer. Returns true iff a since_error was captured so callers can early-out (avoid the local-render fallback that would show stale content instead of teaching the invalid combination).,
   // ]
   function captureSinceFieldsFromResult(result) {
     const hasSinceError = !!(result && result.since_error);
@@ -24987,9 +24905,9 @@
   // are fine.
   // @beacon[
   //   id=glimpse-md-dock@apply-server-rows,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Phase 0 universal row adoption: whenever the server returned ordered rows (now EVERY snapshot, sorted or not), rebuild the docked top-half flat list from them -- the ONE server-authored occurrence-exact (uuid, ancestor_path, occurrence) row contract -- instead of the browser DOM walk; re-derives the browser-local per-row icon kind + hidden-children halo + el anchor from the live DOM keyed by uuid. Returns false only when there are NO server rows (cold socket), where the caller falls back to buildFlatVisibleNodeList. Supersedes the old sort-gated applySortedServerRows (kept as a thin alias).
+  //   comment=Phase 0 universal row adoption: whenever the server returned ordered rows (now EVERY snapshot, sorted or not), rebuild the docked top-half flat list from them -- the ONE server-authored occurrence-exact (uuid, ancestor_path, occurrence) row contract -- instead of the browser DOM walk; re-derives the browser-local per-row icon kind + hidden-children halo + el anchor from the live DOM keyed by uuid. Returns false only when there are NO server rows (cold socket), where the caller falls back to buildFlatVisibleNodeList. Supersedes the old sort-gated applySortedServerRows (kept as a thin alias).,
   // ]
   function applyServerRenderRows(projectEl) {
     if (!Array.isArray(dockedServerRows) || !dockedServerRows.length) return false;
@@ -25049,9 +24967,9 @@
   // unsorted / no rows, so the caller keeps the plain captured-tree order.
   // @beacon[
   //   id=glimpse-md-dock@apply-frozen-single-sorted-rows,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=FROZEN-DOM-SINGLE twin of applySortedServerRows (FIX 2 corollary). Rebuilds the docked top-half list from the server rows-only ordering of the captured frozen tree so a frozen sort's top list mirrors the bottom pane; carries the (uuid, ancestor_path, occurrence) triple for occurrence-exact per-row single renders. No-op (false) when unsorted / no rows.
+  //   comment=FROZEN-DOM-SINGLE twin of applySortedServerRows (FIX 2 corollary). Rebuilds the docked top-half list from the server rows-only ordering of the captured frozen tree so a frozen sort's top list mirrors the bottom pane; carries the (uuid, ancestor_path, occurrence) triple for occurrence-exact per-row single renders. No-op (false) when unsorted / no rows.,
   // ]
   function applyFrozenSingleSortedRows(projectEl) {
     // NOTE: NOT gated on an active sort. The rows_only server response ALWAYS
@@ -25165,9 +25083,9 @@
   // can render the initial selection afterward). Best-effort + non-throwing.
   // @beacon[
   //   id=glimpse-md-dock@prepare-server-render,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Per-root-set/refresh: measure the visible tree and choose snapshot (pre-render all rows, cached) vs single (render-on-demand) vs local (cold-socket fallback); records cache_stale/root_matched for the warning bars. RENDER-GENERATION PARTICIPANT: bumps the shared monotonic dockedRenderGeneration on each prepare intent and gates its own snapshot install on it, so a superseded prepare cannot clobber a newer root's strategy. This is the DOM-render half of the ONE shared supersession clock the slice/push paint path also rides (see dockedRenderGeneration + displaySliceInDock). Tagged f8-expand so it surfaces in the async-render-correctness slice.
+  //   comment=Per-root-set/refresh: measure the visible tree and choose snapshot (pre-render all rows, cached) vs single (render-on-demand) vs local (cold-socket fallback); records cache_stale/root_matched for the warning bars. RENDER-GENERATION PARTICIPANT: bumps the shared monotonic dockedRenderGeneration on each prepare intent and gates its own snapshot install on it, so a superseded prepare cannot clobber a newer root's strategy. This is the DOM-render half of the ONE shared supersession clock the slice/push paint path also rides (see dockedRenderGeneration + displaySliceInDock). Tagged f8-expand so it surfaces in the async-render-correctness slice.,
   // ]
   async function prepareDockedServerRender(projectEl) {
     dockedServerRenderCache = null;
@@ -25264,9 +25182,9 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.renderDockedMarkdownForSelection-japs,
   //   role=__lambdao_1.renderDockedMarkdownForSelection,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Renders the selected row's option-Y view across all sources (slice snapshot, slice single, frozen snapshot, DOM snapshot, DOM single). Captures the shared dockedRenderGeneration per async request (reqGeneration) and drops any reply whose generation is no longer current -- the DOM-render half of the ONE shared supersession clock the slice/push paint path also rides. Tagged f8-expand for the async-render-correctness slice.
+  //   comment=Renders the selected row's option-Y view across all sources (slice snapshot, slice single, frozen snapshot, DOM snapshot, DOM single). Captures the shared dockedRenderGeneration per async request (reqGeneration) and drops any reply whose generation is no longer current -- the DOM-render half of the ONE shared supersession clock the slice/push paint path also rides. Tagged f8-expand for the async-render-correctness slice.,
   // ]
   function renderDockedMarkdownForSelection() {
     if (!dockedRenderEl) return;
@@ -25695,9 +25613,9 @@
   // ═══════════════════════════════════════════════════════════════════════
   // @beacon[
   //   id=md-dock@render-selection-local,
-  //   slice_labels=nexus--md-preview,nexus--glimpse-extension,f8-expand,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=THE transport-failure sink for the docked modal (misnamed 'local' -- there is NO local composition since the server became the sole renderer). Rule: if dockedPaneHasGoodContent it is a pure no-op (last-known-good is sacred -- suppresses spontaneous MV3/WebSocket-blip wipes); only on a genuine COLD START (pane never rendered) does it paint the actionable 'GLIMPSE server unavailable' message. This is the DOM-path error sink the G2 unified-error-sink work must fold together with the slice/push failure modes. Beaconed for the async-render-correctness slice.
+  //   comment=THE transport-failure sink for the docked modal (misnamed 'local' -- there is NO local composition since the server became the sole renderer). Rule: if dockedPaneHasGoodContent it is a pure no-op (last-known-good is sacred -- suppresses spontaneous MV3/WebSocket-blip wipes); only on a genuine COLD START (pane never rendered) does it paint the actionable 'GLIMPSE server unavailable' message. This is the DOM-path error sink the G2 unified-error-sink work must fold together with the slice/push failure modes. Beaconed for the async-render-correctness slice.,
   // ]
   function renderDockedSelectionLocal(/* projectEl, rawNote */) {
     if (!dockedRenderEl) return;
@@ -25747,7 +25665,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.frozenSubtreeHasFollowingNode-2mbq,
   //   role=__lambdao_1.frozenSubtreeHasFollowingNode,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
   // ]
   function frozenSubtreeHasFollowingNode(selectedIndex) {
@@ -25818,7 +25736,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.selectionProvablyComplete-29w2,
   //   role=__lambdao_1.selectionProvablyComplete,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
   // ]
   function selectionProvablyComplete() {
@@ -25871,7 +25789,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.updateDockedWarning-ki2s,
   //   role=__lambdao_1.updateDockedWarning,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
   // ]
   function updateDockedWarning(projectEl, allowWhileFrozen) {
@@ -25920,9 +25838,9 @@
   //     predictable 'clear the bottom and re-render' behavior (Dan).
   // @beacon[
   //   id=glimpse-md-dock@refresh-panel,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,nexus--architecture,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=Dock Refresh (ribbon ↻), the user's explicit re-sync gesture. Dispatches on render provenance: SLICE mode RE-APPLIES the same slice (requestSliceModalRender(dockedSliceContext.group_id) -> displaySliceInDock), re-projecting from the current nodes cache + group config + dock sort so edits made while curating a frozen slice are pulled in (deprecated nodes vanish, etc.); DOM mode re-walks the visible tree under dockedRootUuid and RESETS the bottom view to the root (index 0), deliberately NOT chasing the previously-selected row (occurrence can shift under sorting). Frozen-DOM rebuilds the in-memory snapshot and serves from it (no round trip).
+  //   comment=Dock Refresh (ribbon ↻), the user's explicit re-sync gesture. Dispatches on render provenance: SLICE mode RE-APPLIES the same slice (requestSliceModalRender(dockedSliceContext.group_id) -> displaySliceInDock), re-projecting from the current nodes cache + group config + dock sort so edits made while curating a frozen slice are pulled in (deprecated nodes vanish, etc.); DOM mode re-walks the visible tree under dockedRootUuid and RESETS the bottom view to the root (index 0), deliberately NOT chasing the previously-selected row (occurrence can shift under sorting). Frozen-DOM rebuilds the in-memory snapshot and serves from it (no round trip).,
   // ]
   function refreshDockedMarkdownPanel() {
     // SLICE PROVENANCE: Refresh == re-apply the same scope from cache. SCOPE =
@@ -26098,7 +26016,7 @@
   // when the focused Workflowy node differs from the current docked root.
   // @beacon[
   //   id=glimpse-md-dock@show-panel,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
   //   comment=Public entry for dock mode: ensures the panel, applies persisted width/split, and (re)roots the flat node list + rendered markdown at the focused Workflowy node; routed to from showMarkdownPreview when md_preview_docked is set,
   // ]
@@ -26203,7 +26121,7 @@
   // @beacon[
   //   id=glimpse-md-preview@selection-listener,
   //   role=markdown-preview-selection-listener,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
   //   comment=Capture-phase click/focusin listener that drives markdown preview popup visibility based on which Workflowy element the user is interacting with,
   // ]
@@ -26326,7 +26244,7 @@
   // @beacon[
   //   id=glimpse-loading@standalone-dom-bootstrap,
   //   role=standalone client DOM-ready bootstrap,
-  //   slice_labels=nexus--glimpse-extension,nexus-loading-flow,
+  //   slice_labels=nexus-loading-flow,
   //   kind=span,
   //   show_span=true,
   //   comment=Main standalone-client entrypoint: wait for DOM readiness, then initialize websocket connectivity plus UUID/F12/mutation helpers,

@@ -73,7 +73,7 @@ HEARTBEAT_JOIN_TIMEOUT_SECONDS = 0.25
 
 # @beacon[
 #   id=carto-worker@diagnostic-heartbeat,
-#   slice_labels=carto-governance,ra-carto-jobs,ra-workflowy-cache,f9-f12-handlers,core-v1-keep,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-workflowy-cache,
 #   kind=ast,
 #   comment=Diagnostic-only detached CARTO heartbeat controller: writes immutable pid/job/claim identity once, advances only mtime on a daemon thread, and stops with a bounded non-wedging join. Never participates in liveness, admission, cancellation, reaping, killing, or claim release.,
 # ]
@@ -212,7 +212,7 @@ def _start_carto_heartbeat_after_adoption(
 # @beacon[
 #   id=worker@resolve_carto_file_relpath_for_progress,
 #   role=ƒ _resolve_carto_file_relpath_for_progress(client, file_uuid),
-#   slice_labels=ra-carto-jobs,nexus-path-resolution-logic,f9-f12-handlers,
+#   slice_labels=ra-carto-jobs,nexus-path-resolution-logic,
 #   kind=ast,
 #   comment=Server-side (worker) computation of the REPO-ROOT-RELATIVE path for a CARTO progress file_uuid, written into progress.current_file_relpath so the UUID widget status line can show a human path instead of a raw UUID (the browser DOM walk only works when that file node happens to be rendered; the worker always knows the path). Reuses resolve_cartographer_path_from_node (abs path + root_abs) + _portable_relpath; falls back to the basename for legacy absolute-Path file nodes with no Root: ancestor. Memoized per uuid; fully best-effort (never raises, never affects reconcile).,
 # ]
@@ -653,7 +653,7 @@ async def main():
     # @beacon[
     #   id=weave-worker@carto-refresh-job,
     #   role=weave worker – CARTO_REFRESH job runner,
-    #   slice_labels=f9-f12-handlers,ra-reconcile,nexus-core-v1,ra-carto-jobs,ra-bulk-visible-apply,ra-logging,
+    #   slice_labels=ra-reconcile,nexus-core-v1,ra-carto-jobs,ra-bulk-visible-apply,ra-logging,
     #   kind=span,
     #   show_span=false,
     #   comment=Detached worker dispatch for CARTO_REFRESH jobs (FILE mode → refresh_file_node_beacons; FOLDER mode → refresh_folder_cartographer_sync). Reads job JSON, runs Cartographer reconcile, writes status back. RELEVANT TO F12+3 TIMEOUT: this entire branch runs OUT-OF-PROCESS via subprocess detach, so foreground MCP server is not directly waiting on it — BUT the foreground bulk-apply runner DOES await per-file refresh_file_node_beacons in-process (see _run_carto_bulk_visible_apply_job). HYPOTHESIS (unverified): if the foreground in-process refresh hangs while a separate detached CARTO_REFRESH worker is also active, deadlock-like symptoms could result. Closures _carto_should_cancel{,_file} and _carto_progress{,_for_file} live inside this branch and are individually beaconed.,
@@ -1192,7 +1192,7 @@ async def main():
     # @beacon[
     #   id=weave-worker@markdown-generate-job,
     #   role=• 🔱 weave worker MARKDOWN_GENERATE job runner (F12+3 detached pipeline),
-    #   slice_labels=f9-f12-handlers,ra-reconcile,nexus-core-v1,ra-carto-jobs,ra-bulk-visible-apply,ra-logging,nexus-md-header-path,carto-rev-markdown-full,
+    #   slice_labels=ra-reconcile,nexus-core-v1,ra-carto-jobs,ra-bulk-visible-apply,ra-logging,nexus-md-header-path,carto-rev-markdown-full,
     #   kind=span,
     #   show_span=false,
     #   comment=Detached worker dispatch for MARKDOWN_GENERATE jobs (F12+3). Reads CARTO job JSON for root_uuid, runs the 8-phase markdown generate pipeline (bulk-apply tags + write Markdown to disk + reapply beacons + post-flight refresh) via markdown_generate_pipeline.run_markdown_generate_pipeline(). Writes status/progress back to job JSON. Survives MCP server restart.,

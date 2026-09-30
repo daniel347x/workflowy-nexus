@@ -72,9 +72,9 @@ def _compact_job(job: Mapping[str, Any], detached: bool) -> dict[str, Any]:
 
 # @beacon[
 #   id=job-status@compact-inventory,
-#   slice_labels=nexus--mcp-api,ra-carto-jobs,nexus--architecture,
+#   slice_labels=nexus--mcp-api,ra-carto-jobs,
 #   kind=ast,
-#   comment=Pure bounded MCP list view over existing memory/scanner records: active-only default plus inactive counts, status/kind/limit filters, scalar row allowlist, newest-first order and a 32-KiB UTF-8 ceiling. Reuses config.is_carto_job_active (unknown stays active); never changes widget scans, job history, lifecycle or single-job detail.
+#   comment=Pure bounded MCP list view over existing memory/scanner records: active-only default plus inactive counts, status/kind/limit filters, scalar row allowlist, newest-first order and a 32-KiB UTF-8 ceiling. Reuses config.is_carto_job_active (unknown stays active); never changes widget scans, job history, lifecycle or single-job detail.,
 # ]
 def summarize_job_inventory(
     in_memory: Iterable[Mapping[str, Any]], detached: Iterable[Mapping[str, Any]], *,

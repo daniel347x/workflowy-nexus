@@ -58,9 +58,9 @@ def _error(message: str, code: str = "simple_form_unresolved") -> SimpleFormResu
 
 # @beacon[
 #   id=simple-form@normalize,
-#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   slice_labels=nexus--mcp-api,
 #   kind=ast,
-#   comment=ONE pure simple-form grammar for estate notes/calls, glimpse render_spec and render-only lens ingress. Lowers to existing requests; no cache, transport, Dock classification or rendering.
+#   comment=ONE pure simple-form grammar for estate notes/calls, glimpse render_spec and render-only lens ingress. Lowers to existing requests; no cache, transport, Dock classification or rendering.,
 # ]
 def normalize_simple_form(raw: Any, *, surface: str) -> SimpleFormResult:
     """Interpret one entry, retaining formal requests verbatim and owning copies."""
@@ -160,9 +160,9 @@ def normalize_simple_form(raw: Any, *, surface: str) -> SimpleFormResult:
 
 # @beacon[
 #   id=simple-form@bare-decision,
-#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   slice_labels=nexus--mcp-api,
 #   kind=ast,
-#   comment=Pure node/group hit decision over caller-acquired candidates; refuses any ambiguous hit or cross-domain collision instead of guessing.
+#   comment=Pure node/group hit decision over caller-acquired candidates; refuses any ambiguous hit or cross-domain collision instead of guessing.,
 # ]
 def resolve_bare_string_decision(text, *, node_hits, group_hits) -> BareStringDecision:
     """Choose a unique identity only after BOTH resolver results are known."""
@@ -177,9 +177,9 @@ def resolve_bare_string_decision(text, *, node_hits, group_hits) -> BareStringDe
 
 # @beacon[
 #   id=simple-form@node-role,
-#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   slice_labels=nexus--mcp-api,
 #   kind=ast,
-#   comment=Pure Dock-first node-role decision; a non-Dock inside an estate note is never another estate. Acquisition and note parsing remain with the originator.
+#   comment=Pure Dock-first node-role decision; a non-Dock inside an estate note is never another estate. Acquisition and note parsing remain with the originator.,
 # ]
 def decide_node_role(*, is_anchor, note_parses_as_estate, inside_note) -> NodeRoleDecision:
     """Dock identity wins even when its description happens to parse."""

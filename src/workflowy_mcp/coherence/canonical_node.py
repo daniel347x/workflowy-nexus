@@ -288,7 +288,7 @@ def _decode_text(value: Any, profile: IngestionProfile, *, field: str) -> Any:
 
 # @beacon[
 #   id=coherence@canonical-codec,
-#   slice_labels=nexus--architecture,ra-workflowy-cache,core-v1-keep,mci-cache-codec,
+#   slice_labels=ra-workflowy-cache,mci-cache-codec,
 #   kind=ast,
 #   comment=S01 canonical cache-node codec: closed ingestion profiles with per-profile pinned decoders (W1), alias precedence by presence, MISSING-vs-null distinction, unknown-key preservation, never-mutates-input.,
 # ]

@@ -62,7 +62,7 @@ def _strip_hash(s: str) -> str:
 # ---------------------------------------------------------------------------
 # @beacon[
 #   id=merge@group-ref,
-#   slice_labels=nexus--architecture,nexus--tags,slices,
+#   slice_labels=nexus--tags,slices,
 #   kind=ast,
 #   comment=ONE normalized merge-group reference (frozen). kind='named' -> handle is a persisted slice-group id-or-name (resolved LATER by the orchestrator via _resolve_slice_group_handle). kind='dynamic' -> root_uuid + tags define an inline slice-group definition (the SAME shape Lightning Rod's dynamic slice definitions take). tags are '#'-less base stems (postfix variants collapsed by the normalizer). The handle field is named 'handle' (not 'name') per A10: it accepts an id OR a name string.,
 # ]
@@ -89,7 +89,7 @@ class MergeGroupRef:
 # ---------------------------------------------------------------------------
 # @beacon[
 #   id=merge@normalize-group-refs,
-#   slice_labels=nexus--architecture,nexus--tags,slices,
+#   slice_labels=nexus--tags,slices,
 #   kind=ast,
 #   comment=THE ONE group-refs normalizer core (STAGE-0 DOCTRINE: interpretation unified, transport per-origin). Consumed by BOTH ingress fronts -- MergeSliceGroupsSpec.normalize_from_tool_args (MCP tool args) and .from_wire (the section-9 client wire frame) -- so the two transports can never drift. Grammar: groups is a list of 2+ items; a STRING item is a NAMED group (id-or-name); an OBJECT {root_uuid, tags} item is a DYNAMIC group (inline definition, the SAME shape Lightning Rod's dynamic slice definitions take). tags on a dynamic ref are '#'-stripped, whitespace-trimmed, de-duped, and any '--<postfix>' tail is rejected (the orchestrator normalizes against the LIVE postfix words later; the spec stores plain bases). Returns (tuple-of-MergeGroupRef, None) or (None, error-string) -- errors returned, never raised.,
 # ]
@@ -188,7 +188,7 @@ def _normalize_group_refs(
 # ---------------------------------------------------------------------------
 # @beacon[
 #   id=merge@merge-spec,
-#   slice_labels=nexus--architecture,nexus--tags,slices,
+#   slice_labels=nexus--tags,slices,
 #   kind=ast,
 #   comment=ONE normalized, immutable MergeSliceGroups mutation request (frozen). Produced ONLY by normalize_from_tool_args (MCP ingress) or from_wire (the section-9 versioned client frame) -- both delegating to the ONE _normalize_group_refs core. NOT a RenderProjectionSpec (a merge is NOT a render request; the render kind taxonomy must NOT gain a 'merge' kind -- it is the Q4/WorkflowyTagMutationSpec mutation family). Carries the two STAGE-1 admission knobs the per-group projections need (exclude_completed default True = SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED; match_scope default 'name' -- a semantic tag search reads the NAME's trailing tag region via the core splitter, so a mid-title prose '#tag' or a note-only '#tag' does not join the merge projection; pass 'name_and_note' for Workflowy-search parity) -- read OFF the spec by the orchestrator (the "Stage 1 reads fields off the spec" doctrine, with the MUTATION spec as the request object). target_tab is deliberately NOT a spec field (it is transport routing, not merge identity -- A10); the orchestrator takes it as a separate argument.,
 # ]

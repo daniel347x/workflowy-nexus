@@ -16,7 +16,7 @@ from .mcp_api_registry import OperationValidationError
 
 # @beacon[
 #   id=note-lines@split,
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,node-ops,
+#   slice_labels=nexus--mcp-api,node-ops,
 #   kind=ast,
 #   comment=ONE semantic note line authority for windowed reads and grep (and future range extraction). Normalize CRLF/CR to LF then splitlines; empty text has zero lines and a final terminator creates no phantom line. No decoding or I/O here; callers acquire semantic text through the existing live decoder or pinned canonical cache.,
 # ]
@@ -116,7 +116,7 @@ def compile_note_name_filter(name_filter: str | None) -> Callable[[str], bool]:
 
 # @beacon[
 #   id=note-lines@grep,
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,node-ops,
+#   slice_labels=nexus--mcp-api,node-ops,
 #   kind=ast,
 #   comment=Pure paged grep report over semantic (uuid, title, note) documents. Global matched-line offset and per-page cap with one-hit lookahead for has_more/next_offset; context windows merge within each page. Stateless, uses the shared split/number formatter, no tree composer and no I/O.,
 # ]
@@ -197,9 +197,9 @@ def search_note_documents(
 
 # @beacon[
 #   id=note-lines@extract-ranges,
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   slice_labels=nexus--mcp-api,
 #   kind=ast,
-#   comment=ONE closed extract-range normalizer: single form is a one-element batch, 1-based inclusive bounds, copied input rows, no per-item destination overrides. Shape/bounds/overlap errors precede all writes; capture retains ownership of name/AP-ID/tag semantics.
+#   comment=ONE closed extract-range normalizer: single form is a one-element batch, 1-based inclusive bounds, copied input rows, no per-item destination overrides. Shape/bounds/overlap errors precede all writes; capture retains ownership of name/AP-ID/tag semantics.,
 # ]
 def normalize_extract_ranges(
     *, start_line: int | None = None, end_line: int | None = None,
@@ -246,9 +246,9 @@ def normalize_extract_ranges(
 
 # @beacon[
 #   id=note-lines@extract-plan,
-#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   slice_labels=nexus--mcp-api,
 #   kind=ast,
-#   comment=Pure extraction plan from ONE semantic source snapshot through split_note_lines: validate ALL ranges before capture, compute one new point per range and one sorted deletion splice. No seam cleanup, alternate splitter, cache, or mutation. Report actual post-join logical line count, including terminal-empty-line normalization.
+#   comment=Pure extraction plan from ONE semantic source snapshot through split_note_lines: validate ALL ranges before capture, compute one new point per range and one sorted deletion splice. No seam cleanup, alternate splitter, cache, or mutation. Report actual post-join logical line count, including terminal-empty-line normalization.,
 # ]
 def plan_note_extraction(note: str, ranges: Sequence[dict]) -> tuple[list[dict], str, dict]:
     """Return capture rows, replacement note, and source counts; zero I/O.

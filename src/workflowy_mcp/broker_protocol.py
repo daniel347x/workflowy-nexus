@@ -1,7 +1,7 @@
 # @beacon[
 #   id=broker@protocol-constants,
 #   role=shared broker protocol constants (host/port/version/token) - single source of truth,
-#   slice_labels=ra-websocket,nexus--broker,nexus--config,
+#   slice_labels=nexus--broker,nexus--config,
 #   kind=span,
 #   show_span=true,
 #   comment=One place for the broker's network defaults, protocol identity, and shared-secret env var so broker.py and server.py never duplicate them.,
@@ -44,7 +44,7 @@ BROKER_DIAL_HOST: str = (
 # @beacon[
 #   id=broker@url,
 #   role=⚡ broker_url(): ws:// URL clients dial,
-#   slice_labels=ra-websocket,nexus--broker,
+#   slice_labels=nexus--broker,
 #   kind=ast,
 # ]
 def broker_url() -> str:
@@ -232,7 +232,7 @@ _DEFAULT_BROKER_LOG_MAX_BYTES: int = 5 * 1024 * 1024  # 5 MiB
 
 # @beacon[
 #   id=broker@gc-logs,
-#   slice_labels=ra-websocket,nexus--broker,ra-logging,
+#   slice_labels=nexus--broker,ra-logging,
 #   kind=ast,
 #   comment=Best-effort startup log GC (2026-07): bounds the two previously-unbounded per-user log sinks. Deletes aged-out per-PID workflowy-mcp-server-<pid>.log files (the real leak: a new file per MCP-server start) past WORKFLOWY_LOG_RETENTION_DAYS (default 7), and size-caps the singleton append-only glimpse-broker.log past WORKFLOWY_BROKER_LOG_MAX_BYTES (default 5 MiB) by truncation. Invoked once at BOTH broker startup (run_broker) and MCP-server startup (lifespan). Never raises, honors WORKFLOWY_FILE_LOGGING=0, each fs op individually guarded (a locked live-server file is skipped; a live file's fresh mtime keeps it out of the candidate set anyway). Complements the Cartographer F12 job-log GC, which was already handled.,
 # ]
@@ -315,7 +315,7 @@ def gc_logs() -> None:
 # @beacon[
 #   id=broker@get-configured-token,
 #   role=⚡ get_configured_token(): read-only shared-secret resolver for CLIENTS,
-#   slice_labels=ra-websocket,nexus--broker,
+#   slice_labels=nexus--broker,
 #   kind=ast,
 # ]
 def get_configured_token() -> str | None:
@@ -345,7 +345,7 @@ def get_configured_token() -> str | None:
 # @beacon[
 #   id=broker@token-file-path,
 #   role=⚡ token_file_path(): effective token-file path,
-#   slice_labels=ra-websocket,nexus--broker,
+#   slice_labels=nexus--broker,
 #   kind=ast,
 # ]
 def token_file_path() -> str:
@@ -356,7 +356,7 @@ def token_file_path() -> str:
 # @beacon[
 #   id=broker@get-or-create-token,
 #   role=⚡ get_or_create_token(): BROKER-side shared-secret resolve-or-generate,
-#   slice_labels=ra-websocket,nexus--broker,
+#   slice_labels=nexus--broker,
 #   kind=ast,
 # ]
 def get_or_create_token() -> tuple[str, str]:

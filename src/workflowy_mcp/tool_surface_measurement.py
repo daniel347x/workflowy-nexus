@@ -30,7 +30,7 @@ print(json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(","
 # @beacon[
 #   id=mcp-api@dump-tool-surface,
 #   role=dump_tool_surface,
-#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   slice_labels=nexus--mcp-api,
 #   kind=ast,
 #   comment=Fresh-process profile inventory helper shared by registration tests and canonical prompt-surface measurement; deliberately strips API credentials to lock import-safe bootstrap,
 # ]
@@ -119,7 +119,7 @@ def measure_tool_records(tools: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
 # @beacon[
 #   id=mcp-api@measure-tool-profiles,
 #   role=measure_profiles,
-#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   slice_labels=nexus--mcp-api,
 #   kind=ast,
 #   comment=Canonical S10 acceptance measurement for legacy versus consolidated tools-list wire payloads using one serializer and the active sys.executable,
 # ]

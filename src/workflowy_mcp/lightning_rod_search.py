@@ -83,12 +83,6 @@ def _node_target_text(node: dict[str, Any], match_scope: str = "name_and_note") 
     return "\n".join(parts)
 
 
-# @beacon[
-#   id=lrsearch@_smart_terms,
-#   slice_labels=f8-expand,
-#   kind=ast,
-#   comment=Parse a Lightning Rod 'smart' query into OR-groups of AND-terms. shlex tokenizes (quote-aware); the bareword 'OR' (case-insensitive) splits alternative groups; each remaining token becomes a term {text, negate, is_glob}. A leading '-'/'!' negates; a token with * or ? is a glob. Returns list-of-lists (outer OR, inner AND). Raises LightningRodQueryError on an empty/degenerate query. Pure.
-# ]
 def _smart_terms(query: str) -> list[list[dict[str, Any]]]:
     """Tokenize a ``smart`` query into OR-groups of AND-terms.
 
@@ -162,12 +156,6 @@ def _smart_group_matches(group: list[dict[str, Any]], text_lower: str) -> bool:
     return True
 
 
-# @beacon[
-#   id=lrsearch@build-search-predicate,
-#   slice_labels=f8-expand,
-#   kind=ast,
-#   comment=LIGHTNING ROD search predicate factory (the Stage-1 SELECTION predicate for render_search). query_mode='smart' -> shlex-tokenized boolean substring/glob matching (AND-by-default, bareword OR alternation, leading -/! negation, "quoted phrases", * / ? globs, case-insensitive); query_mode='regex' -> whole query compiled ONCE (IGNORECASE|DOTALL) and re.search. Both match against the SEARCH TARGET TEXT from _node_target_text, whose scope is set by match_scope ('name_and_note' default = name+'\n'+note; 'name' = title only, note body never peeked). match_scope is the SELECTION-stage scope knob threaded from the lightning_rod tool -> honored for smart AND regex from ONE param. Returns a pure (node)->bool for build_selected_subtree_from_cache. Raises LightningRodQueryError on a malformed/empty query (bad regex, unbalanced quotes, no terms) so the orchestrator fails LOUD, never silently empty. The consumer is an AGENT constructing the query, so the grammar is deliberately small+explicit+deterministic and the examples in this docstring ARE the agent-facing interface.
-# ]
 def build_search_predicate(
     query: str,
     query_mode: str = "smart",

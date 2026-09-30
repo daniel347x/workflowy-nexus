@@ -1,7 +1,7 @@
 # @beacon[
 #   id=shim@module,
 #   role=stdio SHIM: a thin stdio MCP proxy that finds-or-boots the single HTTP daemon and forwards everything to it,
-#   slice_labels=nexus-loading-flow,nexus--daemon,nexus--architecture,
+#   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=span,
 #   show_span=true,
 #   comment=What stdio-only hosts (TypingMind connector, Claude Desktop) launch instead of the full server; their JSON blob changes by one word (workflowy-mcp -> workflowy-mcp-shim),

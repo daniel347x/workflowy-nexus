@@ -122,9 +122,9 @@ def _is_read_safe_verb(verb: str) -> bool:
 # @beacon[
 #   id=mcp-api@operation-spec,
 #   role=📦 OperationSpec,
-#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   slice_labels=nexus--mcp-api,
 #   kind=ast,
-#   comment=Frozen single-source contract for one public family operation: canonical identity, aliases, harmless-ignored params, real params JSON Schema, effects, async metadata, describe mini-skill metadata, declared domain error vocabulary, and async handler. Registration metadata is deep-frozen so executable behavior cannot drift through caller mutation.
+#   comment=Frozen single-source contract for one public family operation: canonical identity, aliases, harmless-ignored params, real params JSON Schema, effects, async metadata, describe mini-skill metadata, declared domain error vocabulary, and async handler. Registration metadata is deep-frozen so executable behavior cannot drift through caller mutation.,
 # ]
 @dataclass(frozen=True)
 class OperationSpec:
@@ -366,9 +366,9 @@ class _IntrinsicDescribeSpec:
 # @beacon[
 #   id=mcp-api@operation-registry,
 #   role=📦 OperationRegistry,
-#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   slice_labels=nexus--mcp-api,
 #   kind=ast,
-#   comment=Ordered per-family registry and sole authority for canonical routes, aliases, collision checks, family error-code union, compact index text, and full progressive-disclosure describe output. Owns the intrinsic describe operation so families cannot register a competing route.
+#   comment=Ordered per-family registry and sole authority for canonical routes, aliases, collision checks, family error-code union, compact index text, and full progressive-disclosure describe output. Owns the intrinsic describe operation so families cannot register a competing route.,
 # ]
 class OperationRegistry:
     """Ordered operation registry for one public MCP family."""
@@ -543,9 +543,9 @@ def _display_types(raw_type: Any) -> str:
 # @beacon[
 #   id=mcp-api@validate-params,
 #   role=ƒ validate_params(spec, params),
-#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   slice_labels=nexus--mcp-api,
 #   kind=ast,
-#   comment=Hand-rolled JSON-Schema-subset envelope validator shared by every family dispatcher. Enforces required/forbidden/type/enum/items-type rules, rejects Python bool as integer/number, and gathers every envelope problem into one deterministic OperationValidationError.
+#   comment=Hand-rolled JSON-Schema-subset envelope validator shared by every family dispatcher. Enforces required/forbidden/type/enum/items-type rules, rejects Python bool as integer/number, and gathers every envelope problem into one deterministic OperationValidationError.,
 # ]
 def validate_params(
     spec: OperationSpec | _IntrinsicDescribeSpec, params: dict[str, Any]
@@ -629,9 +629,9 @@ def validate_params(
 # @beacon[
 #   id=mcp-api@make-error,
 #   role=ƒ make_error(...),
-#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   slice_labels=nexus--mcp-api,
 #   kind=ast,
-#   comment=The standardized public family error-envelope builder. Produces operation-aware describe hints, preserves structured error.extra, and fail-closes on undeclared domain codes so handlers cannot leak undocumented vocabularies.
+#   comment=The standardized public family error-envelope builder. Produces operation-aware describe hints, preserves structured error.extra, and fail-closes on undeclared domain codes so handlers cannot leak undocumented vocabularies.,
 # ]
 def make_error(
     *,
@@ -673,9 +673,9 @@ def make_error(
 # @beacon[
 #   id=mcp-api@make-job-record,
 #   role=ƒ make_job_record(operation, job_id, state, extra),
-#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   slice_labels=nexus--mcp-api,
 #   kind=ast,
-#   comment=Canonical asynchronous family-operation acknowledgement: one operation-qualified job envelope with optional operation-specific job metadata merged beneath job. Every family uses system.job.status and system.job.cancel for later control.
+#   comment=Canonical asynchronous family-operation acknowledgement: one operation-qualified job envelope with optional operation-specific job metadata merged beneath job. Every family uses system.job.status and system.job.cancel for later control.,
 # ]
 def make_job_record(
     *,
@@ -695,9 +695,9 @@ def make_job_record(
 # @beacon[
 #   id=mcp-api@make-mutation-ack,
 #   role=ƒ make_mutation_ack(operation, result, changed, warnings),
-#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   slice_labels=nexus--mcp-api,
 #   kind=ast,
-#   comment=Canonical mutation acknowledgement wrapper. Keeps the complete legacy payload or ledger verbatim under detail while giving every family a consistent success/operation/changed/warnings top level. Changed is explicit caller knowledge, never guessed from payload shape.
+#   comment=Canonical mutation acknowledgement wrapper. Keeps the complete legacy payload or ledger verbatim under detail while giving every family a consistent success/operation/changed/warnings top level. Changed is explicit caller knowledge, never guessed from payload shape.,
 # ]
 def make_mutation_ack(
     *,
@@ -904,9 +904,9 @@ def _apply_harmless_param_drop(
 # @beacon[
 #   id=mcp-api@dispatch-operation,
 #   role=⚡ dispatch_operation(registry, verb, params, error_logger, operation_boundary),
-#   slice_labels=nexus--mcp-api,nexus--architecture,ra-coherence,
+#   slice_labels=nexus--mcp-api,ra-coherence,
 #   kind=ast,
-#   comment=One public family-dispatch and immediate failure-documentation funnel. The unchanged _dispatch_operation_core owns validation, admission, cache boundaries, handlers and advisory/exception hooks. After it returns, explicit success=false outcomes for known verbs receive the existing describe_full document on a new top-level envelope; successes and unknown verbs pass through. No new cache, transport, mutation, job or validation-classification path.
+#   comment=One public family-dispatch and immediate failure-documentation funnel. The unchanged _dispatch_operation_core owns validation, admission, cache boundaries, handlers and advisory/exception hooks. After it returns, explicit success=false outcomes for known verbs receive the existing describe_full document on a new top-level envelope; successes and unknown verbs pass through. No new cache, transport, mutation, job or validation-classification path.,
 # ]
 async def dispatch_operation(
     registry: OperationRegistry,

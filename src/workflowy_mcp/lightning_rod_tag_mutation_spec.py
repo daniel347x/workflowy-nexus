@@ -84,9 +84,9 @@ def _coerce_tag_list(value: Any) -> list[str]:
 
 # @beacon[
 #   id=lightning-rod@tag-mutation-operation,
-#   slice_labels=nexus--architecture,
+#   slice_labels=nexus--tags,
 #   kind=ast,
-#   comment=ONE normalized Q4 Workflowy-tag mutation operation (frozen). handle is the raw input item (a Workflowy UUID / UUID prefix / [ap:CORE] anchor-point handle -- resolution happens LATER, in the orchestrator via the Layer-3 universal resolver, never here). operation is 'add' | 'remove' | 'rename'. tags / old_tag / new_tag are '#'-less tokens (tags empty for rename; old/new None for add/remove).
+#   comment=ONE normalized Q4 Workflowy-tag mutation operation (frozen). handle is the raw input item (a Workflowy UUID / UUID prefix / [ap:CORE] anchor-point handle -- resolution happens LATER, in the orchestrator via the Layer-3 universal resolver, never here). operation is 'add' | 'remove' | 'rename'. tags / old_tag / new_tag are '#'-less tokens (tags empty for rename; old/new None for add/remove).,
 # ]
 @dataclass(frozen=True)
 class TagMutationOperation:
@@ -112,9 +112,9 @@ class TagMutationOperation:
 
 # @beacon[
 #   id=lightning-rod@_normalize_operations,
-#   slice_labels=nexus--architecture,nexus--tags,
+#   slice_labels=nexus--tags,
 #   kind=ast,
-#   comment=THE ONE Q4 operations-grammar normalizer core (STAGE-0 DOCTRINE: interpretation unified, transport per-origin). Consumed by BOTH ingress fronts -- WorkflowyTagMutationSpec.normalize_from_tool_args (MCP tool args) and .from_wire (the section-9 client wire frame) -- so the two transports can never drift. Grammar: operations is a non-empty list of {handle, operation:'add'|'remove', tags:[...]} or {handle, operation:'rename', old_tag, new_tag} objects; unknown fields rejected per-operation-kind; duplicate handles rejected; '#'-prefix optional (canonicalized '#'-less); internal-whitespace tags rejected. Returns (tuple-of-TagMutationOperation, None) or (None, error-string) -- errors are returned, never raised, so boundaries produce structured failures. Pure; no I/O.
+#   comment=THE ONE Q4 operations-grammar normalizer core (STAGE-0 DOCTRINE: interpretation unified, transport per-origin). Consumed by BOTH ingress fronts -- WorkflowyTagMutationSpec.normalize_from_tool_args (MCP tool args) and .from_wire (the section-9 client wire frame) -- so the two transports can never drift. Grammar: operations is a non-empty list of {handle, operation:'add'|'remove', tags:[...]} or {handle, operation:'rename', old_tag, new_tag} objects; unknown fields rejected per-operation-kind; duplicate handles rejected; '#'-prefix optional (canonicalized '#'-less); internal-whitespace tags rejected. Returns (tuple-of-TagMutationOperation, None) or (None, error-string) -- errors are returned, never raised, so boundaries produce structured failures. Pure; no I/O.,
 # ]
 def _normalize_operations(raw_ops: Any) -> "tuple[tuple | None, str | None]":
     """Normalize the Q4 granular ``operations`` list (the ONLY input form).
@@ -204,9 +204,9 @@ def _normalize_operations(raw_ops: Any) -> "tuple[tuple | None, str | None]":
 
 # @beacon[
 #   id=lightning-rod@tag-mutation-spec,
-#   slice_labels=nexus--architecture,nexus--tags,
+#   slice_labels=nexus--tags,
 #   kind=ast,
-#   comment=ONE normalized, immutable Q4 Workflowy-tag mutation request (frozen). Produced ONLY by normalize_from_tool_args (MCP ingress) or from_wire (the section-9 versioned client frame) -- both delegating to the ONE _normalize_operations core (invariant 2). The tool-boundary front ALSO rejects the beacon-only / render-only / scoping args at the grammar level: comment (beacon-only concept), symbols (Q3's quadrant), top-level tags (the beacon shorthand), root_uuid/root_uuids (handles are self-scoping -- Q3 needs roots only to scope SYMBOL resolution), favor='symbol' (no symbols here). Handles are NOT shape-validated here (a UUID / prefix / [ap:CORE] / bare-core all pass through) -- resolution + the bare-core rejection happen in the orchestrator via the Layer-3 universal resolver, exactly like the beacon spec defers handle resolution.
+#   comment=ONE normalized, immutable Q4 Workflowy-tag mutation request (frozen). Produced ONLY by normalize_from_tool_args (MCP ingress) or from_wire (the section-9 versioned client frame) -- both delegating to the ONE _normalize_operations core (invariant 2). The tool-boundary front ALSO rejects the beacon-only / render-only / scoping args at the grammar level: comment (beacon-only concept), symbols (Q3's quadrant), top-level tags (the beacon shorthand), root_uuid/root_uuids (handles are self-scoping -- Q3 needs roots only to scope SYMBOL resolution), favor='symbol' (no symbols here). Handles are NOT shape-validated here (a UUID / prefix / [ap:CORE] / bare-core all pass through) -- resolution + the bare-core rejection happen in the orchestrator via the Layer-3 universal resolver, exactly like the beacon spec defers handle resolution.,
 # ]
 @dataclass(frozen=True)
 class WorkflowyTagMutationSpec:

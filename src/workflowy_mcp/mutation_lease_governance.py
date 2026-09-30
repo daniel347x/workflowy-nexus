@@ -1164,7 +1164,7 @@ def _recovery_plan_for(lease: MutationLeaseSet, artifact_path: Path) -> dict[str
 
 # @beacon[
 #   id=carto-governance@mutation-lease-scan,
-#   slice_labels=carto-governance,ra-carto-jobs,ra-workflowy-cache,core-v1-keep,mci-lease-recovery,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-workflowy-cache,mci-lease-recovery,
 #   kind=ast,
 #   comment=S05 phase-aware dead-owner mutation-lease scan (H1: ONE production caller — the shared locked governance sweep): malformed artifacts preserve fail-closed, live/unknown owners stay live, dead-at-acquired and durably-journaled reap clean via exact transaction journal proof (lock-free complete-old-or-new S01/S04 authority reads, never the coherence mutex under admission.mutex), and uncertain sent/verified/unproven-journaled dead owners persist barrier_required=true durably under the mutex and return post-lock recovery plans — never silent clean ownership loss.,
 # ]
@@ -1287,7 +1287,7 @@ class MutationBarrierTokens:
 
 # @beacon[
 #   id=carto-governance@mutation-barrier-inspector,
-#   slice_labels=carto-governance,ra-carto-jobs,ra-coherence,core-v1-keep,mci-lease-recovery,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-coherence,mci-lease-recovery,
 #   kind=ast,
 #   comment=S05 ONE narrow read-only barrier_required hard-stop-equivalence inspector (H1): lock-free complete-old-or-new lease-directory read returning exact flagged lease IDs plus blocking artifacts (flagged, or unclassifiable such that the flag cannot be safely established — §9.4 clause 3); called by S04's sole hard_stop_state predicate and enumerated diagnostics only — no recovery, no overlap classification, no admission authorization.,
 # ]
@@ -1553,7 +1553,7 @@ def sent_verified_transaction_references(
 
 # @beacon[
 #   id=carto-governance@mutation-recovery-advance,
-#   slice_labels=carto-governance,ra-carto-jobs,ra-coherence,core-v1-keep,mci-lease-recovery,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-coherence,mci-lease-recovery,
 #   kind=ast,
 #   comment=S05 no-nested-lock dead-owner recovery advance (§9.3 stage 2+): after admission.mutex release, publish S04's hard barrier (lease_owner_died_after_send; lease transaction id makes trigger retries idempotently dedupe), then reacquire admission.mutex and exact-token-clean the covered artifact; barrier-publication failure retains the artifact (globally hard-stopping through barrier_required) and registers ONE exact-token cleanup/barrier supervisor (§9.5) — the only durable evidence of a possibly-committed unjournaled mutation is never discarded. Remediation Chain 3 (Items A+C): advancement is now generation/token aware — an exact-token pre-check under admission.mutex terminates an already-absent plan as healed (already_healed) and preserves a replacement artifact (token_mismatch_preserved) without any barrier, the barrier publication runs through the ASYNC adapter (event-loop-safe; timeout/cancellation retains flag + obligation), and its exact lease-token coverage guard (evaluated under the same coherence-mutex hold as the raise) skips the raise when an authoritative full refresh's claim cut covers the token — completed coverage exact-token-deletes a retained artifact (cleaned_covered), in-flight coverage keeps the obligation pending (covered_pending_refresh) — closing the stale-retry/publish-after-refresh race with durable serialized evidence, never a mere unlocked pre-check. Remediation Chain 3 Round 2 (F1+F2): completed-refresh coverage ALSO rides the retained artifact itself (covered_by_epoch_id/covered_at, written by the full-refresh clearing when its exact-token deletion failed), so coverage proof survives refresh_publication.json turnover — an artifact carrying it skips the barrier publication entirely and is exact-token-cleaned (cleaned_covered); and the whole per-plan advance is wrapped in an explicit asyncio.CancelledError handoff that registers/retains the exact mutation_lease_recovery obligation (flagged lease left blocking) before re-raising.,
 # ]
@@ -1802,7 +1802,7 @@ async def advance_mutation_recovery_plans_async(
 
 # @beacon[
 #   id=carto-governance@mutation-recovery-entry,
-#   slice_labels=carto-governance,ra-carto-jobs,ra-coherence,core-v1-keep,mci-lease-recovery,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-coherence,mci-lease-recovery,
 #   kind=ast,
 #   comment=S05 §4 stable dead-owner recovery entry point: with plans=None it discovers pending recovery plans through the ONE shared sweep — acquiring admission.mutex through the ASYNC facade only (the gov02 fence; never the synchronous sweep wrapper from async production code, which could park the event loop for the admission-mutex ceiling), running sweep_region_governance_locked under it, and releasing BEFORE the post-lock barrier publication/exact-token cleanup advance (§9.3 staged, no nested locks); with an explicit plan set it advances exactly those; barrier publication is idempotent per transaction id so overlapping triggers never duplicate ownership deletion.,
 # ]
@@ -2192,7 +2192,7 @@ def _verify_owner_token(
 
 # @beacon[
 #   id=carto-governance@mutation-lease-phases,
-#   slice_labels=carto-governance,ra-carto-jobs,ra-coherence,core-v1-keep,mci-lease-lifecycle,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-coherence,mci-lease-lifecycle,
 #   kind=ast,
 #   comment=S05 durable write-ahead lease lifecycle authority: monotonic acquired->sent->verified->journaled with same-phase exact-retry idempotence and skip/regression failure; sent must be durably fsynced BEFORE any network mutation (a failed phase write means DO NOT SEND); verified requires a verification kind; journaled requires exact durable journal proof (manifest head/base watermark + the immutable record naming the same transaction) before the phase is written; every update runs as a brief token-verified admission.mutex fsync+replace with no network/coherence replay.,
 # ]
@@ -2442,7 +2442,7 @@ def _release_mutation_lease_locked_outcome(
 
 # @beacon[
 #   id=carto-governance@mutation-lease-release,
-#   slice_labels=carto-governance,ra-carto-jobs,ra-coherence,core-v1-keep,mci-lease-lifecycle,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-coherence,mci-lease-lifecycle,
 #   kind=ast,
 #   comment=S05 live-owner mutation-lease release authority: four closed dispositions (journaled / nothing_sent / conclusively_not_committed / hard_barrier_established) with phase/evidence preconditions enforced under admission.mutex — a plain sent/verified release is forbidden; exact-token bounded retry mirrors the audited Q3 release with one persistent process-local cleanup supervisor per obligation; token mismatch preserves the replacement and reports non-release without deleting it. Remediation Chain 3 (Item B): hard_barrier_established barrier-generation evidence is now generation-MONOTONIC — the counter is preserved across clears and the S02 epoch publisher is the only clearing authority, so hard_generation >= G is valid evidence whether G remains active (uncertainty represented) OR was conclusively cleared by a covering full refresh (uncertainty healed); a queued release obligation therefore survives an authoritative covering refresh instead of failing before the artifact is ever inspected, while a generation that was never reached (or an unrelated non-covering event) can never authorize deletion. Remediation Chain 4 (Item B — whole-body supervision): the exact cleanup-obligation handoff is established BEFORE the awaited hard_stop_state/barrier-generation evidence precheck, so cancellation, CoherenceLockError, or an equivalent infrastructure failure anywhere in the asynchronous body leaves either a released artifact or a retained artifact with exactly ONE supervised release obligation; caller-contract errors (unknown disposition, unmet phase/evidence preconditions) still fail loudly and are never queued.,
 # ]
@@ -2748,7 +2748,7 @@ async def _release_candidate_lease_after_failure(
 
 # @beacon[
 #   id=carto-governance@mutation-lease-orchestrator,
-#   slice_labels=carto-governance,ra-carto-jobs,ra-coherence,nexus--architecture,core-v1-keep,mci-lease-lifecycle,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-coherence,mci-lease-lifecycle,
 #   kind=ast,
 #   comment=S05 ADOPT->LEASE->REVALIDATE orchestrator (A1/A1b/A1c — the SOLE production mutation-lease acquisition path; raw acquisition is fenced to substrate internals): adopt manifest head T1, derive typed regions from the immutable view, acquire via the bounded-wait adapter, then re-read the manifest head; on an advanced head rebase through the narrow admission-phase seam, re-derive regions, and rerun the COMPLETE overlap rescan against every live owner (excluding only the candidate lease id) with chains rehydrated from the rebased view; unchanged candidate regions with no newly discovered conflict retain the lease (unrelated journal activity never forces a retry); changed regions or a discovered conflict release with nothing_sent and reacquire exactly once — never spin; the hard-stop gate rechecks before the finalized handle/snapshot returns; the finalized task snapshot then stays frozen one-generation end-to-end (§12.4). S05 Remediation Chain 4 (Item A — ownership-total): from the moment the candidate handle exists, EVERY BaseException path before the result returns (manifest-head read, rebase cancellation/error, rebased region derivation, rescan, final hard-stop recheck) exact-token releases the candidate with nothing_sent via the per-attempt wrapper — or, when the release cannot complete, preserves the artifact under the ONE supervised mutation-lease-release obligation; ownership successfully returned to the caller is never released.,
 # ]
@@ -3037,7 +3037,7 @@ def _hint_covers_parent(coverage_hint: Any, account_scope_id: str | None, parent
 
 # @beacon[
 #   id=carto-governance@create-coverage-warning,
-#   slice_labels=carto-governance,ra-carto-jobs,ra-workflowy-cache,core-v1-keep,mci-lease-seams,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-workflowy-cache,mci-lease-seams,
 #   kind=ast,
 #   comment=S05 §14 transition-mode create-funnel coverage warning (diagnostic only, never authorization): invoked by WorkFlowyClientCore.create_node itself on every production entry before the send path; a passed lease/claim hint suppresses the structured warning ONLY on basic account/region ownership identity; no hint (or a mismatched hint) logs once per callsite per process; the helper NEVER scans the governance directory for a convenient overlapping owner — S07 replaces the hint with transaction-bound MutationContext and S11 flips to hard enforcement.,
 # ]
