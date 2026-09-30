@@ -31,6 +31,10 @@ Contents (all pure; no I/O):
   * ``CommentResolution`` + ``resolve_beacon_comment`` -- the ONE comment
     resolver (SPEC v5 §5 step 7 ordered contract; all comparisons in
     parser-normalized form).
+  * ``BEACON_FIELD_KEYS`` + ``parse_beacon_field_lines`` -- THE ONE beacon
+    field parser (key/value logic) shared by every per-language block parser
+    in nexus_map_codebase and beacon_obtain_code_snippet; supports multi-line
+    (wrapped) field values.
 """
 
 from __future__ import annotations
@@ -232,6 +236,90 @@ def _parser_normalize_comment_value(value: Optional[str]) -> str:
     while text and text[-1] in ",]":
         text = text[:-1].rstrip()
     return text
+
+
+# ---------------------------------------------------------------------------
+# THE ONE beacon field parser (key/value logic shared by every block parser)
+# ---------------------------------------------------------------------------
+
+# Every field name any beacon block parser reads. A line starts a NEW field
+# only when it begins with one of these names followed by '=' (optional
+# spaces before the '='); every other line CONTINUES the previous field.
+BEACON_FIELD_KEYS = frozenset({
+    "id",
+    "role",
+    "slice_labels",
+    "kind",
+    "start_snippet",
+    "end_snippet",
+    "comment",
+    "comments",
+    "show_span",
+})
+
+_BEACON_FIELD_START_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=")
+
+
+# @beacon[
+#   id=auto-beacon@parse_beacon_field_lines-mlbf,
+#   role=parse_beacon_field_lines,
+#   slice_labels=beacon-writeback,carto-fwd-source,
+#   kind=ast,
+#   comment=THE ONE beacon field parser shared by every per-language block parser (nexus_map_codebase + beacon_obtain_code_snippet): a line starts a field only if it begins with a KNOWN key and '='; any other line continues the previous field (multi-line values, joined with one space); the trailing ',' / ']' run is stripped from the value's last line only, then surrounding quotes. Single-line blocks parse exactly as the legacy per-site loops did.,
+# ]
+def parse_beacon_field_lines(texts: Any) -> dict[str, str]:
+    """Parse a beacon block's inner lines into ``{key: value}``.
+
+    ``texts`` are the block's inner lines with the language's comment prefix
+    ALREADY stripped by the caller, and the caller's structural lines (the
+    ``@beacon[`` opener, ``<!--`` / ``-->`` wrappers, the closing ``]``)
+    already excluded. Each caller keeps its own prefix stripping and block
+    collection; only this key/value logic is shared.
+
+    Rules:
+      * a line whose text begins with a key in ``BEACON_FIELD_KEYS`` followed
+        by ``=`` starts a new field (value = the text after the first ``=``);
+      * any other non-empty line continues the current field (a wrapped
+        value); text before the first field is ignored;
+      * parts are joined with ONE space;
+      * the trailing run of ``,`` / ``]`` is stripped from the joined value
+        (i.e. from its LAST line only -- a wrapped inner line may end in a
+        comma), then one pair of surrounding quotes;
+      * a repeated key: the last occurrence wins.
+
+    For a block whose fields are all single-line this returns exactly what
+    the historical per-site loops returned.
+    """
+    fields: dict[str, str] = {}
+    cur_key: Optional[str] = None
+    parts: list[str] = []
+
+    def _flush() -> None:
+        if cur_key is None:
+            return
+        val = " ".join(p for p in parts if p).strip()
+        while val and val[-1] in ",]":
+            val = val[:-1].rstrip()
+        # Same quote rule as the historical loops (byte-identical results).
+        if (val.startswith('"') and val.endswith('"')) or (
+            val.startswith("'") and val.endswith("'")
+        ):
+            val = val[1:-1]
+        fields[cur_key] = val
+
+    for raw in texts or ():
+        text = (raw or "").strip()
+        if not text:
+            continue
+        m = _BEACON_FIELD_START_RE.match(text)
+        if m and m.group(1) in BEACON_FIELD_KEYS:
+            _flush()
+            cur_key = m.group(1)
+            parts = [text[m.end():].strip()]
+        elif cur_key is not None:
+            parts.append(text)
+    _flush()
+    return fields
 
 
 # ---------------------------------------------------------------------------

@@ -28,6 +28,7 @@ from beacon_mutation_contract import (  # noqa: F401
     NODE_DECORATION_SYMBOLS,
     strip_leading_decoration_symbols,
     resolve_beacon_comment,
+    parse_beacon_field_lines,
 )
 from markdown_it import MarkdownIt
 import mdformat
@@ -949,7 +950,7 @@ def parse_markdown_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                 i += 1
 
             # Parse block_lines into key/value pairs (skip first/last structural lines)
-            fields: dict[str, str] = {}
+            field_texts: list[str] = []
             inner_lines = block_lines[1:-1] if len(block_lines) >= 2 else []
             for raw in inner_lines:
                 text = raw.strip()
@@ -957,20 +958,10 @@ def parse_markdown_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                     continue
                 if text.startswith("<!--") or text.startswith("-->"):
                     continue
-                # Drop trailing ',' or '],' or ']'
-                while text and text[-1] in ",]":
-                    text = text[:-1].rstrip()
-                if not text or "=" not in text:
-                    continue
-                key, val = text.split("=", 1)
-                key = key.strip()
-                val = val.strip()
-                # Strip surrounding quotes if present
-                if (val.startswith("\"") and val.endswith("\"")) or (
-                    val.startswith("'") and val.endswith("'")
-                ):
-                    val = val[1:-1]
-                fields[key] = val
+                field_texts.append(text)
+            # THE ONE shared field parser (beacon_mutation_contract): a line
+            # starts a field only with a known key + '='; others continue it.
+            fields: dict[str, str] = parse_beacon_field_lines(field_texts)
 
             kind_raw = fields.get("kind")
             kind = (kind_raw or "span").strip().lower() or "span"
@@ -3971,28 +3962,16 @@ def parse_python_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                     i += 1
 
                 # Parse block_lines into key/value pairs (skip first/last structural lines)
-                fields: dict[str, str] = {}
+                field_texts: list[str] = []
                 inner_lines = block_lines[1:-1] if len(block_lines) >= 2 else []
                 for raw in inner_lines:
                     text = raw.strip()
                     if not text or text.startswith("@beacon"):
                         continue
-                    # Drop trailing ',' or '],' or ']'
-                    while text and text[-1] in ",]":
-                        text = text[:-1].rstrip()
-                    if not text:
-                        continue
-                    if "=" not in text:
-                        continue
-                    key, val = text.split("=", 1)
-                    key = key.strip()
-                    val = val.strip()
-                    # Strip surrounding quotes if present
-                    if (val.startswith("\"") and val.endswith("\"")) or (
-                        val.startswith("'") and val.endswith("'")
-                    ):
-                        val = val[1:-1]
-                    fields[key] = val
+                    field_texts.append(text)
+                # THE ONE shared field parser (beacon_mutation_contract): a line
+                # starts a field only with a known key + '='; others continue it.
+                fields: dict[str, str] = parse_beacon_field_lines(field_texts)
 
                 kind_raw = fields.get("kind")
                 kind = (kind_raw or "span").strip().lower() or "span"
@@ -4485,22 +4464,16 @@ def _normalize_duplicate_ast_beacons_python(file_path: str) -> dict[str, Any]:
                         i += 1
 
                     # Parse fields
-                    fields: dict[str, str] = {}
+                    field_texts: list[str] = []
                     inner = block_bodies[1:-1] if len(block_bodies) >= 2 else []
                     for row in inner:
                         text = (row or "").strip()
                         if not text or text.startswith("@beacon"):
                             continue
-                        while text and text[-1] in ",]":
-                            text = text[:-1].rstrip()
-                        if not text or "=" not in text:
-                            continue
-                        k, v = text.split("=", 1)
-                        k = k.strip()
-                        v = v.strip()
-                        if (v.startswith('"') and v.endswith('"')) or (v.startswith("'") and v.endswith("'")):
-                            v = v[1:-1]
-                        fields[k] = v
+                        field_texts.append(text)
+                    # THE ONE shared field parser (beacon_mutation_contract): a line
+                    # starts a field only with a known key + '='; others continue it.
+                    fields: dict[str, str] = parse_beacon_field_lines(field_texts)
 
                     kind = (fields.get("kind") or "span").strip().lower() or "span"
                     blocks.append(
@@ -4714,22 +4687,16 @@ def _normalize_duplicate_ast_beacons_js_ts(file_path: str) -> dict[str, Any]:
                 i += 1
 
             # Parse fields from inner lines (strip sugar)
-            fields: dict[str, str] = {}
+            field_texts: list[str] = []
             inner = block_lines[1:-1] if len(block_lines) >= 2 else []
             for raw2 in inner:
                 text = _strip_js_comment_sugar(raw2).strip()
                 if not text or text.startswith("@beacon"):
                     continue
-                while text and text[-1] in ",]":
-                    text = text[:-1].rstrip()
-                if not text or "=" not in text:
-                    continue
-                k, v = text.split("=", 1)
-                k = k.strip()
-                v = v.strip()
-                if (v.startswith('"') and v.endswith('"')) or (v.startswith("'") and v.endswith("'")):
-                    v = v[1:-1]
-                fields[k] = v
+                field_texts.append(text)
+            # THE ONE shared field parser (beacon_mutation_contract): a line
+            # starts a field only with a known key + '='; others continue it.
+            fields: dict[str, str] = parse_beacon_field_lines(field_texts)
 
             kind = (fields.get("kind") or "span").strip().lower() or "span"
             blocks.append(
@@ -8166,28 +8133,16 @@ def parse_sql_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                     i += 1
 
                 # Parse block_lines into key/value pairs (skip first/last structural lines)
-                fields: dict[str, str] = {}
+                field_texts: list[str] = []
                 inner_lines = block_lines[1:-1] if len(block_lines) >= 2 else []
                 for raw in inner_lines:
                     text = raw.strip()
                     if not text or text.startswith("@beacon"):
                         continue
-                    # Drop trailing ',' or '],' or ']'
-                    while text and text[-1] in ",]":
-                        text = text[:-1].rstrip()
-                    if not text:
-                        continue
-                    if "=" not in text:
-                        continue
-                    key, val = text.split("=", 1)
-                    key = key.strip()
-                    val = val.strip()
-                    # Strip surrounding quotes if present
-                    if (val.startswith("\"") and val.endswith("\"")) or (
-                        val.startswith("'") and val.endswith("'")
-                    ):
-                        val = val[1:-1]
-                    fields[key] = val
+                    field_texts.append(text)
+                # THE ONE shared field parser (beacon_mutation_contract): a line
+                # starts a field only with a known key + '='; others continue it.
+                fields: dict[str, str] = parse_beacon_field_lines(field_texts)
 
                 kind = (fields.get("kind") or "span").strip().lower() or "span"
                 if kind not in {"ast", "span"}:
@@ -8376,7 +8331,7 @@ def parse_js_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                 i += 1
 
             # Parse block_lines into key/value pairs (skip first/last structural lines)
-            fields: dict[str, str] = {}
+            field_texts: list[str] = []
             inner_lines = block_lines[1:-1] if len(block_lines) >= 2 else []
             for raw in inner_lines:
                 text = raw.strip()
@@ -8385,20 +8340,10 @@ def parse_js_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                 text = _strip_js_comment_sugar(text)
                 if not text or text.startswith("@beacon"):
                     continue
-                # Drop trailing ',' or '],' or ']'
-                while text and text[-1] in ",]":
-                    text = text[:-1].rstrip()
-                if not text or "=" not in text:
-                    continue
-                key, val = text.split("=", 1)
-                key = key.strip()
-                val = val.strip()
-                # Strip surrounding quotes if present
-                if (val.startswith("\"") and val.endswith("\"")) or (
-                    val.startswith("'") and val.endswith("'")
-                ):
-                    val = val[1:-1]
-                fields[key] = val
+                field_texts.append(text)
+            # THE ONE shared field parser (beacon_mutation_contract): a line
+            # starts a field only with a known key + '='; others continue it.
+            fields: dict[str, str] = parse_beacon_field_lines(field_texts)
 
             kind_raw = fields.get("kind")
             kind = (kind_raw or "span").strip().lower() or "span"
@@ -8551,24 +8496,16 @@ def parse_sh_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                         break
                     i += 1
 
-                fields: dict[str, str] = {}
+                field_texts: list[str] = []
                 inner_lines = block_lines[1:-1] if len(block_lines) >= 2 else []
                 for raw in inner_lines:
                     text = raw.strip()
                     if not text or text.startswith("@beacon"):
                         continue
-                    while text and text[-1] in ",]":
-                        text = text[:-1].rstrip()
-                    if not text or "=" not in text:
-                        continue
-                    key, val = text.split("=", 1)
-                    key = key.strip()
-                    val = val.strip()
-                    if (val.startswith("\"") and val.endswith("\"")) or (
-                        val.startswith("'") and val.endswith("'")
-                    ):
-                        val = val[1:-1]
-                    fields[key] = val
+                    field_texts.append(text)
+                # THE ONE shared field parser (beacon_mutation_contract): a line
+                # starts a field only with a known key + '='; others continue it.
+                fields: dict[str, str] = parse_beacon_field_lines(field_texts)
 
                 kind = (fields.get("kind") or "span").strip().lower() or "span"
                 if kind not in {"ast", "span"}:
@@ -8719,24 +8656,16 @@ def parse_yaml_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                         break
                     i += 1
 
-                fields: dict[str, str] = {}
+                field_texts: list[str] = []
                 inner_lines = block_lines[1:-1] if len(block_lines) >= 2 else []
                 for raw in inner_lines:
                     text = raw.strip()
                     if not text or text.startswith("@beacon"):
                         continue
-                    while text and text[-1] in ",]":
-                        text = text[:-1].rstrip()
-                    if not text or "=" not in text:
-                        continue
-                    key, val = text.split("=", 1)
-                    key = key.strip()
-                    val = val.strip()
-                    if (val.startswith("\"") and val.endswith("\"")) or (
-                        val.startswith("'") and val.endswith("'")
-                    ):
-                        val = val[1:-1]
-                    fields[key] = val
+                    field_texts.append(text)
+                # THE ONE shared field parser (beacon_mutation_contract): a line
+                # starts a field only with a known key + '='; others continue it.
+                fields: dict[str, str] = parse_beacon_field_lines(field_texts)
 
                 kind = (fields.get("kind") or "span").strip().lower() or "span"
                 if kind not in {"ast", "span"}:

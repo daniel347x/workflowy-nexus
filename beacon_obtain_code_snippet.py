@@ -44,6 +44,10 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
+# THE ONE shared beacon field parser (multi-line values; stdlib-only module,
+# so this import never touches the nexus_map_codebase load cycle).
+from beacon_mutation_contract import parse_beacon_field_lines  # noqa: E402
+
 try:
     # Local Cartographer implementation (no Workflowy calls)
     import nexus_map_codebase  # type: ignore[import]
@@ -660,24 +664,16 @@ def _python_find_closing_beacon_span(
             k += 1
 
         # Parse fields to get id
-        fields: Dict[str, str] = {}
+        field_texts: list[str] = []
         inner = block_lines[1:-1] if len(block_lines) >= 2 else []
         for raw_line in inner:
             text = raw_line.strip()
             if not text or text.startswith("@beacon-close"):
                 continue
-            while text and text[-1] in ",]":
-                text = text[:-1].rstrip()
-            if not text or "=" not in text:
-                continue
-            key, val = text.split("=", 1)
-            key = key.strip()
-            val = val.strip()
-            if (val.startswith("\"") and val.endswith("\"")) or (
-                val.startswith("'") and val.endswith("'")
-            ):
-                val = val[1:-1]
-            fields[key] = val
+            field_texts.append(text)
+        # THE ONE shared field parser (beacon_mutation_contract): a line
+        # starts a field only with a known key + '='; others continue it.
+        fields: Dict[str, str] = parse_beacon_field_lines(field_texts)
 
         close_id = (fields.get("id") or "").strip()
         if close_id == tid:
@@ -1195,24 +1191,15 @@ def _js_ts_find_closing_beacon_span(
             k += 1
 
         # Parse fields to get id
-        fields: Dict[str, str] = {}
+        field_texts: list[str] = []
         inner = block_lines[1:-1] if len(block_lines) >= 2 else []
         for raw_line in inner:
             text = raw_line.strip()
             text = text.lstrip("/").lstrip("*").lstrip()
-            # Drop trailing ',' or '],' or ']'
-            while text and text[-1] in ",]":
-                text = text[:-1].rstrip()
-            if not text or "=" not in text:
-                continue
-            key, val = text.split("=", 1)
-            key = key.strip()
-            val = val.strip()
-            if (val.startswith("\"") and val.endswith("\"")) or (
-                val.startswith("'") and val.endswith("'")
-            ):
-                val = val[1:-1]
-            fields[key] = val
+            field_texts.append(text)
+        # THE ONE shared field parser (beacon_mutation_contract): a line
+        # starts a field only with a known key + '='; others continue it.
+        fields: Dict[str, str] = parse_beacon_field_lines(field_texts)
 
         close_id = (fields.get("id") or "").strip()
         if close_id != tid:
@@ -1511,7 +1498,7 @@ def _markdown_find_closing_beacon_span(
             k += 1
 
         # Parse fields to get id
-        fields: Dict[str, str] = {}
+        field_texts: list[str] = []
         inner = block_lines[1:-1] if len(block_lines) >= 2 else []
         for raw_line in inner:
             text = raw_line.strip()
@@ -1522,18 +1509,10 @@ def _markdown_find_closing_beacon_span(
                 continue
             if text.startswith("<!--") or text.startswith("-->"):
                 continue
-            while text and text[-1] in ",]":
-                text = text[:-1].rstrip()
-            if not text or "=" not in text:
-                continue
-            key, val = text.split("=", 1)
-            key = key.strip()
-            val = val.strip()
-            if (val.startswith("\"") and val.endswith("\"")) or (
-                val.startswith("'") and val.endswith("'")
-            ):
-                val = val[1:-1]
-            fields[key] = val
+            field_texts.append(text)
+        # THE ONE shared field parser (beacon_mutation_contract): a line
+        # starts a field only with a known key + '='; others continue it.
+        fields: Dict[str, str] = parse_beacon_field_lines(field_texts)
 
         close_id = (fields.get("id") or "").strip()
         if close_id == tid:
@@ -1987,7 +1966,7 @@ def _sql_find_closing_beacon_span(
             k += 1
 
         # Parse fields to get id
-        fields: Dict[str, str] = {}
+        field_texts: list[str] = []
         inner = block_lines[1:-1] if len(block_lines) >= 2 else []
         for raw_line in inner:
             text = raw_line.strip()
@@ -1998,18 +1977,10 @@ def _sql_find_closing_beacon_span(
                 continue
             if text.startswith("<!--") or text.startswith("-->"):
                 continue
-            while text and text[-1] in ",]":
-                text = text[:-1].rstrip()
-            if not text or "=" not in text:
-                continue
-            key, val = text.split("=", 1)
-            key = key.strip()
-            val = val.strip()
-            if (val.startswith("\"") and val.endswith("\"")) or (
-                val.startswith("'") and val.endswith("'")
-            ):
-                val = val[1:-1]
-            fields[key] = val
+            field_texts.append(text)
+        # THE ONE shared field parser (beacon_mutation_contract): a line
+        # starts a field only with a known key + '='; others continue it.
+        fields: Dict[str, str] = parse_beacon_field_lines(field_texts)
 
         close_id = (fields.get("id") or "").strip()
         if close_id == tid:
@@ -2318,24 +2289,16 @@ def _sh_find_closing_beacon_span(
                 break
             k += 1
 
-        fields: Dict[str, str] = {}
+        field_texts: list[str] = []
         inner = block_lines[1:-1] if len(block_lines) >= 2 else []
         for raw_line in inner:
             text = raw_line.strip()
             if not text or text.startswith("@beacon-close"):
                 continue
-            while text and text[-1] in ",]":
-                text = text[:-1].rstrip()
-            if not text or "=" not in text:
-                continue
-            key, val = text.split("=", 1)
-            key = key.strip()
-            val = val.strip()
-            if (val.startswith('"') and val.endswith('"')) or (
-                val.startswith("'") and val.endswith("'")
-            ):
-                val = val[1:-1]
-            fields[key] = val
+            field_texts.append(text)
+        # THE ONE shared field parser (beacon_mutation_contract): a line
+        # starts a field only with a known key + '='; others continue it.
+        fields: Dict[str, str] = parse_beacon_field_lines(field_texts)
 
         close_id = (fields.get("id") or "").strip()
         if close_id == tid:
