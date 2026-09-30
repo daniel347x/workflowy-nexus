@@ -1761,12 +1761,6 @@
   /**
    * Connect to Python MCP WebSocket server
    */
-  // @beacon[
-  //   id=auto-beacon@connectWebSocket-fh7i,
-   //   role=connectWebSocket,
-  //   slice_labels=ra-websocket,nexus--config,nexus-loading-flow,
-  //   kind=ast,
-  // ]
   // ─────────────────────────────────────────────────────────────────────────
   // Broker endpoint identity (per-tab). The broker addresses logical Workflowy
   // tabs by endpoint_id; each tab owns a stable-per-tab id in sessionStorage
@@ -1776,6 +1770,12 @@
   // that may share a CLONED sessionStorage after a tab-duplicate, so the broker
   // can detect and signal that collision.
   // ─────────────────────────────────────────────────────────────────────────
+  // @beacon[
+  //   id=auto-beacon@connectWebSocket-fh7i,
+   //   role=connectWebSocket,
+  //   slice_labels=ra-websocket,nexus--config,nexus-loading-flow,
+  //   kind=ast,
+  // ]
   const ENDPOINT_ID_KEY = 'glimpse_endpoint_id';
   const ENDPOINT_ALIAS_KEY = 'glimpse_endpoint_alias';
 
@@ -1826,17 +1826,17 @@
   // knob, never a group property. The two are DECOUPLED: `since` selects the
   // final SET, `sort` orders WITHIN it -- e.g. 'last 10 in document order'
   // then shown created-ascending.
+  // The single in-memory home for the dock's render VIEW parameters. Replaces
+  // the former sessionStorage glimpse_modal_state store (see the beacon above):
+  // deliberately dies on page reload. Starts empty; the accessors below supply
+  // the hardcoded defaults (natural sort / no since / headings off) for any
+  // field not yet set this page-load.
   // @beacon[
   //   id=md-dock@per-tab-modal-state,
   //   slice_labels=nexus--md-preview,nexus--glimpse-extension,
   //   kind=ast,
   //   comment=THE modal render-parameter store: a single IN-MEMORY object (dockedModalRenderState) holding the dock's render-defining VIEW parameters sort_by / sort_dir / since / headings_only. getTabModalState() returns it ({} when unset); setTabModalState(patch) merge-patches it (null/undefined value DELETES a key -> 'inherit the hardcoded default'). Aug-2026 DE-STORAGE: formerly sessionStorage-backed (key glimpse_modal_state) so the knobs survived a full page reload; Dan's explicit decision made that reload-persistence unwanted (a refresh SHOULD reset the dock -- you re-Apply the slice and retype any since/item-count override; slice groups now carry their own stored default SORT (SGSORT, 2026), so Apply seeds the sort knob for free via the server render_scope echo -- the `since` feature is fully implemented but has no per-group stored default, so an item-count/window override is retyped per render), so the backing is now a plain module var that dies with the page. Function names/signatures UNCHANGED so every getMdPreview*/setTabModalState call site is unaffected; still per-page-context (per-tab), still the SOLE authority the accessors read; ribbon widgets write on user edit, adoptRenderScope writes on a successful server render echo. NOT chrome.storage.sync and NO LONGER sessionStorage.
   // ]
-  // The single in-memory home for the dock's render VIEW parameters. Replaces
-  // the former sessionStorage glimpse_modal_state store (see the beacon above):
-  // deliberately dies on page reload. Starts empty; the accessors below supply
-  // the hardcoded defaults (natural sort / no since / headings off) for any
-  // field not yet set this page-load.
   let dockedModalRenderState = {};
 
   // Read the whole modal render-parameter object ({} when nothing set yet).
@@ -1863,14 +1863,14 @@
     }
   }
 
+  // @carto-group id=client-group-4 label="Client group four"
+
   // @beacon[
   //   id=auto-beacon@__lambdao_1.genId-vo2v,
   //   role=__lambdao_1.genId,
   //   slice_labels=nexus--glimpse-extension,ra-websocket,nexus--broker,
   //   kind=ast,
   // ]
-  // @carto-group id=client-group-4 label="Client group four"
-
   function genId(prefix) {
     const rnd = (self.crypto && self.crypto.randomUUID)
       ? self.crypto.randomUUID()
@@ -3904,6 +3904,8 @@
     return dispatchF12BulkApplyAction(fileState);
   }
 
+  // @carto-group id=client-group-5 label="Client group five"
+
   // @beacon[
   //   id=glimpse-path@getF12ActionOptions,
   //   role=function getF12ActionOptions(state),
@@ -3911,8 +3913,6 @@
   //   kind=ast,
   //   comment=Select available F12 actions from extension-side file/folder/node classification derived from Cartographer headers,
   // ]
-  // @carto-group id=client-group-5 label="Client group five"
-
   function getF12ActionOptions(state) {
     if (!state) return [];
 
@@ -4248,6 +4248,12 @@
     return true;
   }
 
+  // F12+4 eligibility helper: does this node have ANY children (visible OR
+  // hidden/collapsed)? Mirrors the canonical hidden-children detection in
+  // extractChildren(): a node has children iff it has a visible rendered child
+  // row, OR it is collapsed, OR it shows an expand toggle. F12+4 (materialize
+  // note -> .md) requires a CHILDLESS node so the auto-F12+1 reconcile is a
+  // pure create. The server re-checks this authoritatively against the cache.
   // @beacon[
   //   id=glimpse-path@showF12ActionPopup,
   //   role=function nodeHasAnyChildren(projectEl),
@@ -4255,12 +4261,6 @@
   //   kind=ast,
   //   comment=Top-level F12 popup entrypoint that classifies the current node using Path:/Root: semantics before presenting actions | F12+4 eligibility check: does a Workflowy node have ANY children (visible OR hidden/collapsed)? Mirrors the canonical hidden-children detection in extractChildren() (visible child row, OR .collapsed class, OR an expand-toggle icon). F12+4 (materialize note -> .md) requires a CHILDLESS node so the auto-F12+1 reconcile is a pure create; the server re-checks authoritatively against the cache as belt-and-suspenders.,
   // ]
-  // F12+4 eligibility helper: does this node have ANY children (visible OR
-  // hidden/collapsed)? Mirrors the canonical hidden-children detection in
-  // extractChildren(): a node has children iff it has a visible rendered child
-  // row, OR it is collapsed, OR it shows an expand toggle. F12+4 (materialize
-  // note -> .md) requires a CHILDLESS node so the auto-F12+1 reconcile is a
-  // pure create. The server re-checks this authoritatively against the cache.
   function nodeHasAnyChildren(projectEl) {
     if (!projectEl) return false;
     const childrenContainer = projectEl.querySelector(':scope > .children');
@@ -5728,15 +5728,15 @@
   }
 
   // UUID Navigator widget
+  // How far (px) to nudge the minimized widget in from the right edge so it
+  // clears Workflowy's permanent bottom-right hover button. (Next week: expose
+  // as a configurable extension setting.)
   // @beacon[
   //   id=auto-beacon@initializeUuidNavigator-i8gn,
   //   role=initializeUuidNavigator,
   //   slice_labels=ra-websocket,
   //   kind=ast,
   // ]
-  // How far (px) to nudge the minimized widget in from the right edge so it
-  // clears Workflowy's permanent bottom-right hover button. (Next week: expose
-  // as a configurable extension setting.)
   const UUIDNAV_MINIMIZED_RIGHT_OFFSET_PX = 100;
 
   // Apply the current expanded/collapsed state to the WHOLE widget. When
@@ -7473,14 +7473,14 @@
     // ]
   }
 
+  // @carto-group id=client-group-6 label="Client group six"
+
   // @beacon[
   //   id=auto-beacon@requestUuidPath-vj86,
   //   role=requestUuidPath,
   //   slice_labels=ra-websocket,
   //   kind=ast,
   // ]
-  // @carto-group id=client-group-6 label="Client group six"
-
   function requestUuidPath(targetUuid) {
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       if (uuidNavigatorOutputEl) {
@@ -8356,14 +8356,14 @@
 
   // Removed: timer-based scheduling (replaced with Ctrl-keyup check)
 
+  // @carto-group id=client-group-7 label="Client group seven"
+
   // @beacon[
   //   id=auto-beacon@initializeUuidHoverHelper-n238,
   //   role=function initializeUuidHoverHelper(),
   //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
   // ]
-  // @carto-group id=client-group-7 label="Client group seven"
-
   function initializeUuidHoverHelper() {
     // Track cursor position on every mousemove
     document.addEventListener('mousemove', (event) => {
@@ -13360,13 +13360,6 @@
   // rows of inputs; each input commits on change/blur by rewriting the whole
   // array via persistExpandGroups, then re-rendering. Small N (a handful of
   // groups), so full re-render on every edit is simplest and plenty fast.
-  // @beacon[
-  //   id=auto-beacon@renderExpandGroupsTable,
-  //   role=function renderExpandGroupsTable(),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
-  //   kind=ast,
-  //   comment=(Re)render the UUID-Explorer expand-group editor table (name | prefixes | root | apply | copy | delete) from current settings; re-run after every mutation and after settings adoption. The active-group radio column was removed July 2026 (F8 is search-box-driven; Apply/Copy carry explicit group_id) -- a transient row glow now signals which group was acted on,
-  // ]
   // Inject the one-time CSS keyframes for the slice-group row 'acted-on' glow.
   // A soft cyan gradient halo that fades out over ~10s (Dan, July 2026): it is
   // the replacement feedback for the removed active-group radio -- after an
@@ -14168,6 +14161,8 @@
   // descendants, no expander row of its own) shows just a dim italic label.
   // A duplicate (non-canonical) expander renders empty with a warning note.
   // `item` is a flattened display item from buildSliceGroupDisplayItems.
+  // @carto-group id=client-group-8 label="Client group eight"
+
   // @beacon[
   //   id=auto-beacon@__lambdao_1.appendSliceGroupExpanderHeader,
   //   role=function appendSliceGroupExpanderHeader(item),
@@ -14175,8 +14170,6 @@
   //   kind=ast,
   //   comment=Render one collapsible category/expander header row (gray editable full-path box for a stored expander, dim label for a synthetic category); toggles per-path collapse state and re-renders,
   // ]
-  // @carto-group id=client-group-8 label="Client group eight"
-
   function appendSliceGroupExpanderHeader(item) {
     const tr = document.createElement('tr');
     const td = document.createElement('td');
@@ -14624,6 +14617,13 @@
     document.addEventListener('keydown', _sliceHelpEscHandler, true);
   }
 
+  // @beacon[
+  //   id=auto-beacon@renderExpandGroupsTable,
+  //   role=function renderExpandGroupsTable(),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+  //   kind=ast,
+  //   comment=(Re)render the UUID-Explorer expand-group editor table (name | prefixes | root | apply | copy | delete) from current settings; re-run after every mutation and after settings adoption. The active-group radio column was removed July 2026 (F8 is search-box-driven; Apply/Copy carry explicit group_id) -- a transient row glow now signals which group was acted on,
+  // ]
   function renderExpandGroupsTable() {
     if (!expandGroupsTableBodyEl) return;
     const groups = currentExpandGroupsCopy();
@@ -15939,13 +15939,6 @@
   // options page takes effect on the very next render without a reload.
   // Raised from 200000 → 2000000 (June 2026) so very large files preview in
   // full out of the box; still overridable via the options page field.
-  // @beacon[
-  //   id=auto-beacon@__lambdao_1.MD_PREVIEW_MAX_CHARS_DEFAULT@1-w0jg,
-  //   role=__lambdao_1.MD_PREVIEW_MAX_CHARS_DEFAULT@1,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,nexus--config,
-  //   kind=ast,
-  //   comment=Dock timestamp-sort widget state accessors: read the modal render-parameter state (the in-memory dockedModalRenderState via getTabModalState; Aug-2026 de-storage -- no longer sessionStorage) -> sort_by (none|created|modified) + sort_dir (asc|desc), normalized, hardcoded defaults for a fresh tab. Per-tab + session-lived (NOT synced extension settings, since July-2026 de-globalization). Forwarded to the server composer on every modal render and shared with GLIMPSE markdown mode.,
-  // ]
   // ─────────────────────────────────────────────────────────────────────
   // TIMESTAMP SORT (Dan, 2026) — dock ribbon widget state.
   // The dock can reorder the rendered pseudo-document by node timestamp:
@@ -15970,6 +15963,13 @@
   // and every render request reflect per-tab state (they all read here).
   // @carto-group id=client-group-9 label="Client group nine"
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.MD_PREVIEW_MAX_CHARS_DEFAULT@1-w0jg,
+  //   role=__lambdao_1.MD_PREVIEW_MAX_CHARS_DEFAULT@1,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,nexus--config,
+  //   kind=ast,
+  //   comment=Dock timestamp-sort widget state accessors: read the modal render-parameter state (the in-memory dockedModalRenderState via getTabModalState; Aug-2026 de-storage -- no longer sessionStorage) -> sort_by (none|created|modified) + sort_dir (asc|desc), normalized, hardcoded defaults for a fresh tab. Per-tab + session-lived (NOT synced extension settings, since July-2026 de-globalization). Forwarded to the server composer on every modal render and shared with GLIMPSE markdown mode.,
+  // ]
   function getMdPreviewSortBy() {
     const v = getTabModalState().sort_by;
     return (v === 'created' || v === 'modified') ? v : 'none';
@@ -16332,12 +16332,6 @@
   // Re-show a visually-hidden panel, restoring its preserved state. If there is
   // no preserved root yet (never opened this session), fall back to opening
   // fresh from the currently-focused node.
-  // @beacon[
-  //   id=auto-beacon@__lambdao_1.showDockedMarkdownPanelPreserved-uh8f,
-  //   role=__lambdao_1.showDockedMarkdownPanelPreserved,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
-  //   kind=ast,
-  // ]
   // Render the dock's EMPTY-STATE: a visible panel with a clear prompt and no
   // root/selection. Used at page load before the user has actively selected a
   // node, so we never auto-root at the fallback 'Home' node (see
@@ -16367,6 +16361,12 @@
     setDockedRenderedSource('');
   }
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.showDockedMarkdownPanelPreserved-uh8f,
+  //   role=__lambdao_1.showDockedMarkdownPanelPreserved,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  // ]
   function showDockedMarkdownPanelPreserved() {
     persistMdPreviewSetting('md_preview_dock_hidden', false);
     setDockToggleLabel(true);
@@ -18352,14 +18352,14 @@
   // Visibility semantics: collapsed nodes have no rendered children and are
   // naturally absent. Off-bottom virtualized nodes are likewise absent
   // (covered by the warning bar).
+  // @carto-group id=client-group-10 label="Client group ten"
+
   // @beacon[
   //   id=auto-beacon@__lambdao_1.buildFlatVisibleNodeList-4rko,
   //   role=__lambdao_1.buildFlatVisibleNodeList,
   //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
   //   kind=ast,
   // ]
-  // @carto-group id=client-group-10 label="Client group ten"
-
   function buildFlatVisibleNodeList(projectEl) {
     const rows = [];
     function visit(el, depth) {
@@ -19621,12 +19621,6 @@
   // dockedListRows[dockedSelectedIndex] (the occurrence-exact row identity).
   // No compute, no nested round trip, no renderer; the Python composer remains
   // the sole renderer when the server re-projects this spec.
-  // @beacon[
-  //   id=glimpse-md-dock@current-render-spec-with-focus,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,ra-websocket,
-  //   kind=ast,
-  //   comment=ONE shared client helper that builds the full render_spec blob for the dock's current cache-sourced view, merging dockedSliceContext.render_spec (the server-adopted scope) with the currently-selected row as spec.focus. Used by BOTH the get_current_modal_render_spec WS leaf query (render_spec='modal') and the '⌖ focus' copy button (fallback paste blob), so the two surfaces cannot drift. Pure in-memory state read; no rendering, no WS round-trip; the server re-projects through the Python composer.
-  // ]
   // Universal FROZEN-DOM captured-tree accessor (render_spec="modal" DOM-frozen
   // mod #3). ONE conceptual source for 'the pinned tree the dock is currently
   // frozen over in DOM mode', regardless of the below/above-threshold split:
@@ -19639,6 +19633,12 @@
   // frozen-DOM or (defensively) no tree was captured. The captured tree is an
   // EPHEMERAL client input, NOT a durable server scope -- it deliberately
   // stays OUT of the RenderProjectionSpec system.
+  // @beacon[
+  //   id=glimpse-md-dock@current-render-spec-with-focus,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,ra-websocket,
+  //   kind=ast,
+  //   comment=ONE shared client helper that builds the full render_spec blob for the dock's current cache-sourced view, merging dockedSliceContext.render_spec (the server-adopted scope) with the currently-selected row as spec.focus. Used by BOTH the get_current_modal_render_spec WS leaf query (render_spec='modal') and the '⌖ focus' copy button (fallback paste blob), so the two surfaces cannot drift. Pure in-memory state read; no rendering, no WS round-trip; the server re-projects through the Python composer.
+  // ]
   function frozenDomCapturedTree() {
     if (!dockedFrozen || dockedRenderSource !== 'dom') return null;
     if (dockedFrozenSingleActive && dockedFrozenSingleTree) {
@@ -20448,13 +20448,6 @@
     });
   }
 
-  // @beacon[
-  //   id=slice-groups@build-lightning-frame,
-  //   role=function buildLightningFrame(lightning),
-  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,nexus--architecture,
-  //   kind=ast,
-  //   comment=SINGLE SOURCE OF TRUTH for the on-the-wire lightning selection block carried on render_slice_modal / render_slice_row / apply_slice_in_dock frames. Emits the opaque per-mode selection, including render_lens{lens,query,query_mode,match_scope}; LensSpec is copied verbatim and never interpreted client-side. Used by requestSliceModalRender + requestSliceRowRender so Refresh, row focus, readback, and push cannot drop mode-specific fields.
-  // ]
   // Build the canonical OPAQUE lightning selection block for a slice/row/push
   // frame. Copies ONLY the per-mode fields that are present, plus match_scope,
   // so ALL FOUR lightning modes (gather / render_tags / render_search /
@@ -20462,6 +20455,13 @@
   // render_symbols' symbols/root_uuids/favor are no longer dropped by a
   // hand-enumerated {mode,tags,query,query_mode} packing (the seam the (B)
   // refactor closed). Fields absent on the source object are simply omitted.
+  // @beacon[
+  //   id=slice-groups@build-lightning-frame,
+  //   role=function buildLightningFrame(lightning),
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,nexus--architecture,
+  //   kind=ast,
+  //   comment=SINGLE SOURCE OF TRUTH for the on-the-wire lightning selection block carried on render_slice_modal / render_slice_row / apply_slice_in_dock frames. Emits the opaque per-mode selection, including render_lens{lens,query,query_mode,match_scope}; LensSpec is copied verbatim and never interpreted client-side. Used by requestSliceModalRender + requestSliceRowRender so Refresh, row focus, readback, and push cannot drop mode-specific fields.
+  // ]
   function buildLightningFrame(lightning) {
     const src = (lightning && typeof lightning === 'object') ? lightning : {};
     const out = { mode: String(src.mode || '') };
@@ -20532,6 +20532,10 @@
     tree_mode: 'render_tree',
   });
 
+  // Sort is kind-aware. JavaScript null / omitted is meaningful only for
+  // slice-associated REQUEST specs, where it means "inherit the group's saved
+  // default sort" at the server resolve-point. The string 'none' is explicit
+  // document order and must never be confused with null.
   // @beacon[
   //   id=cache-render-spec@normalize-spec-sort-by,
   //   role=function normalizeSpecSortBy(rawSortBy, kind),
@@ -20539,10 +20543,6 @@
   //   kind=ast,
   //   comment=Client-side SGSORT sort normalizer, the JS twin of the Python RenderProjectionSpec kind-aware sort rule. Requires kind to be known before sort coercion: null/omitted survives only for slice/slice_override request specs (inherit the group's saved default at the server resolve-point), raw_root/lightning collapse null to the explicit 'none' document-order sentinel, and the string 'none' remains distinct from null. Used by the spec builders and normalizeRenderScopeToSpec so Apply/push/request frames preserve the no-cracks null-vs-'none' boundary across the client wire.
   // ]
-  // Sort is kind-aware. JavaScript null / omitted is meaningful only for
-  // slice-associated REQUEST specs, where it means "inherit the group's saved
-  // default sort" at the server resolve-point. The string 'none' is explicit
-  // document order and must never be confused with null.
   function normalizeSpecSortBy(rawSortBy, kind) {
     const k = String(kind || '').trim().toLowerCase();
     if (rawSortBy == null) {
@@ -21020,12 +21020,6 @@
     });
   }
 
-  // @beacon[
-  //   id=slice-groups@apply-slice-into-dock,
-  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,nexus--architecture,
-  //   kind=ast,
-  //   comment=SHARED cache-scope apply orchestration: render any cache-projected scope into the docked modal through ONE RenderProjectionSpec path (requestSliceModalRender -> captureSinceFieldsFromResult -> displaySliceInDock, forwarding Tier-2 live-GUI-sync fields when applicable). Handles slice groups (group_id), slice overrides (group_id + root_uuid), raw-root dumps (root_uuid only), anchor views (raw_root + descend_policy='stop_at_child_anchors'), and Lightning Rod selections. The human slice APPLY button, anchor-view APPLY rows, and agent/server push all funnel through this one function. Sort/since/headings are EXPLICIT per-render args (never read from global dock state when supplied), and UI feedback is injected via optional hooks. Returns the server result (or null) so callers can branch on success.
-  // ]
   //
   // sortBy: 'none' | 'created' | 'modified' (explicit; NOT read from the global
   //         md_preview_sort_* store here -- callers decide).
@@ -21041,6 +21035,12 @@
   //         returns no structured error (e.g. anchor-view callers can say
   //         'Apply anchor view failed...' instead of the generic view text).
   // hooks: { onFlash?(txt), onGlow?(gid) } -- optional UI feedback (button only).
+  // @beacon[
+  //   id=slice-groups@apply-slice-into-dock,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,nexus--architecture,
+  //   kind=ast,
+  //   comment=SHARED cache-scope apply orchestration: render any cache-projected scope into the docked modal through ONE RenderProjectionSpec path (requestSliceModalRender -> captureSinceFieldsFromResult -> displaySliceInDock, forwarding Tier-2 live-GUI-sync fields when applicable). Handles slice groups (group_id), slice overrides (group_id + root_uuid), raw-root dumps (root_uuid only), anchor views (raw_root + descend_policy='stop_at_child_anchors'), and Lightning Rod selections. The human slice APPLY button, anchor-view APPLY rows, and agent/server push all funnel through this one function. Sort/since/headings are EXPLICIT per-render args (never read from global dock state when supplied), and UI feedback is injected via optional hooks. Returns the server result (or null) so callers can branch on success.
+  // ]
   async function applySliceGroupIntoDock(groupId, opts) {
     const o = opts || {};
     const sortBy = (o.sortBy === null || o.sortBy === undefined)
@@ -21236,6 +21236,8 @@
   //   id=slice-groups@apply-slice-into-dock,
   // ]
 
+  // @carto-group id=client-group-11 label="Client group eleven"
+
   // @beacon[
   //   id=lightning-rod@resolve-root-uuid,
   //   role=function resolveLightningRodRootUuid(),
@@ -21243,8 +21245,6 @@
   //   kind=ast,
   //   comment=Resolve the root UUID a Lightning Rod ribbon action should scope to = whatever the docked modal is CURRENTLY rooted at, regardless of provenance. SLICE mode (Apply/push/prior Lightning Rod) has dockedRootUuid=null, so read the adopted render_scope's root_uuid (dockedRenderScope || dockedSliceContext); DOM mode uses dockedRootUuid. Returns '' when neither is set (nothing displayed yet) so the caller shows the 'select a node first' toast. The Lightning Rod ribbon has NO paste-a-UUID field BY DESIGN -- it always acts on the current modal root.
   // ]
-  // @carto-group id=client-group-11 label="Client group eleven"
-
   function resolveLightningRodRootUuid() {
     // "What root is the dock CURRENTLY showing?" is ONE question with one
     // answer regardless of provenance, so resolve it from the richest
@@ -24340,14 +24340,14 @@
   // from the .contentTag widgets' data-val (the exact source the proven F8
   // matcher used) and re-append them space-separated. Robust no matter how
   // textContent mangles spacing, and it reuses Workflowy's own tag contract.
+  // @carto-group id=client-group-12 label="Client group twelve"
+
   // @beacon[
   //   id=f8policy@extract-name-with-tags-for-f8,
   //   slice_labels=f8-expand,nexus--glimpse-extension,
   //   kind=ast,
   //   comment=Build an F8 node's NAME string with its tags guaranteed space-separated and '#'-prefixed, by harvesting .contentTag data-val (the authoritative tag source rowHasNexusExpandTag uses) and appending them to the plain base text. Fixes the textContent tag-gluing bug where server-side extract_name_tags lost glued/'#'-less tags and F8 returned expand=0.
   // ]
-  // @carto-group id=client-group-12 label="Client group twelve"
-
   function extractNodeNameWithTagsForF8(el) {
     const plain = (extractNodeName(el) || '').trim();
     // Collect the authoritative tag tokens from the rendered tag widgets.
@@ -24651,12 +24651,6 @@
   // requestBulkF12p3Verdict promise/correlation pattern, but mints a
   // CLIENT-side request_id (the broker echoes it back so the reply returns to
   // this tab). mode is 'snapshot' (all rows) or 'single' (one focus_leaf row).
-  // @beacon[
-  //   id=glimpse-md-dock@request-server-render,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,ra-websocket,
-  //   kind=ast,
-  //   comment=Fire a render_markdown_modal WS request (client-minted request_id) and resolve with the server-composed Markdown result, or null on cold-socket/timeout so the caller can show the server-unavailable error in the dock. Supports DOM modal modes snapshot (all rows), rows_only (server-authored row list for captured tree), single (one focus_leaf row), and rows (frozen-DOM multi-select covering render with focus={mode:'rows'}).
-  // ]
   // STEP-1 ARCHITECTURE FIX (Dan, 2026-06-22): use the SAME hardened cold-
   // service-worker readiness model as F12/F9 (ensureSocketReady) instead of
   // the old fail-fast `ws.readyState !== OPEN -> null` check. The page-side
@@ -24670,6 +24664,12 @@
   // genuine reconnect failure (or a real send throw / 12s reply timeout) now
   // resolves null. Returns null ONLY on a true transport failure; a server
   // that REPLIES carries its own success/cache_stale/root_matched fields.
+  // @beacon[
+  //   id=glimpse-md-dock@request-server-render,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,ra-websocket,
+  //   kind=ast,
+  //   comment=Fire a render_markdown_modal WS request (client-minted request_id) and resolve with the server-composed Markdown result, or null on cold-socket/timeout so the caller can show the server-unavailable error in the dock. Supports DOM modal modes snapshot (all rows), rows_only (server-authored row list for captured tree), single (one focus_leaf row), and rows (frozen-DOM multi-select covering render with focus={mode:'rows'}).
+  // ]
   async function requestMarkdownModalRender(opts) {
     const o = opts || {};
     mdTrace('reqRender.enter', { reqMode: o.mode || 'single', focusLeaf: o.focusLeaf || null });

@@ -1679,12 +1679,6 @@ def node_is_curated_for_prefixes(
     return False
 
 
-# @beacon[
-#   id=f8policy@compile-search,
-#   slice_labels=f8-expand,
-#   kind=ast,
-#   comment=Compile a slice group's active prefixes into the Workflowy membership search BUNDLE {search_string|None, too_many_variants, term_count, max_terms}. Per-prefix clause is #P -#P--deprecated plus one explicit negation for EVERY discovered middle-segment deprecated variant (from collect_deprecated_variant_tags), because the middle-segment wildcard means #P substring-matches every P<middle>--deprecated and Workflowy has NO wildcard to collapse them -- a genuine term explosion. Over SLICE_SEARCH_MAX_TERMS the compiler REFUSES (search_string=None, too_many_variants=True); the caller skips populating the search box and surfaces a clear message. Still byte-identical in MEANING to is_slice_member (three-way equivalence) -- the negations ARE the membership exclusion; Phase-2 collapse_deprecated is the orthogonal PRESENTATION layer. DISPLAY/GUI-sync only: the server-side render/filter never depends on this string, so a refusal never affects correctness. Membership/search layer ONLY -- no suppress/auto-expand.
-# ]
 # The maximum number of OR-terms (positive prefix clauses + negation tags)
 # allowed in a compiled Workflowy search string before we REFUSE to build it.
 # See compile_slice_search_expression's docstring for WHY a cap is unavoidable
@@ -1694,6 +1688,12 @@ def node_is_curated_for_prefixes(
 # codebase; it is a display/GUI-sync guard only and never affects the
 # server-side membership filter (which is computed by is_slice_member over the
 # cache, independent of this string).
+# @beacon[
+#   id=f8policy@compile-search,
+#   slice_labels=f8-expand,
+#   kind=ast,
+#   comment=Compile a slice group's active prefixes into the Workflowy membership search BUNDLE {search_string|None, too_many_variants, term_count, max_terms}. Per-prefix clause is #P -#P--deprecated plus one explicit negation for EVERY discovered middle-segment deprecated variant (from collect_deprecated_variant_tags), because the middle-segment wildcard means #P substring-matches every P<middle>--deprecated and Workflowy has NO wildcard to collapse them -- a genuine term explosion. Over SLICE_SEARCH_MAX_TERMS the compiler REFUSES (search_string=None, too_many_variants=True); the caller skips populating the search box and surfaces a clear message. Still byte-identical in MEANING to is_slice_member (three-way equivalence) -- the negations ARE the membership exclusion; Phase-2 collapse_deprecated is the orthogonal PRESENTATION layer. DISPLAY/GUI-sync only: the server-side render/filter never depends on this string, so a refusal never affects correctness. Membership/search layer ONLY -- no suppress/auto-expand.
+# ]
 SLICE_SEARCH_MAX_TERMS = 80
 
 

@@ -1458,12 +1458,6 @@ async def clear_covered_barrier_required_tokens(
 # ---------------------------------------------------------------------------
 
 
-# @beacon[
-#   id=carto-governance@mutation-proof-references,
-#   slice_labels=carto-governance,ra-carto-jobs,ra-coherence,core-v1-keep,
-#   kind=ast,
-#   comment=S05 Remediation A2 narrow read-only reference collector (the retirement twin of the H1 barrier inspector): the exact transaction IDs referenced by sent/verified mutation leases of one account, gathered under admission.mutex as a STAGED — never coherence-nested — read so S04 journal retirement can defer incorporated records whose exact proof a later dead-owner sweep may still require; an unclassifiable lease artifact fails closed (defer-all + warning) because an unreadable lease may reference any transaction; journaled/released/removed leases never block retirement. Remediation Round 2 (F1): the admission.mutex attempt is NON-BLOCKING (timeout_seconds=0) because the callers are ASYNC checkpoint/refresh retirement paths — a busy mutex defers the whole warning-only pass to the next run instead of stalling the MCP event loop (the same defer-all channel as unclassifiable, with a distinct diagnostic).,
-# ]
 # F1 (S05 Remediation Chain 1, Round 2): the reference collection runs from
 # ASYNC checkpoint/refresh retirement paths (checkpoint rotation start/finish
 # and refresh post-publish / compat-patch), where a synchronous admission.mutex
@@ -1471,6 +1465,12 @@ async def clear_covered_barrier_required_tokens(
 # retirement is optional, warning-only background cleanup, so the collection
 # attempts the mutex NON-BLOCKINGLY (one try, zero wait) and defers the pass
 # to the next run when busy.
+# @beacon[
+#   id=carto-governance@mutation-proof-references,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-coherence,core-v1-keep,
+#   kind=ast,
+#   comment=S05 Remediation A2 narrow read-only reference collector (the retirement twin of the H1 barrier inspector): the exact transaction IDs referenced by sent/verified mutation leases of one account, gathered under admission.mutex as a STAGED — never coherence-nested — read so S04 journal retirement can defer incorporated records whose exact proof a later dead-owner sweep may still require; an unclassifiable lease artifact fails closed (defer-all + warning) because an unreadable lease may reference any transaction; journaled/released/removed leases never block retirement. Remediation Round 2 (F1): the admission.mutex attempt is NON-BLOCKING (timeout_seconds=0) because the callers are ASYNC checkpoint/refresh retirement paths — a busy mutex defers the whole warning-only pass to the next run instead of stalling the MCP event loop (the same defer-all channel as unclassifiable, with a distinct diagnostic).,
+# ]
 _REFERENCE_COLLECTION_MUTEX_TIMEOUT_SECONDS = 0.0
 
 

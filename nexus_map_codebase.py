@@ -7700,15 +7700,15 @@ def parse_vue_outline(file_path: str) -> List[Dict[str, Any]]:
 #   kind=span,
 #   show_span=false,
 # ]
+# Phase 1 JS/TS: directory + single-file dispatcher. This will be extended
+# to call the JS/TS outline builder (parse_js_ts_outline) for .js/.ts/.tsx
+# files alongside parse_file_outline for Python.
 # @beacon[
 #   id=auto-beacon@map_codebase,
 #   role=ƒ map_codebase(root_path: str, include_exts: List[str], exclude_patterns: List[str]),
 #   slice_labels=carto-js-ts,f9-f12-handlers,nexus-path-resolution-logic,carto-fwd-source,
 #   kind=ast,
 # ]
-# Phase 1 JS/TS: directory + single-file dispatcher. This will be extended
-# to call the JS/TS outline builder (parse_js_ts_outline) for .js/.ts/.tsx
-# files alongside parse_file_outline for Python.
 def map_codebase(
     root_path: str,
     include_exts: List[str] = None,
