@@ -22438,11 +22438,33 @@ async def _glimpse_read_modal(
 
 # @carto-group id=server-group-5 label="Server group five"
 
+
+def _stale_focus_error_result(result: dict[str, Any]) -> dict[str, Any]:
+    """Markdown/raw-text twin of the stale-focus return [ap:XDVDRG].
+
+    A stale-focus fault payload (``render_stage2_filter_sort`` and the lens
+    empty-result builder both produce it) carries ``success: True`` +
+    ``focus_unresolved`` + ``error`` + an ALWAYS-EMPTY preview string. In
+    Markdown mode the raw string would be a silent ``''`` indistinguishable
+    from a legitimately empty view, so the structured payload is returned
+    instead with ``success`` flipped to ``false`` and the empty content twins
+    (``preview_markdown``/``preview_text``/``preview_tree``) plus the modal
+    ``rows`` dropped -- ``error`` and ``focus_unresolved`` are kept, so the
+    shared family error boundary (``_render_family_result_or_error`` /
+    ``dispatch_operation``) delivers the LOUD stale-focus error. Pure; the
+    input dict is never mutated.
+    """
+    drop = {"preview_markdown", "preview_text", "preview_tree", "rows"}
+    structured = {k: v for k, v in result.items() if k not in drop}
+    structured["success"] = False
+    return structured
+
+
 # @beacon[
 #   id=slice-groups@_shape_glimpse_family_return,
 #   slice_labels=nexus--md-preview,
 #   kind=ast,
-#   comment=THE ONE agent-facing output-contract finalizer for the GLIMPSE FAMILY of MCP tools -- its consumers are the glimpse family (workflowy_glimpse), lightning_rod, anchor.dock.render, and slice_group render/sift/merge.render. Given the rich internal result dict every render helper builds, it delivers to the AGENT exactly what the human wants to see -- and nothing redundant. Rule: (1) output_file set -> pass the file-write summary through unchanged (the disk write is the deliverable, not the string). (2) result is not a dict -> already a bare value, pass through. (3) MARKDOWN / RAW-TEXT mode -- a RENDERED TEXT STRING is present -> return it RAW (real newlines, like read_text_file), NOTHING ELSE: preview_markdown (every Markdown-mode render across GLIMPSE live-DOM / slice_group / raw root_uuid / render_spec modal+blob / dom_capture, AND Lightning Rod render_tags/render_search/render_symbols) OR preview_text (the Lightning Rod gather raw-text tag outline, byte-identical to the modal's Gather). The rendered string IS the whole semantic payload in this mode, so no envelope is wanted. This is the single future-proof seam: ANY future raw-text mode just fills preview_text (or preview_markdown) and is delivered raw with ZERO further change here. (4) FULL / UUID mode -- a preview_tree is present -> return the STRUCTURED DICT, preserving preview_tree AND all the genuinely-useful metadata (node_count, depth, _source, render_scope, since_applied, ...), but STRIPPING ONLY the redundant CONTENT twins: `rows` (modal tree-view metadata that duplicates preview_tree) and any stray preview_markdown/preview_text; additionally, when headings_only=True (the compact UUID-harvest pass), strip bulky live-DOM raw `root`/`children` to keep the payload small. Full mode is for structural / UUID work, so the stats ARE wanted here -- only the duplicative rows/markdown clutter is dropped. (5) everything else (errors success:false, push_to_modal acks, gather's structured tag list when preview_text is somehow absent, empty payloads with neither field) -> pass the structured dict through unchanged so failures/acks still signal correctly. The rich internal payloads (rows, render_scope, since_applied, node_count) are LEFT INTACT on the helper returns -- they still flow to the browser/modal WS reply handlers that need them; this finalizer only shapes the AGENT-facing tool return. preview_markdown is checked before preview_text before preview_tree: at most one is ever populated on a given result, so order is belt-and-suspenders.,
+#   comment=THE ONE agent-facing output-contract finalizer for the GLIMPSE FAMILY of MCP tools -- its consumers are the glimpse family (workflowy_glimpse), lightning_rod, anchor.dock.render, and slice_group render/sift/merge.render. Given the rich internal result dict every render helper builds, it delivers to the AGENT exactly what the human wants to see -- and nothing redundant. Rule: (1) output_file set -> pass the file-write summary through unchanged (the disk write is the deliverable, not the string). (2) result is not a dict -> already a bare value, pass through. (3) MARKDOWN / RAW-TEXT mode -- a RENDERED TEXT STRING is present -> return it RAW (real newlines, like read_text_file), NOTHING ELSE: preview_markdown (every Markdown-mode render across GLIMPSE live-DOM / slice_group / raw root_uuid / render_spec modal+blob / dom_capture, AND Lightning Rod render_tags/render_search/render_symbols) OR preview_text (the Lightning Rod gather raw-text tag outline, byte-identical to the modal's Gather). The rendered string IS the whole semantic payload in this mode, so no envelope is wanted. This is the single future-proof seam: ANY future raw-text mode just fills preview_text (or preview_markdown) and is delivered raw with ZERO further change here. (4) FULL / UUID mode -- a preview_tree is present -> return the STRUCTURED DICT, preserving preview_tree AND all the genuinely-useful metadata (node_count, depth, _source, render_scope, since_applied, ...), but STRIPPING ONLY the redundant CONTENT twins: `rows` (modal tree-view metadata that duplicates preview_tree) and any stray preview_markdown/preview_text; additionally, when headings_only=True (the compact UUID-harvest pass), strip bulky live-DOM raw `root`/`children` to keep the payload small. Full mode is for structural / UUID work, so the stats ARE wanted here -- only the duplicative rows/markdown clutter is dropped. (5) everything else (errors success:false, push_to_modal acks, gather's structured tag list when preview_text is somehow absent, empty payloads with neither field) -> pass the structured dict through unchanged so failures/acks still signal correctly. The rich internal payloads (rows, render_scope, since_applied, node_count) are LEFT INTACT on the helper returns -- they still flow to the browser/modal WS reply handlers that need them; this finalizer only shapes the AGENT-facing tool return. preview_markdown is checked before preview_text before preview_tree: at most one is ever populated on a given result, so order is belt-and-suspenders. STALE-FOCUS GUARD [ap:XDVDRG]: a Markdown/raw-text result that carries focus_unresolved is NEVER delivered raw -- its always-empty string would read as a legitimately empty view; the structured stale payload is returned instead (success flipped to false, the empty preview twins and modal rows dropped, error + focus_unresolved kept) so the shared family error boundary surfaces the loud stale-focus error. A legitimate empty (empty since-window, no focus_unresolved) still returns its raw '' -- that is the (empty)-stub program's territory, not this guard's.,
 # ]
 def _shape_glimpse_family_return(result, *, output_file, headings_only: bool = False):
     """Shape a GLIMPSE-family internal result into the agent-facing return.
@@ -22455,7 +22477,10 @@ def _shape_glimpse_family_return(result, *, output_file, headings_only: bool = F
     ``headings_only`` UUID-harvest pass, also drop the bulky live-DOM raw
     ``root``/``children`` tree so the result stays a compact UUID↔heading map.
     Everything else (errors, push acks, file summaries, discovery dicts) ->
-    unchanged. See the beacon above for the full contract.
+    unchanged. A Markdown/raw-text result carrying ``focus_unresolved`` is the
+    one exception to raw-string delivery [ap:XDVDRG]: the stale fault returns
+    the structured payload with ``success: false`` so it can never read as a
+    legitimate empty string. See the beacon above for the full contract.
     """
     # output_file: the deliverable is the written file + its summary, not the
     # in-memory string. Pass through untouched.
@@ -22469,9 +22494,15 @@ def _shape_glimpse_family_return(result, *, output_file, headings_only: bool = F
     # Lightning Rod gather tag outline.)
     _md = result.get("preview_markdown")
     if isinstance(_md, str):
+        # STALE-FOCUS GUARD [ap:XDVDRG]: never return a stale-focus fault as
+        # its (always-empty) raw string -- surface the loud structured error.
+        if result.get("focus_unresolved"):
+            return _stale_focus_error_result(result)
         return _md
     _txt = result.get("preview_text")
     if isinstance(_txt, str):
+        if result.get("focus_unresolved"):
+            return _stale_focus_error_result(result)
         return _txt
     # FULL / UUID mode: keep the structured dict (node_count, depth, _source,
     # render_scope, since_applied, ... are all genuinely useful for structural

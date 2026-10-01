@@ -39,7 +39,9 @@ if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
 from workflowy_mcp import server as srv  # noqa: E402
+from workflowy_mcp.cache_render_spec import RenderProjectionSpec  # noqa: E402
 from workflowy_mcp.client.api_client_nexus import WorkFlowyClientNexus  # noqa: E402
+from workflowy_mcp.mcp_api_registry import dispatch_operation  # noqa: E402
 
 
 _ROOT = "44444444-1111-bbbb-cccc-000000000001"
@@ -174,6 +176,112 @@ def test_finalizer_empty_markdown_is_empty_string():
         output_file=None,
     )
     assert out == ""
+
+
+# ---------------------------------------------------------------------------
+# [ap:XDVDRG] STALE-FOCUS GUARD: a stale-focus fault payload (focus_unresolved
+# + error + an ALWAYS-EMPTY preview string) must NEVER be delivered as its raw
+# '' string in Markdown/raw-text mode -- it must surface as the loud
+# structured error. A legitimate empty (no focus_unresolved) stays ''.
+# ---------------------------------------------------------------------------
+def test_finalizer_stale_focus_markdown_returns_loud_structured_error():
+    stale = {
+        "success": True,
+        "focus_unresolved": "dead-uuid",
+        "node_count": 0,
+        "depth": 0,
+        "error": (
+            "The requested focus row could not be resolved"
+            " occurrence-exactly against the current render tree, so it"
+            " will not be guessed. Refresh the nodes cache and retry"
+            " (re-apply the slice if you edited Workflowy)."
+        ),
+        "preview_markdown": "",
+        "rows": [],
+    }
+    out = srv._shape_glimpse_family_return(stale, output_file=None)
+    assert isinstance(out, dict), out
+    assert out.get("success") is False
+    assert out.get("focus_unresolved") == "dead-uuid"
+    assert "could not be resolved" in str(out.get("error"))
+    assert "preview_markdown" not in out
+    assert "rows" not in out
+
+
+def test_finalizer_stale_focus_preview_text_returns_loud_structured_error():
+    stale = {
+        "success": True,
+        "focus_unresolved": "dead-uuid",
+        "error": "The requested focus row could not be resolved",
+        "preview_text": "",
+        "rows": [],
+    }
+    out = srv._shape_glimpse_family_return(stale, output_file=None)
+    assert isinstance(out, dict), out
+    assert out.get("success") is False
+    assert out.get("focus_unresolved") == "dead-uuid"
+    assert "error" in out
+    assert "preview_text" not in out
+
+
+def test_finalizer_full_mode_stale_focus_stays_structured_success():
+    # Full/UUID mode was ALREADY loud (the dict carries error +
+    # focus_unresolved); the guard must not change its shape.
+    stale = {
+        "success": True,
+        "focus_unresolved": "dead-uuid",
+        "node_count": 0,
+        "error": "stale",
+        "preview_tree": [],
+        "rows": [],
+    }
+    out = srv._shape_glimpse_family_return(stale, output_file=None)
+    assert isinstance(out, dict), out
+    assert out.get("success") is True
+    assert out.get("focus_unresolved") == "dead-uuid"
+    assert out.get("preview_tree") == []
+    assert "rows" not in out
+
+
+def test_finalizer_output_file_stale_focus_passthrough():
+    # output_file passthrough is rule (1): the file summary is the deliverable.
+    stale = {
+        "success": True,
+        "focus_unresolved": "dead-uuid",
+        "error": "stale",
+        "preview_markdown": "",
+        "rows": [],
+    }
+    out = srv._shape_glimpse_family_return(stale, output_file="/tmp/x.md")
+    assert out is stale
+
+
+def test_glimpse_run_render_spec_blob_stale_focus_is_loud_error(monkeypatch):
+    # THE to-do's headline path, MCP-facing: a saved spec blob (Markdown mode)
+    # whose focus row no longer resolves. Through the family dispatch the
+    # agent gets the loud error envelope -- never ''.
+    _patch_common(monkeypatch)
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        root_uuid=_ROOT,
+        focus={
+            "mode": "row",
+            "uuid": "no-such-uuid",
+            "ancestor_path": [_ROOT],
+            "occurrence": 0,
+        },
+    )
+    reply = asyncio.run(
+        dispatch_operation(
+            srv.GLIMPSE_REGISTRY, "run", {"render_spec": spec.to_render_spec_blob()}
+        )
+    )
+    assert isinstance(reply, dict), reply
+    assert reply.get("success") is False, reply
+    err = reply.get("error") or {}
+    assert err.get("code") == "glimpse_request_failed", err
+    assert "could not be resolved" in str(err.get("message")), err
+    legacy = (err.get("extra") or {}).get("legacy_result") or {}
+    assert legacy.get("focus_unresolved") == "no-such-uuid"
 
 
 # ---------------------------------------------------------------------------

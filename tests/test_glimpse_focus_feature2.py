@@ -158,6 +158,20 @@ def test_unresolvable_focus_fails_loud(monkeypatch):
         assert token not in md
 
 
+def test_shaped_stale_focus_markdown_is_loud_not_empty(monkeypatch):
+    # [ap:XDVDRG] The AGENT-facing shape: the same stale payload through the
+    # ONE family finalizer must surface the loud structured error, never the
+    # silent '' string (Markdown mode).
+    focus = {"mode": "row", "uuid": "no-such-uuid", "ancestor_path": [_ROOT], "occurrence": 0}
+    res = _run_root_glimpse(monkeypatch, focus=focus)
+    shaped = srv._shape_glimpse_family_return(res, output_file=None)
+    assert isinstance(shaped, dict), shaped
+    assert shaped.get("success") is False
+    assert shaped.get("focus_unresolved") == "no-such-uuid"
+    assert "could not be resolved" in str(shaped.get("error"))
+    assert "preview_markdown" not in shaped and "rows" not in shaped
+
+
 def test_non_row_focus_mode_ignored(monkeypatch):
     # A focus with an unknown mode is ignored -> whole document.
     focus = {"mode": "not-a-row", "uuid": _A, "ancestor_path": [_ROOT], "occurrence": 0}
