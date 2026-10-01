@@ -48,19 +48,23 @@ def validate_line_integer(value: int, name: str, minimum: int, maximum: int | No
 # ]
 def format_note_lines(
     lines: Sequence[str], *, start_line: int = 1, matched_lines: set[int] | None = None,
-    width: int | None = None,
+    width: int | None = None, numbers: Sequence[int] | None = None,
 ) -> str:
     """ONE numbered-row format; grep adds a separate two-column hit marker.
 
     Unmarked reads: ``42 | text``. Grep: ``> 42 | hit`` / ``  42 | context``.
     The line-number field fits the largest displayed number, never a fixed
-    width. Prefixes are presentation only, never mutation input.
+    width. ``numbers`` overrides the implicit ``start_line`` numbering so a
+    cropped line can render several match windows under its own number.
+    Prefixes are presentation only, never mutation input.
     """
     if not lines:
         return ""
-    width = width or len(str(start_line + len(lines) - 1))
+    if numbers is None:
+        numbers = range(start_line, start_line + len(lines))
+    width = width or len(str(max(numbers)))
     rows = []
-    for number, line in enumerate(lines, start_line):
+    for number, line in zip(numbers, lines):
         marker = "" if matched_lines is None else ("> " if number in matched_lines else "  ")
         rows.append(f"{marker}{number:>{width}} | {line}")
     return "\n".join(rows)
@@ -71,13 +75,19 @@ def format_note_lines(
 #   role=compile_note_query,
 #   slice_labels=node-ops,
 #   kind=ast,
+#   comment=THE ONE note-line query matcher (literal or Python regex, IGNORECASE|DOTALL defaulting as before) behind node.search -- sift's grep mode and anchor.search adopt it rather than compiling a second matcher. Returns the line's MATCH SPANS: [] is no hit, otherwise every non-overlapping (start, end) character span left to right (end exclusive), so presentation can centre crop windows on the match; a plain hit test is bool(spans). Not Lightning Rod's smart/Boolean grammar; whitespace is valid literal text; only the empty string is rejected; regex anchors are line-local.,
 # ]
-def compile_note_query(query: str, *, is_regex: bool, case_sensitive: bool) -> Callable[[str], bool]:
+def compile_note_query(
+    query: str, *, is_regex: bool, case_sensitive: bool,
+) -> Callable[[str], list[tuple[int, int]]]:
     """Literal or Python regex, applied independently to EACH logical line.
 
-    This is not Lightning Rod's smart/Boolean grammar. Whitespace is valid
-    literal search text; only the empty string is rejected. One line counts
-    once even when it contains several hits. Regex anchors are line-local.
+    Returns the line's match spans: ``[]`` is no hit, otherwise every
+    non-overlapping ``(start, end)`` character span, left to right (end
+    exclusive). The ONE query matcher for every note-line grep surface; a
+    plain hit test is ``bool(spans)``. This is not Lightning Rod's
+    smart/Boolean grammar. Whitespace is valid literal search text; only
+    the empty string is rejected. Regex anchors are line-local.
     """
     if not isinstance(query, str):
         raise OperationValidationError("invalid_parameter_type", "query must be a string")
@@ -87,7 +97,11 @@ def compile_note_query(query: str, *, is_regex: bool, case_sensitive: bool) -> C
         pattern = re.compile(query if is_regex else re.escape(query), 0 if case_sensitive else re.IGNORECASE)
     except re.error as exc:
         raise OperationValidationError("invalid_query", f"Invalid regular expression: {exc}") from exc
-    return lambda line: pattern.search(line) is not None
+
+    def find(line: str) -> list[tuple[int, int]]:
+        return [(match.start(), match.end()) for match in pattern.finditer(line)]
+
+    return find
 
 
 # @beacon[
@@ -112,6 +126,56 @@ def compile_note_name_filter(name_filter: str | None) -> Callable[[str], bool]:
     expression = re.escape(name_filter).replace(r"\*", ".*").replace(r"\?", ".")
     pattern = re.compile(expression, re.IGNORECASE | re.DOTALL)
     return lambda name: pattern.fullmatch(name) is not None
+
+
+def validate_crop_width(value: int | None, name: str) -> None:
+    """A crop width is a non-negative integer or null; null and 0 mean no crop."""
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise OperationValidationError("invalid_parameter_type", f"{name} must be an integer or null")
+    if value < 0:
+        raise OperationValidationError("invalid_parameter_value", f"{name} must be >= 0")
+
+
+def _crop_context_row(line: str, width: int | None) -> str:
+    """A context row keeps its first ``width`` characters, then an ellipsis."""
+    if not width or len(line) <= width:
+        return line
+    return line[:width] + "…"
+
+
+def _match_row_texts(line: str, spans: Sequence[tuple[int, int]], width: int | None) -> list[str]:
+    """Hit-row texts for one line: the whole line, or per match a centred window.
+
+    Only a line longer than ``width`` is cropped: each match gets one window
+    of at most ``width`` characters of the line, centred on the match's
+    midpoint and clamped to the line, with ``…`` at whichever end was cut
+    (both when the match itself exceeds the width). Windows that would
+    overlap -- or touch -- merge into one wider window, so two close matches
+    never print the same text twice. The caller repeats the row's line
+    number for every returned text. ``width`` 0 means no crop, like null.
+    """
+    if not width or len(line) <= width or not spans:
+        return [line]
+    windows: list[list[int]] = []
+    for start, end in spans:
+        centre = (start + end) // 2
+        window_start = max(0, min(centre - width // 2, len(line) - width))
+        window_end = window_start + width
+        if windows and window_start < windows[-1][1]:
+            windows[-1][1] = max(windows[-1][1], window_end)
+        else:
+            windows.append([window_start, window_end])
+    rows = []
+    for window_start, window_end in windows:
+        text = line[window_start:window_end]
+        if window_start > 0:
+            text = "…" + text
+        if window_end < len(line):
+            text += "…"
+        rows.append(text)
+    return rows
 
 
 def format_pagination_banner(
@@ -143,32 +207,49 @@ def format_pagination_banner(
 #   id=note-lines@grep,
 #   slice_labels=nexus--mcp-api,node-ops,
 #   kind=ast,
-#   comment=Pure paged grep report over semantic (uuid, title, note) documents. Global matched-line offset and per-page cap with one-hit lookahead for has_more/next_offset; context windows merge within each page. When more pages exist the report OPENS with the all-caps pagination banner (format_pagination_banner, one implementation shared by every grep surface), then the optional header_line slot (a caller's Source line sits below the banner, above the body). Stateless, uses the shared split/number formatter, no tree composer and no I/O.,
+#   comment=Pure paged COMPACT grep report over semantic (uuid, title, note) documents -- the ONE formatter every note-line grep surface shares (node.search today; sift's grep mode and anchor.search adopt it; the all-caps pagination banner format_pagination_banner, one implementation, opens every truncated report, then the optional header_line slot for a caller's Source line). One 'Matched N lines in <uuid> <title>:' header per node, then ripgrep-style rows through the shared format_note_lines: right-aligned 1-based number, ' | ', text; '> ' marks hits only when context is shown; context windows merge and a single '...' row separates windows whose line numbers jump (context only -- a bare hit list has no separators); no blank lines inside a node, one between nodes. match_width crops hit rows to match-centred windows (_match_row_texts: one row per distant match, same line number repeated; 0 = off like null); context_width crops context rows head-first (_crop_context_row); null/0 = no crop. matches is the ONE span matcher (compile_note_query): a hit is a non-empty span list. Paging stays in matched LINES (global offset, per-page cap, one-hit lookahead); the footer also reports returned_occurrences. Stateless, no tree composer, no I/O.,
 # ]
 def search_note_documents(
-    documents: Iterable[tuple[str, str, str]], matches: Callable[[str], bool], *,
+    documents: Iterable[tuple[str, str, str]],
+    matches: Callable[[str], Sequence[tuple[int, int]]], *,
     context_lines: int, max_matches: int, offset: int = 0,
     header_line: str | None = None,
+    context_width: int | None = 160, match_width: int | None = 1000,
 ) -> str:
-    """Group a matched-line page by full UUID/title in supplied document order.
+    """Compact paged grep report grouped by full UUID/title in document order.
 
-    Skip ``offset`` matching lines globally, then select at most max_matches.
-    Stop after the first extra matching line: has_more is exact without a
-    full scan for a total. Context can overlap other pages, but only this
-    page's selected hits are marked/counted. No snapshot or cursor is retained.
-    When more pages exist the FIRST line is the all-caps pagination banner
-    (never worded as an error); ``header_line`` (a caller's Source line) sits
-    directly below the banner and above the body.
+    One ``Matched N lines in <uuid> <title>:`` header per node, then
+    ripgrep-style rows: right-aligned 1-based note-line number, `` | ``, the
+    text. With ``context_lines`` > 0 hit rows are marked ``> `` and context
+    rows carry two spaces; context windows merge, and (only when context is
+    shown) a single ``...`` row separates windows whose line numbers jump --
+    a bare hit list prints no separators (no blank lines inside a node; one
+    blank line between nodes). ``context_width`` crops context rows to
+    their first characters and ``match_width`` crops hit rows to a
+    match-centred window -- null or 0 disables each crop; a cropped line
+    with several distant matches renders one row per match under the same
+    line number. Skip ``offset`` matching lines globally, then select at
+    most max_matches LINES (the paging unit; the footer also reports the
+    returned lines' match occurrences). Stop after the first extra matching
+    line: has_more is exact without a full scan for a total. Context can
+    overlap other pages, but only this page's selected hits are
+    marked/counted. No snapshot or cursor is retained. When more pages exist
+    the FIRST line is the all-caps pagination banner (never worded as an
+    error); ``header_line`` (a caller's Source line) sits directly below the
+    banner and above the body.
     """
-    groups: list[tuple[str, str, list[str], list[int]]] = []
+    groups: list[tuple[str, str, list[str], list[int], dict[int, list[tuple[int, int]]]]] = []
     skipped = 0
     total = 0
+    occurrences = 0
     truncated = False
     for node_id, name, note in documents:
         lines = split_note_lines(note)
         hits: list[int] = []
+        spans_by_line: dict[int, list[tuple[int, int]]] = {}
         for number, line in enumerate(lines, 1):
-            if not matches(line):
+            spans = matches(line)
+            if not spans:
                 continue
             if skipped < offset:
                 skipped += 1
@@ -177,9 +258,11 @@ def search_note_documents(
                 truncated = True
                 break
             hits.append(number)
+            spans_by_line[number] = spans
             total += 1
+            occurrences += len(spans)
         if hits:
-            groups.append((node_id, name, lines, hits))
+            groups.append((node_id, name, lines, hits, spans_by_line))
         if truncated:
             break
 
@@ -196,7 +279,7 @@ def search_note_documents(
             f"No matching note lines at or after offset={offset}."
             if offset else "No matching note lines."
         )
-    for node_id, name, lines, hits in groups:
+    for node_id, name, lines, hits, spans_by_line in groups:
         windows: list[tuple[int, int]] = []
         for number in hits:
             start, end = max(1, number - context_lines), min(len(lines), number + context_lines)
@@ -205,22 +288,36 @@ def search_note_documents(
             else:
                 windows.append((start, end))
         width = len(str(windows[-1][1]))
-        marked = set(hits)
-        blocks = []
+        hit_set = set(hits)
+        # The `> ` marker distinguishes hits from context rows, so it exists
+        # only when context is shown; a bare hit list prints unmarked rows.
+        matched_lines = hit_set if context_lines > 0 else None
+        chunks = []
         for start, end in windows:
-            included = [str(number) for number in hits if start <= number <= end]
-            label = "Line" if len(included) == 1 else "Lines"
-            blocks.append(
-                f"{label} {', '.join(included)}:\n"
-                + format_note_lines(lines[start - 1:end], start_line=start, matched_lines=marked, width=width)
-            )
+            row_texts: list[str] = []
+            row_numbers: list[int] = []
+            for number in range(start, end + 1):
+                line = lines[number - 1]
+                if number in hit_set:
+                    texts = _match_row_texts(line, spans_by_line[number], match_width)
+                else:
+                    texts = [_crop_context_row(line, context_width)]
+                row_texts.extend(texts)
+                row_numbers.extend([number] * len(texts))
+            chunks.append(format_note_lines(
+                row_texts, numbers=row_numbers, matched_lines=matched_lines, width=width,
+            ))
+        # The `...` separator is a CONTEXT-window affordance (rg -C): with no
+        # context the rows are a bare hit list -- no separators at all.
+        separator = "\n...\n" if context_lines > 0 else "\n"
         sections.append(
-            f"Matched {len(hits)} lines in {node_id} {json.dumps(name, ensure_ascii=False)}:\n\n"
-            + "\n\n...\n\n".join(blocks)
+            f"Matched {len(hits)} lines in {node_id} {json.dumps(name, ensure_ascii=False)}:\n"
+            + separator.join(chunks)
         )
     next_offset = str(offset + total) if truncated else "null"
     sections.append(
         f"Pagination: offset={offset}; returned_matches={total}; "
+        f"returned_occurrences={occurrences}; "
         f"has_more={'true' if truncated else 'false'}; next_offset={next_offset}."
     )
     if truncated:

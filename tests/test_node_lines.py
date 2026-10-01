@@ -128,9 +128,9 @@ def test_search_single_live_decoding_and_merged_context(monkeypatch, handle):
     client = client_for(monkeypatch, "start\nHIT &lt;\nhit hit\n\t\u00a0end 📊\n")
     result = dispatch("search", {"node_handle": handle, "query": "hit", "context_lines": 1})
     assert result == (
-        f'Source: live node note.\n\nMatched 2 lines in {ROOT} "{NAME}":\n\n'
-        "Lines 2, 3:\n  1 | start\n> 2 | HIT &lt;\n> 3 | hit hit\n  4 | \t\u00a0end 📊"
-        "\n\nPagination: offset=0; returned_matches=2; has_more=false; next_offset=null."
+        f'Source: live node note.\n\nMatched 2 lines in {ROOT} "{NAME}":\n'
+        "  1 | start\n> 2 | HIT &lt;\n> 3 | hit hit\n  4 | \t\u00a0end 📊"
+        "\n\nPagination: offset=0; returned_matches=2; returned_occurrences=3; has_more=false; next_offset=null."
     )
     client.get_node.assert_awaited_once_with(ROOT)
     client._adopt_coherence_head.assert_awaited_once()
@@ -148,8 +148,7 @@ def test_search_single_live_decoding_and_merged_context(monkeypatch, handle):
 def test_search_line_local_literal_regex_case_and_empty_lines(monkeypatch, query, extra, expected_lines):
     client_for(monkeypatch, "a.b\naXb\nHIT\nhit\n\n \n")
     result = dispatch("search", {"node_handle": ROOT, "query": query, "context_lines": 0, **extra})
-    actual = [int(row.split("|")[0][2:]) for row in result.splitlines() if row.startswith("> ")]
-    assert actual == expected_lines
+    assert numbered_rows(result) == expected_lines
     assert ("No matching note lines." in result) is (not expected_lines)
 
 
@@ -247,7 +246,7 @@ def test_name_filter_never_prunes_nonmatching_ancestors(monkeypatch, pattern, id
 def test_global_matched_line_cap_and_truthful_truncation(monkeypatch, cap, truncated, count):
     client_for(monkeypatch, nodes=subtree())
     result = dispatch("search", {"root_handle": ROOT, "query": "hit", "max_matches": cap, "context_lines": 0})
-    assert sum(row.startswith("> ") for row in result.splitlines()) == count
+    assert len(numbered_rows(result)) == count
     assert ("Truncated at" in result) is truncated
     assert ("PAGINATION ACTIVE" in result) is truncated
     assert page_metadata(result) == (0, count, truncated, count if truncated else None)
@@ -265,6 +264,14 @@ def test_global_matched_line_cap_and_truthful_truncation(monkeypatch, cap, trunc
     ({"query": "[", "is_regex": True}, "invalid_query"),
     ({"context_lines": -1}, "invalid_parameter_value"),
     ({"context_lines": 11}, "invalid_parameter_value"),
+    ({"context_width": -1}, "invalid_parameter_value"),
+    ({"context_width": True}, "invalid_parameter_type"),
+    ({"context_width": 1.5}, "invalid_parameter_type"),
+    ({"context_width": "160"}, "invalid_parameter_type"),
+    ({"match_width": -1}, "invalid_parameter_value"),
+    ({"match_width": True}, "invalid_parameter_type"),
+    ({"match_width": 1.5}, "invalid_parameter_type"),
+    ({"match_width": "1000"}, "invalid_parameter_type"),
     ({"max_matches": 0}, "invalid_parameter_value"),
     ({"max_matches": 201}, "invalid_parameter_value"),
     ({"max_matches": True}, "invalid_parameter_type"),
@@ -340,9 +347,9 @@ def test_cache_publication_during_resolution_cannot_change_search_generation(mon
 def test_search_registry_contract_and_exact_unpack(monkeypatch):
     impl = AsyncMock(return_value="grep report")
     monkeypatch.setattr(server, "_node_search_impl", impl)
-    params = {"root_handle": ROOT, "name_filter": "*Spec*", "query": "^test", "is_regex": True, "case_sensitive": True, "context_lines": 10, "max_matches": 200, "offset": 400}
+    params = {"root_handle": ROOT, "name_filter": "*Spec*", "query": "^test", "is_regex": True, "case_sensitive": True, "context_lines": 10, "max_matches": 200, "offset": 400, "context_width": 80, "match_width": 40}
     assert asyncio.run(dispatch_operation(server.build_node_registry(), "search", params)) == "grep report"
-    impl.assert_awaited_once_with("^test", node_handle=None, root_handle=ROOT, name_filter="*Spec*", is_regex=True, case_sensitive=True, context_lines=10, max_matches=200, offset=400, include_completed=False)
+    impl.assert_awaited_once_with("^test", node_handle=None, root_handle=ROOT, name_filter="*Spec*", is_regex=True, case_sensitive=True, context_lines=10, max_matches=200, offset=400, include_completed=False, context_width=80, match_width=40)
     spec = server.build_node_registry().resolve("search")
     assert spec.cache_backed and spec.side_effects == ("pure_read",) and spec.async_mode == "never"
     assert mutation_admission_class(spec.canonical_name, spec.side_effects, spec.cache_backed) == "proceed"
@@ -362,7 +369,10 @@ def test_top_level_tools_and_describe_disclose_node_as_file_without_extra_call()
     read = registry.describe_full("read")
     search = registry.describe_full("search")
     assert {"offset", "limit", "with_line_numbers"} <= read["params_schema"]["properties"].keys()
-    assert {"query", "is_regex", "case_sensitive", "context_lines", "max_matches", "offset", "include_completed"} <= search["params_schema"]["properties"].keys()
+    assert {"query", "is_regex", "case_sensitive", "context_lines", "context_width", "match_width", "max_matches", "offset", "include_completed"} <= search["params_schema"]["properties"].keys()
+    assert search["params_schema"]["properties"]["context_width"]["default"] == 160
+    assert search["params_schema"]["properties"]["match_width"]["default"] == 1000
+    assert "null" in search["params_schema"]["properties"]["match_width"]["type"]
     assert "PAGINATION BANNER" in search["returns"]["description"]
     assert "include_completed" in search["returns"]["description"]
     offset = search["params_schema"]["properties"]["offset"]
@@ -381,12 +391,36 @@ def test_empty_and_trailing_terminator_line_authority():
 
 def page_metadata(report):
     match = re.search(
-        r"^Pagination: offset=(\d+); returned_matches=(\d+); "
+        r"^Pagination: offset=(\d+); returned_matches=(\d+); returned_occurrences=(\d+); "
         r"has_more=(true|false); next_offset=(\d+|null)\.$", report, re.MULTILINE,
     )
     assert match, report
-    offset, count, more, next_offset = match.groups()
+    offset, count, _occurrences, more, next_offset = match.groups()
     return int(offset), int(count), more == "true", None if next_offset == "null" else int(next_offset)
+
+
+def page_occurrences(report):
+    match = re.search(r"^Pagination: .*?returned_occurrences=(\d+);", report, re.MULTILINE)
+    assert match, report
+    return int(match.group(1))
+
+
+def numbered_rows(report):
+    """Displayed grep rows (hits and context) as 1-based numbers."""
+    return [
+        int(row.split("|")[0]) for row in report.splitlines()
+        if re.match(r"^\s*\d+ \| ", row)
+    ]
+
+
+def span_finder(token: str, *, case_sensitive: bool = False):
+    pattern = re.compile(re.escape(token), 0 if case_sensitive else re.IGNORECASE)
+    return lambda line: [match.span() for match in pattern.finditer(line)]
+
+
+def regex_span_finder(pattern: str):
+    compiled = re.compile(pattern, re.IGNORECASE)
+    return lambda line: [match.span() for match in compiled.finditer(line)]
 
 
 def marked_numbers(report):
@@ -433,7 +467,7 @@ def test_default_page_size_and_explicit_zero_parity(monkeypatch):
     assert implicit == dispatch("search", {**params, "offset": 0})
     assert page_metadata(implicit) == (0, 50, True, 50)
     last = dispatch("search", {**params, "offset": 50})
-    assert marked_numbers(last) == [51]
+    assert numbered_rows(last) == [51]
     assert page_metadata(last) == (50, 1, False, None)
 
 
@@ -494,7 +528,7 @@ def test_context_across_page_boundaries_marks_only_current_hits(monkeypatch):
         "node_handle": ROOT, "query": "hit", "offset": 1,
         "max_matches": 2, "context_lines": 1,
     })
-    assert "Lines 2, 3:\n  1 | hit one\n> 2 | hit two\n> 3 | hit three\n  4 | hit four" in result
+    assert "  1 | hit one\n> 2 | hit two\n> 3 | hit three\n  4 | hit four" in result
     assert marked_numbers(result) == [2, 3]
     assert page_metadata(result) == (1, 2, True, 3)
 
@@ -515,41 +549,41 @@ def test_pure_pager_stops_at_one_extra_hit_without_consuming_remaining_documents
         raise AssertionError("must stop without consuming another document")
     def matches(line):
         visited.append(line)
-        return "hit" in line
+        return [(0, 3)] if "hit" in line else []
     result = search_note_documents(documents(), matches, offset=1, max_matches=1, context_lines=0)
     assert visited == ["hit skipped", "no", "hit selected", "gap", "hit lookahead"]
     assert page_metadata(result) == (1, 1, True, 2)
-    assert marked_numbers(result) == [3]
+    assert numbered_rows(result) == [3]
     assert f"lines in {A}" not in result
     assert result.splitlines()[0].startswith("INFORMATIONAL, CRITICAL DETAIL: PAGINATION ACTIVE.")
 
 
 def test_pagination_banner_opens_truncated_pages_and_is_absent_on_a_single_page():
     documents = lambda: iter([("u1", "one", "hit\nhit")])
-    report = search_note_documents(documents(), lambda line: "hit" in line, context_lines=0, max_matches=1, offset=0)
+    report = search_note_documents(documents(), span_finder("hit"), context_lines=0, max_matches=1, offset=0)
     assert report.splitlines()[0] == (
         "INFORMATIONAL, CRITICAL DETAIL: PAGINATION ACTIVE. DO NOT IGNORE. "
         "These results are page 1 (matches 1-1); more exist. If you need the full set, "
         "keep paging: offset=1 (see the bottom for paging details)."
     )
-    single = search_note_documents(documents(), lambda line: "hit" in line, context_lines=0, max_matches=5, offset=0)
+    single = search_note_documents(documents(), span_finder("hit"), context_lines=0, max_matches=5, offset=0)
     assert "PAGINATION ACTIVE" not in single
     assert single.splitlines()[0].startswith("Matched")
 
 
 def test_pagination_banner_names_even_pages_only():
     lines = "\n".join(f"hit {n}" for n in range(1, 31))
-    even = search_note_documents([("u", "n", lines)], lambda line: "hit" in line, context_lines=0, max_matches=10, offset=10)
+    even = search_note_documents([("u", "n", lines)], span_finder("hit"), context_lines=0, max_matches=10, offset=10)
     assert "These results are page 2 (matches 11-20); more exist." in even
     assert "keep paging: offset=20" in even
-    ragged = search_note_documents([("u", "n", lines)], lambda line: "hit" in line, context_lines=0, max_matches=7, offset=10)
+    ragged = search_note_documents([("u", "n", lines)], span_finder("hit"), context_lines=0, max_matches=7, offset=10)
     assert "These results are matches 11-17; more exist." in ragged
 
 
 def test_header_line_sits_below_the_banner_and_above_the_body():
     def report_for(**kwargs):
         return search_note_documents(
-            iter([("u", "n", "hit\nhit")]), lambda line: "hit" in line,
+            iter([("u", "n", "hit\nhit")]), span_finder("hit"),
             context_lines=0, **kwargs,
         )
     paged = report_for(header_line="Source: test.", max_matches=1)
@@ -563,6 +597,165 @@ def test_header_line_sits_below_the_banner_and_above_the_body():
     assert "PAGINATION ACTIVE" not in single
 
 
+def test_compact_rows_no_context_no_blank_lines():
+    note = "intro\n# Heading one\nbody text\n## Heading two\ntail"
+    report = search_note_documents(
+        [("u1", "doc one", note)], regex_span_finder(r"^#{1,6}\s"), context_lines=0, max_matches=50,
+    )
+    group, footer = report.split("\n\n")
+    assert group.splitlines() == [
+        'Matched 2 lines in u1 "doc one":',
+        "2 | # Heading one",
+        "4 | ## Heading two",
+    ]
+    assert page_metadata(footer) == (0, 2, False, None)
+    assert page_occurrences(footer) == 2
+
+
+def test_compact_groups_keep_one_header_per_node_and_blank_line_between():
+    docs = [("u1", "one", "hit a\nno\nhit b"), ("u2", "two", "also hit")]
+    report = search_note_documents(docs, span_finder("hit"), context_lines=0, max_matches=50)
+    assert report.split("\n\n") == [
+        # A bare hit list has no separators: non-adjacent hits stay back-to-back.
+        'Matched 2 lines in u1 "one":\n1 | hit a\n3 | hit b',
+        'Matched 1 lines in u2 "two":\n1 | also hit',
+        "Pagination: offset=0; returned_matches=3; returned_occurrences=3; has_more=false; next_offset=null.",
+    ]
+
+
+def test_context_rows_mark_hits_merge_windows_and_single_ellipsis():
+    note = "\n".join(f"line {n}" for n in range(1, 13))
+    report = search_note_documents(
+        [("u", "n", note)], regex_span_finder(r"^line (2|10)$"), context_lines=1, max_matches=50,
+    )
+    group, footer = report.split("\n\n")
+    assert group.splitlines() == [
+        'Matched 2 lines in u "n":',
+        "   1 | line 1",
+        ">  2 | line 2",
+        "   3 | line 3",
+        "...",
+        "   9 | line 9",
+        "> 10 | line 10",
+        "  11 | line 11",
+    ]
+    assert page_metadata(footer) == (0, 2, False, None)
+
+
+def test_adjacent_hits_share_one_window_without_ellipsis():
+    note = "hit one\nhit two\nhit three\nhit four\n"
+    report = search_note_documents(
+        [("u", "n", note)], regex_span_finder(r"hit (two|three)"), context_lines=1, max_matches=50,
+    )
+    group, _footer = report.split("\n\n")
+    assert group.splitlines() == [
+        'Matched 2 lines in u "n":',
+        "  1 | hit one",
+        "> 2 | hit two",
+        "> 3 | hit three",
+        "  4 | hit four",
+    ]
+
+
+def test_match_width_crops_long_hit_lines_centred_one_row_per_distant_match():
+    line = "A" * 600 + " NEEDLE1 " + "B" * 600 + " NEEDLE2 " + "C" * 600
+    report = search_note_documents(
+        [("u", "n", line)], span_finder("NEEDLE"), context_lines=0, max_matches=50, match_width=100,
+    )
+    group, footer = report.split("\n\n")
+    assert group.splitlines() == [
+        'Matched 1 lines in u "n":',
+        "1 | …" + line[554:654] + "…",
+        "1 | …" + line[1163:1263] + "…",
+    ]
+    assert page_occurrences(footer) == 2
+    assert page_metadata(footer) == (0, 1, False, None)
+
+
+def test_close_matches_on_a_long_line_merge_into_one_row():
+    line = "A" * 600 + " needle " + "B" * 90 + " needle " + "C" * 600
+    report = search_note_documents(
+        [("u", "n", line)], span_finder("needle"), context_lines=0, max_matches=50, match_width=100,
+    )
+    rows = report.splitlines()
+    hit_rows = [row for row in rows if row.startswith("1 | ")]
+    assert len(hit_rows) == 1  # overlapping windows merge: one row, both matches
+    assert hit_rows[0].count("needle") == 2
+    assert page_occurrences(report) == 2
+
+
+def test_match_width_null_and_zero_disable_the_crop():
+    line = "A" * 1200 + " needle"
+    for match_width in (None, 0):
+        report = search_note_documents(
+            [("u", "n", line)], span_finder("needle"), context_lines=0, max_matches=50, match_width=match_width,
+        )
+        assert f"1 | {line}" in report
+
+
+def test_context_width_crops_context_rows_only():
+    long_context = "C" * 400
+    note = long_context + "\nshort hit\n" + long_context
+    report = search_note_documents(
+        [("u", "n", note)], span_finder("hit"), context_lines=1, max_matches=50, context_width=10,
+    )
+    group, _footer = report.split("\n\n")
+    assert group.splitlines() == [
+        'Matched 1 lines in u "n":',
+        "  1 | " + "C" * 10 + "…",
+        "> 2 | short hit",
+        "  3 | " + "C" * 10 + "…",
+    ]
+    whole = search_note_documents(
+        [("u", "n", note)], span_finder("hit"), context_lines=1, max_matches=50, context_width=None,
+    )
+    assert f"  1 | {long_context}" in whole
+    assert "> 2 | short hit" in whole
+
+
+def test_width_parameters_accept_null_and_zero(monkeypatch):
+    client_for(monkeypatch, "hit\n")
+    for kwargs in (
+        {"context_width": None}, {"context_width": 0},
+        {"match_width": None}, {"match_width": 0},
+        {"context_width": None, "match_width": None},
+    ):
+        result = dispatch("search", {"node_handle": ROOT, "query": "hit", "context_lines": 1, **kwargs})
+        assert "> 1 | hit" in result
+
+
+def test_compile_note_query_returns_match_spans():
+    from workflowy_mcp.note_lines import compile_note_query
+    find = compile_note_query("hit", is_regex=False, case_sensitive=False)
+    assert find("a hit, HIT!") == [(2, 5), (7, 10)]
+    assert find("nothing") == []
+    sensitive = compile_note_query("hit", is_regex=False, case_sensitive=True)
+    assert sensitive("a hit, HIT!") == [(2, 5)]
+    anchored = compile_note_query(r"^hit$", is_regex=True, case_sensitive=False)
+    assert anchored("hit") == [(0, 3)]
+    assert anchored("a hit") == []
+    empty_line = compile_note_query(r"^$", is_regex=True, case_sensitive=False)
+    assert empty_line("") == [(0, 0)]
+
+
+def test_heading_outline_search_returns_compact_rows(monkeypatch):
+    note = "\n".join([
+        "intro", "# 🛰️ MANAGER SESSIONS — the human side", "text",
+        "## What lives here", "more", "## Canonical anchor points",
+    ])
+    client_for(monkeypatch, note)
+    result = dispatch("search", {"node_handle": ROOT, "query": "^#{1,6}\\s", "is_regex": True, "context_lines": 0})
+    source, group, footer = result.split("\n\n")
+    assert source == "Source: live node note."
+    assert group.splitlines() == [
+        f'Matched 3 lines in {ROOT} "{NAME}":',
+        "2 | # 🛰️ MANAGER SESSIONS — the human side",
+        "4 | ## What lives here",
+        "6 | ## Canonical anchor points",
+    ]
+    assert page_metadata(footer) == (0, 3, False, None)
+
+
 def test_each_page_reads_live_source_again_without_retaining_snapshot(monkeypatch):
     client = client_for(monkeypatch, "hit A\nhit B")
     params = {"node_handle": ROOT, "query": "hit", "max_matches": 1, "context_lines": 0}
@@ -571,7 +764,7 @@ def test_each_page_reads_live_source_again_without_retaining_snapshot(monkeypatc
     # Inserting a hit before the previous page shifts positions by design.
     client.get_node.return_value = WorkFlowyNode(id=ROOT, name=NAME, note="hit NEW\nhit A\nhit B")
     second = dispatch("search", {**params, "offset": 1})
-    assert "> 2 | hit A" in second
+    assert "2 | hit A" in second
     assert page_metadata(second) == (1, 1, True, 2)
     assert client.get_node.await_count == client._adopt_coherence_head.await_count == 2
     assert current_operation_cache(required=False) is None
@@ -592,7 +785,7 @@ def test_each_subtree_page_adopts_current_view_without_retaining_prior_view(monk
     # Simulate another operation's publication, never mutate the pinned map.
     monkeypatch.setattr(client._cache_view_publisher, "capture", lambda: next_view)
     second = dispatch("search", {**params, "offset": 1})
-    assert "> 1 | hit NEW A" in second
+    assert "1 | hit NEW A" in second
     assert page_metadata(second) == (1, 1, True, 2)
     assert client._adopt_coherence_head.await_count == 2
     client.get_node.assert_not_awaited()
