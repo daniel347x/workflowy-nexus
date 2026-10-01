@@ -1,10 +1,12 @@
-"""Pure snippet view: the numbered, length-guarded ``beacon.snippet`` output.
+"""Pure read view: the numbered, length-guarded ``beacon.snippet`` output and
+the shared note-read flag set for ``node.read``.
 
-ONE normalizer and ONE renderer for the agent-facing snippet view. They read
-only the client's snippet result dict (the internal carrier of the engine's
-live disk read) and pure parameter mappings. No I/O, no caching, no transport;
-numbered rows are produced only by ``note_lines.format_note_lines`` — the same
-formatter ``node.read`` uses.
+ONE guard core (``render_guarded_lines``) and its two wrappers: the snippet
+renderer (``render_snippet_view``) and the note-read plan/normalizer used by
+the public ``node.read`` front. They read only the client's snippet result
+dict, pure parameter mappings, or a semantic note — no I/O, no caching, no
+transport; numbered rows are produced only by
+``note_lines.format_note_lines`` — the same formatter ``node.read`` uses.
 """
 
 from __future__ import annotations
@@ -16,6 +18,9 @@ from .mcp_api_registry import OperationValidationError
 from .note_lines import format_note_lines, validate_line_integer
 
 DEFAULT_MAX_LINES = 64
+# node.read / anchor.point.read guard threshold (Dan, 2026-10-01): 300 head +
+# 100 tail. beacon.snippet keeps its own function-sized default (64).
+DEFAULT_NOTE_MAX_LINES = 400
 BYTES_PER_TOKEN_ESTIMATE = 3
 
 
@@ -37,7 +42,7 @@ class SnippetViewOptions:
 #   id=snippet-view@normalize,
 #   slice_labels=nexus--mcp-api,ra-read-text-snippet,
 #   kind=ast,
-#   comment=THE one snippet-view normalizer: validates and defaults the beacon.snippet view knobs (numbering, coordinates, explicit window, context, max_lines guard, size_only) into one frozen SnippetViewOptions; pure, no I/O.
+#   comment=THE one snippet-side normalizer: validates and defaults the beacon.snippet view knobs (numbering, coordinates, explicit window, context, max_lines guard, size_only) into one frozen SnippetViewOptions; the note-read twin for node.read/anchor.point.read is normalize_note_view_params. Pure, no I/O.
 # ]
 def normalize_snippet_view_params(params: Mapping[str, Any]) -> SnippetViewOptions:
     """Validate and default the ``beacon.snippet`` view parameters."""
@@ -113,32 +118,37 @@ def normalize_snippet_view_params(params: Mapping[str, Any]) -> SnippetViewOptio
 
 
 # @beacon[
-#   id=snippet-view@render,
-#   slice_labels=nexus--mcp-api,ra-read-text-snippet,
+#   id=snippet-view@guard,
+#   slice_labels=nexus--mcp-api,ra-read-text-snippet,ra-snippet-range,node-ops,
 #   kind=ast,
-#   comment=THE one snippet-view renderer: numbers the engine's live lines like node.read through note_lines.format_note_lines under a one-line size header, applies the head+tail max_lines guard with ONE elision row naming the hidden range, and honors explicit start_line/end_line/limit windows in file or symbol-relative coordinates; pure, no I/O, never re-reads the file.
+#   comment=THE one head+tail guard core behind beacon.snippet AND node.read (and the future anchor.point.read): clamps a span to max_lines rows (head + tail, ONE elision row naming the hidden range and the start_line/end_line window that reads it back), honors explicit start_line/end_line/limit windows in file or span-relative coordinates, and composes the one-line size header from the caller's header_prefix ("snippet: <file> | " vs "note: "). Pure, no I/O; render_snippet_view and the node-read front are thin wrappers over this.
 # ]
-def render_snippet_view(result: Mapping[str, Any], options: SnippetViewOptions) -> str:
-    """Render the client snippet dict into the agent-facing snippet view.
+def render_guarded_lines(
+    lines: Sequence[str],
+    span_start: int,
+    span_end: int,
+    header_prefix: str,
+    options: SnippetViewOptions,
+    *,
+    with_header: bool,
+) -> str:
+    """THE shared head+tail guard core.
 
-    Reads exactly the carrier keys ``file_lines``, ``core_start_line``,
-    ``core_end_line`` and ``file_path``; a missing or wrongly-typed key raises
-    ``KeyError``/``TypeError`` (the caller maps that to ``source_read_failed``).
-    An explicit window outside the file raises ``OperationValidationError``.
+    ``lines`` is the whole document; ``span_start``/``span_end`` are the
+    1-based inclusive span to show (clamped here, exactly as the snippet
+    renderer always clamped them). ``header_prefix`` is the exact text of the
+    size header inside the brackets before ``lines`` — ``"snippet: ‹path› | "``
+    for beacon.snippet, ``"note: "`` for a note view. ``with_header`` decides
+    whether the size header prefixes the rows: beacon.snippet hides it in
+    ``numbering: "none"`` mode, while a guarded or size-only note view always
+    shows it. Byte-for-byte, this is the body that lived in
+    ``render_snippet_view``; the wrappers only choose the label and the
+    header policy.
     """
-    file_lines = result["file_lines"]
-    core_start_line = result["core_start_line"]
-    core_end_line = result["core_end_line"]
-    file_path = result["file_path"]
-    total_lines = len(file_lines)
+    total_lines = len(lines)
 
-    if total_lines == 0:
-        if options.numbering == "none" and not options.size_only:
-            return ""
-        return f"[snippet: {file_path} | empty file]"
-
-    span_start = min(max(1, int(core_start_line)), total_lines)
-    span_end = min(max(span_start, int(core_end_line)), total_lines)
+    span_start = min(max(1, int(span_start)), total_lines)
+    span_end = min(max(span_start, int(span_end)), total_lines)
     span_length = span_end - span_start + 1
 
     def to_file(value: int) -> int:
@@ -227,18 +237,18 @@ def render_snippet_view(result: Mapping[str, Any], options: SnippetViewOptions) 
         ]
 
     byte_count = sum(
-        len(line.encode("utf-8")) + 1 for line in file_lines[span_start - 1 : span_end]
+        len(line.encode("utf-8")) + 1 for line in lines[span_start - 1 : span_end]
     )
     token_estimate = -(-byte_count // BYTES_PER_TOKEN_ESTIMATE)
     header = (
-        f"[snippet: {file_path} | lines {span_start}-{span_end} of {total_lines} | "
+        f"[{header_prefix}lines {span_start}-{span_end} of {total_lines} | "
         f"{span_length} lines, {byte_count} bytes, ~{token_estimate} tokens]"
     )
     if options.numbering == "relative":
         header = header[:-1] + f" | relative 1 = line {span_start}]"
 
     if options.size_only:
-        return header
+        return header if with_header else ""
 
     displayed_numbers = [
         number
@@ -263,16 +273,191 @@ def render_snippet_view(result: Mapping[str, Any], options: SnippetViewOptions) 
             else:
                 pieces.append(f"{'...':>{width}} | {sentence}")
         if options.numbering == "none":
-            pieces.append("\n".join(file_lines[run_start - 1 : run_end]))
+            pieces.append("\n".join(lines[run_start - 1 : run_end]))
         else:
             pieces.append(
                 format_note_lines(
-                    file_lines[run_start - 1 : run_end],
+                    lines[run_start - 1 : run_end],
                     start_line=display(run_start),
                     width=width,
                 )
             )
 
-    if options.numbering == "none":
+    if not with_header:
         return "\n".join(pieces)
     return header + "\n" + "\n".join(pieces)
+
+
+# @beacon[
+#   id=snippet-view@render,
+#   slice_labels=nexus--mcp-api,ra-read-text-snippet,
+#   kind=ast,
+#   comment=THE snippet-side wrapper over the one shared guard core (render_guarded_lines): labels the size header "snippet: <file>" and hides it in numbering='none' mode exactly as before; the same core serves node.read's note view under a "note:" label, so the two verbs can never drift. Pure, no I/O, never re-reads the file.
+# ]
+def render_snippet_view(result: Mapping[str, Any], options: SnippetViewOptions) -> str:
+    """Render the client snippet dict into the agent-facing snippet view.
+
+    Reads exactly the carrier keys ``file_lines``, ``core_start_line``,
+    ``core_end_line`` and ``file_path``; a missing or wrongly-typed key raises
+    ``KeyError``/``TypeError`` (the caller maps that to ``source_read_failed``).
+    An explicit window outside the file raises ``OperationValidationError``.
+    """
+    file_lines = result["file_lines"]
+    core_start_line = result["core_start_line"]
+    core_end_line = result["core_end_line"]
+    file_path = result["file_path"]
+    total_lines = len(file_lines)
+
+    if total_lines == 0:
+        if options.numbering == "none" and not options.size_only:
+            return ""
+        return f"[snippet: {file_path} | empty file]"
+
+    return render_guarded_lines(
+        file_lines,
+        core_start_line,
+        core_end_line,
+        f"snippet: {file_path} | ",
+        options,
+        with_header=options.size_only or options.numbering != "none",
+    )
+
+
+@dataclass(frozen=True)
+class NoteReadPlan:
+    """ONE validated public note-read flag set (``node.read`` today; the
+    future ``anchor.point.read`` shares it).
+
+    ``offset``/``limit`` are the merged window in the exact shape
+    ``_node_read_impl`` already takes (``start_line``/``end_line`` fold into
+    them); ``with_line_numbers`` merges the ``numbering`` alias; ``view``
+    carries the shared guard knobs in the one ``SnippetViewOptions`` shape
+    (note profile: whole-document span, no context, no explicit window).
+    """
+
+    offset: int | None
+    limit: int | None
+    with_line_numbers: bool
+    view: SnippetViewOptions
+
+
+# @beacon[
+#   id=snippet-view@note-read,
+#   slice_labels=nexus--mcp-api,ra-read-text-snippet,node-ops,
+#   kind=ast,
+#   comment=THE one note-read flag set: validates and merges node.read's two window spellings (offset XOR start_line, limit XOR end_line), the numbering/with_line_numbers alias pair, and the shared guard knobs (max_lines default 400 = 300 head + 100 tail, 0 = off; size_only) into one NoteReadPlan for the public read front. Internal callers never pass through here, so they read unguarded. Pure, no I/O.
+# ]
+def normalize_note_view_params(params: Mapping[str, Any]) -> NoteReadPlan:
+    """Validate and default the shared note-read view parameters.
+
+    One guard, one flag set with ``beacon.snippet``: ``max_lines`` /
+    ``size_only`` / ``start_line`` / ``end_line`` / ``limit`` / ``numbering``
+    / ``coordinates`` mean the same here (a note's span is the whole
+    document, so ``relative`` numbering and coordinates coincide with
+    ``file``); ``offset`` and ``with_line_numbers`` are node.read's native
+    spellings of the window and the numbered gutter, and ``context`` is
+    snippet-only (refused by the node.read schema before this runs).
+    """
+    offset = params.get("offset")
+    limit = params.get("limit")
+    start_line = params.get("start_line")
+    end_line = params.get("end_line")
+    numbering = params.get("numbering")
+    coordinates = params.get("coordinates")
+    max_lines = params.get("max_lines", DEFAULT_NOTE_MAX_LINES)
+    size_only = params.get("size_only", False)
+    with_line_numbers = params.get("with_line_numbers")
+
+    if with_line_numbers is not None and not isinstance(with_line_numbers, bool):
+        raise OperationValidationError(
+            "invalid_parameter_type", "with_line_numbers must be a boolean"
+        )
+    if offset is not None and start_line is not None:
+        raise OperationValidationError(
+            "invalid_parameter_combination",
+            "pass offset or start_line, not both",
+        )
+    if end_line is not None and limit is not None:
+        raise OperationValidationError(
+            "invalid_parameter_combination",
+            "pass end_line or limit, not both",
+        )
+
+    for name, value in (("start_line", start_line), ("end_line", end_line)):
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise OperationValidationError(
+                "invalid_parameter_type", f"{name} must be an integer"
+            )
+        validate_line_integer(value, name, 1)
+    if offset is not None:
+        validate_line_integer(offset, "offset", 0)
+    if limit is not None:
+        validate_line_integer(limit, "limit", 1)
+    validate_line_integer(max_lines, "max_lines", 0)
+    if not isinstance(size_only, bool):
+        raise OperationValidationError(
+            "invalid_parameter_type", "size_only must be a boolean"
+        )
+    if coordinates is not None and coordinates not in ("file", "relative"):
+        raise OperationValidationError(
+            "invalid_enum_value", "coordinates must be one of: file, relative"
+        )
+    if numbering is not None and numbering not in ("file", "relative", "none"):
+        raise OperationValidationError(
+            "invalid_enum_value", "numbering must be one of: file, relative, none"
+        )
+
+    if start_line is not None:
+        offset = start_line - 1
+        if end_line is not None:
+            if end_line < start_line:
+                raise OperationValidationError(
+                    "invalid_parameter_value", "end_line must be >= start_line"
+                )
+            limit = end_line - start_line + 1
+    elif end_line is not None:
+        limit = end_line
+
+    # numbering is the shared alias of with_line_numbers ('relative' is a
+    # note's 'file': the span is the whole document). Both given and
+    # disagreeing is loud; both agreeing, or either alone, merges.
+    numbered_by_numbering: bool | None = None
+    if numbering is not None:
+        numbered_by_numbering = numbering != "none"
+    if numbered_by_numbering is not None and with_line_numbers is not None:
+        if bool(with_line_numbers) != numbered_by_numbering:
+            raise OperationValidationError(
+                "invalid_parameter_combination",
+                "pass numbering or with_line_numbers, not both",
+            )
+    numbered = (
+        numbered_by_numbering
+        if numbered_by_numbering is not None
+        else bool(with_line_numbers)
+    )
+
+    if size_only and any(
+        value is not None for value in (offset, limit, start_line, end_line)
+    ):
+        raise OperationValidationError(
+            "invalid_parameter_combination",
+            "size_only cannot be combined with offset, start_line, end_line, or limit",
+        )
+
+    return NoteReadPlan(
+        offset=offset,
+        limit=limit,
+        with_line_numbers=numbered,
+        view=SnippetViewOptions(
+            numbering="file" if numbered else "none",
+            coordinates="file",
+            start_line=None,
+            end_line=None,
+            limit=None,
+            context=0,
+            max_lines=max_lines,
+            size_only=size_only,
+        ),
+    )
