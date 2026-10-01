@@ -589,6 +589,126 @@ def test_note_edits_first_occurrence_only_per_edit(monkeypatch):
     assert request.note == "bar and foo"
 
 
+# --- note_edits item-level aliases: oldText/newText for search/replace (O7RP65) ---
+
+
+def test_note_edits_accepts_oldtext_newtext_aliases(monkeypatch):
+    """An item shaped {oldText, newText} edits identically to {search, replace}
+    (the filesystem edit_file grammar, accepted per item)."""
+    current = _fake_node_with_dump(note="foo and bar")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=current)
+    updated = _fake_node_with_dump()
+    client.update_node = AsyncMock(return_value=updated)
+    _patch_boundary(monkeypatch, client)
+
+    result = asyncio.run(
+        server.edit_node(
+            "uuid-1",
+            note_edits=[{"oldText": "foo", "newText": "foobar"}],
+        )
+    )
+
+    request = client.update_node.call_args[0][1]
+    assert request.note == "foobar and bar"
+    metadata, diff = _parse_edit_report(result)
+    assert metadata["success"] is True
+    assert metadata["edits_applied"] == 1
+    assert metadata["edit_results"] == [{"ordinal": 0, "matched": True, "index": 0}]
+    assert "-foo and bar" in diff
+    assert "+foobar and bar" in diff
+
+
+def test_note_edits_accepts_mixed_alias_and_canonical_keys(monkeypatch):
+    """Mixing both spellings across items (and within one item) is accepted:
+    keys are read after alias resolution, so any combination works."""
+    current = _fake_node_with_dump(note="foo and bar")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=current)
+    updated = _fake_node_with_dump()
+    client.update_node = AsyncMock(return_value=updated)
+    _patch_boundary(monkeypatch, client)
+
+    asyncio.run(
+        server.edit_node(
+            "uuid-1",
+            note_edits=[
+                {"oldText": "foo", "replace": "FOO"},   # alias + canonical, mixed
+                {"search": "bar", "newText": "BAR"},    # canonical + alias, mixed
+            ],
+        )
+    )
+
+    request = client.update_node.call_args[0][1]
+    assert request.note == "FOO and BAR"
+
+
+def test_note_edits_alias_canonical_conflict_different_values_rejected(monkeypatch):
+    """An alias and its canonical key in ONE item with DIFFERENT values is a
+    loud per-item rejection naming both keys; NO write occurs."""
+    current = _fake_node_with_dump(note="foo and bar")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=current)
+    client.update_node = AsyncMock()
+    _patch_boundary(monkeypatch, client)
+
+    with pytest.raises(
+        ValueError,
+        match=r"note_edits\[0\]: keys 'oldText' and 'search' are both present with different values",
+    ):
+        asyncio.run(
+            server.edit_node(
+                "uuid-1",
+                note_edits=[{"search": "foo", "oldText": "bar", "replace": "x"}],
+            )
+        )
+
+    client.update_node.assert_not_called()
+
+
+def test_note_edits_alias_canonical_identical_values_accepted(monkeypatch):
+    """An alias and its canonical key with IDENTICAL values are harmless:
+    accepted, the alias key dropped, and the edit behaves exactly like the
+    canonical-only spelling (deliberately different from the top-level
+    param-alias rule, which rejects even identical)."""
+    current = _fake_node_with_dump(note="foo and bar")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=current)
+    updated = _fake_node_with_dump()
+    client.update_node = AsyncMock(return_value=updated)
+    _patch_boundary(monkeypatch, client)
+
+    asyncio.run(
+        server.edit_node(
+            "uuid-1",
+            note_edits=[{"search": "foo", "oldText": "foo", "newText": "FOO"}],
+        )
+    )
+
+    request = client.update_node.call_args[0][1]
+    assert request.note == "FOO and bar"
+
+
+def test_note_edits_accepts_json_string_with_alias_keys(monkeypatch):
+    """The stringified-JSON form accepts alias keys too (same normalization)."""
+    current = _fake_node_with_dump(note="foo baz")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=current)
+    updated = _fake_node_with_dump()
+    client.update_node = AsyncMock(return_value=updated)
+    _patch_boundary(monkeypatch, client)
+
+    asyncio.run(
+        server.edit_node(
+            "uuid-1",
+            note_edits=json.dumps([{"oldText": "baz", "newText": "qux"}]),
+        )
+    )
+
+    request = client.update_node.call_args[0][1]
+    assert request.note == "foo qux"
+
+
 # --- Combining search-and-replace with disjoint fields (name / layout_mode) ---
 
 

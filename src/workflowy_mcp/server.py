@@ -214,6 +214,7 @@ from .mcp_api_registry import (
     OperationRegistry,
     OperationSpec,
     OperationValidationError,
+    apply_item_aliases,
     dispatch_operation,
     make_error,
     make_job_record,
@@ -13156,6 +13157,17 @@ async def _node_edit_impl(
     )
 
 
+# note_edits item-level aliases (O7RP65): the filesystem edit_file spelling
+# oldText/newText is accepted per item as an exact alias for search/replace,
+# because agents that edit both disk files and Workflowy notes mix the two
+# grammars (a three-times-confirmed cross-session error class). Applied per
+# item BEFORE the closed-key check: a mixed item (one key from each pair) is
+# accepted, identical values are accepted with the alias key dropped, and a
+# conflicting pair with DIFFERENT values still fails loudly per item. The
+# top-level param-alias rule (reject even when identical) is unchanged.
+_NOTE_EDIT_ITEM_ALIASES = {"oldText": "search", "newText": "replace"}
+
+
 # @beacon[
 #   id=server@_node_edit_core,
 #   slice_labels=nexus-core-v1,nexus--tags,node-ops,
@@ -13292,6 +13304,10 @@ async def _node_edit_core(
                     f"note_edits[{i}] must be an object {{'search', 'replace'?, 'replace_all'?}}; "
                     f"got {type(item).__name__}."
                 )
+            # Item-level aliases (_NOTE_EDIT_ITEM_ALIASES, O7RP65) resolve
+            # BEFORE the closed-key check, so oldText/newText never reach the
+            # unknown-field rejection below.
+            item = apply_item_aliases(item, _NOTE_EDIT_ITEM_ALIASES, label=f"note_edits[{i}]")
             # Closed grammar: an unknown key is rejected, never ignored. This
             # matters because an omitted `replace` is a DELETION by contract
             # (single-form parity), so a misspelled key such as 'replacement'
@@ -27796,7 +27812,10 @@ def build_node_registry() -> OperationRegistry:
                         "type": ["array", "string", "null"],
                         "description": (
                             "Sequential {search, replace?, replace_all?} note edits; omitted/null replace "
-                            "means deletion. Optional replace_all must be Boolean (null is invalid), "
+                            "means deletion. Each item may use the filesystem edit_file spelling "
+                            "oldText/newText as an exact alias for search/replace (mixing both spellings "
+                            "in one item is allowed); a conflicting pair with different values is rejected "
+                            "loudly. Optional replace_all must be Boolean (null is invalid), "
                             "overrides the top-level default per entry, and may explicitly be false. "
                             "Same exact-first / Unicode-space-fold-with-source-context-preservation / "
                             "near-miss authority; all entries validate before live read/write. "

@@ -953,6 +953,46 @@ def _apply_param_aliases(
     return normalized
 
 
+def apply_item_aliases(
+    item: dict[str, Any],
+    aliases: Mapping[str, str],
+    label: str | None = None,
+) -> dict[str, Any]:
+    """Resolve legacy alias keys inside ONE nested batch item.
+
+    Item-level sibling of :func:`_apply_param_aliases`, for batch payloads
+    whose entries carry their own closed key grammar (e.g. ``node.edit``'s
+    ``note_edits`` items, which accept the filesystem ``edit_file`` spelling
+    ``oldText``/``newText`` as aliases of ``search``/``replace``). Two
+    deliberate differences from the top-level rule: (1) a conflict is loud
+    ONLY when the alias and its canonical key carry DIFFERENT values --
+    identical values are accepted and the alias key dropped, because an
+    agent mixing both spellings of one value in one item is not an
+    ambiguity; (2) the error is a plain ``ValueError`` (the nested item is
+    validated in the handler layer, not at the registry boundary) and
+    ``label`` prefixes it so the rejection names the offending entry.
+    """
+
+    if not any(alias_key in item for alias_key in aliases):
+        return item
+    normalized = dict(item)
+    for alias_key, canonical_key in aliases.items():
+        if alias_key not in normalized:
+            continue
+        if canonical_key in normalized:
+            if normalized[canonical_key] == normalized[alias_key]:
+                normalized.pop(alias_key)
+                continue
+            prefix = f"{label}: " if label else ""
+            raise ValueError(
+                f"{prefix}keys {alias_key!r} and {canonical_key!r} are both "
+                f"present with different values; pass only {canonical_key!r} "
+                "(the alias is accepted only without its canonical key)"
+            )
+        normalized[canonical_key] = normalized.pop(alias_key)
+    return normalized
+
+
 def _apply_harmless_param_drop(
     spec: OperationSpec, params: dict[str, Any]
 ) -> dict[str, Any]:
