@@ -617,6 +617,10 @@ def _install_estate_env(monkeypatch, note: str):
     client = WorkFlowyClientNexus.__new__(WorkFlowyClientNexus)
     client._get_nodes_export_cache_nodes = lambda: [dict(n) for n in _EST_CACHE]
     monkeypatch.setattr(server, "get_client", lambda: client)
+    # CF-11: the estate's entry-resolution map reads the ONE pinned source
+    # (_anchor_cache_by_id), so the fake cache feeds THAT reader.
+    monkeypatch.setattr(server, "_anchor_cache_by_id",
+                        lambda: {n["id"]: dict(n) for n in _EST_CACHE})
     seen: dict = {}
 
     async def fake_read(node_id, as_raw_node=True, **kw):

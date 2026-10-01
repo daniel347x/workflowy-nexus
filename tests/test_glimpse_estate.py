@@ -116,6 +116,10 @@ def _install_note(monkeypatch, note: str, *, name: str = "Estate AP"):
 def _install_env(monkeypatch, note: str, *, groups: list | None = None):
     """Client + note + (optionally) slice-group config fakes."""
     monkeypatch.setattr(srv, "get_client", _make_client)
+    # CF-11: the estate's entry-resolution map reads the ONE pinned source
+    # (_anchor_cache_by_id), so the fake cache feeds THAT reader.
+    monkeypatch.setattr(srv, "_anchor_cache_by_id",
+                        lambda: {n["id"]: dict(n) for n in _CACHE_NODES})
     seen = _install_note(monkeypatch, note)
     async def fake_cfg(target_tab):
         return (groups or [], None, dict(_POSTFIXES), ["wfy-suppress"], {})
