@@ -31,9 +31,10 @@ def test_lightning_registry_inventory_and_describe_contract():
         "render_tags",
         "render_search",
         "render_symbols",
+        "render_nodes",
     ]
     assert registry.resolve("gather").side_effects == ("pure_read", "modal_push")
-    for verb in ("render_tags", "render_search", "render_symbols"):
+    for verb in ("render_tags", "render_search", "render_symbols", "render_nodes"):
         spec = registry.resolve(verb)
         assert spec.side_effects == ("render", "modal_push", "artifact_write")
         assert spec.async_mode == "never"
@@ -45,6 +46,7 @@ def test_lightning_registry_inventory_and_describe_contract():
         "render_tags",
         "render_search",
         "render_symbols",
+        "render_nodes",
         "describe",
     ]
     for retired in (

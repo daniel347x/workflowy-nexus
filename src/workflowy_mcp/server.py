@@ -36183,10 +36183,10 @@ def build_glimpse_registry() -> OperationRegistry:
 #   role=build_lightning_rod_registry(),
 #   slice_labels=nexus--mcp-api,nexus--md-preview,
 #   kind=ast,
-#   comment=Assembly point for the render-only progressive-disclosure Lightning Rod family. Four tight schemas dissolve the legacy mode mega-schema while every handler fixes one mode and delegates to the one hoisted legacy authority. Permanent mutation vocabulary is intentionally absent. match_scope default is name-only for the tag-search modes (gather/render_tags) and name_and_note for the free-text mode (render_search).,
+#   comment=Assembly point for the render-only progressive-disclosure Lightning Rod family. Five tight schemas dissolve the legacy mode mega-schema while every handler fixes one mode and delegates to the one hoisted legacy authority. render_nodes ([ap:OSQHRG]) is render_symbols NAMED FOR NODES: without root_handles it resolves every item as a NODE via the ONE shared resolve_uuid_or_anchor_point_handle and defaults the scope to the resolved nodes themselves (a {symbol} item or an unresolvable string refuses loud -- symbols need root_handles), then delegates to the ONE render_symbols path, so the wire still carries mode=render_symbols (no new lightning mode, no extension change). Permanent mutation vocabulary is intentionally absent. match_scope default is name-only for the tag-search modes (gather/render_tags) and name_and_note for the free-text mode (render_search).,
 # ]
 def build_lightning_rod_registry() -> OperationRegistry:
-    """Build the four-operation render-only ``lightning_rod`` registry."""
+    """Build the five-operation render-only ``lightning_rod`` registry."""
 
     registry = OperationRegistry(
         "lightning_rod",
@@ -36198,7 +36198,9 @@ def build_lightning_rod_registry() -> OperationRegistry:
         ),
     )
 
-    async def _call(mode: str, params: dict[str, Any]) -> Any:
+    async def _call(
+        mode: str, params: dict[str, Any], operation_verb: str | None = None
+    ) -> Any:
         # SELECTION-scope default per mode: the tag-search modes (gather,
         # render_tags) default to 'name' (trailing-region tag search); the
         # FREE-TEXT mode (render_search) keeps 'name_and_note' (its match_scope
@@ -36245,7 +36247,13 @@ def build_lightning_rod_registry() -> OperationRegistry:
                 output_file=params.get("output_file"),
             )
         result = await _lightning_rod_legacy_impl(**kwargs)
-        return _render_family_result_or_error(registry, mode, result)
+        # operation_verb ([ap:OSQHRG]): render_nodes delegates to the
+        # render_symbols path, but its failures must report the verb the
+        # CALLER used -- the envelope names the operation, never the
+        # delegated mode. Other verbs pass None and keep mode.
+        return _render_family_result_or_error(
+            registry, operation_verb or mode, result
+        )
 
     async def _gather(params: dict[str, Any]) -> Any:
         return await _call("gather", params)
@@ -36258,6 +36266,96 @@ def build_lightning_rod_registry() -> OperationRegistry:
 
     async def _render_symbols(params: dict[str, Any]) -> Any:
         return await _call("render_symbols", params)
+
+    async def _render_nodes(params: dict[str, Any]) -> Any:
+        # render_nodes ([ap:OSQHRG]): render_symbols NAMED FOR NODES -- a
+        # discoverable sibling, not a hidden alias. The ONLY behavioral
+        # difference is the root defaulting rule: when `root_handles` is
+        # absent, every listed item must resolve AS A NODE (exact/prefix UUID,
+        # bracketed hex, or [ap:CORE], via the ONE shared
+        # resolve_uuid_or_anchor_point_handle) and the resolved nodes
+        # THEMSELVES become the scope -- so one node renders alone with its
+        # note (a single root's LCA is itself, so no ancestor chain rides
+        # along) and several nodes connect through their LCA spine. A
+        # {symbol: ...} item, or an unresolvable string, without root_handles
+        # is a LOUD teaching error: symbols need root_handles to scope their
+        # resolution. Everything else delegates to the ONE render_symbols path
+        # via _call, so the render stays mode: render_symbols -- no new
+        # lightning mode, no wire or extension change; push_to_modal and the
+        # modal readback work unchanged.
+        if not params.get("root_handles"):
+            params = dict(params)  # never mutate the caller's validated dict
+
+            def _refuse(error: str, **extra_keys: Any) -> dict[str, Any]:
+                # The render-family error boundary standardizes the refusal
+                # (operation=lightning_rod.render_nodes, code
+                # lightning_request_failed, the raw refusal under
+                # error.extra.legacy_result) exactly like an impl failure
+                # would be via _call -- ONE seam, no second dialect.
+                payload: dict[str, Any] = {"success": False, "error": error}
+                payload.update(extra_keys)
+                return _render_family_result_or_error(registry, "render_nodes", payload)
+
+            _items = _normalize_render_symbols_items(params.get("symbols"))
+            if not _items.get("ok"):
+                return _refuse(
+                    _items.get("error")
+                    or "render_nodes symbols normalization failed."
+                )
+            if not _items["handles"]:
+                return _refuse(
+                    "render_nodes requires a non-empty `symbols` list of "
+                    "node handles (UUIDs / [ap:CORE] AP-IDs), or explicit "
+                    "root_handles when the list names code symbols."
+                )
+            from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
+
+            try:
+                # THE operation's pinned cache map (S03 §8.1) -- the ONE
+                # sanctioned acquisition (the self-loading loader form is
+                # fence-banned), same snapshot seam the render itself reads.
+                cache_by_id = _current_cache_by_id()
+            except Exception as e:  # noqa: BLE001
+                return _refuse(
+                    f"/nodes-export cache unavailable ({e}); call "
+                    "workflowy_refresh_nodes_export_cache and retry."
+                )
+            resolved_roots: list[str] = []
+            for _item in _items["raw"]:
+                if isinstance(_item, dict) and "symbol" in _item:
+                    return _refuse(
+                        "render_nodes without root_handles renders NODES "
+                        f"only: item {_item['symbol']!r} is a code symbol, "
+                        "and symbol resolution needs root_handles to scope "
+                        "it. Pass root_handles (as render_symbols does), or "
+                        "resolve the symbol first with beacon.resolve."
+                    )
+                _handle = _item if isinstance(_item, str) else _item.get("uuid")
+                _h = resolve_uuid_or_anchor_point_handle(str(_handle), cache_by_id)
+                if _h.get("resolved_uuid"):
+                    resolved_roots.append(str(_h["resolved_uuid"]))
+                elif _h.get("candidates"):
+                    return _refuse(
+                        f"render_nodes item {_handle!r} did not resolve "
+                        "exactly, but its prefix matches multiple nodes -- "
+                        "did you mean one of these? Retry with an exact "
+                        "UUID (or pass root_handles).",
+                        candidates=_h["candidates"],
+                        matched_prefix_len=_h.get("matched_prefix_len"),
+                        truncated=_h.get("truncated", 0),
+                    )
+                else:
+                    return _refuse(
+                        f"render_nodes item {_handle!r} did not resolve to "
+                        "a node in the /nodes-export cache. Without "
+                        "root_handles every item must be a node handle "
+                        "(UUID / [ap:CORE]); a mapped code symbol needs "
+                        "explicit root_handles (or beacon.resolve first). "
+                        "The cache may also be stale -- call "
+                        "workflowy_refresh_nodes_export_cache and retry."
+                    )
+            params["root_handles"] = resolved_roots
+        return await _call("render_symbols", params, operation_verb="render_nodes")
 
     root_handle = {
         "type": "string",
@@ -36412,7 +36510,9 @@ def build_lightning_rod_registry() -> OperationRegistry:
                 "Render a dynamic tag-free selection of mapped symbols, UUIDs, "
                 "and [ap:CORE] handles. symbols = mixed list; root_handles "
                 "(required) scopes resolution, its LCA becomes the root. "
-                "Markdown-only."
+                "`render_nodes` is the same capability, named for nodes "
+                "(there root_handles is optional: the listed nodes are the "
+                "default scope). Markdown-only."
             ),
             side_effects=("render", "modal_push", "artifact_write"),
             async_mode="never",
@@ -36423,17 +36523,53 @@ def build_lightning_rod_registry() -> OperationRegistry:
                 "additionalProperties": False,
             },
             returns={
-                "description": render_returns["description"] + " Items accept strings or exactly one of {uuid, symbol} plus optional boolean expand; AP-IDs are accepted in this ephemeral read mode. Unresolved/ambiguous/out-of-scope items remain non-fatal and are reported in-band and structurally. Suppression is absolute: candidates under a #wfy-suppress'd ancestor are dropped before bucketing (all_suppressed), the same rule every beacon symbol resolution (beacon.snippet, beacon.resolve, beacon.tags.ensure/remove) follows; the list is read from the connected Workflowy tab. Markdown-only remains implementation-enforced when as_markdown=false is supplied."
+                "description": render_returns["description"] + " Items accept strings or exactly one of {uuid, symbol} plus optional boolean expand; AP-IDs are accepted in this ephemeral read mode. Unresolved/ambiguous/out-of-scope items remain non-fatal and are reported in-band and structurally. Suppression is absolute: candidates under a #wfy-suppress'd ancestor are dropped before bucketing (all_suppressed), the same rule every beacon symbol resolution (beacon.snippet, beacon.resolve, beacon.tags.ensure/remove) follows; the list is read from the connected Workflowy tab. Markdown-only remains implementation-enforced when as_markdown=false is supplied. `render_nodes`: the same capability, named for nodes."
             },
             examples=(
                 {"call": {"verb": "render_symbols", "params": {"root_handles": "UUID", "symbols": ["handler", {"uuid": "[ap:K7M2QF]", "expand": True}]}}},
             ),
-            related=("beacon.snippet", "beacon.resolve"),
+            related=("lightning_rod.render_nodes", "beacon.snippet", "beacon.resolve"),
             handler=_render_symbols,
             param_aliases={
                 "root_uuids": "root_handles",
                 **legacy_view_alias,
             },
+            domain_error_codes=("lightning_request_failed",),
+        )
+    )
+
+    registry.register(
+        OperationSpec(
+            family="lightning_rod",
+            verb="render_nodes",
+            cache_backed=True,
+            summary=(
+                "Render one or more NODES by UUID / [ap:CORE] handle (mapped "
+                "symbols too) -- the same capability as render_symbols, named "
+                "for nodes. root_handles optional: when omitted, the listed "
+                "nodes themselves are the scope, so one node renders ALONE "
+                "with its note and several nodes connect through their LCA "
+                "spine; expand:true still pulls a subtree. Explicit "
+                "root_handles overrides the default."
+            ),
+            side_effects=("render", "modal_push", "artifact_write"),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": symbols_properties,
+                "required": ["symbols"],
+                "additionalProperties": False,
+            },
+            returns={
+                "description": render_returns["description"] + " `render_nodes`: the same capability as render_symbols, named for nodes. Without root_handles every item must resolve as a NODE (UUID, its unique prefixes, bracketed hex, or [ap:CORE]) -- a mapped code symbol then needs explicit root_handles, or beacon.resolve first; one node renders alone with its note, several nodes share their LCA spine, and disjoint trees are a loud error."
+            },
+            examples=(
+                {"call": {"verb": "render_nodes", "params": {"symbols": ["[ap:K7M2QF]"]}}, "note": "Render one Anchor Point alone: the node itself is the default scope."},
+                {"call": {"verb": "render_nodes", "params": {"symbols": ["[ap:K7M2QF]", {"uuid": "UUID", "expand": True}]}}},
+            ),
+            related=("lightning_rod.render_symbols", "beacon.snippet", "beacon.resolve"),
+            handler=_render_nodes,
+            param_aliases={"root_uuids": "root_handles", **legacy_view_alias},
             domain_error_codes=("lightning_request_failed",),
         )
     )
