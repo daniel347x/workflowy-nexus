@@ -12452,12 +12452,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # UUID hallucination tolerance: if exact match fails, resolve via the
         # SHARED Layer-1 UUID primitive (resolve_uuid_like_node_handle, which
         # wraps the same prefix kernel the anchor tools and SCRY use). A UNIQUE
-        # prefix match is adopted silently; an AMBIGUOUS prefix is NOT guessed
-        # (we leave beacon_node None and fall through to the not-found error
-        # below, preserving the prior behavior of this resolver, which never
-        # surfaced a multi-match 'did you mean?' list -- the primitive returns
-        # the candidate list, but this caller's miss-POLICY deliberately ignores
-        # it).
+        # prefix match is adopted silently. An AMBIGUOUS prefix ([ap:G5C9BX])
+        # is a LOUD 'did you mean?' -- the kernel's {uuid, name} candidate list
+        # is rendered into the error message and attached to the exception, so
+        # the caller self-corrects in one step; it is NEVER silently picked and
+        # NEVER masked as a generic not-found (upstream, the shared snippet
+        # body detects the ambiguity by the attached candidates and does not
+        # run its symbol fallback for it -- the same stop-on-ambiguity
+        # invariant Layer 3 enforces).
         if not beacon_node:
             _handle = resolve_uuid_like_node_handle(beacon_node_id, nodes_by_id)
             _resolved = _handle.get("resolved_uuid")
@@ -12466,6 +12468,24 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 logger.info(
                     f"beacon_get_code_snippet: UUID prefix match {beacon_node_id!r} → {_resolved}"
                 )
+            elif _handle.get("candidates"):
+                _candidates = _handle.get("candidates") or []
+                _lines = [
+                    f"Node handle {beacon_node_id!r} is AMBIGUOUS: {len(_candidates)} nodes share its "
+                    f"longest UUID prefix (first {_handle.get('matched_prefix_len')} character(s)). "
+                    "Pick one and pass its FULL UUID -- did you mean:",
+                ]
+                for _c in _candidates:
+                    _nm = _c.get("name") or "(no name)"
+                    _lines.append(f"  - {_c.get('uuid')}  -->  {_nm}")
+                _truncated = int(_handle.get("truncated") or 0)
+                if _truncated:
+                    _lines.append(
+                        f"  ... ({_truncated} more prefix match(es) omitted; refine the UUID.)"
+                    )
+                _ambiguous = NetworkError("\n".join(_lines))
+                _ambiguous.candidates = _candidates  # type: ignore[attr-defined]
+                raise _ambiguous
 
         if not beacon_node:
             raise NetworkError(
