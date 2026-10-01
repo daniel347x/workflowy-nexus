@@ -5858,9 +5858,12 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
     # Fail-safe to 'name_and_note' on any unrecognized value. Threaded into the
     # ONE membership predicate / harvest for every cell that has a predicate
     # (slice + all three lightning modes); the raw-dump cell has no predicate
-    # and ignores it. It never touches the Phase-2 OPERATION CLASSIFICATION
-    # (--expand/--suppress/--deprecated tags stay NAME+NOTE) -- but Phase 2's
-    # deprecated-RESCUE liveness IS a membership question and honors the same
+    # and ignores it. It also governs the Phase-2 OPERATION CLASSIFICATION
+    # (084): under 'name' the --expand/--suppress/--deprecated family
+    # postfixes count only in the name's trailing tag region; under
+    # 'name_and_note' they also count in the note. The global never-expand
+    # tag is trailing-only under every scope. Phase 2's deprecated-RESCUE
+    # liveness IS a membership question and honors the same
     # scope (post-Sol-audit Finding 2).
     if is_lightning and isinstance(lightning_req, dict) and lightning_req.get("match_scope"):
         _ms_raw = lightning_req.get("match_scope")
@@ -23654,11 +23657,13 @@ async def _glimpse_run_impl(
             predicate; the human's expansion IS the selection) nor for a bare
             root_uuid RAW DUMP (every descendant is included unconditionally),
             so passing match_scope="name" on either of those paths is a LOUD
-            error rather than a silent no-op. It is ORTHOGONAL to the
-            --expand/--suppress/--deprecated postfix OPERATION policy (a
-            separate later stage that reads NAME+NOTE via classify_node_tags
-            / extract_node_tags, independent of this SELECTION scope), which
-            is untouched.
+            error rather than a silent no-op. It also governs the
+            --expand/--suppress/--deprecated postfix OPERATION policy on this
+            path (084 ruling): under "name" a family postfix counts only in
+            the name's TRAILING tag region; under "name_and_note" it also
+            counts in the note (Workflowy-search parity). The global
+            never-expand tag (e.g. #wfy-suppress) counts only in the trailing
+            tag region under EVERY scope.
             NOTE (documented divergence): with match_scope="name" the server
             render can differ slightly from what a pasted Workflowy search box
             would surface (Workflowy has no title-only tag mode); this is the
@@ -34029,7 +34034,11 @@ def build_slice_group_registry() -> OperationRegistry:
                 "their own match_scope; an explicit per-atom match_scope always "
                 "wins. On slice_group.sift this value is the QUERY-field scope "
                 "(default 'name_and_note'); sift's own tag atoms default to "
-                "'name' independently."
+                "'name' independently. Suppression and the family postfixes "
+                "(--expand/--suppress/--deprecated) follow this scope: under "
+                "'name' they count only in the trailing tag region of the "
+                "name; the global never-expand tag (e.g. #wfy-suppress) "
+                "counts only in the trailing tag region under EVERY scope."
             ),
         },
         "as_markdown": {"type":"boolean","description":"true (default): return the rendered document as a raw Markdown string; false: return the established structured render result with preview_tree and metadata."},
@@ -35268,7 +35277,11 @@ def _render_selection_properties() -> dict[str, Any]:
                 "match. 'name_and_note' matches a tag anywhere in the name or "
                 "note (Workflowy-search parity) and is the default for "
                 "free-text search (lightning_rod render_search; the sift "
-                "query half)."
+                "query half). Suppression and the family postfixes "
+                "(--expand/--suppress/--deprecated) follow this scope: under "
+                "'name' they count only in the trailing tag region of the "
+                "name; the global never-expand tag (e.g. #wfy-suppress) "
+                "counts only in the trailing tag region under EVERY scope."
             ),
         },
         "descend_policy": {
@@ -35401,7 +35414,7 @@ def build_glimpse_registry() -> OperationRegistry:
                     "Successful results preserve the established GLIMPSE-family contract: raw Markdown/text strings, structured full/UUID results, modal acknowledgements, or artifact summaries. "
                     "Scope truth table: neither group_handle nor root_handle = live DOM; root_handle only = raw dump; group_handle only = persisted slice group at its saved root; both = the group lens at an override root. "
                     "render_spec='modal' reads and exactly re-projects the dock, including frozen DOM captures; a render-spec object is the paste fallback. push_to_modal writes a server-side scope into the dock, the dual of modal readback: honored for explicit scopes AND for a render_spec blob (routed through the same push funnel; the blob's focus is dropped), invalid for a bare live-DOM call, and refused with an actionable error for render_spec='modal' (cross-tab read-then-push copy is a pending feature). "
-                    "recent (most-recent selection; legacy tail/since accepted) takes 'last N' | 'newest N', a window like '1w', or 'curated'; curated requires group_handle and pivots on creation time. match_scope selects WHERE a tag search reads tags and applies only to a slice-group scope: 'name' (default) = the trailing tag region of the node name, 'name_and_note' = tags anywhere in name or note. Omitted sort_by inherits a slice group's saved default; 'none' forces document order. headings_only=true in Markdown mode is the compact UUID harvest. "
+                    "recent (most-recent selection; legacy tail/since accepted) takes 'last N' | 'newest N', a window like '1w', or 'curated'; curated requires group_handle and pivots on creation time. match_scope selects WHERE a tag search reads tags and applies only to a slice-group scope: 'name' (default) = the trailing tag region of the node name, 'name_and_note' = tags anywhere in name or note. Suppression and postfixes follow the same scope (under 'name' they count only in the trailing tag region; the global never-expand tag is trailing-only under every scope). Omitted sort_by inherits a slice group's saved default; 'none' forces document order. headings_only=true in Markdown mode is the compact UUID harvest. "
                     "Low-level descend_policy='stop_at_child_anchors' means stop at child Anchor Docks. "
                     "ancestor_notes (default false) is the U6 teaching flag: chronological renders -- sort_by created/modified in either direction, or a date-form recent window/'curated' -- suppress ancestor notes automatically (every non-leaf of the final render forest, the root included, renders heading-only; leaf notes print); pass ancestor_notes=true to include them. Document-order renders always keep ancestor notes."
                 )
@@ -35701,7 +35714,21 @@ def build_lightning_rod_registry() -> OperationRegistry:
     tag_properties = {
         "root_handle": root_handle,
         "tags": {"type": "array", "items": {"type": "string"}},
-        "postfix_policy": {"type": "string", "enum": ["none", "slice"]},
+        "postfix_policy": {
+            "type": "string",
+            "enum": ["none", "slice"],
+            "description": (
+                "'none' (default): plain prefix-family match, no "
+                "expand/suppress/deprecated operations. 'slice' (render_tags "
+                "only): the full Stage-1 funnel -- the expand/suppress/"
+                "deprecated postfix plan + global-never suppression. Under "
+                "match_scope='name' postfixes and suppression count only in "
+                "the name's trailing tag region; under 'name_and_note' "
+                "family postfixes also count in the note; the global "
+                "never-expand tag (e.g. #wfy-suppress) is trailing-only "
+                "under every scope."
+            ),
+        },
         "tag_match": {"type": "string", "enum": ["prefix", "exact"]},
         **common_selection,
         **common_view,

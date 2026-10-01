@@ -555,10 +555,13 @@ def test_multiple_prefixes_per_prefix_deprecation(monkeypatch):
     assert "D #foo" in md
 
 
-def test_match_scope_name_note_authored_operation_still_fires(monkeypatch):
-    # match_scope='name' restricts MEMBERSHIP to titles -- but the Phase-2
-    # OPERATION policy still reads NAME+NOTE (the audited compatibility
-    # truth), so a connective ancestor's note-authored --suppress collapses.
+def test_match_scope_name_note_authored_operation_is_inert(monkeypatch):
+    # 084 ruling (reversed lock [ap:T9M4KW]): under match_scope='name' the
+    # Phase-2 OPERATION policy reads ONLY the name's TRAILING tag region --
+    # a connective ancestor's note-authored --suppress is prose, not an
+    # operation, so nothing collapses. (Under the default 'name_and_note'
+    # scope the old NAME+NOTE reading still holds -- locked in
+    # test_phase3_hydration_suppression.)
     _stub_config(monkeypatch)
     root = "eeeeeeee-0000-0000-0000-000000000001"
     nodes = [
@@ -574,8 +577,8 @@ def test_match_scope_name_note_authored_operation_still_fires(monkeypatch):
         match_scope="name",
     ))
     md = res.get("preview_markdown") or ""
-    assert "Mid" not in md and "Leaf" not in md
-    assert res.get("pruned_collapsed_zombie_count") == 1, res
+    assert "Mid" in md and "Leaf" in md
+    assert (res.get("pruned_collapsed_zombie_count") or 0) == 0, res
 
 
 def test_completed_descendant_under_expand_pruned(monkeypatch):
