@@ -219,7 +219,9 @@ from .mcp_api_registry import (
 )
 from .snippet_view import (
     SnippetViewOptions,
+    normalize_note_view_params,
     normalize_snippet_view_params,
+    render_guarded_lines,
     render_snippet_view,
 )
 from .merge_slice_groups_policy import (
@@ -14280,7 +14282,7 @@ async def _tag_rename_legacy_impl(
 #   role=⚡ read_node(node_id: str, as_raw_node: bool, output_file),
 #   slice_labels=nexus-core-v1,nexus--mcp-api,node-ops,
 #   kind=ast,
-#   comment=Single-node live read through the shared handle resolver and canonical note decoder. Optional offset/limit and with_line_numbers use the ONE semantic line-domain helper, never the cache note. Optional output_file atomically writes ONLY the exact Markdown note string as strict UTF-8 (no name/advisory/render framing); the existing operation-boundary finalizer advises the return, never the file. No cache or journal writes.,
+#   comment=Single-node live read through the shared handle resolver and canonical note decoder. Optional offset/limit and with_line_numbers use the ONE semantic line-domain helper, never the cache note. Optional output_file atomically writes ONLY the exact Markdown note string as strict UTF-8 (no name/advisory/render framing); the existing operation-boundary finalizer advises the return, never the file. No cache or journal writes. The PUBLIC read front passes view= (the shared note read plan from snippet_view.normalize_note_view_params): a whole-note read longer than view.max_lines (default 400 = 300 head + 100 tail; 0 = off) returns the shared head+tail guard under a "note:" size header, and size_only returns the header alone — ONE guard implementation with beacon.snippet via snippet_view.render_guarded_lines. Internal callers pass no view and read unguarded; output_file and as_raw_node=false are never guarded.,
 # ]
 async def _node_read_impl(
     node_id: str,
@@ -14290,6 +14292,7 @@ async def _node_read_impl(
     offset: int | None = None,
     limit: int | None = None,
     with_line_numbers: bool = False,
+    view: SnippetViewOptions | None = None,
 ) -> WorkFlowyNode | str | dict[str, Any]:
     """Read a single WorkFlowy node, optionally saving only its note to disk.
 
@@ -14320,6 +14323,16 @@ async def _node_read_impl(
             Numbering alone keeps the banner outside the numbered note body.
             Line mode normalizes terminators via split_note_lines; ordinary
             reads and output_file keep their exact pre-existing byte contract.
+        view: The shared note-read guard plan (snippet_view.normalize_note_view_params,
+            passed by the PUBLIC read front only). A whole-note read longer
+            than view.max_lines (default 400 = 300 head + 100 tail; 0 opts
+            out) returns the name banner, the one-line "note:" size header,
+            the head rows, ONE elision row naming the hidden range and the
+            start_line/end_line window that reads it back, and the tail rows;
+            size_only returns the header alone. Explicit windows and
+            output_file are never guarded. Internal callers pass None (the
+            default) and read unguarded — the guard lives at the public
+            front, one implementation with beacon.snippet.
 
     Returns:
         Raw document text, the structured node when as_raw_node=False, or a
@@ -14341,6 +14354,11 @@ async def _node_read_impl(
         validate_line_integer(limit, "limit", 1)
     if not isinstance(with_line_numbers, bool):
         raise OperationValidationError("invalid_parameter_type", "with_line_numbers must be a boolean")
+    if view is not None and (not as_raw_node or output_file is not None):
+        raise OperationValidationError(
+            "invalid_parameter_combination",
+            "view applies to the raw document read only; it cannot be combined with as_raw_node=false or output_file",
+        )
     windowed = offset > 0 or limit is not None
     if line_requested and (not as_raw_node or output_file is not None):
         raise OperationValidationError(
@@ -14394,6 +14412,32 @@ async def _node_read_impl(
             # text back through ETCH or edit_node (whose encoder expects
             # SEMANTIC input) round-trips cleanly.
             note = _note_wire_to_semantic(note)
+            if view is not None:
+                # The shared note-read guard (public front only). One
+                # implementation with beacon.snippet: snippet_view's
+                # render_guarded_lines under a "note:" size header. The span
+                # of a note is the whole document, so start/end are 1..N.
+                lines = split_note_lines(note)
+                if view.size_only:
+                    body = (
+                        "[note: empty]"
+                        if not lines
+                        else render_guarded_lines(
+                            lines, 1, len(lines), "note: ", view, with_header=True
+                        )
+                    )
+                    return f"[name: not editable] {name}\n\n{body}"
+                if (
+                    not windowed
+                    and view.max_lines > 0
+                    and len(lines) > view.max_lines
+                ):
+                    return (
+                        f"[name: not editable] {name}\n\n"
+                        + render_guarded_lines(
+                            lines, 1, len(lines), "note: ", view, with_header=True
+                        )
+                    )
             if output_file is not None:
                 import tempfile
                 from pathlib import Path
@@ -26959,7 +27003,10 @@ def build_node_registry() -> OperationRegistry:
             "Ordinary Workflowy node and document lifecycle operations. A node or Anchor "
             "Point note can be a full Markdown document: use read(offset, limit, "
             "with_line_numbers=true) for file-like line windows and search for "
-            "literal/regex grep with numbered hits and context. Read live note text "
+            "literal/regex grep with numbered hits and context. Read shares ONE guard "
+            "with beacon.snippet: a whole-note read longer than max_lines (default "
+            "400) returns head+tail with one elision row naming the window that reads "
+            "the rest; 0 reads it whole, size_only previews the size. Read live note text "
             "before node.edit; GLIMPSE/Dock renders are views, not exact edit sources. "
             "Place a node in the document with ancestors (the extension's F3 ancestor "
             "chain): never assume an anchor point or other node is mapped — the "
@@ -26978,11 +27025,45 @@ def build_node_registry() -> OperationRegistry:
         from .mcp_api_registry import OperationValidationError
 
         try:
+            as_raw_node = params.get("as_raw_node", True)
+            output_file = params.get("output_file")
+            if as_raw_node and output_file is None:
+                # The public front applies the shared note-read guard (one
+                # implementation with beacon.snippet): merge the two window
+                # spellings and pass the guard plan. Internal callers and
+                # legacy read_node never take this path and read unguarded.
+                plan = normalize_note_view_params(params)
+                offset, limit = plan.offset, plan.limit
+                with_line_numbers = plan.with_line_numbers
+                view: SnippetViewOptions | None = plan.view
+            else:
+                offset = params.get("offset")
+                limit = params.get("limit")
+                with_line_numbers = params.get("with_line_numbers", False)
+                view = None
+                stray = sorted(
+                    set(params)
+                    & {
+                        "start_line",
+                        "end_line",
+                        "max_lines",
+                        "size_only",
+                        "numbering",
+                        "coordinates",
+                    }
+                )
+                if stray:
+                    raise OperationValidationError(
+                        "invalid_parameter_combination",
+                        f"{stray[0]} is a read-view flag: it requires as_raw_node=true "
+                        "and cannot be combined with output_file",
+                    )
             return await _node_read_impl(
-                params["node_handle"], params.get("as_raw_node", True),
-                output_file=params.get("output_file"),
-                offset=params.get("offset"), limit=params.get("limit"),
-                with_line_numbers=params.get("with_line_numbers", False),
+                params["node_handle"], as_raw_node,
+                output_file=output_file,
+                offset=offset, limit=limit,
+                with_line_numbers=with_line_numbers,
+                view=view,
             )
         except OperationValidationError as exc:
             return make_error(
@@ -27208,7 +27289,14 @@ def build_node_registry() -> OperationRegistry:
             family="node",
             verb="read",
             cache_backed=True,
-            summary="Read one live Workflowy note: exact document by default, optional offset/limit window and with_line_numbers, or exact note-only UTF-8 output_file (no line options with file output).",
+            summary=(
+                "Read one live Workflowy note: exact document by default, guarded "
+                "(max_lines, default 400: head+tail with one elision row naming the "
+                "window that reads the rest; 0 = whole note; size_only = the size "
+                "header alone), offset/limit or start_line/end_line windows, "
+                "with_line_numbers/numbering, or exact note-only UTF-8 output_file "
+                "(never guarded; no line options with file output)."
+            ),
             side_effects=("pure_read", "artifact_write"),
             async_mode="never",
             params_schema={
@@ -27219,6 +27307,12 @@ def build_node_registry() -> OperationRegistry:
                     "offset": {"type": "integer", "minimum": 0, "default": 0, "description": "0-based count of semantic note lines to skip. Explicit offset or non-null limit requires as_raw_node=true and no output_file."},
                     "limit": {"type": ["integer", "null"], "minimum": 1, "description": "Maximum note lines; omit/null for EOF. offset>0 or non-null limit omits the name banner."},
                     "with_line_numbers": {"type": "boolean", "default": False, "description": "1-based, right-aligned N | text rows. Numbering alone retains the unnumbered name banner. Display only, not node.edit input."},
+                    "start_line": {"type": ["integer", "null"], "minimum": 1, "description": "1-based inclusive first note line of the window. offset and start_line cannot be combined. An explicit window is never guarded; past-EOF windows return empty text."},
+                    "end_line": {"type": ["integer", "null"], "minimum": 1, "description": "1-based inclusive last note line of the window; pass end_line or limit, not both. With start_line it folds into that window; alone it reads lines 1..end_line."},
+                    "max_lines": {"type": "integer", "minimum": 0, "default": 400, "description": "The read guard, shared with beacon.snippet (whose default stays 64): a whole-note read longer than this returns the name banner, a [note: lines ...] size header, the head rows, ONE elision row naming the hidden range, and the tail rows. 0 reads the whole note. Explicit windows are never guarded."},
+                    "size_only": {"type": "boolean", "default": False, "description": "Return only the name banner plus the [note: lines 1-N of N | N lines, B bytes, ~T tokens] size header; no body rows. Same flag as beacon.snippet's."},
+                    "numbering": {"type": ["string", "null"], "enum": ["file", "relative", "none"], "description": "Shared alias of with_line_numbers: file = numbered N | text rows (a note's relative numbering coincides with file); none = raw rows. Pass numbering or with_line_numbers, not both."},
+                    "coordinates": {"type": ["string", "null"], "enum": ["file", "relative"], "description": "No-op on a note read (the span is the whole document); accepted so one call shape fits beacon.snippet, node.read and anchor.point.read."},
                     "output_file": {
                         "type": ["string", "null"],
                         "description": (
@@ -27242,6 +27336,13 @@ def build_node_registry() -> OperationRegistry:
                     "Raw document text by default; structured node when requested; "
                     "windowed semantic note lines (CRLF/CR normalized, splitlines authority; "
                     "empty/past-EOF returns empty text), optionally numbered; "
+                    "a whole-note read longer than max_lines (default 400) is GUARDED: "
+                    "the name banner, a `[note: lines 1-N of N | N lines, B bytes, ~T tokens]` "
+                    "size header, the head rows, one elision row naming the omitted range "
+                    "and the start_line/end_line window that reads it back, then the tail "
+                    "rows — the exact guard beacon.snippet shows, at a note-sized default; "
+                    "size_only returns the banner and the header alone; max_lines: 0 reads "
+                    "the whole note; output_file is never guarded; "
                     "file-write acknowledgement for output_file (success, node_id, "
                     "output_file, bytes_written, encoding). "
                     "ADVISORY FRAMING (system-state conditions): the top of the "
@@ -34934,6 +35035,7 @@ def build_beacon_registry() -> OperationRegistry:
                     "GUARD: when the span is longer than max_lines (default 64; 0 turns the guard off) and no start_line, end_line or limit is given, the first 3/4 and last 1/4 of max_lines are shown with ONE \"...\" row naming the lines left out and the start_line/end_line that read them. "
                     "start_line/end_line (inclusive) or limit ALWAYS override the guard; they are read in the coordinates named by coordinates (default: relative when numbering=\"relative\", else file) and may reach outside the span, clamped to the file. "
                     "context adds lines before and after, never counted by the guard (default 0). size_only=true returns only the header (a size preview). "
+                    "node.read (and the coming anchor.point.read) share this exact guard and flag set for Workflowy notes via ONE implementation; the note default threshold is 400 (300 head + 100 tail). "
                     "source_handle accepts a mapped source symbol or mapped-node UUID. "
                     "Markdown is reliably addressable by mapped-node UUID; Markdown heading-symbol resolution is not advertised. "
                     + SUP +
