@@ -503,6 +503,7 @@ def _compute_beacon_write_plan(
             resolved_comment=None,
             intended_slice_labels=(),
             source_sha256=None,
+            noop_reason="virtual_group",
         )
 
     # 3) Shared target resolution (ONE path-resolution implementation).
@@ -795,6 +796,7 @@ def _compute_beacon_write_plan(
         requested_set = set(requested_canon)
         intended = [tok for tok in disk_labels if tok not in requested_set]
 
+    noop_reason = None
     if create_anchor_idx0 is not None:
         planned_operation = "create"
     elif selected is not None and mode == "remove_beacon_tags" and not intended:
@@ -819,14 +821,19 @@ def _compute_beacon_write_plan(
             planned_operation = (
                 "noop" if (labels_satisfied and comment_satisfied) else "update"
             )
+            if planned_operation == "noop":
+                noop_reason = "already_satisfied"
         else:
             planned_operation = (
                 "noop"
                 if not any(tok in disk_labels for tok in requested_canon)
                 else "update"
             )
+            if planned_operation == "noop":
+                noop_reason = "labels_already_absent"
     else:
         planned_operation = "noop"
+        noop_reason = "no_beacon_at_target"
 
     canonical_path = os.path.normcase(os.path.realpath(source_path))
 
@@ -852,6 +859,7 @@ def _compute_beacon_write_plan(
             resolved_comment=resolution.resolved,
             intended_slice_labels=tuple(intended),
             source_sha256=None,
+            noop_reason=noop_reason,
         )
 
     # CREATE-PATH ID CHOICE: Markdown create REUSES the note-carried id when
@@ -14832,6 +14840,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "planned_operation": "noop",
                 "node_id": str(node_id),
                 "target_key": plan.target_key,
+                "noop_reason": getattr(plan, "noop_reason", None),
             }
         return {
             "outcome": "actionable",

@@ -333,6 +333,11 @@ class BeaconWritePlan:
     source_sha256: Optional[str]
     error: Optional[str] = None
     error_kind: Optional[str] = None
+    # Why a ``noop`` plan writes nothing (None for every other outcome):
+    # 'virtual_group' | 'labels_already_absent' | 'already_satisfied' |
+    # 'no_beacon_at_target'. Surfaced on the batch result row so a skipped
+    # write is never silent (Manager-Session-088).
+    noop_reason: Optional[str] = None
 
     def to_dict(self) -> dict:
         return {

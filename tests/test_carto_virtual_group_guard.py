@@ -144,3 +144,33 @@ def test_plan_still_noops_for_a_real_virtual_group_node(tmp_path):
     assert plan.success
     assert plan.planned_operation == "noop"
     assert plan.beacon_id is None
+    assert plan.noop_reason == "virtual_group"
+
+
+def test_noop_reason_labels_already_absent(tmp_path):
+    p = tmp_path / "m.py"
+    p.write_text(_py_source(), encoding="utf-8")
+    op = BeaconMutationOperation(
+        input_index=0,
+        handle="foo",
+        tags=("not-there",),
+        comment=bmc.BeaconCommentIntent.preserve(),
+    )
+    plan = acn._compute_beacon_write_plan(
+        _cache(p, _QUOTING_NOTE), _NODE, op, "remove_beacon_tags",
+        include_fingerprint=False,
+    )
+    assert plan.success, plan.error
+    assert plan.planned_operation == "noop"
+    assert plan.noop_reason == "labels_already_absent"
+
+
+def test_noop_reason_is_none_for_an_actionable_plan(tmp_path):
+    p = tmp_path / "m.py"
+    p.write_text(_py_source(), encoding="utf-8")
+    plan = acn._compute_beacon_write_plan(
+        _cache(p, _QUOTING_NOTE), _NODE, _remove_op(), "remove_beacon_tags",
+        include_fingerprint=False,
+    )
+    assert plan.planned_operation == "update"
+    assert plan.noop_reason is None

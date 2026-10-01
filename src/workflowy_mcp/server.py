@@ -17458,6 +17458,10 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
             # Structured domain failure: report it, but do not veto valid items.
         elif outcome == "noop":
             row_by_handle[item] = _row(op, uuid=uid, status="noop", operation="noop")
+            if pf.get("noop_reason"):
+                # Say WHY nothing was written (Manager-Session-088): a skipped
+                # write must never be indistinguishable from a satisfied one.
+                row_by_handle[item]["noop_reason"] = pf.get("noop_reason")
             if pf.get("target_key"):
                 uniqueness_rows.append({"symbol": item, "target_key": pf.get("target_key")})
         else:
