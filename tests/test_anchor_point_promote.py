@@ -818,3 +818,86 @@ def test_registry_describe_examples_and_top_level_description():
 def test_node_edit_name_describe_text_teaches_tag_omission_despite_full_name_reads():
     text = server.build_node_registry().resolve("edit").params_schema["properties"]["name"]["description"]
     assert "dock.peek" in text and "full name" in text and "title only" in text
+
+
+# ---------------------------------------------------------------------------
+# Managed metadata ([ap:BNNUZ4]): a recognised block skips the trail line
+# ---------------------------------------------------------------------------
+
+PROG = "70b1c000-4444-4444-8444-444444444444"    # program root (managed note)
+PROG_NOTE = (
+    "# Old program\n\n```yaml\nprogram_interface:\n  name: p\n"
+    "  sessions: []\n```"
+)
+
+
+def _nodes_with_program_root():
+    return _nodes() + [
+        {"id": PROG, "name": "[ap:PROGRM] Old program #prog-root", "note": PROG_NOTE,
+         "parent_id": S, "priority": 5},
+    ]
+
+
+def test_move_of_a_program_root_skips_the_trail_line_and_reports_info(monkeypatch, tmp_path):
+    client, fake, *_ = setup(monkeypatch, tmp_path, nodes=_nodes_with_program_root())
+    result = promote(items=[{"handle": PROG, "destination": T}])
+    row = rows_by_handle(result)[PROG]
+    assert row["status"] == "promoted" and row["moved"] is True
+    assert row["trail_written"] is False
+    assert row["info"] == "trail line skipped: the note carries managed metadata (program_interface)"
+    # The computed would-be line stays in the ledger for provenance...
+    assert row["trail_line"] == "↩ moved from Session 015 (5e551011) · 2026-09-19"
+    # ...and the node itself moved with its note byte-untouched (no trail line).
+    assert fake.moves == [(PROG, T, "bottom")]
+    assert html.unescape(fake.state[PROG]["note"]) == PROG_NOTE
+    # No second write at all when there is nothing else to change.
+    assert all("note" not in body for uuid, body in fake.posts if uuid == PROG)
+
+
+def test_move_of_managed_note_still_applies_requested_tags_but_no_trail(monkeypatch, tmp_path):
+    client, fake, *_ = setup(monkeypatch, tmp_path, nodes=_nodes_with_program_root())
+    result = promote(items=[{"handle": PROG, "destination": T, "tags": ["topic-a"]}])
+    row = rows_by_handle(result)[PROG]
+    assert row["status"] == "promoted" and row["moved"] is True
+    assert row["trail_written"] is False
+    assert row["info"] == "trail line skipped: the note carries managed metadata (program_interface)"
+    assert row["tags_applied"] == ["#topic-a"]
+    # The tags-only edit touched the NAME, never the note.
+    assert all("note" not in body for uuid, body in fake.posts if uuid == PROG)
+    assert "#topic-a" in html.unescape(fake.state[PROG]["name"])
+    assert html.unescape(fake.state[PROG]["note"]) == PROG_NOTE
+
+
+def test_derivative_of_a_program_root_copies_the_note_without_the_derived_line(monkeypatch, tmp_path):
+    client, fake, *_ = setup(monkeypatch, tmp_path, nodes=_nodes_with_program_root())
+    result = promote(items=[{"handle": PROG, "destination": T, "mode": "derivative", "children": False}])
+    row = rows_by_handle(result)[PROG]
+    assert row["status"] == "promoted" and row["reason"] is None
+    assert row["info"] == "derived-from line skipped: the note carries managed metadata (program_interface)"
+    assert row["trail_line"] == "↩ derived from Session 015 (5e551011) · 2026-09-19 · source [ap:PROGRM] 70b1c000"
+    copy_root = row["copy"]["uuid"]
+    assert copy_root and fake.creates
+    copied_note = html.unescape(fake.state[copy_root]["note"])
+    assert copied_note == PROG_NOTE          # the derived line is NOT baked in
+    assert not copied_note.startswith("↩")
+    # The source is untouched (derivative never writes it).
+    assert html.unescape(fake.state[PROG]["note"]) == PROG_NOTE
+
+
+def test_ordinary_note_still_gets_its_trail_line_and_no_info(monkeypatch, tmp_path):
+    client, fake, *_ = setup(monkeypatch, tmp_path)
+    result = promote(items=[{"handle": A, "destination": T}])
+    row = rows_by_handle(result)[A]
+    assert row["status"] == "promoted" and row["moved"] is True and row["trail_written"] is True
+    assert row["info"] is None
+    assert html.unescape(fake.state[A]["note"]).startswith("↩ moved from Session 015 (5e551011) · 2026-09-19")
+
+
+def test_describe_explains_the_managed_metadata_rule(monkeypatch, tmp_path):
+    registry = server.build_anchor_registry()
+    spec = registry.resolve("point.promote")
+    assert "managed_metadata.py" in spec.summary and "NO trail line" in spec.summary
+    for token in ("info?", "trail line skipped", "derived-from line skipped", "managed metadata"):
+        assert token in spec.returns["description"], token
+    desc = server._ANCHOR_TOOL_DESCRIPTION
+    assert "managed_metadata.py" in desc and "NO trail line" in desc
