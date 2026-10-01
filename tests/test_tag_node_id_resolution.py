@@ -58,6 +58,14 @@ class _FakeTagClient:
 
 def _resolve(node_id, fake, monkeypatch):
     monkeypatch.setattr(server, "get_client", lambda: fake)
+
+    # [ap:7ORCPL] the tag symbol leg now reads the global-suppression list
+    # (lazily, via resolve_node_handle's provider); stub the config read so
+    # these fake-client tests never need a connected tab.
+    async def _suppress():
+        return []
+
+    monkeypatch.setattr(server, "_beacon_symbol_suppress_tags", _suppress)
     return asyncio.run(server._resolve_tag_node_id(node_id))
 
 

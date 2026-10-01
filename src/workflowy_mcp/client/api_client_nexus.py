@@ -13780,7 +13780,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@resolve_node_handle,
     #   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,ra-read-text-snippet,handle-resolution,
     #   kind=ast,
-    #   comment=LAYER-3 UNIVERSAL BOUNDARY RESOLVER -- THE single arbitration loop for UUID / AP-ID / symbol handles, shared by tag/mutator callers and resolve_node_identity_record (all three resolve verbs). Delegates mechanics to Layer 1 / the AP primitive / Layer 2 or the injectable async symbol_runner (beacon's scoped/suppressed leg). Default order remains [prefer] + RESOLUTION_DOMAIN_ORDER; domain_order can supply the ruled beacon orders as data. Unique or ambiguous STOPS, only unresolved falls through; self-load failure is unresolved. Existing prefer/allow_* callers retain byte-identical tri-state results. The internal _with_leg_details posture exposes the raw leg extras (AP core, prefix, truncation, symbol/scope fields) and the reused map to the record builder, which never resolves again. No domain loop or primitive calls remain in the record builder.,
+    #   comment=LAYER-3 UNIVERSAL BOUNDARY RESOLVER -- THE single arbitration loop for UUID / AP-ID / symbol handles, shared by tag/mutator callers and resolve_node_identity_record (all three resolve verbs). Delegates mechanics to Layer 1 / the AP primitive / Layer 2 or the injectable async symbol_runner (beacon's scoped/suppressed leg). The DEFAULT symbol leg honours the global suppression list too ([ap:7ORCPL]): when the caller passes suppress_tags_provider (the tag and mutator fronts do), the leg awaits it ONLY when it actually runs -- after the UUID and AP-ID legs came back unresolved -- and drops suppressed candidates before the 0/1/N decision; without a provider the leg stays unfiltered (the established tri-state, other callers unchanged). Default order remains [prefer] + RESOLUTION_DOMAIN_ORDER; domain_order can supply the ruled beacon orders as data. Unique or ambiguous STOPS, only unresolved falls through; self-load failure is unresolved. Existing prefer/allow_* callers retain byte-identical tri-state results. The internal _with_leg_details posture exposes the raw leg extras (AP core, prefix, truncation, symbol/scope fields) and the reused map to the record builder, which never resolves again. No domain loop or primitive calls remain in the record builder.,
     # ]
     async def resolve_node_handle(
         self,
@@ -13795,6 +13795,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         symbol_kind: str = "auto",
         domain_order: "tuple[str, ...] | None" = None,
         symbol_runner: Any = None,
+        suppress_tags_provider: Any = None,
         max_candidates: int = 25,
         _with_leg_details: bool = False,
     ) -> dict[str, Any]:
@@ -13805,6 +13806,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         ``domain_order`` supplies the family's explicit order as data; absent
         means [prefer] + RESOLUTION_DOMAIN_ORDER. ``symbol_runner`` optionally
         injects the beacon family's async scoped/suppressed symbol leg.
+        ``suppress_tags_provider`` (keyword-only, [ap:7ORCPL]): an async
+        callable returning the live global-suppression list for the DEFAULT
+        symbol leg (used when ``symbol_runner`` is None, e.g. the tag and
+        mutator fronts). It is awaited ONLY when the symbol leg actually
+        runs -- after the UUID and AP-ID legs came back unresolved -- so a
+        UUID- or AP-shaped handle never needs a connected Workflowy tab; the
+        returned list drops suppressed candidates before the 0/1/N decision.
         ``_with_leg_details`` exposes raw leg extras and the used map to the
         record builder; ordinary prefer/allow_* callers keep their exact shape.
 
@@ -14014,12 +14022,22 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         async def _run_symbol() -> "dict[str, Any] | None":
             """Symbol leg via the Layer-2 engine. None => unresolved (fall through)."""
+            suppress_tags: "list[str] | None" = None
+            if symbol_runner is None and suppress_tags_provider is not None:
+                # [ap:7ORCPL] the symbol leg ignores suppressed subtrees. The
+                # provider is awaited ONLY here -- after the UUID and AP-ID
+                # legs came back unresolved -- so an exact UUID / AP-ID handle
+                # never needs a connected Workflowy tab. A provider failure
+                # propagates loud: without the list, suppression semantics
+                # cannot be honoured, and suppression is resolution semantics.
+                suppress_tags = await suppress_tags_provider()
             if symbol_runner is None:
                 res = await self.read_text_snippet_by_symbol(
                     file_path=file_path,
                     symbol=candidate,
                     symbol_kind=symbol_kind,
                     return_candidates_only=True,
+                    suppress_tags=suppress_tags,
                 )
             else:
                 res = await symbol_runner(candidate)

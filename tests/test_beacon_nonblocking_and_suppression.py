@@ -703,3 +703,199 @@ def test_beacon_snippet_root_scope_needs_only_the_cache(tmp_path, monkeypatch):
     # UUID leg ignores the scope (as it ignores suppression): unique, 1.
     assert out["match_count"] == 1
     assert out["candidates"][0]["uuid"] == ids["a.only_a"]
+
+
+# ---------------------------------------------------------------------------
+# (vi) [ap:7ORCPL] residue: the symbol FALLBACK of a UUID-shaped handle and
+# the Layer-3 tag/mutator symbol legs honour #wfy-suppress too
+# ---------------------------------------------------------------------------
+
+
+def _hex_symbol_fixture(tmp_path):
+    """real.py + a #wfy-suppress'd copy.py, both holding a HEX-NAMED symbol.
+
+    ``deadbeefcafe`` is pure hex of >= 8 chars, so beacon.snippet routes it
+    through the UUID leg first (the shared gate) and only reaches it as the
+    symbol FALLBACK when no node id carries that prefix -- the exact path
+    Gap 1 left unfiltered.
+    """
+    real = tmp_path / "real.py"
+    copy = tmp_path / "copy.py"
+    real.write_text("def deadbeefcafe():\n    return 'real'\n", encoding="utf-8")
+    copy.write_text("def deadbeefcafe():\n    return 'copy'\n", encoding="utf-8")
+    ids = {
+        "real.deadbeefcafe": "eeeeeeee-0000-0000-0000-000000000001",
+        "copy.deadbeefcafe": "eeeeeeee-0000-0000-0000-000000000002",
+    }
+    nodes = [
+        {"id": _ROOT, "name": "Root", "note": "", "parent_id": None},
+        {"id": _FILE_A, "name": "real.py", "note": f"Path: {real}", "parent_id": _ROOT},
+        {
+            "id": ids["real.deadbeefcafe"],
+            "name": "deadbeefcafe",
+            "note": "AST_QUALNAME: deadbeefcafe\n",
+            "parent_id": _FILE_A,
+        },
+        {"id": _HIDE, "name": "Old copy #<u>wfy-suppress</u>", "note": "", "parent_id": _ROOT},
+        {"id": _FILE_B, "name": "copy.py", "note": f"Path: {copy}", "parent_id": _HIDE},
+        {
+            "id": ids["copy.deadbeefcafe"],
+            "name": "deadbeefcafe",
+            "note": "AST_QUALNAME: deadbeefcafe\n",
+            "parent_id": _FILE_B,
+        },
+    ]
+    return real, copy, ids, nodes
+
+
+def test_uuid_fallback_symbol_leg_drops_suppressed_duplicate(tmp_path, monkeypatch):
+    """Gap 1: a UUID-shaped handle that misses falls back to the symbol leg,
+    and that fallback filters suppressed candidates (the describe promises
+    it). Pre-fix the suppressed duplicate makes the fallback ambiguous."""
+    _real, _copy, _ids, nodes = _hex_symbol_fixture(tmp_path)
+    _install(monkeypatch, nodes, suppress=["wfy-suppress"])
+    out = asyncio.run(
+        dispatch_operation(
+            srv.build_beacon_registry(), "snippet", {"source_handle": "deadbeefcafe"}
+        )
+    )
+    assert isinstance(out, str), out
+    assert "return 'real'" in out and "return 'copy'" not in out
+
+
+def test_uuid_fallback_suppressed_only_symbol_is_not_found(tmp_path, monkeypatch):
+    """A hex-named symbol that exists ONLY under suppression stays invisible
+    to the UUID fallback: a UUID-framed not-found, never a suppressed hit."""
+    real = tmp_path / "real.py"
+    copy = tmp_path / "copy.py"
+    real.write_text("def plain():\n    return 1\n", encoding="utf-8")
+    copy.write_text("def deadbeefcafe():\n    return 'copy'\n", encoding="utf-8")
+    nodes = [
+        {"id": _ROOT, "name": "Root", "note": "", "parent_id": None},
+        {"id": _FILE_A, "name": "real.py", "note": f"Path: {real}", "parent_id": _ROOT},
+        {"id": _HIDE, "name": "Old copy #<u>wfy-suppress</u>", "note": "", "parent_id": _ROOT},
+        {"id": _FILE_B, "name": "copy.py", "note": f"Path: {copy}", "parent_id": _HIDE},
+        {
+            "id": "eeeeeeee-0000-0000-0000-000000000002",
+            "name": "deadbeefcafe",
+            "note": "AST_QUALNAME: deadbeefcafe\n",
+            "parent_id": _FILE_B,
+        },
+    ]
+    _install(monkeypatch, nodes, suppress=["wfy-suppress"])
+    res = asyncio.run(
+        dispatch_operation(
+            srv.build_beacon_registry(), "snippet", {"source_handle": "deadbeefcafe"}
+        )
+    )
+    assert not isinstance(res, str)
+    assert res["success"] is False
+    assert "deadbeefcafe" in str(res)
+
+
+def test_beacon_snippet_exact_uuid_needs_no_tab(tmp_path, monkeypatch):
+    """The lazy-suppression constraint: an exact UUID that resolves never
+    reaches the symbol fallback, so it never needs the suppress list (no
+    connected tab)."""
+    _real, _copy, ids, nodes = _suppression_fixture(tmp_path)
+    _install(monkeypatch, nodes)
+
+    async def no_tab(_target_tab):
+        raise RuntimeError("No live Workflowy tab is connected to the GLIMPSE broker")
+
+    monkeypatch.setattr(srv, "_beacon_symbol_suppress_tags", _REAL_SUPPRESS_READER)
+    monkeypatch.setattr(srv, "_resolve_slice_group_config", no_tab)
+    out = asyncio.run(
+        dispatch_operation(
+            srv.build_beacon_registry(),
+            "snippet",
+            {"source_handle": ids["real.shared"]},
+        )
+    )
+    assert isinstance(out, str), out
+    assert "return 'real'" in out
+
+
+def test_tag_and_mutator_symbol_handles_ignore_suppressed_duplicate(tmp_path, monkeypatch):
+    """Gap 2: the Layer-3 symbol leg behind tag.add/remove/rename and the
+    node mutators honours #wfy-suppress (via resolve_node_handle's
+    suppress_tags_provider, awaited only when the symbol leg runs)."""
+    _real, _copy, ids, nodes = _suppression_fixture(tmp_path)
+    _install(monkeypatch, nodes, suppress=["wfy-suppress"])
+
+    resolved, early = asyncio.run(srv._resolve_tag_node_id("shared"))
+    assert resolved == ids["real.shared"] and early is None
+
+    mut = asyncio.run(
+        srv._resolve_mutator_node_id("shared", label="workflowy_edit_node")
+    )
+    assert mut == ids["real.shared"]
+
+    # Suppressed-only symbol: the tag path no-ops with NO candidates (never a
+    # suppressed hit); the mutator path fails loud.
+    resolved2, early2 = asyncio.run(srv._resolve_tag_node_id("only_copy"))
+    assert resolved2 is None and early2 is not None
+    assert not early2["candidates"]
+
+    with pytest.raises(RuntimeError, match="matched no symbol"):
+        asyncio.run(
+            srv._resolve_mutator_node_id("only_copy", label="workflowy_edit_node")
+        )
+
+
+def test_tag_and_mutator_uuid_and_ap_handles_need_no_tab(tmp_path, monkeypatch):
+    """Lazy read: exact-UUID and AP-ID handles resolve on earlier legs, so
+    they never touch the suppress list (no connected tab)."""
+    _real, _copy, ids, nodes = _suppression_fixture(tmp_path)
+    nodes.append(
+        {
+            "id": "aaaaaaaa-0000-0000-0000-0000000000f1",
+            "name": "[ap:TESTAP] ap target",
+            "note": "",
+            "parent_id": _ROOT,
+        }
+    )
+    _install(monkeypatch, nodes)
+
+    async def no_tab(_target_tab):
+        raise RuntimeError("No live Workflowy tab is connected to the GLIMPSE broker")
+
+    monkeypatch.setattr(srv, "_beacon_symbol_suppress_tags", _REAL_SUPPRESS_READER)
+    monkeypatch.setattr(srv, "_resolve_slice_group_config", no_tab)
+
+    resolved, early = asyncio.run(srv._resolve_tag_node_id(ids["real.shared"]))
+    assert resolved == ids["real.shared"] and early is None
+
+    mut = asyncio.run(
+        srv._resolve_mutator_node_id(ids["real.shared"], label="workflowy_edit_node")
+    )
+    assert mut == ids["real.shared"]
+
+    resolved_ap, early_ap = asyncio.run(srv._resolve_tag_node_id("[ap:TESTAP]"))
+    assert early_ap is None
+    assert resolved_ap == "aaaaaaaa-0000-0000-0000-0000000000f1"
+
+    mut_ap = asyncio.run(
+        srv._resolve_mutator_node_id("[ap:TESTAP]", label="workflowy_edit_node")
+    )
+    assert mut_ap == "aaaaaaaa-0000-0000-0000-0000000000f1"
+
+
+def test_layer3_default_symbol_leg_stays_unfiltered_without_provider(tmp_path, monkeypatch):
+    """resolve_node_handle's no-provider default keeps today's unfiltered
+    symbol leg (other callers unchanged); only callers that pass the
+    provider get suppression."""
+    _real, _copy, _ids, nodes = _suppression_fixture(tmp_path)
+    client = _install(monkeypatch, nodes, suppress=["wfy-suppress"])
+    outcome = asyncio.run(
+        client.resolve_node_handle(
+            "shared",
+            allow_uuid=True,
+            allow_anchor_point=True,
+            allow_symbol=True,
+            prefer="uuid",
+        )
+    )
+    assert outcome.get("resolved_uuid") is None
+    assert outcome.get("candidates_via") == "symbol"
+    assert outcome.get("match_count") == 2

@@ -13839,6 +13839,11 @@ async def _resolve_tag_node_id(node_id: str) -> "tuple[str | None, dict | None]"
             allow_anchor_point=True,
             allow_symbol=True,
             prefer="uuid",
+            # [ap:7ORCPL]: the symbol leg ignores suppressed subtrees. The
+            # provider is read lazily by the resolver -- only when the
+            # symbol leg actually runs -- so a UUID / AP-ID handle never
+            # needs a connected Workflowy tab.
+            suppress_tags_provider=_beacon_symbol_suppress_tags,
         )
         if _rate_limiter:
             _rate_limiter.on_success()
@@ -13939,6 +13944,9 @@ async def _resolve_mutator_node_id(
             allow_anchor_point=True,
             allow_symbol=True,
             prefer="uuid",
+            # [ap:7ORCPL]: the symbol leg ignores suppressed subtrees (the
+            # provider is awaited only when the symbol leg actually runs).
+            suppress_tags_provider=_beacon_symbol_suppress_tags,
         )
         if _rate_limiter:
             _rate_limiter.on_success()
@@ -34789,7 +34797,7 @@ def _beacon_error_result(
 #   role=async _beacon_symbol_suppress_tags(),
 #   slice_labels=handle-resolution,beacon-writeback,
 #   kind=ast,
-#   comment=The ONE global-suppression list read for every beacon SYMBOL resolution (beacon.resolve, beacon.snippet symbol leg, legacy snippet tools, beacon.tags.ensure/remove). Reuses the tab-agnostic _resolve_slice_group_config(None) read that render_symbols uses and returns its f8_global_never_expand_tags list (e.g. ['wfy-suppress']); fail-loud (raises) when no Workflowy tab is connected, because suppression is resolution semantics. Dan's ruling [ap:7ORCPL].,
+#   comment=The ONE global-suppression list read for every beacon SYMBOL resolution (beacon.resolve, beacon.snippet symbol leg and the symbol fallback of a UUID-shaped handle, legacy snippet tools, beacon.tags.ensure/remove, and -- via resolve_node_handle's suppress_tags_provider -- the tag.add/remove/rename and node-mutator symbol legs). Reuses the tab-agnostic _resolve_slice_group_config(None) read that render_symbols uses and returns its f8_global_never_expand_tags list (e.g. ['wfy-suppress']); fail-loud (raises) when no Workflowy tab is connected, because suppression is resolution semantics. Dan's ruling [ap:7ORCPL].,
 # ]
 async def _beacon_symbol_suppress_tags() -> list[str]:
     """Return the live ``#wfy-suppress`` list for beacon symbol resolution."""
@@ -36215,7 +36223,7 @@ def build_glimpse_registry() -> OperationRegistry:
                     "RESOLUTION: bare handles resolve against BOTH nodes and slice groups; ambiguity within either or across both refuses with candidates, never a guess. A resolved node is checked for Dock tags first: a Dock renders without reading its description; otherwise its LIVE note must parse as an estate. Inside a note, a bare node handle may only name a Dock: estates do not nest. An explicit {dock} must actually name a Dock, never a plain-subtree fallback. "
                     "HOW VS WHAT: view flags are saved per entry; a flag on the call overrides EVERY entry because the call never looks inside the estate to choose which view to override. Descend is saved in the view and never overridden by the call. Dock descend is a JSON boolean inline, default false/stop_at_child_anchors; true means all. It is the one-entry equivalent of a traversal choice; no call-level descend parameter exists. Descend on any other simple form is a teaching error. "
                     "FORMAL JSON: [{alias?,title?,url?,spec:{...}}, ...], a single {spec:{...}} wrapper or one bare render_spec blob. The spec fields are kind, root_uuid, group_id, group_name, lightning, focus, match_scope, descend_policy, sort_by, sort_direction, since, headings_only, ancestor_notes, as_markdown, content_format, tree_mode. Rich lenses use {spec:{lightning:{mode:'render_lens',lens:LensSpec}}}; a bare {lens:LensSpec} (optionally with alias/title) is sugar for exactly that; see slice_group.render describe for the separate recursive LensSpec grammar. Both parsers accept stop_at_child_anchors (canonical wire spelling) and stop_at_child_docks (historical lens spelling); formal raw scopes still default to all. No new wire kind. "
-                    "OUTPUT mode (the only implemented mode) reads an estate Anchor Point's note LIVE through the one node-read core (direct views skip the note read), extracts the payload from fenced ```json or bare JSON, and renders EVERY entry through the EXISTING server render funnel. An entry may also be a NAMED SLICE GROUP, normalized to a slice spec at its stored root with saved sort/policy, via the same resolution glimpse(group_handle=…) uses. No new render kind, composer path or wire change. "
+                    "OUTPUT mode (the only implemented mode) reads an estate Anchor Point's note LIVE through the one node-read core (direct views skip the note read), extracts the payload from fenced ```json or bare JSON, and renders EVERY entry through the EXISTING server render funnel. An entry may also be a NAMED SLICE GROUP, normalized to a slice spec at its stored root with saved sort/policy, via the same resolution glimpse(group_handle=…) uses. No new render kind, composer path or wire change. A {symbols} entry resolves through render_symbols and follows its global suppression: symbol resolution ignores subtrees under a global-suppress tag (#wfy-suppress, dropped before the 0/1/N decision), and that suppress list needs a connected tab, exactly as render_symbols does. "
                     "Saved focus is HONORED: {mode:'row'} renders that row's option-Y view and {mode:'rows'} the minimal covering-subtree selection, exactly as the modal readback does; a saved focus that cannot be resolved fails that entry LOUDLY (focus_intent_lost / slice_row_stale), never a silent whole-scope fallback. A raw_root entry at an Anchor Dock passes through with NO teaching error (every entry is treated as allow_anchor_dock=true). "
                     "Per-call view overrides (as_markdown / headings_only / sort_by / sort_direction / recent) are TRI-STATE — unset inherits each entry's own saved view — and apply to every entry via the one normalized override path (with_view_overrides + the loud focus guards; sort_direction counts only alongside sort_by). "
                     "RESULT: one document per entry, payload order, each with its alias/title heading + a one-line render_scope echo — assembled into ONE Markdown string when every rendered entry is Markdown, else a structured dict with per-entry documents/results. output_file writes to disk with a COMPACT ACK: an existing DIRECTORY (one estate-NN-<name>.md per entry), a PATTERN with {index}/{alias}/{title} placeholders (per-entry files), or a PLAIN PATH (the assembled document); estate never creates directories and its disk writes are Markdown-only. "
@@ -37112,7 +37120,7 @@ async def beacon(verb: str, params: dict | str | None = None):  # type: ignore[n
 #   role=⚡ _read_text_snippet_result_impl(input_str: str, context: int),
 #   slice_labels=nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,handle-resolution,
 #   kind=ast,
-#   comment=THE ONE snippet-resolution body (auto/UUID routing, rate-limiter handling, UUID-first with symbol fallback, ambiguity and not-found errors) behind beacon.snippet, read_text_snippet and read_text_snippet_by_uuid. Returns the CLIENT RESULT DICT (file_path, start/end/core lines, snippet, and since U01 file_lines) so the caller can render the numbered, length-guarded view or extract the legacy raw text.,
+#   comment=THE ONE snippet-resolution body (auto/UUID routing, rate-limiter handling, UUID-first with symbol fallback, ambiguity and not-found errors) behind beacon.snippet, read_text_snippet and read_text_snippet_by_uuid. Returns the CLIENT RESULT DICT (file_path, start/end/core lines, snippet, and since U01 file_lines) so the caller can render the numbered, length-guarded view or extract the legacy raw text. Both symbol legs -- the auto-mode path and the symbol FALLBACK of a UUID-shaped handle that missed ([ap:7ORCPL] Gap 1) -- honour the global suppression list, read lazily so an exact UUID never needs a tab.,
 # ]
 async def _read_text_snippet_result_impl(
     input_str: str,
@@ -37262,6 +37270,20 @@ async def _read_text_snippet_result_impl(
         "SNIPPET",
     )
 
+    # [ap:7ORCPL] Gap 1: the symbol fallback of a UUID-shaped handle is a
+    # SYMBOL leg -- the describe promises it honours the global suppression
+    # list exactly as the auto-mode symbol path above does. The list is read
+    # LAZILY, only now that the fallback actually runs, so an exact UUID
+    # that resolves never needs a connected Workflowy tab.
+    try:
+        suppress_tags = await _beacon_symbol_suppress_tags()
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(
+            f"Could not resolve {candidate!r} as a Workflowy UUID "
+            f"(UUID lookup failed: {uuid_error}); reading the global "
+            f"suppression list the symbol fallback needs failed: {e}"
+        ) from e
+
     if _rate_limiter:
         await _rate_limiter.acquire()
     try:
@@ -37271,6 +37293,7 @@ async def _read_text_snippet_result_impl(
             symbol_kind="auto",
             context=context,
             return_candidates_only=True,
+            suppress_tags=suppress_tags,
         )
         if _rate_limiter:
             _rate_limiter.on_success()
