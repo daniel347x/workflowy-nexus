@@ -161,7 +161,6 @@
     "src/workflowy_mcp/server.py::_build_cache_subtree_for_bulk_materialize",
     "src/workflowy_mcp/server.py::_classify_bulk_f12p3_eligibility",
     "src/workflowy_mcp/server.py::_classify_bulk_materialize_eligibility",
-    "src/workflowy_mcp/server.py::_glimpse_estate_impl",
     "src/workflowy_mcp/server.py::_glimpse_push_slice_to_modal",
     "src/workflowy_mcp/server.py::_glimpse_read_modal",
     "src/workflowy_mcp/server.py::_glimpse_root_uuid_from_cache",
