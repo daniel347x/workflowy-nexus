@@ -5299,7 +5299,7 @@ def _detect_duplicate_source_beacon_ids(
 #   role=ƒ _short_handle_prefix(raw_id, key_prefix='', length=8),
 #   slice_labels=nexus--mcp-api,handle-resolution,
 #   kind=ast,
-#   comment=Pure short-handle display primitive for the compact inventory views: strip an optional literal key prefix ('grp-' for slice-group ids), hyphen-normalize, and return the first 8 characters -- exactly the prefix form the shared resolvers (_resolve_uuid_with_prefix_fallback / _resolve_slice_group_id) already accept, so a displayed short handle can be pasted back as a handle. Deliberately never labeled 'unique': a colliding prefix resolves to a loud candidate list, never a wrong pick.,
+#   comment=Pure short-handle display primitive for the compact inventory views: strip an optional literal key prefix ('grp-' for slice-group ids), hyphen-normalize, and return the first 8 characters -- exactly the prefix form the shared resolvers (_resolve_uuid_with_prefix_fallback / _resolve_slice_group_id) already accept, so a displayed short handle can be pasted back as a handle. Deliberately never labeled 'unique': a colliding prefix resolves to a loud candidate list, never a wrong pick. For UUID DISPLAY where uniqueness matters (rendered headings, the resolve verbs' short field -- CF-22/O3) route through unique_short_uuid_prefix instead; this primitive stays the inventory/base-8 form (and the base the unique helper lengthens from).,
 # ]
 def _short_handle_prefix(raw_id: Any, *, key_prefix: str = "", length: int = 8) -> str:
     """Return the first ``length`` normalized characters of a handle.
