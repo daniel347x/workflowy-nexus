@@ -129,6 +129,8 @@ def test_lightning_four_verbs_translate_to_one_legacy_authority(monkeypatch):
         "tag_match": "exact",
         "as_markdown": False,
         "headings_only": True,
+        # [ap:0M6VP8]: the heading-id form rides the impl kwargs (default False).
+        "full_uuids": False,
         "sort_by": "created",
         "sort_direction": "desc",
         "since": "last 4",
@@ -165,6 +167,7 @@ def test_lightning_four_verbs_translate_to_one_legacy_authority(monkeypatch):
         "favor": "symbol",
         "as_markdown": True,
         "headings_only": False,
+        "full_uuids": False,
         "sort_by": None,
         "sort_direction": "asc",
         "since": "1w",

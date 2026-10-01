@@ -273,7 +273,7 @@ GOLDENS_PRE: dict[str, str] = {
         "# Rich root\n\nROOT-NOTE-BODY: the whole framing document lives here.\n\nSecond paragraph of the root note.\n\n## Middle ancestor\n\nMID-NOTE-BODY\n\n### Leaf one\n\nLEAF-ONE-BODY\n\n## Leaf two\n\nLEAF-TWO-BODY"
     ),
     'doc_order_headings': (
-        "# [11111111-1111-4111-8111-111111111111] Rich root \u25b82\n\n## [22222222-2222-4222-8222-222222222222] Middle ancestor \u25b81\n\n### [33333333-3333-4333-8333-333333333333] Leaf one \u25b80\n\n## [44444444-4444-4444-8444-444444444444] Leaf two \u25b80"
+        "# [11111111] Rich root \u25b82\n\n## [22222222] Middle ancestor \u25b81\n\n### [33333333] Leaf one \u25b80\n\n## [44444444] Leaf two \u25b80"
     ),
     'full_created_asc': (
         "[11111111-1111-4111-8111-111111111111] [WG-1    ] \u29bf Rich root [ROOT-NOTE-BODY: the whole framing document lives here.\\n\\nSecond paragraph of the root note.]\n[22222222-2222-4222-8222-222222222222] [WG-1.1  ]     \u29bf Middle ancestor [MID-NOTE-BODY]\n[33333333-3333-4333-8333-333333333333] [WG-1.1.1]         \u2022 Leaf one [LEAF-ONE-BODY]\n[44444444-4444-4444-8444-444444444444] [WG-1.2  ]     \u2022 Leaf two [LEAF-TWO-BODY]"
@@ -285,7 +285,7 @@ GOLDENS_PRE: dict[str, str] = {
         "[11111111-1111-4111-8111-111111111111] [WG-1    ] \u29bf Rich root \u25b82\n[22222222-2222-4222-8222-222222222222] [WG-1.1  ]     \u29bf Middle ancestor \u25b81\n[33333333-3333-4333-8333-333333333333] [WG-1.1.1]         \u2022 Leaf one \u25b80\n[44444444-4444-4444-8444-444444444444] [WG-1.2  ]     \u2022 Leaf two \u25b80"
     ),
     'headings_created_asc': (
-        "# [11111111-1111-4111-8111-111111111111] Rich root \u25b82\n\n## [44444444-4444-4444-8444-444444444444] Leaf two \u25b80\n\n## [22222222-2222-4222-8222-222222222222] Middle ancestor \u25b81\n\n### [33333333-3333-4333-8333-333333333333] Leaf one \u25b80"
+        "# [11111111] Rich root \u25b82\n\n## [44444444] Leaf two \u25b80\n\n## [22222222] Middle ancestor \u25b81\n\n### [33333333] Leaf one \u25b80"
     ),
     'last1_alone': (
         "# Rich root\n\nROOT-NOTE-BODY: the whole framing document lives here.\n\nSecond paragraph of the root note.\n\n## Leaf two\n\nLEAF-TWO-BODY"
@@ -337,7 +337,7 @@ GOLDENS_POST: dict[str, str] = {
         "# Rich root\n\nROOT-NOTE-BODY: the whole framing document lives here.\n\nSecond paragraph of the root note.\n\n## Middle ancestor\n\nMID-NOTE-BODY\n\n### Leaf one\n\nLEAF-ONE-BODY\n\n## Leaf two\n\nLEAF-TWO-BODY"
     ),
     'doc_order_headings': (
-        "# [11111111-1111-4111-8111-111111111111] Rich root \u25b82\n\n## [22222222-2222-4222-8222-222222222222] Middle ancestor \u25b81\n\n### [33333333-3333-4333-8333-333333333333] Leaf one \u25b80\n\n## [44444444-4444-4444-8444-444444444444] Leaf two \u25b80"
+        "# [11111111] Rich root \u25b82\n\n## [22222222] Middle ancestor \u25b81\n\n### [33333333] Leaf one \u25b80\n\n## [44444444] Leaf two \u25b80"
     ),
     'full_created_asc': (
         "[11111111-1111-4111-8111-111111111111] [WG-1    ] \u29bf Rich root [ROOT-NOTE-BODY: the whole framing document lives here.\\n\\nSecond paragraph of the root note.]\n[22222222-2222-4222-8222-222222222222] [WG-1.1  ]     \u29bf Middle ancestor [MID-NOTE-BODY]\n[33333333-3333-4333-8333-333333333333] [WG-1.1.1]         \u2022 Leaf one [LEAF-ONE-BODY]\n[44444444-4444-4444-8444-444444444444] [WG-1.2  ]     \u2022 Leaf two [LEAF-TWO-BODY]"
@@ -349,7 +349,7 @@ GOLDENS_POST: dict[str, str] = {
         "[11111111-1111-4111-8111-111111111111] [WG-1    ] \u29bf Rich root \u25b82\n[22222222-2222-4222-8222-222222222222] [WG-1.1  ]     \u29bf Middle ancestor \u25b81\n[33333333-3333-4333-8333-333333333333] [WG-1.1.1]         \u2022 Leaf one \u25b80\n[44444444-4444-4444-8444-444444444444] [WG-1.2  ]     \u2022 Leaf two \u25b80"
     ),
     'headings_created_asc': (
-        "# [11111111-1111-4111-8111-111111111111] Rich root \u25b82\n\n## [44444444-4444-4444-8444-444444444444] Leaf two \u25b80\n\n## [22222222-2222-4222-8222-222222222222] Middle ancestor \u25b81\n\n### [33333333-3333-4333-8333-333333333333] Leaf one \u25b80"
+        "# [11111111] Rich root \u25b82\n\n## [44444444] Leaf two \u25b80\n\n## [22222222] Middle ancestor \u25b81\n\n### [33333333] Leaf one \u25b80"
     ),
     'last1_alone': (
         "# Rich root\n\n## Leaf two\n\nLEAF-TWO-BODY"

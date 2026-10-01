@@ -120,6 +120,8 @@ def test_glimpse_wrapper_zero_arg_and_translation_contract(monkeypatch):
         # U6 (ap:E03BN3): the teaching flag defaults False at the registry
         # handler — the rule ships unless the caller opts out.
         "ancestor_notes": False,
+        # [ap:0M6VP8]: the heading-id form defaults False at the handler too.
+        "full_uuids": False,
     }
 
     # U6: an explicit ancestor_notes=true rides through to the impl (the

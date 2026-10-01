@@ -3878,7 +3878,7 @@ def resolve_uuid_or_anchor_point_handle(
 #   role=node_identity(resolved_uuid, nodes_by_id),
 #   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,handle-resolution,
 #   kind=ast,
-#   comment=THE identifier-vocabulary builder behind the three resolve verbs ([ap:CZ95R6]): given an already-resolved UUID and the map it resolved against, return the node's full identifier vocabulary {short, uuid, ap_id} -- short via the ONE shared _short_handle_prefix display primitive (so a returned short handle can be pasted back as a handle and Wave 4's [ap:0M6VP8] render-side short form can never drift from this one), uuid verbatim, and ap_id as the canonical '[ap:CORE]' token read from the node NAME's leading edge via the shared _split_leading_ap_handle grammar (the same detector anchor.point.assign_id uses), or the literal string 'no anchor point available' when the node carries none. Pure; no I/O; absent nodes yield the short/uuid of the id with the no-anchor literal (callers only pass resolved ids).,
+#   comment=THE identifier-vocabulary builder behind the three resolve verbs ([ap:CZ95R6]): given an already-resolved UUID and the map it resolved against, return the node's full identifier vocabulary {short, uuid, ap_id} -- short via the ONE shared unique_short_uuid_prefix display authority (CF-22/O3: 8 hex, lengthened just enough when the 8-hex prefix is ambiguous across the passed map, so a returned short handle can be pasted back as a handle AND resolves uniquely -- the same "short" rendered headings print via RenderPolicy.uuid_prefix_collisions, so the two can never drift), uuid verbatim, and ap_id as the canonical '[ap:CORE]' token read from the node NAME's leading edge via the shared _split_leading_ap_handle grammar (the same detector anchor.point.assign_id uses), or the literal string 'no anchor point available' when the node carries none. Pure; no I/O; absent nodes yield the short/uuid of the id with the no-anchor literal (callers only pass resolved ids); a None map degrades to the plain 8-hex form (no id universe to be unique within).,
 # ]
 def node_identity(
     resolved_uuid: str,
@@ -3891,22 +3891,30 @@ def node_identity(
     resolve answers with the WHOLE vocabulary of the node it resolved to, so
     an agent resolves once and learns every handle form.
 
-    * ``short`` -- the 8-hex handle form (via :func:`_short_handle_prefix`,
-      resolver-compatible, never promised unique);
+    * ``short`` -- the shortest unique handle prefix via the ONE shared
+      :func:`unique_short_uuid_prefix` (CF-22/O3): 8 hex, lengthened just
+      enough when the 8-hex prefix is ambiguous across ``nodes_by_id`` --
+      the same "short" the rendered headings print, so a displayed or
+      returned handle always pastes straight back and resolves;
     * ``uuid`` -- the full UUID, verbatim;
     * ``ap_id`` -- the canonical ``[ap:CORE]`` token when the node NAME
       carries a leading anchor-point handle (via the ONE shared
       :func:`_split_leading_ap_handle` grammar), else the literal string
       ``"no anchor point available"``.
 
-    Pure / read-only; no API call, no disk, no mutation.
+    Pure / read-only; no API call, no disk, no mutation. ``nodes_by_id``
+    None degrades ``short`` to the plain 8-hex form (no id universe to be
+    unique within).
     """
     uuid_text = str(resolved_uuid or "")
     node = (nodes_by_id or {}).get(uuid_text) or {}
     raw_name = str(node.get("name") or node.get("nm") or "")
     core = _split_leading_ap_handle(raw_name).get("core")
     return {
-        "short": _short_handle_prefix(uuid_text),
+        "short": unique_short_uuid_prefix(
+            uuid_text,
+            build_uuid_prefix_collisions(nodes_by_id) if nodes_by_id else None,
+        ),
         "uuid": uuid_text,
         "ap_id": f"[ap:{core}]" if core else "no anchor point available",
     }
@@ -5291,7 +5299,7 @@ def _detect_duplicate_source_beacon_ids(
 #   role=ƒ _short_handle_prefix(raw_id, key_prefix='', length=8),
 #   slice_labels=nexus--mcp-api,handle-resolution,
 #   kind=ast,
-#   comment=Pure short-handle display primitive for the compact inventory views: strip an optional literal key prefix ('grp-' for slice-group ids), hyphen-normalize, and return the first 8 characters -- exactly the prefix form the shared resolvers (_resolve_uuid_with_prefix_fallback / _resolve_slice_group_id) already accept, so a displayed short handle can be pasted back as a handle. Deliberately never labeled 'unique': a colliding prefix resolves to a loud candidate list, never a wrong pick.,
+#   comment=Pure short-handle display primitive for the compact inventory views: strip an optional literal key prefix ('grp-' for slice-group ids), hyphen-normalize, and return the first 8 characters -- exactly the prefix form the shared resolvers (_resolve_uuid_with_prefix_fallback / _resolve_slice_group_id) already accept, so a displayed short handle can be pasted back as a handle. Deliberately never labeled 'unique': a colliding prefix resolves to a loud candidate list, never a wrong pick. For UUID DISPLAY where uniqueness matters (rendered headings, the resolve verbs' short field -- CF-22/O3) route through unique_short_uuid_prefix instead; this primitive stays the inventory/base-8 form (and the base the unique helper lengthens from).,
 # ]
 def _short_handle_prefix(raw_id: Any, *, key_prefix: str = "", length: int = 8) -> str:
     """Return the first ``length`` normalized characters of a handle.
@@ -5310,6 +5318,100 @@ def _short_handle_prefix(raw_id: Any, *, key_prefix: str = "", length: int = 8) 
     if key_prefix and text.startswith(key_prefix):
         text = text[len(key_prefix):]
     return text.replace("-", "")[: max(0, int(length))]
+
+
+# @beacon[
+#   id=inventory@uuid-prefix-collisions,
+#   role=ƒ build_uuid_prefix_collisions(ids),
+#   slice_labels=handle-resolution,glimpse-render,
+#   kind=ast,
+#   comment=ONE pure collision index for SHORT UUID DISPLAY ([ap:0M6VP8] + CF-22/O3): map each 8-hex prefix carried by MORE THAN ONE id to the list of original (dashed) ids sharing it; unambiguous prefixes are ABSENT (the overwhelmingly common case, so the index stays tiny). Consumed by unique_short_uuid_prefix (the ONE lengthening authority shared by rendered headings and the resolve verbs' short field); built once per render next to build_direct_child_counts from the same pinned cache map. Hyphen-normalized comparison, matching the shared prefix kernel. Pure; no I/O.,
+# ]
+def _is_uuid_shaped_id(raw_id: Any) -> bool:
+    """True for a Workflowy node id: pure hex, 32 chars after hyphen-strip.
+
+    The uuid-domain gate for the short-display helpers: rendered heading ids
+    and resolve vocabulary belong to real node UUIDs ([ap:0M6VP8]); any other
+    id shape (a test fixture, a synthetic row id) is displayed VERBATIM, never
+    hyphen-stripped or truncated. Case is preserved (the resolver is
+    case-sensitive by record -- Ledger CF-01).
+    """
+    text = str(raw_id or "").strip().replace("-", "")
+    return len(text) == 32 and all(c in "0123456789abcdefABCDEF" for c in text)
+
+
+def build_uuid_prefix_collisions(ids: Any) -> dict[str, list[str]]:
+    """Index the 8-hex prefixes that more than one UUID-shaped id shares.
+
+    The display-side partner of the shared prefix kernel: rendered short
+    handles must be lengthened just enough to be unique ([ap:0M6VP8]), and
+    uniqueness is a property of the WHOLE id universe the handle will be
+    pasted back into (the pinned cache), not of the rendered subtree. Only
+    UUID-shaped ids are indexed (see :func:`_is_uuid_shaped_id`) and only
+    ambiguous prefixes are kept, so the returned map is tiny even for a very
+    large vault. Hyphen-normalized comparison, matching the shared prefix
+    kernel. Pure; no I/O.
+    """
+    groups: dict[str, list[str]] = {}
+    for raw in ids or ():
+        if not _is_uuid_shaped_id(raw):
+            continue
+        text = str(raw).strip().replace("-", "")
+        groups.setdefault(text[:8], []).append(str(raw))
+    return {prefix: group for prefix, group in groups.items() if len(group) > 1}
+
+
+# @beacon[
+#   id=inventory@unique-short-uuid-prefix,
+#   role=ƒ unique_short_uuid_prefix(raw_id, collisions, length=8),
+#   slice_labels=handle-resolution,glimpse-render,nexus--mcp-api,
+#   kind=ast,
+#   comment=THE one SHORT-UUID display authority (CF-22/O3: "short" has ONE meaning): shortest resolver-compatible prefix (>= 8 hyphen-stripped chars, lengthened just enough) that is unique among the ids in the caller's build_uuid_prefix_collisions index -- the same prefix form the shared kernel _resolve_uuid_with_prefix_fallback accepts at its own full length, so a displayed handle pastes straight back and resolves SILENTLY (no did-you-mean). With no/absent collision index (or an unambiguous 8-hex prefix) this is exactly _short_handle_prefix's 8-hex form. Route BOTH render headings (via RenderPolicy.uuid_prefix_collisions) and the resolve verbs' node_identity.short through THIS -- a second shortener is the known failure mode. Pure; no I/O.,
+# ]
+def unique_short_uuid_prefix(
+    raw_id: Any,
+    collisions: "dict[str, list[str]] | None" = None,
+    *,
+    length: int = 8,
+) -> str:
+    """Shortest unique resolver-compatible prefix for display (>= ``length``).
+
+    CF-22/O3: the ONE meaning of "short" across the MCP surface. UUID-DOMAIN:
+    a non-UUID-shaped id (see :func:`_is_uuid_shaped_id`) is returned
+    VERBATIM -- the short form is defined for node UUIDs only, and nothing
+    else is ever shortened. For a UUID, the base form is
+    :func:`_short_handle_prefix`'s 8-hex prefix; when the caller's collision
+    index (built by :func:`build_uuid_prefix_collisions` over the SAME id
+    universe the handle resolves against) shows that 8-hex prefix is shared,
+    the prefix is lengthened one character at a time -- hyphen-stripped,
+    exactly the form the shared prefix kernel backtracks -- until it is
+    unique among the colliding ids, so a displayed handle never needs a
+    did-you-mean round trip. Without an index (or for an unambiguous prefix)
+    the plain 8-hex form is returned. Deliberately the SINGLE implementation:
+    rendered headings and the resolve verbs' ``short`` field both route here.
+    Pure; no I/O.
+    """
+    if not _is_uuid_shaped_id(raw_id):
+        return str(raw_id or "").strip()
+    base = _short_handle_prefix(raw_id, length=length)
+    if not collisions or not base:
+        return base
+    text = str(raw_id or "").strip().replace("-", "")
+    group = collisions.get(base)
+    if not group or len(group) < 2:
+        return base
+    others = [
+        str(other).strip().replace("-", "")
+        for other in group
+        if str(other).strip().replace("-", "") != text
+    ]
+    if not others:
+        return base
+    for candidate_len in range(max(int(length), len(base)), max(1, len(text)) + 1):
+        prefix = text[:candidate_len]
+        if all(not other.startswith(prefix) for other in others):
+            return prefix
+    return text
 
 
 # @beacon[
@@ -6240,6 +6342,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         focus: dict[str, Any] | None = None,
         deprecated_ids: set[str] | list[str] | None = None,
         direct_child_counts: dict[str, int] | None = None,
+        uuid_prefix_collisions: "dict[str, list[str]] | None" = None,
+        full_uuid_headings: bool = False,
         chronological: bool = False,
     ) -> Any:
         """Build a ``MaterializedRenderDocument`` from a document forest + focus.
@@ -6613,6 +6717,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             deprecated_emit_body_false=deprecated_keys,
             file_boundary_mode=file_boundary_mode,
             direct_child_counts=direct_child_counts,
+            # [ap:0M6VP8] part a: the short-heading-id facts ride the SAME
+            # policy channel as the child counts (producer-computed once from
+            # the pinned cache; the composer consumes them at the ONE heading
+            # emission site).
+            uuid_prefix_collisions=uuid_prefix_collisions,
+            full_uuid_headings=bool(full_uuid_headings),
         )
 
         # (5) FOCUSED STATS over render_forest.
@@ -6898,7 +7008,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=ƒ _build_markdown_preview_from_tree(cls, nodes),
     #   slice_labels=nexus--md-preview,glimpse-render,
     #   kind=ast,
-    #   comment=Unified interleaved markdown-preview walk for GLIMPSE markdown mode + output_file write AND the docked Markdown modal (via compose_markdown_modal_view). Renders Markdown-mapped files (per-file H1 rebase) AND non-Markdown structural subtrees in one pass, with file-exit re-anchoring and MARKDOWN reset sentinel. The root_in_non_md_file seed (default False) lets a caller mark the render ROOT as living inside a non-Markdown source file when its FILE node is above the received tree (zoom-inside-.py fix) so source '#'-comment notes are not mis-promoted to headings; visible in-tree file boundaries still re-seed their own subtrees. SOLE renderer (the JS twin collectVisibleMarkdownTree was deleted July 2026),
+    #   comment=Unified interleaved markdown-preview walk for GLIMPSE markdown mode + output_file write AND the docked Markdown modal (via compose_markdown_modal_view). Renders Markdown-mapped files (per-file H1 rebase) AND non-Markdown structural subtrees in one pass, with file-exit re-anchoring and MARKDOWN reset sentinel. The root_in_non_md_file seed (default False) lets a caller mark the render ROOT as living inside a non-Markdown source file when its FILE node is above the received tree (zoom-inside-.py fix) so source '#'-comment notes are not mis-promoted to headings; visible in-tree file boundaries still re-seed their own subtrees. SOLE renderer (the JS twin collectVisibleMarkdownTree was deleted July 2026). Headings-only [id] tokens print the node's SHORT resolver-compatible handle (8 hex, lengthened just enough when ambiguous across the policy's uuid_prefix_collisions index; the full_uuids opt-in rides RenderPolicy.full_uuid_headings) -- the ONE heading-id emission site ([ap:0M6VP8], CF-22/O3).,
     # ]
     def _build_markdown_preview_from_tree(
         cls,
@@ -7703,7 +7813,27 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     if _ho_uuid:
                         from ..node_child_counts import format_child_count_suffix
 
-                        name = f"[{_ho_uuid}] {name}" + format_child_count_suffix(
+                        # SHORT HEADING IDS ([ap:0M6VP8] part a + CF-22/O3):
+                        # the bracketed id prints the node's short
+                        # resolver-compatible handle -- 8 hex, lengthened just
+                        # enough to be unique across the pinned cache when the
+                        # 8-hex prefix collides (the ONE authority
+                        # unique_short_uuid_prefix, the same "short" the
+                        # resolve verbs return; the policy carries the id
+                        # universe's collision index exactly like it carries
+                        # direct_child_counts). full_uuid_headings (the
+                        # full_uuids opt-in) prints the full UUID instead. A
+                        # caller that passes no policy (ad-hoc DOM renders)
+                        # still gets the 8-hex short form; lengthening needs
+                        # the cache-side index.
+                        if getattr(render_policy, "full_uuid_headings", False):
+                            _ho_id = _ho_uuid
+                        else:
+                            _ho_id = unique_short_uuid_prefix(
+                                _ho_uuid,
+                                getattr(render_policy, "uuid_prefix_collisions", None),
+                            )
+                        name = f"[{_ho_id}] {name}" + format_child_count_suffix(
                             _ho_uuid, getattr(render_policy, "direct_child_counts", None)
                         )
                 raw_note = str(node.get("note") or "")
@@ -8622,6 +8752,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         headings_only: bool = False,
         body_suppressed_ids: set[str] | None = None,
         direct_child_counts: dict[str, int] | None = None,
+        uuid_prefix_collisions: "dict[str, list[str]] | None" = None,
+        full_uuid_headings: bool = False,
         chronological: bool = False,
     ) -> str:
         """Render one slice tree-view row's option-Y Markdown view.
@@ -8728,6 +8860,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             focus=_mat_focus,
             deprecated_ids=(set(body_suppressed_ids) if body_suppressed_ids else None),
             direct_child_counts=direct_child_counts,
+            # [ap:0M6VP8] part a: per-row views honor the SAME short-heading
+            # facts as the full-document render (the callers forward both).
+            uuid_prefix_collisions=uuid_prefix_collisions,
+            full_uuid_headings=full_uuid_headings,
             chronological=chronological,
         )
         markdown = cls._build_markdown_preview_from_tree(
@@ -9458,6 +9594,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         from ..node_child_counts import build_direct_child_counts
 
+        # [ap:0M6VP8] part a: the SHORT-heading-id collision index rides the
+        # SAME once-per-context channel as the child counts (the DOM modal has
+        # no full_uuids wire knob; headings always print the short form here).
+        from .api_client_nexus import build_uuid_prefix_collisions
+
         return {
             "root": root,
             "ordered": ordered,
@@ -9469,6 +9610,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # Derived once per context, reused by every modal snapshot row;
             # never computed from the filtered/pruned render tree.
             "direct_child_counts": build_direct_child_counts(cache_by_id),
+            "uuid_prefix_collisions": build_uuid_prefix_collisions(cache_by_id),
             "abs_overrides": abs_overrides,
             "cache_stale": cache_stale,
             "stale_nodes": stale_nodes,
@@ -9839,6 +9981,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             focus=_mat_focus,
             deprecated_ids=None,  # DOM modal has no Phase-2 DEPBOD set
             direct_child_counts=ctx.get("direct_child_counts"),
+            uuid_prefix_collisions=ctx.get("uuid_prefix_collisions"),
             chronological=_chronological_mv,
         )
         markdown = self._build_markdown_preview_from_tree(
@@ -10125,6 +10268,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         as_markdown: bool = True, target_tab: str | None = None,
         sort_by: str | None = None, sort_direction: str = "asc",
         headings_only: bool = False, since: _SinceSpec | None = None,
+        # [ap:0M6VP8] part a: the heading-id form (short by default).
+        full_uuids: bool = False,
         _ws_connection=None, _ws_queue=None
     ) -> dict[str, Any]:
         """Load node tree via WebSocket (GLIMPSE command).
@@ -10344,6 +10489,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         if headings_only:
                             from ..cache_render_spec import RenderPolicy
                             from ..node_child_counts import build_direct_child_counts
+                            from .api_client_nexus import build_uuid_prefix_collisions
 
                             # Computed ONCE (Unit C): the full/UUID branch below
                             # keeps consuming _ho_policy unchanged; the markdown
@@ -10351,7 +10497,21 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             _ho_counts = build_direct_child_counts(
                                 self._modal_cache_nodes_by_id()
                             )
-                            _ho_policy = RenderPolicy(direct_child_counts=_ho_counts)
+                            # [ap:0M6VP8] part a: heading ids print SHORT (the
+                            # same authority every other surface uses), lengthened
+                            # just enough when the 8-hex prefix collides across
+                            # the cache; full_uuids prints the full UUID instead.
+                            _ho_policy = RenderPolicy(
+                                direct_child_counts=_ho_counts,
+                                uuid_prefix_collisions=(
+                                    None
+                                    if full_uuids
+                                    else build_uuid_prefix_collisions(
+                                        self._modal_cache_nodes_by_id()
+                                    )
+                                ),
+                                full_uuid_headings=bool(full_uuids),
+                            )
                         if as_markdown:
                             # ROOT REGIME SEED (zoom-inside-source-file fix),
                             # shared with the docked modal so GLIMPSE==modal
@@ -10450,6 +10610,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             _mrd_gl = self.materialize_from_document_forest(
                                 _sorted_preview_nodes,
                                 direct_child_counts=_ho_counts,
+                                # [ap:0M6VP8] part a: the same short-heading
+                                # facts the _ho_policy carries above.
+                                uuid_prefix_collisions=(
+                                    None if _ho_policy is None
+                                    else _ho_policy.uuid_prefix_collisions
+                                ),
+                                full_uuid_headings=(
+                                    False if _ho_policy is None
+                                    else _ho_policy.full_uuid_headings
+                                ),
                                 deprecated_ids=None,  # live DOM has no Phase-2 DEPBOD set
                                 chronological=_chronological_gl,
                             )

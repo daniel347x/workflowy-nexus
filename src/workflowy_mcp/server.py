@@ -7029,10 +7029,19 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             sort_by, since
         ) and not bool(incoming_spec.ancestor_notes)
         from .node_child_counts import build_direct_child_counts
+        from .client.api_client_nexus import build_uuid_prefix_collisions
 
         # One source-graph index per request, shared by full/row/snapshot paths.
         # Never infer structural safety from the slice's visible children.
         _direct_child_counts = build_direct_child_counts(cache_by_id) if headings_only else None
+        # [ap:0M6VP8] part a: the short-heading-id facts ride the same channel
+        # (full_uuids comes off the incoming blob-driven spec).
+        _full_uuid_headings_modal = bool(incoming_spec.full_uuids)
+        _uuid_prefix_collisions_modal = (
+            build_uuid_prefix_collisions(cache_by_id)
+            if headings_only and not _full_uuid_headings_modal
+            else None
+        )
 
         # FULL-DOCUMENT render (the primary Apply-slice value: the whole slice
         # as one complete, scroll-free Markdown string). When `since` pruned
@@ -7054,6 +7063,8 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     preview_nodes,
                     focus=_multi_focus,
                     direct_child_counts=_direct_child_counts,
+                    uuid_prefix_collisions=_uuid_prefix_collisions_modal,
+                    full_uuid_headings=_full_uuid_headings_modal,
                     deprecated_ids=(
                         set(_body_suppressed_ids) if _body_suppressed_ids else None
                     ),
@@ -7108,6 +7119,8 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 preview_nodes,
                 focus=None,
                 direct_child_counts=_direct_child_counts,
+                uuid_prefix_collisions=_uuid_prefix_collisions_modal,
+                full_uuid_headings=_full_uuid_headings_modal,
                 deprecated_ids=(
                     set(_body_suppressed_ids) if _body_suppressed_ids else None
                 ),
@@ -7253,6 +7266,8 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 root_in_non_md_file=root_seed,
                 headings_only=headings_only,
                 direct_child_counts=_direct_child_counts,
+                uuid_prefix_collisions=_uuid_prefix_collisions_modal,
+                full_uuid_headings=_full_uuid_headings_modal,
                 # DEPRECATED-BODY SUPPRESSION (ap:DEPBOD): single on-demand
                 # per-row render -- MUST match the full-document render.
                 body_suppressed_ids=_body_suppressed_ids,
@@ -7336,6 +7351,8 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     root_in_non_md_file=root_seed,
                     headings_only=headings_only,
                     direct_child_counts=_direct_child_counts,
+                    uuid_prefix_collisions=_uuid_prefix_collisions_modal,
+                    full_uuid_headings=_full_uuid_headings_modal,
                     # DEPRECATED-BODY SUPPRESSION (ap:DEPBOD): snapshot per-row
                     # pre-render -- MUST match the full-document render.
                     body_suppressed_ids=_body_suppressed_ids,
@@ -15672,6 +15689,20 @@ def render_stage2_filter_sort(
     from .node_child_counts import build_direct_child_counts
 
     direct_child_counts = build_direct_child_counts(cache_by_id) if headings_only else None
+    # SHORT HEADING IDS ([ap:0M6VP8] part a + CF-22/O3): the collision index
+    # rides the SAME channel as the child counts (built once per render from
+    # the same pinned cache map) so an ambiguous 8-hex heading id is
+    # lengthened just enough to be unique; the full_uuids opt-in skips it and
+    # prints full UUIDs instead. Both reach the composer via the materializer's
+    # RenderPolicy.
+    _full_uuid_headings = bool(getattr(spec, "full_uuids", False))
+    from .client.api_client_nexus import build_uuid_prefix_collisions
+
+    _uuid_prefix_collisions = (
+        build_uuid_prefix_collisions(cache_by_id)
+        if headings_only and not _full_uuid_headings
+        else None
+    )
     since = spec.since or None
     root_uuid = spec.root_uuid or ""
     # sort_by_internal() translates the wire 'none' <-> internal None.
@@ -15930,6 +15961,10 @@ def render_stage2_filter_sort(
         _mrd = client.materialize_from_document_forest(
             _sorted_nodes,
             direct_child_counts=direct_child_counts,
+            # [ap:0M6VP8] part a: short heading ids (or the full_uuids opt-in)
+            # ride the policy, exactly like the child counts.
+            uuid_prefix_collisions=_uuid_prefix_collisions,
+            full_uuid_headings=_full_uuid_headings,
             # A rows-focus (pre-validated above) wins; else the single-row
             # _mat_focus; else None (whole document).
             focus=(_mat_focus_multi if _mat_focus_multi is not None else _mat_focus),
@@ -15965,6 +16000,11 @@ def render_stage2_filter_sort(
         _mrd_full = client.materialize_from_document_forest(
             _sorted_nodes,
             direct_child_counts=direct_child_counts,
+            # Same short-heading-id facts as the markdown branch (the
+            # structured serializer prints full ids by design; the policy
+            # fields are simply unused there).
+            uuid_prefix_collisions=_uuid_prefix_collisions,
+            full_uuid_headings=_full_uuid_headings,
             focus=(_mat_focus_multi if _mat_focus_multi is not None else _mat_focus),
             deprecated_ids=None,
             # U6: BOTH serializers honor the occurrence-keyed chronological-
@@ -16089,6 +16129,9 @@ async def _glimpse_root_uuid_from_cache(
     # to fold into the materializer's chronological signal. Default False = the
     # rule ships (chronological renders suppress ancestor notes).
     ancestor_notes: bool = False,
+    # [ap:0M6VP8] part a: the heading-id form (short resolver-compatible
+    # handle by default; full_uuids=True prints full UUIDs).
+    full_uuids: bool = False,
 ) -> dict:
     """RAW-DUMP GLIMPSE of an entire cache subtree by bare ``root_uuid``.
 
@@ -16200,6 +16243,8 @@ async def _glimpse_root_uuid_from_cache(
         since=since,
         headings_only=headings_only,
         ancestor_notes=ancestor_notes,
+        # [ap:0M6VP8]: the heading-id form (short by default).
+        full_uuids=full_uuids,
         as_markdown=as_markdown,
     ).with_overrides(root_uuid=resolved)
 
@@ -16733,8 +16778,18 @@ async def _project_render_symbols_from_cache(
             "and the report section at the bottom of the render."
         )
 
+    # [ap:0M6VP8] part a: the in-band report prints candidate handles SHORT
+    # (the same paste-backable short form rendered headings print, lengthened
+    # just enough to be unique across the same cache); the STRUCTURED
+    # resolution_report keeps the full UUIDs.
+    from .client.api_client_nexus import build_uuid_prefix_collisions
+
     report_markdown = _render_symbols_report_markdown(
-        ambiguous_items, unresolved_items, out_of_scope_items, all_suppressed_items
+        ambiguous_items,
+        unresolved_items,
+        out_of_scope_items,
+        all_suppressed_items,
+        uuid_prefix_collisions=build_uuid_prefix_collisions(cache_by_id),
     )
 
     return {
@@ -16770,6 +16825,8 @@ async def _lightning_rod_render_symbols(
     headings_only: bool = False,
     since: _SinceSpec | None = None,
     focus: dict[str, Any] | None = None,
+    # [ap:0M6VP8] part a: the heading-id form (short handle by default).
+    full_uuids: bool = False,
 ) -> dict:
     """Render a dynamic, tag-free beacon slice from a list of UUIDs/symbols.
 
@@ -16945,6 +17002,8 @@ async def _lightning_rod_render_symbols(
         sort_direction=sort_direction,
         since=since,
         headings_only=headings_only,
+        # [ap:0M6VP8]: the heading-id form (short handle by default).
+        full_uuids=full_uuids,
         as_markdown=as_markdown,
         # FOCUS (ap:GLMPMODAL): the render_spec="modal" LIGHTNING read may carry
         # the docked modal's selected row(s). Folded into the ONE spec so the
@@ -17141,17 +17200,27 @@ def _symbol_report_row(
 #   id=lightning-rod@_render_symbols_report_markdown,
 #   slice_labels=nexus--md-preview,
 #   kind=ast,
-#   comment=render-symbols IN-BAND report: compose the '## WARNING Unresolved / ambiguous symbols' Markdown section appended to the bottom of the render. Lists each problem item (ambiguous / unresolved / out-of-scope / all-suppressed) with its candidate rows. Returns '' when there are no problem items (nothing appended). Deliberately plain Markdown so it renders cleanly in the same pseudo-document.,
+#   comment=render-symbols IN-BAND report: compose the '## WARNING Unresolved / ambiguous symbols' Markdown section appended to the bottom of the render. Lists each problem item (ambiguous / unresolved / out-of-scope / all-suppressed) with its candidate rows. Candidate uuids print SHORT ([ap:0M6VP8]: the paste-backable short form via unique_short_uuid_prefix over uuid_prefix_collisions, lengthened just enough to be unique; the structured resolution_report keeps the full UUIDs). Returns '' when there are no problem items (nothing appended). Deliberately plain Markdown so it renders cleanly in the same pseudo-document.,
 # ]
 def _render_symbols_report_markdown(
     ambiguous_items: list[dict],
     unresolved_items: list[dict],
     out_of_scope_items: list[dict],
     all_suppressed_items: list[dict],
+    uuid_prefix_collisions: "dict[str, list[str]] | None" = None,
 ) -> str:
-    """Compose the bottom-of-render report for non-cleanly-resolved symbols."""
+    """Compose the bottom-of-render report for non-cleanly-resolved symbols.
+
+    ``uuid_prefix_collisions`` ([ap:0M6VP8] part a): the caller's collision
+    index over its pinned cache; when supplied, each candidate row prints the
+    node's SHORT resolver-compatible handle (8 hex, lengthened just enough to
+    be unique) instead of the full UUID -- still paste-backable, one call.
+    The structured ``resolution_report`` keeps full UUIDs regardless.
+    """
     if not (ambiguous_items or unresolved_items or out_of_scope_items or all_suppressed_items):
         return ""
+    from .client.api_client_nexus import unique_short_uuid_prefix
+
     lines: list[str] = ["## \u26a0\ufe0f Unresolved / ambiguous symbols", ""]
 
     def _emit(title: str, items: list[dict], with_candidates: bool) -> None:
@@ -17163,10 +17232,14 @@ def _render_symbols_report_markdown(
             lines.append(f"- `{entry.get('item', '')}`")
             if with_candidates:
                 for c in entry.get("candidates") or []:
-                    # Rich candidate row: uuid + name, then file_path and
-                    # ast_qualname when the resolver/enrichment supplied them
-                    # (a candidate with no resolvable path shows neither).
-                    parts = [f"`{c.get('uuid', '')}` \u2014 {c.get('name', '')}"]
+                    # Rich candidate row: short uuid handle + name, then
+                    # file_path and ast_qualname when the resolver/enrichment
+                    # supplied them (a candidate with no resolvable path shows
+                    # neither). The full UUID stays in resolution_report.
+                    _short = unique_short_uuid_prefix(
+                        c.get("uuid", ""), uuid_prefix_collisions
+                    )
+                    parts = [f"`{_short}` \u2014 {c.get('name', '')}"]
                     _fp = c.get("file_path")
                     if _fp:
                         parts.append(f"file: `{_fp}`")
@@ -18997,6 +19070,9 @@ async def _lightning_rod_from_cache(
     comment: Any = None,
     focus: dict[str, Any] | None = None,
     mutation_spec: Any = None,
+    # [ap:0M6VP8] part a: the heading-id form (short resolver-compatible
+    # handle by default; full_uuids=True prints full UUIDs).
+    full_uuids: bool = False,
 ) -> dict:
     """Lightning Rod: temporary/in-memory cache-only selection + render.
 
@@ -19453,6 +19529,8 @@ async def _lightning_rod_from_cache(
         sort_direction=sort_direction,
         since=since,
         headings_only=headings_only,
+        # [ap:0M6VP8]: the heading-id form (short handle by default).
+        full_uuids=full_uuids,
         as_markdown=as_markdown,
         # FOCUS: the render_spec="modal" LIGHTNING read may carry the docked
         # modal's selected row(s). Folded into the ONE spec so the shared
@@ -19571,6 +19649,8 @@ async def _glimpse_slice_group_from_cache(
     # forwarded onto the hoisted spec; the Stage-2 tail folds it into the
     # materializer's chronological signal. Default False = the rule ships.
     ancestor_notes: bool = False,
+    # [ap:0M6VP8] part a: the heading-id form (short handle by default).
+    full_uuids: bool = False,
 ) -> dict:
     """GLIMPSE a slice group straight from the /nodes-export cache (no DOM).
 
@@ -19796,6 +19876,8 @@ async def _glimpse_slice_group_from_cache(
         since=since,
         headings_only=headings_only,
         ancestor_notes=ancestor_notes,
+        # [ap:0M6VP8]: the heading-id form (short handle by default).
+        full_uuids=full_uuids,
         as_markdown=as_markdown,
     ).with_overrides(
         kind=(
@@ -19958,6 +20040,9 @@ async def _glimpse_push_slice_to_modal(
     # tab's Apply handler -- so a push honors the same flag the in-band render
     # does. Default False = the rule ships.
     ancestor_notes: bool = False,
+    # [ap:0M6VP8] part a: the heading-id form rides the pushed blob the same
+    # way (the tab's Apply render re-projects from it).
+    full_uuids: bool = False,
 ) -> dict:
     """Command the target tab to render a server-side scope into its docked modal.
 
@@ -20314,6 +20399,8 @@ async def _glimpse_push_slice_to_modal(
             since=since,
             headings_only=headings_only,
             ancestor_notes=ancestor_notes,
+            # [ap:0M6VP8]: the pushed blob carries the heading-id form.
+            full_uuids=full_uuids,
         )
         _payload: dict[str, Any] = {
             "render_spec": _push_spec.to_render_spec_blob(),
@@ -20531,6 +20618,8 @@ async def _glimpse_dispatch_spec(
             # client-rebuilt blob without the key deserializes to False (the
             # rule's default) -- frozen modals re-project safely (§10).
             ancestor_notes=bool(spec.ancestor_notes),
+            # [ap:0M6VP8]: same for the heading-id form (short by default).
+            full_uuids=bool(spec.full_uuids),
         )
 
     if spec.kind == "raw_root":
@@ -20572,6 +20661,8 @@ async def _glimpse_dispatch_spec(
             focus=spec.focus if isinstance(spec.focus, dict) else None,
             # U6: see the slice branch above -- the flag rides the spec blob.
             ancestor_notes=bool(spec.ancestor_notes),
+            # [ap:0M6VP8]: the heading-id form rides the spec blob too.
+            full_uuids=bool(spec.full_uuids),
         )
 
     if spec.kind == "lightning_rod":
@@ -20663,6 +20754,8 @@ async def _glimpse_dispatch_spec(
                 # selected row via the shared tail. (gather never reaches here
                 # with a focus -- guarded just above.)
                 focus=_lr_focus,
+                # [ap:0M6VP8]: the heading-id form rides the spec blob.
+                full_uuids=bool(spec.full_uuids),
             )
         if _lr_mode == "render_symbols":
             # render_symbols roots via its OWN selection.root_uuids (LCA), is
@@ -20685,6 +20778,8 @@ async def _glimpse_dispatch_spec(
                 # FOCUS: the option-Y view of the selected row over the
                 # resolved-symbol LCA subtree, via the same shared tail.
                 focus=_lr_focus,
+                # [ap:0M6VP8]: the heading-id form rides the spec blob.
+                full_uuids=bool(spec.full_uuids),
             )
         return {
             "success": False,
@@ -21834,8 +21929,14 @@ async def _glimpse_dispatch_dom_capture(
         cache_by_id = {}
 
     from .node_child_counts import build_direct_child_counts
+    from .client.api_client_nexus import build_uuid_prefix_collisions
 
     direct_child_counts = build_direct_child_counts(cache_by_id) if headings_only else None
+    # [ap:0M6VP8] part a: a frozen-DOM capture carries no spec, so headings
+    # always print the SHORT form here, lengthened just enough when ambiguous.
+    _uuid_prefix_collisions_dc = (
+        build_uuid_prefix_collisions(cache_by_id) if headings_only and cache_by_id else None
+    )
     forest: list[dict] = [root]
 
     _sort_by = sort_by if sort_by in ("created", "modified") else None
@@ -21975,6 +22076,7 @@ async def _glimpse_dispatch_dom_capture(
     _mrd_dc = client.materialize_from_document_forest(
         _sorted_nodes,
         direct_child_counts=direct_child_counts,
+        uuid_prefix_collisions=_uuid_prefix_collisions_dc,
         # rows-focus (pre-validated) wins, else the single-row _mat_focus_dc,
         # else None (whole captured tree).
         focus=(_mat_focus_multi_dc if _mat_focus_multi_dc is not None else _mat_focus_dc),
@@ -23458,6 +23560,7 @@ async def _glimpse_run_impl(
     render_spec: str | dict[str, Any] | None = None,
     allow_anchor_dock: bool = False,
     ancestor_notes: bool = False,
+    full_uuids: bool = False,
 ) -> Any:
     """Load the currently-visible Workflowy subtree into agent context.
 
@@ -24067,6 +24170,8 @@ async def _glimpse_run_impl(
                 # short-circuit ignores the explicit ancestor_notes arg, like
                 # every other scope/view arg the blob carries).
                 ancestor_notes=bool(_spec.ancestor_notes),
+                # [ap:0M6VP8]: same for the heading-id form.
+                full_uuids=bool(_spec.full_uuids),
             )
         _br = await _glimpse_dispatch_spec(
             _spec, output_file=output_file, target_tab=target_tab
@@ -24210,6 +24315,8 @@ async def _glimpse_run_impl(
             # U6: the pushed spec carries the teaching flag on the wire blob,
             # so the tab's Apply render honors the same opt-out.
             ancestor_notes=ancestor_notes,
+            # [ap:0M6VP8]: the pushed spec carries the heading-id form too.
+            full_uuids=full_uuids,
         )
 
     # SLICE-GROUP (cache-only) path: when a slice_group is supplied, GLIMPSE
@@ -24239,6 +24346,8 @@ async def _glimpse_run_impl(
             focus=None,
             # U6 teaching flag (default False = the rule ships).
             ancestor_notes=ancestor_notes,
+            # [ap:0M6VP8]: the heading-id form (short by default).
+            full_uuids=full_uuids,
         )
         return _shape_glimpse_family_return(_sr, output_file=output_file, headings_only=headings_only)
 
@@ -24328,6 +24437,8 @@ async def _glimpse_run_impl(
             focus=None,
             # U6 teaching flag (default False = the rule ships).
             ancestor_notes=ancestor_notes,
+            # [ap:0M6VP8]: the heading-id form (short by default).
+            full_uuids=full_uuids,
         )
         return _shape_glimpse_family_return(_rr, output_file=output_file, headings_only=headings_only)
 
@@ -24369,6 +24480,8 @@ async def _glimpse_run_impl(
             sort_direction=sort_direction,
             headings_only=headings_only,
             since=_since_obj_for_guard,
+            # [ap:0M6VP8]: the live-DOM path honors the same heading-id form.
+            full_uuids=full_uuids,
             _ws_connection=ws_conn,
             _ws_queue=ws_queue,
         )
@@ -25924,6 +26037,9 @@ async def _lightning_rod_legacy_impl(
     favor: str = "uuid",
     operations: list[dict[str, Any]] | None = None,
     comment: Any = None,
+    # [ap:0M6VP8] part a: the heading-id form (short resolver-compatible
+    # handle by default; full_uuids=True prints full UUIDs).
+    full_uuids: bool = False,
 ) -> Any:
     """Temporary, in-memory slice over any UUID root (cache-projected).
 
@@ -26396,6 +26512,8 @@ async def _lightning_rod_legacy_impl(
                 # own headings_only, never the tab's dock toggle.
                 headings_only=headings_only,
                 descend_policy=descend_policy,
+                # [ap:0M6VP8]: the pushed blob carries the heading-id form.
+                full_uuids=full_uuids,
             )
             if _rate_limiter:
                 _rate_limiter.on_success()
@@ -26421,6 +26539,8 @@ async def _lightning_rod_legacy_impl(
             favor=favor,
             operations=operations,
             comment=comment,
+            # [ap:0M6VP8]: the heading-id form (short handle by default).
+            full_uuids=full_uuids,
         )
         if _rate_limiter:
             _rate_limiter.on_success()
@@ -26468,6 +26588,7 @@ async def lightning_rod(
     favor: str = "uuid",
     operations: list[dict[str, Any]] | None = None,
     comment: Any = None,
+    full_uuids: bool = False,
 ) -> Any:
     """Legacy Lightning Rod wrapper over the single render/mutation authority."""
 
@@ -26494,6 +26615,7 @@ async def lightning_rod(
         favor=favor,
         operations=operations,
         comment=comment,
+        full_uuids=full_uuids,
     )
 
 
@@ -28116,7 +28238,12 @@ def build_node_registry() -> OperationRegistry:
                     "prefix: match_count N with every candidate row carrying "
                     "its {uuid, name, short, ap_id} and NO resolved_uuid — "
                     "never a silent pick. No match: match_count 0 with empty "
-                    "candidates, still success."
+                    "candidates, still success. short is the node's shortest "
+                    "resolver-compatible handle: 8 hex, lengthened just enough "
+                    "when the 8-hex prefix is ambiguous in the cache — the SAME "
+                    "short form rendered headings print (full_uuids: true "
+                    "prints full UUIDs there), so either form pastes straight "
+                    "back as a handle."
                 )
             },
             examples=(
@@ -30652,6 +30779,9 @@ async def _anchor_dock_render_impl(
     # or a date-form recent window/curated -- renders every non-leaf ancestor
     # heading-only); True is the sole opt-out restoring ancestor note bodies.
     ancestor_notes: bool = False,
+    # [ap:0M6VP8] part a: the heading-id form (short resolver-compatible
+    # handle by default; full_uuids=True prints full UUIDs).
+    full_uuids: bool = False,
 ) -> dict:
     """Render one Dock as a raw-root preset bounded at every child Dock."""
 
@@ -30698,6 +30828,7 @@ async def _anchor_dock_render_impl(
             headings_only=headings_only,
             descend_policy="stop_at_child_anchors",
             ancestor_notes=ancestor_notes,
+            full_uuids=full_uuids,
         )
     return await _glimpse_root_uuid_from_cache(
         root_uuid=resolved,
@@ -30710,6 +30841,7 @@ async def _anchor_dock_render_impl(
         boundary_predicate=boundary,
         focus=None,
         ancestor_notes=ancestor_notes,
+        full_uuids=full_uuids,
     )
 
 
@@ -32908,6 +33040,7 @@ def build_anchor_registry() -> OperationRegistry:
                 push_to_modal=params.get("push_to_modal", False),
                 target_tab=params.get("target_tab"),
                 ancestor_notes=bool(params.get("ancestor_notes", False)),
+                full_uuids=bool(params.get("full_uuids", False)),
             )
         except _AnchorOperationError as exc:
             return _error("dock.render", exc)
@@ -33210,7 +33343,7 @@ def build_anchor_registry() -> OperationRegistry:
             cache_backed=True,
             summary="Render a Dock fully while stopping at every child Dock. Markdown mode (as_markdown, default true) returns the rendered document as a raw Markdown string. recent='last N' | 'newest N' | '1w' | 'curated' keeps only the most recent part. Chronological renders (a sort_by date basis in either direction, or a date-form recent) suppress ancestor notes automatically; ancestor_notes=true includes them.",
             side_effects=("render","modal_push","artifact_write"), async_mode="never",
-            params_schema={"type":"object","properties":{"dock_handle":handle,"sort_by":{"type":["string","null"],"enum":["none","created","modified",None]},"sort_direction":{"type":"string","enum":["asc","desc"]},"recent":{"type":["string","null"],"description":_RECENT_TOKEN_DESCRIPTION},"headings_only":{"type":"boolean","description":_HEADINGS_ONLY_DESCRIPTION},"as_markdown":{"type":"boolean","description":"true (default): return the rendered document as a raw Markdown string; false: return the established structured render result with preview_tree and metadata."},"output_file":{"type":["string","null"],"description":"Write the rendered Dock document to this Markdown file; a compact file-write summary is returned instead of the content. " + _TOOL_PATH_HOST_RULE},"push_to_modal":{"type":"boolean"},"target_tab":string_null,"ancestor_notes":{"type":"boolean","description":_ANCESTOR_NOTES_DESCRIPTION}},"required":["dock_handle"],"additionalProperties":False},
+            params_schema={"type":"object","properties":{"dock_handle":handle,"sort_by":{"type":["string","null"],"enum":["none","created","modified",None]},"sort_direction":{"type":"string","enum":["asc","desc"]},"recent":{"type":["string","null"],"description":_RECENT_TOKEN_DESCRIPTION},"headings_only":{"type":"boolean","description":_HEADINGS_ONLY_DESCRIPTION},"full_uuids":{"type":"boolean","description":"Print FULL 36-char UUIDs in headings-only [id] tokens instead of the short 8-hex handles (the default)."},"as_markdown":{"type":"boolean","description":"true (default): return the rendered document as a raw Markdown string; false: return the established structured render result with preview_tree and metadata."},"output_file":{"type":["string","null"],"description":"Write the rendered Dock document to this Markdown file; a compact file-write summary is returned instead of the content. " + _TOOL_PATH_HOST_RULE},"push_to_modal":{"type":"boolean"},"target_tab":string_null,"ancestor_notes":{"type":"boolean","description":_ANCESTOR_NOTES_DESCRIPTION}},"required":["dock_handle"],"additionalProperties":False},
             returns={"description":"Raw Markdown string (as_markdown=true, the default); the established structured render result when as_markdown=false; a file-write summary when output_file is set; or a modal acknowledgement when push_to_modal is set."},
             examples=({"call":{"verb":"dock.render","params":{"dock_handle":"UUID","headings_only":True}}},{"call":{"verb":"dock.render","params":{"dock_handle":"UUID","recent":"newest 10","headings_only":True}}},),
             related=("anchor.dock.peek","glimpse.run"), handler=_render,
@@ -34325,6 +34458,8 @@ def build_slice_group_registry() -> OperationRegistry:
             # schemas' additionalProperties:false keeps it out, and the spec
             # default False = the rule ships for every chronological render).
             ancestor_notes=bool(params.get("ancestor_notes") or False),
+            # [ap:0M6VP8]: the heading-id form (short handle by default).
+            full_uuids=bool(params.get("full_uuids") or False),
         )
         if params.get("push_to_modal"):
             return await _glimpse_push_slice_to_modal(
@@ -34336,6 +34471,7 @@ def build_slice_group_registry() -> OperationRegistry:
                 match_scope=match_scope,
                 headings_only=bool(headings_only),
                 ancestor_notes=bool(params.get("ancestor_notes") or False),
+                full_uuids=bool(params.get("full_uuids") or False),
             )
         result = await _lightning_rod_render_lens(
             render_spec,
@@ -34570,6 +34706,7 @@ def build_slice_group_registry() -> OperationRegistry:
         "sort_direction": {"type":"string", "enum":["asc","desc"]},
         "recent": {"type":["string","null"], "description": _RECENT_TOKEN_DESCRIPTION},
         "headings_only": {"type":"boolean", "description": _HEADINGS_ONLY_DESCRIPTION},
+        "full_uuids": {"type":"boolean", "description": _FULL_UUIDS_DESCRIPTION},
         "match_scope": {
             "type": "string",
             "enum": ["name", "name_and_note"],
@@ -35894,7 +36031,17 @@ _HEADINGS_ONLY_DESCRIPTION = (
     "Titles/UUIDs plus ▸N total direct children from the operation cache, including "
     "completed/suppressed/out-of-slice children (not the visible child count). "
     "▸0 = known leaf; ▸? = node/count unavailable. Counts are snapshot metadata, "
-    "not live verification or permission to complete/delete a subtree."
+    "not live verification or permission to complete/delete a subtree. The [id] "
+    "token on each heading prints the node's SHORT resolver-compatible handle (8 "
+    "hex; lengthened just enough to be unique when the 8-hex prefix is ambiguous "
+    "in the cache) — pass full_uuids: true for full UUIDs."
+)
+
+_FULL_UUIDS_DESCRIPTION = (
+    "Print FULL 36-char UUIDs in headings-only [id] tokens instead of the short "
+    "8-hex handles (the default: short, lengthened just enough to be unique "
+    "when the 8-hex prefix is ambiguous in the cache). JSON/structured outputs "
+    "always carry full UUIDs regardless."
 )
 
 # COORGU: the ONE public description of the recency token (formerly `tail`;
@@ -35933,6 +36080,7 @@ def _render_view_properties() -> dict[str, Any]:
     return {
         "as_markdown": {"type": "boolean"},
         "headings_only": {"type": "boolean", "description": _HEADINGS_ONLY_DESCRIPTION},
+        "full_uuids": {"type": "boolean", "description": _FULL_UUIDS_DESCRIPTION},
         "sort_by": {"type": "string", "enum": ["none", "created", "modified"]},
         "sort_direction": {"type": "string", "enum": ["asc", "desc"]},
         "recent": {
@@ -36036,6 +36184,7 @@ def build_glimpse_registry() -> OperationRegistry:
             render_spec=params.get("render_spec"),
             allow_anchor_dock=params.get("allow_anchor_dock", False),
             ancestor_notes=bool(params.get("ancestor_notes", False)),
+            full_uuids=bool(params.get("full_uuids", False)),
         )
         return _render_family_result_or_error(registry, "run", result)
 
@@ -36348,6 +36497,8 @@ def build_lightning_rod_registry() -> OperationRegistry:
                 sort_direction=params.get("sort_direction", "asc"),
                 since=params.get("recent"),
                 output_file=params.get("output_file"),
+                # [ap:0M6VP8]: the heading-id form (short handle by default).
+                full_uuids=params.get("full_uuids", False),
             )
         result = await _lightning_rod_legacy_impl(**kwargs)
         # operation_verb ([ap:OSQHRG]): render_nodes delegates to the
@@ -36626,7 +36777,7 @@ def build_lightning_rod_registry() -> OperationRegistry:
                 "additionalProperties": False,
             },
             returns={
-                "description": render_returns["description"] + " Items accept strings or exactly one of {uuid, symbol} plus optional boolean expand; AP-IDs are accepted in this ephemeral read mode. Unresolved/ambiguous/out-of-scope items remain non-fatal and are reported in-band and structurally. Suppression is absolute: candidates under a #wfy-suppress'd ancestor are dropped before bucketing (all_suppressed), the same rule every beacon symbol resolution (beacon.snippet, beacon.resolve, beacon.tags.ensure/remove) follows; the list is read from the connected Workflowy tab. Markdown-only remains implementation-enforced when as_markdown=false is supplied. `render_nodes`: the same capability, named for nodes."
+                "description": render_returns["description"] + " Items accept strings or exactly one of {uuid, symbol} plus optional boolean expand; AP-IDs are accepted in this ephemeral read mode. Unresolved/ambiguous/out-of-scope items remain non-fatal and are reported in-band and structurally; the in-band report prints candidate handles SHORT (paste-backable, lengthened just enough to be unique) while the structured resolution_report keeps full UUIDs. Suppression is absolute: candidates under a #wfy-suppress'd ancestor are dropped before bucketing (all_suppressed), the same rule every beacon symbol resolution (beacon.snippet, beacon.resolve, beacon.tags.ensure/remove) follows; the list is read from the connected Workflowy tab. Markdown-only remains implementation-enforced when as_markdown=false is supplied. `render_nodes`: the same capability, named for nodes."
             },
             examples=(
                 {"call": {"verb": "render_symbols", "params": {"root_handles": "UUID", "symbols": ["handler", {"uuid": "[ap:K7M2QF]", "expand": True}]}}},
