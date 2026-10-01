@@ -12510,7 +12510,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@get_code_snippet_for_resolved_node,
     #   slice_labels=nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=LAYER-4 snippet EXTRACTION -- the back half split out of beacon_get_code_snippet (Commit 2). Given an ALREADY-RESOLVED node (resolved via Layer 1 by the caller), it owns everything downstream of handle resolution: parse the node's BEACON/AST_QUALNAME/MD_PATH note, walk ancestors over nodes_by_id to the enclosing FILE (Path:) node, resolve the on-disk absolute path, and delegate to beacon_obtain_code_snippet for language-specific (AST/span/MD_PATH/text) snippet extraction. Holds NO handle-resolution logic (that is Layer 1). beacon_node_id is passed through purely for provenance/error framing; beacon_node is the resolved node dict; nodes_by_id is the SAME map used to resolve (no reload). This is the shape the step-7 site inside read_text_snippet_by_symbol already needed: extraction from an already-resolved UUID.,
+    #   comment=LAYER-4 snippet EXTRACTION -- the back half split out of beacon_get_code_snippet (Commit 2). Given an ALREADY-RESOLVED node (resolved via Layer 1 by the caller), it owns everything downstream of handle resolution: parse the node's BEACON/AST_QUALNAME/MD_PATH note, walk ancestors over nodes_by_id to the enclosing FILE (Path:) node, resolve the on-disk absolute path, and delegate to beacon_obtain_code_snippet for language-specific (AST/span/MD_PATH/text) snippet extraction. Holds NO handle-resolution logic (that is Layer 1). beacon_node_id is passed through purely for provenance/error framing; beacon_node is the resolved node dict; nodes_by_id is the SAME map used to resolve (no reload). This is the shape the step-7 site inside read_text_snippet_by_symbol already needed: extraction from an already-resolved UUID. A FILE node ALWAYS spans the whole file: when the resolved node IS the enclosing FILE node, or its derived name token equals the file's basename, the anchored name search is skipped and the whole-file file_top path runs ([ap:803VZI]) -- a file that names itself (module docstring) can no longer collapse the span to one line.,
     # ]
     async def get_code_snippet_for_resolved_node(
         self,
@@ -13126,7 +13126,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             start = end = 0
             strategy = "file_top"
             search_text = _derive_search_text_from_node_name(node_name)
-            if search_text:
+            # [ap:803VZI] a FILE node read as a file spans the WHOLE file even
+            # when the file names itself (a module docstring on line 1 is
+            # typical): for a FILE node the derived search token IS the
+            # basename, so the anchored search below finds it and collapses
+            # the span (beacon.snippet passes context=0, so a self-naming
+            # 3545-line file read as one line). Skip the anchor heuristic --
+            # take the whole-file file_top path -- when the resolved node IS
+            # the enclosing FILE node, or when the token equals the file's
+            # basename.
+            resolved_is_file_node = bool(start_uuid) and start_uuid == file_id
+            token_is_file_basename = bool(search_text) and search_text == base_name
+            if search_text and not (resolved_is_file_node or token_is_file_basename):
                 try:
                     start, end, lines = _heuristic_snippet_for_node(
                         file_path,

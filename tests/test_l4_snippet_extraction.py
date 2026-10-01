@@ -143,3 +143,83 @@ def test_l4_missing_file_ancestor_raises():
     except NetworkError:
         raised = True
     assert raised, "expected NetworkError when no FILE ancestor is present"
+
+
+def test_l4_file_node_that_names_itself_spans_the_whole_file(tmp_path):
+    """[ap:803VZI] — a FILE node read as a file spans the WHOLE file even when
+    the file names its own basename. Pre-fix, the FILE node's derived search
+    token IS the basename, the anchored search found it (a module docstring on
+    line 1 is typical), and with beacon.snippet's context=0 the span collapsed
+    to that one line of an N-line file (observed live: 'lines 1-1 of 3545')."""
+    file_path = tmp_path / "self_naming.py"
+    file_path.write_text(
+        '"""self_naming.py — names itself on line 1."""\n'
+        + "\n".join(f"L{i}" for i in range(2, 51)) + "\n",
+        encoding="utf-8",
+    )
+    client = _L4Client()
+    file_node = {"id": FILE_UUID, "name": "self_naming.py",
+                 "note": f"Path: {file_path}"}
+    nodes = {FILE_UUID: file_node}
+    result = asyncio.run(
+        client.get_code_snippet_for_resolved_node(FILE_UUID, file_node, nodes, 0)
+    )
+    assert result["success"] is True
+    assert result["resolution_strategy"] == "file_top"
+    assert result["core_start_line"] == 1
+    assert result["core_end_line"] == len(result["file_lines"]) == 50
+    # The consolidated beacon.snippet view (context=0, default options) shows
+    # the whole file under the guard, not the one self-naming line.
+    from workflowy_mcp.snippet_view import normalize_snippet_view_params, render_snippet_view
+
+    view = render_snippet_view(result, normalize_snippet_view_params({}))
+    assert "lines 1-50 of 50" in view
+    assert '"""self_naming.py' in view
+
+
+def test_l4_file_node_whose_token_matches_basename_without_self_reference(tmp_path):
+    """[ap:803VZI] second leg — even without a self-reference in the file, a
+    resolved node whose derived token EQUALS the file's basename takes the
+    whole-file file_top path (the anchored search would otherwise anchor on an
+    arbitrary later occurrence, e.g. a mid-file comment naming the module)."""
+    file_path = tmp_path / "late_mention.py"
+    file_path.write_text(
+        "\n".join(f"L{i}" for i in range(1, 30))
+        + "\n# see late_mention.py for details\n"
+        + "\n".join(f"M{i}" for i in range(31, 41)) + "\n",
+        encoding="utf-8",
+    )
+    client = _L4Client()
+    # A child note that happens to be named exactly like the file: token ==
+    # basename -> whole-file path per the contract's OR condition.
+    child = {"id": AST_UUID, "name": "late_mention.py", "parent_id": FILE_UUID}
+    file_node = {"id": FILE_UUID, "name": "late_mention.py",
+                 "note": f"Path: {file_path}"}
+    nodes = {FILE_UUID: file_node, AST_UUID: child}
+    result = asyncio.run(
+        client.get_code_snippet_for_resolved_node(AST_UUID, child, nodes, 0)
+    )
+    assert result["success"] is True
+    assert result["resolution_strategy"] == "file_top"
+    assert result["core_start_line"] == 1
+    assert result["core_end_line"] == len(result["file_lines"]) == 40
+
+
+def test_l4_non_file_node_with_name_token_still_anchors(tmp_path):
+    """[ap:803VZI] regression — a non-FILE node whose name token is an ordinary
+    needle (not the basename) keeps the anchored file_anchor_search span, and a
+    FILE node read is the only whole-file widening on the name side."""
+    file_path = tmp_path / "note.txt"
+    file_path.write_text("\n".join(f"L{i}" for i in range(1, 51)) + "\n", encoding="utf-8")
+    client = _L4Client()
+    file_node = {"id": FILE_UUID, "name": "note.txt", "note": f"Path: {file_path}"}
+    anchored = {"id": AST_UUID, "name": "L25", "parent_id": FILE_UUID}
+    nodes = {FILE_UUID: file_node, AST_UUID: anchored}
+    result = asyncio.run(
+        client.get_code_snippet_for_resolved_node(AST_UUID, anchored, nodes, 2)
+    )
+    assert result["success"] is True
+    assert result["resolution_strategy"] == "file_anchor_search"
+    # The anchored span keeps its discovered window (anchor 25, context 2).
+    assert result["core_start_line"] == 23
+    assert result["core_end_line"] == 27
