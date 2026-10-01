@@ -12,6 +12,36 @@ def test_text(raw, form):
     assert err is None and entries[0].valid
 
 
+@pytest.mark.parametrize("raw", [
+    "c5e51af51111",                                  # 12-char prefix (CF-06)
+    "c5e51af5a",                                     # 9-char prefix
+    "c5e51af5-1111-2222",                            # dashed partial
+    "c5e51af5111122223333444444444444",              # 32-hex undashed full UUID
+    "[c5e51af51111]",                                # bracketed hex prefix
+])
+def test_cf06_widened_handle_shapes(raw):
+    assert normalize_simple_form(raw, surface="estate_note").form == "bare_handle"
+    assert normalize_simple_form(raw, surface="estate_call").form == "bare_handle"
+
+
+@pytest.mark.parametrize("raw", [
+    "c5e51af5-",                                     # trailing dash
+    "-c5e51af5",                                     # leading dash
+    "c5e51af",                                       # 7 chars: below the kernel floor
+    "c5e51af5xyz",                                   # non-hex tail
+])
+def test_cf06_non_handle_shapes_stay_named_group(raw):
+    assert normalize_simple_form(raw, surface="estate_note").form == "named_group"
+
+
+def test_cf06_quoted_and_json_lane_unchanged():
+    # A JSON-quoted hex string decodes to the handle (pre-existing lane).
+    assert normalize_simple_form('"c5e51af51111"', surface="estate_call").form == "bare_handle"
+    # A quoted group name and a JSON array still parse as JSON, not handles.
+    assert normalize_simple_form('"Estate Test"', surface="estate_call").form == "named_group"
+    assert normalize_simple_form('["Estate Test"]', surface="estate_call").form == "formal_array"
+
+
 @pytest.mark.parametrize("descend,policy", [(None, "stop_at_child_anchors"), (False, "stop_at_child_anchors"), (True, "all")])
 def test_dock(descend, policy):
     raw = {"dock": "c5e51af5"}
