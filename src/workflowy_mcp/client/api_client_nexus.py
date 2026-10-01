@@ -4059,6 +4059,11 @@ async def resolve_node_identity_record(
         domain_order=order, symbol_runner=symbol_runner,
         max_candidates=max_candidates, _with_leg_details=True,
     )
+    # Direct non-beacon record consumers historically require enrichment's
+    # cache acquisition to succeed. The arbiter still treats the failed leg
+    # as unresolved; expose its diagnostic here without resolving again.
+    if prefer != "symbol" and "cache_load_error" in outcome:
+        raise outcome["cache_load_error"]
     domain = outcome.get("resolved_via") or outcome.get("candidates_via")
     leg = outcome.get("leg") or {}
     nodes_map = outcome.get("nodes_by_id")
@@ -13976,9 +13981,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     r = resolve_uuid_from_anchor_point(candidate, nodes_by_id, max_candidates=max_candidates)
                 else:
                     r = resolve_uuid_from_anchor_point(candidate, client=self, max_candidates=max_candidates)
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
                 if _with_leg_details:
                     details["resolved_ap_id"] = _normalize_ap_id_input(candidate)
+                    if detail_map is None:
+                        details["cache_load_error"] = exc
                 return None  # unresolved -> fall through
             _observe(r, "anchor_point")
             mc = int(r.get("match_count", 0) or 0)
