@@ -119,7 +119,13 @@ def test_node_resolve_ambiguous_prefix_enriches_every_row_and_never_picks(monkey
     assert record["success"] is True
     assert record["match_count"] == 2
     assert "resolved_uuid" not in record  # never a silent pick
-    assert [row["short"] for row in record["candidates"]] == ["1edcc8a4", "1edcc8a4"]
+    # short is the SHORTEST UNIQUE handle (CF-22/O3): the two rows share the
+    # 8-hex prefix 1edcc8a4, so each candidate's short is lengthened one
+    # character -- the same short form rendered headings print.
+    assert [row["short"] for row in record["candidates"]] == [
+        "1edcc8a4a",
+        "1edcc8a4b",
+    ]
     assert record["candidates"][0]["ap_id"] == "[ap:AAAAAA]"
     assert record["candidates"][1]["ap_id"] == "no anchor point available"
 

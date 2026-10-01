@@ -235,7 +235,7 @@ def _canonicalize_focus(focus: Any) -> dict[str, Any] | None:
 #   id=cache-render-spec@render-policy,
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=RenderPolicy — the immutable, RENDER-FOREST-KEYED carrier of the occurrence-local render directives a focused/deprecated/chronological render needs, DECOUPLED from the tree: (1) the per-file/heading H1 rebase baseline, keyed by render-forest _index_path (covers BOTH the file-node root and the bare-MD-heading root); and (2) body suppression, carried as THREE CAUSE-LABELED sets in DISTINCT keying disciplines — breadcrumb suppression is OCCURRENCE/index-path keyed (NOT a uuid-set, because a timestamp sort re-emits the same uuid and only SOME occurrences are focus breadcrumbs), deprecated-body suppression is uuid keyed (a per-node property), and chronological-ancestor suppression (U6, ap:E03BN3) is OCCURRENCE/index-path keyed like breadcrumb (every non-leaf of the final render forest on a chronological render — computed ONLY inside the materializer from the producer-supplied chronological boolean). The cause label is load-bearing: emit_body_false_for(render_key, uuid) lets BOTH renderers consume the TWO occurrence-keyed causes (breadcrumb ∪ chronological-ancestor) via the render_key branch, while deprecated-body suppression stays Markdown-only (include_deprecated). It is the policy the materializer fills and the composer/serializer consume, in place of loose side-channel params (focus_index_path / body_suppressed_ids / inline _min_md_depth_in_subtree). Frozen value object, no I/O; a sibling of RenderProjectionSpec (the request) — this is the derived RESULT-side policy.,
+#   comment=RenderPolicy — the immutable, RENDER-FOREST-KEYED carrier of the occurrence-local render directives a focused/deprecated/chronological render needs, DECOUPLED from the tree: (1) the per-file/heading H1 rebase baseline, keyed by render-forest _index_path (covers BOTH the file-node root and the bare-MD-heading root); and (2) body suppression, carried as THREE CAUSE-LABELED sets in DISTINCT keying disciplines — breadcrumb suppression is OCCURRENCE/index-path keyed (NOT a uuid-set, because a timestamp sort re-emits the same uuid and only SOME occurrences are focus breadcrumbs), deprecated-body suppression is uuid keyed (a per-node property), and chronological-ancestor suppression (U6, ap:E03BN3) is OCCURRENCE/index-path keyed like breadcrumb (every non-leaf of the final render forest on a chronological render — computed ONLY inside the materializer from the producer-supplied chronological boolean). The cause label is load-bearing: emit_body_false_for(render_key, uuid) lets BOTH renderers consume the TWO occurrence-keyed causes (breadcrumb ∪ chronological-ancestor) via the render_key branch, while deprecated-body suppression stays Markdown-only (include_deprecated). It is the policy the materializer fills and the composer/serializer consume, in place of loose side-channel params (focus_index_path / body_suppressed_ids / inline _min_md_depth_in_subtree). Frozen value object, no I/O; a sibling of RenderProjectionSpec (the request) — this is the derived RESULT-side policy. Also carries the UUID-keyed source-graph facts: direct_child_counts, and ([ap:0M6VP8] part a) uuid_prefix_collisions (the tiny 8-hex->colliding-ids index the headings-only serializer lengthens ambiguous short ids through, via the ONE unique_short_uuid_prefix authority) + full_uuid_headings (the full_uuids opt-in's result-side copy).,
 # ]
 @dataclass(frozen=True)
 class RenderPolicy:
@@ -359,6 +359,19 @@ class RenderPolicy:
     # None / missing UUID means UNKNOWN, never zero inferred from projection.
     # Presentation only: not a RenderProjectionSpec flag or wire field.
     direct_child_counts: dict[str, int] | None = None
+    # SHORT HEADING IDS ([ap:0M6VP8] part a + CF-22/O3): the 8-hex ->
+    # colliding-ids index over the SAME pinned cache map direct_child_counts
+    # was built from (only ambiguous prefixes are present). The headings-only
+    # serializer lengthens a colliding [id] just enough to be unique through
+    # the ONE authority unique_short_uuid_prefix; absent/None (an ad-hoc
+    # DOM render with no cache operand) keeps the plain 8-hex form. Built once
+    # per render next to the child counts; presentation only.
+    uuid_prefix_collisions: dict[str, list[str]] | None = None
+    # The full_uuids opt-in ([ap:0M6VP8]): when True the headings-only [id]
+    # token prints the FULL UUID instead of the short form. RESULT-side copy
+    # of the spec's full_uuids VIEW knob (like ancestor_notes: the producer
+    # folds the request flag into the policy the renderers consume).
+    full_uuid_headings: bool = False
 
     def rebase_base_for(self, render_key: RenderKey) -> int | None:
         """The H1 rebase baseline for a file/heading root at ``render_key``.
@@ -573,6 +586,15 @@ class RenderProjectionSpec:
     sort_direction: str = "asc"
     since: SinceSpec | None = None
     headings_only: bool = False
+    # SHORT/ FULL heading ids ([ap:0M6VP8] part a): False (the default) --
+    # the rule ships -- prints each headings-only [id] as the node's short
+    # resolver-compatible handle (8 hex, lengthened just enough when the
+    # 8-hex prefix is ambiguous across the pinned cache). True is the sole
+    # opt-in: print the full 36-char UUID. A VIEW knob: never request
+    # identity (it rides to_render_spec_blob so pushes/frozen specs
+    # round-trip it; deliberately NOT in to_render_scope_fields, mirroring
+    # ancestor_notes, so the render_scope echo stays byte-identical).
+    full_uuids: bool = False
     # U6 (ap:E03BN3) TEACHING FLAG — default False = the rule ships: on a
     # CHRONOLOGICAL render (render_is_chronological: a resolved created/modified
     # sort in either direction, or a date-form since window/curated) every
@@ -717,6 +739,9 @@ class RenderProjectionSpec:
             # tree_mode) so a blob-sourced opt-out survives view overrides and
             # an override never silently re-decides the teaching flag.
             ancestor_notes=self.ancestor_notes,
+            # [ap:0M6VP8] full_uuids is likewise CARRIED THROUGH unchanged:
+            # an override never silently flips the heading-id form.
+            full_uuids=self.full_uuids,
             as_markdown=(
                 self.as_markdown if as_markdown is None else bool(as_markdown)
             ),
@@ -805,6 +830,9 @@ class RenderProjectionSpec:
             # re-project safely). Deliberately NOT in to_render_scope_fields:
             # the render_scope echo stays byte-identical (§10).
             "ancestor_notes": bool(self.ancestor_notes),
+            # [ap:0M6VP8] the full_uuids opt-in: same wire discipline as
+            # ancestor_notes (round-trips the blob; never in the scope echo).
+            "full_uuids": bool(self.full_uuids),
             "as_markdown": bool(self.as_markdown),
             "content_format": self.content_format if self.content_format in CONTENT_FORMATS else "markdown",
             "tree_mode": self.tree_mode if self.tree_mode in TREE_MODES else "render_tree",
@@ -836,6 +864,7 @@ class RenderProjectionSpec:
         since: SinceSpec | None = None,
         headings_only: bool = False,
         ancestor_notes: bool = False,
+        full_uuids: bool = False,
         as_markdown: bool = True,
         content_format: str = "markdown",
         tree_mode: str = "render_tree",
@@ -949,6 +978,9 @@ class RenderProjectionSpec:
             since=since,
             headings_only=bool(headings_only),
             ancestor_notes=bool(ancestor_notes),
+            # [ap:0M6VP8]: the full_uuids opt-in rides the one normalizer
+            # (the blob deserializer forwards its key here).
+            full_uuids=bool(full_uuids),
             as_markdown=bool(as_markdown),
             content_format=cf,
             tree_mode=tm,
@@ -1007,6 +1039,10 @@ class RenderProjectionSpec:
             # U6: an old blob without the key deserializes to False (the
             # rule's default) — frozen modals re-project safely (§10).
             ancestor_notes=bool(b.get("ancestor_notes") or False),
+            # [ap:0M6VP8]: an old blob without the key deserializes to False
+            # (short heading ids are the default) — frozen modals re-project
+            # safely.
+            full_uuids=bool(b.get("full_uuids") or False),
             as_markdown=bool(b.get("as_markdown", True)),
             content_format=str(b.get("content_format") or "markdown"),
             tree_mode=str(b.get("tree_mode") or "render_tree"),

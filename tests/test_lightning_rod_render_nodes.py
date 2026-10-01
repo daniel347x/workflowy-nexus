@@ -227,6 +227,8 @@ def test_render_nodes_delegates_to_render_symbols_with_defaulted_roots(monkeypat
         "favor": "uuid",
         "as_markdown": True,
         "headings_only": False,
+        # [ap:0M6VP8]: the heading-id form rides the impl kwargs (default False).
+        "full_uuids": False,
         "sort_by": None,
         "sort_direction": "asc",
         "since": None,
