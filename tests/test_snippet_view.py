@@ -303,7 +303,7 @@ def _client_dict(context_width=0):
 
 def _snippet_client(calls):
     class Client:
-        async def read_text_snippet_by_symbol(self, *, file_path, symbol, symbol_kind, context, suppress_tags=None):
+        async def read_text_snippet_by_symbol(self, *, file_path, symbol, symbol_kind, context, suppress_tags=None, scope_root_ids=None):
             calls.append(
                 {
                     "file_path": file_path,
@@ -362,7 +362,7 @@ def test_missing_line_data_is_a_source_read_failure(monkeypatch):
     """§9.1 item 19 — an old fake without line data fails loudly, no traceback."""
 
     class OldClient:
-        async def read_text_snippet_by_symbol(self, *, file_path, symbol, symbol_kind, context, suppress_tags=None):
+        async def read_text_snippet_by_symbol(self, *, file_path, symbol, symbol_kind, context, suppress_tags=None, scope_root_ids=None):
             return {"success": True, "snippet": "x"}
 
     monkeypatch.setattr(server, "get_client", lambda: OldClient())
@@ -412,7 +412,7 @@ def test_legacy_raw_text_wrapper_paths_unchanged(monkeypatch):
         def __init__(self):
             self.candidates_called = 0
 
-        async def read_text_snippet_by_symbol(self, *, file_path=None, symbol=None, symbol_kind="auto", context=10, return_candidates_only=False, suppress_tags=None):
+        async def read_text_snippet_by_symbol(self, *, file_path=None, symbol=None, symbol_kind="auto", context=10, return_candidates_only=False, suppress_tags=None, scope_root_ids=None):
             if return_candidates_only:
                 self.candidates_called += 1
                 return {

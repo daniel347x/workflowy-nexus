@@ -112,14 +112,15 @@ def test_beacon_registry_inventory_effects_errors_examples_and_registration():
 def test_beacon_registry_routes_all_six_verbs_with_exact_unpack(monkeypatch):
     calls = []
 
-    async def snippet(handle, file_path=None, symbol_kind="auto", view=None):
+    async def snippet(handle, file_path=None, symbol_kind="auto", view=None, root_handles=None):
         # U01: the registry normalizes params into a SnippetViewOptions and
         # passes it as the fourth argument; context rides inside the view.
-        calls.append(("snippet", handle, file_path, symbol_kind, view))
+        # [ap:WB323O]: root_handles rides as a keyword.
+        calls.append(("snippet", handle, file_path, symbol_kind, view, root_handles))
         return "RAW SOURCE"
 
-    async def resolve(handle, file_path=None, symbol_kind="auto"):
-        calls.append(("resolve", handle, file_path, symbol_kind))
+    async def resolve(handle, file_path=None, symbol_kind="auto", root_handles=None):
+        calls.append(("resolve", handle, file_path, symbol_kind, root_handles))
         return {"success": True, "match_count": 0, "candidates": []}
 
     async def mutate(mode, **kwargs):
@@ -219,8 +220,9 @@ def test_beacon_registry_routes_all_six_verbs_with_exact_unpack(monkeypatch):
 
     assert isinstance(calls[0][4], SnippetViewOptions)
     assert calls[0][4].context == 31
+    assert calls[0][5] is None
     assert calls[1:] == [
-        ("resolve", "fn", None, "name"),
+        ("resolve", "fn", None, "name", None),
         (
             "mutate",
             "ensure_beacons",
@@ -314,7 +316,7 @@ def test_beacon_snippet_uuid_and_symbol_postures_and_standardized_failure(monkey
             self.paths = []
             self.contexts = []
 
-        async def read_text_snippet_by_symbol(self, *, file_path, symbol, symbol_kind, context, suppress_tags=None):
+        async def read_text_snippet_by_symbol(self, *, file_path, symbol, symbol_kind, context, suppress_tags=None, scope_root_ids=None):
             self.paths.append(file_path)
             self.contexts.append(context)
             if file_path:
@@ -351,7 +353,7 @@ def test_beacon_snippet_uuid_and_symbol_postures_and_standardized_failure(monkey
 
 def test_beacon_resolve_preserves_nonraising_zero_many_and_rejects_blank(monkeypatch):
     class Client:
-        async def read_uuid_from_symbol(self, *, file_path, symbol, symbol_kind, suppress_tags=None):
+        async def read_uuid_from_symbol(self, *, file_path, symbol, symbol_kind, suppress_tags=None, scope_root_ids=None):
             return {
                 "success": True,
                 "match_count": 2,
@@ -877,7 +879,7 @@ def test_beacon_resolve_unresolved_uuid_falls_through_to_symbol_leg(monkeypatch)
         def _get_nodes_export_cache_nodes(self):
             return [{"id": FULL_A, "name": "alpha_fn", "note": ""}]
 
-        async def read_uuid_from_symbol(self, *, file_path, symbol, symbol_kind, suppress_tags=None):
+        async def read_uuid_from_symbol(self, *, file_path, symbol, symbol_kind, suppress_tags=None, scope_root_ids=None):
             return {
                 "success": True,
                 "match_count": 1,
@@ -904,3 +906,27 @@ def test_beacon_resolve_describe_names_the_8hex_segment():
     grammar = registry.describe_index().get("handle_grammar") or ""
     combined = grammar + registry.family_summary
     assert "8-hex segment" in combined
+
+
+# ---------------------------------------------------------------------------
+# [ap:WB323O] root_handles scopes beacon.snippet / beacon.resolve symbol resolution
+# ---------------------------------------------------------------------------
+
+
+def test_beacon_snippet_resolve_declare_root_handles_scope():
+    registry = server.build_beacon_registry()
+    for verb in ("snippet", "resolve"):
+        spec = registry.resolve(verb)
+        prop = spec.params_schema["properties"]["root_handles"]
+        assert list(prop["type"]) == ["string", "array"]
+        assert prop["items"] == {"type": "string"}
+        # One shared scope description across the family's read and write verbs.
+        assert prop["description"] == registry.resolve("tags.ensure").params_schema[
+            "properties"
+        ]["root_handles"]["description"]
+        assert "root_handles" in spec.returns["description"]
+        # Accepted shapes: one handle string or a list of handles.
+        for value in ("aaaaaaaa-0000-0000-0000-0000000000a1", ["aaaaaaaa-0000-0000-0000-0000000000a1"]):
+            validate_params(spec, {"source_handle": "fn", "root_handles": value})
+    # The family summary names the new disambiguator role.
+    assert "scope symbol resolution" in registry.family_summary
