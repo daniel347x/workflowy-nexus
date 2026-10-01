@@ -155,6 +155,7 @@ def test_search_line_local_literal_regex_case_and_empty_lines(monkeypatch, query
 
 def subtree():
     # Intentionally shuffled cache order: traversal must follow priority.
+    # B is COMPLETED (and suppressed by name): hidden by the new default.
     return [
         {"id": ROOT, "name": NAME, "note": "hit ROOT &lt;", "parent_id": None},
         {"id": B, "name": "Spec B #wfy-suppress", "note": "hit B", "parent_id": ROOT, "priority": 20, "completed": True},
@@ -164,13 +165,29 @@ def subtree():
     ]
 
 
-def test_search_subtree_pinned_read_only_includes_root_and_hidden_nodes(monkeypatch):
+SUPPRESSED = "55555555-5555-4555-8555-555555555555"
+
+
+def subtree_deep():
+    # A completed PARENT hides its whole subtree by default; a suppressed
+    # (non-completed) node stays included -- search is a grep, not a render.
+    return [
+        {"id": ROOT, "name": NAME, "note": "root note", "parent_id": None},
+        {"id": A, "name": "done parent", "note": "hit parent", "parent_id": ROOT, "priority": 10, "completed": True, "completedAt": 123},
+        {"id": C, "name": "child of done", "note": "hit child", "parent_id": A},
+        {"id": SUPPRESSED, "name": "kept #wfy-suppress", "note": "hit suppressed", "parent_id": ROOT, "priority": 20},
+    ]
+
+
+def test_search_subtree_pinned_read_only_hides_completed_by_default(monkeypatch):
     client = client_for(monkeypatch, nodes=subtree())
     view = client._cache_view_publisher.capture()
     before = copy.deepcopy(view.nodes_export)
     result = dispatch("search", {"root_handle": "[ap:LINES01]", "query": "hit", "context_lines": 0})
-    assert result.index("hit ROOT &lt;") < result.index("hit A") < result.index("hit C") < result.index("hit B")
+    assert result.index("hit ROOT &lt;") < result.index("hit A") < result.index("hit C")
+    assert "hit B" not in result
     assert "hit OUT" not in result
+    assert "Source: pinned operation cache (root and all descendants; completed nodes hidden by default — 1 completed hidden; suppressed nodes and child Docks included; include_completed=true searches them too)." in result
     assert client._cache_view_publisher.capture() is view
     assert view.nodes_export == before
     client.get_node.assert_not_awaited()
@@ -179,21 +196,64 @@ def test_search_subtree_pinned_read_only_includes_root_and_hidden_nodes(monkeypa
     client._adopt_coherence_head.assert_awaited_once()
 
 
-@pytest.mark.parametrize("pattern,ids", [("*Spec*", [ROOT, C, B]), ("spec", [ROOT, C, B]), ("[ap:*", [ROOT, C]), ("*Spec ?*", [C, B]), ("absent", [])])
-def test_name_filter_never_prunes_nonmatching_ancestors(monkeypatch, pattern, ids):
+def test_search_subtree_include_completed_restores_completed(monkeypatch):
+    client_for(monkeypatch, nodes=subtree())
+    result = dispatch("search", {"root_handle": "[ap:LINES01]", "query": "hit", "context_lines": 0, "include_completed": True})
+    assert result.index("hit ROOT &lt;") < result.index("hit A") < result.index("hit C") < result.index("hit B")
+    assert "Source: pinned operation cache (root and all descendants, including completed/suppressed nodes and child Docks)." in result
+
+
+def test_subtree_completed_parent_hides_its_descendants_and_counts_them(monkeypatch):
+    client_for(monkeypatch, nodes=subtree_deep())
+    result = dispatch("search", {"root_handle": ROOT, "query": "hit", "context_lines": 0})
+    assert "hit child" not in result
+    assert "hit parent" not in result
+    assert "hit suppressed" in result  # suppressed-but-live stays a document
+    assert "1 completed hidden, 1 descendant of a completed node" in result
+    full = dispatch("search", {"root_handle": ROOT, "query": "hit", "context_lines": 0, "include_completed": True})
+    assert "hit parent" in full and "hit child" in full
+
+
+def test_completed_root_is_still_searched_and_hides_nothing(monkeypatch):
+    nodes = [
+        {"id": ROOT, "name": NAME, "note": "hit root", "parent_id": None, "completed": True},
+        {"id": A, "name": "live child", "note": "hit child", "parent_id": ROOT},
+    ]
+    client_for(monkeypatch, nodes=nodes)
+    result = dispatch("search", {"root_handle": ROOT, "query": "hit", "context_lines": 0})
+    assert "hit root" in result and "hit child" in result
+    # No hidden counts: the root is exempt and nothing was skipped.
+    assert "completed hidden" not in result
+
+
+@pytest.mark.parametrize("pattern,ids_hidden,ids_full", [
+    ("*Spec*", [ROOT, C], [ROOT, C, B]),
+    ("spec", [ROOT, C], [ROOT, C, B]),
+    ("[ap:*", [ROOT, C], [ROOT, C]),
+    ("*Spec ?*", [C], [C, B]),
+    ("absent", [], []),
+])
+def test_name_filter_never_prunes_nonmatching_ancestors(monkeypatch, pattern, ids_hidden, ids_full):
     client_for(monkeypatch, nodes=subtree())
     result = dispatch("search", {"root_handle": ROOT, "name_filter": pattern, "query": "hit", "context_lines": 0})
     for node_id in [ROOT, A, B, C, OUT]:
-        assert (f"lines in {node_id}" in result) is (node_id in ids)
+        assert (f"lines in {node_id}" in result) is (node_id in ids_hidden)
+    full = dispatch("search", {"root_handle": ROOT, "name_filter": pattern, "query": "hit", "context_lines": 0, "include_completed": True})
+    for node_id in [ROOT, A, B, C, OUT]:
+        assert (f"lines in {node_id}" in full) is (node_id in ids_full)
 
 
-@pytest.mark.parametrize("cap,truncated,count", [(1, True, 1), (3, True, 3), (4, False, 4), (200, False, 4)])
+@pytest.mark.parametrize("cap,truncated,count", [(1, True, 1), (2, True, 2), (3, False, 3), (200, False, 3)])
 def test_global_matched_line_cap_and_truthful_truncation(monkeypatch, cap, truncated, count):
     client_for(monkeypatch, nodes=subtree())
     result = dispatch("search", {"root_handle": ROOT, "query": "hit", "max_matches": cap, "context_lines": 0})
     assert sum(row.startswith("> ") for row in result.splitlines()) == count
     assert ("Truncated at" in result) is truncated
+    assert ("PAGINATION ACTIVE" in result) is truncated
     assert page_metadata(result) == (0, count, truncated, count if truncated else None)
+    if truncated:
+        assert result.splitlines()[0].startswith("INFORMATIONAL, CRITICAL DETAIL: PAGINATION ACTIVE.")
+        assert f"keep paging: offset={count}" in result
 
 
 @pytest.mark.parametrize("changes,code", [
@@ -215,6 +275,8 @@ def test_global_matched_line_cap_and_truthful_truncation(monkeypatch, cap, trunc
     ({"offset": None}, "invalid_parameter_type"),
     ({"is_regex": "yes"}, "invalid_parameter_type"),
     ({"case_sensitive": None}, "invalid_parameter_type"),
+    ({"include_completed": "yes"}, "invalid_parameter_type"),
+    ({"include_completed": True}, "invalid_parameter_combination"),
 ])
 def test_search_validation_before_get(monkeypatch, changes, code):
     client = client_for(monkeypatch)
@@ -280,7 +342,7 @@ def test_search_registry_contract_and_exact_unpack(monkeypatch):
     monkeypatch.setattr(server, "_node_search_impl", impl)
     params = {"root_handle": ROOT, "name_filter": "*Spec*", "query": "^test", "is_regex": True, "case_sensitive": True, "context_lines": 10, "max_matches": 200, "offset": 400}
     assert asyncio.run(dispatch_operation(server.build_node_registry(), "search", params)) == "grep report"
-    impl.assert_awaited_once_with("^test", node_handle=None, root_handle=ROOT, name_filter="*Spec*", is_regex=True, case_sensitive=True, context_lines=10, max_matches=200, offset=400)
+    impl.assert_awaited_once_with("^test", node_handle=None, root_handle=ROOT, name_filter="*Spec*", is_regex=True, case_sensitive=True, context_lines=10, max_matches=200, offset=400, include_completed=False)
     spec = server.build_node_registry().resolve("search")
     assert spec.cache_backed and spec.side_effects == ("pure_read",) and spec.async_mode == "never"
     assert mutation_admission_class(spec.canonical_name, spec.side_effects, spec.cache_backed) == "proceed"
@@ -300,7 +362,9 @@ def test_top_level_tools_and_describe_disclose_node_as_file_without_extra_call()
     read = registry.describe_full("read")
     search = registry.describe_full("search")
     assert {"offset", "limit", "with_line_numbers"} <= read["params_schema"]["properties"].keys()
-    assert {"query", "is_regex", "case_sensitive", "context_lines", "max_matches", "offset"} <= search["params_schema"]["properties"].keys()
+    assert {"query", "is_regex", "case_sensitive", "context_lines", "max_matches", "offset", "include_completed"} <= search["params_schema"]["properties"].keys()
+    assert "PAGINATION BANNER" in search["returns"]["description"]
+    assert "include_completed" in search["returns"]["description"]
     offset = search["params_schema"]["properties"]["offset"]
     assert offset["type"] == "integer" and offset["minimum"] == 0 and offset["default"] == 0
     assert "maximum" not in offset
@@ -373,25 +437,31 @@ def test_default_page_size_and_explicit_zero_parity(monkeypatch):
     assert page_metadata(last) == (50, 1, False, None)
 
 
-@pytest.mark.parametrize("offset,expected,more,next_offset", [
-    (0, [ROOT, A], True, 2),
-    (1, [A, C], True, 3),
-    (2, [C, B], False, None),
-    (3, [B], False, None),
-    (4, [], False, None),
-    (2**70, [], False, None),
+@pytest.mark.parametrize("include_completed,offset,expected,more,next_offset", [
+    (False, 0, [ROOT, A], True, 2),
+    (False, 1, [A, C], False, None),
+    (False, 2, [C], False, None),
+    (False, 3, [], False, None),
+    (False, 2**70, [], False, None),
+    (True, 0, [ROOT, A], True, 2),
+    (True, 1, [A, C], True, 3),
+    (True, 2, [C, B], False, None),
+    (True, 3, [B], False, None),
+    (True, 4, [], False, None),
+    (True, 2**70, [], False, None),
 ])
-def test_subtree_page_global_order_end_and_no_publication(monkeypatch, offset, expected, more, next_offset):
+def test_subtree_page_global_order_end_and_no_publication(monkeypatch, include_completed, offset, expected, more, next_offset):
     client = client_for(monkeypatch, nodes=subtree())
     view = client._cache_view_publisher.capture()
     before = copy.deepcopy(view.nodes_export)
     result = dispatch("search", {
         "root_handle": ROOT, "query": "hit", "offset": offset,
-        "max_matches": 2, "context_lines": 0,
+        "max_matches": 2, "context_lines": 0, "include_completed": include_completed,
     })
     ids = re.findall(r"^Matched \d+ lines in ([\w-]+) ", result, re.MULTILINE)
     assert ids == expected
     assert page_metadata(result) == (offset, len(expected), more, next_offset)
+    assert ("PAGINATION ACTIVE" in result.split("Source:")[0]) is more
     if not expected:
         assert f"No matching note lines at or after offset={offset}." in result
     assert client._cache_view_publisher.capture() is view
@@ -409,7 +479,13 @@ def test_offset_applies_after_name_filter_without_pruning_children(monkeypatch):
         "offset": 1, "max_matches": 1, "context_lines": 0,
     })
     assert re.findall(r"^Matched \d+ lines in ([\w-]+) ", result, re.MULTILINE) == [C]
-    assert page_metadata(result) == (1, 1, True, 2)
+    assert page_metadata(result) == (1, 1, False, None)
+    full = dispatch("search", {
+        "root_handle": ROOT, "query": "hit", "name_filter": "*Spec*",
+        "offset": 1, "max_matches": 1, "context_lines": 0, "include_completed": True,
+    })
+    assert re.findall(r"^Matched \d+ lines in ([\w-]+) ", full, re.MULTILINE) == [C]
+    assert page_metadata(full) == (1, 1, True, 2)
 
 
 def test_context_across_page_boundaries_marks_only_current_hits(monkeypatch):
@@ -445,6 +521,46 @@ def test_pure_pager_stops_at_one_extra_hit_without_consuming_remaining_documents
     assert page_metadata(result) == (1, 1, True, 2)
     assert marked_numbers(result) == [3]
     assert f"lines in {A}" not in result
+    assert result.splitlines()[0].startswith("INFORMATIONAL, CRITICAL DETAIL: PAGINATION ACTIVE.")
+
+
+def test_pagination_banner_opens_truncated_pages_and_is_absent_on_a_single_page():
+    documents = lambda: iter([("u1", "one", "hit\nhit")])
+    report = search_note_documents(documents(), lambda line: "hit" in line, context_lines=0, max_matches=1, offset=0)
+    assert report.splitlines()[0] == (
+        "INFORMATIONAL, CRITICAL DETAIL: PAGINATION ACTIVE. DO NOT IGNORE. "
+        "These results are page 1 (matches 1-1); more exist. If you need the full set, "
+        "keep paging: offset=1 (see the bottom for paging details)."
+    )
+    single = search_note_documents(documents(), lambda line: "hit" in line, context_lines=0, max_matches=5, offset=0)
+    assert "PAGINATION ACTIVE" not in single
+    assert single.splitlines()[0].startswith("Matched")
+
+
+def test_pagination_banner_names_even_pages_only():
+    lines = "\n".join(f"hit {n}" for n in range(1, 31))
+    even = search_note_documents([("u", "n", lines)], lambda line: "hit" in line, context_lines=0, max_matches=10, offset=10)
+    assert "These results are page 2 (matches 11-20); more exist." in even
+    assert "keep paging: offset=20" in even
+    ragged = search_note_documents([("u", "n", lines)], lambda line: "hit" in line, context_lines=0, max_matches=7, offset=10)
+    assert "These results are matches 11-17; more exist." in ragged
+
+
+def test_header_line_sits_below_the_banner_and_above_the_body():
+    def report_for(**kwargs):
+        return search_note_documents(
+            iter([("u", "n", "hit\nhit")]), lambda line: "hit" in line,
+            context_lines=0, **kwargs,
+        )
+    paged = report_for(header_line="Source: test.", max_matches=1)
+    rows = paged.splitlines()
+    assert rows[0].startswith("INFORMATIONAL, CRITICAL DETAIL: PAGINATION ACTIVE.")
+    assert rows[2] == "Source: test."
+    assert "Matched 1 lines in u" in paged
+    assert paged.index("Source: test.") < paged.index("Matched 1 lines")
+    single = report_for(header_line="Source: test.", max_matches=5)
+    assert single.splitlines()[0] == "Source: test."
+    assert "PAGINATION ACTIVE" not in single
 
 
 def test_each_page_reads_live_source_again_without_retaining_snapshot(monkeypatch):

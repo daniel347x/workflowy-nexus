@@ -114,15 +114,41 @@ def compile_note_name_filter(name_filter: str | None) -> Callable[[str], bool]:
     return lambda name: pattern.fullmatch(name) is not None
 
 
+def format_pagination_banner(
+    *, offset: int, returned: int, truncated: bool, max_matches: int,
+) -> str | None:
+    """The all-caps pagination banner for a paged report, else None.
+
+    Informational, never an error (Dan, 092): a frontier agent read the
+    ``has_more`` footer at the bottom, did not page, and later made a
+    negative claim the unread pages contradicted. The banner opens the
+    result INSTEAD: it names the page, the shown match range and the exact
+    next offset. A page number is stated only when ``offset`` is a multiple
+    of ``max_matches`` (the even pages of a repeated call); otherwise only
+    the match range is shown. The bottom pagination block is unchanged.
+    """
+    if not truncated:
+        return None
+    shown = f"matches {offset + 1}-{offset + returned}"
+    if max_matches > 0 and offset % max_matches == 0:
+        shown = f"page {offset // max_matches + 1} ({shown})"
+    return (
+        "INFORMATIONAL, CRITICAL DETAIL: PAGINATION ACTIVE. DO NOT IGNORE. "
+        f"These results are {shown}; more exist. If you need the full set, "
+        f"keep paging: offset={offset + returned} (see the bottom for paging details)."
+    )
+
+
 # @beacon[
 #   id=note-lines@grep,
 #   slice_labels=nexus--mcp-api,node-ops,
 #   kind=ast,
-#   comment=Pure paged grep report over semantic (uuid, title, note) documents. Global matched-line offset and per-page cap with one-hit lookahead for has_more/next_offset; context windows merge within each page. Stateless, uses the shared split/number formatter, no tree composer and no I/O.,
+#   comment=Pure paged grep report over semantic (uuid, title, note) documents. Global matched-line offset and per-page cap with one-hit lookahead for has_more/next_offset; context windows merge within each page. When more pages exist the report OPENS with the all-caps pagination banner (format_pagination_banner, one implementation shared by every grep surface), then the optional header_line slot (a caller's Source line sits below the banner, above the body). Stateless, uses the shared split/number formatter, no tree composer and no I/O.,
 # ]
 def search_note_documents(
     documents: Iterable[tuple[str, str, str]], matches: Callable[[str], bool], *,
     context_lines: int, max_matches: int, offset: int = 0,
+    header_line: str | None = None,
 ) -> str:
     """Group a matched-line page by full UUID/title in supplied document order.
 
@@ -130,6 +156,9 @@ def search_note_documents(
     Stop after the first extra matching line: has_more is exact without a
     full scan for a total. Context can overlap other pages, but only this
     page's selected hits are marked/counted. No snapshot or cursor is retained.
+    When more pages exist the FIRST line is the all-caps pagination banner
+    (never worded as an error); ``header_line`` (a caller's Source line) sits
+    directly below the banner and above the body.
     """
     groups: list[tuple[str, str, list[str], list[int]]] = []
     skipped = 0
@@ -155,6 +184,13 @@ def search_note_documents(
             break
 
     sections = []
+    banner = format_pagination_banner(
+        offset=offset, returned=total, truncated=truncated, max_matches=max_matches,
+    )
+    if banner:
+        sections.append(banner)
+    if header_line is not None:
+        sections.append(header_line)
     if not groups:
         sections.append(
             f"No matching note lines at or after offset={offset}."

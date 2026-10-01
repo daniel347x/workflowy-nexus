@@ -26984,13 +26984,13 @@ def _result_warnings(result: Any) -> tuple[Any, ...]:
 #   id=mcp-api@node-search,
 #   slice_labels=nexus--mcp-api,node-ops,
 #   kind=ast,
-#   comment=Node-as-a-file paged grep front: single-node search delegates to the existing ONE live read and decoder; subtree search consumes the operation-pinned canonical map and established ordered scope walker, never live publisher state or per-descendant GETs. Pure matched-line offset/paging/formatting lives in note_lines; each call uses the standard family boundary/finalizer for adoption and advisories. No retained snapshot, cache writes, transport fork, or renderer.,
+#   comment=Node-as-a-file paged grep front: single-node search delegates to the existing ONE live read and decoder; subtree search consumes the operation-pinned canonical map and established ordered scope walker, never live publisher state or per-descendant GETs, and hides completed nodes (plus their descendants) by default -- the dock.peek/render default; include_completed opts back in; suppressed nodes and child Docks stay included (search is a grep). Pure matched-line offset/paging/formatting lives in note_lines, which also owns the all-caps pagination banner that opens every multi-page report (the Source line rides the formatter's header_line slot, below the banner); each call uses the standard family boundary/finalizer for adoption and advisories. No retained snapshot, cache writes, transport fork, or renderer.,
 # ]
 async def _node_search_impl(
     query: str, *, node_handle: str | None = None, root_handle: str | None = None,
     name_filter: str | None = None, is_regex: bool = False,
     case_sensitive: bool = False, context_lines: int = 2, max_matches: int = 50,
-    offset: int = 0,
+    offset: int = 0, include_completed: bool = False,
 ) -> str:
     """Search note lines only, including the root and hidden historical nodes.
 
@@ -26998,6 +26998,10 @@ async def _node_search_impl(
     matched LINES globally; max_matches caps each page, not occurrences or
     context rows. Every page is a new ordinary read; source edits can shift
     results between calls. No cross-request cache view or cursor is retained.
+    Subtree mode hides completed nodes (and their descendants) by default --
+    the same default as dock.peek and server renders; include_completed opts
+    back in. When more pages exist the report OPENS with the all-caps
+    pagination banner, above the Source line.
     """
     from .mcp_api_registry import OperationValidationError
     from .note_lines import (
@@ -27016,9 +27020,13 @@ async def _node_search_impl(
     for name, value in (("node_handle", node_handle), ("root_handle", root_handle)):
         if value is not None and (not isinstance(value, str) or not value.strip()):
             raise OperationValidationError("invalid_parameter_type", f"{name} must be a non-blank string")
-    for name, value in (("is_regex", is_regex), ("case_sensitive", case_sensitive)):
+    for name, value in (("is_regex", is_regex), ("case_sensitive", case_sensitive), ("include_completed", include_completed)):
         if not isinstance(value, bool):
             raise OperationValidationError("invalid_parameter_type", f"{name} must be a boolean")
+    if include_completed and node_handle is not None:
+        raise OperationValidationError(
+            "invalid_parameter_combination", "include_completed requires root_handle",
+        )
     validate_line_integer(context_lines, "context_lines", 0, 10)
     validate_line_integer(max_matches, "max_matches", 1, 200)
     validate_line_integer(offset, "offset", 0)
@@ -27032,21 +27040,56 @@ async def _node_search_impl(
         source = "Source: live node note."
     else:
         from .coherence.operation_cache import current_operation_cache
+        from .f8_slice_policy import _node_is_completed
         from .tag_purge_policy import _walk_scope_ids
 
         root_id = await _resolve_generic_node_handle(root_handle, label="node.search")
         # Both resolution and traversal are pinned to the SAME operation.
         # Cache notes are already semantic: NEVER decode this map again.
         nodes = current_operation_cache().view.nodes_by_id
+        scope_ids = _walk_scope_ids(nodes, [root_id])
+        if not include_completed:
+            # Completed nodes are hidden by default (dock.peek's rule, TODO
+            # 2HAN4R): a completed CHILD and its whole subtree are skipped,
+            # exactly as server renders prune them. The root is exempt (an
+            # explicit request) and its own completed flag does not
+            # propagate. Suppressed nodes and child Docks stay included:
+            # search is a grep, not a render. _walk_scope_ids is preorder
+            # (parents before children), so one pass propagates a completed
+            # child's exclusion downward.
+            tainted: set[str] = set()
+            hidden_completed = hidden_descendants = 0
+            for node_id in scope_ids:
+                if node_id == root_id:
+                    continue
+                parent_id = str(nodes[node_id].get("parent_id") or nodes[node_id].get("parentId") or "")
+                completed = _node_is_completed(nodes[node_id])
+                if completed or (parent_id != root_id and parent_id in tainted):
+                    tainted.add(node_id)
+                    if completed:
+                        hidden_completed += 1
+                    else:
+                        hidden_descendants += 1
+            if tainted:
+                scope_ids = [node_id for node_id in scope_ids if node_id not in tainted]
         documents = (
             (node_id, nodes[node_id].get("name") or "", nodes[node_id].get("note") or "")
-            for node_id in _walk_scope_ids(nodes, [root_id])
+            for node_id in scope_ids
             if accepts_name(nodes[node_id].get("name") or "")
         )
-        source = "Source: pinned operation cache (root and all descendants, including completed/suppressed nodes and child Docks)."
-    return source + "\n\n" + search_note_documents(
+        source = "Source: pinned operation cache (root and all descendants"
+        if include_completed:
+            source += ", including completed/suppressed nodes and child Docks)."
+        else:
+            source += "; completed nodes hidden by default"
+            if hidden_completed:
+                source += f" — {hidden_completed} completed hidden"
+                if hidden_descendants:
+                    source += f", {hidden_descendants} descendant{'s' if hidden_descendants != 1 else ''} of a completed node"
+            source += "; suppressed nodes and child Docks included; include_completed=true searches them too)."
+    return search_note_documents(
         documents, matches, context_lines=context_lines, max_matches=max_matches,
-        offset=offset,
+        offset=offset, header_line=source,
     )
 
 
@@ -27148,6 +27191,7 @@ def build_node_registry() -> OperationRegistry:
                 context_lines=params.get("context_lines", 2),
                 max_matches=params.get("max_matches", 50),
                 offset=params.get("offset", 0),
+                include_completed=params.get("include_completed", False),
             )
         except OperationValidationError as exc:
             return make_error(
@@ -27456,7 +27500,7 @@ def build_node_registry() -> OperationRegistry:
             family="node",
             verb="search",
             cache_backed=True,
-            summary="Grep semantic note lines: one live node or a pinned-cache subtree; grouped UUID/title, 1-based line numbers, marked hits and context. Page with matched-line offset/max_matches; returns has_more/next_offset. Not a rendered outline or smart/Boolean search.",
+            summary="Grep semantic note lines: one live node or a pinned-cache subtree; grouped UUID/title, 1-based line numbers, marked hits and context. Page with matched-line offset/max_matches; returns has_more/next_offset, and a multi-page result opens with the all-caps PAGINATION ACTIVE banner. Not a rendered outline or smart/Boolean search.",
             side_effects=("pure_read",),
             async_mode="never",
             params_schema={
@@ -27471,6 +27515,7 @@ def build_node_registry() -> OperationRegistry:
                     "context_lines": {"type": "integer", "minimum": 0, "maximum": 10, "default": 2},
                     "max_matches": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "Per-page matched-line cap across all selected documents, not occurrence/context count. One extra hit determines has_more; use next_offset to continue beyond 200."},
                     "offset": {"type": "integer", "minimum": 0, "default": 0, "description": "0-based count of matching note lines to skip globally after name_filter, NOT a note-line offset. Stateless: repeat the same scope/query/options with next_offset; edits between calls can shift results."},
+                    "include_completed": {"type": "boolean", "default": False, "description": "Subtree mode only (rejected with node_handle): completed nodes and their descendants are hidden by default -- the same default as dock.peek and server renders; true searches them too. Suppressed nodes and child Docks stay included either way (search is a grep, not a render)."},
                 },
                 "required": ["query"],
                 "additionalProperties": False,
@@ -27484,8 +27529,13 @@ def build_node_registry() -> OperationRegistry:
                 "existing scope traversal order, then ascending note-line order. Pages are independent "
                 "reads, not a frozen multi-call snapshot: source changes can shift results. "
                 "Exactly one of node_handle (ONE live GET) or root_handle (pinned operation "
-                "CacheView, no per-node GETs) is required. The root, completed/suppressed nodes "
-                "and child Docks are included; name_filter selects documents, never prunes branches. "
+                "CacheView, no per-node GETs) is required. The root, suppressed nodes and child "
+                "Docks are included; completed nodes are hidden by default (the dock.peek/render "
+                "default) unless include_completed, and the Source line names how many were "
+                "skipped; name_filter selects documents, never prunes branches. "
+                "PAGINATION BANNER: when has_more is true, the FIRST line of the result is the "
+                "all-caps banner naming the page, the shown match range and the exact next offset "
+                "-- informational, never an error; omitted when the result is one page. "
                 "ADVISORY FRAMING: the standard boundary finalizer may prepend system-state "
                 "advisories; these are NOT note lines and do not change displayed line numbers."
             )},
