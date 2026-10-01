@@ -4152,6 +4152,106 @@ def _rewrite_note_path_or_root_header(note_text: str, new_value: str, *, prefer:
 
 
 # @beacon[
+#   id=auto-beacon@_merge_file_note_header-fhm1,
+#   role=ƒ _merge_file_note_header(old_note: str, fresh_line_count: int, pending_path_segment: str | None = None),
+#   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,ra-reconcile,
+#   kind=ast,
+#   comment=THE ONE preservation-safe FILE-header merge (FILE-NOTE HEADER FRESHNESS, Dan 2026): merges a fresh LINE COUNT into an existing FILE note's OWNED header region — the strict line-0 Path: line plus the immediately following contiguous LINE COUNT:/Source-SHA1: metadata lines — and preserves every other byte of the note (suffix, spacing, terminal newline) verbatim. Drops legacy Source-SHA1: lines (no operational reader; deliberately hash-free), applies an optional deferred portability Path-segment migration inside the same preserved note, refuses non-Path-first notes (Root:/MD_PATH dummy/ordinary) by returning None rather than inserting a header. Pure; no I/O; callers raise loudly on None.,
+# ]
+def _merge_file_note_header(
+    old_note: str,
+    fresh_line_count: int,
+    pending_path_segment: str | None = None,
+) -> str | None:
+    """Merge a fresh LINE COUNT into an existing FILE note's owned header region.
+
+    Owned region (FILE-NOTE HEADER FRESHNESS, Dan 2026): the strict line-0
+    ``Path:`` line plus the immediately following contiguous ``LINE COUNT:``
+    / ``Source-SHA1:`` metadata lines. Everything from the first other line
+    (a blank line, ``---``, or any non-metadata content) is the un-owned
+    suffix and is preserved VERBATIM — user prose, other metadata blocks and
+    the original terminal-newline shape survive untouched.
+
+    Contract:
+    - ``Path:`` stays the FIRST line with its exact ``Path: `` prefix. When
+      ``pending_path_segment`` is supplied (segments-mode portability
+      migration, deferred here from the old lossy whole-note rewrite), the
+      Path value is replaced by that segment; otherwise the existing value is
+      retained byte-for-byte.
+    - Exactly one ``LINE COUNT: <fresh_line_count>`` line replaces every owned
+      count line; ``Source-SHA1:`` lines are dropped from the owned region
+      (deliberately hash-free — no operational reader consumes the hash).
+      Lines deeper in the body that merely look like metadata are never
+      searched for or rewritten.
+    - Returns ``None`` (refusal) when the note is not Path-first, when
+      ``fresh_line_count`` is not a nonnegative int, or when the note is
+      empty. The caller must treat a refusal as a loud failure, never as
+      license to leave a stale header or to invent a header for an arbitrary
+      note.
+    """
+    if not isinstance(old_note, str):
+        old_note = str(old_note or "")
+    if (
+        isinstance(fresh_line_count, bool)
+        or not isinstance(fresh_line_count, int)
+        or fresh_line_count < 0
+    ):
+        return None
+
+    lines = old_note.splitlines(keepends=True)
+    if not lines:
+        return None
+
+    first_raw = lines[0]
+    first_stripped = first_raw.strip()
+    first_token = first_stripped.split(None, 1)[0] if first_stripped else ""
+    if first_token != "Path:":
+        # Refuse non-Path-first notes (Root:/dummy-block/ordinary notes are
+        # not owned by this merger) instead of inserting a FILE header.
+        return None
+
+    # Path value: everything after the first colon, stripped — the same
+    # grammar as _extract_path_header_from_note / parse_path_or_root_from_note.
+    path_value = first_stripped.split(":", 1)[1].strip()
+    segment = (pending_path_segment or "").strip()
+    if segment:
+        path_value = segment
+
+    # Preserve the header block's own line-ending style; the un-owned suffix
+    # keeps its original bytes via keepends slices.
+    if first_raw.endswith("\r\n"):
+        eol = "\r\n"
+    elif first_raw.endswith("\n"):
+        eol = "\n"
+    else:
+        eol = ""
+
+    suffix_start = 1
+
+    def _is_owned_meta_line(text: str) -> bool:
+        t = text.strip()
+        return t.startswith("LINE COUNT:") or t.startswith("Source-SHA1:")
+
+    while suffix_start < len(lines) and _is_owned_meta_line(lines[suffix_start]):
+        suffix_start += 1
+    suffix = "".join(lines[suffix_start:])
+
+    # Preserve the owned region's own terminal-newline shape: when the last
+    # owned line carried no newline (note ended inside the header), the merged
+    # note must not grow one; when it did, the merged note keeps it.
+    owned_ends_with_newline = lines[suffix_start - 1].endswith("\n")
+
+    # The interior separator between the Path: and LINE COUNT: lines always
+    # needs a line ending (falling back to "\n" for a single-line note that
+    # had none); the TRAILING newline follows the original's shape.
+    interior_eol = eol or "\n"
+    header = f"Path: {path_value}{interior_eol}LINE COUNT: {fresh_line_count}"
+    if owned_ends_with_newline:
+        header += eol
+    return header + suffix
+
+
+# @beacon[
 #   id=auto-beacon@resolve_cartographer_path_from_node-0yq8,
 #   role=resolve_cartographer_path_from_node(),
 #   slice_labels=nexus-md-header-path,ra-reconcile,nexus--config,nexus-path-resolution-logic,nexus--md-preview,
@@ -13575,7 +13675,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ refresh_file_node_beacons(self, file_node_id: str),
     #   slice_labels=ra-reconcile,ra-logging,ra-carto-jobs,nexus--config,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Per-file F12+1 refresh implementation (both processes run THIS code). FAIL-CLOSED GUARDS (U5, spec [ap:HFYAG2]): (1) root-validity — raises NetworkError when the resolved source path does not exist, regardless of dry_run, including the unmounted case; a directory Path reroutes to refresh_folder_cartographer_sync which refuses on the same terms. (2b) delete threshold — its one live reconcile_tree call is armed with max_delete_threshold=governance.carto_reconcile_delete_threshold and the per-run force flag, so an emptied/truncated source file cannot delete the FILE node's whole symbol subtree without an explicit override. force is explicit per-run and never defaults True.,
+    #   comment=Per-file F12+1 refresh implementation (both processes run THIS code). FAIL-CLOSED GUARDS (U5, spec [ap:HFYAG2]): (1) root-validity — raises NetworkError when the resolved source path does not exist, regardless of dry_run, including the unmounted case; a directory Path reroutes to refresh_folder_cartographer_sync which refuses on the same terms. (2b) delete threshold — its one live reconcile_tree call is armed with max_delete_threshold=governance.carto_reconcile_delete_threshold and the per-run force flag, so an emptied/truncated source file cannot delete the FILE node's whole symbol subtree without an explicit override. force is explicit per-run and never defaults True. FILE-NOTE HEADER FRESHNESS (Dan 2026): after a successful map_codebase, an ordinary eligible FILE root receives exactly ONE note-only header update BEFORE the child reconcile — the fresh LINE COUNT merged into the existing note by _merge_file_note_header (owned header only, suffix preserved, legacy Source-SHA1 dropped, deferred portability Path-segment migration rides the same merged write); source_path_override splits, saved MD_PATH dummy blocks, Root:/directory targets and dry runs never touch the note, and a missing/invalid fresh count fails the refresh loudly.,
     # ]
     async def refresh_file_node_beacons(
         self,
@@ -13757,6 +13857,19 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
             note_text = str(file_node.get("note") or "")
 
+            # FILE-NOTE HEADER FRESHNESS (Dan 2026) eligibility, captured while
+            # the note/header is classified below. True ONLY for an ordinary
+            # FILE: a strict line-0 ``Path:`` header reached WITHOUT
+            # source_path_override (F12+4 temporary split) and WITHOUT the
+            # saved MD_PATH dummy block, and not rerouted to the folder sync.
+            # ``pending_path_segment`` carries the deferred portability segment
+            # migration for _merge_file_note_header (one preserved-suffix note
+            # write before reconcile, replacing the old lossy whole-note
+            # rewrite). Special targets never set eligibility and keep their
+            # existing untouched-note behavior.
+            eligible_file_header_refresh = False
+            pending_path_segment: str | None = None
+
             if source_path_override:
                 # TEMPORARY-FILE OVERRIDE PATH (F12+4 markdown-inside-markdown).
                 # The node has no Path:/Root: header; use the explicit throwaway
@@ -13831,39 +13944,26 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     source_path = str(resolved_path.get("abs_path") or "")
                     repo_root_abs = resolved_path.get("root_abs")
 
-                    # If we have an absolute Root base, we may rewrite this node's Path: header
-                    # to a portable relative path so the Workflowy tree is machine-agnostic.
-                    #
                     # GUARDRAIL (PR1.2): never rewrite a Cartographer ROOT node (Root: ...)
                     # into a Path: ... line (especially "Path: ."). Root must stay absolute.
                     header = _extract_path_header_from_note(note_text)
                     header_kind = header[0] if header else None
 
-                    if repo_root_abs and header_kind == "Path":
+                    # FILE-NOTE HEADER FRESHNESS (Dan 2026): an ordinary FILE
+                    # (strict line-0 Path:) is eligible for the owned-header
+                    # merge below. The segments-mode portability migration is
+                    # DEFERRED into that merge (one preserved-suffix note write
+                    # before the child reconcile) instead of the old lossy
+                    # _rewrite_note_path_or_root_header whole-note split/join,
+                    # which discarded the note's terminal-newline shape and any
+                    # suffix. Root: headers and directory targets stay exempt.
+                    eligible_file_header_refresh = header_kind == "Path"
+                    if repo_root_abs and eligible_file_header_refresh:
                         # Segments mode: descendants under a Root store only their own segment
                         # (folder name or filename). This is the global default for portability.
-                        try:
-                            seg = os.path.basename(str(source_path).rstrip("\\/"))
-                            if seg:
-                                new_note_text = _rewrite_note_path_or_root_header(
-                                    note_text,
-                                    seg,
-                                    prefer="Path",
-                                )
-                                if (not dry_run) and new_note_text != note_text:
-                                    await self.update_node(
-                                        str(file_node_id),
-                                        NodeUpdateRequest(
-                                            name=None, note=new_note_text, layoutMode=None
-                                        ),
-                                    )
-                                    note_text = new_note_text
-                        except Exception as e:  # noqa: BLE001
-                            log_event(
-                                "refresh_file_node_beacons: failed to rewrite Path header to segment "
-                                f"for file_node_id={file_node_id}: {e}",
-                                "CARTO_PATH",
-                            )
+                        seg = os.path.basename(str(source_path).rstrip("\\/"))
+                        if seg:
+                            pending_path_segment = seg
 
             # FAIL CLOSED: if the path does not exist, do NOT proceed.
             # Proceeding with a non-existent path can yield an empty Cartographer tree,
@@ -14009,6 +14109,43 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
             new_children = copy.deepcopy(file_map.get("children") or [])
 
+            # FILE-NOTE HEADER FRESHNESS (Dan 2026): map_codebase produced a
+            # fresh FILE header in file_map["note"] — but the old pipeline
+            # dropped it here (only ``children`` is copied, and the reconcile
+            # payload carries the FILE UUID solely as export_root_id metadata),
+            # so the FILE node's LINE COUNT stayed stale forever. For an
+            # ordinary eligible FILE, merge the fresh count into the existing
+            # note now; the single actual note write happens just before the
+            # child reconcile. Missing/unreadable fresh count, or a refused
+            # merge, fails the refresh LOUDLY: a stale header under a claimed
+            # success is exactly the bug this fixes.
+            pending_file_note: str | None = None
+            merged_file_note: str | None = None
+            if eligible_file_header_refresh:
+                fresh_map_note = str(file_map.get("note") or "")
+                _fresh_count_match = re.search(
+                    r"^LINE COUNT:\s*(\d+)\s*$",
+                    fresh_map_note,
+                    re.MULTILINE,
+                )
+                if _fresh_count_match is None:
+                    raise NetworkError(
+                        "refresh_file_node_beacons: map_codebase produced no usable LINE COUNT header "
+                        f"for {source_path} (file_node_id={file_node_id}); refusing to finish with a stale FILE header",
+                    )
+                merged_file_note = _merge_file_note_header(
+                    note_text,
+                    int(_fresh_count_match.group(1)),
+                    pending_path_segment,
+                )
+                if merged_file_note is None:
+                    raise NetworkError(
+                        "refresh_file_node_beacons: FILE header merge refused the existing note "
+                        f"for {source_path} (file_node_id={file_node_id}); refusing to finish with a stale FILE header",
+                    )
+                if merged_file_note != note_text:
+                    pending_file_note = merged_file_note
+
             # If we're running as part of a FOLDER-level refresh, promote parse-error
             # diagnostics to the folder root instead of leaving them buried under the
             # FILE node.
@@ -14084,9 +14221,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
             # 4) Seed IDs into the Cartographer tree by matching existing
             # Workflowy children by name via reconcile_trees.
+            # FILE-NOTE HEADER FRESHNESS: the seeded root note reflects the
+            # merged candidate for preparation/debug consistency — the ACTUAL
+            # write is the single note-only update below.
             source_root = {
                 "name": file_node.get("name") or "",
-                "note": note_text,
+                "note": merged_file_note if merged_file_note is not None else note_text,
                 "children": new_children,
             }
 
@@ -14411,6 +14551,41 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 data = await export_nodes_impl(self, node_uuid)
                 stats["api_calls"] += 1
                 return data
+
+            # FILE-NOTE HEADER FRESHNESS (Dan 2026): the ONE note-only header
+            # update for an ordinary eligible FILE — performed before the child
+            # reconcile, through the governed update path (encoding + governor
+            # + cache mutation via self.update_node), so api_calls,
+            # nodes_updated and CARTO progress reflect it. Guards:
+            # - dry_run never writes;
+            # - a requested cancellation skips the write (no write after a
+            #   cancellation request; the reconcile's own cancel checks take
+            #   over from here);
+            # - a failed write raises through the normal per-file failure path
+            #   (a failed header update is a failed, retryable refresh — never
+            #   a swallowed error with stale metadata);
+            # - an unchanged merged header (second refresh, no growth) writes
+            #   NOTHING (pending_file_note stays None).
+            if pending_file_note is not None and not dry_run:
+                _cancel_requested = False
+                if cancel_callback is not None:
+                    try:
+                        _cancel_requested = bool(cancel_callback())
+                    except Exception:  # noqa: BLE001
+                        _cancel_requested = False
+                if _cancel_requested:
+                    log_event(
+                        "refresh_file_node_beacons: cancellation requested; FILE header update skipped "
+                        f"(file_node_id={file_node_id})",
+                        "BEACON",
+                    )
+                else:
+                    log_event(
+                        "refresh_file_node_beacons: FILE header freshness update "
+                        f"(file_node_id={file_node_id})",
+                        "BEACON",
+                    )
+                    await update_wrapper(str(file_node_id), {"note": pending_file_note})
 
             # 7) Execute incremental reconcile_tree with per-file journal + debug log
             # Set tag-specific debug log context so reconcile_debug.log is written

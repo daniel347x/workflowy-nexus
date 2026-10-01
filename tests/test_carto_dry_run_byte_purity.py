@@ -39,11 +39,26 @@ def _run_file_refresh(
         "name": "fixture.py",
         "note": f"Path: {source_path}",
     }
-    observed: dict = {}
+    observed: dict = {"updates": []}
 
     async def fake_export_nodes_impl(_client, node_id=None, **_kwargs):
         assert node_id in (None, "FILE")
         return {"nodes": [dict(file_node)]}
+
+    async def fake_update_node(_self, node_id, req):
+        # Record the request and patch the in-memory note so a second run can
+        # prove the header update is a no-op. FILE-NOTE HEADER FRESHNESS
+        # (Dan 2026) routes its one note-only write through update_node.
+        observed["updates"].append(
+            {
+                "node_id": str(node_id),
+                "name": req.name,
+                "note": req.note,
+                "layoutMode": req.layoutMode,
+            }
+        )
+        if str(node_id) == "FILE" and req.note is not None:
+            file_node["note"] = req.note
 
     async def fake_reconcile_tree(**kwargs):
         observed["source_json"] = kwargs["source_json"]
@@ -51,6 +66,7 @@ def _run_file_refresh(
         return {"success": True, "planned": True, "dry_run": kwargs["dry_run"]}
 
     monkeypatch.setattr(api_client_nexus, "export_nodes_impl", fake_export_nodes_impl)
+    monkeypatch.setattr(WorkFlowyClientNexus, "update_node", fake_update_node)
     monkeypatch.setattr(
         WorkFlowyClientNexus,
         "_mark_nodes_export_dirty",
