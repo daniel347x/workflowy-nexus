@@ -13,7 +13,21 @@ SIMPLE_FORM_ERROR_CODES = (
     "simple_form_nesting_refused", "simple_form_unresolved",
     "simple_form_wrong_surface",
 )
-_HANDLE = re.compile(r"(?:\[ap:[A-Za-z0-9]+\]|[0-9a-fA-F]{8}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})\Z", re.I)
+# Handle-shaped bare strings (CF-06): [ap:CORE] AP-IDs, or a UUID-hex run of
+# >= 8 chars (hex at both ends), optionally dashed and optionally bracketed —
+# exactly the shapes the ONE shared resolver accepts downstream
+# (resolve_uuid_or_anchor_point_handle: prefix kernel floor 8 + the
+# unwrap_bracketed_uuid_handle bracket grammar). A 9-35-char prefix, a dashed
+# partial or a 32-hex undashed UUID used to fall through to named_group and
+# fail as an unknown group. A group whose name looks like hex is arbitrated
+# by resolve_bare_string_decision (the double-match rule), never guessed.
+_HANDLE = re.compile(
+    r"(?:\[ap:[A-Za-z0-9]+\]"
+    r"|\[[0-9a-fA-F]{8}(?:[0-9a-fA-F-]*[0-9a-fA-F])?\]"
+    r"|[0-9a-fA-F]{8}(?:[0-9a-fA-F-]*[0-9a-fA-F])?"
+    r")\Z",
+    re.I,
+)
 _FORMS = {"group", "dock", "tags", "symbols"}
 _BLOB_KEYS = {"kind", "group_id", "root_uuid", "lightning", "selection"}
 

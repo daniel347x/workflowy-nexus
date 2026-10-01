@@ -106,6 +106,44 @@ def test_double_match(env):
     assert not env["reads"]
 
 
+@pytest.mark.parametrize("handle", [
+    "c5e51af51111",                       # 12-char prefix (CF-06)
+    "c5e51af5-1111-2222",                 # dashed partial
+    "c5e51af5111122223333444444444444",   # 32-hex undashed full UUID
+    "[c5e51af51111]",                     # bracketed hex prefix
+])
+def test_cf06_prefix_handles_render_the_dock(env, handle):
+    # CF-06: these used to classify named_group and fail as an unknown group.
+    result = estate(handle)
+    assert isinstance(result, str) and "Outer A" in result and "Inner C" not in result
+    assert not env["reads"]
+
+
+def test_cf06_prefix_handle_note(env):
+    # The parse_estate_note one-line gate inherits the widened _HANDLE.
+    env["note"] = "c5e51af51111"
+    result = estate()
+    assert isinstance(result, str) and "Outer A" in result and "Inner C" not in result
+    assert len(env["reads"]) == 1
+
+
+def test_cf06_hexlike_group_name_double_match(env):
+    # A group literally NAMED like a 12-char prefix collides with the node
+    # the same prefix resolves to: the double-match rule arbitrates, loud.
+    env["groups"] = [{**GROUP, "name": "c5e51af51111"}]
+    result = estate("c5e51af51111")
+    assert result["code"] == "simple_form_double_match"
+    assert DOCK in result["error"] and GROUP["id"] in result["error"]
+    assert not env["reads"]
+
+
+def test_cf06_hexlike_group_name_wins_without_node(env):
+    # A hex-looking name with NO node collision stays a group (no guessing).
+    env["groups"] = [{**GROUP, "name": "123456789abc"}]
+    result = estate("123456789abc")
+    assert isinstance(result, str) and "Outer A" in result
+
+
 def test_bad_entry_isolated(env):
     env["note"] = json.dumps(["97a26cce", {"dock": "c5e51af5"}])
     result = estate()
