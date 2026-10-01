@@ -55,6 +55,14 @@ class _FakeClient:
 
 def _resolve(node_id, fake, monkeypatch, **kw):
     monkeypatch.setattr(server, "get_client", lambda: fake)
+
+    # [ap:7ORCPL] the mutator symbol leg now reads the global-suppression
+    # list (lazily, via resolve_node_handle's provider); stub the config
+    # read so these fake-client tests never need a connected tab.
+    async def _suppress():
+        return []
+
+    monkeypatch.setattr(server, "_beacon_symbol_suppress_tags", _suppress)
     return asyncio.run(server._resolve_mutator_node_id(node_id, label="test", **kw))
 
 
