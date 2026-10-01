@@ -19,7 +19,7 @@ Locks:
 from __future__ import annotations
 
 import asyncio
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from coherence_harness import make_boundary_capable
@@ -180,6 +180,91 @@ def test_note_body_is_byte_identical_to_node_read_numbered(monkeypatch):
     point_body = point_doc.split("\n\n", 1)[1]
     node_body = node_doc.split("\n\n", 1)[1]
     assert point_body == node_body == "1 | line & one\n2 | line two"
+
+
+@pytest.mark.parametrize("params,long_note,windowed", [
+    ({"offset": 1, "limit": 2, "with_line_numbers": True}, False, True),
+    ({"start_line": 2, "end_line": 3, "numbering": "none"}, False, True),
+    ({"with_line_numbers": True}, False, False),
+    ({"numbering": "none"}, False, False),
+    ({"numbering": "file"}, True, False),
+    ({"size_only": True, "numbering": "none"}, False, False),
+], ids=["offset-limit", "start-end", "numbered", "exact", "guarded", "size-only"])
+def test_note_body_parity_with_mixed_terminators(monkeypatch, params, long_note, windowed):
+    """WO-1: compare effective flags, not the two verbs' different defaults.
+
+    The exact case must retain both CRLF and the trailing terminator; the
+    numbered/windowed cases intentionally normalize them. The cached note
+    differs from the live one, so parity cannot be satisfied by cache reads.
+    """
+    wire_note = "line &amp; one\r\nline two\nline three\n"
+    if long_note:
+        wire_note += "".join(f"row {i}\n" for i in range(4, 501))
+    client = setup(monkeypatch, live_note=wire_note)
+    point_doc = dispatch_verb(**params)
+    client.get_node.assert_awaited_once_with(T)
+    client.get_node.reset_mock()
+    node_doc = asyncio.run(dispatch_operation(
+        server.build_node_registry(), "read", {"node_handle": T, **params},
+        operation_boundary=server._mcp_operation_boundary,
+        mutation_admission=server._mcp_mutation_admission,
+        exception_mapper=server._mcp_exception_mapper,
+        result_finalizer=server._mcp_operation_result_finalizer,
+    ))
+    client.get_node.assert_awaited_once_with(T)
+    point_body = point_doc.split("\n\n", 1)[1]
+    node_body = node_doc if windowed else node_doc.split("\n\n", 1)[1]
+    assert point_body == node_body
+    if params == {"numbering": "none"}:
+        assert point_body == "line & one\r\nline two\nline three\n"
+
+
+@pytest.mark.parametrize("family,verb", [("node", "read"), ("anchor", "point.read")])
+def test_note_fronts_delegate_fetch_decode_body_and_validation(monkeypatch, family, verb):
+    """Exercise the real shared functions, not look-alike front implementations."""
+    client = setup(monkeypatch, ws=False)
+    limiter = Mock(acquire=AsyncMock())
+    real_fetch = server._read_live_node_note
+
+    async def counted_fetch(*args, **kwargs):
+        # The operation boundary has its own acquisition. Count only this
+        # fetch's delta, without bypassing either production path.
+        acquired, succeeded = limiter.acquire.await_count, limiter.on_success.call_count
+        result = await real_fetch(*args, **kwargs)
+        assert limiter.acquire.await_count == acquired + 1
+        assert limiter.on_success.call_count == succeeded + 1
+        return result
+
+    fetch = AsyncMock(side_effect=counted_fetch)
+    decode = Mock(wraps=server._note_wire_to_semantic)
+    render = Mock(wraps=server.render_note_body)
+    validate = Mock(wraps=server.validate_note_read_lines)
+    monkeypatch.setattr(server, "_read_live_node_note", fetch)
+    monkeypatch.setattr(server, "_note_wire_to_semantic", decode)
+    monkeypatch.setattr(server, "render_note_body", render)
+    monkeypatch.setattr(server, "validate_note_read_lines", validate)
+    monkeypatch.setattr(server, "_rate_limiter", limiter)
+    registry = server.build_node_registry() if family == "node" else server.build_anchor_registry()
+    doc = asyncio.run(dispatch_operation(
+        registry, verb, {"node_handle": T, "offset": 1, "limit": 1, "numbering": "none"},
+        operation_boundary=server._mcp_operation_boundary,
+        mutation_admission=server._mcp_mutation_admission,
+        exception_mapper=server._mcp_exception_mapper,
+        result_finalizer=server._mcp_operation_result_finalizer,
+    ))
+    if family == "node":
+        assert doc == "line two"
+    else:
+        assert doc.endswith("\n\nline two")
+    fetch.assert_awaited_once()
+    assert fetch.call_args.args == (T,)
+    client.get_node.assert_awaited_once_with(T)
+    decode.assert_called_once_with("line &amp; one\nline two")
+    validate.assert_called_once_with(1, 1, False)
+    render.assert_called_once()
+    assert render.call_args.args[:4] == ("line & one\nline two", 1, 1, False)
+    assert render.call_args.args[-1] is True
+    limiter.on_rate_limit.assert_not_called()
 
 
 def test_guard_fires_on_a_long_note_with_the_elision_hint(monkeypatch):

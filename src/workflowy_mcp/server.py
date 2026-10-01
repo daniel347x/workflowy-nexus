@@ -224,8 +224,9 @@ from .snippet_view import (
     normalize_note_view_params,
     normalize_snippet_view_params,
     render_guarded_lines,
-    render_guarded_note_view,
+    render_note_body,
     render_snippet_view,
+    validate_note_read_lines,
 )
 from .merge_slice_groups_policy import (
     collect_effective_slice_leaf_ids,
@@ -14261,6 +14262,30 @@ async def _tag_rename_legacy_impl(
         raise
 
 
+# @beacon[
+#   id=server@live-note-read,
+#   slice_labels=nexus--mcp-api,node-ops,ra-snippet-range,
+#   kind=ast,
+#   comment=THE one rate-limited live GET and wire-to-semantic note decode behind node.read and anchor.point.read. Accepts an already-resolved UUID; returns the live node plus its decoded note without framing, windowing, cache publication or another read. Structured node.read sets decode_note=False to preserve its raw WorkFlowyNode contract.
+# ]
+async def _read_live_node_note(
+    node_id: str, *, decode_note: bool = True
+) -> tuple[WorkFlowyNode, str]:
+    """Fetch once and decode once for the note fronts (never a cache note)."""
+    if _rate_limiter:
+        await _rate_limiter.acquire()
+    try:
+        node = await get_client().get_node(node_id)
+        if _rate_limiter:
+            _rate_limiter.on_success()
+        note = _note_wire_to_semantic(node.note or "") if decode_note else ""
+        return node, note
+    except Exception as e:
+        if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
+            _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
+        raise
+
+
 # Tool: Read Node (single node by UUID, as a document by default)
 @_legacy_tool(
     name="workflowy_read_node",
@@ -14288,7 +14313,7 @@ async def _tag_rename_legacy_impl(
 #   role=⚡ read_node(node_id: str, as_raw_node: bool, output_file),
 #   slice_labels=nexus-core-v1,nexus--mcp-api,node-ops,
 #   kind=ast,
-#   comment=Single-node live read through the shared handle resolver and canonical note decoder. Optional offset/limit and with_line_numbers use the ONE semantic line-domain helper, never the cache note. Optional output_file atomically writes ONLY the exact Markdown note string as strict UTF-8 (no name/advisory/render framing); the existing operation-boundary finalizer advises the return, never the file. No cache or journal writes. The PUBLIC read front passes view= (the shared note read plan from snippet_view.normalize_note_view_params): a whole-note read longer than view.max_lines (default 400 = 300 head + 100 tail; 0 = off) returns the shared head+tail guard under a "note:" size header, and size_only returns the header alone — ONE guard implementation with beacon.snippet and anchor.point.read via snippet_view.render_guarded_note_view. Internal callers pass no view and read unguarded; output_file and as_raw_node=false are never guarded.,
+#   comment=Single-node front over _read_live_node_note (ONE rate-limited fetch/decode with anchor.point.read) and snippet_view.render_note_body (ONE guard/window/number/exact body with anchor.point.read). Shared validate_note_read_lines validates before I/O; only the banner differs between fronts. Optional output_file atomically writes ONLY the exact decoded note as strict UTF-8, never framing/advisories. Public view= keeps the 400-line guard and size_only via render_guarded_note_view/render_guarded_lines; internal view=None stays unguarded, and structured/file output is never guarded. No cache or journal writes.,
 # ]
 async def _node_read_impl(
     node_id: str,
@@ -14347,19 +14372,12 @@ async def _node_read_impl(
         finalizer; they are NEVER inserted into the exported note.
     """
     from .mcp_api_registry import OperationValidationError
-    from .note_lines import format_note_lines, split_note_lines, validate_line_integer
 
     # None is the internal omitted-offset sentinel (effective skip is zero).
     # Keeping presence here gives the family and legacy front ONE validation
     # authority, including explicit offset=0 with structured/file output.
     line_requested = offset is not None or limit is not None or with_line_numbers
-    if offset is None:
-        offset = 0
-    validate_line_integer(offset, "offset", 0)
-    if limit is not None:
-        validate_line_integer(limit, "limit", 1)
-    if not isinstance(with_line_numbers, bool):
-        raise OperationValidationError("invalid_parameter_type", "with_line_numbers must be a boolean")
+    offset = validate_note_read_lines(offset, limit, with_line_numbers)
     if view is not None and (not as_raw_node or output_file is not None):
         raise OperationValidationError(
             "invalid_parameter_combination",
@@ -14391,8 +14409,6 @@ async def _node_read_impl(
             output_file, param="output_file", context="node.read", direction="write"
         )
 
-    client = get_client()
-
     # Resolve the handle at the boundary via the narrow generic-node resolver
     # (UUID / unique prefix / [ap:CORE] AP-ID; NO symbol) BEFORE the raw read --
     # read_node targets a plain Workflowy node, so a code-symbol slot would be a
@@ -14400,34 +14416,10 @@ async def _node_read_impl(
     # exact-UUID-only.
     node_id = await _resolve_generic_node_handle(node_id, label="workflowy_read_node")
 
-    if _rate_limiter:
-        await _rate_limiter.acquire()
-
+    node, note = await _read_live_node_note(node_id, decode_note=as_raw_node)
     try:
-        node = await client.get_node(node_id)
-        if _rate_limiter:
-            _rate_limiter.on_success()
-
         if as_raw_node:
             name = node.name or ""
-            note = node.note or ""
-            # Wire form -> semantic form: ONE layer of HTML-entity decoding
-            # (mirroring the GUI's decode depth) plus unwrapping of Workflowy
-            # auto-link wrappers back to bare URLs. See _note_wire_to_semantic.
-            # Whitelisted markup tags pass through unchanged, and feeding this
-            # text back through ETCH or edit_node (whose encoder expects
-            # SEMANTIC input) round-trips cleanly.
-            note = _note_wire_to_semantic(note)
-            if view is not None:
-                # The shared note-read guard (public front only). One
-                # implementation with beacon.snippet AND anchor.point.read:
-                # the one note-guard policy snippet_view.render_guarded_note_view
-                # over snippet_view.render_guarded_lines, under a "note:" size
-                # header. The span of a note is the whole document, so
-                # start/end are 1..N.
-                body = render_guarded_note_view(note, view, windowed=windowed)
-                if body is not None:
-                    return f"[name: not editable] {name}\n\n{body}"
             if output_file is not None:
                 import tempfile
                 from pathlib import Path
@@ -14466,16 +14458,10 @@ async def _node_read_impl(
                     "encoding": "utf-8",
                     "path_record": path_resolution.as_dict(),
                 }
-            if windowed or with_line_numbers:
-                lines = split_note_lines(note)
-                selected = lines[offset:] if limit is None else lines[offset:offset + limit]
-                note = (
-                    format_note_lines(selected, start_line=offset + 1)
-                    if with_line_numbers else "\n".join(selected)
-                )
-                if windowed:
-                    return note
-            return f"[name: not editable] {name}\n\n{note}"
+            body = render_note_body(note, offset, limit, with_line_numbers, view, windowed)
+            if windowed:
+                return body
+            return f"[name: not editable] {name}\n\n{body}"
 
         return node
     except Exception as e:
@@ -30983,7 +30969,7 @@ async def _anchor_point_resolve_impl(ap_id: str) -> dict:
 #   role=⚡ _anchor_point_read_impl(node_handle, offset, limit, with_line_numbers, view, target_tab),
 #   slice_labels=nexus--mcp-api,nexus--anchors,node-ops,
 #   kind=ast,
-#   comment=anchor.point.read: node.read with Anchor usability defaults — ONE metadata header (dock.peek's row grammar: full name, ⚓/⭐/Ⓛ/✓ + 🗺️/📄 markers, the four peek source metrics, created/modified epoch seconds, the 8-hex handle, the F3-style ancestor path on one line) over the LIVE note, served through the ONE shared note-read machinery (normalize_note_view_params + render_guarded_note_view — numbered by default, guarded at the 400-line note default, size_only = the header plus the size line; no output_file/as_raw_node). Handles: AP-ID, UUID, 8-hex segment, unique prefix, via the ONE generic resolver whose echoed pinned map also supplies every metadata fact (walk_ancestor_chain + build_ancestor_path_document + node_timestamp — snapshot facts, like dock.peek; the note body is live). Dock markers degrade VISIBLY, never refuse (Dan, 2026-10-01): a live peer is probed without the grace wait and the ONE Direction-A config read supplies the Dock vocabulary; without it the ⚓/⭐/Ⓛ markers are omitted and a 'dock markers unavailable' line says so (✓ and 🗺️/📄 need no tab and still show).,
+#   comment=anchor.point.read: node.read with Anchor usability defaults — metadata header over the LIVE note through _read_live_node_note (ONE rate-limited fetch/decode) and snippet_view.render_note_body (ONE guard/window/number/exact body), with validate_note_read_lines before I/O and normalize_note_view_params at the public front. Numbered by default; guard 400, size_only = header plus size line; no output_file/as_raw_node. Header metadata still uses the resolver's echoed pinned map, walk_ancestor_chain/build_ancestor_path_document/node_timestamp, peek markers and source metrics, dates, 8-hex handle and path. Dock vocabulary still degrades VISIBLY with no tab; ✓/🗺️/📄 need no tab. Only the framing and defaults differ from node.read.,
 # ]
 async def _anchor_point_read_impl(
     node_handle: str,
@@ -31001,18 +30987,7 @@ async def _anchor_point_read_impl(
     a metadata header answering *what is this and where is it* from the
     pinned operation cache before the live note body.
     """
-    from .mcp_api_registry import OperationValidationError
-    from .note_lines import format_note_lines, split_note_lines, validate_line_integer
-
-    if offset is None:
-        offset = 0
-    validate_line_integer(offset, "offset", 0)
-    if limit is not None:
-        validate_line_integer(limit, "limit", 1)
-    if not isinstance(with_line_numbers, bool):
-        raise OperationValidationError(
-            "invalid_parameter_type", "with_line_numbers must be a boolean"
-        )
+    offset = validate_note_read_lines(offset, limit, with_line_numbers)
     windowed = offset > 0 or limit is not None
 
     # Resolution AND metadata weld to the SAME pinned operation snapshot (the
@@ -31098,35 +31073,11 @@ async def _anchor_point_read_impl(
         header_lines.append(markers_note)
     header = "\n".join(header_lines)
 
-    if _rate_limiter:
-        await _rate_limiter.acquire()
-    try:
-        node = await get_client().get_node(resolved)
-        if _rate_limiter:
-            _rate_limiter.on_success()
-    except Exception as e:
-        if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
-            _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
-        raise
-
-    # The SAME wire->semantic decoder and the SAME guard as node.read — one
-    # read implementation, only the header differs.
-    note = _note_wire_to_semantic(node.note or "")
-    body = (
-        render_guarded_note_view(note, view, windowed=windowed)
-        if view is not None
-        else None
-    )
-    if body is not None:
-        return header + "\n\n" + body
-    lines = split_note_lines(note)
-    selected = lines[offset:] if limit is None else lines[offset:offset + limit]
-    rows_text = (
-        format_note_lines(selected, start_line=offset + 1)
-        if with_line_numbers
-        else "\n".join(selected)
-    )
-    return header + "\n\n" + rows_text
+    # Both fronts call the same fetch/decode and pure body renderer; only
+    # this metadata header replaces node.read's name banner.
+    _node, note = await _read_live_node_note(resolved)
+    body = render_note_body(note, offset, limit, with_line_numbers, view, windowed)
+    return header + "\n\n" + body
 
 
 # Seconds to wait before the ONE re-touch when a touch does not land in a
