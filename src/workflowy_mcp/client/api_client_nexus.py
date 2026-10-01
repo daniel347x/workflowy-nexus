@@ -399,6 +399,22 @@ def _canonical_label_tokens(carto: Any, raw: Any) -> list:
     return [t for t in str(canon or "").split(",") if t]
 
 
+def _is_carto_virtual_group_note(note: Any) -> bool:
+    """True only for a synthetic Cartographer virtual-group node's note.
+
+    A group note STARTS with its ``CARTOGRAPHER_VIRTUAL_GROUP: <language>``
+    header line (``group_outline_by_carto_markers`` emits it first). A plain
+    substring test misfires on any beacon node whose note merely QUOTES that
+    marker -- e.g. a span beacon whose SPAN TEXT contains the group-parsing
+    code itself (``carto-virtual-groups@identity-and-grouping``), which made
+    ``tags.remove`` / ``tags.ensure`` silently return noop (Manager-Session-088).
+    """
+    for line in str(note or "").splitlines():
+        if line.strip():
+            return line.lstrip().startswith("CARTOGRAPHER_VIRTUAL_GROUP:")
+    return False
+
+
 # @beacon[
 #   id=auto-beacon@_compute_beacon_write_plan-cbwp,
 #   role=_compute_beacon_write_plan(nodes_by_id, node_id, operation, mode, include_fingerprint),
@@ -467,7 +483,7 @@ def _compute_beacon_write_plan(
     cached_note = str(node.get("note") or node.get("no") or "")
 
     # 2) VIRTUAL-GROUP GUARD (mirrors update_beacon_from_node's early return).
-    if "CARTOGRAPHER_VIRTUAL_GROUP:" in cached_note:
+    if _is_carto_virtual_group_note(cached_note):
         return BeaconWritePlan(
             success=True,
             planned_operation="noop",
@@ -14656,7 +14672,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         virtual_note = str(
             note if note is not None else (cached_note if cached_note is not None else "")
         )
-        if "CARTOGRAPHER_VIRTUAL_GROUP:" in virtual_note:
+        if _is_carto_virtual_group_note(virtual_note):
             return {
                 "success": True,
                 "changed": False,
