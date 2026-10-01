@@ -9395,10 +9395,14 @@ _SERVER_INSTRUCTIONS = (
     "hold captures, beacon slices surface code, slice groups render curated "
     "views.\n\n"
     "Every tool takes verb + params. Handles are uniform: node_handle / "
-    "parent_handle / root_handle accept an exact UUID, a unique UUID prefix, "
-    "or an [ap:CORE] anchor-point handle; group_handle takes a slice-group "
-    "id, prefix, or name; source_handle takes a mapped source symbol or node "
-    "UUID. Parameter grammars are documented per-operation and are "
+    "parent_handle / root_handle accept an exact UUID, its 8-hex first "
+    "segment, a unique longer prefix, or an [ap:CORE] anchor-point handle — "
+    "pass any of them directly; never point.resolve an AP-ID just to get a "
+    "UUID for another call (the resolve verbs return the {short, uuid, "
+    "ap_id} record for citations, not a prerequisite). group_handle takes a "
+    "slice-group id, prefix, or name; source_handle takes a mapped source "
+    "symbol or a node UUID / its 8-hex segment. Parameter grammars are "
+    "documented per-operation and are "
     "deliberately NOT in the JSON Schema -- params is an open object, so the "
     "schema will never tell you a payload's shape. Call verb='describe' "
     "(params={'detail':'index'} for a family's operations, or "
@@ -25695,6 +25699,25 @@ async def _node_scry_impl(
 
 
 # @beacon[
+#   id=mcp-api@node-resolve,
+#   role=⚡ _node_resolve_impl(node_handle),
+#   slice_labels=nexus--mcp-api,nexus-path-resolution-logic,node-ops,handle-resolution,
+#   kind=ast,
+#   comment=node.resolve: the node family's identity verb ([ap:CZ95R6], Dan's REVISED 074 ruling — per-family verbs, ONE shared implementation). Accepts any handle form (exact UUID | its 8-hex first segment | a unique longer prefix | [ap:CORE], UUID-first with the AP-ID leg on unresolved fall-through) through the ONE shared resolve_node_identity_record (which wraps the ONE prefix kernel — no second resolver), against the operation's pinned cache map, and returns the unified non-raising 0/1/N record: on a unique match the node's full identifier vocabulary {short, uuid, ap_id} at the top level ('no anchor point available' in words when the node carries none), every candidate row carrying its vocabulary on ambiguity. A resolve is for citations/records — never needed before an ordinary handle call: every handle parameter already accepts all the forms directly.,
+# ]
+async def _node_resolve_impl(node_handle: str) -> dict[str, Any]:
+    """Resolve any node-handle form to the node's identifier vocabulary."""
+
+    from .client.api_client_nexus import resolve_node_identity_record
+
+    return await resolve_node_identity_record(
+        str(node_handle or ""),
+        prefer="uuid",
+        nodes_by_id=_current_cache_by_id(),
+    )
+
+
+# @beacon[
 #   id=mcp-api@node-ancestors,
 #   role=⚡ _node_ancestors_impl(node_handle, uuids, markers, metrics, detail, target_tab),
 #   slice_labels=nexus--mcp-api,nexus-path-resolution-logic,node-ops,
@@ -26994,10 +27017,12 @@ def build_node_registry() -> OperationRegistry:
             "file/folder status; an unmapped node needs only node.read."
         ),
         handle_grammar=(
-            "node_handle = exact UUID | unique UUID prefix | [ap:CORE]; "
+            "node_handle = exact UUID | its 8-hex first segment | unique "
+            "longer prefix | [ap:CORE]; "
             "parent_handle = node_handle used as a destination (special move keys and "
-            "null root remain operation-specific); root_handle = exact UUID | unique "
-            "UUID prefix | [ap:CORE], with no source-symbol fallback"
+            "null root remain operation-specific); root_handle = exact UUID | its "
+            "8-hex first segment | unique longer prefix | [ap:CORE], with no "
+            "source-symbol fallback"
         ),
     )
 
@@ -27259,10 +27284,29 @@ def build_node_registry() -> OperationRegistry:
                 message=exc.message, operation_spec=registry.resolve("ancestors"),
             )
 
+    async def _resolve(params: dict[str, Any]) -> Any:
+        from .mcp_api_registry import OperationValidationError
+
+        if not str(params["node_handle"] or "").strip():
+            return make_error(
+                family="node",
+                operation="node.resolve",
+                code="invalid_parameter_combination",
+                message="node.resolve requires a non-blank node_handle.",
+                operation_spec=registry.resolve("resolve"),
+            )
+        try:
+            return await _node_resolve_impl(params["node_handle"])
+        except OperationValidationError as exc:
+            return make_error(
+                family="node", operation="node.resolve", code=exc.code,
+                message=exc.message, operation_spec=registry.resolve("resolve"),
+            )
+
     string_or_null = {"type": ["string", "null"]}
     node_handle_property = {
         "type": "string",
-        "description": "exact UUID | unique UUID prefix | [ap:CORE]",
+        "description": "exact UUID | its 8-hex first segment | unique longer prefix | [ap:CORE]",
     }
     registry.register(
         OperationSpec(
@@ -27913,6 +27957,67 @@ def build_node_registry() -> OperationRegistry:
             related=("node.read", "node.scry", "anchor.dock.peek"),
             handler=_ancestors,
             param_aliases={"node_id": "node_handle"},
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="node",
+            verb="resolve",
+            cache_backed=True,
+            summary=(
+                "All identifiers of a node (rarely needed): accepts any handle "
+                "form — exact UUID | its 8-hex first segment | a unique longer "
+                "prefix | [ap:CORE] AP-ID, UUID-first with the AP-ID leg on "
+                "fall-through — and returns the unified {short, uuid, ap_id} "
+                "vocabulary (ap_id is the literal 'no anchor point available' "
+                "when the node carries none). Pass the handle directly to "
+                "whichever verb you are calling instead: a resolve is for "
+                "citations and identifier records, never a prerequisite."
+            ),
+            side_effects=("pure_read",),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {
+                    "node_handle": {
+                        "type": "string",
+                        "description": (
+                            "exact UUID | its 8-hex first segment | a unique "
+                            "longer prefix | [ap:CORE] AP-ID"
+                        ),
+                    },
+                },
+                "required": ["node_handle"],
+                "additionalProperties": False,
+            },
+            returns={
+                "description": (
+                    "The unified non-raising 0/1/N identity record, identical "
+                    "in shape to anchor.point.resolve and beacon.resolve (only "
+                    "the fallback order differs: this verb is UUID-first). "
+                    "Unique match: {success: true, match_count: 1, "
+                    "resolved_uuid, resolved_via: 'uuid'|'anchor_point', "
+                    "input_kind, name, candidates: [{uuid, name, short, "
+                    "ap_id}], truncated, short, uuid, ap_id} — the node's "
+                    "full identifier vocabulary at the top level, ap_id the "
+                    "literal 'no anchor point available' when the node "
+                    "carries none (plus resolved_ap_id, the normalized AP "
+                    "core, when the AP-ID leg produced the match). Ambiguous "
+                    "prefix: match_count N with every candidate row carrying "
+                    "its {uuid, name, short, ap_id} and NO resolved_uuid — "
+                    "never a silent pick. No match: match_count 0 with empty "
+                    "candidates, still success."
+                )
+            },
+            examples=(
+                {"call": {"verb": "resolve", "params": {"node_handle": "1edcc8a4"}}},
+                {"call": {"verb": "resolve", "params": {"node_handle": "[ap:K7M2QF]"}}},
+                {"call": {"verb": "resolve", "params": {"node_handle": "1edcc8a4-aaaa-4444-8888-000000000001"}}},
+            ),
+            related=("node.read", "anchor.point.resolve", "beacon.resolve"),
+            handler=_resolve,
+            param_aliases={"node_id": "node_handle"},
+            domain_error_codes=("invalid_parameter_value",),
         )
     )
     return registry
@@ -28774,7 +28879,8 @@ def build_tag_registry() -> OperationRegistry:
         "tag",
         "Workflowy-side tag mutation and batch curation operations.",
         handle_grammar=(
-            "node_handle = exact UUID | unique UUID prefix | [ap:CORE]; source "
+            "node_handle = exact UUID | its 8-hex first segment | unique "
+            "longer prefix | [ap:CORE]; source "
             "symbols remain an undocumented transition compatibility only"
         ),
     )
@@ -28880,7 +28986,7 @@ def build_tag_registry() -> OperationRegistry:
 
     node_handle_property = {
         "type": "string",
-        "description": "exact UUID | unique UUID prefix | [ap:CORE]",
+        "description": "exact UUID | its 8-hex first segment | unique longer prefix | [ap:CORE]",
     }
     tags_property = {
         "type": ["string", "array"],
@@ -30953,15 +31059,20 @@ async def _anchor_point_remove_id_impl(node_handle: str) -> dict:
 # @beacon[
 #   id=mcp-api@anchor-point-resolve,
 #   role=⚡ _anchor_point_resolve_impl(ap_id),
-#   slice_labels=nexus--mcp-api,nexus--anchors,
+#   slice_labels=nexus--mcp-api,nexus--anchors,handle-resolution,
 #   kind=ast,
+#   comment=anchor.point.resolve: the AP-ID-first identity resolve ([ap:CZ95R6]) through the ONE shared resolve_node_identity_record (prefer='anchor_point': the AP leg runs first, the UUID leg only on unresolved fall-through, so a UUID / 8-hex handle resolves here too and a bare base36 core that is also hex stays AP-domain first). Established 0/1/N shape preserved for the live consumers (success/match_count/candidates/resolved_ap_id), now with the unified identifier vocabulary {short, uuid, ap_id} at the top level on a unique match and per candidate row ('no anchor point available' when a node carries none). Never needed before an ordinary call: every handle parameter accepts an AP-ID directly.,
 # ]
 async def _anchor_point_resolve_impl(ap_id: str) -> dict:
-    """Resolve an AP-ID against the cache, preserving the established 0/1/N shape."""
+    """Resolve an AP-ID — or a UUID / its 8-hex segment — to the unified identity record."""
 
-    from .client.api_client_nexus import resolve_uuid_from_anchor_point
+    from .client.api_client_nexus import resolve_node_identity_record
 
-    return resolve_uuid_from_anchor_point(ap_id, _anchor_cache_by_id())
+    return await resolve_node_identity_record(
+        str(ap_id or ""),
+        prefer="anchor_point",
+        nodes_by_id=_anchor_cache_by_id(),
+    )
 
 
 # @beacon[
@@ -32477,7 +32588,8 @@ def build_anchor_registry() -> OperationRegistry:
             "records. Bad items are skipped, good items always land."
         ),
         handle_grammar=(
-            "dock_handle/node_handle/parent_handle = exact UUID | unique UUID prefix | "
+            "dock_handle/node_handle/parent_handle = exact UUID | its 8-hex "
+            "first segment | unique longer prefix | "
             "[ap:CORE]; AP-ID resolution is exact whole-core and source symbols are not accepted"
         ),
     )
@@ -32794,7 +32906,7 @@ def build_anchor_registry() -> OperationRegistry:
     string_null = {"type": ["string", "null"]}
     handle = {
         "type": "string",
-        "description": "exact UUID | unique UUID prefix | [ap:CORE]",
+        "description": "exact UUID | its 8-hex first segment | unique longer prefix | [ap:CORE]",
     }
     tags = {"type": ["string", "array", "null"], "items": {"type": "string"}}
     specs = (
@@ -33062,12 +33174,22 @@ def build_anchor_registry() -> OperationRegistry:
         OperationSpec(
             family="anchor", verb="point.resolve",
             cache_backed=True,
-            summary="Resolve an AP-ID to its Workflowy UUID candidate record.",
+            summary=(
+                "Resolve an AP-ID — or a UUID / its 8-hex segment — to its "
+                "Workflowy identity record: the unified {short, uuid, ap_id} "
+                "vocabulary ('no anchor point available' when the node "
+                "carries none). AP-ID-first: a bare base36 core that is also "
+                "hex stays in the AP domain; the UUID leg runs only when no "
+                "node carries the AP-ID. Never needed before an ordinary "
+                "call — every handle parameter accepts an AP-ID directly; "
+                "resolve is for the candidate record and citations."
+            ),
             side_effects=("pure_read",), async_mode="never",
-            params_schema={"type":"object","properties":{"ap_id":{"type":"string"}},"required":["ap_id"],"additionalProperties":False},
-            returns={"description":"Established AP-ID 0/1/N candidate result."},
+            params_schema={"type":"object","properties":{"ap_id":{"type":"string","description":"[ap:CORE] (brackets/ap: optional, any case) | exact UUID | its 8-hex first segment"}},"required":["ap_id"],"additionalProperties":False},
+            returns={"description":"The unified non-raising 0/1/N identity record, identical in shape to node.resolve and beacon.resolve (only the fallback order differs: this verb is AP-ID-first). Unique match: {success: true, match_count: 1, resolved_uuid, resolved_via: 'anchor_point'|'uuid', input_kind, name, candidates: [{uuid, name, short, ap_id}], truncated, short, uuid, ap_id, resolved_ap_id} — the full identifier vocabulary at the top level, ap_id the literal 'no anchor point available' when the node carries none, resolved_ap_id the normalized AP core when the AP leg produced the match. Duplicated AP-ID: match_count N with every candidate row carrying its vocabulary — never a silent pick. No match: match_count 0 with empty candidates, still success."},
             examples=({"call":{"verb":"point.resolve","params":{"ap_id":"[ap:K7M2QF]"}}},),
-            related=("anchor.point.assign_id","anchor.point.remove_id"), handler=_resolve,
+            related=("anchor.point.assign_id","anchor.point.remove_id","node.resolve"), handler=_resolve,
+            param_aliases={"node_handle": "ap_id"},
         ),
         OperationSpec(
             family="anchor", verb="point.read",
@@ -33143,7 +33265,7 @@ def build_anchor_registry() -> OperationRegistry:
                     "handles": {
                         "type": "array", "minItems": 1, "items": {"type": "string"},
                         "description": (
-                            "ORDERED list of node handles (exact UUID | unique UUID prefix | [ap:CORE]). "
+                            "ORDERED list of node handles (exact UUID | its 8-hex first segment | unique longer prefix | [ap:CORE]). "
                             "FIRST = highest priority = will show FIRST in a newest-modified-first view; "
                             "the batch touches last-to-first to establish exactly that order. No repeats "
                             "(literal or same resolved node)."
@@ -33211,7 +33333,7 @@ def build_anchor_registry() -> OperationRegistry:
                             "tags and modes. Cannot mix with handles/destination/tags/mode/children."
                         ),
                         "items": {"type": "object", "properties": {
-                            "handle": {**handle, "description": "SOURCE node: exact UUID | unique UUID prefix | [ap:CORE]."},
+                            "handle": {**handle, "description": "SOURCE node: exact UUID | its 8-hex first segment | unique longer prefix | [ap:CORE]."},
                             "destination": {**handle, "description": "New parent: a Dock or any safe unmapped node; lands at the bottom."},
                             "tags": tags,
                             "mode": {"type": ["string", "null"], "enum": ["move", "derivative", None]},
@@ -33889,7 +34011,7 @@ def build_slice_group_registry() -> OperationRegistry:
         "Persisted slice-group configuration and high-level lens operations.",
         handle_grammar=(
             _SLICE_GROUP_HANDLE_GRAMMAR + "; "
-            "root_handle = exact Workflowy UUID | unique UUID prefix | [ap:CORE]"
+            "root_handle = exact Workflowy UUID | its 8-hex first segment | unique longer prefix | [ap:CORE]"
         ),
     )
 
@@ -34182,7 +34304,7 @@ def build_slice_group_registry() -> OperationRegistry:
     }
     root_handle = {
         "type": "string",
-        "description": "exact Workflowy UUID | unique UUID prefix | [ap:CORE]",
+        "description": "exact Workflowy UUID | its 8-hex first segment | unique longer prefix | [ap:CORE]",
     }
     tags = {"type": ["string", "array"], "items": {"type": "string"}}
     sort_by = {"type": ["string", "null"], "enum": ["none", "created", "modified", None]}
@@ -34693,7 +34815,7 @@ async def _beacon_snippet_impl(
 #   role=async _beacon_resolve_impl(source_handle, file_path, symbol_kind, root_handles),
 #   slice_labels=nexus--mcp-api,ra-read-text-snippet,handle-resolution,
 #   kind=ast,
-#   comment=S08 resolver behind beacon.resolve, now with a UUID leg in front of the symbol leg ([ap:G5C9BX]): a UUID-shaped handle (full UUID or 8-hex segment) resolves through the ONE shared Layer-1 primitive resolve_uuid_like_node_handle and returns the same structured non-raising 0/1/N candidate record the symbol leg returns (unique -> match_count 1; a colliding prefix -> match_count N with the kernel's {uuid,name} candidates, never a silent pick and never a symbol fallback; only fully-unresolved falls through to symbols). The suppress list is read only when the symbol leg actually runs, so a UUID-shaped resolve never needs a connected tab. root_handles ([ap:WB323O]) resolves through _resolve_beacon_scope_roots (fail loud on an unresolvable root) and scopes the SYMBOL leg only: candidates outside every root are dropped before the 0/1/N count, and a symbol matched only outside the scope carries scope_filtered_count in the record; the UUID leg ignores the scope, exactly as it ignores #wfy-suppress.,
+#   comment=The beacon identity resolve ([ap:CZ95R6]) behind beacon.resolve, through the ONE shared resolve_node_identity_record (prefer='symbol', with server.py's _looks_like_uuid_source_handle passed as the family's uuid_shaped_gate): the symbol leg stays first for symbol-shaped handles (suppress list + root_handles scope honoured, read lazily ONLY when the symbol leg actually runs so a UUID- or AP-shaped resolve never needs a connected tab), with U1's landed gates — a UUID-shaped handle (full UUID or 8-hex segment) routes to the uuid leg first (a colliding prefix is a loud N-candidate record, never a guess, never a symbol fallback; only fully-unresolved falls through to symbols) and an explicitly AP-shaped handle ([ap:CORE] / ap:CORE / [CORE]) routes to the AP leg first, with AP also the last fall-through for everything else. Returns the unified non-raising 0/1/N record: on a unique match the resolved node's full identifier vocabulary {short, uuid, ap_id} at the top level plus the symbol descriptor fields (resolved_symbol / resolved_symbol_kind / scope_filtered_count passthroughs); every candidate row carries its vocabulary. root_handles ([ap:WB323O]) resolves through _resolve_beacon_scope_roots (fail loud on an unresolvable root) and scopes the SYMBOL leg only; the UUID and AP legs ignore the scope, exactly as they ignore #wfy-suppress.,
 # ]
 async def _beacon_resolve_impl(
     source_handle: str,
@@ -34701,7 +34823,9 @@ async def _beacon_resolve_impl(
     symbol_kind: str = "auto",
     root_handles: Any = None,
 ) -> dict[str, Any]:
-    """Resolve one source-code symbol or UUID-shaped handle to the existing 0/1/N candidate record."""
+    """Resolve one symbol / UUID-shaped / AP-shaped handle to the unified identity record."""
+
+    from .client.api_client_nexus import resolve_node_identity_record
 
     candidate = str(source_handle or "").strip()
     if not candidate:
@@ -34710,87 +34834,66 @@ async def _beacon_resolve_impl(
 
     # [ap:WB323O] root scoping: resolve the requested roots ONCE against the
     # pinned operation cache (fail loud on an unresolvable or ambiguous
-    # root), then scope the SYMBOL leg below. The UUID leg ignores the
-    # scope -- exactly as it ignores #wfy-suppress -- so a UUID-shaped
-    # resolve still never needs a connected Workflowy tab for filtering.
+    # root), then scope the SYMBOL leg below. The UUID and AP legs ignore the
+    # scope -- exactly as they ignore #wfy-suppress -- so a UUID- or
+    # AP-shaped resolve still never needs a connected Workflowy tab for
+    # filtering.
     scope_root_ids = _resolve_beacon_scope_roots(root_handles)
+    suppress_tags_cache: list[str] | None = None
 
-    # UUID leg ([ap:G5C9BX]): a UUID-shaped handle -- a full UUID or any of
-    # its prefixes down to the 8-hex first segment -- resolves through the
-    # ONE shared Layer-1 primitive (exact hit first, then the shared prefix
-    # kernel) BEFORE the symbol leg, in the same UUID-first posture
-    # _beacon_snippet_impl already has. A UNIQUE match returns the same
-    # structured record shape the symbol leg returns (match_count 1); a
-    # COLLIDING prefix is reported loudly as an N-match candidate record and
-    # is never guessed and never falls through to the symbol leg (the same
-    # stop-on-ambiguity invariant Layer 3 enforces); only a fully-unresolved
-    # UUID-shaped string falls through to symbols (a pure-hex string can
-    # still be a symbol name). The suppress list is deliberately read only
-    # when the symbol leg runs, so a UUID-shaped resolve never needs a
-    # connected Workflowy tab.
-    if _looks_like_uuid_source_handle(candidate):
-        handle = resolve_uuid_like_node_handle(candidate, client=client)
-        nodes_by_id = handle.get("nodes_by_id") or {}
-        resolved = str(handle.get("resolved_uuid") or "")
-        if handle.get("success") and resolved:
-            node = nodes_by_id.get(resolved) or {}
-            name = str(node.get("name") or node.get("nm") or "").strip()
-            return {
-                "success": True,
-                "match_count": 1,
-                "resolved_uuid": resolved,
-                "candidates": [{"uuid": resolved, "name": name}],
-                "truncated": 0,
-            }
-        candidates = handle.get("candidates") or []
-        if candidates:
-            return {
-                "success": True,
-                "match_count": len(candidates),
-                "candidates": candidates,
-                "truncated": int(handle.get("truncated") or 0),
-                "matched_prefix_len": handle.get("matched_prefix_len"),
-            }
-        # Unresolved on the UUID leg: fall through to the symbol leg.
+    async def _symbol_runner(symbol_candidate: str) -> dict[str, Any]:
+        # The suppress list is deliberately read only when the symbol leg
+        # actually runs (Dan's ruling [ap:7ORCPL]: suppressed candidates
+        # never count), so a UUID- or AP-shaped handle that resolves on an
+        # earlier leg never needs a connected Workflowy tab.
+        nonlocal suppress_tags_cache
+        if suppress_tags_cache is None:
+            suppress_tags_cache = await _beacon_symbol_suppress_tags()
+        suppress_tags = suppress_tags_cache
 
-    # Dan's ruling [ap:7ORCPL]: suppressed candidates never count.
-    suppress_tags = await _beacon_symbol_suppress_tags()
-
-    async def _call(path_arg: str | None) -> dict[str, Any]:
-        if _rate_limiter:
-            await _rate_limiter.acquire()
-        try:
-            result = await client.read_uuid_from_symbol(
-                file_path=path_arg,
-                symbol=candidate,
-                symbol_kind=symbol_kind,
-                suppress_tags=suppress_tags,
-                scope_root_ids=scope_root_ids,
-            )
+        async def _call(path_arg: str | None) -> dict[str, Any]:
             if _rate_limiter:
-                _rate_limiter.on_success()
-        except Exception as exc:  # noqa: BLE001
-            if (
-                _rate_limiter
-                and exc.__class__.__name__ == "RateLimitError"
-            ):
-                _rate_limiter.on_rate_limit(getattr(exc, "retry_after", None))
-            raise
-        if not isinstance(result, dict):
-            raise RuntimeError("Unexpected result from source-symbol resolver")
-        if not result.get("success", False):
-            raise RuntimeError(str(result.get("error") or "Unknown symbol-resolution failure"))
-        return result
-
-    try:
-        return await _call(file_path)
-    except Exception as original:  # noqa: BLE001
-        if str(file_path or "").strip():
+                await _rate_limiter.acquire()
             try:
-                return await _call(None)
-            except Exception:  # noqa: BLE001
-                raise original
-        raise
+                result = await client.read_uuid_from_symbol(
+                    file_path=path_arg,
+                    symbol=symbol_candidate,
+                    symbol_kind=symbol_kind,
+                    suppress_tags=suppress_tags,
+                    scope_root_ids=scope_root_ids,
+                )
+                if _rate_limiter:
+                    _rate_limiter.on_success()
+            except Exception as exc:  # noqa: BLE001
+                if (
+                    _rate_limiter
+                    and exc.__class__.__name__ == "RateLimitError"
+                ):
+                    _rate_limiter.on_rate_limit(getattr(exc, "retry_after", None))
+                raise
+            if not isinstance(result, dict):
+                raise RuntimeError("Unexpected result from source-symbol resolver")
+            if not result.get("success", False):
+                raise RuntimeError(str(result.get("error") or "Unknown symbol-resolution failure"))
+            return result
+
+        try:
+            return await _call(file_path)
+        except Exception as original:  # noqa: BLE001
+            if str(file_path or "").strip():
+                try:
+                    return await _call(None)
+                except Exception:  # noqa: BLE001
+                    raise original
+            raise
+
+    return await resolve_node_identity_record(
+        candidate,
+        prefer="symbol",
+        client=client,
+        symbol_runner=_symbol_runner,
+        uuid_shaped_gate=_looks_like_uuid_source_handle,
+    )
 
 
 # @beacon[
@@ -35173,7 +35276,8 @@ def build_beacon_registry() -> OperationRegistry:
         "🙈 SUPPRESSION — symbol resolution (snippet, resolve, tags.ensure, tags.remove) ignores every subtree under a global-suppress tag (#wfy-suppress, the extension option f8_global_never_expand_tags): suppressed candidates are dropped before the 0/1/N decision, so a suppressed duplicate never makes a symbol ambiguous. To hide a repository or a file copy from resolution, put #wfy-suppress on an ancestor and refresh the cache once; to change beacons inside a suppressed subtree, unsuppress it first (or rename the tag, e.g. #wfy-suppress-old). The list is read from the connected Workflowy tab; symbol resolution fails loudly when no tab is connected. Other disambiguators: file_path (one file), and root_handles (batch writes on tags.ensure/tags.remove; on snippet/resolve they scope symbol resolution beneath given roots). sync_node and map.refresh target node handles, not symbols, and are unaffected.",
         handle_grammar=(
             "source_handle = mapped source symbol | mapped-node UUID | its 8-hex segment "
-            "(operation-specific); node_handle = exact UUID | unique UUID prefix | [ap:CORE]"
+            "(operation-specific); node_handle = exact UUID | its 8-hex first "
+            "segment | unique longer prefix | [ap:CORE]"
         ),
     )
 
@@ -35274,7 +35378,7 @@ def build_beacon_registry() -> OperationRegistry:
     string_null = {"type": ["string", "null"]}
     node_handle = {
         "type": "string",
-        "description": "exact UUID | unique UUID prefix | [ap:CORE]",
+        "description": "exact UUID | its 8-hex first segment | unique longer prefix | [ap:CORE]",
     }
     root_handles = {
         "type": ["string", "array"],
@@ -35375,16 +35479,25 @@ def build_beacon_registry() -> OperationRegistry:
             verb="resolve",
             cache_backed=True,
             summary=(
-                "Resolve a source-code symbol -- or a mapped-node UUID / its 8-hex "
-                "segment -- to mapped Workflowy node candidates. root_handles "
-                "scopes the symbol leg beneath given roots."
+                "Resolve a source-code symbol -- or a mapped-node UUID / its "
+                "8-hex segment / an [ap:CORE] handle -- to mapped Workflowy "
+                "node candidates carrying each row's full identifier "
+                "vocabulary {short, uuid, ap_id}. Symbol-first (a UUID-shaped "
+                "or explicitly AP-shaped handle takes its own leg first); "
+                "root_handles scopes the symbol leg beneath given roots."
             ),
             side_effects=("pure_read",),
             async_mode="never",
             params_schema={
                 "type": "object",
                 "properties": {
-                    "source_handle": source_handle,
+                    "source_handle": {
+                        "type": "string",
+                        "description": (
+                            "mapped source symbol | mapped-node UUID or its "
+                            "8-hex segment | [ap:CORE] AP-ID"
+                        ),
+                    },
                     "file_path": string_null,
                     "symbol_kind": symbol_kind,
                     "root_handles": root_handles,
@@ -35394,20 +35507,23 @@ def build_beacon_registry() -> OperationRegistry:
             },
             returns={
                 "description": (
-                    "Existing structured non-raising 0/1/N candidate record. "
-                    "A UUID-shaped source_handle (full UUID or 8-hex segment) resolves on a UUID leg first "
-                    "through the shared prefix resolver: a unique match returns match_count 1 with the node's {uuid, name}; "
+                    "The unified non-raising 0/1/N identity record, identical in shape to node.resolve and anchor.point.resolve (only the fallback order differs: this verb is symbol-first). "
+                    "Unique match: {success: true, match_count: 1, resolved_uuid, resolved_via: 'symbol'|'uuid'|'anchor_point', input_kind, name, candidates: [{uuid, name, short, ap_id, ...}], truncated, short, uuid, ap_id, resolved_ap_id} -- the resolved node's full identifier vocabulary at the top level (ap_id the literal 'no anchor point available' when the node carries none), plus the symbol leg's descriptor fields (resolved_symbol, resolved_symbol_kind) and scope_filtered_count when the scope dropped candidates. "
+                    "Ambiguous: match_count N with every candidate row carrying its {uuid, name, short, ap_id} -- never a guess. No match: match_count 0, still success. "
+                    "LEG ORDER: a UUID-shaped source_handle (full UUID or 8-hex segment) resolves on a UUID leg first "
+                    "through the shared prefix resolver: a unique match returns match_count 1 with the node's vocabulary; "
                     "a colliding prefix returns match_count N with the candidate list -- never a guess, never a symbol fallback; "
                     "only a fully-unresolved UUID-shaped handle falls through to symbol resolution. "
+                    "An explicitly AP-shaped handle ([ap:CORE], ap:CORE, [CORE]) takes the AP-ID leg first; a bare alphanumeric string stays symbol-first and reaches the AP leg only as a last fall-through. "
                     + SUP +
                     "To hide a repository from resolution, suppress an ancestor and refresh the cache once. "
-                    "The symbol leg needs a connected Workflowy tab for the suppress list; a UUID-shaped handle does not. "
+                    "The symbol leg needs a connected Workflowy tab for the suppress list; a UUID- or AP-shaped handle does not. "
                     "SCOPE (root_handles, [ap:WB323O]): one root handle or a list (UUID, 8-hex segment or [ap:CORE] AP-ID) limits SYMBOL resolution to candidates at-or-beneath those roots, dropped before the 0/1/N count (a duplicate symbol in another mapped repository or a file copy resolves instead of colliding). "
-                    "An explicit UUID source_handle ignores the scope (as it ignores suppression); an unresolvable or ambiguous root is a loud error; a symbol matched only outside the scope returns match_count 0 with scope_filtered_count naming how many candidates the scope dropped."
+                    "An explicit UUID or AP-ID source_handle ignores the scope (as it ignores suppression); an unresolvable or ambiguous root is a loud error; a symbol matched only outside the scope returns match_count 0 with scope_filtered_count naming how many candidates the scope dropped."
                 )
             },
             examples=({"call": {"verb": "resolve", "params": {"source_handle": "build_beacon_registry"}}},),
-            related=("beacon.snippet", "anchor.point.resolve"),
+            related=("beacon.snippet", "anchor.point.resolve", "node.resolve"),
             handler=_resolve,
             param_aliases={"symbol": "source_handle"},
             domain_error_codes=("invalid_parameter_value",),
@@ -35730,7 +35846,8 @@ def build_glimpse_registry() -> OperationRegistry:
         "tree, with source code mapped live from disk. Low-level renderer for "
         "a live view, the docked modal, a known root, or a slice-group scope.",
         handle_grammar=(
-            "root_handle = exact UUID | unique UUID prefix | [ap:CORE]; "
+            "root_handle = exact UUID | its 8-hex first segment | unique "
+            "longer prefix | [ap:CORE]; "
             + _SLICE_GROUP_HANDLE_GRAMMAR
         ),
     )
@@ -36021,7 +36138,8 @@ def build_lightning_rod_registry() -> OperationRegistry:
         "lightning_rod",
         "Low-level renderer for custom, temporary selections assembled on demand. Permanent mutation lives in tag.batch and beacon.tags.ensure/remove.",
         handle_grammar=(
-            "root_handle/root_handles = exact UUID | unique UUID prefix | [ap:CORE]; "
+            "root_handle/root_handles = exact UUID | its 8-hex first segment | "
+            "unique longer prefix | [ap:CORE]; "
             "symbols may additionally be mapped source symbols"
         ),
     )
@@ -36089,7 +36207,7 @@ def build_lightning_rod_registry() -> OperationRegistry:
 
     root_handle = {
         "type": "string",
-        "description": "UUID, unique UUID prefix, or [ap:CORE] projection root.",
+        "description": "UUID, its 8-hex first segment, a unique longer prefix, or [ap:CORE] projection root.",
     }
     common_selection = _render_selection_properties()
     common_view = _render_view_properties()

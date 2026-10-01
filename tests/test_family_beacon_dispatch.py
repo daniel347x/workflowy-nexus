@@ -839,10 +839,29 @@ def test_beacon_resolve_uuid_leg_unique_prefix_matches_full_uuid(monkeypatch):
     assert by_full["success"] is True
     assert by_full["match_count"] == 1
     assert by_full["resolved_uuid"] == FULL_A
-    assert by_full["candidates"] == [{"uuid": FULL_A, "name": "alpha_fn"}]
+    # [ap:CZ95R6]: every candidate row carries the identifier vocabulary.
+    assert by_full["candidates"] == [
+        {
+            "uuid": FULL_A,
+            "name": "alpha_fn",
+            "short": "1edcc8a4",
+            "ap_id": "no anchor point available",
+        }
+    ]
+    assert by_full["short"] == "1edcc8a4"
+    assert by_full["uuid"] == FULL_A
+    assert by_full["ap_id"] == "no anchor point available"
+    assert by_full["resolved_via"] == "uuid"
 
     by_segment = asyncio.run(dispatch_operation(registry, "resolve", {"source_handle": "1edcc8a4"}))
-    assert by_segment == by_full
+    # [ap:CZ95R6]: the identifier vocabulary and the candidate record are
+    # identical whatever form was passed; only input_kind legitimately
+    # differs (exact hit vs adopted prefix).
+    assert by_segment["input_kind"] == "uuid_prefix"
+    assert by_full["input_kind"] == "exact_uuid"
+    for key in ("success", "match_count", "resolved_uuid", "candidates", "truncated",
+                "short", "uuid", "ap_id", "resolved_via", "resolved_ap_id", "name"):
+        assert by_segment[key] == by_full[key], key
     assert client.symbol_calls == 0
 
     # A UUID-shaped resolve never needs the suppress-list read (no tab).

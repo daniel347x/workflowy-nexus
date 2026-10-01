@@ -67,6 +67,7 @@
     "client.api_client_nexus.resolve_uuid_like_node_handle": "already-clean (hybrid map-or-client; self-load funnels through the migrated loader; every front boundary-owned)",
     "client.api_client_nexus.resolve_uuid_from_anchor_point": "already-clean (same as resolve_uuid_like_node_handle)",
     "client.api_client_nexus.resolve_uuid_or_anchor_point_handle": "already-clean (same as resolve_uuid_like_node_handle)",
+    "client.api_client_nexus.resolve_node_identity_record": "already-clean (hybrid map-or-client; self-load funnels through the migrated loader; the [ap:CZ95R6] shared resolve behind node.resolve / anchor.point.resolve / beacon.resolve -- best-effort map for the additive pure-Workflowy legs when the symbol family self-loads)",
     "client.api_client_nexus.WorkFlowyClientNexus.resolve_node_handle": "already-clean (same as resolve_uuid_like_node_handle)",
     "client.api_client_nexus.WorkFlowyClientNexus._modal_cache_nodes_by_id": "already-clean (fail-soft wrapper; its except covers the \u00a76.4 loud error; inside a boundary it reads the task-local snapshot)",
     "client.api_client_nexus.WorkFlowyClientNexus.list_note_sessions": "already-clean (boundary: anchor.dock.list front)",
