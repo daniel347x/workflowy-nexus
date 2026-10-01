@@ -1,11 +1,12 @@
 """Pure read view: the numbered, length-guarded ``beacon.snippet`` output and
-the shared note-read flag set for ``node.read``.
+the shared note-read flag set for ``node.read`` and ``anchor.point.read``.
 
-ONE guard core (``render_guarded_lines``) and its two wrappers: the snippet
-renderer (``render_snippet_view``) and the note-read plan/normalizer used by
-the public ``node.read`` front. They read only the client's snippet result
-dict, pure parameter mappings, or a semantic note — no I/O, no caching, no
-transport; numbered rows are produced only by
+ONE guard core (``render_guarded_lines``) and its wrappers: the snippet
+renderer (``render_snippet_view``), the shared note-guard policy
+(``render_guarded_note_view``) used by both public note fronts, and the
+note-read plan/normalizer they share. They read only the client's snippet
+result dict, pure parameter mappings, or a semantic note — no I/O, no
+caching, no transport; numbered rows are produced only by
 ``note_lines.format_note_lines`` — the same formatter ``node.read`` uses.
 """
 
@@ -15,7 +16,11 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 from .mcp_api_registry import OperationValidationError
-from .note_lines import format_note_lines, validate_line_integer
+from .note_lines import (
+    format_note_lines,
+    split_note_lines,
+    validate_line_integer,
+)
 
 DEFAULT_MAX_LINES = 64
 # node.read / anchor.point.read guard threshold (Dan, 2026-10-01): 300 head +
@@ -121,7 +126,7 @@ def normalize_snippet_view_params(params: Mapping[str, Any]) -> SnippetViewOptio
 #   id=snippet-view@guard,
 #   slice_labels=nexus--mcp-api,ra-read-text-snippet,ra-snippet-range,node-ops,
 #   kind=ast,
-#   comment=THE one head+tail guard core behind beacon.snippet AND node.read (and the future anchor.point.read): clamps a span to max_lines rows (head + tail, ONE elision row naming the hidden range and the start_line/end_line window that reads it back), honors explicit start_line/end_line/limit windows in file or span-relative coordinates, and composes the one-line size header from the caller's header_prefix ("snippet: <file> | " vs "note: "). Pure, no I/O; render_snippet_view and the node-read front are thin wrappers over this.
+#   comment=THE one head+tail guard core behind beacon.snippet AND node.read (and anchor.point.read): clamps a span to max_lines rows (head + tail, ONE elision row naming the hidden range and the start_line/end_line window that reads it back), honors explicit start_line/end_line/limit windows in file or span-relative coordinates, and composes the one-line size header from the caller's header_prefix ("snippet: <file> | " vs "note: "). Pure, no I/O; render_snippet_view and the note fronts are thin wrappers over this.
 # ]
 def render_guarded_lines(
     lines: Sequence[str],
@@ -323,10 +328,43 @@ def render_snippet_view(result: Mapping[str, Any], options: SnippetViewOptions) 
     )
 
 
+# @beacon[
+#   id=snippet-view@note-guard,
+#   slice_labels=nexus--mcp-api,ra-read-text-snippet,node-ops,
+#   kind=ast,
+#   comment=THE one note-guard policy behind BOTH public note fronts (node.read and anchor.point.read): decides when the shared guard core applies to a whole note (size_only always renders the "[note: ...]" size header, "[note: empty]" for an empty note; an explicit window is never guarded; otherwise guard iff max_lines > 0 and the note is longer) and renders it via render_guarded_lines under the "note: " label. Returns the guarded body, or None when the caller's own banner/header is followed by unguarded rows. Pure, no I/O.
+# ]
+def render_guarded_note_view(
+    note: str, options: SnippetViewOptions, *, windowed: bool
+) -> str | None:
+    """Apply the shared note guard to one semantic note; None when it does not fire.
+
+    ``note`` is the semantic (decoded) note text; ``windowed`` is the
+    caller's explicit-window flag (a windowed read is never guarded). The
+    return is exactly the body both public fronts prepend their own
+    banner/header to — the guard policy lives here once, so ``node.read``
+    and ``anchor.point.read`` cannot drift.
+    """
+    lines = split_note_lines(note)
+    if options.size_only:
+        return (
+            "[note: empty]"
+            if not lines
+            else render_guarded_lines(
+                lines, 1, len(lines), "note: ", options, with_header=True
+            )
+        )
+    if not windowed and options.max_lines > 0 and len(lines) > options.max_lines:
+        return render_guarded_lines(
+            lines, 1, len(lines), "note: ", options, with_header=True
+        )
+    return None
+
+
 @dataclass(frozen=True)
 class NoteReadPlan:
-    """ONE validated public note-read flag set (``node.read`` today; the
-    future ``anchor.point.read`` shares it).
+    """ONE validated public note-read flag set (``node.read`` and
+    ``anchor.point.read`` share it).
 
     ``offset``/``limit`` are the merged window in the exact shape
     ``_node_read_impl`` already takes (``start_line``/``end_line`` fold into
@@ -345,9 +383,11 @@ class NoteReadPlan:
 #   id=snippet-view@note-read,
 #   slice_labels=nexus--mcp-api,ra-read-text-snippet,node-ops,
 #   kind=ast,
-#   comment=THE one note-read flag set: validates and merges node.read's two window spellings (offset XOR start_line, limit XOR end_line), the numbering/with_line_numbers alias pair, and the shared guard knobs (max_lines default 400 = 300 head + 100 tail, 0 = off; size_only) into one NoteReadPlan for the public read front. Internal callers never pass through here, so they read unguarded. Pure, no I/O.
+#   comment=THE one note-read flag set shared by node.read and anchor.point.read: validates and merges the two window spellings (offset XOR start_line, limit XOR end_line), the numbering/with_line_numbers alias pair, and the shared guard knobs (max_lines default 400 = 300 head + 100 tail, 0 = off; size_only) into one NoteReadPlan for the public read fronts. default_numbered selects the verb's numbered-rows default (node.read False, anchor.point.read True) when neither spelling is given. Internal callers never pass through here, so they read unguarded. Pure, no I/O.
 # ]
-def normalize_note_view_params(params: Mapping[str, Any]) -> NoteReadPlan:
+def normalize_note_view_params(
+    params: Mapping[str, Any], *, default_numbered: bool = False
+) -> NoteReadPlan:
     """Validate and default the shared note-read view parameters.
 
     One guard, one flag set with ``beacon.snippet``: ``max_lines`` /
@@ -356,7 +396,10 @@ def normalize_note_view_params(params: Mapping[str, Any]) -> NoteReadPlan:
     document, so ``relative`` numbering and coordinates coincide with
     ``file``); ``offset`` and ``with_line_numbers`` are node.read's native
     spellings of the window and the numbered gutter, and ``context`` is
-    snippet-only (refused by the node.read schema before this runs).
+    snippet-only (refused by the read schemas before this runs).
+    ``default_numbered`` is the calling verb's numbered-rows default,
+    applied when neither ``numbering`` nor ``with_line_numbers`` is given
+    (False for ``node.read``, True for ``anchor.point.read``).
     """
     offset = params.get("offset")
     limit = params.get("limit")
@@ -436,6 +479,8 @@ def normalize_note_view_params(params: Mapping[str, Any]) -> NoteReadPlan:
         numbered_by_numbering
         if numbered_by_numbering is not None
         else bool(with_line_numbers)
+        if with_line_numbers is not None
+        else default_numbered
     )
 
     if size_only and any(

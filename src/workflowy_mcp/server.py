@@ -224,6 +224,7 @@ from .snippet_view import (
     normalize_note_view_params,
     normalize_snippet_view_params,
     render_guarded_lines,
+    render_guarded_note_view,
     render_snippet_view,
 )
 from .merge_slice_groups_policy import (
@@ -14287,7 +14288,7 @@ async def _tag_rename_legacy_impl(
 #   role=⚡ read_node(node_id: str, as_raw_node: bool, output_file),
 #   slice_labels=nexus-core-v1,nexus--mcp-api,node-ops,
 #   kind=ast,
-#   comment=Single-node live read through the shared handle resolver and canonical note decoder. Optional offset/limit and with_line_numbers use the ONE semantic line-domain helper, never the cache note. Optional output_file atomically writes ONLY the exact Markdown note string as strict UTF-8 (no name/advisory/render framing); the existing operation-boundary finalizer advises the return, never the file. No cache or journal writes. The PUBLIC read front passes view= (the shared note read plan from snippet_view.normalize_note_view_params): a whole-note read longer than view.max_lines (default 400 = 300 head + 100 tail; 0 = off) returns the shared head+tail guard under a "note:" size header, and size_only returns the header alone — ONE guard implementation with beacon.snippet via snippet_view.render_guarded_lines. Internal callers pass no view and read unguarded; output_file and as_raw_node=false are never guarded.,
+#   comment=Single-node live read through the shared handle resolver and canonical note decoder. Optional offset/limit and with_line_numbers use the ONE semantic line-domain helper, never the cache note. Optional output_file atomically writes ONLY the exact Markdown note string as strict UTF-8 (no name/advisory/render framing); the existing operation-boundary finalizer advises the return, never the file. No cache or journal writes. The PUBLIC read front passes view= (the shared note read plan from snippet_view.normalize_note_view_params): a whole-note read longer than view.max_lines (default 400 = 300 head + 100 tail; 0 = off) returns the shared head+tail guard under a "note:" size header, and size_only returns the header alone — ONE guard implementation with beacon.snippet and anchor.point.read via snippet_view.render_guarded_note_view. Internal callers pass no view and read unguarded; output_file and as_raw_node=false are never guarded.,
 # ]
 async def _node_read_impl(
     node_id: str,
@@ -14419,30 +14420,14 @@ async def _node_read_impl(
             note = _note_wire_to_semantic(note)
             if view is not None:
                 # The shared note-read guard (public front only). One
-                # implementation with beacon.snippet: snippet_view's
-                # render_guarded_lines under a "note:" size header. The span
-                # of a note is the whole document, so start/end are 1..N.
-                lines = split_note_lines(note)
-                if view.size_only:
-                    body = (
-                        "[note: empty]"
-                        if not lines
-                        else render_guarded_lines(
-                            lines, 1, len(lines), "note: ", view, with_header=True
-                        )
-                    )
+                # implementation with beacon.snippet AND anchor.point.read:
+                # the one note-guard policy snippet_view.render_guarded_note_view
+                # over snippet_view.render_guarded_lines, under a "note:" size
+                # header. The span of a note is the whole document, so
+                # start/end are 1..N.
+                body = render_guarded_note_view(note, view, windowed=windowed)
+                if body is not None:
                     return f"[name: not editable] {name}\n\n{body}"
-                if (
-                    not windowed
-                    and view.max_lines > 0
-                    and len(lines) > view.max_lines
-                ):
-                    return (
-                        f"[name: not editable] {name}\n\n"
-                        + render_guarded_lines(
-                            lines, 1, len(lines), "note: ", view, with_header=True
-                        )
-                    )
             if output_file is not None:
                 import tempfile
                 from pathlib import Path
@@ -30991,6 +30976,157 @@ async def _anchor_point_resolve_impl(ap_id: str) -> dict:
     return resolve_uuid_from_anchor_point(ap_id, _anchor_cache_by_id())
 
 
+# @beacon[
+#   id=mcp-api@anchor-point-read,
+#   role=⚡ _anchor_point_read_impl(node_handle, offset, limit, with_line_numbers, view, target_tab),
+#   slice_labels=nexus--mcp-api,nexus--anchors,node-ops,
+#   kind=ast,
+#   comment=anchor.point.read: node.read with Anchor usability defaults — ONE metadata header (dock.peek's row grammar: full name, ⚓/⭐/Ⓛ/✓ + 🗺️/📄 markers, the four peek source metrics, created/modified epoch seconds, the 8-hex handle, the F3-style ancestor path on one line) over the LIVE note, served through the ONE shared note-read machinery (normalize_note_view_params + render_guarded_note_view — numbered by default, guarded at the 400-line note default, size_only = the header plus the size line; no output_file/as_raw_node). Handles: AP-ID, UUID, 8-hex segment, unique prefix, via the ONE generic resolver whose echoed pinned map also supplies every metadata fact (walk_ancestor_chain + build_ancestor_path_document + node_timestamp — snapshot facts, like dock.peek; the note body is live). Dock markers degrade VISIBLY, never refuse (Dan, 2026-10-01): a live peer is probed without the grace wait and the ONE Direction-A config read supplies the Dock vocabulary; without it the ⚓/⭐/Ⓛ markers are omitted and a 'dock markers unavailable' line says so (✓ and 🗺️/📄 need no tab and still show).,
+# ]
+async def _anchor_point_read_impl(
+    node_handle: str,
+    *,
+    offset: int | None = None,
+    limit: int | None = None,
+    with_line_numbers: bool = True,
+    view: SnippetViewOptions | None = None,
+    target_tab: str | None = None,
+) -> str:
+    """Read one Anchor Point (any node) with its metadata header.
+
+    The Anchor-family read: the same guard, flag set and live decoder as
+    ``node.read`` (one shared implementation), a numbered-rows default, and
+    a metadata header answering *what is this and where is it* from the
+    pinned operation cache before the live note body.
+    """
+    from .mcp_api_registry import OperationValidationError
+    from .note_lines import format_note_lines, split_note_lines, validate_line_integer
+
+    if offset is None:
+        offset = 0
+    validate_line_integer(offset, "offset", 0)
+    if limit is not None:
+        validate_line_integer(limit, "limit", 1)
+    if not isinstance(with_line_numbers, bool):
+        raise OperationValidationError(
+            "invalid_parameter_type", "with_line_numbers must be a boolean"
+        )
+    windowed = offset > 0 or limit is not None
+
+    # Resolution AND metadata weld to the SAME pinned operation snapshot (the
+    # resolver echoes the map it actually used) — the _node_ancestors pattern.
+    resolved, nodes_by_id = await _resolve_generic_node_handle_with_cache(
+        node_handle, label="anchor.point.read (node_handle)"
+    )
+    if not nodes_by_id or resolved not in nodes_by_id:
+        raise RuntimeError(
+            f"anchor.point.read: node {resolved} is absent from the cached "
+            "/nodes-export snapshot; call system.cache.refresh and retry."
+        )
+
+    # Dock-marker vocabulary: probe for a live peer WITHOUT the grace wait (a
+    # tab-less read must not stall), then the ONE established Direction-A
+    # config read. Any failure degrades visibly — the read itself never
+    # refuses (Dan, 2026-10-01); ✓ and the mapped markers need no tab.
+    anchor_base_tags: list[str] | None = None
+    anchor_postfix_kwargs: dict[str, list[str]] | None = None
+    markers_note: str | None = None
+    ws_conn, ws_queue = get_ws_connection()
+    if not (ws_conn and ws_queue):
+        markers_note = "dock markers unavailable: no Workflowy tab connected"
+    else:
+        try:
+            base_tags, _global_tags, _default_parent, settings_reply = (
+                await _resolve_note_session_config(target_tab)
+            )
+            anchor_base_tags = list(base_tags)
+            anchor_postfix_kwargs = _anchor_postfix_kwargs_from_reply(settings_reply)
+        except Exception as exc:  # noqa: BLE001 -- degrade, never refuse the read
+            markers_note = (
+                "dock markers unavailable"
+                f" ({exc.__class__.__name__}): no Workflowy tab connected"
+            )
+
+    from .ancestor_path import build_ancestor_path_document, walk_ancestor_chain
+    from .dock_peek_metrics import format_dock_peek_metrics, node_timestamp
+
+    chain = walk_ancestor_chain(resolved, nodes_by_id)
+    document = build_ancestor_path_document(
+        chain,
+        nodes_by_id,
+        target_uuid=resolved,
+        uuids="none",
+        markers=True,
+        metrics=True,
+        anchor_base_tags=anchor_base_tags,
+        anchor_postfix_kwargs=anchor_postfix_kwargs,
+    )
+    row = document["path"][-1]
+    source_node = nodes_by_id[resolved]
+
+    suffix = ""
+    if row["is_dock"]:
+        suffix += " ⚓"
+        if row["is_favorite_dock"]:
+            suffix += " ⭐"
+    if row["is_local_dock"]:
+        suffix += " Ⓛ"
+    if row["completed"]:
+        suffix += " ✓"
+    if row["map_state"] == "folder":
+        suffix += " 🗺️"
+    elif row["map_state"] == "file":
+        suffix += " 📄"
+    created = node_timestamp(source_node, "created")
+    modified = node_timestamp(source_node, "modified")
+    header_lines = [
+        str(row["name"]) + suffix + format_dock_peek_metrics(row["metrics"]),
+        (
+            f"created {created if created is not None else '-'}"
+            f" · modified {modified if modified is not None else '-'}"
+            f" · {resolved[:8]}"
+        ),
+        (
+            "path: " + " › ".join(entry["name"] for entry in chain[:-1])
+            if len(chain) > 1
+            else "path: (document root)"
+        ),
+    ]
+    if markers_note:
+        header_lines.append(markers_note)
+    header = "\n".join(header_lines)
+
+    if _rate_limiter:
+        await _rate_limiter.acquire()
+    try:
+        node = await get_client().get_node(resolved)
+        if _rate_limiter:
+            _rate_limiter.on_success()
+    except Exception as e:
+        if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
+            _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
+        raise
+
+    # The SAME wire->semantic decoder and the SAME guard as node.read — one
+    # read implementation, only the header differs.
+    note = _note_wire_to_semantic(node.note or "")
+    body = (
+        render_guarded_note_view(note, view, windowed=windowed)
+        if view is not None
+        else None
+    )
+    if body is not None:
+        return header + "\n\n" + body
+    lines = split_note_lines(note)
+    selected = lines[offset:] if limit is None else lines[offset:offset + limit]
+    rows_text = (
+        format_note_lines(selected, start_line=offset + 1)
+        if with_line_numbers
+        else "\n".join(selected)
+    )
+    return header + "\n\n" + rows_text
+
+
 # Seconds to wait before the ONE re-touch when a touch does not land in a
 # strictly later server second than the previous one (timestamps are whole
 # seconds; the write governor spaces POSTs ~1 s apart, so ties are rare).
@@ -32361,9 +32497,13 @@ def build_anchor_registry() -> OperationRegistry:
             "#‹base›--fav (favorite, ⭐); dock.list defaults to favorites_only=true "
             "(full list when nothing is starred, or favorites_only=false); "
             "#‹base›--deprecated is in the family but is NOT a Dock. "
-            "Anchor Points are ordinary Workflowy nodes: use node.read for exact "
-            "notes or numbered line windows (offset/limit/with_line_numbers), "
-            "node.search for line-numbered grep, and node.edit for note edits. "
+            "Anchor Points are ordinary Workflowy nodes: anchor.point.read "
+            "reads one with a metadata header (AP-ID, title, tags, "
+            "⚓/⭐/Ⓛ/✓ markers, ▸N sizes, created/modified, path) and the "
+            "shared read guard — numbered line windows "
+            "(offset/limit/with_line_numbers) by default, head+tail clamped "
+            "like node.read; node.search for line-numbered grep, and "
+            "node.edit for note edits. "
             "Use point.extract to move one or several note-line ranges into new "
             "citable points, with all captures acknowledged before source deletion. "
             "A Dock doubles as an ad-hoc to-do list: dock.peek recent=N, "
@@ -32630,6 +32770,24 @@ def build_anchor_registry() -> OperationRegistry:
 
     async def _resolve(params: dict[str, Any]) -> Any:
         return await _anchor_point_resolve_impl(params["ap_id"])
+
+    async def _point_read(params: dict[str, Any]) -> Any:
+        from .mcp_api_registry import OperationValidationError
+
+        try:
+            # The shared note-read flag set (ONE guard with node.read and
+            # beacon.snippet); anchor.point.read defaults to numbered rows.
+            plan = normalize_note_view_params(params, default_numbered=True)
+            return await _anchor_point_read_impl(
+                params["node_handle"],
+                offset=plan.offset,
+                limit=plan.limit,
+                with_line_numbers=plan.with_line_numbers,
+                view=plan.view,
+                target_tab=params.get("target_tab"),
+            )
+        except OperationValidationError as exc:
+            return _error("point.read", _AnchorOperationError(exc.code, exc.message))
 
     async def _touch(params: dict[str, Any]) -> dict:
         try:
@@ -32957,6 +33115,62 @@ def build_anchor_registry() -> OperationRegistry:
             returns={"description":"Established AP-ID 0/1/N candidate result."},
             examples=({"call":{"verb":"point.resolve","params":{"ap_id":"[ap:K7M2QF]"}}},),
             related=("anchor.point.assign_id","anchor.point.remove_id"), handler=_resolve,
+        ),
+        OperationSpec(
+            family="anchor", verb="point.read",
+            cache_backed=True,
+            summary=(
+                "Read an Anchor Point (any node) with its metadata header: AP-ID, "
+                "title, tags, ⚓/⭐/Ⓛ/✓ markers, ▸N children, desc/self/tree sizes, "
+                "created/modified, the 8-hex handle and the ancestor path — then the "
+                "LIVE note under the same guard and flag set as node.read "
+                "(max_lines default 400; 0 = whole note; size_only = header plus the "
+                "size line). Numbered rows by default. Reads with NO Workflowy tab: "
+                "the ⚓/⭐/Ⓛ Dock markers degrade visibly instead of refusing."
+            ),
+            side_effects=("pure_read",), async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {
+                    "node_handle": handle,
+                    "offset": {"type": "integer", "minimum": 0, "default": 0, "description": "0-based count of semantic note lines to skip."},
+                    "limit": {"type": ["integer", "null"], "minimum": 1, "description": "Maximum note lines; omit/null for EOF."},
+                    "with_line_numbers": {"type": "boolean", "default": True, "description": "1-based, right-aligned N | text rows — TRUE by default (the Anchor usability default; node.read defaults false)."},
+                    "start_line": {"type": ["integer", "null"], "minimum": 1, "description": "1-based inclusive first note line of the window. offset and start_line cannot be combined. An explicit window is never guarded."},
+                    "end_line": {"type": ["integer", "null"], "minimum": 1, "description": "1-based inclusive last note line of the window; pass end_line or limit, not both."},
+                    "max_lines": {"type": "integer", "minimum": 0, "default": 400, "description": "The read guard, shared with beacon.snippet (64) and node.read (400): a whole-note read longer than this returns the header, a [note: lines ...] size header, head rows, ONE elision row naming the window that reads the rest, and tail rows. 0 reads the whole note."},
+                    "size_only": {"type": "boolean", "default": False, "description": "Return the metadata header plus the [note: lines 1-N of N | ...] size header alone; no body rows. Same flag as node.read's and beacon.snippet's."},
+                    "numbering": {"type": ["string", "null"], "enum": ["file", "relative", "none"], "description": "Shared alias of with_line_numbers: file = numbered rows (a note's relative numbering coincides with file); none = raw rows. Pass numbering or with_line_numbers, not both."},
+                    "coordinates": {"type": ["string", "null"], "enum": ["file", "relative"], "description": "No-op on a note read (the span is the whole document); accepted so one call shape fits beacon.snippet, node.read and anchor.point.read."},
+                    "target_tab": {"type": ["string", "null"], "description": "Optional tab alias for the Dock-marker vocabulary read. Omitted: any connected tab. No tab: the ⚓/⭐/Ⓛ markers are omitted with a 'dock markers unavailable' line — the read itself never refuses."},
+                },
+                "required": ["node_handle"],
+                "additionalProperties": False,
+            },
+            returns={"description": (
+                "One Markdown document: a metadata header composed from the pinned "
+                "operation cache (snapshot facts, like dock.peek) — line 1 the full "
+                "name with dock.peek's markers and four source metrics "
+                "(▸N children · desc:N · self: · tree:), line 2 created/modified "
+                "(the item's own int epoch seconds, '-' when absent) and the 8-hex "
+                "handle, line 3 the F3-style ancestor path — then the LIVE note "
+                "(one shared decoder and guard with node.read): numbered rows by "
+                "default, guarded head+tail with one elision row when the whole note "
+                "exceeds max_lines (default 400), size_only = header plus the size "
+                "line alone. Metadata is snapshot facts and can lag a just-made edit; "
+                "the note body never does. With no Workflowy tab connected the "
+                "⚓/⭐/Ⓛ Dock markers are omitted and a 'dock markers unavailable' "
+                "line says so (✓ and 🗺️/📄 need no tab and still show)."
+            )},
+            examples=(
+                {"call": {"verb": "point.read", "params": {"node_handle": "[ap:K7M2QF]"}}},
+                {"call": {"verb": "point.read", "params": {"node_handle": "[ap:K7M2QF]", "size_only": True}}},
+                {"call": {"verb": "point.read", "params": {"node_handle": "[ap:K7M2QF]", "offset": 119, "limit": 61}}},
+            ),
+            related=("node.read", "node.ancestors", "anchor.dock.peek", "anchor.point.resolve"),
+            handler=_point_read,
+            param_aliases={"node_id": "node_handle"},
+            domain_error_codes=("invalid_parameter_value",),
         ),
         OperationSpec(
             family="anchor", verb="point.touch",
@@ -35180,7 +35394,7 @@ def build_beacon_registry() -> OperationRegistry:
                     "GUARD: when the span is longer than max_lines (default 64; 0 turns the guard off) and no start_line, end_line or limit is given, the first 3/4 and last 1/4 of max_lines are shown with ONE \"...\" row naming the lines left out and the start_line/end_line that read them. "
                     "start_line/end_line (inclusive) or limit ALWAYS override the guard; they are read in the coordinates named by coordinates (default: relative when numbering=\"relative\", else file) and may reach outside the span, clamped to the file. "
                     "context adds lines before and after, never counted by the guard (default 0). size_only=true returns only the header (a size preview). "
-                    "node.read (and the coming anchor.point.read) share this exact guard and flag set for Workflowy notes via ONE implementation; the note default threshold is 400 (300 head + 100 tail). "
+                    "node.read and anchor.point.read share this exact guard and flag set for Workflowy notes via ONE implementation; the note default threshold is 400 (300 head + 100 tail). "
                     "source_handle accepts a mapped source symbol or mapped-node UUID (or its 8-hex segment; brackets tolerated; a colliding prefix is a loud candidate list, never a guess). "
                     "Markdown is reliably addressable by mapped-node UUID; Markdown heading-symbol resolution is not advertised. "
                     + SUP +

@@ -91,6 +91,10 @@ def test_anchor_registry_routes_all_verbs_and_wraps_mutations(monkeypatch):
         calls.append(("resolve", ap_id))
         return {"success": True, "match_count": 0, "candidates": []}
 
+    async def point_read(handle, **kwargs):
+        calls.append(("point_read", handle, kwargs))
+        return "[ap:ABC123] Doc header\n\nnote body"
+
     async def touch(handles, *, allow_docks=False, target_tab=None):
         calls.append(("touch", list(handles), allow_docks, target_tab))
         return {
@@ -109,6 +113,7 @@ def test_anchor_registry_routes_all_verbs_and_wraps_mutations(monkeypatch):
     monkeypatch.setattr(server, "_anchor_point_assign_id_impl", assign)
     monkeypatch.setattr(server, "_anchor_point_remove_id_impl", remove_id)
     monkeypatch.setattr(server, "_anchor_point_resolve_impl", resolve)
+    monkeypatch.setattr(server, "_anchor_point_read_impl", point_read)
     async def promote_points(**kwargs):
         calls.append(("promote_points", kwargs))
         return {
@@ -138,6 +143,9 @@ def test_anchor_registry_routes_all_verbs_and_wraps_mutations(monkeypatch):
     assert removed["changed"] is True
     assert removed["warnings"] == ["citations invalidated"]
     assert asyncio.run(dispatch_operation(registry, "point.resolve", {"ap_id": "ABC123"}))["match_count"] == 0
+    point_read_result = asyncio.run(dispatch_operation(registry, "point.read", {"node_handle": "[ap:A]"}))
+    assert point_read_result.startswith("[ap:ABC123] Doc header")
+    assert point_read_result.endswith("note body")
     touched = asyncio.run(dispatch_operation(registry, "point.touch", {"handles": ["[ap:A]", "B"], "allow_docks": True}))
     assert touched["operation"] == "anchor.point.touch" and touched["changed"] is True
     assert touched["partial_success"] is False and touched["detail"]["summary"]["touched"] == 2
@@ -149,12 +157,16 @@ def test_anchor_registry_routes_all_verbs_and_wraps_mutations(monkeypatch):
 
     assert [row[0] for row in calls] == [
         "list", "create", "update", "promote", "demote", "peek",
-        "render", "render", "capture", "assign", "remove_id", "resolve", "touch",
+        "render", "render", "capture", "assign", "remove_id", "resolve",
+        "point_read", "touch",
         "promote_points",
     ]
-    assert calls[12][1:] == (["[ap:A]", "B"], True, None)
-    assert calls[13][1]["items"] == [{"handle": "[ap:A]", "destination": "[ap:D]", "tags": ["t"]}]
-    assert calls[13][1]["include_completed"] is False and calls[13][1]["mode"] is None
+    assert calls[12][1] == "[ap:A]"
+    # point.read defaults to numbered rows via the shared flag set.
+    assert calls[12][2]["with_line_numbers"] is True
+    assert calls[13][1:] == (["[ap:A]", "B"], True, None)
+    assert calls[14][1]["items"] == [{"handle": "[ap:A]", "destination": "[ap:D]", "tags": ["t"]}]
+    assert calls[14][1]["include_completed"] is False and calls[14][1]["mode"] is None
     assert calls[1][3] == "P"
     # COORGU: legacy `since` reaches the impl as the canonical `recent`.
     assert calls[6][2]["recent"] == "last 2"
@@ -168,7 +180,7 @@ def test_anchor_registry_metadata_aliases_domain_codes_and_registration():
         "dock.list", "dock.create", "dock.update", "dock.promote",
         "dock.demote", "dock.peek", "dock.render", "point.capture",
         "point.extract", "point.assign_id", "point.remove_id", "point.resolve",
-        "point.touch", "point.promote",
+        "point.read", "point.touch", "point.promote",
     ]
     assert registry.resolve("dock.create").param_aliases == {"parent_uuid": "parent_handle"}
     assert registry.resolve("dock.update").param_aliases == {"node_id": "dock_handle"}
