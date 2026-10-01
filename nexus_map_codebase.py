@@ -7706,7 +7706,7 @@ def parse_vue_outline(file_path: str) -> List[Dict[str, Any]]:
 # @beacon[
 #   id=auto-beacon@map_codebase,
 #   role=ƒ map_codebase(root_path: str, include_exts: List[str], exclude_patterns: List[str]),
-#   slice_labels=carto-js-ts,f9-f12-handlers,nexus-path-resolution-logic,carto-fwd-source,
+#   slice_labels=carto-js-ts,nexus-path-resolution-logic,carto-fwd-source,
 #   kind=ast,
 # ]
 def map_codebase(
