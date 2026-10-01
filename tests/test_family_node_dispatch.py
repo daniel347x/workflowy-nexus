@@ -62,6 +62,10 @@ def test_each_node_verb_routes_with_exact_parameter_unpack(monkeypatch):
         calls.append(("ancestors", handle, kwargs))
         return "ANCESTOR DOCUMENT"
 
+    async def resolve(handle):
+        calls.append(("resolve", handle))
+        return {"success": True, "match_count": 1}
+
     monkeypatch.setattr(server, "_node_read_impl", read)
     monkeypatch.setattr(server, "_node_edit_impl", edit)
     monkeypatch.setattr(server, "_node_update_emoji_impl", update_emoji)
@@ -75,6 +79,7 @@ def test_each_node_verb_routes_with_exact_parameter_unpack(monkeypatch):
     monkeypatch.setattr(server, "_node_export_impl", export)
     monkeypatch.setattr(server, "_node_scry_impl", scry)
     monkeypatch.setattr(server, "_node_ancestors_impl", ancestors)
+    monkeypatch.setattr(server, "_node_resolve_impl", resolve)
     registry = server.build_node_registry()
 
     assert asyncio.run(
@@ -151,6 +156,9 @@ def test_each_node_verb_routes_with_exact_parameter_unpack(monkeypatch):
             {"node_id": "N", "uuids": "every-level", "detail": "full"},
         )
     ) == "ANCESTOR DOCUMENT"
+    assert asyncio.run(dispatch_operation(registry, "resolve", {"node_id": "N"}))[
+        "match_count"
+    ] == 1
 
     assert calls == [
         ("read", "N", False),
@@ -185,6 +193,7 @@ def test_each_node_verb_routes_with_exact_parameter_unpack(monkeypatch):
             "detail": "full",
             "target_tab": None,
         }),
+        ("resolve", "N"),
     ]
 
 
@@ -373,6 +382,7 @@ def test_node_registry_metadata_examples_and_fastmcp_registration():
         "export",
         "scry",
         "ancestors",
+        "resolve",
     ]
     assert registry.resolve("scry").side_effects == ("pure_read", "artifact_write")
     for spec in registry.operations():
