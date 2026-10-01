@@ -62,6 +62,8 @@ from .client.api_client_nexus import (
     _render_anchor_tree_raw_text,
     _short_handle_prefix,
     _split_leading_ap_handle,
+    resolve_uuid_like_node_handle,
+    unwrap_bracketed_uuid_handle,
 )
 from .carto_job_governance import (  # noqa: E402
     GovernanceCleanupError,
@@ -34263,14 +34265,12 @@ def _beacon_source_error_extra(exc: Exception) -> dict[str, Any]:
 #   role=_looks_like_uuid_source_handle,
 #   slice_labels=handle-resolution,
 #   kind=ast,
+#   comment=THE UUID-shaped-handle gate for the beacon source_handle (snippet/resolve + the shared snippet body): True when the handle — after ONE pass through the shared bracket unwrapper unwrap_bracketed_uuid_handle — is a hyphen-normalized pure-hex string of >= 8 chars (the shared prefix kernel's min_prefix_len floor, i.e. a full UUID or any of its prefixes down to the 8-hex first segment, bracketed forms included). Resolution itself is NOT done here: the gate only routes to the UUID leg, which resolves through the ONE shared kernel _resolve_uuid_with_prefix_fallback (via resolve_uuid_like_node_handle / beacon_get_code_snippet); a symbol that happens to be 8+ hex chars still resolves on the symbol fallback. [ap:G5C9BX]: widened from the old >= 32-char rule that made beacon.snippet refuse the 8-hex segment its own describe recommends.,
 # ]
 def _looks_like_uuid_source_handle(value: str) -> bool:
-    candidate = str(value or "").strip()
-    return bool(
-        len(candidate) >= 32
-        and ("-" in candidate or len(candidate) == 32)
-        and all(c in "0123456789abcdefABCDEF-" for c in candidate)
-    )
+    candidate = str(unwrap_bracketed_uuid_handle(str(value or "").strip()) or "").strip()
+    normalized = candidate.replace("-", "").lower()
+    return len(normalized) >= 8 and all(c in "0123456789abcdef" for c in normalized)
 
 
 # @beacon[
@@ -34278,7 +34278,7 @@ def _looks_like_uuid_source_handle(value: str) -> bool:
 #   role=async _beacon_snippet_impl(source_handle, file_path, symbol_kind, view),
 #   slice_labels=nexus--mcp-api,ra-read-text-snippet,handle-resolution,
 #   kind=ast,
-#   comment=Unified S08 live source reader behind beacon.snippet. UUID-shaped handles keep the forgiving UUID-first/symbol-fallback posture; source symbols use the existing client resolver with retry-without-file_path. Resolves live with context=0 (no engine padding — context is a render-layer knob), then returns the numbered, length-guarded snippet view from snippet_view.render_snippet_view.,
+#   comment=Unified S08 live source reader behind beacon.snippet. UUID-shaped handles (full UUID or 8-hex segment, via the shared gate _looks_like_uuid_source_handle) keep the forgiving UUID-first/symbol-fallback posture ([ap:G5C9BX]; a colliding prefix surfaces as a loud did-you-mean, never a guess); source symbols use the existing client resolver with retry-without-file_path. Resolves live with context=0 (no engine padding — context is a render-layer knob), then returns the numbered, length-guarded snippet view from snippet_view.render_snippet_view.,
 # ]
 async def _beacon_snippet_impl(
     source_handle: str,
@@ -34397,19 +34397,58 @@ async def _beacon_snippet_impl(
 #   role=async _beacon_resolve_impl(source_handle, file_path, symbol_kind),
 #   slice_labels=nexus--mcp-api,ra-read-text-snippet,handle-resolution,
 #   kind=ast,
-#   comment=S08 source-code symbol resolver behind beacon.resolve. Preserves the existing structured non-raising 0/1/N candidate contract and retry-without-file_path posture.,
+#   comment=S08 resolver behind beacon.resolve, now with a UUID leg in front of the symbol leg ([ap:G5C9BX]): a UUID-shaped handle (full UUID or 8-hex segment) resolves through the ONE shared Layer-1 primitive resolve_uuid_like_node_handle and returns the same structured non-raising 0/1/N candidate record the symbol leg returns (unique -> match_count 1; a colliding prefix -> match_count N with the kernel's {uuid,name} candidates, never a silent pick and never a symbol fallback; only fully-unresolved falls through to symbols). The suppress list is read only when the symbol leg actually runs, so a UUID-shaped resolve never needs a connected tab.,
 # ]
 async def _beacon_resolve_impl(
     source_handle: str,
     file_path: str | None = None,
     symbol_kind: str = "auto",
 ) -> dict[str, Any]:
-    """Resolve one source-code symbol to the existing 0/1/N candidate record."""
+    """Resolve one source-code symbol or UUID-shaped handle to the existing 0/1/N candidate record."""
 
     candidate = str(source_handle or "").strip()
     if not candidate:
         raise ValueError("beacon.resolve requires a non-blank source_handle")
     client = get_client()
+
+    # UUID leg ([ap:G5C9BX]): a UUID-shaped handle -- a full UUID or any of
+    # its prefixes down to the 8-hex first segment -- resolves through the
+    # ONE shared Layer-1 primitive (exact hit first, then the shared prefix
+    # kernel) BEFORE the symbol leg, in the same UUID-first posture
+    # _beacon_snippet_impl already has. A UNIQUE match returns the same
+    # structured record shape the symbol leg returns (match_count 1); a
+    # COLLIDING prefix is reported loudly as an N-match candidate record and
+    # is never guessed and never falls through to the symbol leg (the same
+    # stop-on-ambiguity invariant Layer 3 enforces); only a fully-unresolved
+    # UUID-shaped string falls through to symbols (a pure-hex string can
+    # still be a symbol name). The suppress list is deliberately read only
+    # when the symbol leg runs, so a UUID-shaped resolve never needs a
+    # connected Workflowy tab.
+    if _looks_like_uuid_source_handle(candidate):
+        handle = resolve_uuid_like_node_handle(candidate, client=client)
+        nodes_by_id = handle.get("nodes_by_id") or {}
+        resolved = str(handle.get("resolved_uuid") or "")
+        if handle.get("success") and resolved:
+            node = nodes_by_id.get(resolved) or {}
+            name = str(node.get("name") or node.get("nm") or "").strip()
+            return {
+                "success": True,
+                "match_count": 1,
+                "resolved_uuid": resolved,
+                "candidates": [{"uuid": resolved, "name": name}],
+                "truncated": 0,
+            }
+        candidates = handle.get("candidates") or []
+        if candidates:
+            return {
+                "success": True,
+                "match_count": len(candidates),
+                "candidates": candidates,
+                "truncated": int(handle.get("truncated") or 0),
+                "matched_prefix_len": handle.get("matched_prefix_len"),
+            }
+        # Unresolved on the UUID leg: fall through to the symbol leg.
+
     # Dan's ruling [ap:7ORCPL]: suppressed candidates never count.
     suppress_tags = await _beacon_symbol_suppress_tags()
 
@@ -34768,8 +34807,8 @@ def build_beacon_registry() -> OperationRegistry:
         "⚠️ DANGER — map.refresh launches a detached, bulk Workflowy-rewriting job whose write volume multiplies (one inserted symbol ≈ up to N sequential move calls). Over-use HAS CAUSED a full account-level write-lockout (403 WFB(3)). NEVER loop it, NEVER launch overlapping refreshes, and NEVER re-fire because the cache still looks stale — poll system.job.status instead (a stale cache is NOT a failed refresh). Prefer ONE whole-repository refresh over many per-file refreshes; non-overlapping repositories MAY run concurrently (all writes are globally paced account-wide), but you rarely need to.\n\n"
         "🙈 SUPPRESSION — symbol resolution (snippet, resolve, tags.ensure, tags.remove) ignores every subtree under a global-suppress tag (#wfy-suppress, the extension option f8_global_never_expand_tags): suppressed candidates are dropped before the 0/1/N decision, so a suppressed duplicate never makes a symbol ambiguous. To hide a repository or a file copy from resolution, put #wfy-suppress on an ancestor and refresh the cache once; to change beacons inside a suppressed subtree, unsuppress it first (or rename the tag, e.g. #wfy-suppress-old). The list is read from the connected Workflowy tab; symbol resolution fails loudly when no tab is connected. Other disambiguators: file_path (one file) and root_handles (batch writes). sync_node and map.refresh target node handles, not symbols, and are unaffected.",
         handle_grammar=(
-            "source_handle = mapped source symbol | mapped-node UUID (operation-specific); "
-            "node_handle = exact UUID | unique UUID prefix | [ap:CORE]"
+            "source_handle = mapped source symbol | mapped-node UUID | its 8-hex segment "
+            "(operation-specific); node_handle = exact UUID | unique UUID prefix | [ap:CORE]"
         ),
     )
 
@@ -34856,7 +34895,7 @@ def build_beacon_registry() -> OperationRegistry:
 
     source_handle = {
         "type": "string",
-        "description": "mapped source symbol | mapped-node UUID",
+        "description": "mapped source symbol | mapped-node UUID or its 8-hex segment",
     }
     symbol_kind = {"type": "string", "enum": ["auto", "beacon", "ast", "name"]}
     string_null = {"type": ["string", "null"]}
@@ -34934,7 +34973,7 @@ def build_beacon_registry() -> OperationRegistry:
                     "GUARD: when the span is longer than max_lines (default 64; 0 turns the guard off) and no start_line, end_line or limit is given, the first 3/4 and last 1/4 of max_lines are shown with ONE \"...\" row naming the lines left out and the start_line/end_line that read them. "
                     "start_line/end_line (inclusive) or limit ALWAYS override the guard; they are read in the coordinates named by coordinates (default: relative when numbering=\"relative\", else file) and may reach outside the span, clamped to the file. "
                     "context adds lines before and after, never counted by the guard (default 0). size_only=true returns only the header (a size preview). "
-                    "source_handle accepts a mapped source symbol or mapped-node UUID. "
+                    "source_handle accepts a mapped source symbol or mapped-node UUID (or its 8-hex segment; brackets tolerated; a colliding prefix is a loud candidate list, never a guess). "
                     "Markdown is reliably addressable by mapped-node UUID; Markdown heading-symbol resolution is not advertised. "
                     + SUP +
                     "An explicit UUID is read as given; only the symbol leg (including the symbol fallback of a UUID-shaped handle) is filtered, and it needs a connected Workflowy tab for the suppress list. "
@@ -34959,7 +34998,10 @@ def build_beacon_registry() -> OperationRegistry:
             family="beacon",
             verb="resolve",
             cache_backed=True,
-            summary="Resolve a source-code symbol to mapped Workflowy node candidates.",
+            summary=(
+                "Resolve a source-code symbol -- or a mapped-node UUID / its 8-hex "
+                "segment -- to mapped Workflowy node candidates."
+            ),
             side_effects=("pure_read",),
             async_mode="never",
             params_schema={
@@ -34975,9 +35017,13 @@ def build_beacon_registry() -> OperationRegistry:
             returns={
                 "description": (
                     "Existing structured non-raising 0/1/N candidate record. "
+                    "A UUID-shaped source_handle (full UUID or 8-hex segment) resolves on a UUID leg first "
+                    "through the shared prefix resolver: a unique match returns match_count 1 with the node's {uuid, name}; "
+                    "a colliding prefix returns match_count N with the candidate list -- never a guess, never a symbol fallback; "
+                    "only a fully-unresolved UUID-shaped handle falls through to symbol resolution. "
                     + SUP +
                     "To hide a repository from resolution, suppress an ancestor and refresh the cache once. "
-                    "Needs a connected Workflowy tab for the suppress list; fails loudly without one."
+                    "The symbol leg needs a connected Workflowy tab for the suppress list; a UUID-shaped handle does not."
                 )
             },
             examples=({"call": {"verb": "resolve", "params": {"source_handle": "build_beacon_registry"}}},),
@@ -36247,12 +36293,12 @@ async def _read_text_snippet_result_impl(
     client = get_client()
     candidate = (input_str or "").strip()
 
-    # UUID vs symbol detection only in auto mode.
-    is_likely_uuid = (
-        len(candidate) >= 32
-        and ("-" in candidate or len(candidate) == 32)
-        and all(c in "0123456789abcdefABCDEF-" for c in candidate)
-    )
+    # UUID vs symbol detection only in auto mode. THE one UUID-shaped-handle
+    # gate ([ap:G5C9BX]): full UUID or any of its prefixes down to the 8-hex
+    # first segment (bracketed forms included) -- the same gate
+    # _beacon_snippet_impl uses, replacing the former inline len>=32
+    # duplicate that made an 8-hex segment fall to the symbol leg.
+    is_likely_uuid = _looks_like_uuid_source_handle(candidate)
 
     async def _snippet_by_symbol(sym: str) -> dict[str, Any]:
         """Resolve ``sym`` through the SHARED symbol pipeline.
@@ -36320,6 +36366,12 @@ async def _read_text_snippet_result_impl(
             _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
             # A rate-limit is a transient transport failure, NOT a
             # UUID-resolution miss; never mask it with the symbol fallback.
+            raise
+        # An AMBIGUOUS handle (a colliding prefix; [ap:G5C9BX]) carries its
+        # candidate list on the exception: it is a LOUD did-you-mean, never a
+        # resolution miss -- the same stop-on-ambiguity invariant Layer 3
+        # enforces. Never mask it with the symbol fallback either.
+        if getattr(e, "candidates", None):
             raise
         # Any other exception means the UUID did not resolve to a snippet.
         uuid_error = e

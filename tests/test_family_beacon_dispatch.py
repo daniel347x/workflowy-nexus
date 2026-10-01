@@ -688,3 +688,219 @@ def _no_workflowy_tab_suppress_list(monkeypatch):
         return []
 
     monkeypatch.setattr("workflowy_mcp.server._beacon_symbol_suppress_tags", _empty)
+
+
+# ---------------------------------------------------------------------------
+# [ap:G5C9BX] beacon.snippet / beacon.resolve accept an 8-hex UUID segment
+# ---------------------------------------------------------------------------
+
+FULL_A = "1edcc8a4-aaaa-4444-8888-000000000001"
+FULL_B = "1edcc8a4-bbbb-4444-8888-000000000002"
+
+
+def test_uuid_shaped_gate_accepts_8hex_and_keeps_symbols_out():
+    assert server._looks_like_uuid_source_handle("1edcc8a4")
+    assert server._looks_like_uuid_source_handle(FULL_A)
+    assert server._looks_like_uuid_source_handle("1edcc8a4-aaaa")  # dashed partial
+    assert server._looks_like_uuid_source_handle("[1edcc8a4]")  # bracketed segment
+    assert server._looks_like_uuid_source_handle("[1EDCC8A4]")  # case-insensitive
+    assert not server._looks_like_uuid_source_handle("1edcc8a")  # 7 hex chars
+    assert not server._looks_like_uuid_source_handle("build_beacon_registry")
+    assert not server._looks_like_uuid_source_handle("[ap:CORE]")
+    assert not server._looks_like_uuid_source_handle("")
+    assert not server._looks_like_uuid_source_handle(None)
+
+
+def test_beacon_snippet_routes_8hex_prefix_to_uuid_leg(monkeypatch):
+    calls = []
+
+    async def shared_reader(input_str, context, *, explicit_uuid=False):
+        calls.append((input_str, context, explicit_uuid))
+        return {
+            "success": True,
+            "snippet": "UUID SOURCE",
+            "file_path": "X.py",
+            "file_lines": ["UUID SOURCE"],
+            "core_start_line": 1,
+            "core_end_line": 1,
+        }
+
+    monkeypatch.setattr(server, "_read_text_snippet_result_impl", shared_reader)
+    out = asyncio.run(server._beacon_snippet_impl("1edcc8a4"))
+    assert calls == [("1edcc8a4", 0, True)]
+    assert "1 | UUID SOURCE" in out
+
+
+def test_beacon_snippet_8hex_prefix_snippets_same_bytes_as_full_uuid(monkeypatch):
+    """The to-do's own test ask: the 8-hex prefix of a mapped node snippets the
+    same bytes as its full UUID, through the REAL gate + kernel adoption."""
+    from workflowy_mcp.client import api_client_nexus as nexus
+
+    fixture_nodes = [
+        {"id": FULL_A, "name": "alpha_fn", "note": ""},
+    ]
+
+    async def fake_export_nodes_impl(client, node_id=None, use_cache=True, force_refresh=False):
+        return {"nodes": fixture_nodes}
+
+    async def fake_extract(self, beacon_node_id, beacon_node, nodes_by_id, context=10):
+        return {
+            "success": True,
+            "snippet": f"SOURCE of {beacon_node['name']}",
+            "file_path": "X.py",
+            "file_lines": [f"SOURCE of {beacon_node['name']}"],
+            "core_start_line": 1,
+            "core_end_line": 1,
+        }
+
+    monkeypatch.setattr(nexus, "export_nodes_impl", fake_export_nodes_impl)
+    monkeypatch.setattr(
+        nexus.WorkFlowyClientNexus,
+        "get_code_snippet_for_resolved_node",
+        fake_extract,
+    )
+    monkeypatch.setattr(server, "get_client", lambda: object.__new__(nexus.WorkFlowyClientNexus))
+    monkeypatch.setattr(server, "_rate_limiter", None)
+
+    by_full = asyncio.run(server._beacon_snippet_impl(FULL_A))
+    by_segment = asyncio.run(server._beacon_snippet_impl("1edcc8a4"))
+    assert by_segment == by_full
+    assert "SOURCE of alpha_fn" in by_segment
+
+
+def test_beacon_get_code_snippet_colliding_prefix_is_loud(monkeypatch):
+    """A colliding prefix raises a loud did-you-mean carrying the candidate
+    list -- never a silent pick, never the generic not-found."""
+    from workflowy_mcp.client import api_client_nexus as nexus
+    from workflowy_mcp.models.errors import NetworkError
+
+    fixture_nodes = [
+        {"id": FULL_A, "name": "alpha_fn", "note": ""},
+        {"id": FULL_B, "name": "beta_fn", "note": ""},
+    ]
+
+    async def fake_export_nodes_impl(client, node_id=None, use_cache=True, force_refresh=False):
+        return {"nodes": fixture_nodes}
+
+    monkeypatch.setattr(nexus, "export_nodes_impl", fake_export_nodes_impl)
+    client = object.__new__(nexus.WorkFlowyClientNexus)
+    with pytest.raises(NetworkError) as excinfo:
+        asyncio.run(client.beacon_get_code_snippet("1edcc8a4", context=0))
+    message = str(excinfo.value)
+    assert "AMBIGUOUS" in message
+    assert FULL_A in message and FULL_B in message
+    assert "alpha_fn" in message and "beta_fn" in message
+    assert getattr(excinfo.value, "candidates", None) and len(excinfo.value.candidates) == 2
+
+
+def test_beacon_snippet_ambiguity_never_falls_back_to_symbol_leg(monkeypatch):
+    symbol_calls = []
+
+    class Client:
+        async def beacon_get_code_snippet(self, beacon_node_id, context=10):
+            error = RuntimeError(f"Node {beacon_node_id!r} is AMBIGUOUS ...")
+            error.candidates = [{"uuid": FULL_A, "name": "alpha_fn"}, {"uuid": FULL_B, "name": "beta_fn"}]
+            raise error
+
+        async def read_text_snippet_by_symbol(self, **kwargs):
+            symbol_calls.append(kwargs)
+            raise AssertionError("symbol leg must not run for an ambiguous handle")
+
+    monkeypatch.setattr(server, "get_client", lambda: Client())
+    monkeypatch.setattr(server, "_rate_limiter", None)
+    with pytest.raises(server._BeaconOperationError) as excinfo:
+        asyncio.run(server._beacon_snippet_impl("1edcc8a4"))
+    assert symbol_calls == []
+    extra = excinfo.value.extra if hasattr(excinfo.value, "extra") else {}
+    assert extra.get("candidates") and len(extra["candidates"]) == 2
+    assert "AMBIGUOUS" in str(extra.get("original_message", ""))
+
+
+def test_beacon_resolve_uuid_leg_unique_prefix_matches_full_uuid(monkeypatch):
+    class Client:
+        def __init__(self):
+            self.symbol_calls = 0
+
+        def _get_nodes_export_cache_nodes(self):
+            return [{"id": FULL_A, "name": "alpha_fn", "note": ""}]
+
+        async def read_uuid_from_symbol(self, **kwargs):
+            self.symbol_calls += 1
+            raise AssertionError("symbol leg must not run for a resolvable UUID handle")
+
+    client = Client()
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    monkeypatch.setattr(server, "_rate_limiter", None)
+    registry = server.build_beacon_registry()
+
+    by_full = asyncio.run(dispatch_operation(registry, "resolve", {"source_handle": FULL_A}))
+    assert by_full["success"] is True
+    assert by_full["match_count"] == 1
+    assert by_full["resolved_uuid"] == FULL_A
+    assert by_full["candidates"] == [{"uuid": FULL_A, "name": "alpha_fn"}]
+
+    by_segment = asyncio.run(dispatch_operation(registry, "resolve", {"source_handle": "1edcc8a4"}))
+    assert by_segment == by_full
+    assert client.symbol_calls == 0
+
+    # A UUID-shaped resolve never needs the suppress-list read (no tab).
+    async def _no_tab():
+        raise AssertionError("suppress list must not be read for a UUID-shaped handle")
+
+    monkeypatch.setattr(server, "_beacon_symbol_suppress_tags", _no_tab)
+    by_segment_again = asyncio.run(
+        dispatch_operation(registry, "resolve", {"source_handle": "1edcc8a4"})
+    )
+    assert by_segment_again["match_count"] == 1
+
+
+def test_beacon_resolve_colliding_prefix_is_loud_never_guessed(monkeypatch):
+    class Client:
+        def _get_nodes_export_cache_nodes(self):
+            return [
+                {"id": FULL_A, "name": "alpha_fn", "note": ""},
+                {"id": FULL_B, "name": "beta_fn", "note": ""},
+            ]
+
+    monkeypatch.setattr(server, "get_client", lambda: Client())
+    monkeypatch.setattr(server, "_rate_limiter", None)
+    registry = server.build_beacon_registry()
+    many = asyncio.run(dispatch_operation(registry, "resolve", {"source_handle": "1edcc8a4"}))
+    assert many["success"] is True
+    assert many["match_count"] == 2
+    assert {row["uuid"] for row in many["candidates"]} == {FULL_A, FULL_B}
+    assert "resolved_uuid" not in many  # never a silent pick
+
+
+def test_beacon_resolve_unresolved_uuid_falls_through_to_symbol_leg(monkeypatch):
+    class Client:
+        def _get_nodes_export_cache_nodes(self):
+            return [{"id": FULL_A, "name": "alpha_fn", "note": ""}]
+
+        async def read_uuid_from_symbol(self, *, file_path, symbol, symbol_kind, suppress_tags=None):
+            return {
+                "success": True,
+                "match_count": 1,
+                "candidates": [{"uuid": FULL_A, "name": "deadbeef_symbol"}],
+                "truncated": 0,
+            }
+
+    monkeypatch.setattr(server, "get_client", lambda: Client())
+    monkeypatch.setattr(server, "_rate_limiter", None)
+    registry = server.build_beacon_registry()
+    out = asyncio.run(dispatch_operation(registry, "resolve", {"source_handle": "deadbeef9"}))
+    assert out["success"] is True
+    assert out["match_count"] == 1
+    assert out["candidates"][0]["name"] == "deadbeef_symbol"
+
+
+def test_beacon_resolve_describe_names_the_8hex_segment():
+    registry = server.build_beacon_registry()
+    resolve_spec = registry.resolve("resolve")
+    snippet_spec = registry.resolve("snippet")
+    assert "8-hex" in snippet_spec.params_schema["properties"]["source_handle"]["description"]
+    assert "8-hex" in resolve_spec.summary
+    assert "8-hex" in resolve_spec.returns["description"]
+    grammar = registry.describe_index().get("handle_grammar") or ""
+    combined = grammar + registry.family_summary
+    assert "8-hex segment" in combined
