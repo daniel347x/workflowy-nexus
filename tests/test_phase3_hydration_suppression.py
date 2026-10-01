@@ -222,16 +222,20 @@ def test_suppression_tag_in_note_does_not_seal():
 
 
 # ===========================================================================
-# GLOBAL-NEVER DOCTRINE (Dan, 2026-07, post-IMPPTX audit): NAME-ONLY,
-# EVERYWHERE, via the ONE shared helper pair (normalize_global_never_stems +
-# name_has_global_never_tag). Before this lock, Phase 2's classify_node_tags
-# read global-never from NAME+NOTE (via extract_node_tags) while the HYDSUP
-# Phase-3 seal read NAME-only -- so the SAME node was suppressed or leaked
-# depending on whether Phase 1 happened to include it. The unified doctrine:
-# global-never is an ABSOLUTE STRUCTURAL control, so it must be a deliberate
-# NAME tag; a note-only occurrence is inert. The active-family
-# --expand/--suppress/--deprecated flags deliberately STAY NAME+NOTE (the
-# audited compatibility truth -- note-authored ops still classify).
+# GLOBAL-NEVER DOCTRINE (Dan, 2026-07, post-IMPPTX audit; tightened by the
+# 084 ruling): TRAILING-TAG-REGION-ONLY, EVERYWHERE, via the ONE shared
+# helper pair (normalize_global_never_stems + name_has_global_never_tag).
+# Before this lock, Phase 2's classify_node_tags read global-never from
+# NAME+NOTE (via extract_node_tags) while the HYDSUP Phase-3 seal read
+# NAME-only -- so the SAME node was suppressed or leaked depending on
+# whether Phase 1 happened to include it. The unified doctrine: global-never
+# is an ABSOLUTE STRUCTURAL control, so it must be a deliberate TRAILING
+# NAME tag; a note-only or mid-title occurrence is inert (under every
+# scope). The active-family --expand/--suppress/--deprecated flags stay
+# NAME+NOTE under the default 'name_and_note' scope (the parity reading --
+# note-authored ops still classify) and read the TRAILING tag region under
+# match_scope='name' (084; locked in the companion test below and in
+# test_tag_scope_trailing_only.py).
 # ===========================================================================
 
 from workflowy_mcp.f8_slice_policy import (  # noqa: E402
@@ -276,6 +280,42 @@ def test_classify_global_never_name_only_but_family_ops_stay_name_plus_note():
     )
     assert f2["has_global_never_expand"] is False
     assert f2["has_suppress"] is True
+
+
+def test_classify_family_ops_trailing_only_under_name_scope():
+    # 084 companion: under match_scope='name' the family-postfix
+    # classification reads ONLY the name's TRAILING tag region (the same
+    # reader membership uses). The SAME node as the default-scope test
+    # above: the note-authored --suppress no longer classifies; a trailing
+    # postfix still does; a mid-title postfix is prose under 'name' while
+    # still an operation under the parity default; a mid-title global tag
+    # is inert under EVERY scope.
+    f = classify_node_tags(
+        "Pocket #foo--x",
+        ["foo"],
+        note="ops #wfy-suppress and #foo--suppress",
+        global_never_expand_tags=["wfy-suppress"],
+        match_scope="name",
+    )
+    assert f["has_suppress"] is False
+    assert f["has_global_never_expand"] is False
+    # Trailing still classifies under 'name'.
+    assert classify_node_tags("Pocket #foo--suppress", ["foo"], match_scope="name")[
+        "has_suppress"
+    ] is True
+    # Mid-title: prose under 'name', still an operation under parity.
+    assert classify_node_tags(
+        "Discuss #foo--suppress in prose", ["foo"], match_scope="name"
+    )["has_suppress"] is False
+    assert classify_node_tags(
+        "Discuss #foo--suppress in prose", ["foo"], match_scope="name_and_note"
+    )["has_suppress"] is True
+    # Mid-title global-never: inert under EVERY scope (084 D1).
+    assert classify_node_tags(
+        "Mentions #wfy-suppress mid-title",
+        ["foo"],
+        global_never_expand_tags=["wfy-suppress"],
+    )["has_global_never_expand"] is False
 
 
 def test_node_has_suppress_ancestor_name_only():

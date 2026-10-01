@@ -36,11 +36,19 @@ if _SRC not in sys.path:
 from workflowy_mcp import server  # noqa: E402
 from workflowy_mcp.f8_slice_policy import (  # noqa: E402
     build_anchor_boundary_predicate,
+    build_stage1_base_tree,
+    classify_node_tags,
+    collect_subtree_ids,
     gather_tags_in_subtree,
     is_slice_member,
+    name_has_global_never_tag,
+    node_has_suppress_ancestor,
     node_is_curated_for_prefixes,
 )
 from workflowy_mcp.lens_engine import LensEvalContext  # noqa: E402
+from workflowy_mcp.merge_slice_groups_policy import compute_merge_tag_plan  # noqa: E402
+
+from test_phase3_hydration_suppression import _ids, _mk  # noqa: E402
 
 
 def _n(nid, name, parent_id, priority, *, note=""):
@@ -313,3 +321,234 @@ def test_mid_title_curated_tag_does_not_move_cursor_under_name_scope():
     assert _mark(match_scope="name") == 1000
     # parity keeps Workflowy-search behaviour: the mid-title mention counts.
     assert _mark(match_scope="name_and_note") == 3000
+
+
+# ---------------------------------------------------------------------------
+# 084 matrix ([ap:8SSPVB], ruling 084): suppression and every family postfix
+# (--suppress / --deprecated / --expand) count ONLY in the name's TRAILING
+# tag region under match_scope='name'; the global never-expand tag counts
+# ONLY in the trailing tag region under EVERY scope (Dan's D1). Positions
+# per axis: trailing / mid-title / note-prose / note-backticked; scopes:
+# name + name_and_note. The pre-fix behaviour read the whole name (global)
+# or name+note prose (family postfixes), so every "inert under parity"
+# assertion below is a regression row against the exact 084 repro.
+# ---------------------------------------------------------------------------
+def _classify(name, note="", prefixes=("foo",), scope="name", global_tags=()):
+    return classify_node_tags(
+        name,
+        list(prefixes),
+        note=note,
+        global_never_expand_tags=list(global_tags),
+        match_scope=scope,
+    )
+
+
+def test_084_global_suppress_mid_title_inert_under_every_scope():
+    # THE 084 repro: a mid-title global tag suppressed before (whole-name
+    # harvest); under the trailing-region doctrine it is prose.
+    for scope in ("name", "name_and_note"):
+        f = _classify(
+            "Talks about #wfy-suppress today", global_tags=("wfy-suppress",), scope=scope
+        )
+        assert f["has_global_never_expand"] is False, scope
+
+
+def test_084_global_suppress_in_note_inert_under_every_scope():
+    for scope in ("name", "name_and_note"):
+        f = _classify(
+            "Plain title",
+            note="see #wfy-suppress for why",
+            global_tags=("wfy-suppress",),
+            scope=scope,
+        )
+        assert f["has_global_never_expand"] is False, scope
+
+
+def test_084_global_suppress_trailing_controls_under_both_scopes():
+    # The control: a genuine trailing tag still suppresses; the off-switch
+    # stays clean ('#wfy-suppress-old' is a different, inert tag).
+    f = _classify(
+        "Pocket #foo #wfy-suppress",
+        prefixes=("foo",),
+        global_tags=("wfy-suppress",),
+        scope="name",
+    )
+    assert f["has_global_never_expand"] is True
+    f2 = _classify(
+        "Pocket #foo #wfy-suppress-old",
+        prefixes=("foo",),
+        global_tags=("wfy-suppress",),
+        scope="name_and_note",
+    )
+    assert f2["has_global_never_expand"] is False
+
+
+def test_084_family_suppress_positions_and_scopes():
+    # Trailing: an operation under both scopes.
+    assert _classify("A #foo--suppress", scope="name")["has_suppress"] is True
+    assert _classify("A #foo--suppress", scope="name_and_note")["has_suppress"] is True
+    # Mid-title: prose under 'name', an operation under parity.
+    assert _classify("B discusses #foo--suppress here", scope="name")["has_suppress"] is False
+    assert (
+        _classify("B discusses #foo--suppress here", scope="name_and_note")["has_suppress"]
+        is True
+    )
+    # Note prose: prose under 'name', an operation under parity.
+    assert _classify("C plain", note="ops #foo--suppress", scope="name")["has_suppress"] is False
+    assert (
+        _classify("C plain", note="ops #foo--suppress", scope="name_and_note")["has_suppress"]
+        is True
+    )
+    # Note backticks: inert under BOTH (the closing backtick rides the token,
+    # so the postfix word never peels cleanly -- pre-existing parity quirk).
+    assert _classify("D plain", note="ops `#foo--suppress`", scope="name")["has_suppress"] is False
+    assert (
+        _classify("D plain", note="ops `#foo--suppress`", scope="name_and_note")["has_suppress"]
+        is False
+    )
+
+
+def test_084_expand_and_deprecated_same_positions():
+    # --expand
+    assert _classify("A #foo--expand", scope="name")["has_auto"] is True
+    assert _classify("B about #foo--expand here", scope="name")["has_auto"] is False
+    assert (
+        _classify("B about #foo--expand here", scope="name_and_note")["has_auto"] is True
+    )
+    assert _classify("C plain", note="note #foo--expand", scope="name")["has_auto"] is False
+    assert (
+        _classify("C plain", note="note #foo--expand", scope="name_and_note")["has_auto"]
+        is True
+    )
+    # --deprecated
+    assert _classify("A #foo--deprecated", scope="name")["has_deprecated"] is True
+    assert _classify("B about #foo--deprecated here", scope="name")["has_deprecated"] is False
+    assert (
+        _classify("B about #foo--deprecated here", scope="name_and_note")["has_deprecated"]
+        is True
+    )
+    assert (
+        _classify("C plain", note="note #foo--deprecated", scope="name")["has_deprecated"]
+        is False
+    )
+    assert (
+        _classify("C plain", note="note #foo--deprecated", scope="name_and_note")[
+            "has_deprecated"
+        ]
+        is True
+    )
+    # Mid-name-only member: the base tag itself mid-title never made the node
+    # a member under 'name'; its postfix axes follow the same positions.
+    f = _classify("E mentions #foo--suppress mid-title", scope="name")
+    assert f["has_active"] is False
+    assert f["has_suppress"] is False
+
+
+def test_084_name_has_global_never_tag_reader_positions():
+    stems = {"wfy-suppress"}
+    assert name_has_global_never_tag("Pocket #wfy-suppress", stems) is True
+    assert name_has_global_never_tag("Talks about #wfy-suppress today", stems) is False
+    assert name_has_global_never_tag("Pocket #wfy-suppress-x", stems) is False  # exact, not prefix
+    assert name_has_global_never_tag("Pocket", stems) is False
+    assert name_has_global_never_tag("Pocket", set()) is False
+
+
+def test_084_node_has_suppress_ancestor_ignores_mid_title_global_tag():
+    # 084 D1: an ancestor carrying #wfy-suppress MID-TITLE no longer
+    # suppresses its subtree -- the reader is scope-free, so one control and
+    # one flip cover every scope.
+    cache = {
+        "root": _mk("root", "Root #wfy-suppress", None, 0),
+        "kid": _mk("kid", "Kid", "root", 1),
+    }
+    assert node_has_suppress_ancestor(cache, "kid", ["wfy-suppress"]) is True
+    cache["root"]["name"] = "Root mentions #wfy-suppress in prose"
+    assert node_has_suppress_ancestor(cache, "kid", ["wfy-suppress"]) is False
+
+
+def test_084_collect_subtree_ids_includes_mid_title_global_child():
+    # The render_symbols expand sweep's suppression guard now reads the
+    # trailing region: a mid-title global tag no longer seals a child (and
+    # its subtree) out of the sweep; a trailing one still does.
+    cache = {
+        "root": _mk("root", "Root", None, 0),
+        "a": _mk("a", "A #wfy-suppress", "root", 1),
+        "b": _mk("b", "B mentions #wfy-suppress today", "root", 2),
+        "bchild": _mk("bchild", "BC", "b", 3),
+    }
+    got = collect_subtree_ids(cache, ["root"], suppress_tags=["wfy-suppress"])
+    assert "a" not in got
+    assert "b" in got
+    assert "bchild" in got
+
+
+def test_084_funnel_mid_title_global_member_renders():
+    # Funnel row (build_stage1_base_tree): a MEMBER with a TRAILING #foo and
+    # a MID-TITLE #wfy-suppress. Pre-fix the global flag read anywhere-in-
+    # name and collapsed the member under BOTH scopes; under 084 D1 the
+    # mid-title tag is prose and the member renders. The trailing control
+    # still suppresses and zombie-prunes.
+    cache = {
+        "root": _mk("root", "Root #foo", None, 0),
+        "pocket": _mk("pocket", "Pocket mentions #wfy-suppress today #foo", "root", 1),
+        "live": _mk("live", "Live #foo", "root", 2),
+    }
+    for scope in ("name", "name_and_note"):
+        final_subtree, plan, _prune = build_stage1_base_tree(
+            cache, "root", ["foo"], global_never_expand_tags=["wfy-suppress"], match_scope=scope,
+        )
+        assert final_subtree is not None, scope
+        assert _ids(final_subtree) == {"root", "pocket", "live"}, scope
+        assert "pocket" not in plan["collapse_suppressed"], scope
+    # Control: the trailing tag still collapses + prunes the member.
+    cache2 = {
+        "root": _mk("root", "Root #foo", None, 0),
+        "pocket": _mk("pocket", "Pocket #foo #wfy-suppress", "root", 1),
+        "live": _mk("live", "Live #foo", "root", 2),
+    }
+    final2, plan2, _p2 = build_stage1_base_tree(
+        cache2, "root", ["foo"], global_never_expand_tags=["wfy-suppress"], match_scope="name",
+    )
+    assert "pocket" in plan2["collapse_suppressed"]
+    assert _ids(final2) == {"root", "live"}
+
+
+def test_084_merge_plan_reaches_leaf_under_mid_title_global_node():
+    # Merge planner row (A7 + A6): a merged leaf whose ANCESTOR carries
+    # #wfy-suppress MID-TITLE. Pre-fix the anywhere-in-name read sealed the
+    # ancestor, the leaf was unreachable, and the planner refused naming the
+    # spine blocker; under 084 D1 the mid-title tag is prose, the ancestor
+    # is visible, and the plan completes (root expands over the branch).
+    # The trailing control still seals and refuses.
+    cache = {
+        "root": _mk("root", "Root", None, 0),
+        "gn": _mk("gn", "GN mentions #wfy-suppress today", "root", 1),
+        "leaf": _mk("leaf", "Leaf #topic", "gn", 2),
+    }
+    plan = compute_merge_tag_plan(
+        cache,
+        {"leaf"},
+        "root",
+        target_tag="topic",
+        expand_postfix_word="expand",
+        global_never_expand_tags=["wfy-suppress"],
+    )
+    assert plan["ok"] is True, plan
+    assert plan["expand_nodes"] == ["root"]
+    # Control: the trailing tag still seals -> the leaf is unreachable ->
+    # the planner refuses, naming the blocker.
+    cache2 = {
+        "root": _mk("root", "Root", None, 0),
+        "gn": _mk("gn", "GN #wfy-suppress", "root", 1),
+        "leaf": _mk("leaf", "Leaf #topic", "gn", 2),
+    }
+    plan2 = compute_merge_tag_plan(
+        cache2,
+        {"leaf"},
+        "root",
+        target_tag="topic",
+        expand_postfix_word="expand",
+        global_never_expand_tags=["wfy-suppress"],
+    )
+    assert plan2["ok"] is False
+    assert "gn" in plan2.get("spine_blockers", [])

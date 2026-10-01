@@ -765,7 +765,7 @@ def _strip_hash(token: Any) -> str:
 #   id=f8policy@core-trailing-name-tags,
 #   slice_labels=nexus--tags,
 #   kind=ast,
-#   comment=THE name-only tag reader: return the '#'-stripped tags in a node NAME's TRAILING tag region, via the ONE canonical authority nexus_map_codebase.split_name_and_tags (reached BY IMPORT, never copied -- Pin 1). This is what match_scope='name' means on every semantic tag-search surface (is_slice_member / node_is_curated_for_prefixes / build_tag_predicate / node_is_live_self / build_anchor_boundary_predicate / gather): a tag is a tag only when it sits at the end of the name, exactly as the add/remove/rename_tag mutation core reads them. Contrast extract_name_tags (whitespace-token, ANYWHERE in the title) -- the pre-flip behaviour, kept only for the non-membership consumers (global-never exact match, parse_search_string_to_base_prefixes). Lazy function-local import mirrors _resolve_split_name_and_tags (api_client_core): nexus_map_codebase imports nothing from workflowy_mcp, so there is no cycle; the import is cached after first success.
+#   comment=THE name-only tag reader: return the '#'-stripped tags in a node NAME's TRAILING tag region, via the ONE canonical authority nexus_map_codebase.split_name_and_tags (reached BY IMPORT, never copied -- Pin 1). This is what match_scope='name' means on every semantic tag-search surface (is_slice_member / node_is_curated_for_prefixes / build_tag_predicate / node_is_live_self / build_anchor_boundary_predicate / gather / classify_node_tags / name_has_global_never_tag): a tag is a tag only when it sits at the end of the name, exactly as the add/remove/rename_tag mutation core reads them. Contrast extract_name_tags (whitespace-token, ANYWHERE in the title) -- the pre-flip behaviour, kept only for the free-form search-string parser (parse_search_string_to_base_prefixes); suppression and the postfix classification read THIS reader (084). Lazy function-local import mirrors _resolve_split_name_and_tags (api_client_core): nexus_map_codebase imports nothing from workflowy_mcp, so there is no cycle; the import is cached after first success.
 # ]
 _core_split_name_and_tags: "Callable[[str], tuple[str, list[str]]] | None" = None
 
@@ -806,12 +806,17 @@ def _core_trailing_name_tags(name: Any) -> list[str]:
 
 
 def extract_name_tags(name: Any) -> list[str]:
-    """Return the canonical ('#'-stripped) tags found in a node NAME.
+    """Return the canonical ('#'-stripped) tags found ANYWHERE in a NAME.
 
-    Mirrors the JS tokenization (``name.split(/\\s+/)`` then keep tokens that
-    start with '#'). We deliberately read only the NAME field — slice
-    membership lives in the trailing tag region of the name, exactly like the
-    add_tag/remove_tag tools and the F8 client matcher.
+    A whitespace-token harvest over the WHOLE title (mirrors the JS
+    tokenization ``name.split(/\\s+/)`` then keep tokens that start with
+    '#'): a mid-title ``#tag`` counts. This is the PRE-flip reader -- today
+    the only semantic consumer is the free-form search-string parser
+    (:func:`parse_search_string_to_base_prefixes`, which interprets a pasted
+    Workflowy search); membership, the curation cursor, suppression and the
+    postfix classification all read the TRAILING tag region instead (see
+    :func:`_core_trailing_name_tags`). Not a membership reader; do not add
+    new policy consumers.
     """
     if not isinstance(name, str) or not name:
         return []
@@ -1881,7 +1886,7 @@ def compile_slice_search_expression(
 #   id=f8policy@classify-node-tags,
 #   slice_labels=slices,
 #   kind=ast,
-#   comment=Classify ONE node's NAME tags against the active slice config -> flags has_active / has_auto / has_suppress / has_deprecated / has_global_never_expand. The atomic per-node primitive feeding membership (Phase 1) and the plan (Phase 2).,
+#   comment=Classify ONE node's NAME tags against the active slice config -> flags has_active / has_auto / has_suppress / has_deprecated / has_global_never_expand. The atomic per-node primitive feeding membership (Phase 1) and the plan (Phase 2). match_scope (keyword, default 'name_and_note') governs WHERE the family-postfix flags read: under 'name' (the 084 ruling) they read ONLY the name's TRAILING tag region via the core splitter -- a mid-title or note-authored --expand/--suppress/--deprecated is prose, not an operation; under 'name_and_note' they read name+note (Workflowy-search parity, the prior behavior). The global-never flag is TRAILING-REGION-ONLY under EVERY scope (Dan's 084 D1: an absolute structural control must be a deliberate trailing tag) via the ONE shared helper pair (normalize_global_never_stems + name_has_global_never_tag).,
 # ]
 def classify_node_tags(
     name: Any,
@@ -1892,6 +1897,7 @@ def classify_node_tags(
     suppress_postfix: str = DEFAULT_SUPPRESS_POSTFIX,
     deprecated_postfix: str = DEFAULT_DEPRECATED_POSTFIX,
     global_never_expand_tags: Iterable[str] = (),
+    match_scope: str = "name_and_note",
 ) -> dict[str, bool]:
     """Classify a single node's NAME-field tags against the active slice.
 
@@ -1902,25 +1908,40 @@ def classify_node_tags(
           "has_auto":                any active tag has the auto-expand postfix,
           "has_suppress":            any active tag has the suppress postfix,
           "has_deprecated":          any active tag has the deprecated postfix,
-          "has_global_never_expand": any NAME tag is in the global-never-expand
-                                      list (NAME-ONLY doctrine -- see below),
+          "has_global_never_expand": any TRAILING NAME tag is in the
+                                      global-never-expand list (see below),
         }
 
     "active tag has postfix X" means a tag matching prefix ``<active>--X``
-    (literal startsWith), so further-postfixed variants still count. The
-    active-family flags read NAME+NOTE (note-authored ops classify -- the
-    audited compatibility truth); the global-never flag is deliberately
-    NAME-ONLY via the ONE shared helper pair
+    (literal startsWith), so further-postfixed variants still count.
+
+    ``match_scope`` is the SELECTION-stage scope knob (keyword-only, the same
+    one :func:`is_slice_member` takes) and now governs WHERE the
+    active-family flags read (084 ruling):
+      * ``"name_and_note"`` (default -- prior behavior) reads tags from the
+        NAME *and* NOTE via ``extract_node_tags``: a note-authored
+        ``--expand``/``--suppress``/``--deprecated`` still classifies
+        (Workflowy-search parity for operation tags).
+      * ``"name"`` reads ONLY the name's TRAILING tag region, via the core
+        splitter (``_core_trailing_name_tags``). A ``#tag`` mentioned
+        mid-title as prose, or living only in the note body, is prose -- it
+        does NOT classify as an operation.
+    The global-never flag is TRAILING-REGION-ONLY under EVERY scope (Dan's
+    084 D1 ruling): an absolute structural control must be a deliberate,
+    visible TRAILING NAME tag -- a mid-title or note-only ``#wfy-suppress``
+    never suppresses -- via the ONE shared helper pair
     (normalize_global_never_stems + name_has_global_never_tag).
     """
     active_prefixes = list(active_prefixes)
-    # GLOBAL-NEVER DOCTRINE (NAME-ONLY, Dan 2026-07 post-IMPPTX audit): the
-    # global-never flag reads ONLY the NAME via the ONE shared helper pair
+    # GLOBAL-NEVER DOCTRINE (TRAILING REGION, Dan 2026-07 post-IMPPTX audit +
+    # 084 D1 tightening): the global-never flag reads ONLY the name's
+    # TRAILING tag region via the ONE shared helper pair
     # (normalize_global_never_stems + name_has_global_never_tag) -- it is an
-    # ABSOLUTE STRUCTURAL control, so a tag buried in a note body never
-    # suppresses. The active-family flags below deliberately KEEP reading
-    # NAME+NOTE via extract_node_tags (the audited compatibility truth:
-    # note-authored --expand/--suppress/--deprecated ops still classify).
+    # ABSOLUTE STRUCTURAL control, so a tag buried in a note body OR wedged
+    # mid-title never suppresses, whatever the scope. The active-family flags
+    # below follow match_scope: 'name_and_note' keeps the parity reading
+    # (extract_node_tags over NAME+NOTE); 'name' reads the trailing region
+    # only -- a note-authored --expand/--suppress/--deprecated is prose there.
     global_stems = normalize_global_never_stems(global_never_expand_tags)
     # MIDDLE-SEGMENT WILDCARD (Dan, July 2026): every flag is now derived from
     # the ONE shared matcher (slice_tag_variant_match), so a middle-segment
@@ -1944,7 +1965,17 @@ def classify_node_tags(
     has_deprecated = False
     has_global = name_has_global_never_tag(name, global_stems)
 
-    for tag in extract_node_tags(name, note):
+    # SCOPE (084): under 'name' the family-postfix flags read the name's
+    # TRAILING tag region only -- the SAME reader is_slice_member uses, so
+    # membership and classification can never disagree about where a tag
+    # lives. Any unrecognized scope falls safe to the broader name+note
+    # harvest (prior behavior).
+    if match_scope == "name":
+        harvest = _core_trailing_name_tags(name)
+    else:
+        harvest = extract_node_tags(name, note)
+
+    for tag in harvest:
         # Match this tag against each active prefix via the shared wildcard
         # matcher; the FIRST matching prefix determines its classification
         # (a tag can only sensibly belong to one base family). Its recognized
@@ -2596,16 +2627,17 @@ def compute_lca_from_cache(
 #   id=f8policy@global-never-name-match,
 #   slice_labels=slices,
 #   kind=ast,
-#   comment=GLOBAL-NEVER-EXPAND doctrine (Dan, 2026-07, post-IMPPTX audit): the ONE shared stem-normalizer + NAME matcher for the f8_global_never_expand_tags operand. DOCTRINE: global-never suppression is NAME-ONLY, EVERYWHERE -- it is an ABSOLUTE STRUCTURAL control ('never render this subtree'), so it must be a deliberate, visible NAME tag; a tag buried in a NOTE body never suppresses. (Exact match also gives the user the clean off-switch: rename #wfy-suppress -> #wfy-suppress-old to release while keeping the stem available to re-apply.) normalize_global_never_stems ('#'-optional, whitespace-trimmed, empties dropped) + name_has_global_never_tag (EXACT tag==stem, NOT family/prefix, via extract_name_tags) are consumed by EVERY reader of the operand so the config field means ONE thing across the whole system: Phase-2 classify_node_tags (has_global_never_expand is NAME-only here, while the active-family --expand/--suppress/--deprecated flags deliberately stay NAME+NOTE -- the audited compatibility truth), render_symbols absolute suppression (node_has_suppress_ancestor), the render_symbols per-item expand sweep (collect_subtree_ids), and the HYDSUP Phase-3 hydration seal (apply_expansion_plan_to_subtree). Pure; no I/O.,
+#   comment=GLOBAL-NEVER-EXPAND doctrine (Dan, 2026-07, post-IMPPTX audit; tightened 2026-10 by the 084 ruling): the ONE shared stem-normalizer + NAME matcher for the f8_global_never_expand_tags operand. DOCTRINE: global-never suppression reads ONLY the name's TRAILING tag region, under EVERY scope -- it is an ABSOLUTE STRUCTURAL control ('never render this subtree'), so it must be a deliberate, visible TRAILING NAME tag; a tag buried in a NOTE body, or wedged mid-title among prose, never suppresses. (Exact match also gives the user the clean off-switch: rename #wfy-suppress -> #wfy-suppress-old to release while keeping the stem available to re-apply.) normalize_global_never_stems ('#'-optional, whitespace-trimmed, empties dropped) + name_has_global_never_tag (EXACT tag==stem, NOT family/prefix, via _core_trailing_name_tags) are consumed by EVERY reader of the operand so the config field means ONE thing across the whole system: Phase-2 classify_node_tags (has_global_never_expand), render_symbols absolute suppression (node_has_suppress_ancestor), the render_symbols per-item expand sweep (collect_subtree_ids), the merge coverage walks (compute_merge_full_cover / compute_merge_tag_plan), and the HYDSUP Phase-3 hydration seal (apply_expansion_plan_to_subtree). Pure; no I/O.,
 # ]
 def normalize_global_never_stems(global_never_expand_tags: Iterable[str]) -> set[str]:
     """Normalize ``f8_global_never_expand_tags`` into exact-match stems.
 
     The ONE normalization for the global-never operand: ``'#'``-optional,
-    whitespace-trimmed, empties dropped. Global-never is NAME-ONLY by
-    doctrine (an absolute structural control must be a deliberate, visible
-    NAME tag), EXACT-match (``tag == stem``, NOT family/prefix) everywhere
-    in the system -- see the beacon above.
+    whitespace-trimmed, empties dropped. Global-never reads the name's
+    TRAILING tag region only, under every scope, by doctrine (an absolute
+    structural control must be a deliberate, visible TRAILING NAME tag),
+    EXACT-match (``tag == stem``, NOT family/prefix) everywhere in the
+    system -- see the beacon above.
     """
     stems = {
         str(s).strip().lstrip("#").strip() for s in (global_never_expand_tags or ())
@@ -2619,18 +2651,20 @@ def normalize_global_never_stems(global_never_expand_tags: Iterable[str]) -> set
 #   role=name_has_global_never_tag,
 #   slice_labels=slices,
 #   kind=ast,
+#   comment=THE ONE global-never NAME test: True iff the name's TRAILING tag region (via _core_trailing_name_tags, the core splitter) carries an EXACT-match global-never stem -- never a note body, never a mid-title prose mention, under EVERY match_scope (Dan's 084 D1). Change the reading HERE and every consumer (classify_node_tags, node_has_suppress_ancestor, collect_subtree_ids, the HYDSUP hydration seal, the merge coverage walks, _unpersistable_global_never_leaves) follows; never re-implement the test at a call site.,
 # ]
 def name_has_global_never_tag(name: Any, stems: "set[str] | frozenset[str]") -> bool:
-    """True iff ``name``'s trailing tags include an exact-match global-never stem.
+    """True iff ``name``'s TRAILING tags include an exact-match global-never stem.
 
-    NAME-only by doctrine: a global-never tag living only in a NOTE body
-    never suppresses. ``stems`` comes from
+    Trailing-region-only by doctrine (084 D1): a global-never tag living
+    only in a NOTE body, or wedged mid-title among prose, never suppresses
+    -- under EVERY scope. ``stems`` comes from
     :func:`normalize_global_never_stems` (pre-normalized once per call site,
     not per node). Pure; an empty stem set reads as False.
     """
     if not stems:
         return False
-    return any(t in stems for t in extract_name_tags(name))
+    return any(t in stems for t in _core_trailing_name_tags(name))
 
 
 def node_has_suppress_ancestor(
@@ -2643,7 +2677,9 @@ def node_has_suppress_ancestor(
     ``suppress_tags`` is the live ``f8_global_never_expand_tags`` list (the
     extension-options 'Global never-expand tags', e.g. ``['wfy-suppress']``),
     ``'#'``-optional. For each node on ``node_id``'s root->node chain we read
-    its NAME trailing tags via :func:`extract_name_tags` and test each for an
+    its name's TRAILING tag region via :func:`name_has_global_never_tag`
+    (the core splitter -- 084: a mid-title or note-only global tag never
+    suppresses) and test each for an
     EXACT match against a suppression stem.
 
     EXACT match (NOT prefix/family) is deliberate and load-bearing: the global
@@ -2675,7 +2711,7 @@ def node_has_suppress_ancestor(
 #   id=f8policy@collect-subtree-ids,
 #   slice_labels=slices,
 #   kind=ast,
-#   comment=render_symbols PER-ITEM EXPAND sweep (ap:EXPSWP; D1 member-set sweep, NOT the rejected Phase-3 plan hijack): collect the id of EVERY DESCENDANT of each id in root_ids into ONE set, so a caller-flagged node's whole cache subtree joins the Stage-1 member set exactly 'as though those descendants had been passed in the list'. The SEED ids themselves are NOT included -- the caller unions with its explicit resolved set, which already holds them. SUPPRESSION GUARD: before descending into a child, its NAME tags (extract_name_tags) are EXACT-matched against suppress_tags, mirroring node_has_suppress_ancestor's NAME-only exact-match semantics (NOT family/prefix) -- a matching child is neither included nor descended into, so render_symbols' ABSOLUTE suppression doctrine is preserved at sweep time (the seeds are guaranteed non-suppressed by the upstream resolution gate). Does NOT filter completed nodes -- Phase 1 owns completed exclusion at admit time (the sweep adds them harmlessly; collect() never materializes them). Boundary-free by design: a flagged node's subtree is swept fully, child anchors included (the selection is an explicit agent request; descend_policy stays rejected for render_symbols). Pure, no I/O; sibling of _ancestor_chain_ids / is_descendant_of_any_root / compute_lca_from_cache.,
+#   comment=render_symbols PER-ITEM EXPAND sweep (ap:EXPSWP; D1 member-set sweep, NOT the rejected Phase-3 plan hijack): collect the id of EVERY DESCENDANT of each id in root_ids into ONE set, so a caller-flagged node's whole cache subtree joins the Stage-1 member set exactly 'as though those descendants had been passed in the list'. The SEED ids themselves are NOT included -- the caller unions with its explicit resolved set, which already holds them. SUPPRESSION GUARD: before descending into a child, its name's TRAILING tag region (name_has_global_never_tag, the core splitter) is EXACT-matched against suppress_tags, mirroring node_has_suppress_ancestor's trailing-region exact-match semantics (NOT family/prefix; 084: a mid-title or note-only global tag never suppresses) -- a matching child is neither included nor descended into, so render_symbols' ABSOLUTE suppression doctrine is preserved at sweep time (the seeds are guaranteed non-suppressed by the upstream resolution gate). Does NOT filter completed nodes -- Phase 1 owns completed exclusion at admit time (the sweep adds them harmlessly; collect() never materializes them). Boundary-free by design: a flagged node's subtree is swept fully, child anchors included (the selection is an explicit agent request; descend_policy stays rejected for render_symbols). Pure, no I/O; sibling of _ancestor_chain_ids / is_descendant_of_any_root / compute_lca_from_cache.,
 # ]
 def collect_subtree_ids(
     cache_by_id: dict[str, dict[str, Any]],
@@ -2690,11 +2726,13 @@ def collect_subtree_ids(
     are NOT in the result -- the caller unions with its explicit resolved-id
     set, which already contains them.
 
-    SUPPRESSION GUARD: before descending into a child, the child's NAME tags
-    (via :func:`extract_name_tags`) are exact-matched against
+    SUPPRESSION GUARD: before descending into a child, the child's name
+    TRAILING tag region (via :func:`name_has_global_never_tag`, the core
+    splitter) is exact-matched against
     ``suppress_tags`` (the live ``f8_global_never_expand_tags`` list,
     ``'#'``-optional) -- mirroring :func:`node_has_suppress_ancestor`'s
-    NAME-only, EXACT-match semantics (NOT family/prefix), so
+    trailing-region, EXACT-match semantics (NOT family/prefix; 084: a
+    mid-title or note-only global tag never suppresses), so
     ``f8_global_never_expand_tags`` means the SAME thing here as everywhere
     else (no semantic seam). A matching child is NEITHER included NOR
     descended into, so suppressed content never enters the swept member set.
@@ -3308,7 +3346,7 @@ def diagnose_subtree_edges(
 #   id=f8policy@phase2-plan,
 #   slice_labels=slices,
 #   kind=ast,
-#   comment=PHASE 2 (the heart) — given a VALID Phase-1 subtree + active slice config, compute the expansion plan {collapse_suppressed, collapse_deprecated, expand}. Annotates each node, applies the "don't collapse a deprecated node through a live in-slice descendant" rescue rule, normalizes each set topmost-only, and resolves cross-set conflicts via the ASYMMETRIC merge: a contraction dominates a nested expansion, but an expansion does NOT dominate a nested contraction -- so a suppress/deprecated pocket can survive inside an --expand region. BOTH Phase 3 (server) and the JS client executeF8ExpansionPlan execute the plan EXPAND FIRST, THEN collapse_suppressed, THEN collapse_deprecated -- expanding first so a nested contraction is not overwritten by a later re-hydration. Also emits the Tier-2 pending_* live-GUI-sync metadata + the deprecated-body-suppression body_suppressed_ids set (surviving --deprecated nodes render header-only). match_scope (default name_and_note) threads the SELECTION-stage scope into the rescue's liveness membership question (compute_live's is_slice_member; post-Sol-audit Finding 2) AND the promotion pass's ACTIVE-self check (node_is_live_self title-harvests under 'name'; its deprecated/suppression axes stay operation-policy NAME+NOTE / NAME-only) -- the --expand/--suppress/--deprecated OPERATION classification stays NAME+NOTE and global-never stays NAME-only, independent of it.,
+#   comment=PHASE 2 (the heart) — given a VALID Phase-1 subtree + active slice config, compute the expansion plan {collapse_suppressed, collapse_deprecated, expand}. Annotates each node, applies the "don't collapse a deprecated node through a live in-slice descendant" rescue rule, normalizes each set topmost-only, and resolves cross-set conflicts via the ASYMMETRIC merge: a contraction dominates a nested expansion, but an expansion does NOT dominate a nested contraction -- so a suppress/deprecated pocket can survive inside an --expand region. BOTH Phase 3 (server) and the JS client executeF8ExpansionPlan execute the plan EXPAND FIRST, THEN collapse_suppressed, THEN collapse_deprecated -- expanding first so a nested contraction is not overwritten by a later re-hydration. Also emits the Tier-2 pending_* live-GUI-sync metadata + the deprecated-body-suppression body_suppressed_ids set (surviving --deprecated nodes render header-only). match_scope (default name_and_note) threads the SELECTION-stage scope into THREE questions: the rescue's liveness membership (compute_live's is_slice_member; post-Sol-audit Finding 2), the promotion pass's ACTIVE-self check (node_is_live_self title-harvests under 'name'), AND -- 084 ruling -- the --expand/--suppress/--deprecated OPERATION classification itself (annotate passes it into classify_node_tags: under 'name' a family postfix counts only in the name's TRAILING tag region; under 'name_and_note' it also counts in the note). The global-never tag is TRAILING-only under every scope (name_has_global_never_tag).,
 # ]
 def build_expansion_plan(
     root: dict[str, Any],
@@ -3363,6 +3401,7 @@ def build_expansion_plan(
             suppress_postfix=suppress_postfix,
             deprecated_postfix=deprecated_postfix,
             global_never_expand_tags=global_never_expand_tags,
+            match_scope=match_scope,
         )
         for ch in _children(node):
             annotate(ch, nid)
@@ -3414,9 +3453,10 @@ def build_expansion_plan(
         # POST-SOL-AUDIT FIX (Finding 2): the rescue's liveness is a
         # MEMBERSHIP question, so it must honor the SAME match_scope Phase 1
         # used -- a title-only slice must not have a deprecated branch rescued
-        # by a note-only tag. This is the ONLY match_scope consumer in Phase 2:
-        # the --expand/--suppress/--deprecated OPERATION classification stays
-        # NAME+NOTE (classify_node_tags), and global-never stays NAME-only.
+        # by a note-only tag. match_scope ALSO governs the annotation above
+        # (084): classify_node_tags reads the family postfixes from the
+        # trailing tag region under 'name'; global-never is trailing-only
+        # under every scope.
         self_live = is_slice_member(
             node.get("name"),
             active_prefixes,
@@ -3907,7 +3947,7 @@ def build_expansion_plan(
 #   id=f8policy@phase3-apply-plan,
 #   slice_labels=slices,
 #   kind=ast,
-#   comment=PHASE 3 (no-DOM path) -- apply a Phase-2 expansion plan to the Phase-1 membership subtree IN MEMORY, emulating the browser's executeF8ExpansionPlan against the live DOM. Mandated order EXPAND FIRST, THEN COLLAPSE: (1) expand, (2) collapse_suppressed, (3) collapse_deprecated -- expanding first so a contraction nested inside an expanded region survives (collapse-first would let the expansion re-hydrate and overwrite the nested collapse). COLLAPSE (both sets, identical effect once a UUID is in hand) = drop every descendant of the target node from the subtree (node stays as a childless leaf), mirroring WF.collapseItem. EXPAND = re-hydrate the target node's FULL descendant subtree from the /nodes-export cache (priority-ordered, INCLUDING non-members -- exactly as opening a bullet in the GUI reveals every child regardless of tags), mirroring the recursive WF.expandItem. LOAD-BEARING BOUNDARY SEAL: boundary_predicate + boundary_root_uuid (default None) make the EXPAND hydration honor the SAME stop-at-child-anchors boundary Phase 1 used -- without it, an --expand ancestor of a child anchor would silently re-inflate from the raw cache the very subtree Phase 1 pruned (Phase 1 stopping is not enough because hydration reads raw cache). A child-anchor node hydrates as a childless leaf; boundary_root_uuid exempts the projection root so expanding AT a boundary still reveals its immediate children. LOAD-BEARING GLOBAL-NEVER SEAL (HYDSUP): global_never_expand_tags (default (); EXACT-match, NAME-only stems, mirroring node_has_suppress_ancestor) makes the EXPAND hydration skip + NOT-descend into any child carrying a global-never (e.g. wfy-suppress) tag -- without it, a globally-suppressed node ABSENT from the Phase-1 minimal tree (so Phase 2 never classified it) was silently re-grafted from the raw cache under an --expand ancestor (the Phase-3 hydration leak, fixed for persisted slices AND Lightning render_tags postfix_policy='slice'). Tested on the CHILD only, so the expand TARGET itself is exempt -- same construction as the completed seal. The result REPLACES the subtree so a slice-group GLIMPSE renders exactly what an F8'd live GLIMPSE of the same slice renders. Returns a NEW subtree (input not mutated).,
+#   comment=PHASE 3 (no-DOM path) -- apply a Phase-2 expansion plan to the Phase-1 membership subtree IN MEMORY, emulating the browser's executeF8ExpansionPlan against the live DOM. Mandated order EXPAND FIRST, THEN COLLAPSE: (1) expand, (2) collapse_suppressed, (3) collapse_deprecated -- expanding first so a contraction nested inside an expanded region survives (collapse-first would let the expansion re-hydrate and overwrite the nested collapse). COLLAPSE (both sets, identical effect once a UUID is in hand) = drop every descendant of the target node from the subtree (node stays as a childless leaf), mirroring WF.collapseItem. EXPAND = re-hydrate the target node's FULL descendant subtree from the /nodes-export cache (priority-ordered, INCLUDING non-members -- exactly as opening a bullet in the GUI reveals every child regardless of tags), mirroring the recursive WF.expandItem. LOAD-BEARING BOUNDARY SEAL: boundary_predicate + boundary_root_uuid (default None) make the EXPAND hydration honor the SAME stop-at-child-anchors boundary Phase 1 used -- without it, an --expand ancestor of a child anchor would silently re-inflate from the raw cache the very subtree Phase 1 pruned (Phase 1 stopping is not enough because hydration reads raw cache). A child-anchor node hydrates as a childless leaf; boundary_root_uuid exempts the projection root so expanding AT a boundary still reveals its immediate children. LOAD-BEARING GLOBAL-NEVER SEAL (HYDSUP): global_never_expand_tags (default (); EXACT-match, TRAILING-tag-region stems via name_has_global_never_tag, mirroring node_has_suppress_ancestor -- 084: a mid-title or note-only global tag never suppresses, under every scope) makes the EXPAND hydration skip + NOT-descend into any child carrying a global-never (e.g. wfy-suppress) tag -- without it, a globally-suppressed node ABSENT from the Phase-1 minimal tree (so Phase 2 never classified it) was silently re-grafted from the raw cache under an --expand ancestor (the Phase-3 hydration leak, fixed for persisted slices AND Lightning render_tags postfix_policy='slice'). Tested on the CHILD only, so the expand TARGET itself is exempt -- same construction as the completed seal. The result REPLACES the subtree so a slice-group GLIMPSE renders exactly what an F8'd live GLIMPSE of the same slice renders. Returns a NEW subtree (input not mutated).,
 # ]
 def apply_expansion_plan_to_subtree(
     subtree: dict[str, Any],
@@ -3987,7 +4027,8 @@ def apply_expansion_plan_to_subtree(
     covers it -- yet an ``--expand`` ANCESTOR of it would, without this seal,
     re-hydrate it straight from the raw cache (EXPAND reveals every child
     regardless of tags). During hydration, any CHILD whose NAME carries an
-    EXACT-match global-never stem (``extract_name_tags``; the SAME NAME-only,
+    EXACT-match global-never stem (``name_has_global_never_tag``, the name's
+    TRAILING tag region; the SAME trailing-region,
     exact-match semantics as :func:`node_has_suppress_ancestor`, so the config
     field means one thing everywhere) is skipped entirely -- neither grafted
     nor descended into. Tested on the CHILD, so the expand TARGET itself is
@@ -4434,17 +4475,19 @@ def build_stage1_base_tree(
     Finding 2 + follow-up: a title-only slice must not have a deprecated
     branch rescued by a note-only tag, nor a collapse promotion blocked by
     one). ``"name"`` restricts membership to node TITLES; ``"name_and_note"``
-    keeps the Workflowy-search-parity name+note membership. It NEVER touches
+    keeps the Workflowy-search-parity name+note membership. It ALSO governs
     Phase 2's ``--expand``/``--suppress``/``--deprecated`` OPERATION
-    CLASSIFICATION (classify_node_tags/extract_node_tags stay NAME+NOTE -- the
-    audited compatibility truth), so the operation plan is computed exactly as
-    before whatever the scope.
+    CLASSIFICATION (084 ruling: annotate passes it into classify_node_tags --
+    under ``"name"`` a family postfix counts only in the name's TRAILING tag
+    region; under ``"name_and_note"`` it also counts in the note, the prior
+    parity behavior).
 
     ``global_never_expand_tags`` is likewise threaded into BOTH Phase 1-adjacent
     classification (Phase 2, over the minimal tree) AND Phase 3's EXPAND
     hydration walk (the HYDSUP seal): Phase 2 only sees the Phase-1 minimal
     tree, so a globally-suppressed node OUTSIDE it would otherwise be
-    re-grafted from the raw cache under an ``--expand`` ancestor. See
+    re-grafted from the raw cache under an ``--expand`` ancestor. The global
+    tag reads the name's TRAILING tag region under EVERY scope (084 D1). See
     apply_expansion_plan_to_subtree's global_never_expand_tags docstring.
     """
     subtree = build_slice_subtree_from_cache(
