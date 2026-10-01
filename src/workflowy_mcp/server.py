@@ -31704,9 +31704,9 @@ async def _anchor_point_touch_impl(
 
 # Orphaned Cartographer metadata on line 1 of a note (F12+4 residue whose
 # mapped ancestor is gone). The ancestor walk (_classify_node_map_state) is
-# the real test; this regex is belt-and-suspenders and becomes dead code once
-# the F12+4 cleanup lands.
-_PROMOTE_MAPPED_METADATA_RE = re.compile(r"^(AST_QUALNAME:|MD_PATH:|BEACON \()")
+# the real test; the first-line prefixes live in the ONE managed-metadata
+# registry (managed_metadata.py, [ap:BNNUZ4]) -- see
+# _promote_mapped_metadata_reason below, which delegates to it.
 _PROMOTE_MODES: tuple[str, ...] = ("move", "derivative")
 # Fixed prefixes on purpose: provenance stays grep-able (node.search /
 # lightning_rod.render_search for '↩ moved from' lists every promoted item;
@@ -32027,13 +32027,17 @@ def _promote_prepend_trail(trail_line: str, old_note: str) -> str:
 
 def _promote_mapped_metadata_reason(note_wire: Any) -> str | None:
     """Pure: the content check -- does the decoded note's first line carry
-    orphaned Cartographer metadata? Returns the offending prefix or None."""
+    orphaned Cartographer metadata? Returns the offending prefix or None.
+
+    Delegates to the ONE managed-metadata registry (managed_metadata.py,
+    [ap:BNNUZ4]); the returned prefix text and this refusal's detail text are
+    byte-identical to the retired inline regex.
+    """
+    from .managed_metadata import first_refuse_guard_hit
     from .note_lines import split_note_lines
 
     lines = split_note_lines(_note_wire_to_semantic(str(note_wire or "")))
-    first = lines[0] if lines else ""
-    match = _PROMOTE_MAPPED_METADATA_RE.match(first)
-    return match.group(1) if match else None
+    return first_refuse_guard_hit(lines[0] if lines else "")
 
 
 def _promote_is_within(nodes_by_id: Mapping[str, Any], node_id: str, ancestor_id: str) -> bool:
@@ -32096,7 +32100,7 @@ def _promote_layout_mode(node: Mapping[str, Any]) -> str | None:
 #   role=⚡ _anchor_point_promote_impl(items, handles, destination, tags, mode, children, include_completed, target_tab),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=anchor.point.promote: the curation pass made atomic -- batch move-with-provenance (mode: move, default) and promote-as-COPY (mode: derivative). Two grammars (items=[{handle, destination, tags?, mode?, children?}] | handles=[...] + destination + tags? + mode? + children?) normalized by the pure normalize_promote_items before any I/O. Per item: resolve handle + destination through the generic resolver against ONE pinned cache map; origin = nearest ancestor Anchor Dock (global or local; else the immediate parent) via nearest_anchor_dock_ancestor; STRUCTURAL mapped-node refusal on source AND destination (_classify_node_map_state != 'unmapped' -- stricter than capture's guard, Markdown included) plus the first-line ^(AST_QUALNAME:|MD_PATH:|BEACON \() content check. Batch grammar modelled on beacon.tags.ensure: per-item SKIP (unresolvable, not in cache, mapped) continues; batch REFUSE with zero writes (malformed, duplicate handles literal or same resolved UUID, destination inside the source's own subtree); STOP on any ambiguous post-send outcome (remaining rows not_run, nothing re-sent). MOVE = _node_move_impl(src, dest, 'bottom') + ONE _node_edit_core(note=trail+old, _tag_transform=add, _current_node=live) = 2 governed writes; the trail line '↩ moved from <origin> (<uuid8>) · <date>' is plain text, newest on top. DERIVATIVE = ONE subtree ETCH (_node_etch_sync_impl) built from the pinned cache with a fresh AP core reserved for the root and every AP-bearing descendant BEFORE the create (zero transient duplicate AP-IDs), decoded wire text, the '↩ derived from … · source [ap:X] <uuid8>' line baked into the root note and the tags into the root name; completed descendants skipped unless include_completed (then re-completed after the create via list_nodes + complete_node); children:false copies the root alone; the source is never written. Ledger in input order + summary; success only when every row landed; partial_success on mixed outcomes.,
+#   comment=anchor.point.promote: the curation pass made atomic -- batch move-with-provenance (mode: move, default) and promote-as-COPY (mode: derivative). Two grammars (items=[{handle, destination, tags?, mode?, children?}] | handles=[...] + destination + tags? + mode? + children?) normalized by the pure normalize_promote_items before any I/O. Per item: resolve handle + destination through the generic resolver against ONE pinned cache map; origin = nearest ancestor Anchor Dock (global or local; else the immediate parent) via nearest_anchor_dock_ancestor; STRUCTURAL mapped-node refusal on source AND destination (_classify_node_map_state != 'unmapped' -- stricter than capture's guard, Markdown included) plus the first-line Cartographer-metadata content check (delegated to the ONE managed-metadata registry, managed_metadata.py). Batch grammar modelled on beacon.tags.ensure: per-item SKIP (unresolvable, not in cache, mapped) continues; batch REFUSE with zero writes (malformed, duplicate handles literal or same resolved UUID, destination inside the source's own subtree); STOP on any ambiguous post-send outcome (remaining rows not_run, nothing re-sent). MOVE = _node_move_impl(src, dest, 'bottom') + ONE _node_edit_core(note=trail+old, _tag_transform=add, _current_node=live) = 2 governed writes; the trail line '↩ moved from <origin> (<uuid8>) · <date>' is plain text, newest on top. MANAGED METADATA ([ap:BNNUZ4]): a note carrying a recognised managed block (program_interface YAML, estate payloads, manifests, snapshot/ledger names, … -- detect_trail_skip_metadata over the registry) STILL moves/copies but writes NO trail line: the move path skips the trail write (tags-only edit when tags are wanted, zero second writes otherwise; trail_written stays false) and the derivative path bakes no '↩ derived from' line; the row's info field names the kind and row["trail_line"] keeps the would-be line for provenance. DERIVATIVE = ONE subtree ETCH (_node_etch_sync_impl) built from the pinned cache with a fresh AP core reserved for the root and every AP-bearing descendant BEFORE the create (zero transient duplicate AP-IDs), decoded wire text, the '↩ derived from … · source [ap:X] <uuid8>' line baked into the root note and the tags into the root name; completed descendants skipped unless include_completed (then re-completed after the create via list_nodes + complete_node); children:false copies the root alone; the source is never written. Ledger in input order + summary; success only when every row landed; partial_success on mixed outcomes.,
 # ]
 async def _anchor_point_promote_impl(
     *,
@@ -32119,6 +32123,7 @@ async def _anchor_point_promote_impl(
     import time as _time
 
     from .coherence.errors import CoherenceBarrierActiveError
+    from .managed_metadata import detect_trail_skip_metadata
     from .models.requests import NodeListRequest
 
     # ---- Input validation (batch REFUSE: zero writes) -----------------------
@@ -32158,6 +32163,7 @@ async def _anchor_point_promote_impl(
             "tags_applied": [],
             "status": "not_run",
             "reason": None,
+            "info": None,
         }
         for item in normalized
     ]
@@ -32365,29 +32371,44 @@ async def _anchor_point_promote_impl(
             )
             return
         old_note = _note_wire_to_semantic(getattr(live, "note", None) or "")
-        new_note = _promote_prepend_trail(row["trail_line"], old_note)
+        # Managed metadata ([ap:BNNUZ4]): a note carrying a recognised block
+        # (program_interface YAML, estate payloads, manifests, snapshot nodes,
+        # …) still moves, but the trail line is NOT written -- the system must
+        # never prepend prose to its own machine-readable blocks. The computed
+        # would-be line stays in the ledger row (row["trail_line"]); the row's
+        # info field names the kind. Detection rides the LIVE note (the text
+        # this write would have prepended to), decoded above.
+        managed_kind = detect_trail_skip_metadata(
+            old_note,
+            name=_semantic_name_for_tag_merge(str(getattr(live, "name", "") or "")),
+        )
+        new_note = None if managed_kind else _promote_prepend_trail(row["trail_line"], old_note)
         want = list(item["tags"])
-        try:
-            row["writes"] = int(row.get("writes") or 0) + 1
-            await _node_edit_core(
-                src, note=new_note,
-                _tag_transform=_add_tags_transform(want) if want else None,
-                _current_node=live,
-            )
-        except CoherenceBarrierActiveError as exc:
-            row["status"], row["reason"], row["detail"] = "failed", "coherence_barrier_active", str(exc)
-            stopped, stop_reason = True, "coherence_barrier_active"
-            mapped_refusal = _mcp_exception_mapper(ANCHOR_REGISTRY.resolve("point.promote"), exc)
-            return
-        except Exception as exc:  # noqa: BLE001 -- outcome UNKNOWN: never re-send
-            row["status"], row["reason"] = "failed", "write_outcome_unknown"
-            row["detail"] = (
-                f"moved; trail/tags write: {type(exc).__name__}: {exc}. The note update may or "
-                "may not have committed; the batch stopped and nothing was re-sent."
-            )
-            stopped, stop_reason = True, "write_outcome_unknown"
-            return
-        row["trail_written"] = True
+        if managed_kind is None or want:
+            try:
+                row["writes"] = int(row.get("writes") or 0) + 1
+                await _node_edit_core(
+                    src, note=new_note,
+                    _tag_transform=_add_tags_transform(want) if want else None,
+                    _current_node=live,
+                )
+            except CoherenceBarrierActiveError as exc:
+                row["status"], row["reason"], row["detail"] = "failed", "coherence_barrier_active", str(exc)
+                stopped, stop_reason = True, "coherence_barrier_active"
+                mapped_refusal = _mcp_exception_mapper(ANCHOR_REGISTRY.resolve("point.promote"), exc)
+                return
+            except Exception as exc:  # noqa: BLE001 -- outcome UNKNOWN: never re-send
+                row["status"], row["reason"] = "failed", "write_outcome_unknown"
+                row["detail"] = (
+                    f"moved; trail/tags write: {type(exc).__name__}: {exc}. The note update may or "
+                    "may not have committed; the batch stopped and nothing was re-sent."
+                )
+                stopped, stop_reason = True, "write_outcome_unknown"
+                return
+            if managed_kind is None:
+                row["trail_written"] = True
+        if managed_kind is not None:
+            row["info"] = f"trail line skipped: the note carries managed metadata ({managed_kind})"
         row["tags_applied"] = want
         row["status"], row["reason"] = "promoted", None
 
@@ -32516,7 +32537,19 @@ async def _anchor_point_promote_impl(
                     name = semantic
                 note = _note_wire_to_semantic(str(node.get("note") or node.get("no") or ""))
                 if entry["depth"] == 0:
-                    note = _promote_prepend_trail(row["trail_line"], note)
+                    # Managed metadata ([ap:BNNUZ4]): the COPY still lands, but
+                    # the '↩ derived from …' line is NOT baked into its note
+                    # when the source root's note (which the copy preserves)
+                    # carries a recognised managed block. The row's info field
+                    # names the kind; row["trail_line"] keeps the would-be line.
+                    managed_kind = detect_trail_skip_metadata(note, name=semantic)
+                    if managed_kind is not None:
+                        row["info"] = (
+                            "derived-from line skipped: the note carries managed "
+                            f"metadata ({managed_kind})"
+                        )
+                    else:
+                        note = _promote_prepend_trail(row["trail_line"], note)
                     if want:
                         name = _compose_protected_name(
                             current_semantic_name=name, tag_transform=_add_tags_transform(want)
@@ -32696,6 +32729,10 @@ def build_anchor_registry() -> OperationRegistry:
             "leaves the source untouched and lands a COPY with fresh AP-IDs ('↩ "
             "derived from …') -- the way to lift reusable knowledge out of sealed "
             "records. Bad items are skipped, good items always land."
+            " A note carrying managed metadata (program_interface YAML, "
+            "estate payloads, manifests, snapshot/ledger names -- the ONE "
+            "inventory in managed_metadata.py) still moves/copies but gains "
+            "NO trail line; the result row's info field says so."
         ),
         handle_grammar=(
             "dock_handle/node_handle/parent_handle = exact UUID | its 8-hex "
@@ -33426,7 +33463,11 @@ def build_anchor_registry() -> OperationRegistry:
                 "mode='move' (default) moves the node to the destination bottom and prepends the inert "
                 "'↩ moved from <origin> (<uuid8>) · <date>' trail line; mode='derivative' leaves the "
                 "source untouched and lands a COPY (subtree by default) with fresh AP-IDs and a "
-                "'↩ derived from …' line. AP-ID/title/emoji/existing tags untouched; refuses "
+                "'↩ derived from …' line. A note carrying MANAGED METADATA (the ONE inventory in "
+                "managed_metadata.py -- program_interface YAML, StageConfiguration/ConductorState "
+                "fences, dispatch blocks, estate payloads, seat manifests, snapshot/ledger names) "
+                "still moves/copies but writes NO trail line; the row's info field names the kind. "
+                "AP-ID/title/emoji/existing tags untouched; refuses "
                 "Cartographer-mapped source/Markdown nodes (disk is truth). Bad items are skipped, "
                 "good items always land; duplicates and cycles refuse the batch; an uncertain write "
                 "stops it. Complete ledger + summary."
@@ -33467,7 +33508,7 @@ def build_anchor_registry() -> OperationRegistry:
                 "Mutation ack {success, operation, changed, partial_success, warnings, detail}. "
                 "detail.results = one row per input item IN INPUT ORDER: {handle, uuid, ap_id, mode, "
                 "from: {uuid, title, is_dock, is_local} (origin = nearest ancestor Anchor Dock, else the "
-                "immediate parent), to: {uuid, title}, trail_line, tags_applied, status: "
+                "immediate parent), to: {uuid, title}, trail_line, tags_applied, info?, status: "
                 "promoted|skipped|failed|not_run, reason, detail?, moved?/trail_written? (move), "
                 "copy?: {uuid, ap_id, expected_nodes, nodes_created, children_copied, completed_skipped, "
                 "completion?} (derivative)}. detail.summary = {requested, promoted, moved, copied, skipped, "
@@ -33484,7 +33525,13 @@ def build_anchor_registry() -> OperationRegistry:
                 "not_run, nothing re-sent): write_outcome_unknown, coherence_barrier_active. Cost: move = 2 "
                 "governed writes (~2-3 s) per item; derivative = one governed create per copied node. Trail "
                 "lines are plain text (never HTML comments), newest on top; a node moved three times shows "
-                "three lines. Source content for a derivative comes from the pinned cache; ETCH cannot "
+                "three lines. MANAGED METADATA: a note carrying a recognised managed block (the inventory "
+                "in managed_metadata.py -- program_interface YAML, StageConfiguration/ConductorState fences, "
+                "dispatch blocks, estate payloads, seat manifests, 📸 snapshot names, #prog-ledger names) is "
+                "moved/copied with NO trail line: info says 'trail line skipped: the note carries managed "
+                "metadata (‹kind›)' (move) or 'derived-from line skipped: …' (derivative), trail_line keeps "
+                "the computed would-be line for provenance, and trail_written stays false. Mapped material "
+                "is still refused outright. Source content for a derivative comes from the pinned cache; ETCH cannot "
                 "create completed nodes (see include_completed). A copied execution record is a "
                 "derivative/reference, never a new live dispatch, acceptance or seal."
             )},
