@@ -22888,7 +22888,12 @@ def _resolve_simple_form_from_snapshot(form, nodes, groups, vocabulary, *, insid
     if "root_uuid" in spec:
         spec["root_uuid"] = uuid
     elif "lightning" in spec:
-        spec["lightning"] = {**spec["lightning"], "root_uuids": [uuid]}
+        resolved_lightning = {**spec["lightning"], "root_uuids": [uuid]}
+        if form.form == "node":
+            # {node: H}: the handle is BOTH the symbol and the scope root —
+            # replace both so the render is the resolved node alone.
+            resolved_lightning["symbols"] = [uuid]
+        spec["lightning"] = resolved_lightning
     lens = {**form.lens, "root_handle": uuid} if form.lens is not None else None
     return replace(form, spec=spec, lens=lens, root=uuid), "ready"
 
@@ -23141,15 +23146,12 @@ async def _glimpse_estate_impl(
         if _out_err:
             return {"success": False, "error": _out_err}
 
-    # One operation-owned map, also used for entry resolution and UUID grace.
+    # One operation-owned map (CF-11: the SAME pinned source the run and
+    # lens simple-form paths use — _anchor_cache_by_id — never a second
+    # cache reader), also used for entry resolution and UUID grace.
     cache_by_id: dict[str, dict[str, Any]] = {}
     try:
-        _client = get_client()
-        _all_nodes = _client._get_nodes_export_cache_nodes() or []
-        cache_by_id = {
-            str(n["id"]): n for n in _all_nodes
-            if isinstance(n, dict) and n.get("id")
-        }
+        cache_by_id = _anchor_cache_by_id()
     except Exception:
         cache_by_id = {}
     groups = None
@@ -35670,7 +35672,7 @@ def build_glimpse_registry() -> OperationRegistry:
                     "INPUT: handle takes a Dock/estate AP-ID or UUID/prefix, a plain name Recruiting, a quoted JSON name \"Recruiting\", {group:'Recruiting'}, {dock:'[ap:DOCK01]'}, {dock:'[ap:DOCK01]',descend:true}, {tags:['x','y'],root:'[ap:ROOT01]'}, {symbols:['fn_a'],root:'[ap:MAP001]'}, or formal JSON (arrays must be JSON strings on handle). The same entries work in a note, singly or in an array, fenced or bare. Aliases are optional: new Dock/tag/symbol entries default to their handle or comma-joined list; existing Saved-Tabs alias/title/url remain untouched. "
                     "RESOLUTION: bare handles resolve against BOTH nodes and slice groups; ambiguity within either or across both refuses with candidates, never a guess. A resolved node is checked for Dock tags first: a Dock renders without reading its description; otherwise its LIVE note must parse as an estate. Inside a note, a bare node handle may only name a Dock: estates do not nest. An explicit {dock} must actually name a Dock, never a plain-subtree fallback. "
                     "HOW VS WHAT: view flags are saved per entry; a flag on the call overrides EVERY entry because the call never looks inside the estate to choose which view to override. Descend is saved in the view and never overridden by the call. Dock descend is a JSON boolean inline, default false/stop_at_child_anchors; true means all. It is the one-entry equivalent of a traversal choice; no call-level descend parameter exists. Descend on any other simple form is a teaching error. "
-                    "FORMAL JSON: [{alias?,title?,url?,spec:{...}}, ...], a single {spec:{...}} wrapper or one bare render_spec blob. The spec fields are kind, root_uuid, group_id, group_name, lightning, focus, match_scope, descend_policy, sort_by, sort_direction, since, headings_only, ancestor_notes, as_markdown, content_format, tree_mode. Rich lenses use {spec:{lightning:{mode:'render_lens',lens:LensSpec}}}; see slice_group.render describe for the separate recursive LensSpec grammar. Both parsers accept stop_at_child_anchors (canonical wire spelling) and stop_at_child_docks (historical lens spelling); formal raw scopes still default to all. No new wire kind. "
+                    "FORMAL JSON: [{alias?,title?,url?,spec:{...}}, ...], a single {spec:{...}} wrapper or one bare render_spec blob. The spec fields are kind, root_uuid, group_id, group_name, lightning, focus, match_scope, descend_policy, sort_by, sort_direction, since, headings_only, ancestor_notes, as_markdown, content_format, tree_mode. Rich lenses use {spec:{lightning:{mode:'render_lens',lens:LensSpec}}}; a bare {lens:LensSpec} (optionally with alias/title) is sugar for exactly that; see slice_group.render describe for the separate recursive LensSpec grammar. Both parsers accept stop_at_child_anchors (canonical wire spelling) and stop_at_child_docks (historical lens spelling); formal raw scopes still default to all. No new wire kind. "
                     "OUTPUT mode (the only implemented mode) reads an estate Anchor Point's note LIVE through the one node-read core (direct views skip the note read), extracts the payload from fenced ```json or bare JSON, and renders EVERY entry through the EXISTING server render funnel. An entry may also be a NAMED SLICE GROUP, normalized to a slice spec at its stored root with saved sort/policy, via the same resolution glimpse(group_handle=…) uses. No new render kind, composer path or wire change. "
                     "Saved focus is HONORED: {mode:'row'} renders that row's option-Y view and {mode:'rows'} the minimal covering-subtree selection, exactly as the modal readback does; a saved focus that cannot be resolved fails that entry LOUDLY (focus_intent_lost / slice_row_stale), never a silent whole-scope fallback. A raw_root entry at an Anchor Dock passes through with NO teaching error (every entry is treated as allow_anchor_dock=true). "
                     "Per-call view overrides (as_markdown / headings_only / sort_by / sort_direction / recent) are TRI-STATE — unset inherits each entry's own saved view — and apply to every entry via the one normalized override path (with_view_overrides + the loud focus guards; sort_direction counts only alongside sort_by). "
@@ -35688,6 +35690,10 @@ def build_glimpse_registry() -> OperationRegistry:
                 {"call": {"verb": "estate", "params": {"handle": {"dock": "[ap:DOCK01]", "descend": True}}}},
                 {"call": {"verb": "estate", "params": {"handle": {"tags": ["x"], "root": "[ap:ROOT01]"}}}},
                 {"call": {"verb": "estate", "params": {"handle": {"symbols": ["parse_estate_note"], "root": "7834ca3d"}}}},
+                {
+                    "call": {"verb": "estate", "params": {"handle": {"alias": "Merged", "lens": {"kind": "group", "group_handle": "Recruiting"}}}},
+                    "note": "Lens sugar: {'lens': L} lowers to {spec: {lightning: {mode: 'render_lens', lens: L}}}.",
+                },
                 {
                     "call": {"verb": "estate", "params": {"handle": "[ap:K7M2QF]"}},
                     "note": "Render every entry of the estate into this tool's result.",

@@ -318,3 +318,141 @@ def test_public_render_parameter_alias_reaches_normalizer(env, monkeypatch):
     assert asyncio.run(dispatch_operation(srv.build_glimpse_registry(), "run", {"root_handle": DOCK, "descend_policy": "stop_at_child_docks"})) == "rendered"
     assert asyncio.run(dispatch_operation(srv.build_lightning_rod_registry(), "gather", {"root_handle": DOCK, "descend_policy": "stop_at_child_docks"})) == "rendered"
     assert [kw["descend_policy"] for kw in calls] == ["stop_at_child_anchors"] * 2
+
+
+# ── G2-3c · QBCTWU U3-1 + GPLENH + G1TOPY CF-11/13/14 ─────────────────────
+
+def test_node_estate_resolves_symbols_and_scope(env, monkeypatch):
+    # {node: H}: the resolved handle replaces BOTH the symbol and the scope
+    # root (QBCTWU D3), then rides the existing render_symbols mechanism.
+    calls = []
+    async def symbols(**kw):
+        calls.append(kw)
+        return {"success": True, "preview_markdown": "NODE"}
+    monkeypatch.setattr(srv, "_lightning_rod_render_symbols", symbols)
+    result = estate({"node": "[ap:DOCK01]"})
+    assert "NODE" in result and len(calls) == 1
+    assert calls[0]["symbols"] == [DOCK] and calls[0]["root_uuids"] == [DOCK]
+
+
+def test_node_estate_renders_node_alone(env):
+    result = estate({"node": "c5e51af5"})
+    assert isinstance(result, str) and "Estate Test Dock" in result
+    # One node alone: no descendants ride along.
+    assert "Outer A" not in result and "inner body" not in result
+
+
+def test_subtree_estate_renders_all_descendants(env):
+    result = estate({"subtree": "[ap:DOCK01]"})
+    assert isinstance(result, str) and "Outer A" in result and "inner D body" in result
+
+
+def test_long_form_estate_dock_alias(env):
+    result = estate({"ref": "[ap:DOCK01]", "kind": "dock", "descend": True})
+    assert isinstance(result, str) and "Outer A" in result and "inner D body" in result
+
+
+def test_lens_sugar_estate(env):
+    result = estate({"alias": "L", "lens": {"kind": "subtree", "root_handle": "[ap:DOCK01]", "descend": "all"}})
+    assert isinstance(result, str) and "L" in result and "Outer A" in result and "inner D body" in result
+
+
+def test_lens_sugar_in_note_array(env):
+    env["note"] = json.dumps([{"lens": {"kind": "subtree", "root_handle": "[ap:DOCK01]", "descend": "all"}}])
+    result = estate()
+    assert isinstance(result, str) and "Outer A" in result
+
+
+@pytest.mark.parametrize("verb", ["render", "sift", "merge.render"])
+def test_subtree_is_a_lens_atom(env, verb):
+    params = {"lens": {"subtree": "c5e51af5"}}
+    if verb == "sift":
+        params.update(query="Outer", headings_only=False)
+    out = asyncio.run(dispatch_operation(srv.build_slice_group_registry(), verb, params))
+    assert isinstance(out, str), out
+    assert "Outer A" in out
+    if verb != "sift":
+        # sift's query filters the subtree to matching nodes; the render and
+        # merge.render legs carry every descendant (descend: all).
+        assert "inner D body" in out
+
+
+def test_node_refused_on_lens_surfaces(env):
+    out = asyncio.run(dispatch_operation(srv.build_slice_group_registry(), "render", {"lens": {"node": "c5e51af5"}}))
+    assert out["error"]["code"] == "simple_form_wrong_surface"
+
+
+def test_file_uri_refused_with_teaching_error(env):
+    result = estate({"ref": "/tmp/x.md", "kind": "file"})
+    assert result["success"] is False and result["code"] == "simple_form_not_a_parcel"
+    assert "file tools" in result["error"]
+    result = estate({"ref": "https://example.com/x", "kind": "uri"})
+    assert result["success"] is False and result["code"] == "simple_form_not_a_parcel"
+
+
+def test_path_handle_refused_with_teaching_error(env):
+    result = estate("/mnt/e/repo/file.py")
+    assert result["success"] is False and result["code"] == "simple_form_not_a_parcel"
+    assert "file path or URI" in result["error"]
+
+
+def test_settings_inside_parcel_refused(env):
+    result = estate({"dock": DOCK, "view": "headings_only"})
+    assert result["success"] is False and result["code"] == "simple_form_settings_in_parcel"
+    assert "BESIDE" in result["error"]
+
+
+def test_cf11_one_cache_source(env, monkeypatch):
+    # CF-11: entry resolution reads the ONE pinned source the run/lens paths
+    # use (_anchor_cache_by_id) — a stale/empty get_client cache list must
+    # not matter. Fails against the pre-fix code (the estate read
+    # get_client's list, so resolution failed "absent from the cache").
+    client = WorkFlowyClientNexus.__new__(WorkFlowyClientNexus)
+    client._get_nodes_export_cache_nodes = lambda: []
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+
+    async def symbols(**kw):
+        return {"success": True, "preview_markdown": "NODE"}
+    monkeypatch.setattr(srv, "_lightning_rod_render_symbols", symbols)
+    result = estate({"node": "[ap:DOCK01]"})
+    assert "NODE" in result
+
+
+def test_cf13_estate_call_non_dock_non_estate(env):
+    # CF-13: a bare handle whose note is prose (multi-line, no JSON) is
+    # neither a Dock nor an estate — the loud neither-branch, after ONE read.
+    env["note"] = "prose line one\nprose line two"
+    result = estate("97a26cce")
+    assert result["success"] is False
+    assert "neither an Anchor Dock nor an estate" in result["error"]
+    assert len(env["reads"]) == 1
+
+
+def test_cf13_double_match_inside_note(env):
+    # CF-13: the double-match arbitration arising INSIDE a note (a bare
+    # handle line that matches both a node and a slice-group name).
+    env["groups"] = [{**GROUP, "name": "c5e51af5"}]
+    env["note"] = "c5e51af5"
+    result = estate()
+    assert result["success"] is False
+    failed = result["failed_entries"][0]
+    assert failed["error_extra"]["code"] == "simple_form_double_match"
+    assert "simple_form_double_match" in failed["error"]
+
+
+def test_cf14_quote_group_name_note_renders(env):
+    # CF-14: an unquoted group name containing a double quote parses from a
+    # one-line note (the gate excludes only { and [).
+    env["groups"] = [{**GROUP, "name": 'Scratch | Estate "Test"'}]
+    env["note"] = 'Scratch | Estate "Test"'
+    result = estate()
+    assert isinstance(result, str) and "Outer A" in result
+
+
+def test_gplenh_describe_example():
+    spec = srv.build_glimpse_registry().resolve("estate")
+    # OperationSpec registration metadata is deep-frozen (mappingproxies):
+    # repr, not json.dumps.
+    examples = repr(list(spec.examples))
+    assert "render_lens" in examples and "Lens sugar" in examples
+    assert "a bare {lens:LensSpec}" in spec.returns["description"]

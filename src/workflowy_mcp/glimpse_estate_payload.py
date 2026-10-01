@@ -33,7 +33,16 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from .simple_form import SimpleFormResult, normalize_simple_form
+from .simple_form import (
+    SimpleFormResult,
+    normalize_simple_form,
+    # CF-10: the ONE bare-blob recogniser (and its kind vocabulary) now lives
+    # in simple_form, the module this one already imports. The names are
+    # re-exported here so existing importers of the payload module keep
+    # working; there is exactly one definition site.
+    _SPEC_KINDS,
+    _looks_like_spec_blob,
+)
 
 __all__ = [
     "EstateEntry",
@@ -41,11 +50,6 @@ __all__ = [
     "parse_estate_note",
     "parse_estate_payload",
 ]
-
-# The four RenderProjectionSpec scope kinds (cache_render_spec.SPEC_KINDS).
-# Kept as a local literal tuple: this module stays dependency-free/pure, and
-# the vocabulary is the frozen wire contract of the protected spec system.
-_SPEC_KINDS = ("raw_root", "slice", "slice_override", "lightning_rod")
 
 # A bare-note JSON scan is bounded so a pathological note (thousands of
 # unbalanced braces in prose) can never make extraction quadratic-for-ever.
@@ -114,23 +118,8 @@ class EstateEntry:
 #   slice_labels=saved-tabs,
 #   kind=ast,
 # ]
-def _looks_like_spec_blob(data: Any) -> bool:
-    """Recognize a BARE render_spec blob by an explicit kind or scope field.
-
-    Ported from the widget's ``parseSavedTabsImport`` recognition set: an
-    explicit spec kind, or any of the scope fields a spec blob carries.
-    """
-    if not isinstance(data, dict):
-        return False
-    kind_str = str(data.get("kind") or "").strip().lower()
-    if kind_str in _SPEC_KINDS:
-        return True
-    return (
-        data.get("group_id") is not None
-        or data.get("root_uuid") is not None
-        or data.get("lightning") is not None
-        or data.get("selection") is not None
-    )
+# CF-10: _looks_like_spec_blob and _SPEC_KINDS are DEFINED in simple_form.py
+# (the one recogniser home) and imported above; no local copy remains.
 
 
 # @beacon[
@@ -144,18 +133,30 @@ def _coerce_entry(raw: Any, index: int) -> EstateEntry:
 
     Accepts the widget grammar's ``{alias, title, url, spec}`` object, the
     estate extension's bare group-handle string and ``{"group", "alias"}``
-    wrapper, and — as a hand-authored convenience consistent with the
-    top-level bare-blob form — an array element that IS a bare spec blob.
-    Anything else is kept as an INVALID entry with an actionable reason.
+    wrapper, the qualified parcels ``{"node": H}`` / ``{"subtree": H}`` /
+    the long ``{"ref": H, "kind": K}`` form, and — as a hand-authored
+    convenience consistent with the top-level bare-blob form — an array
+    element that IS a bare spec blob. ``{"lens": L}`` (optionally
+    alias/title) is the GPLENH estate sugar and lands as its lowered
+    ``{lightning: {mode: render_lens, lens: L}}`` spec. Anything else is
+    kept as an INVALID entry with an actionable reason.
     """
     form = normalize_simple_form(raw, surface="estate_note")
     if not form.ok:
         return EstateEntry(index=index, valid=False, invalid_reason=form.error_message,
                            error_code=form.error_code,
                            alias=raw.get("alias", "") if isinstance(raw, dict) else "")
-    if form.form in {"dock", "tags", "symbols", "bare_handle"}:
+    if form.form in {"dock", "tags", "symbols", "node", "subtree", "bare_handle"}:
         return EstateEntry(index=index, alias=form.alias, spec=form.spec, valid=True,
                            simple_form=form)
+    if form.form == "formal_spec" and isinstance(raw, dict) and "lens" in raw \
+            and isinstance(form.spec, dict):
+        # GPLENH lens sugar: the grammar lowered {lens: L} to the exact
+        # render_lens spec. No handle resolution rides on the entry (the
+        # lens engine resolves its own atoms against the Stage-0 snapshot).
+        title = raw.get("title") if isinstance(raw.get("title"), str) else ""
+        return EstateEntry(index=index, alias=form.alias, title=title,
+                           spec=form.spec, valid=True)
     if isinstance(raw, str):
         group = raw.strip()
         if group:
@@ -231,8 +232,10 @@ def parse_estate_payload(data: Any) -> "tuple[list[EstateEntry] | None, str | No
     ``parseSavedTabsImport`` (canonical array / single ``{spec}`` wrapper /
     bare render_spec blob — plus the wrong-file guards that redirect a
     slice-groups or anchor-views export to its own import surface), extended
-    with the estate-only forms: a bare group-handle STRING payload and a
-    ``{"group": ...}`` wrapper.
+    with the estate-only forms: a bare group-handle STRING payload, a
+    ``{"group": ...}`` wrapper, the qualified ``{"node": H}`` /
+    ``{"subtree": H}`` parcels (long ``{ref, kind}`` included), and the
+    GPLENH ``{"lens": L}`` sugar.
 
     Returns ``(entries, None)`` on success — entries may include INVALID
     ones (kept for loud per-entry failure at render time) — or ``(None,
@@ -243,7 +246,7 @@ def parse_estate_payload(data: Any) -> "tuple[list[EstateEntry] | None, str | No
         if form.is_simple:
             return [_coerce_entry(data, 1)], None
         return None, form.error_message
-    if form.form in {"dock", "tags", "symbols", "bare_handle"}:
+    if form.form in {"dock", "tags", "symbols", "node", "subtree", "bare_handle"}:
         return [_coerce_entry(data, 1)], None
     if isinstance(data, str):
         group = data.strip()
@@ -287,6 +290,11 @@ def parse_estate_payload(data: Any) -> "tuple[list[EstateEntry] | None, str | No
             return [_coerce_entry(data, 1)], None
         group = data.get("group")
         if isinstance(group, str) and group.strip():
+            return [_coerce_entry(data, 1)], None
+        if isinstance(data.get("lens"), dict):
+            # GPLENH sugar at the top level: {lens: L} (optionally
+            # alias/title) as the whole payload. Checked AFTER the
+            # wrong-file guards so a saved-tabs export still redirects.
             return [_coerce_entry(data, 1)], None
         if _looks_like_spec_blob(data):
             return [EstateEntry(index=1, spec=data, valid=True)], None
@@ -486,7 +494,12 @@ def parse_estate_note(note_text: str) -> "tuple[list[EstateEntry] | None, str | 
             return parse_estate_payload(stripped)
     candidates = extract_estate_json_candidates(text)
     if not candidates:
-        if stripped and "\n" not in stripped and "\r" not in stripped and not any(c in stripped for c in '{["'):
+        # CF-14: the gate excludes only the JSON STRUCTURE openers ({ and [).
+        # A double quote is a legal character inside an UNQUOTED group name
+        # (spec §6.3 names only brace and bracket), so a one-line note like
+        # ‘Scratch | Estate "Test"’ is a group-name candidate, not prose to
+        # refuse; if the name matches nothing the resolver fails loudly.
+        if stripped and "\n" not in stripped and "\r" not in stripped and not any(c in stripped for c in '{['):
             return parse_estate_payload(stripped)
         return None, (
             "no JSON payload found in the note: expected a fenced ```json block "
