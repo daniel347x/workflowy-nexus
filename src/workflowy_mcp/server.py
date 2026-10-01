@@ -26984,29 +26984,39 @@ def _result_warnings(result: Any) -> tuple[Any, ...]:
 #   id=mcp-api@node-search,
 #   slice_labels=nexus--mcp-api,node-ops,
 #   kind=ast,
-#   comment=Node-as-a-file paged grep front: single-node search delegates to the existing ONE live read and decoder; subtree search consumes the operation-pinned canonical map and established ordered scope walker, never live publisher state or per-descendant GETs, and hides completed nodes (plus their descendants) by default -- the dock.peek/render default; include_completed opts back in; suppressed nodes and child Docks stay included (search is a grep). Pure matched-line offset/paging/formatting lives in note_lines, which also owns the all-caps pagination banner that opens every multi-page report (the Source line rides the formatter's header_line slot, below the banner); each call uses the standard family boundary/finalizer for adoption and advisories. No retained snapshot, cache writes, transport fork, or renderer.,
+#   comment=Node-as-a-file paged grep front: single-node search delegates to the existing ONE live read and decoder; subtree search consumes the operation-pinned canonical map and established ordered scope walker, never live publisher state or per-descendant GETs, and hides completed nodes (plus their descendants) by default -- the dock.peek/render default; include_completed opts back in; suppressed nodes and child Docks stay included (search is a grep). The query is the ONE span matcher compile_note_query; the report is the ONE compact grep formatter search_note_documents (ripgrep-style rows, match_width/context_width crops, occurrences in the footer), which also owns the all-caps pagination banner that opens every multi-page report (the Source line rides the formatter's header_line slot, below the banner); each call uses the standard family boundary/finalizer for adoption and advisories. No retained snapshot, cache writes, transport fork, or renderer.,
 # ]
 async def _node_search_impl(
     query: str, *, node_handle: str | None = None, root_handle: str | None = None,
     name_filter: str | None = None, is_regex: bool = False,
     case_sensitive: bool = False, context_lines: int = 2, max_matches: int = 50,
     offset: int = 0, include_completed: bool = False,
+    context_width: int | None = 160, match_width: int | None = 1000,
 ) -> str:
     """Search note lines only, including the root and hidden historical nodes.
 
-    Literal/regex matching is line-local (not smart/Boolean). Offset skips
-    matched LINES globally; max_matches caps each page, not occurrences or
-    context rows. Every page is a new ordinary read; source edits can shift
-    results between calls. No cross-request cache view or cursor is retained.
-    Subtree mode hides completed nodes (and their descendants) by default --
-    the same default as dock.peek and server renders; include_completed opts
-    back in. When more pages exist the report OPENS with the all-caps
-    pagination banner, above the Source line.
+    Literal/regex matching is line-local (not smart/Boolean) and returns the
+    line's match spans, so long lines can be cropped around the match. The
+    report is the compact grep shape: one UUID/title header per node,
+    right-aligned ``number | text`` rows, ``>`` hit markers beside context,
+    merged context windows with a single ``...`` at line jumps.
+    ``context_width`` crops context rows (default 160; null or 0 = no crop);
+    ``match_width`` crops hit rows to a match-centred window (default 1000;
+    null or 0 = the whole line; distant matches on one line repeat its
+    number). Offset skips matched LINES globally; max_matches caps each
+    page, not occurrences or context rows -- the footer also reports the
+    returned lines' match occurrences. Every page is a new ordinary read;
+    source edits can shift results between calls. No cross-request cache
+    view or cursor is retained. Subtree mode hides completed nodes (and
+    their descendants) by default -- the same default as dock.peek and
+    server renders; include_completed opts back in. When more pages exist
+    the report OPENS with the all-caps pagination banner, above the Source
+    line.
     """
     from .mcp_api_registry import OperationValidationError
     from .note_lines import (
         compile_note_name_filter, compile_note_query, search_note_documents,
-        validate_line_integer,
+        validate_crop_width, validate_line_integer,
     )
 
     if (node_handle is None) == (root_handle is None):
@@ -27030,6 +27040,8 @@ async def _node_search_impl(
     validate_line_integer(context_lines, "context_lines", 0, 10)
     validate_line_integer(max_matches, "max_matches", 1, 200)
     validate_line_integer(offset, "offset", 0)
+    validate_crop_width(context_width, "context_width")
+    validate_crop_width(match_width, "match_width")
     matches = compile_note_query(query, is_regex=is_regex, case_sensitive=case_sensitive)
     accepts_name = compile_note_name_filter(name_filter)
 
@@ -27090,6 +27102,7 @@ async def _node_search_impl(
     return search_note_documents(
         documents, matches, context_lines=context_lines, max_matches=max_matches,
         offset=offset, header_line=source,
+        context_width=context_width, match_width=match_width,
     )
 
 
@@ -27192,6 +27205,8 @@ def build_node_registry() -> OperationRegistry:
                 max_matches=params.get("max_matches", 50),
                 offset=params.get("offset", 0),
                 include_completed=params.get("include_completed", False),
+                context_width=params.get("context_width", 160),
+                match_width=params.get("match_width", 1000),
             )
         except OperationValidationError as exc:
             return make_error(
@@ -27500,7 +27515,7 @@ def build_node_registry() -> OperationRegistry:
             family="node",
             verb="search",
             cache_backed=True,
-            summary="Grep semantic note lines: one live node or a pinned-cache subtree; grouped UUID/title, 1-based line numbers, marked hits and context. Page with matched-line offset/max_matches; returns has_more/next_offset, and a multi-page result opens with the all-caps PAGINATION ACTIVE banner. Not a rendered outline or smart/Boolean search.",
+            summary="Grep semantic note lines: one live node or a pinned-cache subtree; compact ripgrep-style rows (one UUID/title header per node; NN | text; > marks hits beside context; a single ... row only where line numbers jump). context_width crops context rows (default 160; null/0 off); match_width crops hit rows to a match-centred window (default 1000; null/0 off; distant matches on one line repeat its number). Page with matched-line offset/max_matches; returns has_more/next_offset plus the page's occurrences, and a multi-page result opens with the all-caps PAGINATION ACTIVE banner. Not a rendered outline or smart/Boolean search.",
             side_effects=("pure_read",),
             async_mode="never",
             params_schema={
@@ -27513,6 +27528,8 @@ def build_node_registry() -> OperationRegistry:
                     "is_regex": {"type": "boolean", "default": False},
                     "case_sensitive": {"type": "boolean", "default": False},
                     "context_lines": {"type": "integer", "minimum": 0, "maximum": 10, "default": 2},
+                    "context_width": {"type": ["integer", "null"], "default": 160, "description": "Context rows only (moot with context_lines 0): keep the first N characters, then …. null or 0 = no crop."},
+                    "match_width": {"type": ["integer", "null"], "default": 1000, "description": "Hit rows, with or without context: a line longer than N characters is cropped to at most N characters centred on the match, … at each cut end; several distant matches on one line give one row per match on the same repeated line number (windows that would overlap merge). null or 0 = the whole line."},
                     "max_matches": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "Per-page matched-line cap across all selected documents, not occurrence/context count. One extra hit determines has_more; use next_offset to continue beyond 200."},
                     "offset": {"type": "integer", "minimum": 0, "default": 0, "description": "0-based count of matching note lines to skip globally after name_filter, NOT a note-line offset. Stateless: repeat the same scope/query/options with next_offset; edits between calls can shift results."},
                     "include_completed": {"type": "boolean", "default": False, "description": "Subtree mode only (rejected with node_handle): completed nodes and their descendants are hidden by default -- the same default as dock.peek and server renders; true searches them too. Suppressed nodes and child Docks stay included either way (search is a grep, not a render)."},
@@ -27521,13 +27538,24 @@ def build_node_registry() -> OperationRegistry:
                 "additionalProperties": False,
             },
             returns={"description": (
-                "Plain grep report, grouped by full UUID and title; overlapping context windows "
-                "merge within each page, > marks only selected page hits, N | text uses 1-based note-body numbers. "
-                "Pagination footer always reports offset, returned_matches, has_more and next_offset "
-                "(null at end, including empty/past-end pages); no total-count scan. Context may "
-                "overlap adjacent pages without counting those lines twice. Matching lines follow "
-                "existing scope traversal order, then ascending note-line order. Pages are independent "
-                "reads, not a frozen multi-call snapshot: source changes can shift results. "
+                "Compact grep report: one 'Matched N lines in <uuid> <title>' header per node "
+                "(a blank line between nodes only), then ripgrep-style rows -- right-aligned "
+                "1-based note-line number, ' | ', the text. With context_lines > 0 hit rows are "
+                "marked '> ' and context rows carry two spaces; overlapping context windows merge "
+                "and a single '...' row separates windows whose line numbers jump; with "
+                "context_lines 0 every displayed row is a hit and rows carry no marker. "
+                "context_width crops context rows to their first N characters plus '…' (default "
+                "160; null or 0 = no crop). match_width crops hit rows to at most N characters "
+                "centred on the match, '…' at each cut end (default 1000; null or 0 = the whole "
+                "line); a cropped line with several distant matches renders one row per match on "
+                "the same repeated line number (windows that would overlap merge). "
+                "Pagination footer always reports offset, returned_matches (matched LINES, the "
+                "paging unit), returned_occurrences (matches on the returned lines), has_more and "
+                "next_offset (null at end, including empty/past-end pages); no total-count scan. "
+                "Context may overlap adjacent pages without counting those lines twice. Matching "
+                "lines follow existing scope traversal order, then ascending note-line order. "
+                "Pages are independent reads, not a frozen multi-call snapshot: source changes "
+                "can shift results. "
                 "Exactly one of node_handle (ONE live GET) or root_handle (pinned operation "
                 "CacheView, no per-node GETs) is required. The root, suppressed nodes and child "
                 "Docks are included; completed nodes are hidden by default (the dock.peek/render "
@@ -27543,6 +27571,7 @@ def build_node_registry() -> OperationRegistry:
                 {"call": {"verb": "search", "params": {"node_handle": "[ap:K7M2QF]", "query": "architecture"}}},
                 {"call": {"verb": "search", "params": {"node_handle": "[ap:K7M2QF]", "query": "architecture", "max_matches": 200, "offset": 200}}},
                 {"call": {"verb": "search", "params": {"root_handle": "[ap:K7M2QF]", "name_filter": "*Spec*", "query": "^## ", "is_regex": True, "context_lines": 1}}},
+                {"call": {"verb": "search", "params": {"node_handle": "[ap:K7M2QF]", "query": "architecture", "context_lines": 0, "match_width": 200}}},
             ),
             related=("node.read", "node.edit", "lightning_rod.render_search", "slice_group.sift"),
             handler=_search,
