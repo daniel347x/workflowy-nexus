@@ -254,6 +254,34 @@ def test_stale_focus_wins_over_successful_empty(monkeypatch):
     assert result.get("empty_selection") is not True
 
 
+def test_lens_stale_focus_shaped_markdown_is_loud_not_empty(monkeypatch):
+    # [ap:XDVDRG] The lens stale-focus payload (built by
+    # _render_lens_empty_result) through the ONE family finalizer: the loud
+    # structured error, never the silent '' string (Markdown mode).
+    cache, groups = _fixture_state()
+    _install_context_and_tail(monkeypatch, cache, groups)
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        lightning={
+            "mode": "render_lens",
+            "lens": _union_lens(),
+            "query": "outside-only",
+            "query_mode": "smart",
+            "match_scope": "name_and_note",
+        },
+        focus={"mode": "row", "uuid": "A1", "ancestor_path": ["R", "A"], "occurrence": 0},
+    )
+    result = asyncio.run(
+        server._lightning_rod_render_lens(spec, output_file=None, target_tab=None)
+    )
+    assert result["focus_unresolved"] == "A1"
+    shaped = server._shape_glimpse_family_return(result, output_file=None)
+    assert isinstance(shaped, dict), shaped
+    assert shaped.get("success") is False
+    assert shaped.get("focus_unresolved") == "A1"
+    assert "will not be guessed" in str(shaped.get("error"))
+    assert "preview_markdown" not in shaped
+
+
 def test_blank_query_push_and_path_bearing_domain_errors(monkeypatch):
     cache, groups = _fixture_state()
     _install_context_and_tail(monkeypatch, cache, groups)
