@@ -361,6 +361,50 @@ def render_guarded_note_view(
     return None
 
 
+def validate_note_read_lines(
+    offset: int | None, limit: int | None, numbered: bool
+) -> int:
+    """Validate both note fronts' line options before I/O; None skips zero."""
+    offset = 0 if offset is None else offset
+    validate_line_integer(offset, "offset", 0)
+    if limit is not None:
+        validate_line_integer(limit, "limit", 1)
+    if not isinstance(numbered, bool):
+        raise OperationValidationError(
+            "invalid_parameter_type", "with_line_numbers must be a boolean"
+        )
+    return offset
+
+
+# @beacon[
+#   id=snippet-view@note-body,
+#   slice_labels=nexus--mcp-api,node-ops,ra-snippet-range,
+#   kind=ast,
+#   comment=THE one pure note-body renderer behind node.read and anchor.point.read: shared guard/size header first, otherwise windowed or numbered rows through split_note_lines and format_note_lines, otherwise the semantic note EXACTLY (including CRLF and a final terminator). The two fronts only add their own banner or metadata header; validation happens before I/O through validate_note_read_lines. Internal callers with view=None stay unguarded.
+# ]
+def render_note_body(
+    note: str,
+    offset: int,
+    limit: int | None,
+    numbered: bool,
+    view: SnippetViewOptions | None,
+    windowed: bool,
+) -> str:
+    """Render a validated semantic note body; never fetch, decode or frame it."""
+    if view is not None:
+        body = render_guarded_note_view(note, view, windowed=windowed)
+        if body is not None:
+            return body
+    if windowed or numbered:
+        lines = split_note_lines(note)
+        selected = lines[offset:] if limit is None else lines[offset:offset + limit]
+        return (
+            format_note_lines(selected, start_line=offset + 1)
+            if numbered else "\n".join(selected)
+        )
+    return note
+
+
 @dataclass(frozen=True)
 class NoteReadPlan:
     """ONE validated public note-read flag set (``node.read`` and
