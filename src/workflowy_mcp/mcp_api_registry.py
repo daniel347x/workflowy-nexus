@@ -723,6 +723,80 @@ def make_mutation_ack(
     }
 
 
+def _json_params_top_level_key_at(params: str, pos: int) -> str | None:
+    """Best-effort top-level key whose value region contains ``pos``.
+
+    One cheap scan for the last ``"key":`` before ``pos`` at nesting depth 1
+    (the top-level object's own members).  A string token that never
+    terminates and has already swallowed ``pos`` counts as its preceding
+    key's value region, so the common mangled-quote failures still get a
+    key guess.  Diagnostic only; a wrong or missing guess is acceptable.
+    """
+    best: str | None = None
+    depth = 0
+    i = 0
+    n = len(params)
+    while i < n:
+        ch = params[i]
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if params[j] == "\\":
+                    j += 2
+                    continue
+                if params[j] == '"':
+                    break
+                j += 1
+            k = j + 1
+            while k < n and params[k] in " \t\r\n":
+                k += 1
+            terminated = j < n
+            is_key = terminated and k < n and params[k] == ":"
+            swallows_pos = not terminated and pos > i
+            if depth == 1 and i < pos and (is_key or swallows_pos):
+                best = params[i + 1 : j]
+            i = j + 1
+            continue
+        if ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+        i += 1
+    return best
+
+
+def _malformed_json_params_message(params: str, exc: Exception) -> str:
+    """The ``malformed_params`` message for a JSON-string ``params``.
+
+    A ``JSONDecodeError`` names where the string broke: the char position,
+    a short escaped excerpt around it (invisible characters become visible),
+    and a best-effort top-level key guess, plus one teaching sentence -- the
+    params string arrived malformed before NEXUS parsed it, usually the
+    calling client's serialization.  The code stays ``malformed_params``.
+    """
+    if not isinstance(exc, json.JSONDecodeError):
+        return f"params is not valid JSON: {exc}"
+    pos = exc.pos
+    total = len(params)
+    lo = max(0, pos - 40)
+    hi = min(total, pos + 40)
+    excerpt = params[lo:hi].encode("unicode_escape").decode("ascii")
+    prefix = "…" if lo > 0 else ""
+    suffix = "…" if hi < total else ""
+    lines = [
+        f"params is not valid JSON: {exc}",
+        f"at char {pos} of {total}: {prefix}\"{excerpt}\"{suffix}",
+    ]
+    key = _json_params_top_level_key_at(params, pos)
+    if key:
+        lines.append(f'likely inside the value of top-level key "{key}"')
+    lines.append(
+        "The params string arrived malformed before NEXUS parsed it; "
+        "usually the calling client's serialization."
+    )
+    return "\n".join(lines)
+
+
 def _normalize_params(params: Any) -> dict[str, Any]:
     if params is None:
         return {}
@@ -733,7 +807,7 @@ def _normalize_params(params: Any) -> dict[str, Any]:
             decoded = json.loads(params)
         except (json.JSONDecodeError, TypeError) as exc:
             raise OperationValidationError(
-                "malformed_params", f"params is not valid JSON: {exc}"
+                "malformed_params", _malformed_json_params_message(params, exc)
             ) from exc
         if not isinstance(decoded, dict):
             raise OperationValidationError(

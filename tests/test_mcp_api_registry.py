@@ -11,6 +11,7 @@ from workflowy_mcp.mcp_api_registry import (
     OperationSpec,
     OperationSpecError,
     OperationValidationError,
+    _normalize_params,
     dispatch_operation,
     make_error,
     make_job_record,
@@ -179,6 +180,43 @@ def test_dispatch_json_string_grace_and_malformed_params():
     for malformed in ("not json", "[]", [], 3):
         result = asyncio.run(dispatch_operation(registry, "run", malformed))
         assert result["error"]["code"] == "malformed_params"
+
+
+def test_malformed_json_params_message_names_position_excerpt_and_key():
+    """[ap:KXBY1L]: the malformed_params message for a JSON-string params
+    points at WHERE the string broke -- the char position, an escaped
+    excerpt around it, and a best-effort top-level key -- and says the
+    string arrived malformed before NEXUS parsed it."""
+    params = (
+        '{"note_search": "(nothing yet)", "note_replace": "paragraph '
+        + "x" * 200
+        + '" "note_search2": "b"}'
+    )
+    with pytest.raises(OperationValidationError) as excinfo:
+        _normalize_params(params)
+    assert excinfo.value.code == "malformed_params"
+    message = excinfo.value.message
+    assert message.startswith("params is not valid JSON: Expecting")
+    assert "at char " in message
+    assert f"of {len(params)}" in message
+    assert '"note_replace"' in message
+    assert 'likely inside the value of top-level key "note_replace"' in message
+    assert "calling client's serialization" in message
+
+
+def test_malformed_json_params_message_escapes_excerpt_and_survives_empty():
+    """Invisible characters in the excerpt are escaped to be visible, and an
+    empty params string still reports malformed_params without a crash."""
+    with pytest.raises(OperationValidationError) as excinfo:
+        _normalize_params('{"a": "x\xa0y" "b": 1}')
+    message = excinfo.value.message
+    assert "\\xa0" in message  # the NBSP is made visible
+    assert 'top-level key "a"' in message
+
+    with pytest.raises(OperationValidationError) as excinfo:
+        _normalize_params("")
+    assert excinfo.value.code == "malformed_params"
+    assert "not valid JSON" in excinfo.value.message
 
 
 def test_intrinsic_describe_state_machine_and_unknown_of():
