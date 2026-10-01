@@ -84,8 +84,11 @@ def test_dispatch_block_fenced_or_bare():
 def test_estate_payload_json():
     fenced = '```json\n[{"group": "Recruiting"}, {"dock": "[ap:X]"}]\n```'
     assert mm.detect_managed_metadata(fenced) == "estate_payload"
-    bare_json = '[{"handle": "[ap:K7M2QF]", "destination": "[ap:T]"}]'
+    bare_json = '[{"spec": {"kind": "raw_root", "root_uuid": "3f3754e2"}}]'
     assert mm.detect_managed_metadata(bare_json) == "estate_payload"
+    # The old private key list mistook this promote-item JSON for an estate.
+    # WO-2 and the conductor's continuation require the grammar's verdict.
+    assert mm.detect_managed_metadata('[{"handle": "[ap:K7M2QF]", "destination": "[ap:T]"}]') is None
     # a bare JSON string (the one-group shorthand) is deliberately not detected
     assert mm.detect_managed_metadata('"Recruiting"') is None
     # unrelated JSON does not count
@@ -137,3 +140,12 @@ def test_structural_kind_has_no_detector():
     assert "cartographer_mapped_node" in kinds
     assert kinds["cartographer_mapped_node"].detect is None
     assert kinds["cartographer_mapped_node"].guard == "structural"
+
+
+def test_invalid_estate_candidates_are_not_managed():
+    for note in (
+        'Payload {"title": "x"} inline',
+        '```json\n[{"handle": "[ap:K7M2QF]", "destination": "[ap:T]"}]\n```',
+        'Payload {"answer": 42} inline',
+    ):
+        assert mm.detect_trail_skip_metadata(note) is None, note

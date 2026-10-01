@@ -387,3 +387,52 @@ def test_server_instructions_teach_the_never_resolve_rule():
     instructions = server._SERVER_INSTRUCTIONS
     assert "8-hex first segment" in instructions
     assert "never point.resolve an AP-ID just to get a UUID" in instructions
+
+
+def test_all_handle_fronts_share_layer3_arbitration(monkeypatch):
+    """WO-1: patch THE arbiter, not primitives common to two private loops."""
+    from workflowy_mcp.client.api_client_nexus import WorkFlowyClientNexus
+
+    original = WorkFlowyClientNexus.resolve_node_handle
+    calls = []
+
+    async def tracking(self, candidate, *args, **kwargs):
+        calls.append((candidate, kwargs.get("domain_order"), kwargs.get("_with_leg_details", False)))
+        return await original(self, candidate, *args, **kwargs)
+
+    monkeypatch.setattr(WorkFlowyClientNexus, "resolve_node_handle", tracking)
+
+    class Client(_BeaconClient):
+        resolve_node_handle = tracking
+
+    cache = _cache({"id": FULL_A, "name": "[ap:K7M2QF] Widget", "note": ""})
+    client = Client(*cache.values())
+    monkeypatch.setattr(server, "_current_cache_by_id", lambda: cache)
+    monkeypatch.setattr(server, "_anchor_cache_by_id", lambda: cache)
+    registry = _beacon_registry(monkeypatch, client)
+
+    async def check():
+        for name, operation in (
+            ("node.resolve", lambda: dispatch_operation(server.build_node_registry(), "resolve", {"node_handle": FULL_A})),
+            ("anchor.point.resolve", lambda: dispatch_operation(server.build_anchor_registry(), "point.resolve", {"ap_id": "[ap:K7M2QF]"})),
+            ("beacon.resolve UUID", lambda: dispatch_operation(registry, "resolve", {"source_handle": FULL_A})),
+            ("beacon.resolve AP", lambda: dispatch_operation(registry, "resolve", {"source_handle": "[ap:K7M2QF]"})),
+            ("tag front", lambda: server._resolve_tag_node_id(FULL_A)),
+            ("mutator front", lambda: server._resolve_mutator_node_id(FULL_A, label="structural test")),
+        ):
+            before = len(calls)
+            result = await operation()
+            assert len(calls) == before + 1, name
+            if isinstance(result, dict):
+                assert result["resolved_uuid"] == FULL_A, name
+            elif isinstance(result, tuple):
+                assert result == (FULL_A, None), name
+            else:
+                assert result == FULL_A, name
+
+    asyncio.run(check())
+    assert [c[1] for c in calls] == [
+        None, None, ("uuid", "symbol", "anchor_point"),
+        ("anchor_point", "symbol", "uuid"), None, None,
+    ]
+    assert [c[2] for c in calls] == [True, True, True, True, False, False]

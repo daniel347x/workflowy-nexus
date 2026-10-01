@@ -3960,7 +3960,7 @@ def _is_explicitly_shaped_ap_id(candidate: str) -> bool:
 #   role=async resolve_node_identity_record(candidate, prefer),
 #   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,handle-resolution,
 #   kind=ast,
-#   comment=THE ONE shared implementation behind the three per-family resolve verbs ([ap:CZ95R6], Dan's REVISED 074 ruling: per-family verbs, ONE implementation). Runs the resolution legs in the caller family's order -- node.resolve prefer='uuid' (uuid -> anchor_point), anchor.point.resolve prefer='anchor_point' (anchor_point -> uuid), beacon.resolve prefer='symbol' with an injectable async symbol_runner (symbol -> uuid -> anchor_point, with U1's landed gates: a UUID-shaped handle -- classified by the CALLER FAMILY's uuid_shaped_gate, whose one definition stays beside the beacon surface that owns the grammar -- routes to the uuid leg before symbols and an explicitly AP-shaped handle routes to the AP leg first, so neither needs a connected tab) -- and builds the ONE canonical non-raising MCP record: success True + match_count 0|1|N, resolved_uuid/resolved_via/input_kind/name and the FULL identifier vocabulary {short, uuid, ap_id} at the top level on a unique match ('no anchor point available' in words when the node carries none), every candidate row enriched with its vocabulary on ambiguity (ambiguity STOPS the chain, never a guess), match_count 0 with no vocabulary keys on a full miss. A unique AP match additionally carries resolved_ap_id (the normalized input core; None otherwise) so anchor.point.resolve's established consumers keep their key. NO second resolver: the uuid leg is the Layer-1 primitive resolve_uuid_like_node_handle and the AP leg the shared resolve_uuid_from_anchor_point -- both wrap the ONE prefix kernel _resolve_uuid_with_prefix_fallback (Dan's E5 ruling). HYBRID cache load like its siblings (pass nodes_by_id OR client, exactly one); a symbol_runner, when given, receives the raw candidate and returns the established 0/1/N symbol record (raising stays the runner's business). Pure of transport beyond the legs it delegates to.,
+#   comment=The shared identity RECORD BUILDER behind node.resolve / anchor.point.resolve / beacon.resolve ([ap:CZ95R6]). Family routing is explicit order DATA consumed by WorkFlowyClientNexus.resolve_node_handle -- THE single arbitration loop, which owns unique/ambiguous stops, unresolved fall-through and self-load degradation. This function never calls the UUID/AP primitives or arbitrates domains itself. Enriches the arbiter's outcome with node_identity vocabulary and candidate rows, retaining the established non-raising 0/1/N MCP record, AP core, prefix and symbol/scope diagnostics. Beacon injects its lazy scoped/suppressed symbol runner and UUID-shape gate; enrichment reuses the arbiter's map or best-effort loads it after a symbol-first hit. No second resolver.,
 # ]
 async def resolve_node_identity_record(
     candidate: str,
@@ -3987,9 +3987,8 @@ async def resolve_node_identity_record(
       handle routes to the AP leg first, so neither shape needs a connected
       Workflowy tab.
 
-    Precedence invariant (shared with Layer 3): a leg that RESOLVES or is
-    AMBIGUOUS stops the chain (an ambiguity is surfaced, never a reason to
-    try another domain); only a fully-unresolved leg falls through.
+    Precedence is enforced ONLY by Layer 3's resolve_node_handle; this
+    function supplies family order data and builds a record from its outcome.
 
     Cache map -- HYBRID (exactly one of ``nodes_by_id`` / ``client``), the
     same contract as the two pure-Workflowy legs; the symbol leg owns its
@@ -4044,200 +4043,71 @@ async def resolve_node_identity_record(
         )
     candidate = str(candidate or "").strip()
 
-    # HYBRID cache map, LAZY for the self-loading (beacon) form: a
-    # caller-provided map is trusted as-is; a SELF-LOADED map is
-    # best-effort -- the symbol engine owns its own acquisition and fails
-    # loud on a missing cache, so the additive pure-Workflowy legs and the
-    # vocabulary enrichment degrade to unresolved / short-only instead of
-    # raising ahead of it (the Layer-3 graceful-degradation precedent).
-    nodes_map: "dict[str, dict[str, Any]] | None" = nodes_by_id
-
-    def _map() -> dict[str, dict[str, Any]]:
-        nonlocal nodes_map
-        if nodes_map is None:
-            if prefer == "symbol":
-                try:
-                    nodes_map = load_nodes_by_id_from_cache(client)
-                except Exception:  # noqa: BLE001
-                    nodes_map = {}
-            else:
-                nodes_map = load_nodes_by_id_from_cache(client)
-        return nodes_map or {}
-
-    def _leg_order() -> list[str]:
-        if prefer in ("uuid", "anchor_point"):
-            other = "anchor_point" if prefer == "uuid" else "uuid"
-            return [prefer, other]
-        # prefer == 'symbol' (beacon): U1's landed posture plus [ap:CZ95R6].
-        # The UUID-shape classification is the CALLER FAMILY's gate (the one
-        # definition lives beside the beacon surface that owns the grammar);
-        # this function consumes it, never redefines it.
-        if uuid_shaped_gate(candidate):
-            return ["uuid", "symbol", "anchor_point"]
-        if _is_explicitly_shaped_ap_id(candidate):
-            return ["anchor_point", "symbol", "uuid"]
-        return ["symbol", "uuid", "anchor_point"]
-
-    ap_core_seen: str | None = None
-    exhausted_ap: bool = False
-    symbol_scope_filtered: int | None = None
-
-    for domain in _leg_order():
-        if domain == "uuid":
-            if nodes_map is not None:
-                # Caller-owned map: trusted as-is, no self-load.
-                leg = resolve_uuid_like_node_handle(
-                    candidate,
-                    nodes_map,
-                    max_candidates=max_candidates,
-                )
-            else:
-                # Self-loading form (beacon): a missing/malformed cache is
-                # tolerated as "UUID leg unresolved" so the chain falls
-                # through to the symbol leg (which fails loud on its own
-                # acquisition) -- the Layer-3 graceful-degradation precedent.
-                try:
-                    leg = resolve_uuid_like_node_handle(
-                        candidate,
-                        client=client,
-                        max_candidates=max_candidates,
-                    )
-                except Exception:  # noqa: BLE001
-                    continue  # unresolved -> fall through
-            # Harvest the leg's echoed map so enrichment never reloads.
-            if nodes_map is None and isinstance(leg.get("nodes_by_id"), dict):
-                nodes_map = leg["nodes_by_id"]
-            resolved = str(leg.get("resolved_uuid") or "")
-            if leg.get("success") and resolved:
-                node = (_map().get(resolved) or {})
-                name = str(node.get("name") or node.get("nm") or "").strip()
-                rows = _identity_candidate_rows(
-                    [{"uuid": resolved, "name": name}], _map()
-                )
-                identity = node_identity(resolved, _map())
-                record: dict[str, Any] = {
-                    "success": True,
-                    "match_count": 1,
-                    "resolved_uuid": resolved,
-                    "resolved_via": "uuid",
-                    "input_kind": leg.get("input_kind"),
-                    "name": rows[0]["name"] if rows else "",
-                    "candidates": rows,
-                    "truncated": 0,
-                    "resolved_ap_id": None,
-                }
-                record.update(identity)
-                return record
-            if leg.get("candidates"):
-                return {
-                    "success": True,
-                    "match_count": len(leg["candidates"]),
-                    "candidates": _identity_candidate_rows(
-                        leg["candidates"], _map()
-                    ),
-                    "truncated": int(leg.get("truncated") or 0),
-                    "candidates_via": "uuid",
-                    "input_kind": None,
-                    "matched_prefix_len": leg.get("matched_prefix_len"),
-                    "resolved_ap_id": None,
-                }
-            continue  # unresolved -> fall through
-
-        if domain == "anchor_point":
-            exhausted_ap = True
-            leg = resolve_uuid_from_anchor_point(
-                candidate,
-                _map(),
-                max_candidates=max_candidates,
-            )
-            ap_core_seen = leg.get("resolved_ap_id")
-            match_count = int(leg.get("match_count") or 0)
-            rows = _identity_candidate_rows(
-                leg.get("candidates") or [], _map()
-            )
-            if match_count == 1 and rows:
-                resolved = str(rows[0]["uuid"])
-                identity = node_identity(resolved, _map())
-                record = {
-                    "success": True,
-                    "match_count": 1,
-                    "resolved_uuid": resolved,
-                    "resolved_via": "anchor_point",
-                    "input_kind": "anchor_point",
-                    "name": str(rows[0].get("name") or ""),
-                    "candidates": rows,
-                    "truncated": int(leg.get("truncated") or 0),
-                    "resolved_ap_id": ap_core_seen,
-                }
-                record.update(identity)
-                return record
-            if match_count > 1:
-                return {
-                    "success": True,
-                    "match_count": match_count,
-                    "candidates": rows,
-                    "truncated": int(leg.get("truncated") or 0),
-                    "candidates_via": "anchor_point",
-                    "input_kind": None,
-                    "resolved_ap_id": ap_core_seen,
-                }
-            continue  # 0 matches -> fall through
-
-        # domain == 'symbol': the runner owns acquisition + suppression and
-        # returns the established non-raising 0/1/N record (raising stays
-        # the runner's business); normalize it into the canonical shape.
-        outcome = await symbol_runner(candidate)
-        if not isinstance(outcome, dict):
-            raise RuntimeError(
-                "Unexpected result from the source-symbol resolve leg"
-            )
-        if not outcome.get("success", False):
-            raise RuntimeError(
-                str(outcome.get("error") or "Unknown source-symbol resolve failure")
-            )
-        match_count = int(outcome.get("match_count") or 0)
-        rows = _identity_candidate_rows(
-            outcome.get("candidates") or [], _map()
+    # Family routing is DATA, not a second arbitration loop. Layer 3 owns
+    # order execution, unique/ambiguous stops, misses and cache degradation.
+    order = None
+    if prefer == "symbol":
+        order = (
+            ("uuid", "symbol", "anchor_point") if uuid_shaped_gate(candidate)
+            else ("anchor_point", "symbol", "uuid") if _is_explicitly_shaped_ap_id(candidate)
+            else ("symbol", "uuid", "anchor_point")
         )
-        truncated = int(outcome.get("truncated") or 0)
-        if "scope_filtered_count" in outcome:
-            symbol_scope_filtered = int(outcome.get("scope_filtered_count") or 0)
-        if match_count == 1 and rows:
-            resolved = str(rows[0]["uuid"])
-            identity = node_identity(resolved, _map())
-            record = {
-                "success": True,
-                "match_count": 1,
-                "resolved_uuid": resolved,
-                "resolved_via": "symbol",
-                "input_kind": "symbol",
-                "name": str(rows[0].get("name") or ""),
-                "candidates": rows,
-                "truncated": truncated,
-                "resolved_ap_id": None,
-            }
-            record.update(identity)
+    outcome = await WorkFlowyClientNexus.resolve_node_handle(
+        client, candidate, nodes_by_id,
+        allow_uuid=True, allow_anchor_point=True,
+        allow_symbol=prefer == "symbol", prefer=prefer,
+        domain_order=order, symbol_runner=symbol_runner,
+        max_candidates=max_candidates, _with_leg_details=True,
+    )
+    # Direct non-beacon record consumers historically require enrichment's
+    # cache acquisition to succeed. The arbiter still treats the failed leg
+    # as unresolved; expose its diagnostic here without resolving again.
+    if prefer != "symbol" and "cache_load_error" in outcome:
+        raise outcome["cache_load_error"]
+    domain = outcome.get("resolved_via") or outcome.get("candidates_via")
+    leg = outcome.get("leg") or {}
+    nodes_map = outcome.get("nodes_by_id")
+    # Only enrichment can need a map after a symbol-first hit. The arbiter
+    # already supplies its UUID/AP map; never run either leg again here.
+    if nodes_map is None and domain == "symbol":
+        try:
+            nodes_map = load_nodes_by_id_from_cache(client)
+        except Exception:  # noqa: BLE001 -- established best-effort enrichment
+            nodes_map = {}
+    nodes_map = nodes_map or {}
+    resolved = outcome.get("resolved_uuid")
+    if domain:
+        if domain == "uuid" and resolved:
+            node = nodes_map.get(resolved) or {}
+            candidates = [{"uuid": resolved, "name": str(node.get("name") or node.get("nm") or "").strip()}]
+        else:
+            candidates = leg.get("candidates") or []
+        rows = _identity_candidate_rows(candidates, nodes_map)
+        record: dict[str, Any] = {
+            "success": True,
+            "match_count": (1 if resolved else int(outcome.get("match_count") or 0)),
+            "candidates": rows,
+            "truncated": (0 if domain == "uuid" and resolved else int(leg.get("truncated") or 0)),
+            "input_kind": outcome.get("input_kind"),
+            "resolved_ap_id": leg.get("resolved_ap_id") if domain == "anchor_point" else None,
+        }
+        if resolved:
+            record.update(
+                resolved_uuid=resolved, resolved_via=domain,
+                name=str(rows[0].get("name") or "") if rows else "",
+            )
+            record.update(node_identity(resolved, nodes_map))
+        else:
+            record["candidates_via"] = domain
+            if domain == "uuid":
+                record["matched_prefix_len"] = leg.get("matched_prefix_len")
+        if domain == "symbol":
             for key in ("resolved_symbol", "resolved_symbol_kind", "scope_filtered_count"):
-                if key in outcome:
-                    record[key] = outcome[key]
-            return record
-        if match_count > 1:
-            record = {
-                "success": True,
-                "match_count": match_count,
-                "candidates": rows,
-                "truncated": truncated,
-                "candidates_via": "symbol",
-                "input_kind": None,
-                "resolved_ap_id": None,
-            }
-            for key in ("resolved_symbol", "resolved_symbol_kind", "scope_filtered_count"):
-                if key in outcome:
-                    record[key] = outcome[key]
-            return record
-        # 0 matches -> fall through to the next leg.
+                if key in leg:
+                    record[key] = leg[key]
+        return record
 
-    # Every allowed leg came up unresolved.
+    # The arbiter's miss carries the diagnostic extras of exhausted legs.
     unresolved: dict[str, Any] = {
         "success": True,
         "match_count": 0,
@@ -4245,13 +4115,9 @@ async def resolve_node_identity_record(
         "truncated": 0,
         "input_kind": None,
     }
-    if exhausted_ap:
-        unresolved["resolved_ap_id"] = ap_core_seen
-    if symbol_scope_filtered is not None:
-        # [ap:WB323O] contract: a symbol matched only outside the scope is a
-        # match_count 0 record NAMING the scope's drop count, even when the
-        # chain then fell through the pure-Workflowy legs and still missed.
-        unresolved["scope_filtered_count"] = symbol_scope_filtered
+    for key in ("resolved_ap_id", "scope_filtered_count"):
+        if key in outcome:
+            unresolved[key] = outcome[key]
     return unresolved
 
 
@@ -13914,7 +13780,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@resolve_node_handle,
     #   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,ra-read-text-snippet,handle-resolution,
     #   kind=ast,
-    #   comment=LAYER-3 UNIVERSAL BOUNDARY RESOLVER. The single arbitration point for node handles that could be a UUID, a source-code SYMBOL, or an AP-ID anchor-point handle ([ap:CORE]) -- used by the boundary sites that accept more than one (the snippet tools, the tag tools, the mutator tools, and the UUID-or-AP-ID pure-Workflowy sites like GLIMPSE root_uuid / SCRY / add_to_anchor). It holds NO resolution logic of its own; it DELEGATES: the UUID leg calls the Layer-1 primitive resolve_uuid_like_node_handle, the symbol leg calls the Layer-2 engine read_text_snippet_by_symbol(return_candidates_only=True), the anchor_point leg calls the shared resolve_uuid_from_anchor_point. Neither leg calls back up, so there is no recursion. THREE DOMAINS now (uuid | anchor_point | symbol), each gated by its own allow_* flag; prefer is REQUIRED and names which allowed domain runs FIRST (no default -- a silent default is exactly how the by-symbol asymmetry crept in). PRECEDENCE: run the preferred allowed domain, then the remaining allowed domains in the fixed RESOLUTION_DOMAIN_ORDER (uuid, anchor_point, symbol); SUCCESS or AMBIGUITY stops immediately; only UNRESOLVED falls through. AP-ID is a first-class domain (NOT bolted on last): its [ap: shape is an unambiguous discriminator so order barely matters, but it sits second in the default order by design. Contradictions raise (prefer a disallowed domain; nothing allowed). Returns a unified tri-state {success, resolved_uuid, resolved_via:'uuid'|'anchor_point'|'symbol'|None, input_kind, candidates?, candidates_via?, match_count?} so every caller branches the same way. UUID-ONLY lower-layer callers that never want symbol/AP-ID may still call Layer 1 directly.,
+    #   comment=LAYER-3 UNIVERSAL BOUNDARY RESOLVER -- THE single arbitration loop for UUID / AP-ID / symbol handles, shared by tag/mutator callers and resolve_node_identity_record (all three resolve verbs). Delegates mechanics to Layer 1 / the AP primitive / Layer 2 or the injectable async symbol_runner (beacon's scoped/suppressed leg). Default order remains [prefer] + RESOLUTION_DOMAIN_ORDER; domain_order can supply the ruled beacon orders as data. Unique or ambiguous STOPS, only unresolved falls through; self-load failure is unresolved. Existing prefer/allow_* callers retain byte-identical tri-state results. The internal _with_leg_details posture exposes the raw leg extras (AP core, prefix, truncation, symbol/scope fields) and the reused map to the record builder, which never resolves again. No domain loop or primitive calls remain in the record builder.,
     # ]
     async def resolve_node_handle(
         self,
@@ -13927,11 +13793,20 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         allow_anchor_point: bool = False,
         file_path: "str | None" = None,
         symbol_kind: str = "auto",
+        domain_order: "tuple[str, ...] | None" = None,
+        symbol_runner: Any = None,
+        max_candidates: int = 25,
+        _with_leg_details: bool = False,
     ) -> dict[str, Any]:
         """Universal boundary resolver: arbitrate a UUID / anchor-point / symbol handle.
 
-        Layer-3 of the handle-resolution architecture. Delegates only; owns
-        arbitration, never resolution mechanics.
+        Layer-3 is THE single arbitration implementation, including the
+        resolve verbs' identity-record builder. Delegates resolution mechanics.
+        ``domain_order`` supplies the family's explicit order as data; absent
+        means [prefer] + RESOLUTION_DOMAIN_ORDER. ``symbol_runner`` optionally
+        injects the beacon family's async scoped/suppressed symbol leg.
+        ``_with_leg_details`` exposes raw leg extras and the used map to the
+        record builder; ordinary prefer/allow_* callers keep their exact shape.
 
         Args:
             candidate: the raw handle string (a UUID, a UUID prefix, an AP-ID
@@ -14004,6 +13879,37 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 f"resolve_node_handle: prefer={prefer!r} but allow_{prefer}=False "
                 "(contradiction)."
             )
+        if domain_order is None:
+            order = [prefer] + [
+                d for d in RESOLUTION_DOMAIN_ORDER if d != prefer and allowed.get(d)
+            ]
+        else:
+            order = list(domain_order)
+            if len(order) != len(set(order)) or set(order) != {d for d, yes in allowed.items() if yes}:
+                raise ValueError("resolve_node_handle: domain_order must name each allowed domain exactly once.")
+
+        # Detailed results are opt-in so the established Layer-3 tri-state
+        # stays byte-identical. Leg mechanics and arbitration are NEVER rerun
+        # by the record builder. Retain miss diagnostics across fall-through.
+        details: dict[str, Any] = {}
+        detail_map = nodes_by_id
+
+        def _observe(leg: dict[str, Any], domain: str) -> None:
+            nonlocal detail_map
+            if not _with_leg_details:
+                return
+            if domain == "uuid" and isinstance(leg.get("nodes_by_id"), dict):
+                detail_map = leg["nodes_by_id"]
+            if domain == "anchor_point":
+                details["resolved_ap_id"] = leg.get("resolved_ap_id")
+            if domain == "symbol" and "scope_filtered_count" in leg:
+                details["scope_filtered_count"] = int(leg.get("scope_filtered_count") or 0)
+            details["leg"] = leg
+
+        def _finish(outcome: dict[str, Any]) -> dict[str, Any]:
+            if not _with_leg_details:
+                return outcome
+            return {**outcome, **details, "nodes_by_id": detail_map}
         # nodes_by_id is OPTIONAL (Commit 1.5): if the caller already holds the
         # cache map it passes it (no double read); if it only needs resolution
         # (e.g. the tag path) it omits it and the UUID leg self-loads via the
@@ -14017,8 +13923,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             Passes the caller-owned map when present; otherwise hands the
             primitive ``client=self`` so it self-loads (and returns) the map.
             """
-            if nodes_by_id is not None:
-                h = resolve_uuid_like_node_handle(candidate, nodes_by_id)
+            uuid_map = detail_map if _with_leg_details else nodes_by_id
+            if uuid_map is not None:
+                h = resolve_uuid_like_node_handle(candidate, uuid_map, max_candidates=max_candidates)
             else:
                 # Self-load form. Tolerate an uninitialized/malformed cache the
                 # same way a hand-rolled load-then-{} caller used to: treat a
@@ -14027,9 +13934,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # of the whole resolver. This preserves the tag path's prior
                 # graceful degradation on a missing cache.
                 try:
-                    h = resolve_uuid_like_node_handle(candidate, client=self)
+                    h = resolve_uuid_like_node_handle(candidate, client=self, max_candidates=max_candidates)
                 except Exception:  # noqa: BLE001
                     return None  # unresolved -> fall through to symbol leg
+            _observe(h, "uuid")
             if h.get("resolved_uuid"):
                 return {
                     "success": True,
@@ -14061,13 +13969,25 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             tolerated as unresolved, mirroring the UUID leg's graceful
             degradation on a missing cache.
             """
+            nonlocal detail_map
             try:
-                if nodes_by_id is not None:
-                    r = resolve_uuid_from_anchor_point(candidate, nodes_by_id)
+                if _with_leg_details:
+                    # AP's primitive does not echo its self-loaded map. Acquire
+                    # it here once for both arbitration and record enrichment.
+                    if detail_map is None:
+                        detail_map = load_nodes_by_id_from_cache(self)
+                    r = resolve_uuid_from_anchor_point(candidate, detail_map, max_candidates=max_candidates)
+                elif nodes_by_id is not None:
+                    r = resolve_uuid_from_anchor_point(candidate, nodes_by_id, max_candidates=max_candidates)
                 else:
-                    r = resolve_uuid_from_anchor_point(candidate, client=self)
-            except Exception:  # noqa: BLE001
+                    r = resolve_uuid_from_anchor_point(candidate, client=self, max_candidates=max_candidates)
+            except Exception as exc:  # noqa: BLE001
+                if _with_leg_details:
+                    details["resolved_ap_id"] = _normalize_ap_id_input(candidate)
+                    if detail_map is None:
+                        details["cache_load_error"] = exc
                 return None  # unresolved -> fall through
+            _observe(r, "anchor_point")
             mc = int(r.get("match_count", 0) or 0)
             cands = r.get("candidates", []) or []
             if mc == 1 and cands and cands[0].get("uuid"):
@@ -14094,14 +14014,22 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         async def _run_symbol() -> "dict[str, Any] | None":
             """Symbol leg via the Layer-2 engine. None => unresolved (fall through)."""
-            res = await self.read_text_snippet_by_symbol(
-                file_path=file_path,
-                symbol=candidate,
-                symbol_kind=symbol_kind,
-                return_candidates_only=True,
-            )
+            if symbol_runner is None:
+                res = await self.read_text_snippet_by_symbol(
+                    file_path=file_path,
+                    symbol=candidate,
+                    symbol_kind=symbol_kind,
+                    return_candidates_only=True,
+                )
+            else:
+                res = await symbol_runner(candidate)
             if not isinstance(res, dict):
+                if symbol_runner is not None:
+                    raise RuntimeError("Unexpected result from the source-symbol resolve leg")
                 return None
+            if symbol_runner is not None and not res.get("success", False):
+                raise RuntimeError(str(res.get("error") or "Unknown source-symbol resolve failure"))
+            _observe(res, "symbol")
             mc = int(res.get("match_count", 0) or 0)
             cands = res.get("candidates", []) or []
             if mc == 1 and cands and cands[0].get("uuid"):
@@ -14127,12 +14055,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 }
             return None  # 0 matches -> unresolved
 
-        # Preferred domain first, then the remaining ALLOWED domains in the
-        # fixed RESOLUTION_DOMAIN_ORDER. (GPT-5.5's design: one deterministic
-        # order, no bespoke per-prefer branching, AP-ID never forced last.)
-        order = [prefer] + [
-            d for d in RESOLUTION_DOMAIN_ORDER if d != prefer and allowed.get(d)
-        ]
+        # THE one domain loop: success/ambiguity stop; unresolved alone falls
+        # through. Family orders above are operands, not parallel loops.
         for domain in order:
             if not allowed.get(domain):
                 continue
@@ -14144,16 +14068,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 outcome = await _run_symbol()
             if outcome is not None:
                 # success OR ambiguity -> STOP (do not try another domain).
-                return outcome
+                return _finish(outcome)
             # unresolved -> fall through to the next allowed domain.
 
-        return {
+        return _finish({
             "success": False,
             "resolved_uuid": None,
             "resolved_via": None,
             "input_kind": None,
             "candidates": None,
-        }
+        })
 
     # @beacon-close[
     #   id=ncv1@glimpse-snippet-surface,

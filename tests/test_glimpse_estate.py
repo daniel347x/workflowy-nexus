@@ -46,6 +46,29 @@ from workflowy_mcp.glimpse_estate_payload import (  # noqa: E402
     parse_estate_payload,
 )
 
+
+def test_promote_provenance_is_inert_before_every_estate_grammar_rule():
+    """WO-2 route (a): exact entries, not just a successful parse."""
+    notes = (
+        "Recruiting",
+        "[ap:K7M2QF]",
+        "3f3754e2",
+        "Recruiting\n[ap:K7M2QF]\n3f3754e2",
+        "```\nRecruiting\n[ap:K7M2QF]\n3f3754e2\n```",
+        'Recruiting\n{"dock": "[ap:K7M2QF]"}',
+        '[{"alias": "Saved", "spec": {"kind": "raw_root", "root_uuid": "3f3754e2"}}]',
+    )
+    moved = "↩ moved from Session (abcd1234) · 2026-10-01"
+    derived = "↩ derived from Session (abcd1234) · 2026-10-01 · source 12345678"
+    for note in notes:
+        expected, error = parse_estate_note(note)
+        assert error is None and expected
+        for prefix in (moved, derived, moved + "\n\n" + derived):
+            actual, error = parse_estate_note(prefix + "\n\n" + note)
+            # Dataclass equality covers form/handle/group/order/bare_name_line
+            # and the complete lowered specs, so no silent lane change passes.
+            assert error is None and actual == expected, (note, prefix)
+
 # ─────────────────────────────────────────────────────────────────────────
 # Fixture data — the multiselect-test tree, plus a Dock node and tagged
 # nodes for the slice-group entry.
