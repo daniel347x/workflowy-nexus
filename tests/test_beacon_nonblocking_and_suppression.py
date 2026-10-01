@@ -471,3 +471,235 @@ def test_sync_node_writer_runs_off_the_loop_inside_the_lease(tmp_path, monkeypat
     ack = asyncio.run(srv._beacon_sync_node_impl("node-1"))
     assert ack["changed"] is True
     assert events == ["acquire", ("write", False), "release"]
+
+
+# ---------------------------------------------------------------------------
+# (v) [ap:WB323O] root_handles scopes symbol resolution to beneath given roots
+# ---------------------------------------------------------------------------
+
+_REPO_A = "aaaaaaaa-0000-0000-0000-0000000000a1"
+_REPO_B = "aaaaaaaa-0000-0000-0000-0000000000b1"
+
+
+def _scope_fixture(tmp_path):
+    """Root -> RepoA/a_repo.py + RepoB/b_repo.py, both holding ``shared2``.
+
+    No #wfy-suppress anywhere: the ONLY disambiguator under test is the
+    root_handles scope. ``shared2`` is ambiguous across the two repositories;
+    ``only_a`` / ``only_b`` exist on one side each.
+    """
+    a = tmp_path / "a_repo.py"
+    b = tmp_path / "b_repo.py"
+    a.write_text("def shared2():\n    return 'a'\n\n\ndef only_a():\n    return 1\n", encoding="utf-8")
+    b.write_text("def shared2():\n    return 'b'\n\n\ndef only_b():\n    return 2\n", encoding="utf-8")
+    ids = {
+        "a.shared2": "dddddddd-0000-0000-0000-000000000001",
+        "a.only_a": "dddddddd-0000-0000-0000-000000000002",
+        "b.shared2": "dddddddd-0000-0000-0000-000000000003",
+        "b.only_b": "dddddddd-0000-0000-0000-000000000004",
+    }
+    nodes = [
+        {"id": _ROOT, "name": "Root", "note": "", "parent_id": None},
+        {"id": _REPO_A, "name": "RepoA", "note": "", "parent_id": _ROOT},
+        {"id": _REPO_B, "name": "RepoB", "note": "", "parent_id": _ROOT},
+        {"id": _FILE_A, "name": "a_repo.py", "note": f"Path: {a}", "parent_id": _REPO_A},
+        {"id": _FILE_B, "name": "b_repo.py", "note": f"Path: {b}", "parent_id": _REPO_B},
+        {"id": ids["a.shared2"], "name": "shared2", "note": "AST_QUALNAME: shared2\n", "parent_id": _FILE_A},
+        {"id": ids["a.only_a"], "name": "only_a", "note": "AST_QUALNAME: only_a\n", "parent_id": _FILE_A},
+        {"id": ids["b.shared2"], "name": "shared2", "note": "AST_QUALNAME: shared2\n", "parent_id": _FILE_B},
+        {"id": ids["b.only_b"], "name": "only_b", "note": "AST_QUALNAME: only_b\n", "parent_id": _FILE_B},
+    ]
+    return a, b, ids, nodes
+
+
+def test_client_engine_scopes_candidates_before_counting(tmp_path, monkeypatch):
+    """The shared engine drops out-of-scope candidates BEFORE the 0/1/N count:
+    the same duplicate symbol is ambiguous without a scope and unique with one."""
+    _a, _b, ids, nodes = _scope_fixture(tmp_path)
+    client = _install(monkeypatch, nodes)
+    ambiguous = asyncio.run(client.read_uuid_from_symbol(None, "shared2"))
+    assert ambiguous["match_count"] == 2
+    scoped = asyncio.run(
+        client.read_uuid_from_symbol(None, "shared2", scope_root_ids=[_REPO_A])
+    )
+    assert scoped["match_count"] == 1
+    assert [c["uuid"] for c in scoped["candidates"]] == [ids["a.shared2"]]
+    # A candidate matched only OUTSIDE the scope is reported, not silently
+    # counted as a plain zero: match_count 0 + scope_filtered_count 1.
+    outside = asyncio.run(
+        client.read_uuid_from_symbol(None, "only_b", scope_root_ids=[_REPO_A])
+    )
+    assert outside["match_count"] == 0
+    assert outside["scope_filtered_count"] == 1
+
+
+def test_engine_scope_only_miss_raises_naming_the_scope(tmp_path, monkeypatch):
+    """The snippet path raises a not-found NAMING the scope when every
+    candidate falls outside it."""
+    _a, _b, _ids, nodes = _scope_fixture(tmp_path)
+    client = _install(monkeypatch, nodes)
+    with pytest.raises(Exception) as exc_info:
+        asyncio.run(
+            client.read_text_snippet_by_symbol(
+                None, "only_b", scope_root_ids=[_REPO_A]
+            )
+        )
+    message = str(exc_info.value)
+    assert "outside the requested root_handles scope" in message
+    assert _short(_REPO_A) in message
+
+
+def _short(uuid):
+    from workflowy_mcp.client.api_client_nexus import _short_handle_prefix
+
+    return _short_handle_prefix(uuid)
+
+
+def _pin_cache(nodes):
+    """Pin the nodes as the task's operation-cache snapshot (plain mapping).
+
+    ``_resolve_beacon_scope_roots`` resolves roots through the family's ONE
+    graph-handle resolver, which reads the pinned operation cache; in
+    production every dispatch runs inside the cache_operation_boundary that
+    pins it. These direct-dispatch tests pin the same nodes by hand.
+    """
+    from workflowy_mcp.coherence import operation_cache as oc
+
+    class _Pin:
+        def __enter__(self):
+            self.token = oc._OPERATION_CACHE_SNAPSHOT.set(
+                {str(n["id"]): n for n in nodes}
+            )
+            return self
+
+        def __exit__(self, *exc):
+            oc._OPERATION_CACHE_SNAPSHOT.reset(self.token)
+            return False
+
+    return _Pin()
+
+
+def test_beacon_resolve_root_scopes_the_symbol_leg(tmp_path, monkeypatch):
+    """beacon.resolve: root_handles (one handle or a list) disambiguates a
+    duplicate symbol; an unresolvable root fails loud; the scope is echoed."""
+    _a, _b, ids, nodes = _scope_fixture(tmp_path)
+    _install(monkeypatch, nodes, suppress=[])
+    registry = srv.build_beacon_registry()
+
+    with _pin_cache(nodes):
+        ambiguous = asyncio.run(
+            dispatch_operation(registry, "resolve", {"source_handle": "shared2"})
+        )
+        assert ambiguous["match_count"] == 2
+
+        scoped = asyncio.run(
+            dispatch_operation(
+                registry,
+                "resolve",
+                {"source_handle": "shared2", "root_handles": _REPO_B},
+            )
+        )
+        assert scoped["match_count"] == 1
+        assert [c["uuid"] for c in scoped["candidates"]] == [ids["b.shared2"]]
+
+        listed = asyncio.run(
+            dispatch_operation(
+                registry,
+                "resolve",
+                {"source_handle": "shared2", "root_handles": [_REPO_A, _REPO_B]},
+            )
+        )
+        assert listed["match_count"] == 2
+
+        outside = asyncio.run(
+            dispatch_operation(
+                registry,
+                "resolve",
+                {"source_handle": "only_b", "root_handles": _REPO_A},
+            )
+        )
+        assert outside["match_count"] == 0
+        assert outside["scope_filtered_count"] == 1
+
+        bad = asyncio.run(
+            dispatch_operation(
+                registry,
+                "resolve",
+                {"source_handle": "shared2", "root_handles": "nope-nope"},
+            )
+        )
+    assert bad["error"]["code"] == "invalid_parameter_value"
+    assert "not present in the /nodes-export cache" in bad["error"]["message"]
+
+
+def test_beacon_snippet_root_scopes_the_symbol_leg(tmp_path, monkeypatch):
+    """beacon.snippet: root_handles resolves the duplicate to the in-scope
+    side; an explicit UUID source_handle ignores the scope."""
+    a, b, ids, nodes = _scope_fixture(tmp_path)
+    _install(monkeypatch, nodes, suppress=[])
+    registry = srv.build_beacon_registry()
+
+    with _pin_cache(nodes):
+        out = asyncio.run(
+            dispatch_operation(
+                registry,
+                "snippet",
+                {"source_handle": "shared2", "root_handles": [_REPO_A]},
+            )
+        )
+        assert isinstance(out, str), out
+        assert "return 'a'" in out and "return 'b'" not in out
+
+        # The scope governs symbol resolution only: an explicit UUID is read
+        # as given, even when it lies outside every passed root.
+        out_uuid = asyncio.run(
+            dispatch_operation(
+                registry,
+                "snippet",
+                {"source_handle": ids["b.only_b"], "root_handles": _REPO_A},
+            )
+        )
+        assert isinstance(out_uuid, str), out_uuid
+        assert "return 2" in out_uuid
+
+        # A mistyped root is a loud parameter error, never a silent no-scope.
+        bad = asyncio.run(
+            dispatch_operation(
+                registry,
+                "snippet",
+                {"source_handle": "shared2", "root_handles": "zzzzzzzz"},
+            )
+        )
+        assert bad["error"]["code"] == "invalid_parameter_value"
+        assert "not present in the /nodes-export cache" in bad["error"]["message"]
+
+        # An AMBIGUOUS root prefix is a did-you-mean, never a guess.
+        amb = asyncio.run(
+            dispatch_operation(
+                registry,
+                "snippet",
+                {"source_handle": "shared2", "root_handles": "aaaaaaaa"},
+            )
+        )
+    assert amb["error"]["code"] == "invalid_parameter_value"
+    assert amb["error"]["extra"]["candidates"]
+
+
+def test_beacon_snippet_root_scope_needs_only_the_cache(tmp_path, monkeypatch):
+    """Root resolution rides the pinned operation cache: a UUID-shaped handle
+    with a root still never needs a tab (the UUID leg ignores the scope, as
+    it ignores suppression)."""
+    _a, _b, ids, nodes = _scope_fixture(tmp_path)
+    _install(monkeypatch, nodes)
+    registry = srv.build_beacon_registry()
+    with _pin_cache(nodes):
+        out = asyncio.run(
+            dispatch_operation(
+                registry,
+                "resolve",
+                {"source_handle": ids["a.only_a"], "root_handles": _REPO_B},
+            )
+        )
+    # UUID leg ignores the scope (as it ignores suppression): unique, 1.
+    assert out["match_count"] == 1
+    assert out["candidates"][0]["uuid"] == ids["a.only_a"]

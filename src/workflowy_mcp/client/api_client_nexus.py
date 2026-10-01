@@ -90,7 +90,7 @@ from beacon_mutation_contract import (
     strip_leading_decoration_symbols,
 )
 from ..lightning_rod_mutation_spec import BeaconWritePlan
-from ..f8_slice_policy import node_has_suppress_ancestor
+from ..f8_slice_policy import is_descendant_of_any_root, node_has_suppress_ancestor
 
 
 # @beacon[
@@ -1458,10 +1458,10 @@ def _symbol_resolution_index_for(all_nodes: list) -> _SymbolResolutionIndex:
 
 # @beacon[
 #   id=handle-resolution@_resolve_symbol_candidates_sync,
-#   role=_resolve_symbol_candidates_sync(all_nodes, file_path, symbol, symbol_kind, *, return_candidates_only, suppress_tags),
+#   role=_resolve_symbol_candidates_sync(all_nodes, file_path, symbol, symbol_kind, *, return_candidates_only, suppress_tags, scope_root_ids),
 #   slice_labels=handle-resolution,ra-read-text-snippet,ra-snippet-range,nexus-path-resolution-logic,
 #   kind=ast,
-#   comment=THE symbol-resolution pipeline behind read_text_snippet_by_symbol / read_uuid_from_symbol (beacon.resolve, beacon.snippet by name, the Q3 batch Phase B, render_symbols), synchronous so callers run it in a worker thread. Same steps and results as before the index (file_path narrowing, beacon/ast/name exact scan, dotted-tail, contains and cross-kind fallbacks, #wfy-suppress filter before 0/1/N, descriptors, errors); the per-visit match block runs only over the visits of nodes whose exact keys can match a symbol variant (a superset of every exact hit), and over every visit, exactly as before, only when the requested kinds find no exact hit. Returns the candidates-only dict, or ('resolved', target_id, nodes_by_id, requested_symbol_kind, node_to_file_path) for the snippet path; raises NetworkError on none / many.,
+#   comment=THE symbol-resolution pipeline behind read_text_snippet_by_symbol / read_uuid_from_symbol (beacon.resolve, beacon.snippet by name, the Q3 batch Phase B, render_symbols), synchronous so callers run it in a worker thread. Same steps and results as before the index (file_path narrowing, beacon/ast/name exact scan, dotted-tail, contains and cross-kind fallbacks, #wfy-suppress filter before 0/1/N, descriptors, errors); the per-visit match block runs only over the visits of nodes whose exact keys can match a symbol variant (a superset of every exact hit), and over every visit, exactly as before, only when the requested kinds find no exact hit. scope_root_ids ([ap:WB323O] root_handles) drops candidates outside every root AFTER suppression and BEFORE the 0/1/N decision -- the same descendant-of-any-root gate render_symbols applies; a symbol matched only outside the scope raises a not-found naming the scope (candidates-only mode reports scope_filtered_count instead of raising). Returns the candidates-only dict, or ('resolved', target_id, nodes_by_id, requested_symbol_kind, node_to_file_path) for the snippet path; raises NetworkError on none / many.,
 # ]
 def _resolve_symbol_candidates_sync(
     all_nodes: list,
@@ -1471,6 +1471,7 @@ def _resolve_symbol_candidates_sync(
     *,
     return_candidates_only: bool,
     suppress_tags: "list[str] | None",
+    scope_root_ids: "list[str] | None" = None,
 ) -> Any:
     index = _symbol_resolution_index_for(all_nodes)
     nodes_by_id = index.nodes_by_id
@@ -1939,6 +1940,24 @@ def _resolve_symbol_candidates_sync(
             if not node_has_suppress_ancestor(nodes_by_id, nid, suppress_tags)
         }
 
+    # ROOT SCOPING (Dan's ask, [ap:WB323O]): when a root_handles scope is
+    # given, drop candidates outside EVERY root -- AFTER suppression and
+    # BEFORE the 0/1/N decision, the same descendant-of-any-root gate
+    # render_symbols applies (scope FILTERS, it never picks an LCA). The
+    # filter runs outside the per-generation index (like suppression), so
+    # the index stays keyed on the node list only. A symbol matched only
+    # outside the scope raises a not-found NAMING the scope (the agent can
+    # widen or drop it) instead of a bare "no matching node".
+    scope_dropped = 0
+    if scope_root_ids and union_ids:
+        pre_scope_count = len(union_ids)
+        union_ids = {
+            nid
+            for nid in union_ids
+            if is_descendant_of_any_root(nodes_by_id, nid, scope_root_ids)
+        }
+        scope_dropped = pre_scope_count - len(union_ids)
+
     # Shared per-candidate descriptor builder. Used by BOTH the ambiguity
     # report (string form) and the candidates-only structured return, so a
     # single match and one row of a multi-match report carry identical
@@ -2020,7 +2039,7 @@ def _resolve_symbol_candidates_sync(
             _build_candidate_descriptor(nid)
             for nid in sorted_union_ids[:max_candidates]
         ]
-        return {
+        result: dict[str, Any] = {
             "success": True,
             "match_count": len(union_ids),
             "resolved_symbol": symbol,
@@ -2029,8 +2048,27 @@ def _resolve_symbol_candidates_sync(
             "candidates": descriptors,
             "truncated": max(0, len(sorted_union_ids) - max_candidates),
         }
+        if scope_root_ids and scope_dropped:
+            # [ap:WB323O] additive signal for the structured (non-raising)
+            # callers (beacon.resolve): "no such symbol" and "matched only
+            # outside your scope" are different answers to an agent.
+            result["scope_filtered_count"] = scope_dropped
+        return result
 
     if not union_ids:
+        if scope_root_ids and scope_dropped:
+            # [ap:WB323O] the snippet path names the scope so the agent can
+            # widen or drop it (candidates-only mode never raises; it reports
+            # match_count 0 + scope_filtered_count instead).
+            scope_display = ", ".join(
+                _short_handle_prefix(r) for r in scope_root_ids
+            )
+            raise NetworkError(
+                "read_text_snippet_by_symbol: symbol "
+                f"{symbol!r} matched {scope_dropped} node(s) but every "
+                "candidate lies outside the requested root_handles scope "
+                f"({scope_display}); widen or drop the scope."
+            )
         raise NetworkError(
             "read_text_snippet_by_symbol: no matching node found for symbol "
             f"{symbol!r} (symbol_kind={symbol_kind!r})",
@@ -13181,7 +13219,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.read_text_snippet_by_symbol-ozt9,
-    #   role=⚡ read_text_snippet_by_symbol(self, file_path, symbol: str, symbol_kind: str, context: int),
+    #   role=⚡ read_text_snippet_by_symbol(self, file_path, symbol: str, symbol_kind: str, context: int, *, return_candidates_only, suppress_tags, scope_root_ids),
     #   slice_labels=nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,nexus-path-resolution-logic,handle-resolution,
     #   kind=ast,
     # ]
@@ -13194,6 +13232,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         *,
         return_candidates_only: bool = False,
         suppress_tags: "list[str] | None" = None,
+        scope_root_ids: "list[str] | None" = None,
     ) -> dict[str, Any]:
         """Resolve a snippet by optional file path/name and symbol.
 
@@ -13203,6 +13242,17 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         final candidate set BEFORE the 0/1/N decision (Dan's ruling: symbol
         resolution ignores suppressed subtrees), so a suppressed duplicate
         never makes a symbol ambiguous. ``None``/empty filters nothing.
+
+        ``scope_root_ids`` (keyword-only, [ap:WB323O]): resolved root UUIDs
+        limiting symbol resolution to candidates at-or-beneath any of them
+        (equality counts), applied AFTER suppression and BEFORE the 0/1/N
+        decision -- the same descendant-of-any-root gate render_symbols
+        applies. A symbol matched only outside the scope raises a not-found
+        naming the scope; the candidates-only record carries
+        ``scope_filtered_count`` for what the scope dropped. ``None``/empty
+        scopes nothing. Callers resolve handles to UUIDs first (the beacon
+        fronts use ``_resolve_beacon_scope_roots``); the engine takes UUIDs
+        only.
 
         ``return_candidates_only`` (internal, keyword-only): when True, the
         method runs the IDENTICAL resolution pipeline (steps 1-6) but STOPS at
@@ -13286,6 +13336,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             symbol_kind,
             return_candidates_only=return_candidates_only,
             suppress_tags=suppress_tags,
+            scope_root_ids=scope_root_ids,
         )
         if return_candidates_only:
             return outcome
@@ -13333,7 +13384,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.read_uuid_from_symbol-uuidsym,
-    #   role=⚡ read_uuid_from_symbol(self, file_path, symbol: str, symbol_kind: str),
+    #   role=⚡ read_uuid_from_symbol(self, file_path, symbol: str, symbol_kind: str, *, suppress_tags, scope_root_ids),
     #   slice_labels=nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,nexus-path-resolution-logic,handle-resolution,
     #   kind=ast,
     # ]
@@ -13344,11 +13395,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         symbol_kind: str = "auto",
         *,
         suppress_tags: "list[str] | None" = None,
+        scope_root_ids: "list[str] | None" = None,
     ) -> dict[str, Any]:
         """Resolve a symbol to its Workflowy UUID(s) WITHOUT reading source.
 
         ``suppress_tags`` passes straight to the shared engine: candidates under
         a globally suppressed ancestor are dropped before the 0/1/N count.
+        ``scope_root_ids`` ([ap:WB323O]) passes straight through as well:
+        candidates outside every root are dropped the same way, and a
+        scope-only miss carries ``scope_filtered_count`` in the record.
 
         The UUID-returning twin of ``read_text_snippet_by_symbol``. It runs the
         IDENTICAL resolution pipeline (same FILE-node discovery, HIDE
@@ -13393,6 +13448,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             symbol_kind=symbol_kind,
             return_candidates_only=True,
             suppress_tags=suppress_tags,
+            scope_root_ids=scope_root_ids,
         )
 
     # @beacon[

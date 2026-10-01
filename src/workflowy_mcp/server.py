@@ -34385,16 +34385,17 @@ def _looks_like_uuid_source_handle(value: str) -> bool:
 
 # @beacon[
 #   id=mcp-api@beacon-snippet-impl,
-#   role=async _beacon_snippet_impl(source_handle, file_path, symbol_kind, view),
+#   role=async _beacon_snippet_impl(source_handle, file_path, symbol_kind, view, root_handles),
 #   slice_labels=nexus--mcp-api,ra-read-text-snippet,handle-resolution,
 #   kind=ast,
-#   comment=Unified S08 live source reader behind beacon.snippet. UUID-shaped handles (full UUID or 8-hex segment, via the shared gate _looks_like_uuid_source_handle) keep the forgiving UUID-first/symbol-fallback posture ([ap:G5C9BX]; a colliding prefix surfaces as a loud did-you-mean, never a guess); source symbols use the existing client resolver with retry-without-file_path. Resolves live with context=0 (no engine padding — context is a render-layer knob), then returns the numbered, length-guarded snippet view from snippet_view.render_snippet_view.,
+#   comment=Unified S08 live source reader behind beacon.snippet. UUID-shaped handles (full UUID or 8-hex segment, via the shared gate _looks_like_uuid_source_handle) keep the forgiving UUID-first/symbol-fallback posture ([ap:G5C9BX]; a colliding prefix surfaces as a loud did-you-mean, never a guess); source symbols use the existing client resolver with retry-without-file_path. root_handles ([ap:WB323O]) resolves through _resolve_beacon_scope_roots (fail loud on an unresolvable root) and scopes the SYMBOL leg only -- candidates outside every root are dropped before the 0/1/N decision, so a duplicate symbol in another repository or a file copy resolves instead of colliding; an explicit UUID source_handle is read as given. Resolves live with context=0 (no engine padding — context is a render-layer knob), then returns the numbered, length-guarded snippet view from snippet_view.render_snippet_view.,
 # ]
 async def _beacon_snippet_impl(
     source_handle: str,
     file_path: str | None = None,
     symbol_kind: str = "auto",
     view: SnippetViewOptions | None = None,
+    root_handles: Any = None,
 ) -> str:
     """Read live mapped source by UUID-shaped handle or source symbol."""
 
@@ -34407,6 +34408,23 @@ async def _beacon_snippet_impl(
             "source_read_failed",
             "beacon.snippet requires a non-blank source_handle.",
         )
+
+    # [ap:WB323O] root scoping: resolve the requested roots ONCE against the
+    # pinned operation cache (fail loud on an unresolvable or ambiguous
+    # root), then scope the SYMBOL leg below. An explicit UUID source_handle
+    # is read as given -- the scope, like #wfy-suppress, governs symbol
+    # resolution only. Root resolution is cache-only; it never needs a
+    # connected Workflowy tab.
+    try:
+        scope_root_ids = _resolve_beacon_scope_roots(root_handles)
+    except _BeaconOperationError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise _BeaconOperationError(
+            "source_read_failed",
+            f"Could not resolve the root_handles scope for {candidate!r}: {exc}",
+            _beacon_source_error_extra(exc),
+        ) from exc
 
     if _looks_like_uuid_source_handle(candidate):
         try:
@@ -34452,6 +34470,7 @@ async def _beacon_snippet_impl(
                 symbol_kind=symbol_kind,
                 context=0,
                 suppress_tags=suppress_tags,
+                scope_root_ids=scope_root_ids,
             )
             if _rate_limiter:
                 _rate_limiter.on_success()
@@ -34504,15 +34523,16 @@ async def _beacon_snippet_impl(
 
 # @beacon[
 #   id=mcp-api@beacon-resolve-impl,
-#   role=async _beacon_resolve_impl(source_handle, file_path, symbol_kind),
+#   role=async _beacon_resolve_impl(source_handle, file_path, symbol_kind, root_handles),
 #   slice_labels=nexus--mcp-api,ra-read-text-snippet,handle-resolution,
 #   kind=ast,
-#   comment=S08 resolver behind beacon.resolve, now with a UUID leg in front of the symbol leg ([ap:G5C9BX]): a UUID-shaped handle (full UUID or 8-hex segment) resolves through the ONE shared Layer-1 primitive resolve_uuid_like_node_handle and returns the same structured non-raising 0/1/N candidate record the symbol leg returns (unique -> match_count 1; a colliding prefix -> match_count N with the kernel's {uuid,name} candidates, never a silent pick and never a symbol fallback; only fully-unresolved falls through to symbols). The suppress list is read only when the symbol leg actually runs, so a UUID-shaped resolve never needs a connected tab.,
+#   comment=S08 resolver behind beacon.resolve, now with a UUID leg in front of the symbol leg ([ap:G5C9BX]): a UUID-shaped handle (full UUID or 8-hex segment) resolves through the ONE shared Layer-1 primitive resolve_uuid_like_node_handle and returns the same structured non-raising 0/1/N candidate record the symbol leg returns (unique -> match_count 1; a colliding prefix -> match_count N with the kernel's {uuid,name} candidates, never a silent pick and never a symbol fallback; only fully-unresolved falls through to symbols). The suppress list is read only when the symbol leg actually runs, so a UUID-shaped resolve never needs a connected tab. root_handles ([ap:WB323O]) resolves through _resolve_beacon_scope_roots (fail loud on an unresolvable root) and scopes the SYMBOL leg only: candidates outside every root are dropped before the 0/1/N count, and a symbol matched only outside the scope carries scope_filtered_count in the record; the UUID leg ignores the scope, exactly as it ignores #wfy-suppress.,
 # ]
 async def _beacon_resolve_impl(
     source_handle: str,
     file_path: str | None = None,
     symbol_kind: str = "auto",
+    root_handles: Any = None,
 ) -> dict[str, Any]:
     """Resolve one source-code symbol or UUID-shaped handle to the existing 0/1/N candidate record."""
 
@@ -34520,6 +34540,13 @@ async def _beacon_resolve_impl(
     if not candidate:
         raise ValueError("beacon.resolve requires a non-blank source_handle")
     client = get_client()
+
+    # [ap:WB323O] root scoping: resolve the requested roots ONCE against the
+    # pinned operation cache (fail loud on an unresolvable or ambiguous
+    # root), then scope the SYMBOL leg below. The UUID leg ignores the
+    # scope -- exactly as it ignores #wfy-suppress -- so a UUID-shaped
+    # resolve still never needs a connected Workflowy tab for filtering.
+    scope_root_ids = _resolve_beacon_scope_roots(root_handles)
 
     # UUID leg ([ap:G5C9BX]): a UUID-shaped handle -- a full UUID or any of
     # its prefixes down to the 8-hex first segment -- resolves through the
@@ -34571,6 +34598,7 @@ async def _beacon_resolve_impl(
                 symbol=candidate,
                 symbol_kind=symbol_kind,
                 suppress_tags=suppress_tags,
+                scope_root_ids=scope_root_ids,
             )
             if _rate_limiter:
                 _rate_limiter.on_success()
@@ -34650,6 +34678,66 @@ def _resolve_beacon_graph_handle(node_handle: str) -> tuple[str | None, dict[str
     outcome = resolve_uuid_or_anchor_point_handle(str(node_handle or "").strip(), cache_by_id)
     resolved = str(outcome.get("resolved_uuid") or "").strip()
     return (resolved or None), outcome
+
+
+# @beacon[
+#   id=mcp-api@beacon-scope-roots,
+#   slice_labels=handle-resolution,nexus--mcp-api,
+#   kind=ast,
+#   comment=THE ONE root_handles resolver for beacon.snippet / beacon.resolve ([ap:WB323O]): normalizes the parameter (one handle string or a list) and resolves every entry through _resolve_beacon_graph_handle -- the SAME resolver and pinned operation cache every Beacon front uses, so root scoping cannot drift from the family. Every entry must resolve EXACTLY: an ambiguous prefix raises with the did-you-mean candidates, a missing handle raises with the cache-miss framing (render_symbols' fail-loud root rule, code invalid_parameter_value). Returns the deduped root UUID list in input order, or None when nothing was requested (no cache touch on the no-scope path, so today's calls are unchanged). The returned UUIDs scope SYMBOL resolution only -- an explicit UUID source_handle is read as given, exactly as #wfy-suppress behaves.,
+# ]
+def _resolve_beacon_scope_roots(root_handles: Any) -> "list[str] | None":
+    """Resolve the beacon ``root_handles`` scope against the pinned cache.
+
+    Accepts one root handle (UUID, unique prefix or ``[ap:CORE]`` AP-ID) or
+    a list of them. Every entry must resolve exactly through
+    :func:`_resolve_beacon_graph_handle`; an ambiguous prefix or a missing
+    handle raises a loud :class:`_BeaconOperationError` carrying the
+    candidates, so a mistyped scope never silently resolves to nothing.
+    Returns the deduped root UUID list in input order, or ``None`` when no
+    scope was requested (``None``/blank input touches no cache).
+    """
+    if root_handles is None:
+        return None
+    if isinstance(root_handles, str):
+        raw: list[Any] = [root_handles]
+    elif isinstance(root_handles, (list, tuple)):
+        raw = list(root_handles)
+    else:
+        raise _BeaconOperationError(
+            "invalid_parameter_value",
+            "root_handles must be one root handle or a list of root handles "
+            f"(got {type(root_handles).__name__}).",
+        )
+    handles = [str(h).strip() for h in raw if str(h or "").strip()]
+    if not handles:
+        return None
+    resolved: list[str] = []
+    for display in handles:
+        resolved_uuid, outcome = _resolve_beacon_graph_handle(display)
+        if resolved_uuid:
+            resolved.append(resolved_uuid)
+            continue
+        candidates = outcome.get("candidates") or []
+        if candidates:
+            raise _BeaconOperationError(
+                "invalid_parameter_value",
+                f"root_handles entry {display!r} did not resolve exactly, but its "
+                "prefix matches multiple nodes -- did you mean one of these? "
+                "Retry with an exact UUID.",
+                {
+                    "candidates": candidates,
+                    "matched_prefix_len": outcome.get("matched_prefix_len"),
+                    "truncated": outcome.get("truncated", 0),
+                },
+            )
+        raise _BeaconOperationError(
+            "invalid_parameter_value",
+            f"root_handles entry {display!r} is not present in the /nodes-export "
+            "cache (and no prefix match was found). It may be mistyped, or the "
+            "cache may be stale -- refresh the cache and retry.",
+        )
+    return list(dict.fromkeys(resolved))
 
 
 def _governance_jobs_root() -> str:
@@ -34915,7 +35003,7 @@ def build_beacon_registry() -> OperationRegistry:
         "beacon",
         "Disk-backed Cartographer source-map reads, mapping, and beacon metadata mutation; a mapped symbol needs no beacon block merely to be read.\n\n"
         "⚠️ DANGER — map.refresh launches a detached, bulk Workflowy-rewriting job whose write volume multiplies (one inserted symbol ≈ up to N sequential move calls). Over-use HAS CAUSED a full account-level write-lockout (403 WFB(3)). NEVER loop it, NEVER launch overlapping refreshes, and NEVER re-fire because the cache still looks stale — poll system.job.status instead (a stale cache is NOT a failed refresh). Prefer ONE whole-repository refresh over many per-file refreshes; non-overlapping repositories MAY run concurrently (all writes are globally paced account-wide), but you rarely need to.\n\n"
-        "🙈 SUPPRESSION — symbol resolution (snippet, resolve, tags.ensure, tags.remove) ignores every subtree under a global-suppress tag (#wfy-suppress, the extension option f8_global_never_expand_tags): suppressed candidates are dropped before the 0/1/N decision, so a suppressed duplicate never makes a symbol ambiguous. To hide a repository or a file copy from resolution, put #wfy-suppress on an ancestor and refresh the cache once; to change beacons inside a suppressed subtree, unsuppress it first (or rename the tag, e.g. #wfy-suppress-old). The list is read from the connected Workflowy tab; symbol resolution fails loudly when no tab is connected. Other disambiguators: file_path (one file) and root_handles (batch writes). sync_node and map.refresh target node handles, not symbols, and are unaffected.",
+        "🙈 SUPPRESSION — symbol resolution (snippet, resolve, tags.ensure, tags.remove) ignores every subtree under a global-suppress tag (#wfy-suppress, the extension option f8_global_never_expand_tags): suppressed candidates are dropped before the 0/1/N decision, so a suppressed duplicate never makes a symbol ambiguous. To hide a repository or a file copy from resolution, put #wfy-suppress on an ancestor and refresh the cache once; to change beacons inside a suppressed subtree, unsuppress it first (or rename the tag, e.g. #wfy-suppress-old). The list is read from the connected Workflowy tab; symbol resolution fails loudly when no tab is connected. Other disambiguators: file_path (one file), and root_handles (batch writes on tags.ensure/tags.remove; on snippet/resolve they scope symbol resolution beneath given roots). sync_node and map.refresh target node handles, not symbols, and are unaffected.",
         handle_grammar=(
             "source_handle = mapped source symbol | mapped-node UUID | its 8-hex segment "
             "(operation-specific); node_handle = exact UUID | unique UUID prefix | [ap:CORE]"
@@ -34930,6 +35018,7 @@ def build_beacon_registry() -> OperationRegistry:
                 params.get("file_path"),
                 str(params.get("symbol_kind") or "auto"),
                 view,
+                root_handles=params.get("root_handles"),
             )
         except _BeaconOperationError as exc:
             return _beacon_error_result(registry, "snippet", exc)
@@ -34952,11 +35041,18 @@ def build_beacon_registry() -> OperationRegistry:
                 message="beacon.resolve requires a non-blank source_handle.",
                 operation_spec=spec,
             )
-        return await _beacon_resolve_impl(
-            params["source_handle"],
-            params.get("file_path"),
-            str(params.get("symbol_kind") or "auto"),
-        )
+        try:
+            return await _beacon_resolve_impl(
+                params["source_handle"],
+                params.get("file_path"),
+                str(params.get("symbol_kind") or "auto"),
+                root_handles=params.get("root_handles"),
+            )
+        except _BeaconOperationError as exc:
+            # [ap:WB323O]: the root_handles scope resolves BEFORE resolution
+            # runs; a mistyped or ambiguous root is a typed parameter error,
+            # never a generic operation_failed.
+            return _beacon_error_result(registry, "resolve", exc)
 
     async def _tags(
         params: dict[str, Any], *, mode: str, verb: str
@@ -35058,6 +35154,7 @@ def build_beacon_registry() -> OperationRegistry:
                     "source_handle": source_handle,
                     "file_path": string_null,
                     "symbol_kind": symbol_kind,
+                    "root_handles": root_handles,
                     "context": {"type": "integer", "description": "Extra lines before and after what is shown, outside the guard. Default 0."},
                     "numbering": {"type": "string", "enum": ["file", "relative", "none"], "description": "file: rows carry file line numbers; relative: rows carry symbol-relative numbers (1 = the span's first line; 0, -1, ... above it); none: raw lines, no header, no gutter. Default file."},
                     "coordinates": {"type": "string", "enum": ["file", "relative"], "description": "The coordinate system of start_line/end_line; defaults to relative when numbering='relative', else file."},
@@ -35088,6 +35185,7 @@ def build_beacon_registry() -> OperationRegistry:
                     "Markdown is reliably addressable by mapped-node UUID; Markdown heading-symbol resolution is not advertised. "
                     + SUP +
                     "An explicit UUID is read as given; only the symbol leg (including the symbol fallback of a UUID-shaped handle) is filtered, and it needs a connected Workflowy tab for the suppress list. "
+                    "SCOPE (root_handles, [ap:WB323O]): pass one root handle or a list (UUID, 8-hex segment or [ap:CORE] AP-ID) to limit SYMBOL resolution to candidates at-or-beneath those nodes -- dropped before the 0/1/N decision, so a duplicate symbol in another mapped repository, fork or file copy resolves instead of colliding. An explicit UUID source_handle is read as given (only the symbol leg is scoped); an unresolvable or ambiguous root is a loud error; a symbol matched only outside the scope is a not-found naming the scope. "
                     "ADVISORY FRAMING (system-state conditions): the top of the returned text may carry ONE advisory line "
                     "per active system-state warning/error condition (e.g. a coherence failure notice); these lines are "
                     "framing, NOT part of the returned source content — take them seriously and report them to the user "
@@ -35111,7 +35209,8 @@ def build_beacon_registry() -> OperationRegistry:
             cache_backed=True,
             summary=(
                 "Resolve a source-code symbol -- or a mapped-node UUID / its 8-hex "
-                "segment -- to mapped Workflowy node candidates."
+                "segment -- to mapped Workflowy node candidates. root_handles "
+                "scopes the symbol leg beneath given roots."
             ),
             side_effects=("pure_read",),
             async_mode="never",
@@ -35121,6 +35220,7 @@ def build_beacon_registry() -> OperationRegistry:
                     "source_handle": source_handle,
                     "file_path": string_null,
                     "symbol_kind": symbol_kind,
+                    "root_handles": root_handles,
                 },
                 "required": ["source_handle"],
                 "additionalProperties": False,
@@ -35134,13 +35234,16 @@ def build_beacon_registry() -> OperationRegistry:
                     "only a fully-unresolved UUID-shaped handle falls through to symbol resolution. "
                     + SUP +
                     "To hide a repository from resolution, suppress an ancestor and refresh the cache once. "
-                    "The symbol leg needs a connected Workflowy tab for the suppress list; a UUID-shaped handle does not."
+                    "The symbol leg needs a connected Workflowy tab for the suppress list; a UUID-shaped handle does not. "
+                    "SCOPE (root_handles, [ap:WB323O]): one root handle or a list (UUID, 8-hex segment or [ap:CORE] AP-ID) limits SYMBOL resolution to candidates at-or-beneath those roots, dropped before the 0/1/N count (a duplicate symbol in another mapped repository or a file copy resolves instead of colliding). "
+                    "An explicit UUID source_handle ignores the scope (as it ignores suppression); an unresolvable or ambiguous root is a loud error; a symbol matched only outside the scope returns match_count 0 with scope_filtered_count naming how many candidates the scope dropped."
                 )
             },
             examples=({"call": {"verb": "resolve", "params": {"source_handle": "build_beacon_registry"}}},),
             related=("beacon.snippet", "anchor.point.resolve"),
             handler=_resolve,
             param_aliases={"symbol": "source_handle"},
+            domain_error_codes=("invalid_parameter_value",),
         )
     )
 
