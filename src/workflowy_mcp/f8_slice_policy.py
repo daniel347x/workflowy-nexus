@@ -763,7 +763,7 @@ def _strip_hash(token: Any) -> str:
 
 # @beacon[
 #   id=f8policy@core-trailing-name-tags,
-#   slice_labels=f8-expand,nexus--tags,
+#   slice_labels=nexus--tags,
 #   kind=ast,
 #   comment=THE name-only tag reader: return the '#'-stripped tags in a node NAME's TRAILING tag region, via the ONE canonical authority nexus_map_codebase.split_name_and_tags (reached BY IMPORT, never copied -- Pin 1). This is what match_scope='name' means on every semantic tag-search surface (is_slice_member / node_is_curated_for_prefixes / build_tag_predicate / node_is_live_self / build_anchor_boundary_predicate / gather): a tag is a tag only when it sits at the end of the name, exactly as the add/remove/rename_tag mutation core reads them. Contrast extract_name_tags (whitespace-token, ANYWHERE in the title) -- the pre-flip behaviour, kept only for the non-membership consumers (global-never exact match, parse_search_string_to_base_prefixes). Lazy function-local import mirrors _resolve_split_name_and_tags (api_client_core): nexus_map_codebase imports nothing from workflowy_mcp, so there is no cycle; the import is cached after first success.
 # ]

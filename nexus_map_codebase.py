@@ -2690,7 +2690,7 @@ def _extract_vue_section_key_from_note(note: str | None) -> str | None:
 # @beacon[
 #   id=carto-virtual-groups@identity-and-grouping,
 #   role=Cartographer virtual groups: stable source-authored grouping wrappers,
-#   slice_labels=carto-js-ts,ra-reconcile,f9-f12-handlers,carto-fwd-source,
+#   slice_labels=carto-js-ts,ra-reconcile,carto-fwd-source,
 #   kind=span,
 #   comment=Shared helpers for source-comment-driven virtual grouping. Comments like '# @carto-group id=x label="X"' or '// @carto-group id=x label="X"' create synthetic non-AST Workflowy wrapper nodes while preserving runtime source semantics. Also supplies group identity extraction and any-depth UUID seeding so first migration is MOVE-not-delete/create.,
 # ]
