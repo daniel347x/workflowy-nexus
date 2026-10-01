@@ -32,10 +32,12 @@ elsewhere -- opencode-companion scripts (``registry_from_note`` /
 ``seats_from_note`` / ``cast_from_note`` for the StageConfiguration,
 ``summarize_state`` for ConductorState, ``parse_manifest`` for seat-base
 manifest lines, ``oc_sessions`` ``SNAPSHOT_PREFIX``/``SHELF_SNAPSHOT_PREFIX``
-for snapshot nodes), and the daemon's own estate payload parser
-(``glimpse_estate_payload.extract_estate_json_candidates``). The detectors
-are deliberately recognition-only (fence/key/line shapes), never full
-parsers: a managed verdict must not depend on the block parsing cleanly.
+for snapshot nodes), and the daemon's own estate payload grammar
+(``glimpse_estate_payload._parse_note_candidates`` with its existing
+candidate extractor). Estate classification requires a valid grammar entry;
+there is no private estate key list or recogniser here. The other detectors
+are deliberately recognition-only (fence/key/line shapes), never full parsers:
+their managed verdict does not depend on the block parsing cleanly.
 Detection is biased toward recall on purpose -- a false "managed" only
 skips a trail line (the provenance lives on in the ledger row), while a
 miss would prepend prose to a managed note.
@@ -53,7 +55,7 @@ the same lazy pattern the anchor policy uses).
 from __future__ import annotations
 
 import re
-from typing import Any, Callable, NamedTuple, Optional
+from typing import Callable, NamedTuple, Optional
 
 __all__ = [
     "ManagedMetadataKind",
@@ -97,16 +99,6 @@ _SEAT_MANIFEST_LINE_RE = re.compile(r"^(?:map|skyview)\s+\[ap:", re.M)
 _SNAPSHOT_PREFIXES = ("📸 Snapshot ·", "📸 Shelf Snapshot ·")
 
 _LEDGER_TAG = "#prog-ledger"
-
-# A decoded JSON value counts as an estate payload when it is shaped like
-# one: a mapping carrying an estate/parcel/settings key, or a non-empty list
-# of mappings at least one of which does. A bare JSON *string* (the
-# one-group-name shorthand) is deliberately NOT detected -- too generic.
-_ESTATE_PARCEL_KEYS = frozenset({
-    "handle", "dock", "group", "tags", "root", "symbols", "node", "subtree",
-    "spec", "ref", "lens", "descend", "alias", "title", "entries",
-})
-
 
 def _fences(note: str) -> list[str]:
     return [m.group(1) for m in _FENCE_RE.finditer(note or "")]
@@ -154,30 +146,19 @@ def _detect_dispatch_block(note: str, name: Optional[str]) -> bool:
     return any(_DISPATCH_FENCED_RE.search(body) for body in _fences(text))
 
 
-def _looks_like_estate_payload(parsed: Any) -> bool:
-    if isinstance(parsed, dict):
-        return any(key in _ESTATE_PARCEL_KEYS for key in parsed)
-    if isinstance(parsed, list) and parsed:
-        return all(isinstance(entry, dict) for entry in parsed) and any(
-            any(key in _ESTATE_PARCEL_KEYS for key in entry) for entry in parsed
-        )
-    return False
-
-
 def _detect_estate_payload(note: str, name: Optional[str]) -> bool:
     from .glimpse_estate_payload import (  # noqa: PLC0415 -- local: keeps this module import-light
-        _json_loads_tolerant,
+        _parse_note_candidates,
         extract_estate_json_candidates,
     )
 
-    for _label, candidate in extract_estate_json_candidates(note or ""):
-        try:
-            parsed = _json_loads_tolerant(candidate)
-        except Exception:  # noqa: BLE001 -- an unparseable candidate is simply not an estate
-            continue
-        if _looks_like_estate_payload(parsed):
-            return True
-    return False
+    # Preserve the existing conservative metadata posture for ambiguous
+    # group-name strings; route (a) makes their leading provenance inert in
+    # the grammar itself. All structured detection is grammar-owned too.
+    entries, _error = _parse_note_candidates(
+        extract_estate_json_candidates(note or ""), allow_group_strings=False,
+    )
+    return any(entry.valid for entry in entries or [])
 
 
 def _detect_seat_manifest(note: str, name: Optional[str]) -> bool:
@@ -250,7 +231,7 @@ _KINDS: tuple[ManagedMetadataKind, ...] = (
     ),
     ManagedMetadataKind(
         "estate_payload", "skip_trail", "note", _detect_estate_payload,
-        "daemon glimpse_estate_payload.extract_estate_json_candidates / parse_estate_payload",
+        "daemon glimpse_estate_payload._parse_note_candidates / parse_estate_payload",
     ),
     ManagedMetadataKind(
         "seat_manifest", "skip_trail", "note", _detect_seat_manifest,
@@ -281,7 +262,7 @@ _KINDS: tuple[ManagedMetadataKind, ...] = (
 #   role=ƒ detect_managed_metadata(note, name),
 #   slice_labels=nexus--anchors,nexus--mcp-api,
 #   kind=ast,
-#   comment=THE ONE managed-metadata inventory ([ap:BNNUZ4]): every metadata block the system writes into Workflowy notes or names, one detector per kind, so mutation verbs never prepend prose to their own machine-readable blocks. Three queries over one deterministic registry: detect_managed_metadata (first kind of any guard), detect_trail_skip_metadata (skip_trail kinds only -- anchor.point.promote's question: still move/copy, but NO '↩ moved from'/'↩ derived from' trail line; the ledger row's info field names the kind), and first_refuse_guard_hit (the orphaned Cartographer first-line prefixes behind server._promote_mapped_metadata_reason, byte-identical to the retired _PROMOTE_MAPPED_METADATA_RE). Skip-trail kinds (owners documented per kind): program_interface YAML, StageConfiguration standing_*/seats/cast fences, ConductorState fences, dispatch: socket blocks, estate payloads (via the daemon's own candidate extractor), seat-base manifest map/skyview lines, 📸 Snapshot·/📸 Shelf Snapshot· names, #prog-ledger names. Mapped FILE/FOLDER/AST nodes stay a STRUCTURAL refusal (_classify_node_map_state), never a content skip. Recognition-only detectors biased toward recall: a false managed verdict only skips a trail line; a miss corrupts a managed note. Pure; no I/O.,
+#   comment=THE ONE managed-metadata inventory ([ap:BNNUZ4]): one deterministic registry for detect_managed_metadata, detect_trail_skip_metadata and first_refuse_guard_hit. Skip-trail kinds include program_interface, StageConfiguration, ConductorState, dispatch, estate payloads, manifests and snapshot/ledger names; mapped kinds retain the existing refusal. Estate classification delegates entirely to glimpse_estate_payload's candidate parser/extractor and requires a valid entry -- no private estate keys or shape recogniser. Ambiguous bare group names remain outside metadata recognition; the estate grammar itself treats leading promote provenance as inert, so move/copy cannot change their parcels. Other kind detectors and mapped refusal are unchanged. Pure; no I/O.,
 # ]
 def detect_managed_metadata(
     note: Optional[str] = None, *, name: Optional[str] = None

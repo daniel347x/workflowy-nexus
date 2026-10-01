@@ -473,7 +473,7 @@ def _json_loads_tolerant(text: str) -> Any:
 #   id=saved-tabs@estate-payload-parser,
 #   slice_labels=nexus--mcp-api,nexus--md-preview,saved-tabs,glimpse-render,
 #   kind=ast,
-#   comment=Pure estate note extraction: fenced/bare JSON retains the Saved-Tabs grammar; single-line names and handles plus simple-form items use normalize_simple_form, the ONE grammar authority; and a multi-line note (or fence) whose every non-blank line is a parcel parses as a NAMED ESTATE, one parcel per line (QBCTWU U3-2 — bare-name lines flagged for the plain-node classification; anything else falls back to the tolerant candidate scan). No I/O or Dock classification; resolution happens before rendering.,
+#   comment=Pure estate note extraction: leading promote provenance ('↩ moved from ' / '↩ derived from ', including stacked lines and their blank separators) is inert BEFORE every grammar rule. Fenced/bare JSON retains Saved-Tabs grammar; single-line names/handles and per-line parcels use the ONE simple-form grammar, with bare-name flags unchanged. Tolerant candidate parsing also serves managed_metadata's structured-estate detector; no second recogniser. No I/O or Dock classification; resolution happens before rendering.,
 # ]
 def parse_estate_note(note_text: str) -> "tuple[list[EstateEntry] | None, str | None]":
     """Extract + parse the estate payload from a note's Markdown text.
@@ -503,6 +503,20 @@ def parse_estate_note(note_text: str) -> "tuple[list[EstateEntry] | None, str | 
     earlier in the note must not shadow the real payload).
     """
     text = note_text or ""
+    # Curation provenance is framing, not a parcel. Strip only a LEADING
+    # run of the two exact promote prefixes (and blank separators), never
+    # such text inside a payload or later prose. With no prefix, keep bytes.
+    lines = text.splitlines(keepends=True)
+    first_payload = 0
+    has_provenance = False
+    for line in lines:
+        if line.startswith(("↩ moved from ", "↩ derived from ")):
+            has_provenance = True
+        elif line.strip():
+            break
+        first_payload += 1
+    if has_provenance:
+        text = "".join(lines[first_payload:])
     stripped = text.strip()
     # ── single-line notes: the fast paths, unchanged ─────────────────────
     # AP handles contain brackets which the JSON extractor also sees.
@@ -613,8 +627,13 @@ def _parse_note_lines(parcel_text: str) -> "tuple[list[EstateEntry] | None, bool
 
 def _parse_note_candidates(
     candidates: "list[tuple[str, str]]",
+    *, allow_group_strings: bool = True,
 ) -> "tuple[list[EstateEntry] | None, str | None]":
-    """First-parseable-wins over the extracted candidates (today's loop)."""
+    """First-valid-candidate grammar, also the structured metadata authority.
+
+    Metadata recognition excludes ambiguous standalone group-name strings;
+    ordinary estate reads keep that shorthand (the default), unchanged.
+    """
     first_error: str | None = None
     all_invalid_fallback: list[EstateEntry] | None = None
     all_invalid_label: str = ""
@@ -624,6 +643,8 @@ def _parse_note_candidates(
         except Exception as exc:  # noqa: BLE001 - parser is total by contract
             if first_error is None:
                 first_error = f"{label}: invalid JSON ({exc})"
+            continue
+        if not allow_group_strings and isinstance(data, str):
             continue
         entries, err = parse_estate_payload(data)
         if err is not None:

@@ -901,3 +901,36 @@ def test_describe_explains_the_managed_metadata_rule(monkeypatch, tmp_path):
         assert token in spec.returns["description"], token
     desc = server._ANCHOR_TOOL_DESCRIPTION
     assert "managed_metadata.py" in desc and "NO trail line" in desc
+
+
+@pytest.mark.parametrize("mode", ["move", "derivative"])
+def test_per_line_estate_survives_real_promote_path(monkeypatch, tmp_path, mode):
+    from workflowy_mcp.glimpse_estate_payload import parse_estate_note
+
+    note = "Recruiting\n[ap:K7M2QF]\n3f3754e2"
+    nodes = _nodes()
+    next(n for n in nodes if n["id"] == A)["note"] = note
+    client, fake, *_ = setup(monkeypatch, tmp_path, nodes=nodes)
+    expected, error = parse_estate_note(note)
+    assert error is None and expected
+    result = promote(items=[{"handle": A, "destination": T, "mode": mode, "children": False}])
+    row = rows_by_handle(result)[A]
+    assert row["status"] == "promoted"
+    target = A if mode == "move" else row["copy"]["uuid"]
+    actual, error = parse_estate_note(html.unescape(fake.state[target]["note"]))
+    assert error is None and actual == expected
+    if mode == "derivative":
+        assert fake.state[A]["note"] == note  # source never rewritten
+
+
+@pytest.mark.parametrize("mode", ["move", "derivative"])
+def test_invalid_json_example_promote_keeps_provenance(monkeypatch, tmp_path, mode):
+    note = 'Payload {"title": "x"} inline'
+    nodes = _nodes()
+    next(n for n in nodes if n["id"] == A)["note"] = note
+    client, fake, *_ = setup(monkeypatch, tmp_path, nodes=nodes)
+    result = promote(items=[{"handle": A, "destination": T, "mode": mode, "children": False}])
+    row = rows_by_handle(result)[A]
+    assert row["status"] == "promoted" and row["info"] is None
+    target = A if mode == "move" else row["copy"]["uuid"]
+    assert html.unescape(fake.state[target]["note"]) == row["trail_line"] + "\n\n" + note
