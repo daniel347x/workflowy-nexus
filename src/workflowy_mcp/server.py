@@ -237,6 +237,12 @@ from .merge_slice_groups_policy import (
     verify_merge_projection,
 )
 from .cache_render_spec import RenderProjectionSpec, _canonicalize_focus
+# 23db916f (handle-correction echo): the per-operation correction state the
+# Layer-1 resolver records and this module's result finalizer renders.
+from .handle_corrections import (
+    drain_handle_corrections,
+    format_handle_correction_line,
+)
 from .glimpse_since_policy import (
     SINCE_UNIT_SECONDS as _SINCE_UNIT_SECONDS,
     SinceSpec as _SinceSpec,
@@ -36482,8 +36488,36 @@ def _mcp_operation_boundary(canonical_name: str):
 #   role=S04 coherence dispatch hooks,
 #   slice_labels=nexus--mcp-api,ra-coherence,
 #   kind=ast,
-#   comment=S04 MCP dispatch hooks injected into every family front: result finalizer applies the ONE standardized hard-barrier read advisory to cache-backed read-safe non-render-family results (render families are covered at their internal cache-render seams, which also covers modal delivery); mutation admission classifies each spec and runs the fresh LOCKED hard-stop gate only for refuse-class operations, returning the universal coherence_barrier_active envelope; the exception mapper keeps typed coherence refusals from collapsing into operation_failed.,
+#   comment=S04 MCP dispatch hooks injected into every family front: result finalizer applies the ONE standardized hard-barrier read advisory to cache-backed read-safe non-render-family results (render families are covered at their internal cache-render seams, which also covers modal delivery); mutation admission classifies each spec and runs the fresh LOCKED hard-stop gate only for refuse-class operations, returning the universal coherence_barrier_active envelope; the exception mapper keeps typed coherence refusals from collapsing into operation_failed. 23db916f: the finalizer ALSO drains the per-operation handle-correction echo state first (handle_corrections) and applies it to EVERY family -- one 'resolved: <short> <name> (corrected from <supplied>)' line prefixed to string results, a top-level resolved_corrections list on dict results -- BEFORE the advisory, so a prefixed result reads advisory -> correction line -> body; the render-family and cache-back guards govern only the advisory, never the echo.,
 # ]
+def _apply_handle_correction_echo(result: Any) -> Any:
+    """23db916f: surface this operation's recorded handle-correction records.
+
+    A string result gains one short ``resolved: ‹short› ‹name› (corrected
+    from ‹supplied›)`` line per correction, prefixed ABOVE the body (and
+    below the coherence advisory, which this finalizer applies after it). A
+    dict result gains a top-level ``resolved_corrections`` list. Operations
+    that recorded nothing — the common case — and results of any other shape
+    are returned byte-identically.
+    """
+
+    corrections = drain_handle_corrections()
+    if not corrections:
+        return result
+    if isinstance(result, str):
+        prefix = "".join(
+            format_handle_correction_line(correction) + "\n"
+            for correction in corrections
+        )
+        return prefix + result
+    if isinstance(result, dict):
+        existing = result.get("resolved_corrections")
+        merged = list(existing) if isinstance(existing, list) else []
+        merged.extend(corrections)
+        return {**result, "resolved_corrections": merged}
+    return result
+
+
 def _mcp_operation_result_finalizer(spec: Any, result: Any) -> Any:
     """S04 §7.5: the MCP read-advisory finalizer (post-handler, in-boundary).
 
@@ -36504,7 +36538,15 @@ def _mcp_operation_result_finalizer(spec: Any, result: Any) -> Any:
     byte-identical to before this unit (§10). The wait record lives on this
     task's MUTATION_LOCK_STATE and the finalizer runs in-boundary on the same
     task, so it sees exactly this operation's waits.
+
+    23db916f handle-correction echo: applied FIRST, to every family (the two
+    render families' coherence-advisory skip below is untouched), so a
+    shaved-prefix correction is visible on read, render and mutation results
+    alike — one ``resolved: …`` line on strings, ``resolved_corrections`` on
+    dicts — and never on an exact match.
     """
+
+    result = _apply_handle_correction_echo(result)
 
     if spec.family in ("glimpse", "lightning_rod"):
         return result

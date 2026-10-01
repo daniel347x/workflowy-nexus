@@ -26,6 +26,7 @@ from ..config import (
     get_runtime_subdir,
     get_server_config,
 )
+from ..handle_corrections import record_handle_correction
 from ..models import (
     APIResponseError,
     NetworkError,
@@ -2690,7 +2691,7 @@ def _anchor_target_guard_error(verdict: dict[str, Any]) -> str | None:
 #   role=_resolve_uuid_with_prefix_fallback(supplied_uuid: str, nodes_by_id),
 #   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,handle-resolution,
 #   kind=ast,
-#   comment=SHARED UUID-prefix fallback resolver (tool-neutral). The single implementation of UUID-hallucination tolerance for the whole MCP surface: anchor tools (add_to_anchor / update_note_session), the snippet resolver (beacon_get_code_snippet), and SCRY (workflowy_scry) all call this on an exact /nodes-export cache MISS. Hyphen-normalize, then character-backtrack the supplied UUID from full length down to 8 chars (the full first segment), and at the FIRST prefix length that yields >=1 match, stop. Returns {resolved_uuid} on a UNIQUE match (caller adopts it silently), or {candidates:[{uuid,name}...]} capped at 25 on a MULTI match (caller raises a disambiguation 'did you mean?' error -- NEVER auto-picks), or {} on no match. Exists because agents hallucinate UUIDs (correct first segment, fabricated tail) far more than expected, and a bare cache-miss reads like a staleness problem without this guard. (Formerly _resolve_anchor_uuid_with_prefix_fallback -- renamed July 2026 when it was generalized beyond the anchor tools.),
+#   comment=SHARED UUID-prefix fallback resolver (tool-neutral). The single implementation of UUID-hallucination tolerance for the whole MCP surface: anchor tools (add_to_anchor / update_note_session), the snippet resolver (beacon_get_code_snippet), and SCRY (workflowy_scry) all call this on an exact /nodes-export cache MISS. Hyphen-normalize, then character-backtrack the supplied UUID from full length down to 8 chars (the full first segment), and at the FIRST prefix length that yields >=1 match, stop. Returns {resolved_uuid, matched_prefix_len} on a UNIQUE match (the caller adopts the UUID; 23db916f adds matched_prefix_len so the Layer-1 wrapper can tell a SHAVED handle from a clean prefix and record the one-line correction echo via handle_corrections), or {candidates:[{uuid,name}...]} capped at 25 on a MULTI match (caller raises a disambiguation 'did you mean?' error -- NEVER auto-picks), or {} on no match. Exists because agents hallucinate UUIDs (correct first segment, fabricated tail) far more than expected, and a bare cache-miss reads like a staleness problem without this guard. (Formerly _resolve_anchor_uuid_with_prefix_fallback -- renamed July 2026 when it was generalized beyond the anchor tools.),
 # ]
 def _resolve_uuid_with_prefix_fallback(
     supplied_uuid: str,
@@ -2712,9 +2713,12 @@ def _resolve_uuid_with_prefix_fallback(
     (longest prefix -> closest candidates).
 
     Returns one of:
-      * ``{"resolved_uuid": <real uuid>}`` -- exactly ONE node matched the
-        longest-yielding prefix. The caller adopts this UUID and proceeds
-        silently, exactly as the snippet tool does for a unique prefix match.
+      * ``{"resolved_uuid": <real uuid>, "matched_prefix_len": int}`` -- exactly
+        ONE node matched the longest-yielding prefix. The caller adopts this
+        UUID and proceeds; ``matched_prefix_len`` (23db916f) lets the Layer-1
+        wrapper distinguish a SHAVED handle (a silent UUID correction, echoed
+        by the result finalizer) from a clean prefix that matched at its own
+        full length (silent, no echo).
       * ``{"candidates": [{"uuid": str, "name": str}, ...],
             "matched_prefix_len": int, "truncated": int}`` -- MORE THAN ONE
         node matched. The caller raises a 'did you mean?' disambiguation
@@ -2756,7 +2760,7 @@ def _resolve_uuid_with_prefix_fallback(
             if _norm(nid).startswith(prefix)
         ]
         if len(matches) == 1:
-            return {"resolved_uuid": matches[0]}
+            return {"resolved_uuid": matches[0], "matched_prefix_len": prefix_len}
         if len(matches) > 1:
             kept = matches[:max_candidates]
             candidates = []
@@ -2883,7 +2887,7 @@ def unwrap_bracketed_uuid_handle(candidate: Any) -> Any:
 #   role=resolve_uuid_like_node_handle(supplied_uuid: str, nodes_by_id),
 #   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,handle-resolution,
 #   kind=ast,
-#   comment=LAYER-1 UUID PRIMITIVE -- the single confluence point for ALL UUID-like node-handle resolution. Folds the EXACT-hit check and the shared prefix kernel (_resolve_uuid_with_prefix_fallback) into ONE pure function used by beacon_get_code_snippet / workflowy_scry / add_to_anchor / update_note_session / root_uuid GLIMPSE / the tag path. HYBRID CACHE LOAD (Commit 1.5, per Opus+GPT-5.5+Dan): nodes_by_id is OPTIONAL. If a caller already holds the cache map (because it needs it AFTER resolution -- ancestor walk, node classification, subtree projection), it PASSES the map and there is NO double read. If a caller only needs resolution (the tag path), it passes client= and nodes_by_id=None, and the primitive self-loads via the shared load_nodes_by_id_from_cache helper. EITHER WAY the primitive RETURNS the nodes_by_id it used, so a self-loading caller can reuse the exact same map downstream. Exactly one of {nodes_by_id, client} must be provided. Still does NOT render error strings (callers keep their own miss-policy: beacon SURFACES ambiguity as a loud did-you-mean carrying the candidates [ap:G5C9BX]; anchors SURFACE _anchor_uuid_cache_miss_error; scry SURFACES on ambiguous, FALLS THROUGH on no-match). Tri-state return + nodes_by_id: {success:True, resolved_uuid, input_kind:'exact_uuid'|'uuid_prefix', nodes_by_id} on hit; {success:False, candidates, matched_prefix_len, truncated, input_kind:None, nodes_by_id} on ambiguous; {success:False, input_kind:None, nodes_by_id} on unresolved. key_prefix passes to the kernel (slice-group 'grp-' parity); the slice-group resolver stays OUT of this wrapper by design (matches the config map, not the nodes cache). BRACKETED-UUID LENIENCY (Dan, 2026): the candidate passes through unwrap_bracketed_uuid_handle FIRST -- an AP-ID-style bracket wrapper around a pure-hex >=8-char body ('[a2e552e3]' / '[full-uuid]') is stripped ONCE here so EVERY funnel surface inherits the leniency with no per-site branching; '[ap:CORE]' and bracketed non-hex cores are never unwrapped and stay AP-leg territory.,
+#   comment=LAYER-1 UUID PRIMITIVE -- the single confluence point for ALL UUID-like node-handle resolution. Folds the EXACT-hit check and the shared prefix kernel (_resolve_uuid_with_prefix_fallback) into ONE pure function used by beacon_get_code_snippet / workflowy_scry / add_to_anchor / update_note_session / root_uuid GLIMPSE / the tag path. HYBRID CACHE LOAD (Commit 1.5, per Opus+GPT-5.5+Dan): nodes_by_id is OPTIONAL. If a caller already holds the cache map (because it needs it AFTER resolution -- ancestor walk, node classification, subtree projection), it PASSES the map and there is NO double read. If a caller only needs resolution (the tag path), it passes client= and nodes_by_id=None, and the primitive self-loads via the shared load_nodes_by_id_from_cache helper. EITHER WAY the primitive RETURNS the nodes_by_id it used, so a self-loading caller can reuse the exact same map downstream. Exactly one of {nodes_by_id, client} must be provided. Still does NOT render error strings (callers keep their own miss-policy: beacon SURFACES ambiguity as a loud did-you-mean carrying the candidates [ap:G5C9BX]; anchors SURFACE _anchor_uuid_cache_miss_error; scry SURFACES on ambiguous, FALLS THROUGH on no-match). Tri-state return + nodes_by_id: {success:True, resolved_uuid, input_kind:'exact_uuid'|'uuid_prefix', nodes_by_id} on hit; {success:False, candidates, matched_prefix_len, truncated, input_kind:None, nodes_by_id} on ambiguous; {success:False, input_kind:None, nodes_by_id} on unresolved. key_prefix passes to the kernel (slice-group 'grp-' parity); the slice-group resolver stays OUT of this wrapper by design (matches the config map, not the nodes cache). BRACKETED-UUID LENIENCY (Dan, 2026): the candidate passes through unwrap_bracketed_uuid_handle FIRST -- an AP-ID-style bracket wrapper around a pure-hex >=8-char body ('[a2e552e3]' / '[full-uuid]') is stripped ONCE here so EVERY funnel surface inherits the leniency with no per-site branching; '[ap:CORE]' and bracketed non-hex cores are never unwrapped and stay AP-leg territory. HANDLE-CORRECTION ECHO (23db916f): on a kernel UNIQUE hit the wrapper compares the kernel's matched_prefix_len against the normalized (key-prefix-stripped, hyphen-stripped, bracket-unwrapped) supplied length and records ONE correction via handle_corrections.record_handle_correction IFF the handle was SHAVED (matched_prefix_len < supplied length) -- an exact hit, an AP-ID and a clean prefix that matched at its own full length stay silent; _mcp_operation_result_finalizer drains the record into the one 'resolved: <short> <name> (corrected from <supplied>)' echo line / resolved_corrections key. The return SHAPE is unchanged (still pure tri-state + nodes_by_id); the echo state is side-band.,
 # ]
 def resolve_uuid_like_node_handle(
     supplied_uuid: str,
@@ -2982,6 +2986,31 @@ def resolve_uuid_like_node_handle(
     )
     resolved = fb.get("resolved_uuid")
     if resolved:
+        # HANDLE-CORRECTION ECHO (23db916f): a UNIQUE kernel hit on a handle
+        # that was SHAVED (the matched prefix is shorter than the normalized
+        # supplied string) is a silent UUID correction. Record it side-band so
+        # the MCP result finalizer surfaces one
+        # 'resolved: <short> <name> (corrected from <supplied>)' line. An
+        # exact hit (handled above) and a clean prefix that matched at its own
+        # full length stay silent; the return shape is unchanged.
+        matched_prefix_len = fb.get("matched_prefix_len")
+        normalized_supplied = supplied_uuid
+        if key_prefix and normalized_supplied.startswith(key_prefix):
+            normalized_supplied = normalized_supplied[len(key_prefix):]
+        normalized_supplied = normalized_supplied.replace("-", "")
+        if (
+            isinstance(matched_prefix_len, int)
+            and matched_prefix_len < len(normalized_supplied)
+        ):
+            _corrected_node = nodes_by_id.get(resolved) or {}
+            record_handle_correction(
+                supplied=supplied_uuid,
+                resolved_uuid=resolved,
+                name=str(
+                    _corrected_node.get("name") or _corrected_node.get("nm") or ""
+                ).strip(),
+                short=_short_handle_prefix(resolved),
+            )
         return {
             "success": True,
             "resolved_uuid": resolved,

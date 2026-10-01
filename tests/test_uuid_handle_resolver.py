@@ -214,3 +214,147 @@ def test_key_prefix_unique_prefix_matches_kernel():
     # match must occur).
     assert primitive.get("resolved_uuid") == kernel.get("resolved_uuid")
     assert kernel.get("resolved_uuid") == full  # fixture sanity: this one resolves
+
+
+# --- 23db916f: matched_prefix_len on a UNIQUE kernel match -------------------
+
+def test_kernel_unique_match_reports_matched_prefix_len():
+    nodes = _nodes(FULL_A, FULL_C)
+    supplied = "a2e552e3-eb42-dead-beef-000000000000"
+    kernel = _resolve_uuid_with_prefix_fallback(supplied, nodes)
+    assert kernel["resolved_uuid"] == FULL_A
+    # The supplied shares 12 normalized chars with the true UUID before the
+    # fabricated tail diverges, so 12 is the longest matching prefix (the
+    # shave length the Layer-1 wrapper compares against the supplied length).
+    assert kernel["matched_prefix_len"] == 12
+
+
+def test_kernel_no_match_shape_unchanged():
+    nodes = _nodes(FULL_A, FULL_C)
+    kernel = _resolve_uuid_with_prefix_fallback(
+        "ffffffff-0000-0000-0000-000000000000", nodes
+    )
+    assert kernel == {}
+
+
+def test_kernel_reports_full_len_for_hyphenation_only_adoption():
+    # An undashed 32-hex full UUID is not an exact cache key (the cache keys
+    # are dashed), so the kernel adopts it at prefix_len == the full
+    # normalized length -- a normalization, not a shave.
+    nodes = _nodes(FULL_A, FULL_C)
+    supplied = FULL_A.replace("-", "")
+    kernel = _resolve_uuid_with_prefix_fallback(supplied, nodes)
+    assert kernel["resolved_uuid"] == FULL_A
+    assert kernel["matched_prefix_len"] == len(supplied)
+
+
+# --- 23db916f: the wrapper records a correction ONLY on a shaved handle -----
+
+def _drained():
+    from workflowy_mcp.handle_corrections import drain_handle_corrections
+
+    return drain_handle_corrections()
+
+
+def test_wrapper_records_correction_on_shaved_uuid():
+    from workflowy_mcp.handle_corrections import reset_handle_corrections
+
+    reset_handle_corrections()
+    nodes = _nodes(FULL_A, FULL_C)
+    supplied = "a2e552e3-eb42-dead-beef-000000000000"
+    res = resolve_uuid_like_node_handle(supplied, nodes)
+    assert res["success"] is True and res["input_kind"] == "uuid_prefix"
+    corrections = _drained()
+    assert len(corrections) == 1
+    entry = corrections[0]
+    assert entry["supplied"] == supplied
+    assert entry["resolved_uuid"] == FULL_A
+    assert entry["name"] == "node a2e552e3"
+    assert entry["short"] == "a2e552e3"
+    # Drained means cleared: a second drain is empty.
+    assert _drained() == []
+
+
+def test_wrapper_silent_on_exact_hit():
+    from workflowy_mcp.handle_corrections import reset_handle_corrections
+
+    reset_handle_corrections()
+    resolve_uuid_like_node_handle(FULL_A, _nodes(FULL_A, FULL_C))
+    assert _drained() == []
+
+
+def test_wrapper_silent_on_clean_short_prefix():
+    # A clean 8-hex segment that matched at its own full length is NOT a
+    # correction (matched_prefix_len == len(supplied)).
+    from workflowy_mcp.handle_corrections import reset_handle_corrections
+
+    reset_handle_corrections()
+    res = resolve_uuid_like_node_handle("a2e552e3", _nodes(FULL_A, FULL_C))
+    assert res["success"] is True and res["input_kind"] == "uuid_prefix"
+    assert _drained() == []
+
+
+def test_wrapper_silent_on_longer_clean_prefix():
+    # A prefix longer than 8 that matches at its own full length (no node
+    # shares a nearer prefix) is also clean.
+    from workflowy_mcp.handle_corrections import reset_handle_corrections
+
+    reset_handle_corrections()
+    supplied = FULL_A[:12]
+    res = resolve_uuid_like_node_handle(supplied, _nodes(FULL_A, FULL_C))
+    assert res["success"] is True
+    assert _drained() == []
+
+
+def test_wrapper_records_when_long_prefix_is_shaved():
+    # 12 supplied chars where the real node differs at char 9: the kernel
+    # backtracks to 8 -- a shave -> one correction.
+    from workflowy_mcp.handle_corrections import reset_handle_corrections
+
+    reset_handle_corrections()
+    supplied = "a2e552e3fff"
+    res = resolve_uuid_like_node_handle(supplied, _nodes(FULL_A, FULL_C))
+    assert res["resolved_uuid"] == FULL_A
+    corrections = _drained()
+    assert len(corrections) == 1
+    assert corrections[0]["supplied"] == supplied
+    assert corrections[0]["short"] == "a2e552e3"
+
+
+def test_wrapper_silent_on_ambiguous_and_unresolved():
+    from workflowy_mcp.handle_corrections import reset_handle_corrections
+
+    reset_handle_corrections()
+    resolve_uuid_like_node_handle(
+        "a2e552e3-0000-0000-0000-000000000000", _nodes(FULL_A, FULL_B, FULL_C)
+    )
+    resolve_uuid_like_node_handle(
+        "ffffffff-0000-0000-0000-000000000000", _nodes(FULL_A, FULL_C)
+    )
+    assert _drained() == []
+
+
+def test_wrapper_key_prefix_exact_hit_records_nothing():
+    from workflowy_mcp.handle_corrections import reset_handle_corrections
+
+    reset_handle_corrections()
+    key = "grp-" + "a" * 32
+    resolve_uuid_like_node_handle(
+        key, {key: {"id": key, "name": "grp"}}, key_prefix="grp-"
+    )
+    assert _drained() == []
+
+
+def test_wrapper_key_prefix_shaved_group_id_records_correction():
+    from workflowy_mcp.handle_corrections import reset_handle_corrections
+
+    reset_handle_corrections()
+    full = "grp-" + "a" * 32
+    nodes = {full: {"id": full, "name": "grp"}}
+    supplied = "grp-" + "a" * 31 + "b"
+    res = resolve_uuid_like_node_handle(supplied, nodes, key_prefix="grp-")
+    assert res["resolved_uuid"] == full
+    corrections = _drained()
+    assert len(corrections) == 1
+    assert corrections[0]["supplied"] == supplied
+    assert corrections[0]["resolved_uuid"] == full

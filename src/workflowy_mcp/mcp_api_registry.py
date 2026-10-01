@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Awaitable, Callable, Iterable, Mapping
 
+from .handle_corrections import reset_handle_corrections
+
 
 SIDE_EFFECT_VALUES = (
     "pure_read",
@@ -980,7 +982,7 @@ def _apply_harmless_param_drop(
 #   role=⚡ dispatch_operation(registry, verb, params, error_logger, operation_boundary),
 #   slice_labels=nexus--mcp-api,ra-coherence,
 #   kind=ast,
-#   comment=One public family-dispatch and immediate failure-documentation funnel. The unchanged _dispatch_operation_core owns validation, admission, cache boundaries, handlers and advisory/exception hooks. After it returns, explicit success=false outcomes for known verbs receive the existing describe_full document on a new top-level envelope; successes and unknown verbs pass through. No new cache, transport, mutation, job or validation-classification path.,
+#   comment=One public family-dispatch and immediate failure-documentation funnel. The unchanged _dispatch_operation_core owns validation, admission, cache boundaries, handlers and advisory/exception hooks. After it returns, explicit success=false outcomes for known verbs receive the existing describe_full document on a new top-level envelope; successes and unknown verbs pass through. No new cache, transport, mutation, job or validation-classification path. 23db916f: the core also resets the per-operation handle-correction echo state (handle_corrections.reset_handle_corrections) right before each handler invocation, so a result can only echo THIS operation's prefix-adoption corrections.,
 # ]
 async def dispatch_operation(
     registry: OperationRegistry,
@@ -1158,6 +1160,12 @@ async def _dispatch_operation_core(
                 finalized = await finalized
             result = finalized
         return result
+
+    # 23db916f (handle-correction echo): exactly one operation per echo.
+    # Clear any stale correction records right before this operation's
+    # handler runs, so the finalizer can only ever echo THIS operation's
+    # prefix-adoption corrections -- never a previous operation's leftovers.
+    reset_handle_corrections()
 
     try:
         if spec.cache_backed and operation_boundary is not None:
