@@ -547,11 +547,16 @@ def test_estate_unresolvable_handle_is_loud(monkeypatch):
     assert "did not resolve" in out["error"]
 
 
-def test_estate_note_without_payload_is_loud(monkeypatch):
+def test_estate_prose_note_without_resolvable_name_renders_plain_node(monkeypatch):
+    # U3-2 (supersedes the UnitSpec [ap:XFW9YD] §9 loud pin): a bare handle
+    # whose single-line note parses as a bare NAME that resolves to NO slice
+    # group is prose, not an estate — the plain-node fallback reads the node
+    # on its own instead of a loud unknown-group estate.
     out = _estate(monkeypatch, "this note holds no estate payload at all", groups=[])
-    assert isinstance(out, dict) and out["success"] is False
-    # UnitSpec [ap:XFW9YD] §9: parsed name fails as an unknown group entry.
-    assert "every entry" in out["error"] and "this note holds no estate payload at all" in str(out["failed_entries"])
+    assert isinstance(out, str)
+    assert "ENTRY FAILED" not in out
+    assert "1 rendered" in out
+    assert "Estate AP" in out  # the node itself rendered
 
 
 def test_estate_all_entries_failed_is_a_top_level_error(monkeypatch):
