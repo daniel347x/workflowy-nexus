@@ -50,6 +50,12 @@ _LONG_FORM_KINDS = {"slice_group", "dock", "node"}
 _SPEC_KINDS = ("raw_root", "slice", "slice_override", "lightning_rod")
 
 
+# @beacon[
+#   id=simple-form@blob-recogniser,
+#   slice_labels=saved-tabs,
+#   kind=ast,
+#   comment=THE one bare render_spec-blob recogniser (CF-10): an explicit spec kind or any scope field (group_id/root_uuid/lightning/selection). glimpse_estate_payload imports it from here so the estate payload parser and the grammar can never drift.,
+# ]
 def _looks_like_spec_blob(data: Any) -> bool:
     """Recognize a BARE render_spec blob by an explicit kind or scope field.
 
@@ -319,9 +325,8 @@ def normalize_simple_form(raw: Any, *, surface: str) -> SimpleFormResult:
             spec = {"lightning": {"mode": "render_symbols", "symbols": [root], "root_uuids": [root]}}
             lens = None
         else:
-            # Every descendant; the per-kind default views (headings-only)
-            # are the named-estate unit's (3d) concern — this lowering
-            # carries none.
+            # Every descendant, headings-only by default on the estate
+            # surfaces (the per-kind default read below — this unit, 3d).
             spec = {"root_uuid": root, "descend_policy": "all"}
             lens = {"kind": "subtree", "root_handle": root, "descend": "all"}
     elif form == "dock":
@@ -352,6 +357,17 @@ def normalize_simple_form(raw: Any, *, surface: str) -> SimpleFormResult:
                 return invalid("symbols are not a LensSpec atom; use lightning_rod.render_symbols", "simple_form_wrong_surface")
             spec = {"lightning": {"mode": "render_symbols", "symbols": value, "root_uuids": [root]}}
             lens = None
+    # QBCTWU U3-2 · per-kind default reads (the skill §8 table's Default-read
+    # column; Dan: "headings-only first where it makes sense — estate verb
+    # ONLY, not glimpse.run"): on the estate surfaces a {tags}/{dock}/
+    # {subtree} parcel defaults to a headings-only render, baked into the
+    # lowered spec so the call-level headings_only override still wins
+    # (the tri-state with_view_overrides). Deliberately NOT baked: a NAMED
+    # slice group renders as the group defines (Dan's ruling — its stored
+    # defaults are the read), and {node}/{symbols} whose bodies ARE the read
+    # (the node alone; a beacon slice of signatures + comments).
+    if surface in {"estate_call", "estate_note"} and form in {"dock", "tags", "subtree"}:
+        spec["headings_only"] = True
     alias = data["alias"] if isinstance(data.get("alias"), str) else text
     return SimpleFormResult(True, form, text=text, alias=alias, spec=spec, lens=lens,
                             root=root, requires_dock=form == "dock", raw=data)
@@ -378,7 +394,7 @@ def resolve_bare_string_decision(text, *, node_hits, group_hits) -> BareStringDe
 #   id=simple-form@node-role,
 #   slice_labels=nexus--mcp-api,
 #   kind=ast,
-#   comment=Pure Dock-first node-role decision; a non-Dock inside an estate note is never another estate. Acquisition and note parsing remain with the originator.,
+#   comment=Pure Dock-first node-role decision: dock > estate > plain node at the top level (QBCTWU U3-2 — a bare handle that is neither a Dock nor an estate reads the node on its own); a non-Dock inside an estate note is never another estate. Acquisition and note parsing remain with the originator.,
 # ]
 def decide_node_role(*, is_anchor, note_parses_as_estate, inside_note) -> NodeRoleDecision:
     """Dock identity wins even when its description happens to parse."""
@@ -390,4 +406,8 @@ def decide_node_role(*, is_anchor, note_parses_as_estate, inside_note) -> NodeRo
         return NodeRoleDecision("read_note")
     if note_parses_as_estate:
         return NodeRoleDecision("estate")
-    return NodeRoleDecision("error", "simple_form_unresolved", "node is neither an Anchor Dock nor an estate (note did not parse); use node.read for an ordinary note; see describe")
+    # QBCTWU U3-2: at the TOP level a node that is neither an Anchor Dock nor
+    # an estate is read on its own (the skill's plain-node row); the caller
+    # lowers one {"node": uuid} entry through the render_nodes machinery.
+    # Inside a note the nesting refusal above already spoke.
+    return NodeRoleDecision("node")

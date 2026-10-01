@@ -121,10 +121,38 @@ def test_subtree_form_lowers_to_raw_root_all():
     form = normalize_simple_form({"subtree": "c5e51af5"}, surface="estate_note")
     assert form.ok and form.form == "subtree" and form.root == "c5e51af5"
     assert form.requires_dock is False
-    assert form.spec == {"root_uuid": "c5e51af5", "descend_policy": "all"}
+    # U3-2 per-kind default read: a {subtree} parcel on an ESTATE surface
+    # defaults to a headings-only render, baked into the lowered spec.
+    assert form.spec == {"root_uuid": "c5e51af5", "descend_policy": "all", "headings_only": True}
     assert form.lens == {"kind": "subtree", "root_handle": "c5e51af5", "descend": "all"}
     entries, err = parse_estate_note(json.dumps({"subtree": "c5e51af5"}))
     assert err is None and entries[0].valid and entries[0].spec == form.spec
+    # The bake is ESTATE-surface-only: glimpse_run/slice_group lowerings
+    # carry no default view (Dan: "estate verb ONLY, not glimpse.run").
+    run_form = normalize_simple_form({"subtree": "c5e51af5"}, surface="glimpse_run")
+    assert run_form.spec == {"root_uuid": "c5e51af5", "descend_policy": "all"}
+    lens_form = normalize_simple_form({"subtree": "c5e51af5"}, surface="slice_group")
+    assert lens_form.lens["descend"] == "all"
+    assert lens_form.spec == {"root_uuid": "c5e51af5", "descend_policy": "all"}
+
+
+def test_estate_default_reads_baked_per_kind():
+    # U3-2: {dock} and {tags} bake headings-only on the estate surfaces;
+    # {node} and {symbols} do NOT (their bodies ARE the read); a NAMED slice
+    # group renders as the group defines (Dan's ruling — no default baked).
+    dock = normalize_simple_form({"dock": "c5e51af5"}, surface="estate_call")
+    assert dock.spec["headings_only"] is True and dock.spec["descend_policy"] == "stop_at_child_anchors"
+    tags = normalize_simple_form({"tags": ["x"], "root": "c5e51af5"}, surface="estate_note")
+    assert tags.spec["headings_only"] is True
+    node = normalize_simple_form({"node": "c5e51af5"}, surface="estate_note")
+    assert "headings_only" not in node.spec
+    symbols = normalize_simple_form({"symbols": ["f"], "root": "c5e51af5"}, surface="estate_note")
+    assert "headings_only" not in symbols.spec
+    # The call-level override still wins: the tri-state view override rides
+    # with_view_overrides at render time (covered end-to-end in
+    # test_estate_simple_forms); here: the lowered spec is the default only.
+    dock_run = normalize_simple_form({"dock": "c5e51af5"}, surface="glimpse_run")
+    assert "headings_only" not in dock_run.spec
 
 
 def test_subtree_is_a_lens_atom_on_slice_group_surface():

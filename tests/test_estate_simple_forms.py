@@ -71,8 +71,13 @@ def test_plain_name_note(env):
 def test_dock_note(env, descend):
     env["note"] = json.dumps({"dock": "c5e51af5", "descend": descend})
     result = estate()
-    assert isinstance(result, str) and "Outer A" in result
-    assert ("inner body" in result) == descend and ("inner D body" in result) == descend
+    # U3-2 default read: a {dock} parcel renders headings-only (the skill's
+    # Dock row); descend still decides WHAT is walked — the child Dock's
+    # descendants appear as headings only when descend=true, and note bodies
+    # never ride the default read.
+    assert isinstance(result, str) and "Outer A" in result and "Inner Dock" in result
+    assert ("Inner C" in result and "Inner D" in result) == descend
+    assert "inner body" not in result and "inner D body" not in result
 
 
 @pytest.mark.parametrize("handle", ["c5e51af5", "[ap:DOCK01]", DOCK])
@@ -343,13 +348,21 @@ def test_node_estate_renders_node_alone(env):
 
 
 def test_subtree_estate_renders_all_descendants(env):
+    # U3-2 default read: {subtree} renders every descendant, headings-only;
+    # the call-level headings_only=False override brings the bodies back.
     result = estate({"subtree": "[ap:DOCK01]"})
+    assert isinstance(result, str) and "Outer A" in result and "Inner D" in result
+    assert "inner body" not in result and "outer body" not in result
+    result = estate({"subtree": "[ap:DOCK01]"}, headings_only=False)
     assert isinstance(result, str) and "Outer A" in result and "inner D body" in result
 
 
 def test_long_form_estate_dock_alias(env):
+    # The long form is an alias of {dock}: same default headings-only read,
+    # descend=true walks through the child Dock (headings, not bodies).
     result = estate({"ref": "[ap:DOCK01]", "kind": "dock", "descend": True})
-    assert isinstance(result, str) and "Outer A" in result and "inner D body" in result
+    assert isinstance(result, str) and "Outer A" in result and "Inner D" in result
+    assert "inner D body" not in result
 
 
 def test_lens_sugar_estate(env):
@@ -418,14 +431,112 @@ def test_cf11_one_cache_source(env, monkeypatch):
     assert "NODE" in result
 
 
-def test_cf13_estate_call_non_dock_non_estate(env):
-    # CF-13: a bare handle whose note is prose (multi-line, no JSON) is
-    # neither a Dock nor an estate — the loud neither-branch, after ONE read.
+def test_plain_node_fallback_non_dock_non_estate(env):
+    # U3-2 (supersedes the CF-13 neither-branch pin): a bare handle whose
+    # note is prose (multi-line, unresolvable as group names) is neither a
+    # Dock nor an estate — it reads the NODE ON ITS OWN, after ONE read,
+    # through the same {node} lowering/render machinery as the direct form.
     env["note"] = "prose line one\nprose line two"
     result = estate("97a26cce")
-    assert result["success"] is False
-    assert "neither an Anchor Dock nor an estate" in result["error"]
+    assert isinstance(result, str) and "T2 estate" in result
+    assert "Outer A" not in result  # the node alone: no descendants
     assert len(env["reads"]) == 1
+
+
+def test_named_estate_one_parcel_per_line(env):
+    # U3-2 headline: a multi-line note listing parcels ONE PER LINE parses
+    # as a named estate; every parcel renders, one document each, in order.
+    env["note"] = 'Estate Test\n{"dock": "c5e51af5"}\n[ap:DOCK01]'
+    result = estate()
+    assert isinstance(result, str)
+    assert "3 entries" in result and "3 rendered" in result
+    assert result.index("# 📄 [1] Estate Test") < result.index("# 📄 [2] c5e51af5") < result.index("# 📄 [3] [ap:DOCK01]")
+    assert "Outer A" in result  # the named group rendered
+
+
+def test_named_estate_fenced_one_parcel_per_line(env):
+    # The same, fenced in a code block (the skill: "bare, or fenced").
+    env["note"] = (
+        "My estate:\n\n```text\nEstate Test\n{\"dock\": \"c5e51af5\"}\n```\n"
+    )
+    result = estate()
+    assert isinstance(result, str) and "2 entries" in result and "Outer A" in result
+
+
+def test_named_estate_bare_names_must_resolve(env):
+    # U3-2 classification: a note whose bare-name lines do NOT resolve to
+    # existing slice groups is NOT an estate — the plain-node fallback
+    # renders the node on its own instead of a loud unknown-group estate.
+    env["groups"] = []  # nothing resolves
+    env["note"] = "no such group at all\nnor this one"
+    result = estate()
+    assert isinstance(result, str) and "T2 estate" in result
+    assert "ENTRY FAILED" not in result
+
+
+def test_named_estate_explicit_parcels_stay_estates_when_unresolvable(env):
+    # Explicit parcels ({group}/{dock} JSON) are deliberate: an unresolvable
+    # explicit group keeps the loud PER-ENTRY estate error (the classification
+    # only demotes prose-ambiguous BARE-NAME lines, and a legacy JSON payload
+    # is never demoted at all).
+    env["note"] = '{"group": "missing-group"}\n{"dock": "c5e51af5"}'
+    result = estate()
+    assert isinstance(result, str) and "ENTRY FAILED" in result and "Outer A" in result
+
+
+def test_named_estate_one_bad_line_falls_back_to_payload_scan(env):
+    # One NON-PARCEL line (here: a bare JSON scalar) → NOT a per-line estate;
+    # the tolerant candidate scan still finds the embedded parcel JSON, so a
+    # note that is not a clean per-line listing keeps working. (A PROSE line
+    # is a valid bare-name parcel — the resolution classification, not the
+    # parser, demotes those.)
+    env["note"] = "Recruiting\n42\n" + json.dumps({"dock": "c5e51af5"})
+    result = estate()
+    assert isinstance(result, str) and "Outer A" in result and "1 rendered" in result
+
+
+def test_legacy_saved_tabs_export_stays_estate(env):
+    # A fenced Saved-Tabs export (whole-note JSON) is the legacy path: an
+    # unresolvable BARE-STRING element inside it fails as a loud per-entry
+    # error — the classification never demotes a legacy payload.
+    env["groups"] = []
+    env["note"] = "```json\n[\"missing-group\", {\"dock\": \"c5e51af5\"}]\n```"
+    result = estate()
+    assert isinstance(result, str) and "ENTRY FAILED" in result and "Outer A" in result
+
+
+def test_group_entry_renders_as_the_group_defines(env, monkeypatch):
+    # Dan's ruling: a NAMED slice group with no override renders as the
+    # group defines — no headings-only default is baked onto its spec.
+    specs = []
+
+    async def dispatch(spec, **kw):
+        specs.append(spec)
+        return {"success": True, "preview_markdown": "GROUP"}
+
+    monkeypatch.setattr(srv, "_glimpse_dispatch_spec", dispatch)
+    result = estate("Estate Test")
+    assert "GROUP" in result and len(specs) == 1
+    assert specs[0].headings_only is False
+
+
+def test_call_level_headings_only_override_wins(env, monkeypatch):
+    # The baked default is a DEFAULT: the call-level tri-state override
+    # (headings_only=False) restores full bodies on a {subtree} parcel.
+    specs = []
+
+    async def dispatch(spec, **kw):
+        specs.append(spec)
+        return {"success": True, "preview_markdown": "SUB"}
+
+    monkeypatch.setattr(srv, "_glimpse_dispatch_spec", dispatch)
+    result = estate({"subtree": "[ap:DOCK01]"}, headings_only=False)
+    assert "SUB" in result and len(specs) == 1
+    assert specs[0].headings_only is False
+    specs.clear()
+    result = estate({"subtree": "[ap:DOCK01]"})
+    assert "SUB" in result and len(specs) == 1
+    assert specs[0].headings_only is True  # the baked default
 
 
 def test_cf13_double_match_inside_note(env):

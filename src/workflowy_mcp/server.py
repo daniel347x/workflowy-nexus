@@ -23169,10 +23169,33 @@ async def _glimpse_estate_impl(
         node_name = str(getattr(node, "name", "") or "")
         note = _note_wire_to_semantic(getattr(node, "note", "") or "")
         parsed, parse_err = parse_estate_note(note)
-        role = decide_node_role(is_anchor=False, note_parses_as_estate=bool(parsed) and parse_err is None, inside_note=False)
+        # QBCTWU U3-2 · the estate-vs-plain-node classification: a note is a
+        # named estate only when every BARE-NAME line actually resolves to an
+        # existing slice group — prose that fails the lookup makes this an
+        # ordinary node (the skill's plain-node row), never a loud
+        # unknown-group estate. Entries from legacy JSON payloads carry no
+        # bare_name_line flag: a Saved-Tabs export stays an estate, its
+        # unresolvable names failing as loud PER-ENTRY errors as before.
+        note_is_estate = parsed is not None and parse_err is None
+        if note_is_estate and groups is not None:
+            for _entry in parsed:
+                if _entry.valid and _entry.bare_name_line:
+                    _group_match, _ = _resolve_slice_group_handle(groups, _entry.group)
+                    if not _group_match:
+                        note_is_estate = False
+                        break
+        role = decide_node_role(is_anchor=False, note_parses_as_estate=note_is_estate, inside_note=False)
         if role.error_code:
             return {"success": False, "code": role.error_code,
                     "error": f"{role.error_message} ({parse_err})"}
+        if role.role == "node":
+            # A bare handle that is neither a Dock nor an estate reads the
+            # node on its own: ONE {"node": uuid} entry through the SAME
+            # lowering the direct {node} form uses (render_nodes machinery).
+            _ready = normalize_simple_form({"node": node_uuid}, surface="estate_note")
+            parsed = [_estate_entry_from_simple_form(
+                replace(_ready, alias=form.alias or node_name), 1,
+            )]
 
     # ── 3) optional subset filter ────────────────────────────────────────
     selected, filter_err = _estate_apply_entries_filter(parsed, entries)
