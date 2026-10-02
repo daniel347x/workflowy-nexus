@@ -197,7 +197,9 @@ def test_run_estate_refused(env, handle):
 def test_lens_simple_forms(env, verb, form):
     params = {"lens": form}
     if verb == "sift":
-        params.update(query="Outer", headings_only=False)
+        # [ap:47B7WO]: the tree render is the explicit headings tier now
+        # (the default tier is the line report).
+        params.update(query="Outer", tier="headings")
     # U01: render/sift/merge.render return the raw Markdown string by default.
     out = asyncio.run(dispatch_operation(srv.build_slice_group_registry(), verb, params))
     assert isinstance(out, str), out
@@ -380,7 +382,8 @@ def test_lens_sugar_in_note_array(env):
 def test_subtree_is_a_lens_atom(env, verb):
     params = {"lens": {"subtree": "c5e51af5"}}
     if verb == "sift":
-        params.update(query="Outer", headings_only=False)
+        # [ap:47B7WO]: the tree render is the explicit headings tier now.
+        params.update(query="Outer", tier="headings")
     out = asyncio.run(dispatch_operation(srv.build_slice_group_registry(), verb, params))
     assert isinstance(out, str), out
     assert "Outer A" in out
