@@ -13045,6 +13045,7 @@ async def _node_edit_impl(
     *,
     replace_all: bool = False,
     return_diff: bool = False,
+    replace_emoji: bool = False,
 ) -> WorkFlowyNode | str:
     """Update an existing WorkFlowy node.
 
@@ -13056,10 +13057,14 @@ async def _node_edit_impl(
             (tags_in_name_rejected; use tag.add / tag.remove / tag.rename /
             tag.batch), and adding or changing an AP-ID is a loud error
             (ap_id_mutation_rejected; use anchor.point.assign_id to assign,
-            anchor.point.remove_id to remove, or remove then assign to replace).
-            The node's existing trailing tags and existing AP-ID are
-            preserved automatically -- pass only the new title text. An
-            identical existing AP-ID may be repeated unchanged.
+            anchor.point.remove_id to remove, or remove then assign to
+            replace). The node's existing trailing tags, existing AP-ID and
+            existing LEADING EMOJI RUN are preserved automatically -- pass
+            only the new title text; you need not pass an emoji. A supplied
+            name that begins with its own emoji run wins (explicit wins);
+            replace_emoji=true hands the run to the supplied name wholesale
+            (its run replaces the existing one; its absence clears the run).
+            An identical existing AP-ID may be repeated unchanged.
         note: New note/description (optional); empty string clears it.
         return_diff: Boolean, false by default. Whole-note input opts into the
             existing raw metadata-plus-diff report after the normal update;
@@ -13124,6 +13129,14 @@ async def _node_edit_impl(
             Each item's search must be non-empty; an omitted/null replace means
             deletion. Cannot be combined with note_search/note_replace, note,
             or _completed; MAY be combined with name and/or layout_mode.
+        replace_emoji: Boolean, false by default. Shapes ONLY a name update:
+            false preserves the node's existing leading emoji run (state
+            marks like 📋/✅ survive a rename; you need not pass an emoji),
+            while a supplied name that begins with its own run wins
+            (explicit wins). true hands the run to the supplied name
+            wholesale: its run replaces the existing one, and a name with no
+            leading emoji clears the run (removal also stays
+            node.update_emoji with a blank emoji). Inert without name.
         replace_all: Boolean call-level default for single/multi search-replace,
             false by default. Each note_edits item may override with true OR
             false. Matching tier is chosen once per entry: all exact matches
@@ -13178,6 +13191,7 @@ async def _node_edit_impl(
         _completed=_completed,
         replace_all=replace_all,
         return_diff=return_diff,
+        _replace_leading_emoji=replace_emoji,
     )
 
 
@@ -13196,7 +13210,7 @@ _NOTE_EDIT_ITEM_ALIASES = {"oldText": "search", "newText": "replace"}
 #   id=server@_node_edit_core,
 #   slice_labels=nexus-core-v1,nexus--tags,node-ops,
 #   kind=ast,
-#   comment=Shared async core behind workflowy_edit_node / node.edit AND the narrow internal protected-region channels. Every name write is composed from ONE live GET snapshot (memoized _fetch_current_node; note search/replace and opt-in whole-note return_diff reuse the SAME node, so a name+note combo costs one read + one write) via the pure _compose_protected_name policy -- supplied trailing #tags or a new/changed leading [ap:] handle raise ProtectedNameViolation (loud, zero mutation); existing tags/AP-ID auto-preserve. Internal callers get exactly ONE narrow channel, never a generic infrastructure bypass: anchor.dock.update passes _tag_transform; anchor.point.assign_id passes _assign_ap_core; anchor.point.remove_id passes _remove_ap_id; the node emoji verbs (update_emoji / prepend_emoji / append_emoji) pass _leading_emoji_mutation; anchor.point.touch passes _touch (a content-preserving modifiedAt advance: echo the live layoutMode with zero text bytes on the wire, or fall back to an identity name recomposition when no echoable layoutMode exists; never composes text itself; returns the UNREDACTED post-write node so the caller can verify preservation); all may inject _current_node to reuse their own live read.,
+#   comment=Shared async core behind workflowy_edit_node / node.edit AND the narrow internal protected-region channels. Every name write is composed from ONE live GET snapshot (memoized _fetch_current_node; note search/replace and opt-in whole-note return_diff reuse the SAME node, so a name+note combo costs one read + one write) via the pure _compose_protected_name policy -- supplied trailing #tags or a new/changed leading [ap:] handle raise ProtectedNameViolation (loud, zero mutation); existing tags/AP-ID auto-preserve, and a rename also preserves the ordinary title's leading emoji run (Z8Q0PF+LITF2F: you need not pass an emoji; a supplied run wins explicitly; _replace_leading_emoji=True hands the run to the supplied title wholesale). Internal callers get exactly ONE narrow channel, never a generic infrastructure bypass: anchor.dock.update passes _tag_transform; anchor.point.assign_id passes _assign_ap_core; anchor.point.remove_id passes _remove_ap_id; the node emoji verbs (update_emoji / prepend_emoji / append_emoji) pass _leading_emoji_mutation; anchor.point.touch passes _touch (a content-preserving modifiedAt advance: echo the live layoutMode with zero text bytes on the wire, or fall back to an identity name recomposition when no echoable layoutMode exists; never composes text itself; returns the UNREDACTED post-write node so the caller can verify preservation); all may inject _current_node to reuse their own live read.,
 # ]
 async def _node_edit_core(
     node_id: str,
@@ -13214,6 +13228,7 @@ async def _node_edit_core(
     _assign_ap_core: str | None = None,
     _remove_ap_id: bool = False,
     _leading_emoji_mutation: LeadingEmojiMutation | None = None,
+    _replace_leading_emoji: bool = False,
     _touch: bool = False,
     _current_node=None,
 ) -> WorkFlowyNode | str:
@@ -13236,7 +13251,11 @@ async def _node_edit_core(
     Boolean dedicated removal request), and ``_leading_emoji_mutation`` (a
     typed replace/prepend/append request against the ordinary name section's
     leading emoji run) are narrow channels for internal callers that own one
-    protected region; ``_current_node`` optionally injects an already-fresh live node so
+    protected region; ``_replace_leading_emoji`` is the public
+    ``replace_emoji`` opt-in that hands a rename's leading emoji run to the
+    supplied title wholesale (default false: the run is preserved; a
+    supplied run wins under both settings). ``_current_node`` optionally
+    injects an already-fresh live node so
     the caller's snapshot and this write share one read.
 
     ``_touch`` is the dedicated ``anchor.point.touch`` channel: ONE
@@ -13648,6 +13667,7 @@ async def _node_edit_core(
                 assign_ap_core=_assign_ap_core,
                 remove_ap_id=_remove_ap_id,
                 leading_emoji_mutation=_leading_emoji_mutation,
+                replace_leading_emoji=_replace_leading_emoji,
             )["name"]
 
         request = NodeUpdateRequest(  # type: ignore[call-arg]
@@ -27377,7 +27397,11 @@ def build_node_registry() -> OperationRegistry:
             "Place a node in the document with ancestors (the extension's F3 ancestor "
             "chain): never assume an anchor point or other node is mapped — the "
             "🗺️/📄 markers on its ancestor lines are the authority for mapped "
-            "file/folder status; an unmapped node needs only node.read."
+            "file/folder status; an unmapped node needs only node.read. Name edits "
+            "(node.edit name, anchor.dock.update topic) preserve the AP-ID, the "
+            "leading emoji run and the trailing tags automatically — you need not "
+            "pass an emoji; replace_emoji=true hands the emoji run to the supplied "
+            "text."
         ),
         handle_grammar=(
             "node_handle = exact UUID | its 8-hex first segment | unique "
@@ -27521,6 +27545,7 @@ def build_node_registry() -> OperationRegistry:
                 layout_mode=params.get("layout_mode"),
                 replace_all=params.get("replace_all", False),
                 return_diff=params.get("return_diff", False),
+                replace_emoji=params.get("replace_emoji", False),
             )
         except ProtectedNameViolation as exc:
             return _error("edit", exc)
@@ -27830,7 +27855,7 @@ def build_node_registry() -> OperationRegistry:
             family="node",
             verb="edit",
             cache_backed=True,
-            summary="Edit one Workflowy node or Anchor Point note. Search/replace supports replace_all globally or per note_edits entry (default false). note_file replaces the whole note from an absolute UTF-8 file; return_diff=true optionally returns its diff (also with note). Name updates preserve existing tags/AP-ID; supplied tags or new/changed AP-ID error loudly.",
+            summary="Edit one Workflowy node or Anchor Point note. Search/replace supports replace_all globally or per note_edits entry (default false). note_file replaces the whole note from an absolute UTF-8 file; return_diff=true optionally returns its diff (also with note). Name updates preserve the AP-ID, the leading emoji run and trailing tags automatically (you need not pass an emoji; replace_emoji=true opts out of the emoji preservation); supplied tags or a new/changed AP-ID error loudly.",
             side_effects=("workflowy_mutation",),
             async_mode="never",
             params_schema={
@@ -27847,13 +27872,32 @@ def build_node_registry() -> OperationRegistry:
                             "(loud ap_id_mutation_rejected error -- use "
                             "anchor.point.assign_id to assign, "
                             "anchor.point.remove_id to remove, or remove then assign "
-                            "to replace). The node's existing trailing tags and "
-                            "existing AP-ID are preserved automatically; repeating "
+                            "to replace). The node's existing trailing tags, "
+                            "existing AP-ID and existing leading emoji run are "
+                            "preserved automatically -- pass only the new title "
+                            "text; you need not pass an emoji (a supplied name that "
+                            "begins with its own emoji run wins: explicit wins; "
+                            "replace_emoji=true hands the run to the supplied name "
+                            "wholesale). Repeating "
                             "the identical existing AP-ID unchanged is allowed. Omit "
                             "tags even though read surfaces (dock.peek, dock.list, "
                             "GLIMPSE headings) now show them as part of the name: the "
                             "read shows Workflowy's full name, the write takes the "
                             "title only."
+                        ),
+                    },
+                    "replace_emoji": {
+                        "type": "boolean", "default": False,
+                        "description": (
+                            "Shapes ONLY a name update. false (default) preserves "
+                            "the node's existing leading emoji run -- pass name "
+                            "alone, you need not repeat the emoji; a supplied name "
+                            "that begins with its own emoji run wins (explicit "
+                            "wins). true hands the run to the supplied name "
+                            "wholesale: its run replaces the existing one, and a "
+                            "name with no leading emoji clears the run (removal "
+                            "also stays node.update_emoji with a blank emoji). "
+                            "Inert without name."
                         ),
                     },
                     "note": string_or_null,
@@ -30289,7 +30333,7 @@ async def _anchor_dock_create_impl(
 #   role=⚡ _anchor_dock_update_impl(dock_handle, topic, description, local, target_tab, favorite, families),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Atomic Dock update front. All name work goes through _node_edit_core + the ONE protected-name composer from ONE live GET snapshot (title, AP-ID, and the tag list the attribute transform rewrites never mix cache/live). Topic follows the public protected-name rules (supplied tags/AP changes rejected); explicit local/favorite attribute writes are the ONLY tag rewrite, delivered via the narrow _tag_transform channel as a per-FAMILY set/unset-ONE-attribute transform (I6/I7): for each targeted family it removes ONLY that family's proper tags and re-inserts one canonical tag per remaining attribute (fixed order local, favorite; existing words preserved; bare base when the last attribute is unset -- Dock identity is never deleted), leaving every other family's tags, every --deprecated tag, every unknown-postfix tag and every unrelated tag byte-for-byte in place. NEVER canonicalises to base_tags[0] (the old family-switch bug). families= names the family to write when the node carries more than one (dock_families_ambiguous otherwise; a family without a proper tag on the node is dock_family_not_on_node; --deprecated-only does not count as present). Zero writes on any validation error. One live GET, at most one write.,
+#   comment=Atomic Dock update front. All name work goes through _node_edit_core + the ONE protected-name composer from ONE live GET snapshot (title, AP-ID, and the tag list the attribute transform rewrites never mix cache/live). Topic follows the public protected-name rules (supplied tags/AP changes rejected) and preserves the Dock's existing leading emoji run (Z8Q0PF+LITF2F: the caller need not pass an emoji; a supplied topic run wins explicitly; replace_emoji=True hands the run to the supplied topic wholesale -- its run replaces the existing one, its absence clears it; the SAME composed name is computed for the no-op/name_changed verdict and the write, so the two composer calls can never disagree); explicit local/favorite attribute writes are the ONLY tag rewrite, delivered via the narrow _tag_transform channel as a per-FAMILY set/unset-ONE-attribute transform (I6/I7): for each targeted family it removes ONLY that family's proper tags and re-inserts one canonical tag per remaining attribute (fixed order local, favorite; existing words preserved; bare base when the last attribute is unset -- Dock identity is never deleted), leaving every other family's tags, every --deprecated tag, every unknown-postfix tag and every unrelated tag byte-for-byte in place. NEVER canonicalises to base_tags[0] (the old family-switch bug). families= names the family to write when the node carries more than one (dock_families_ambiguous otherwise; a family without a proper tag on the node is dock_family_not_on_node; --deprecated-only does not count as present). Zero writes on any validation error. One live GET, at most one write.,
 # ]
 async def _anchor_dock_update_impl(
     dock_handle: str,
@@ -30300,6 +30344,7 @@ async def _anchor_dock_update_impl(
     *,
     favorite: bool | None = None,
     families: str | list[str] | None = None,
+    replace_emoji: bool = False,
 ) -> dict:
     """Update a Dock, setting/unsetting ONE attribute per family in one write.
 
@@ -30310,7 +30355,11 @@ async def _anchor_dock_update_impl(
     never deleted by an attribute change (I7). ``families`` names the Dock
     family (base tag, one string or a list) the attribute write targets; it is
     required when the node carries proper tags from more than one family and
-    must name families actually present on the node.
+    must name families actually present on the node. A ``topic`` rename
+    preserves the Dock's existing leading emoji run (the caller need not pass
+    an emoji; a supplied topic run wins explicitly);
+    ``replace_emoji=True`` hands the run to the supplied topic wholesale
+    (its run replaces the existing one; its absence clears the run).
     """
 
     if topic is None and description is None and local is None and favorite is None:
@@ -30533,6 +30582,7 @@ async def _anchor_dock_update_impl(
                 current_semantic_name=current_name,
                 requested_name=topic,
                 tag_transform=tag_transform,
+                replace_leading_emoji=replace_emoji,
             )
             final_name = composed["name"]
             final_tags = composed["tags"]
@@ -30559,6 +30609,7 @@ async def _anchor_dock_update_impl(
             name=topic if name_changed else None,
             note=description if description is not None else None,
             _tag_transform=tag_transform if name_changed else None,
+            _replace_leading_emoji=replace_emoji,
             _current_node=live_node,
         )
         # §6.6.5: recompute the classifier verdict on the FINAL tags and echo it.
@@ -33165,6 +33216,7 @@ def build_anchor_registry() -> OperationRegistry:
                 params.get("target_tab"),
                 favorite=params.get("favorite"),
                 families=params.get("families"),
+                replace_emoji=params.get("replace_emoji", False),
             )
         except ProtectedNameViolation as exc:
             return _error("dock.update", exc)
@@ -33455,9 +33507,9 @@ def build_anchor_registry() -> OperationRegistry:
         OperationSpec(
             family="anchor", verb="dock.update",
             cache_backed=True,
-            summary="Update Dock topic or description, or set/unset local and favorite (one tag per attribute; other attributes and other families' tags preserved; `families` names the Dock family when a node carries more than one). Topic renames follow the protected-name rules: supplied trailing #tags or a new/changed leading [ap:] handle are loud errors; existing tags and AP-ID are preserved automatically.",
+            summary="Update Dock topic or description, or set/unset local and favorite (one tag per attribute; other attributes and other families' tags preserved; `families` names the Dock family when a node carries more than one). Topic renames follow the protected-name rules: supplied trailing #tags or a new/changed leading [ap:] handle are loud errors; existing tags, AP-ID and the existing leading emoji run are preserved automatically (you need not pass an emoji; replace_emoji=true replaces the run -- a topic with none clears it).",
             side_effects=("workflowy_mutation",), async_mode="never",
-            params_schema={"type":"object","properties":{"dock_handle":handle,"topic":{"type":["string","null"],"description":"New Dock topic (ordinary title text only). Trailing #tags are rejected (use tag.add/remove/rename); a new/changed [ap:] handle is rejected (anchor.point.assign_id assigns, anchor.point.remove_id removes). Existing tags and AP-ID are preserved automatically. Alias: name."},"description":{"type":["string","null"],"description":"New Dock description (the note). Omit/null to leave it untouched. Alias: note."},"local":{"type":["boolean","null"],"description":"Set (true) / unset (false) the LOCAL attribute -- adds/removes the one #‹base›--local-family tag; every other attribute and tag is preserved. Unsetting the last attribute leaves the bare Dock tag (identity is never deleted). Omit to leave locality untouched."},"favorite":{"type":["boolean","null"],"description":"Set (true) / unset (false) the ⭐ FAVORITE attribute -- adds/removes the one #‹base›--fav-family tag; every other attribute and tag is preserved. Unsetting the last attribute leaves the bare Dock tag (identity is never deleted). Omit to leave favorite untouched. The human path is tag.add/tag.remove of the favorite tag."},"families":{"type":["string","array","null"],"items":{"type":"string"},"description":"Family selector for the attribute write: one Dock family base tag (or a list of them), '#' optional. Omit when the node carries a single Dock family (that family is updated); REQUIRED when it carries proper tags from more than one family -- otherwise dock_families_ambiguous (the tool never picks one for you). A family with no proper Dock tag on the node is refused (dock_family_not_on_node); a family present only via a --deprecated tag does not count. Other families' tags are left alone."},"target_tab":string_null},"required":["dock_handle"],"additionalProperties":False},
+            params_schema={"type":"object","properties":{"dock_handle":handle,"topic":{"type":["string","null"],"description":"New Dock topic (ordinary title text only). Trailing #tags are rejected (use tag.add/remove/rename); a new/changed [ap:] handle is rejected (anchor.point.assign_id assigns, anchor.point.remove_id removes). Existing tags, AP-ID and the existing leading emoji run are preserved automatically -- pass only the new topic text; you need not pass an emoji (a topic that begins with its own emoji run wins: explicit wins). Alias: name."},"description":{"type":["string","null"],"description":"New Dock description (the note). Omit/null to leave it untouched. Alias: note."},"replace_emoji":{"type":"boolean","default":False,"description":"Shapes ONLY a topic rename. false (default) preserves the Dock's existing leading emoji run -- pass topic alone, you need not repeat the emoji; a topic that begins with its own emoji run wins (explicit wins). true hands the run to the supplied topic wholesale: its run replaces the existing one, and a topic with no leading emoji clears the run (removal also stays node.update_emoji with a blank emoji). Inert without topic."},"local":{"type":["boolean","null"],"description":"Set (true) / unset (false) the LOCAL attribute -- adds/removes the one #‹base›--local-family tag; every other attribute and tag is preserved. Unsetting the last attribute leaves the bare Dock tag (identity is never deleted). Omit to leave locality untouched."},"favorite":{"type":["boolean","null"],"description":"Set (true) / unset (false) the ⭐ FAVORITE attribute -- adds/removes the one #‹base›--fav-family tag; every other attribute and tag is preserved. Unsetting the last attribute leaves the bare Dock tag (identity is never deleted). Omit to leave favorite untouched. The human path is tag.add/tag.remove of the favorite tag."},"families":{"type":["string","array","null"],"items":{"type":"string"},"description":"Family selector for the attribute write: one Dock family base tag (or a list of them), '#' optional. Omit when the node carries a single Dock family (that family is updated); REQUIRED when it carries proper tags from more than one family -- otherwise dock_families_ambiguous (the tool never picks one for you). A family with no proper Dock tag on the node is refused (dock_family_not_on_node); a family present only via a --deprecated tag does not count. Other families' tags are left alone."},"target_tab":string_null},"required":["dock_handle"],"additionalProperties":False},
             returns={"description":"Standardized mutation acknowledgement; the detail echoes local, favorite, attributes (sorted), families_updated and the final tags."},
             examples=({"call":{"verb":"dock.update","params":{"dock_handle":"UUID","local":True}}},{"call":{"verb":"dock.update","params":{"dock_handle":"UUID","favorite":True}}},),
             related=("anchor.dock.demote","anchor.point.assign_id","anchor.point.remove_id"), handler=_update,

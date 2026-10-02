@@ -45,7 +45,7 @@ def test_anchor_registry_routes_all_verbs_and_wraps_mutations(monkeypatch):
         calls.append(("create", topic, description, parent, local, extra, tab))
         return {"success": True, "root_node_ids": ["D"]}
 
-    async def dock_update(handle, topic, description, local, tab, *, favorite=None, families=None):
+    async def dock_update(handle, topic, description, local, tab, *, favorite=None, families=None, replace_emoji=False):
         calls.append(("update", handle, topic, description, local, tab, favorite, families))
         return {"success": True, "no_op": False}
 
@@ -371,7 +371,8 @@ def test_dock_update_name_note_aliases(monkeypatch):
     calls = []
 
     async def dock_update(handle, topic=None, description=None, local=None,
-                          tab=None, *, favorite=None, families=None):
+                          tab=None, *, favorite=None, families=None,
+                          replace_emoji=False):
         calls.append(("update", handle, topic, description))
         return {"success": True, "no_op": False}
 
@@ -417,6 +418,35 @@ def test_dock_update_name_note_aliases(monkeypatch):
     assert bad["error"]["code"] == "forbidden_parameter"
     assert "conflict" in bad["error"]["message"]
     assert len(calls) == 3  # both conflicts rejected at the gate
+
+
+def test_dock_update_forwards_replace_emoji(monkeypatch):
+    """Unit 7E (Z8Q0PF+LITF2F): the handler forwards the opt-in emoji flag."""
+    calls = []
+
+    async def dock_update(handle, topic=None, description=None, local=None,
+                          tab=None, *, favorite=None, families=None,
+                          replace_emoji=False):
+        calls.append(("update", handle, topic, replace_emoji))
+        return {"success": True, "no_op": False}
+
+    monkeypatch.setattr(server, "_anchor_dock_update_impl", dock_update)
+    registry = server.build_anchor_registry()
+
+    asyncio.run(
+        dispatch_operation(
+            registry,
+            "dock.update",
+            {"dock_handle": "D", "topic": "New", "replace_emoji": True},
+        )
+    )
+    assert calls[-1] == ("update", "D", "New", True)
+    # Omitted -> the impl default (False) is the single authority.
+    asyncio.run(
+        dispatch_operation(registry, "dock.update", {"dock_handle": "D", "topic": "N2"})
+    )
+    assert calls[-1] == ("update", "D", "N2", False)
+    assert len(calls) == 2
 
 
 def test_dock_list_include_local_and_canonical_rows(monkeypatch):

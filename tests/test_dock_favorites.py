@@ -1096,6 +1096,63 @@ def test_dock_update_never_switches_families(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# dock.update — leading-emoji-run preservation on a topic rename
+# (Z8Q0PF + LITF2F, ruling C609U1 A2). Default: the existing leading run
+# survives exactly like tags and the AP-ID; replace_emoji=True hands the
+# run to the supplied topic wholesale (its run wins; its absence clears).
+# ---------------------------------------------------------------------------
+
+
+def test_dock_update_topic_preserves_leading_emoji(monkeypatch):
+    client = _update_env(monkeypatch, "📋 Topic #wfy-ns")
+    result = asyncio.run(
+        server._anchor_dock_update_impl("D", topic="New Topic")
+    )
+    assert result["renamed"] is True
+    request = client.update_node.call_args[0][1]
+    assert request.name == "📋 New Topic #wfy-ns"
+    assert result["new_name"] == "📋 New Topic #wfy-ns"
+
+
+def test_dock_update_replace_emoji_true_clears_run(monkeypatch):
+    client = _update_env(monkeypatch, "📋 Topic #wfy-ns")
+    result = asyncio.run(
+        server._anchor_dock_update_impl("D", topic="New Topic", replace_emoji=True)
+    )
+    assert result["renamed"] is True
+    request = client.update_node.call_args[0][1]
+    assert request.name == "New Topic #wfy-ns"
+
+
+def test_dock_update_supplied_emoji_wins_explicitly(monkeypatch):
+    client = _update_env(monkeypatch, "📋 Topic #wfy-ns")
+    result = asyncio.run(
+        server._anchor_dock_update_impl("D", topic="✅ New")
+    )
+    request = client.update_node.call_args[0][1]
+    assert request.name == "✅ New #wfy-ns"
+    assert result["new_name"] == "✅ New #wfy-ns"
+
+
+def test_dock_update_topic_only_rename_to_same_composed_name_is_noop(monkeypatch):
+    # Preservation makes 'New' on '📋 New' a TRUE no-op: the composed name
+    # equals the current name, so no name write happens.
+    client = _update_env(monkeypatch, "📋 Topic #wfy-ns")
+    result = asyncio.run(server._anchor_dock_update_impl("D", topic="Topic"))
+    assert result["no_op"] is True
+    client.update_node.assert_not_called()
+
+
+def test_dock_update_schema_declares_replace_emoji_default_false():
+    registry = server.build_anchor_registry()
+    spec = registry.resolve("dock.update")
+    prop = spec.params_schema["properties"]["replace_emoji"]
+    assert prop["type"] == "boolean"
+    assert prop["default"] is False
+    assert "leading emoji run" in spec.summary
+
+
+# ---------------------------------------------------------------------------
 # dock.create / create_note_session (§6.7)
 # ---------------------------------------------------------------------------
 

@@ -3399,7 +3399,7 @@ def _insert_leading_name_emojis(
 #   id=note-sessions@_compose_protected_name,
 #   slice_labels=nexus--tags,nexus-core-v1,node-ops,
 #   kind=ast,
-#   comment=THE ONE protected-name policy for every free-form rename surface (node.edit / anchor.dock.update / legacy update_anchor) and every dedicated protected-region mutation. Composes final NAME = protected leading prefix + ordinary title + trailing #tags, parsing BOTH names only via the canonical emoji/trident-aware _resolve_split_name_and_tags and the ONE leading-AP grammar (_split_leading_ap_handle). Rules: supplied trailing #tags -> ProtectedNameViolation(tags_in_name_rejected), even when identical to current; a supplied leading [ap:] absent-from or different-than current -> ProtectedNameViolation(ap_id_mutation_rejected); an IDENTICAL existing AP-ID may be repeated and is emitted exactly once in stored spelling; omitted AP-ID/tags auto-preserve. Validation order is deterministic: tags first, then AP-ID. Narrow internal channels only (never a generic bypass): tag_transform rewrites Dock locality; assign_ap_core adds a reserved AP core; remove_ap_id removes only the leading AP token; leading_emoji_mutation carries the typed replace/prepend/append request of the node emoji verbs (update_emoji / prepend_emoji / append_emoji) against only the leading emoji run of the ordinary name section after any AP. A mid-title [ap:X] or middle/right emoji is ordinary title content. Pure; no I/O.,
+#   comment=THE ONE protected-name policy for every free-form rename surface (node.edit / anchor.dock.update / legacy update_anchor) and every dedicated protected-region mutation. Composes final NAME = protected leading prefix + ordinary title + trailing #tags, parsing BOTH names only via the canonical emoji/trident-aware _resolve_split_name_and_tags and the ONE leading-AP grammar (_split_leading_ap_handle). Rules: supplied trailing #tags -> ProtectedNameViolation(tags_in_name_rejected), even when identical to current; a supplied leading [ap:] absent-from or different-than current -> ProtectedNameViolation(ap_id_mutation_rejected); an IDENTICAL existing AP-ID may be repeated and is emitted exactly once in stored spelling; omitted AP-ID/tags auto-preserve. LEADING EMOJI RUN (Z8Q0PF+LITF2F): a free-form rename also preserves the ordinary title's existing leading emoji run -- you need not pass an emoji -- unless the supplied title begins with its own run (explicit wins); replace_leading_emoji=True hands the run to the supplied title wholesale (its run replaces the existing one, its absence clears it; the byte-verbatim fast path does not bypass the preservation). Validation order is deterministic: tags first, then AP-ID. Narrow internal channels only (never a generic bypass): tag_transform rewrites Dock locality; assign_ap_core adds a reserved AP core; remove_ap_id removes only the leading AP token; leading_emoji_mutation carries the typed replace/prepend/append request of the node emoji verbs (update_emoji / prepend_emoji / append_emoji) against only the leading emoji run of the ordinary name section after any AP. A mid-title [ap:X] or middle/right emoji is ordinary title content. Pure; no I/O.,
 # ]
 def _compose_protected_name(
     *,
@@ -3409,6 +3409,7 @@ def _compose_protected_name(
     assign_ap_core: str | None = None,
     remove_ap_id: bool = False,
     leading_emoji_mutation: LeadingEmojiMutation | None = None,
+    replace_leading_emoji: bool = False,
 ) -> dict[str, Any]:
     """Compose the final NAME for a protected-region-aware rename.
 
@@ -3419,6 +3420,13 @@ def _compose_protected_name(
     title (public rename); ``tag_transform``, ``assign_ap_core``,
     ``remove_ap_id``, and ``leading_emoji_mutation`` are narrow dedicated-
     mutation channels and are never exposed as free-form name controls.
+
+    ``replace_leading_emoji`` shapes ONLY free-form renames (it is inert
+    without ``requested_name``): false (default) preserves the current
+    ordinary title's leading emoji run -- the caller need not pass an emoji
+    -- unless the supplied title begins with its own run (explicit wins);
+    true hands the run to the supplied title wholesale (its run replaces
+    the existing one; its absence clears the run).
 
     Returns ``{"name", "title", "tags", "ap_id", "emoji", "added_emoji"}``
     (the emoji keys are ``None`` unless a leading-emoji mutation ran).
@@ -3583,14 +3591,37 @@ def _compose_protected_name(
             # discarded, and the ordinary title after it becomes the new title.
         new_title = requested_ap["title"]
 
+        # Leading-emoji-run policy for free-form renames (Z8Q0PF + LITF2F,
+        # ruling C609U1 A2): the current ordinary title's leading emoji run
+        # is preserved exactly like the AP-ID and trailing tags -- the caller
+        # need not pass an emoji -- UNLESS the supplied title brings its own
+        # leading run (explicit wins), or replace_leading_emoji=True hands
+        # the run to the supplied title wholesale (its run wins; its absence
+        # clears the run). This is the SAME leading run the node emoji verbs
+        # own; mid-title and trailing emojis stay ordinary title content.
+        current_run, _current_rest = _split_leading_name_emoji_run(
+            current_ap["title"]
+        )
+        current_run = current_run.rstrip()
+        requested_run, _requested_rest = _split_leading_name_emoji_run(new_title)
+        if not replace_leading_emoji and not requested_run and current_run:
+            new_title = " ".join(
+                p for p in (current_run, new_title.lstrip()) if p
+            )
+        # else: the supplied title bytes stand verbatim (explicit wins, the
+        # replace flag, or both runs absent).
+
         # Byte-verbatim fast path: nothing protected anywhere -> the rename
         # writes the caller's exact bytes, precisely as before this policy
-        # existed (no whitespace/markup normalization on plain renames).
+        # existed (no whitespace/markup normalization on plain renames). A
+        # rename that PRESERVED a current leading emoji run composed a new
+        # title, so it falls through to the composed join instead.
         if (
             tag_transform is None
             and not current_tags
             and current_ap["core"] is None
             and requested_ap["core"] is None
+            and new_title == requested_ap["title"]
         ):
             return {
                 "name": str(requested_name),

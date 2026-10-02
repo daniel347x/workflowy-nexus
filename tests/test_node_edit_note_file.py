@@ -190,7 +190,7 @@ def test_null_file_preserves_inline_edit_and_no_param_mutation(monkeypatch):
     before = copy.deepcopy(params)
     result = asyncio.run(dispatch_operation(server.build_node_registry(), "edit", params))
     assert result["success"] is True and params == before
-    impl.assert_awaited_once_with(ROOT, name=None, note="inline", note_search=None, note_replace=None, note_edits=None, layout_mode=None, replace_all=False, return_diff=False)
+    impl.assert_awaited_once_with(ROOT, name=None, note="inline", note_search=None, note_replace=None, note_edits=None, layout_mode=None, replace_all=False, return_diff=False, replace_emoji=False)
     reader.assert_not_called()
 
 
