@@ -214,6 +214,7 @@ from .lens_spec import (
     parse_lens_spec,
 )
 from .mcp_api_registry import (
+    EMPTY_RESULT_STUB,
     OperationRegistry,
     OperationSpec,
     OperationValidationError,
@@ -19549,6 +19550,13 @@ async def _lightning_rod_from_cache(
     tier: str = "slice",
     context_lines: int = 5,
     tail_lines: int = 0,
+    # 5c ([ap:2EG7TD]): render_search's grep tier. Mirrors the lens seam:
+    # None (the default) = tier 'headings', the Stage-2 render this mode
+    # always ran; a normalized dict (built by the registry boundary through
+    # the ONE owner _normalize_note_grep_params) = tier 'context', the
+    # compact grep report over the SAME selection through the ONE shared
+    # tail (_sift_grep_documents + _render_sift_grep_result, CF-30).
+    grep_params: "Mapping[str, Any] | None" = None,
 ) -> dict:
     """Lightning Rod: temporary/in-memory cache-only selection + render.
 
@@ -20104,6 +20112,41 @@ async def _lightning_rod_from_cache(
     _pruned_zombies = int((prune_meta or {}).get("pruned_zombie_count") or 0)
     if _pruned_zombies:
         _source_meta["pruned_collapsed_zombie_count"] = _pruned_zombies
+    if _mode == "render_search":
+        # 5c ([ap:2EG7TD]): render_search is the same search as sift, one
+        # scope wider. tier 'context' (grep_params set by the registry
+        # boundary through _normalize_note_grep_params) reports the SAME
+        # selection through the ONE shared grep tail -- _sift_grep_documents
+        # (the ONE document producer) + _render_sift_grep_result (the ONE
+        # grep return), CF-30: never a third producer. A zero-hit selection
+        # returns the formatter's zero-match text, byte-identical to sift's
+        # context tier.
+        if grep_params is not None:
+            return _render_sift_grep_result(
+                spec=_render_spec,
+                tree=final_subtree,
+                predicate=member_predicate,
+                query=_q,
+                query_mode=str(query_mode or "smart"),
+                match_scope=_match_scope,
+                surface=(
+                    "lightning_rod.render_search grep (tier 'context') over "
+                    "the root's matching nodes"
+                ),
+                source_meta=_source_meta,
+                output_file=output_file,
+                grep_params=grep_params,
+            )
+        # D7: a selection that admits NOTHING (the predicate matched no node,
+        # root included) renders the ONE shared empty result -- the same
+        # artifact and constant a zero-hit lens render returns -- never the
+        # root-only skeleton that would read as a match.
+        if not _connective_tree_has_member(final_subtree, member_predicate):
+            return _render_lens_empty_result(
+                spec=_render_spec,
+                output_file=output_file,
+                source_meta=_source_meta,
+            )
     return render_stage2_filter_sort(
         spec=_render_spec,
         final_subtree=final_subtree,
@@ -26745,6 +26788,11 @@ async def _lightning_rod_legacy_impl(
     tier: str = "slice",
     context_lines: int = 5,
     tail_lines: int = 0,
+    # 5c ([ap:2EG7TD]): render_search's grep tier (None = tier 'headings').
+    # Normalized once at the registry boundary by the ONE owner
+    # _normalize_note_grep_params; the orchestrator runs the ONE shared grep
+    # tail (_sift_grep_documents + _render_sift_grep_result, CF-30).
+    grep_params: "Mapping[str, Any] | None" = None,
 ) -> Any:
     """Temporary, in-memory slice over any UUID root (cache-projected).
 
@@ -27206,6 +27254,19 @@ async def _lightning_rod_legacy_impl(
         # as_markdown / output_file are inapplicable to a push (documented).
         if push_to_modal:
             _lmode = str(mode or "").strip().lower()
+            # 5c ([ap:2EG7TD]): the grep tier returns a line report and cannot
+            # push. The registry boundary refuses this first (the same guard
+            # slice_group.sift runs); this backstop keeps a direct internal
+            # caller from silently pushing the headings render instead.
+            if _lmode == "render_search" and grep_params is not None:
+                return {
+                    "success": False,
+                    "error": (
+                        "tier='context' returns a line report and cannot "
+                        "push_to_modal; use tier='headings' or drop "
+                        "push_to_modal."
+                    ),
+                }
             # Build the mode-shaped opaque `lightning` selection for the push.
             # render_symbols carries symbols/root_uuids/favor (roots ride INSIDE
             # the selection; the server resolves them to the LCA + resolved-id
@@ -27296,6 +27357,8 @@ async def _lightning_rod_legacy_impl(
             tier=tier,
             context_lines=context_lines,
             tail_lines=tail_lines,
+            # 5c ([ap:2EG7TD]): render_search's grep tier (None = headings).
+            grep_params=grep_params,
         )
         if _rate_limiter:
             _rate_limiter.on_success()
@@ -27861,8 +27924,8 @@ def _normalize_note_grep_params(params: Mapping[str, Any]) -> dict[str, Any]:
     """Own the five grep values, defaults and validation; never compile a query.
 
     _note_grep_plan and sift's context tier share this pure normalizer.
-    render_search's grep tier (unit 5c) must use it too, together with
-    _note_grep_properties for its schema. Values are not coerced: the
+    render_search's tier 'context' ([ap:2EG7TD], landed) uses it too, together
+    with _note_grep_properties for its schema. Values are not coerced: the
     existing note_lines validators retain their exact errors and messages.
     """
     from .note_lines import validate_crop_width, validate_line_integer
@@ -27888,8 +27951,9 @@ def _note_grep_properties(
     """The one grep schema fragment; callers may vary wording, not values.
 
     node.search, anchor.search and slice_group.sift consume these properties;
-    render_search's grep tier (unit 5c) must do the same. Return fresh dicts
-    so a verb's description overrides cannot alter another verb's schema.
+    render_search's tier 'context' ([ap:2EG7TD], landed) does the same. Return
+    fresh dicts so a verb's description overrides cannot alter another verb's
+    schema.
     """
     properties = {
         "context_lines": {"type": "integer", "minimum": 0, "maximum": 10, "default": 2},
@@ -27916,8 +27980,9 @@ def _note_grep_plan(
     ``note_lines.compile_note_query``; the ONE name filter is
     ``note_lines.compile_note_name_filter``. _normalize_note_grep_params is
     the ONE owner of grep values/defaults/bounds, shared with sift; schemas
-    come from _note_grep_properties. render_search's grep tier (unit 5c) is
-    expected to call both, without adopting this literal/regex query compiler.
+    come from _note_grep_properties. render_search's tier 'context'
+    ([ap:2EG7TD], landed) calls both too, without adopting this literal/regex
+    query compiler (its smart grammar stays build_search_predicate).
     """
     from .note_lines import (
         compile_note_name_filter, compile_note_query,
@@ -27963,7 +28028,7 @@ def _note_grep_report(
 #   id=mcp-api@node-search,
 #   slice_labels=nexus--mcp-api,node-ops,
 #   kind=ast,
-#   comment=Node-as-a-file paged grep front: single-node search delegates to the existing ONE live read and decoder; subtree search consumes the operation-pinned canonical map and established ordered scope walker, never live publisher state or per-descendant GETs, and hides completed nodes (plus their descendants) by default -- the dock.peek/render default; include_completed opts back in; suppressed nodes and child Docks stay included (search is a grep). The query is the ONE span matcher compile_note_query; the report is the ONE compact grep formatter search_note_documents (ripgrep-style rows, match_width/context_width crops, occurrences in the footer), which also owns the all-caps pagination banner that opens every multi-page report (the Source line rides the formatter's header_line slot, below the banner); each call uses the standard family boundary/finalizer for adoption and advisories. _note_grep_plan delegates grep values/defaults/bounds to the ONE _normalize_note_grep_params; node.search/anchor.search/sift schemas share _note_grep_properties. render_search's grep tier (unit 5c) must call both owners too. The plan keeps literal/regex query compilation and the report tail (_note_grep_report) stays shared with anchor.search. No retained snapshot, cache writes, transport fork, or renderer.,
+#   comment=Node-as-a-file paged grep front: single-node search delegates to the existing ONE live read and decoder; subtree search consumes the operation-pinned canonical map and established ordered scope walker, never live publisher state or per-descendant GETs, and hides completed nodes (plus their descendants) by default -- the dock.peek/render default; include_completed opts back in; suppressed nodes and child Docks stay included (search is a grep). The query is the ONE span matcher compile_note_query; the report is the ONE compact grep formatter search_note_documents (ripgrep-style rows, match_width/context_width crops, occurrences in the footer), which also owns the all-caps pagination banner that opens every multi-page report (the Source line rides the formatter's header_line slot, below the banner); each call uses the standard family boundary/finalizer for adoption and advisories. _note_grep_plan delegates grep values/defaults/bounds to the ONE _normalize_note_grep_params; node.search/anchor.search/sift schemas share _note_grep_properties. lightning_rod.render_search's tier 'context' ([ap:2EG7TD], landed) calls both owners too -- through the SAME _render_sift_grep_result tail (CF-30, no third producer). The plan keeps literal/regex query compilation and the report tail (_note_grep_report) stays shared with anchor.search. No retained snapshot, cache writes, transport fork, or renderer.,
 # ]
 async def _node_search_impl(
     query: str, *, node_handle: str | None = None, root_handle: str | None = None,
@@ -28522,7 +28587,7 @@ def build_node_registry() -> OperationRegistry:
             family="node",
             verb="search",
             cache_backed=True,
-            summary="Grep semantic note lines: one live node or a pinned-cache subtree; compact ripgrep-style rows (one UUID/title header per node; NN | text; > marks hits beside context; a single ... row only where line numbers jump). context_width crops context rows (default 160; null/0 off); match_width crops hit rows to a match-centred window (default 1000; null/0 off; distant matches on one line repeat its number). Page with matched-line offset/max_matches; returns has_more/next_offset plus the page's occurrences, and a multi-page result opens with the all-caps PAGINATION ACTIVE banner. Not a rendered outline or smart/Boolean search.",
+            summary="Grep semantic note lines: one live node or a pinned-cache subtree; compact ripgrep-style rows (one UUID/title header per node; NN | text; > marks hits beside context; a single ... row only where line numbers jump). context_width crops context rows (default 160; null/0 off); match_width crops hit rows to a match-centred window (default 1000; null/0 off; distant matches on one line repeat its number). Page with matched-line offset/max_matches; returns has_more/next_offset plus the page's occurrences, and a multi-page result opens with the all-caps PAGINATION ACTIVE banner. Not a rendered outline or smart/Boolean search; for node-level selection with the smart grammar, render_search searches every node under a root; sift is the same search inside a slice group or lens (both share this report's row format on their tier 'context').",
             side_effects=("pure_read",),
             async_mode="never",
             params_schema={
@@ -32009,7 +32074,7 @@ def _anchor_scope_documents(
 #   id=anchors@point-search,
 #   slice_labels=nexus--anchors,node-ops,nexus--mcp-api,
 #   kind=ast,
-#   comment=anchor.search: a node.search-shaped grep scoped to ONE Anchor Dock's subtree. Acquisition is dock.peek's own pattern -- the ONE note-session config read (the live Dock vocabulary; loud with no tab, like dock.peek), the generic handle resolver, the pinned operation cache -- then the ONE generic Stage-1 walk build_selected_subtree_from_cache with member_all=True, the shared build_anchor_boundary_predicate (descend_policy='stop_at_child_anchors' default stops at child Docks; each child Dock's own name/note is still searched as a signpost; 'all' enters them) and exclude_completed (completed nodes hidden by default, root exempt -- node.search's own default; include_completed opts back in). Documents from _anchor_scope_documents feed the ONE shared grep tail (_note_grep_plan + _note_grep_report + note_lines.search_note_documents): query machinery identical to node.search (literal or is_regex line-local, context_lines/context_width/match_width, matched-LINE offset/max_matches paging with the all-caps banner). _note_grep_plan delegates grep values/defaults/bounds to _normalize_note_grep_params; the registry takes the ONE schema fragment _note_grep_properties, shared with node.search/sift. render_search's grep tier (unit 5c) must call both owners too. match_scope ('name_and_note' default, sift's vocabulary) picks WHAT the query reads: name_and_note = note lines plus the TITLE (a title-only match renders its header row with the D6 '(title match)' marker -- the formatter drops the marker when note lines also hit); 'name' = title rows only (the document carries no note, so the shared formatter cannot leak note rows). No second formatter, second matcher, second walk or second vocabulary reader exists.,
+#   comment=anchor.search: a node.search-shaped grep scoped to ONE Anchor Dock's subtree. Acquisition is dock.peek's own pattern -- the ONE note-session config read (the live Dock vocabulary; loud with no tab, like dock.peek), the generic handle resolver, the pinned operation cache -- then the ONE generic Stage-1 walk build_selected_subtree_from_cache with member_all=True, the shared build_anchor_boundary_predicate (descend_policy='stop_at_child_anchors' default stops at child Docks; each child Dock's own name/note is still searched as a signpost; 'all' enters them) and exclude_completed (completed nodes hidden by default, root exempt -- node.search's own default; include_completed opts back in). Documents from _anchor_scope_documents feed the ONE shared grep tail (_note_grep_plan + _note_grep_report + note_lines.search_note_documents): query machinery identical to node.search (literal or is_regex line-local, context_lines/context_width/match_width, matched-LINE offset/max_matches paging with the all-caps banner). _note_grep_plan delegates grep values/defaults/bounds to _normalize_note_grep_params; the registry takes the ONE schema fragment _note_grep_properties, shared with node.search/sift/render_search. lightning_rod.render_search's tier 'context' ([ap:2EG7TD], landed) calls both owners too. match_scope ('name_and_note' default, sift's vocabulary) picks WHAT the query reads: name_and_note = note lines plus the TITLE (a title-only match renders its header row with the D6 '(title match)' marker -- the formatter drops the marker when note lines also hit); 'name' = title rows only (the document carries no note, so the shared formatter cannot leak note rows). No second formatter, second matcher, second walk or second vocabulary reader exists.,
 # ]
 async def _anchor_search_impl(
     dock_handle: str,
@@ -35608,7 +35673,12 @@ def _render_lens_empty_result(
         )
         return payload
 
-    placeholder = "No matches.\n"
+    # D7 ([ap:2EG7TD]): the ONE empty-selection text, the SAME shared constant
+    # the (empty) stub ([ap:G2UALX]) uses -- slice_group.sift and
+    # lightning_rod.render_search return it identically on a zero-hit
+    # selection render, and the two verbs' describe texts say so in the same
+    # words.
+    placeholder = EMPTY_RESULT_STUB
     if output_file is not None:
         if not spec.as_markdown:
             return {
@@ -35726,24 +35796,63 @@ def _sift_grep_documents(
     return documents
 
 
+def _connective_tree_has_member(
+    tree: dict[str, Any] | None,
+    predicate: Callable[[dict[str, Any]], bool],
+) -> bool:
+    """True when ANY node of a Stage-1 connective tree satisfies the predicate.
+
+    render_search's zero-hit detection ([ap:2EG7TD] D7): a connective
+    selection tree contains exactly the admitted nodes, their ancestors and
+    the unconditionally-kept projection root -- so a node that passes the
+    member predicate is an admitted node, and a tree where none passes (the
+    root-only skeleton of a query nothing matched) is an empty selection
+    that must render the shared empty result, never a fake root. Pure.
+    """
+    if not isinstance(tree, dict):
+        return False
+    stack: list[dict[str, Any]] = [tree]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict):
+            continue
+        if predicate(node):
+            return True
+        stack.extend(
+            child
+            for child in (node.get("children") or [])
+            if isinstance(child, dict)
+        )
+    return False
+
+
 def _render_sift_grep_result(
     *,
     spec: RenderProjectionSpec,
-    projected: Mapping[str, Any],
+    tree: dict[str, Any] | None,
+    predicate: Callable[[dict[str, Any]], bool] | None,
+    query: str,
+    query_mode: str,
+    match_scope: str,
+    surface: str,
     source_meta: dict[str, Any],
     output_file: str | None,
     grep_params: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """The sift grep tier's return: the ONE formatter's report, format-aware.
+    """The shared grep-tier return (slice_group.sift AND render_search).
 
-    Runs AFTER projection (Stage 1 selection is untouched) and bypasses the
-    Stage-2 Markdown composer: the documents are the lens's admitted nodes
-    and the matcher is the ONE per-line span matcher built from the same
-    query, so the report is ``node.search``'s shape by construction
-    ([ap:47B7WO]). Markdown mode fills ``preview_text`` -- the family
-    shaper's raw-text slot -- so the agent receives the report string;
-    ``as_markdown=false`` returns the structured variant (``text`` +
-    paging facts); ``output_file`` writes exactly the composed bytes.
+    Runs AFTER Stage-1 selection (never re-decides it) and bypasses the
+    Stage-2 Markdown composer: the documents come from the ONE producer
+    ``_sift_grep_documents`` over the caller's already-selected tree, the
+    matcher is the ONE per-line span matcher built from the same query, and
+    the report is ``node.search``'s shape by construction ([ap:47B7WO];
+    render_search's tier 'context' reuses BOTH owners -- CF-30, no third
+    producer). ``surface`` names the calling verb in the report's Source
+    line (one line of identity, never a second formatter). Markdown mode
+    fills ``preview_text`` -- the family shaper's raw-text slot -- so the
+    agent receives the report string; ``as_markdown=false`` returns the
+    structured variant (``text`` + paging facts); ``output_file`` writes
+    exactly the composed bytes.
     """
     from .coherence.read_advisory import (
         apply_coherence_advisory_to_text,
@@ -35751,10 +35860,6 @@ def _render_sift_grep_result(
     )
     from .note_lines import search_note_documents
 
-    adopted = projected["adopted_selection"]
-    query = str(adopted.get("query") or "")
-    query_mode = str(adopted.get("query_mode") or "smart")
-    match_scope = str(adopted.get("match_scope") or "name_and_note")
     try:
         line_matcher = build_line_span_matcher(query, query_mode)
     except LightningRodQueryError as exc:
@@ -35764,8 +35869,8 @@ def _render_sift_grep_result(
             "lightning_rod_query_error", str(exc), "$.query"
         ) from exc
     documents = _sift_grep_documents(
-        projected.get("final_tree"),
-        projected.get("sift_predicate"),
+        tree,
+        predicate,
         match_scope,
         line_matcher,
     )
@@ -35777,8 +35882,8 @@ def _render_sift_grep_result(
         max_matches=int(grep_params["max_matches"]),
         offset=int(grep_params["offset"]),
         header_line=(
-            "Source: slice_group.sift grep (tier 'context') over the lens's "
-            f"admitted nodes; query_mode={query_mode}; match_scope={match_scope}."
+            f"Source: {surface}; "
+            f"query_mode={query_mode}; match_scope={match_scope}."
         ),
         context_width=grep_params.get("context_width", 160),
         match_width=grep_params.get("match_width", 1000),
@@ -35789,7 +35894,7 @@ def _render_sift_grep_result(
         "success": True,
         "tier": "context",
         "node_count": len(documents),
-        "empty_selection": projected.get("final_tree") is None,
+        "empty_selection": tree is None,
     }
     if output_file is not None:
         try:
@@ -35928,7 +36033,7 @@ async def _project_render_lens_from_cache(
 #   role=⚡ _lightning_rod_render_lens(spec, output_file, target_tab, operation_spec, grep_params),
 #   slice_labels=nexus--mcp-api,nexus--md-preview,slices,glimpse-render,
 #   kind=ast,
-#   comment=Thin MCP-origin consumer of the shared render_lens projector. It performs the ordinary tab-agnostic config read, builds one Lens Stage-0 snapshot, delegates normalize/evaluate/materialize/sift to _project_render_lens_from_cache, then uses the shared Stage-2 render/file tail -- EXCEPT under the sift grep tier ([ap:47B7WO], grep_params set by slice_group.sift tier='context'): the branch after projection bypasses the Stage-2 composer and returns the ONE compact grep formatter's report over exactly the lens's admitted nodes, so selection is never re-decided and the report is node.search's shape by construction. Grep values/defaults/bounds are owned by _normalize_note_grep_params and the schema by _note_grep_properties; render_search's grep tier (unit 5c) must call both too.,
+#   comment=Thin MCP-origin consumer of the shared render_lens projector. It performs the ordinary tab-agnostic config read, builds one Lens Stage-0 snapshot, delegates normalize/evaluate/materialize/sift to _project_render_lens_from_cache, then uses the shared Stage-2 render/file tail -- EXCEPT under the sift grep tier ([ap:47B7WO], grep_params set by slice_group.sift tier='context'): the branch after projection bypasses the Stage-2 composer and returns the ONE compact grep formatter's report over exactly the lens's admitted nodes, so selection is never re-decided and the report is node.search's shape by construction. Grep values/defaults/bounds are owned by _normalize_note_grep_params and the schema by _note_grep_properties; lightning_rod.render_search's tier 'context' (5c, [ap:2EG7TD]) calls both too, through the SAME _render_sift_grep_result tail (CF-30).,
 # ]
 async def _lightning_rod_render_lens(
     spec: RenderProjectionSpec,
@@ -35940,11 +36045,12 @@ async def _lightning_rod_render_lens(
 ) -> dict[str, Any]:
     """Project, optionally sift, and render one recursive LensSpec recipe.
 
-    ``grep_params`` (set only by slice_group.sift with ``tier: 'context'``)
-    switches the post-projection tail: instead of the Stage-2 Markdown
-    composer, the ONE compact grep formatter reports line hits over the
-    lens's admitted nodes (``context_lines`` / ``max_matches`` / ``offset``
-    / ``context_width`` / ``match_width``).
+    ``grep_params`` (set by slice_group.sift with ``tier: 'context'`` --
+    render_search's grep tier switches its own tail directly) switches the
+    post-projection tail: instead of the Stage-2 Markdown composer, the ONE
+    compact grep formatter reports line hits over the lens's admitted nodes
+    (``context_lines`` / ``max_matches`` / ``offset`` / ``context_width`` /
+    ``match_width``).
     """
 
     try:
@@ -36004,7 +36110,15 @@ async def _lightning_rod_render_lens(
             # never the membership decision.
             return _render_sift_grep_result(
                 spec=adopted_spec,
-                projected=projected,
+                tree=projected["final_tree"],
+                predicate=projected.get("sift_predicate"),
+                query=str(adopted_selection.get("query") or ""),
+                query_mode=str(adopted_selection.get("query_mode") or "smart"),
+                match_scope=str(adopted_selection.get("match_scope") or "name_and_note"),
+                surface=(
+                    "slice_group.sift grep (tier 'context') over the lens's "
+                    "admitted nodes"
+                ),
                 source_meta=source_meta,
                 output_file=output_file,
                 grep_params=grep_params,
@@ -36043,14 +36157,18 @@ _SLICE_GROUP_HANDLE_GRAMMAR = (
 #   role=ƒ build_slice_group_registry(),
 #   slice_labels=nexus--mcp-api,nexus--config,slices,
 #   kind=ast,
-#   comment=Slice Group registry and existing render-recipe origin. Render/sift/merge.render lower simple forms through ONE pure grammar and snapshot interpretation before the unchanged render_lens pipeline; formal lens requests and merge.persist retain their grammar. Schemas/describe/errors remain registry-owned; recipe match_scope defaults name, sift query defaults name_and_note. Render/sift/merge.render return through _shape_glimpse_family_return: raw Markdown by default, the structured result without rows when as_markdown=false. Sift's tier 'context' (the default, [ap:47B7WO]) branches AFTER projection: the ONE grep formatter reports line hits over the lens's admitted nodes; tier 'headings' keeps the tree render; push_to_modal is headings-tier only. _normalize_note_grep_params is the ONE grep value/default/bound owner and _note_grep_properties the ONE schema fragment shared with node.search/anchor.search; render_search's grep tier (unit 5c) must call both too.,
+#   comment=Slice Group registry and existing render-recipe origin. Render/sift/merge.render lower simple forms through ONE pure grammar and snapshot interpretation before the unchanged render_lens pipeline; formal lens requests and merge.persist retain their grammar. Schemas/describe/errors remain registry-owned; recipe match_scope defaults name, sift query defaults name_and_note. Render/sift/merge.render return through _shape_glimpse_family_return: raw Markdown by default, the structured result without rows when as_markdown=false. Sift's tier 'context' (the default, [ap:47B7WO]) branches AFTER projection: the ONE grep formatter reports line hits over the lens's admitted nodes; tier 'headings' keeps the tree render; push_to_modal is headings-tier only. _normalize_note_grep_params is the ONE grep value/default/bound owner and _note_grep_properties the ONE schema fragment shared with node.search/anchor.search/render_search; lightning_rod.render_search's tier 'context' ([ap:2EG7TD], landed) calls both too, through the SAME _render_sift_grep_result tail (CF-30).,
 # ]
 def build_slice_group_registry() -> OperationRegistry:
     """Build the S07 ``slice_group`` registry, including merge and purge."""
 
     registry = OperationRegistry(
         "slice_group",
-        "Persisted slice-group configuration and high-level lens operations.",
+        (
+            "Persisted slice-group configuration and high-level lens "
+            "operations: render_search searches every node under a root; sift "
+            "is the same search inside a slice group or lens."
+        ),
         handle_grammar=(
             _SLICE_GROUP_HANDLE_GRAMMAR + "; "
             "root_handle = exact Workflowy UUID | its 8-hex first segment | unique longer prefix | [ap:CORE]"
@@ -36209,8 +36327,9 @@ def build_slice_group_registry() -> OperationRegistry:
                     )
                 from .mcp_api_registry import OperationValidationError
                 try:
-                    # ONE value owner and ONE schema source (below): unit 5c's
-                    # render_search grep tier must adopt both too.
+                    # ONE value owner and ONE schema source (below):
+                    # lightning_rod.render_search's tier 'context' ([ap:2EG7TD],
+                    # landed) adopts both too.
                     grep_params = _normalize_note_grep_params(params)
                 except OperationValidationError as exc:
                     return make_error(
@@ -36677,20 +36796,25 @@ def build_slice_group_registry() -> OperationRegistry:
             cache_backed=True,
             summary=(
                 "Search only inside a fully projected LensSpec -- never admits "
-                "a node outside the lens. lens grammar as slice_group.render "
-                "(group name/{group}, {tags,root}, {dock[,descend]}, {subtree}, "
-                "the long {ref,kind} alias; {node}/{symbols} are refused here); "
-                "query is smart (boolean/glob) or regex. tier 'context' (the "
-                "default) returns node.search's compact line-numbered grep "
-                "report over exactly the lens's admitted nodes (offset/"
-                "max_matches paging; a multi-page report opens with the "
-                "all-caps PAGINATION ACTIVE banner); tier 'headings' renders "
-                "the matching nodes as the usual tree (headings_only defaults "
-                "true; push_to_modal works only in this tier)."
+                "a node outside the lens: render_search searches every node "
+                "under a root; sift is the same search inside a slice group or "
+                "lens (same smart grammar (boolean/glob) or regex, same "
+                "match_scope query default (name_and_note), same result rows). "
+                "The lens grammar (group name/{group}, {tags,root}, "
+                "{dock[,descend]}, {subtree}, the long {ref,kind} alias; "
+                "{node}/{symbols} are refused here) only scopes the search. "
+                "Handles accept the cheap 8-hex first segment of a known "
+                "UUID. tier 'context' (the default) returns node.search's "
+                "compact line-numbered grep report over exactly the lens's "
+                "admitted nodes (offset/max_matches paging; a multi-page "
+                "report opens with the all-caps PAGINATION ACTIVE banner); "
+                "tier 'headings' renders the matching nodes as the usual tree "
+                "(headings_only defaults true; push_to_modal works only in "
+                "this tier)."
             ),
             side_effects=("render","modal_push","artifact_write"), async_mode="never",
             params_schema={"type":"object","properties":sift_properties,"required":["lens","query"],"additionalProperties":False},
-            returns={"description":"tier 'context' (the default): the compact grep report string -- one 'Matched N lines in <uuid> <title>' header per admitted node (a node admitted with no matching note line appears as its header row marked '(title match)' or '(match spans lines)'), ripgrep-style rows ('NN | text', '> ' marks hits beside context), the Source line below the banner when paged, and the Pagination footer (has_more/next_offset, occurrences). as_markdown=false returns the structured variant (text, has_more, next_offset, returned_matches, returned_occurrences, plus the lens metadata); output_file writes exactly the composed report and returns the file-write summary; push_to_modal is refused in this tier. tier 'headings': the lens tree render -- raw Markdown by default (headings_only defaults true; zero matches return \"No matches.\"), the structured result when as_markdown=false, a modal acknowledgement with push_to_modal."},
+            returns={"description":"tier 'context' (the default): the compact grep report string -- one 'Matched N lines in <uuid> <title>' header per admitted node (a node admitted with no matching note line appears as its header row marked '(title match)' or '(match spans lines)'), ripgrep-style rows ('NN | text', '> ' marks hits beside context), the Source line below the banner when paged, and the Pagination footer (has_more/next_offset, occurrences); a selection with no documents reports the ONE formatter's zero-match text ('No matching note lines.'), byte-identical to render_search's context tier. as_markdown=false returns the structured variant (text, has_more, next_offset, returned_matches, returned_occurrences, plus the lens metadata); output_file writes exactly the composed report and returns the file-write summary; push_to_modal is refused in this tier. tier 'headings': the lens tree render -- raw Markdown by default (headings_only defaults true; a selection that matches nothing returns the literal '(empty)', the same one empty-selection text render_search returns), the structured result when as_markdown=false, a modal acknowledgement with push_to_modal."},
             examples=(
                 {"call":{"verb":"sift","params":{"lens":{"kind":"group","group_handle":"Architecture"},"query":"resolver OR normalization"}}},
                 {"call":{"verb":"sift","params":{"lens":{"kind":"group","group_handle":"Architecture"},"query":"resolver","tier":"headings"}}},
@@ -38541,14 +38665,19 @@ def build_glimpse_registry() -> OperationRegistry:
 #   role=build_lightning_rod_registry(),
 #   slice_labels=nexus--mcp-api,nexus--md-preview,
 #   kind=ast,
-#   comment=Assembly point for the render-only progressive-disclosure Lightning Rod family. Five tight schemas dissolve the legacy mode mega-schema while every handler fixes one mode and delegates to the one hoisted legacy authority. render_nodes ([ap:OSQHRG]) is render_symbols NAMED FOR NODES: without root_handles it resolves every item as a NODE via the ONE shared resolve_uuid_or_anchor_point_handle and defaults the scope to the resolved nodes themselves (a {symbol} item or an unresolvable string refuses loud -- symbols need root_handles), then delegates to the ONE render_symbols path, so the wire still carries mode=render_symbols (no new lightning mode, no extension change). Permanent mutation vocabulary is intentionally absent. match_scope default is name-only for the tag-search modes (gather/render_tags) and name_and_note for the free-text mode (render_search).,
+#   comment=Assembly point for the render-only progressive-disclosure Lightning Rod family. Five tight schemas dissolve the legacy mode mega-schema while every handler fixes one mode and delegates to the one hoisted legacy authority. render_nodes ([ap:OSQHRG]) is render_symbols NAMED FOR NODES: without root_handles it resolves every item as a NODE via the ONE shared resolve_uuid_or_anchor_point_handle and defaults the scope to the resolved nodes themselves (a {symbol} item or an unresolvable string refuses loud -- symbols need root_handles), then delegates to the ONE render_symbols path, so the wire still carries mode=render_symbols (no new lightning mode, no extension change). Permanent mutation vocabulary is intentionally absent. match_scope default is name-only for the tag-search modes (gather/render_tags) and name_and_note for the free-text mode (render_search). render_search ([ap:2EG7TD], 5c) is sift's same search over a root: tier 'headings' (the default, headings_only defaulting True at THIS boundary only) renders the matching nodes; tier 'context' validates grep values through _normalize_note_grep_params and returns the ONE shared grep tail (_sift_grep_documents + _render_sift_grep_result, CF-30), with sift-mirroring push/inert-knob refusals at this boundary.,
 # ]
 def build_lightning_rod_registry() -> OperationRegistry:
     """Build the five-operation render-only ``lightning_rod`` registry."""
 
     registry = OperationRegistry(
         "lightning_rod",
-        "Low-level renderer for custom, temporary selections assembled on demand. Permanent mutation lives in tag.batch and beacon.tags.ensure/remove.",
+        (
+            "Low-level renderer for custom, temporary selections assembled on "
+            "demand: render_search searches every node under a root; sift is "
+            "the same search inside a slice group or lens. Permanent mutation "
+            "lives in tag.batch and beacon.tags.ensure/remove."
+        ),
         handle_grammar=(
             "root_handle/root_handles = exact UUID | its 8-hex first segment | "
             "unique longer prefix | [ap:CORE]; "
@@ -38605,6 +38734,66 @@ def build_lightning_rod_registry() -> OperationRegistry:
                 query=params["query"],
                 query_mode=params.get("query_mode", "smart"),
             )
+            # 5c ([ap:2EG7TD]): the tier picks the output shape -- 'headings'
+            # (the DEFAULT) renders the matching nodes as the usual tree;
+            # 'context' returns node.search's compact line report over the
+            # SAME selection. The enum lives in the schema; the context tier's
+            # values come from the ONE owner _normalize_note_grep_params (the
+            # schema fragment _note_grep_properties, shared with
+            # node.search/anchor.search/sift) and the grep tail is the ONE
+            # shared _render_sift_grep_result (CF-30). The boundary refusals
+            # mirror slice_group.sift's word for word.
+            if params.get("tier", "headings") == "context":
+                if params.get("push_to_modal"):
+                    return _render_family_result_or_error(
+                        registry,
+                        mode,
+                        {
+                            "success": False,
+                            "code": "invalid_parameter_combination",
+                            "error": (
+                                "tier='context' returns a line report and cannot "
+                                "push_to_modal; use tier='headings' or drop "
+                                "push_to_modal."
+                            ),
+                        },
+                    )
+                inert = [
+                    f"{name}={value!r}"
+                    for name, default in (
+                        ("sort_by", None),
+                        ("sort_direction", "asc"),
+                        ("recent", None),
+                        ("recent_by", None),
+                        ("headings_only", True),
+                        ("full_uuids", False),
+                    )
+                    for value in [params.get(name)]
+                    if value is not None and value != default
+                ]
+                if inert:
+                    return _render_family_result_or_error(
+                        registry,
+                        mode,
+                        {
+                            "success": False,
+                            "code": "invalid_parameter_combination",
+                            "error": (
+                                "tier='context' returns the line report; these "
+                                "headings-tier knobs do not apply: "
+                                + ", ".join(inert)
+                                + ". Drop them or use tier='headings'."
+                            ),
+                        },
+                    )
+                try:
+                    kwargs["grep_params"] = _normalize_note_grep_params(params)
+                except OperationValidationError as exc:
+                    return _render_family_result_or_error(
+                        registry,
+                        mode,
+                        {"success": False, "code": exc.code, "error": exc.message},
+                    )
         elif mode == "render_symbols":
             kwargs.update(
                 symbols=params["symbols"],
@@ -38626,7 +38815,12 @@ def build_lightning_rod_registry() -> OperationRegistry:
         if mode != "gather":
             kwargs.update(
                 as_markdown=params.get("as_markdown", True),
-                headings_only=params.get("headings_only", False),
+                # D8 ([ap:2EG7TD]): render_search's headings_only default flips
+                # to True -- search output is a scout (a scout reads titles
+                # first). Registry default ONLY: the impl's own default stays
+                # False, so glimpse.run / render_tags / render_symbols and
+                # every internal caller are byte-for-byte unchanged.
+                headings_only=params.get("headings_only", mode == "render_search"),
                 sort_by=params.get("sort_by"),
                 sort_direction=params.get("sort_direction", "asc"),
                 since=params.get("recent"),
@@ -38846,6 +39040,31 @@ def build_lightning_rod_registry() -> OperationRegistry:
         "root_handle": root_handle,
         "query": {"type": "string"},
         "query_mode": {"type": "string", "enum": ["smart", "regex"]},
+        # 5c ([ap:2EG7TD]): the SAME tier vocabulary as slice_group.sift (D1),
+        # with the D2 default: render_search defaults 'headings' (nodes),
+        # sift defaults 'context' (lines) -- the skill wins over "one default
+        # for both"; both verbs accept both tiers and each tier gives
+        # byte-identical output on both.
+        "tier": {
+            "type": "string",
+            "enum": ["headings", "context"],
+            "description": (
+                "Output tier (default 'headings'): 'headings' renders the "
+                "matching nodes as the usual tree, where headings_only "
+                "governs bodies; 'context' returns node.search's compact "
+                "line-numbered grep report over exactly the matching nodes "
+                "(a node the query admitted with no single matching note line "
+                "still appears as its header row marked '(title match)' or "
+                "'(match spans lines)')."
+            ),
+        },
+        **_note_grep_properties(descriptions={
+            "context_lines": "Context tier only: context rows shown around each hit (0 = a bare hit list with no markers).",
+            "max_matches": "Context tier only: per-page matched-LINE cap across the matching documents (the footer also reports occurrences; a multi-page report opens with the all-caps PAGINATION ACTIVE banner).",
+            "offset": "Context tier only: matching lines to skip globally; page statelessly with next_offset.",
+            "context_width": "Context tier only: crop context rows to their first N characters plus an ellipsis; null or 0 = no crop.",
+            "match_width": "Context tier only: crop hit rows to a match-centred window (null or 0 = the whole line; distant matches on one line repeat its number).",
+        }),
         **common_selection,
         **common_view,
     }
@@ -38854,7 +39073,17 @@ def build_lightning_rod_registry() -> OperationRegistry:
             family="lightning_rod",
             verb="render_search",
             cache_backed=True,
-            summary="Render a temporary smart-text or regular-expression selection.",
+            summary=(
+                "Render a temporary smart-text or regular-expression selection: "
+                "render_search searches every node under a root; sift is the "
+                "same search inside a slice group or lens. Same grammar "
+                "(AND / OR / -negation / quoted phrases / globs, or query_mode "
+                "'regex'), same match_scope default (name_and_note), same "
+                "result rows. tier 'headings' (the default) renders the "
+                "matching nodes as the usual tree (headings_only defaults "
+                "true); tier 'context' returns node.search's compact grep "
+                "report over the same selection."
+            ),
             side_effects=("render", "modal_push", "artifact_write"),
             async_mode="never",
             params_schema={
@@ -38864,13 +39093,14 @@ def build_lightning_rod_registry() -> OperationRegistry:
                 "additionalProperties": False,
             },
             returns={
-                "description": render_returns["description"] + " Smart grammar is case-insensitive: bare terms are ANDed; OR separates alternatives; leading - or ! negates; quoted phrases are exact; * and ? are globs. Examples: 'monitor dell', 'invoice OR receipt -draft', and '\"27 inch monitor\"'. Traversal pair: descend_policy='stop_at_child_anchors' bounds the walk at child Anchor Docks (the boundary node still matches and renders as a leaf signpost); recursive=False is refused loudly -- a selection is defined over the whole scope, so a depth cap would silently change membership (glimpse.run root_handle takes a depth-capped raw dump)."
+                "description": render_returns["description"] + " Smart grammar is case-insensitive: bare terms are ANDed; OR separates alternatives; leading - or ! negates; quoted phrases are exact; * and ? are globs. Examples: 'monitor dell', 'invoice OR receipt -draft', and '\"27 inch monitor\"'. Traversal pair: descend_policy='stop_at_child_anchors' bounds the walk at child Anchor Docks (the boundary node still matches and renders as a leaf signpost); recursive=False is refused loudly -- a selection is defined over the whole scope, so a depth cap would silently change membership (glimpse.run root_handle takes a depth-capped raw dump). tier 'headings': the tree render; a selection that matches nothing returns the literal '(empty)' (the same one empty-selection text slice_group.sift returns), never a bare root skeleton. tier 'context': the compact grep report -- the same row format, footer and all-caps PAGINATION ACTIVE banner as node.search and slice_group.sift's context tier (as_markdown=false returns the structured variant with text/has_more/next_offset; output_file writes the report; push_to_modal is refused in this tier); a selection with no documents reports the ONE formatter's zero-match text ('No matching note lines.'), identical to sift's."
             },
             examples=(
                 {"call": {"verb": "render_search", "params": {"root_handle": "UUID", "query": "invoice OR receipt -draft"}}},
                 {"call": {"verb": "render_search", "params": {"root_handle": "UUID", "query": "inv\\d{4}", "query_mode": "regex"}}},
+                {"call": {"verb": "render_search", "params": {"root_handle": "UUID", "query": "resolver", "tier": "context", "context_lines": 0, "max_matches": 20}}},
             ),
-            related=("lightning_rod.render_tags",),
+            related=("lightning_rod.render_tags", "slice_group.sift"),
             handler=_render_search,
             param_aliases={**legacy_root_aliases, **legacy_view_alias},
             domain_error_codes=("lightning_request_failed", _SORT_DIRECTION_WITHOUT_SORT_BY_ERROR),
@@ -38936,7 +39166,10 @@ def build_lightning_rod_registry() -> OperationRegistry:
                 "(required) scopes resolution, its LCA becomes the root. "
                 "`render_nodes` is the same capability, named for nodes "
                 "(there root_handles is optional: the listed nodes are the "
-                "default scope). Markdown-only."
+                "default scope). A known node's 8-hex UUID segment is the "
+                "cheap handle form everywhere here: pass it instead of the "
+                "full UUID and resolution against the map is near-instant. "
+                "Markdown-only."
             ),
             side_effects=("render", "modal_push", "artifact_write"),
             async_mode="never",
