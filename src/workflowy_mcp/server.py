@@ -13891,6 +13891,95 @@ async def _node_append_emoji_impl(node_handle: str, emoji: str) -> dict:
 
 
 # @beacon[
+#   id=server@_node_note_concat_impl,
+#   slice_labels=node-ops,
+#   kind=ast,
+#   comment=THE ONE substantive implementation behind the two node note-concat verbs (append_note / prepend_note, [ap:MZOKZ1]): an agent whose note is too big for one tool call writes it in parts -- point.capture the first part, then append/prepend the rest one part per call, no sentinel and no search string. Resolves the mutator handle, performs ONE authoritative live read + wire-to-semantic decode through _read_live_node_note (newline-normalized to pure LF exactly as the note search-and-replace path does), concatenates the non-empty text with the EXPLICIT separator (default '\n'; skipped when the existing note is empty -- there is nothing to separate), and writes once through _node_edit_core(note=..., _current_node=<the same live node>) so the whole verb is one read + one governed write. Byte-exact on the semantic domain; no diff (the point is size); AP-ID, title and trailing tags are untouched (a note-only request composes no name). Empty text is a loud ValueError, never a silent no-op. No mapped-node refusal: parity with node.edit, which refuses none (checked at e5a86ce). The two thin verb delegates below stay one-line re-fronts (curate, don't carpet-bomb).,
+# ]
+async def _node_note_concat_impl(
+    node_handle: str,
+    text: str,
+    separator: str = "\n",
+    *,
+    position: Literal["append", "prepend"],
+) -> dict:
+    """One read + one write behind node.append_note / node.prepend_note."""
+
+    if not isinstance(text, str) or text == "":
+        raise ValueError(
+            "text must be a non-empty string: an append/prepend with no text "
+            "would silently do nothing; pass the part to add."
+        )
+    if not isinstance(separator, str):
+        raise ValueError(
+            "separator must be a string (pass \"\" for exact concatenation "
+            "with nothing between the parts)."
+        )
+
+    verb = "append_note" if position == "append" else "prepend_note"
+    resolved = await _resolve_mutator_node_id(
+        node_handle, label=f"node.{verb} (node_handle)"
+    )
+    # U01 §6.3 seam: {node} — after resolution, before the ONE authoritative
+    # live read below; _node_edit_core's own acquisition then no-ops (§6.5).
+    async with mutation_node_locks(resolved):
+        node, old_note = await _read_live_node_note(resolved)
+        # Same pure-LF normalization the note search-and-replace path applies
+        # to its working text after the wire->semantic decode.
+        old_note = old_note.replace("\r\n", "\n").replace("\r", "\n")
+        # Byte-exact concatenation on the semantic domain; an EMPTY existing
+        # note takes the separator nowhere (there is nothing to separate).
+        if position == "append":
+            new_note = old_note + separator + text if old_note else text
+        else:
+            new_note = text + separator + old_note if old_note else text
+        await _node_edit_core(resolved, note=new_note, _current_node=node)
+        from .note_lines import split_note_lines
+
+        return {
+            "success": True,
+            "node_id": resolved,
+            "position": position,
+            "note_chars": len(new_note),
+            "note_lines": len(split_note_lines(new_note)),
+            "added_chars": len(new_note) - len(old_note),
+            "warnings": [],
+        }
+
+
+# @beacon[
+#   id=server@_node_append_note_impl,
+#   role=_node_append_note_impl,
+#   slice_labels=node-ops,
+#   kind=ast,
+#   comment=Thin re-front for node.append_note over the ONE _node_note_concat_impl (position='append'): the text lands AFTER the existing note, joined by the explicit separator (default newline).,
+# ]
+async def _node_append_note_impl(
+    node_handle: str, text: str, separator: str = "\n"
+) -> dict:
+    """Append text AFTER the node's existing note (separator explicit)."""
+    return await _node_note_concat_impl(
+        node_handle, text, separator, position="append"
+    )
+
+
+# @beacon[
+#   id=server@_node_prepend_note_impl,
+#   role=_node_prepend_note_impl,
+#   slice_labels=node-ops,
+#   kind=ast,
+#   comment=Thin re-front for node.prepend_note over the ONE _node_note_concat_impl (position='prepend'): the text lands BEFORE the existing note, joined by the explicit separator (default newline).,
+# ]
+async def _node_prepend_note_impl(
+    node_handle: str, text: str, separator: str = "\n"
+) -> dict:
+    """Prepend text BEFORE the node's existing note (separator explicit)."""
+    return await _node_note_concat_impl(
+        node_handle, text, separator, position="prepend"
+    )
+
+
+# @beacon[
 #   id=server@_resolve_tag_node_id,
 #   role=resolve a tag tool's node_id (UUID passthrough, else symbol->UUID),
 #   slice_labels=nexus-core-v1,ra-workflowy-cache,nexus--tags,
@@ -27802,7 +27891,9 @@ def build_node_registry() -> OperationRegistry:
             "(node.edit name, anchor.dock.update topic) preserve the AP-ID, the "
             "leading emoji run and the trailing tags automatically — you need not "
             "pass an emoji; replace_emoji=true hands the emoji run to the supplied "
-            "text."
+            "text. A note too big for one call is written in parts: capture, then "
+            "node.append_note, one part per call (node.prepend_note adds before "
+            "the existing note)."
         ),
         handle_grammar=(
             "node_handle = exact UUID | its 8-hex first segment | unique "
@@ -28003,6 +28094,32 @@ def build_node_registry() -> OperationRegistry:
             operation="node.append_emoji",
             result=result,
             changed=not bool(isinstance(result, dict) and result.get("no_op")),
+            warnings=_result_warnings(result),
+        )
+
+    async def _append_note(params: dict[str, Any]) -> dict:
+        result = await _node_append_note_impl(
+            params["node_handle"],
+            params["text"],
+            separator=params.get("separator", "\n"),
+        )
+        return make_mutation_ack(
+            operation="node.append_note",
+            result=result,
+            changed=True,
+            warnings=_result_warnings(result),
+        )
+
+    async def _prepend_note(params: dict[str, Any]) -> dict:
+        result = await _node_prepend_note_impl(
+            params["node_handle"],
+            params["text"],
+            separator=params.get("separator", "\n"),
+        )
+        return make_mutation_ack(
+            operation="node.prepend_note",
+            result=result,
+            changed=True,
             warnings=_result_warnings(result),
         )
 
@@ -28509,6 +28626,124 @@ def build_node_registry() -> OperationRegistry:
             handler=_append_emoji,
             param_aliases={"node_id": "node_handle"},
             domain_error_codes=("invalid_emoji_value", "mutation_serialization_timeout"),
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="node",
+            verb="append_note",
+            cache_backed=True,
+            summary=(
+                "Append text AFTER the node's existing note -- exact byte-level "
+                "concatenation with the explicit separator (default newline), no "
+                "search and no sentinel: a note too big for one call is written in "
+                "parts (point.capture the first part, then append_note one part per "
+                "call). Empty text is a loud error; the AP-ID, title and trailing "
+                "tags are untouched; the new size is returned so growth is visible "
+                "without a re-read."
+            ),
+            side_effects=("workflowy_mutation",),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {
+                    "node_handle": node_handle_property,
+                    "text": {
+                        "type": "string",
+                        "description": (
+                            "The part to add. Must be non-empty -- an empty "
+                            "append would silently do nothing. Written verbatim "
+                            "(byte-exact on the semantic note)."
+                        ),
+                    },
+                    "separator": {
+                        "type": "string",
+                        "default": "\n",
+                        "description": (
+                            "Exact string placed between the existing note and "
+                            "the appended text (default newline; \"\" "
+                            "concatenates with nothing between). Skipped when "
+                            "the existing note is empty -- there is nothing to "
+                            "separate."
+                        ),
+                    },
+                },
+                "required": ["node_handle", "text"],
+                "additionalProperties": False,
+            },
+            returns={
+                "description": (
+                    "Mutation acknowledgement whose detail carries node_id, "
+                    "position, note_chars, note_lines and added_chars (the "
+                    "growth, separator included) -- no diff, no note body."
+                )
+            },
+            examples=(
+                {"call": {"verb": "append_note", "params": {"node_handle": "[ap:K7M2QF]", "text": "Second part of the document."}}},
+                {"call": {"verb": "append_note", "params": {"node_handle": "UUID", "text": "Part 3", "separator": "\n\n"}}},
+            ),
+            related=("node.prepend_note", "node.edit", "anchor.point.capture"),
+            handler=_append_note,
+            param_aliases={"node_id": "node_handle"},
+            domain_error_codes=("mutation_serialization_timeout",),
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="node",
+            verb="prepend_note",
+            cache_backed=True,
+            summary=(
+                "Prepend text BEFORE the node's existing note -- exact byte-level "
+                "concatenation with the explicit separator (default newline), no "
+                "search and no sentinel. Empty text is a loud error; the AP-ID, "
+                "title and trailing tags are untouched; the new size is returned "
+                "so growth is visible without a re-read."
+            ),
+            side_effects=("workflowy_mutation",),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {
+                    "node_handle": node_handle_property,
+                    "text": {
+                        "type": "string",
+                        "description": (
+                            "The part to add. Must be non-empty -- an empty "
+                            "prepend would silently do nothing. Written verbatim "
+                            "(byte-exact on the semantic note)."
+                        ),
+                    },
+                    "separator": {
+                        "type": "string",
+                        "default": "\n",
+                        "description": (
+                            "Exact string placed between the prepended text and "
+                            "the existing note (default newline; \"\" "
+                            "concatenates with nothing between). Skipped when "
+                            "the existing note is empty -- there is nothing to "
+                            "separate."
+                        ),
+                    },
+                },
+                "required": ["node_handle", "text"],
+                "additionalProperties": False,
+            },
+            returns={
+                "description": (
+                    "Mutation acknowledgement whose detail carries node_id, "
+                    "position, note_chars, note_lines and added_chars (the "
+                    "growth, separator included) -- no diff, no note body."
+                )
+            },
+            examples=(
+                {"call": {"verb": "prepend_note", "params": {"node_handle": "[ap:K7M2QF]", "text": "Header line."}}},
+                {"call": {"verb": "prepend_note", "params": {"node_handle": "UUID", "text": "Preamble", "separator": "\n\n"}}},
+            ),
+            related=("node.append_note", "node.edit", "anchor.point.capture"),
+            handler=_prepend_note,
+            param_aliases={"node_id": "node_handle"},
+            domain_error_codes=("mutation_serialization_timeout",),
         )
     )
     registry.register(
