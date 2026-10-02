@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 from .mcp_api_registry import OperationValidationError
@@ -205,10 +205,143 @@ def format_pagination_banner(
 
 
 # @beacon[
+#   id=note-lines@match-controls,
+#   slice_labels=nexus--mcp-api,node-ops,slices,glimpse-render,
+#   kind=ast,
+#   comment=THE ONE node-level match-control policy for every note-line grep surface ([ap:O3MDOY] half 2, unit 5e): node.search, anchor.search, slice_group.sift tier 'context' and lightning_rod.render_search tier 'context' all pass the SAME normalized controls (sort_by none|created|modified, sort_direction asc|desc, recent = the N newest matching NODES, recent_by, max_nodes = a node cap distinct from the matched-line cap). build_search_node_controls assembles/normalizes and returns None when everything is inactive so the report stays byte-identical; select_note_documents_for_report identifies the matching documents and delegates ALL ranking to the ONE recency idiom dock_peek_metrics.apply_dock_peek_recency (recent keeps the N newest by the resolved basis, survivors keep document order unless sorted, missing timestamps sink last, ties keep document order -- the peek/render rule; include_completed=True because each search owns its completed semantics upstream), then applies max_nodes as a POSITIONAL cap on the (optionally sorted) candidate order. Selection never reorders: without sort_by the report stays traversal order. Justification for the two helpers: assembly/facts only -- the ranking itself is apply_dock_peek_recency's, reused verbatim, not a third idiom (CF-25). Pure; no I/O.,
+# ]
+def build_search_node_controls(
+    *,
+    sort_by: str | None = None,
+    sort_direction: str | None = None,
+    recent: int | None = None,
+    recent_by: str | None = None,
+    max_nodes: int | None = None,
+    timestamps: Mapping[str, Mapping[str, int | None]] | None = None,
+) -> dict[str, Any] | None:
+    """Assemble the ONE node-level match-control payload, or None when inactive.
+
+    ``timestamps`` maps document UUID -> ``{"created_at": int|None,
+    "modified_at": int|None}`` (the caller extracts them from its pinned map
+    via ``dock_peek_metrics.node_timestamp``). Returns None when every knob is
+    inactive so ``search_note_documents`` keeps its byte-identical single-pass
+    path. The recency basis resolves ONCE here through the ONE render-side
+    authority ``resolve_item_count_basis`` (recent_by, else the sort axis when
+    it is a timestamp, else 'modified') -- the same rule the render verbs use,
+    so the four searches can never drift from it.
+    """
+    from .glimpse_since_policy import resolve_item_count_basis
+
+    effective_sort = sort_by if sort_by in ("created", "modified") else None
+    effective_direction = sort_direction if sort_direction in ("asc", "desc") else "asc"
+    active = (
+        effective_sort is not None
+        or recent is not None
+        or (max_nodes is not None and int(max_nodes) > 0)
+    )
+    if not active:
+        return None
+    basis = resolve_item_count_basis(
+        recent_by if recent_by in ("created", "modified") else None,
+        effective_sort,
+    )
+    return {
+        "sort_by": effective_sort,
+        "sort_direction": effective_direction,
+        "recent": int(recent) if recent is not None else None,
+        "recent_by": basis,
+        "max_nodes": int(max_nodes) if max_nodes is not None else None,
+        "timestamps": dict(timestamps or {}),
+    }
+
+
+def select_note_documents_for_report(
+    documents: Sequence[tuple[str, str, str] | tuple[str, str, str, str]],
+    matches: Callable[[str], Sequence[tuple[int, int]]],
+    node_controls: Mapping[str, Any],
+) -> tuple[
+    list[tuple[str, str, str] | tuple[str, str, str, str]],
+    dict[int, list[int]],
+    dict[str, int],
+]:
+    """Pass A of the controlled report: select and order the MATCHING nodes.
+
+    A document is a candidate when the span matcher hit any of its note lines
+    OR it carries a D6 marker (a node-level match that produced no single
+    matching line still counts as a matching node). Ranking is the ONE recency
+    idiom ``apply_dock_peek_recency`` over synthesized rows; ``max_nodes`` is
+    a positional cap on the resulting order. Returns ``(ordered_documents,
+    hit_numbers_by_index, facts)`` where the indices index the returned list
+    and ``facts`` carries ``matching_nodes`` / ``returned_nodes`` /
+    ``nodes_hidden_by_recent`` / ``nodes_hidden_by_max_nodes``.
+    """
+    from .dock_peek_metrics import apply_dock_peek_recency
+
+    candidates: list[tuple[int, tuple, list[int]]] = []
+    hit_numbers: dict[int, list[int]] = {}
+    for index, document in enumerate(documents):
+        note = document[2]
+        numbers = [
+            number
+            for number, line in enumerate(split_note_lines(note), 1)
+            if matches(line)
+        ]
+        marker = document[3] if len(document) > 3 else None
+        if numbers or marker:
+            candidates.append((index, document, numbers))
+    rows = []
+    timestamps = node_controls.get("timestamps") or {}
+    for position, (_index, document, _numbers) in enumerate(candidates):
+        entry = timestamps.get(str(document[0])) or {}
+        rows.append({
+            # The policy returns owned row copies without their origin; the
+            # index maps the selected rows back to the candidate order.
+            "index": position,
+            "created_at": entry.get("created_at"),
+            "modified_at": entry.get("modified_at"),
+        })
+    selected, selection, _sort = apply_dock_peek_recency(
+        rows,
+        recent=node_controls.get("recent"),
+        recent_by=node_controls.get("recent_by"),
+        sort_by=node_controls.get("sort_by"),
+        sort_direction=node_controls.get("sort_direction"),
+        # Each search owns its completed semantics upstream (the scope walk);
+        # the recency policy must never re-filter them.
+        include_completed=True,
+    )
+    ordered: list[tuple] = []
+    keep_numbers: dict[int, list[int]] = {}
+    # apply_dock_peek_recency returns owned row copies in final order; each
+    # copy carries the candidate index it was built from.
+    ordered_candidates = [candidates[row["index"]] for row in selected]
+    max_nodes = node_controls.get("max_nodes")
+    hidden_by_cap = 0
+    if max_nodes is not None and len(ordered_candidates) > int(max_nodes):
+        hidden_by_cap = len(ordered_candidates) - int(max_nodes)
+        ordered_candidates = ordered_candidates[: int(max_nodes)]
+    for new_index, (_old_index, document, numbers) in enumerate(ordered_candidates):
+        ordered.append(document)
+        keep_numbers[new_index] = numbers
+    hidden_by_recent = 0
+    if node_controls.get("recent") is not None:
+        hidden_by_recent = int(selection.get("candidates", len(rows))) - int(
+            selection.get("selected", len(selected))
+        )
+    facts = {
+        "matching_nodes": len(candidates),
+        "returned_nodes": len(ordered),
+        "nodes_hidden_by_recent": hidden_by_recent,
+        "nodes_hidden_by_max_nodes": hidden_by_cap,
+    }
+    return ordered, keep_numbers, facts
+
+
+# @beacon[
 #   id=note-lines@grep,
 #   slice_labels=nexus--mcp-api,node-ops,
 #   kind=ast,
-#   comment=Pure paged COMPACT grep report over semantic (uuid, title, note) documents -- the ONE formatter every note-line grep surface shares (node.search today; sift's grep tier and anchor.search adopt it; the all-caps pagination banner format_pagination_banner, one implementation, opens every truncated report, then the optional header_line slot for a caller's Source line). One 'Matched N lines in  :' header per node, then ripgrep-style rows through the shared format_note_lines: right-aligned 1-based number, ' | ', text; '> ' marks hits only when context is shown; context windows merge and a single '...' row separates windows whose line numbers jump (context only -- a bare hit list has no separators); no blank lines inside a node, one between nodes. match_width crops hit rows to match-centred windows (_match_row_texts: one row per distant match, same line number repeated; 0 = off like null); context_width crops context rows head-first (_crop_context_row); null/0 = no crop. matches is the ONE span matcher (compile_note_query or lightning_rod_search.build_line_span_matcher): a hit is a non-empty span list. A document may carry a 4th MARKER element (D6, grep tiers): a node the node-level predicate admitted whose note has no single matching line still appears -- its header row alone, marked '(title match)' or '(match spans lines)', zero lines for paging. Optional collect dict (out-param) reports the page facts (has_more/next_offset/returned_matches/returned_occurrences) for structured variants; omitted = byte-identical string. Paging stays in matched LINES (global offset, per-page cap, one-hit lookahead); the footer also reports returned_occurrences. Stateless, no tree composer, no I/O.,
+#   comment=Pure paged COMPACT grep report over semantic (uuid, title, note) documents -- the ONE formatter every note-line grep surface shares (node.search today; sift's grep tier and anchor.search adopt it; the all-caps pagination banner format_pagination_banner, one implementation, opens every truncated report, then the optional header_line slot for a caller's Source line). One 'Matched N lines in  :' header per node, then ripgrep-style rows through the shared format_note_lines: right-aligned 1-based number, ' | ', text; '> ' marks hits only when context is shown; context windows merge and a single '...' row separates windows whose line numbers jump (context only -- a bare hit list has no separators); no blank lines inside a node, one between nodes. match_width crops hit rows to match-centred windows (_match_row_texts: one row per distant match, same line number repeated; 0 = off like null); context_width crops context rows head-first (_crop_context_row); null/0 = no crop. matches is the ONE span matcher (compile_note_query or lightning_rod_search.build_line_span_matcher): a hit is a non-empty span list. A document may carry a 4th MARKER element (D6, grep tiers): a node the node-level predicate admitted whose note has no single matching line still appears -- its header row alone, marked '(title match)' or '(match spans lines)', zero lines for paging. Optional collect dict (out-param) reports the page facts (has_more/next_offset/returned_matches/returned_occurrences) for structured variants; omitted = byte-identical string. Paging stays in matched LINES (global offset, per-page cap, one-hit lookahead); the footer also reports returned_occurrences. NODE-LEVEL MATCH CONTROLS ([ap:O3MDOY] 5e): an optional ``node_controls`` payload (built by build_search_node_controls) runs a first pass that selects/orders the MATCHING documents -- recent keeps the N newest matching nodes (hidden ones counted in the footer), sort_by orders the node groups, max_nodes positionally caps them -- BEFORE the matched-line offset/max_matches paging, so the paging unit stays the line and the controls compose orthogonally; the footer/collect then also report returned_nodes, matching_nodes and the two hidden counts. node_controls=None keeps the single pass byte-identical. Stateless, no tree composer, no I/O.,
 # ]
 def search_note_documents(
     documents: Iterable[tuple[str, str, str] | tuple[str, str, str, str]],
@@ -217,6 +350,7 @@ def search_note_documents(
     header_line: str | None = None,
     context_width: int | None = 160, match_width: int | None = 1000,
     collect: dict[str, Any] | None = None,
+    node_controls: Mapping[str, Any] | None = None,
 ) -> str:
     """Compact paged grep report grouped by full UUID/title in document order.
 
@@ -248,7 +382,30 @@ def search_note_documents(
     ``next_offset``, ``returned_matches``, ``returned_occurrences`` -- for a
     caller's structured variant; omitted, the string return is
     byte-identical to the pre-collect shape.
+
+    ``node_controls`` (built by :func:`build_search_node_controls`, None by
+    default) runs the ONE node-level first pass first: the MATCHING documents
+    are selected (``recent`` keeps the N newest by the resolved basis, hidden
+    ones counted in the footer), ordered (``sort_by``/``sort_direction``) and
+    positionally capped (``max_nodes``), and only then does the matched-LINE
+    offset/max_matches paging run -- line paging composes orthogonally on top
+    of the node selection, exactly the [ap:O3MDOY] composition order. With
+    controls active the footer (and ``collect``) also reports
+    ``returned_nodes``, ``matching_nodes``, ``nodes_hidden_by_recent`` and
+    ``nodes_hidden_by_max_nodes`` -- trimmed-away nodes are counted, never
+    lost silently. Without controls the single pass is byte-identical to the
+    pre-control shape.
     """
+    # Controls active: the ONE node-level first pass materializes and
+    # re-orders the document list. No controls: keep the caller's iterable
+    # LAZY -- the single pass must still stop consuming documents the moment
+    # the page fills (has_more is exact without a full scan).
+    if node_controls is not None:
+        document_list, precomputed_hits, node_facts = select_note_documents_for_report(
+            list(documents), matches, node_controls,
+        )
+    else:
+        document_list, precomputed_hits, node_facts = documents, None, None
     groups: list[
         tuple[str, str, list[str], list[int], dict[int, list[tuple[int, int]]], str | None]
     ] = []
@@ -256,26 +413,40 @@ def search_note_documents(
     total = 0
     occurrences = 0
     truncated = False
-    for document in documents:
+    for doc_position, document in enumerate(document_list):
         node_id, name, note = document[0], document[1], document[2]
         marker = document[3] if len(document) > 3 else None
         lines = split_note_lines(note)
         hits: list[int] = []
         spans_by_line: dict[int, list[tuple[int, int]]] = {}
-        for number, line in enumerate(lines, 1):
-            spans = matches(line)
-            if not spans:
-                continue
-            if skipped < offset:
-                skipped += 1
-                continue
-            if total == max_matches:
-                truncated = True
-                break
-            hits.append(number)
-            spans_by_line[number] = spans
-            total += 1
-            occurrences += len(spans)
+        if precomputed_hits is not None:
+            for number in precomputed_hits.get(doc_position, ()):
+                if skipped < offset:
+                    skipped += 1
+                    continue
+                if total == max_matches:
+                    truncated = True
+                    break
+                spans = matches(lines[number - 1])
+                hits.append(number)
+                spans_by_line[number] = spans
+                total += 1
+                occurrences += len(spans)
+        else:
+            for number, line in enumerate(lines, 1):
+                spans = matches(line)
+                if not spans:
+                    continue
+                if skipped < offset:
+                    skipped += 1
+                    continue
+                if total == max_matches:
+                    truncated = True
+                    break
+                hits.append(number)
+                spans_by_line[number] = spans
+                total += 1
+                occurrences += len(spans)
         if hits:
             groups.append((node_id, name, lines, hits, spans_by_line, None))
         elif marker:
@@ -344,10 +515,26 @@ def search_note_documents(
         collect["next_offset"] = offset + total if truncated else None
         collect["returned_matches"] = total
         collect["returned_occurrences"] = occurrences
+    footer_facts = ""
+    if node_facts is not None:
+        if collect is not None:
+            collect.update(node_facts)
+        footer_facts = f"; returned_nodes={node_facts['returned_nodes']}"
+        if node_facts["matching_nodes"] != node_facts["returned_nodes"]:
+            footer_facts += f"; matching_nodes={node_facts['matching_nodes']}"
+        if node_facts["nodes_hidden_by_recent"]:
+            footer_facts += (
+                f"; nodes_hidden_by_recent={node_facts['nodes_hidden_by_recent']}"
+            )
+        if node_facts["nodes_hidden_by_max_nodes"]:
+            footer_facts += (
+                f"; nodes_hidden_by_max_nodes={node_facts['nodes_hidden_by_max_nodes']}"
+            )
     sections.append(
         f"Pagination: offset={offset}; returned_matches={total}; "
         f"returned_occurrences={occurrences}; "
-        f"has_more={'true' if truncated else 'false'}; next_offset={next_offset}."
+        f"has_more={'true' if truncated else 'false'}; next_offset={next_offset}"
+        f"{footer_facts}."
     )
     if truncated:
         sections.append(

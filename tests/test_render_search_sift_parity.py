@@ -325,15 +325,25 @@ def test_render_search_both_tiers_accepted_and_grep_values_owned(cache):
     )
     assert "tier='context'" in str(push)
 
-    inert = asyncio.run(
+    # [ap:O3MDOY] half 2: sort_by/recent are now ACTIVE node-level controls
+    # on the grep tier (the ONE match-control set) -- accepted, not inert.
+    controls = asyncio.run(
         dispatch_operation(lr, "render_search", {**context, "sort_by": "created"})
     )
-    assert "sort_by" in str(inert)
+    assert isinstance(controls, str)
+    assert "Pagination: offset=0" in controls
 
-    inert_recent = asyncio.run(
+    controls_recent = asyncio.run(
         dispatch_operation(lr, "render_search", {**context, "recent": "last 5"})
     )
-    assert "tier='context'" in str(inert_recent)
+    assert isinstance(controls_recent, str)
+    assert "returned_nodes=" in controls_recent
+
+    # The still-headings-only knobs stay inert-refused on this tier.
+    inert = asyncio.run(
+        dispatch_operation(lr, "render_search", {**context, "full_uuids": True})
+    )
+    assert "full_uuids" in str(inert)
 
     bad_bound = asyncio.run(
         dispatch_operation(lr, "render_search", {**context, "context_lines": 11})
@@ -460,3 +470,77 @@ def test_eight_hex_efficiency_advertised_in_the_summaries():
     sg = server.build_slice_group_registry()
     assert "8-hex" in lr.resolve("render_symbols").summary
     assert "8-hex" in sg.resolve("sift").summary
+
+
+# --------------------------------------------------------------------------
+# [ap:O3MDOY] half 2 (unit G11-5e): the headings-tier node cap (max_nodes),
+# end to end through the REAL Stage-2 tail -- it composes AFTER the sort and
+# the recency selection, counts only MATCHING nodes (the caller's own
+# predicate), and opens the Markdown with the one node-limit line. Every
+# assertion fails against the pre-unit code: the parameter did not exist and
+# the schema refused it.
+# --------------------------------------------------------------------------
+
+def test_max_nodes_caps_the_headings_render_on_both_search_verbs(cache, monkeypatch):
+    _install_lens_snapshot(monkeypatch, cache)
+    lr = server.build_lightning_rod_registry()
+    sg = server.build_slice_group_registry()
+
+    rendered = asyncio.run(
+        dispatch_operation(
+            lr, "render_search", {"root_handle": "R", "query": "deploy", "max_nodes": 1},
+        )
+    )
+    # Matching nodes in display order: B, then B1. The cap keeps B and drops
+    # B1's whole subtree; the line counts what it hid.
+    assert rendered.startswith(
+        "> Node limit (max_nodes=1): showing the first 1 of 2 matching nodes"
+    )
+    assert "Deployment" in rendered
+    assert "normalize the deploy pipeline" not in rendered
+
+    # The structured variant carries the raw echo and its header sentence.
+    structured = asyncio.run(
+        dispatch_operation(
+            lr, "render_search",
+            {"root_handle": "R", "query": "deploy", "max_nodes": 1,
+             "as_markdown": False, "headings_only": True},
+        )
+    )
+    assert structured["success"] is True
+    assert structured["node_limit_applied"] == {
+        "max_nodes": 1, "matched": 2, "shown": 1, "hidden": 1,
+    }
+    assert structured["node_limit_header"].startswith("Node limit (max_nodes=1)")
+    # The stats describe what rendered: the connective root R and the
+    # one capped surviving node B.
+    assert structured["node_count"] == 2
+
+    # sift's headings tier takes the same control over the same scope.
+    sifted = asyncio.run(
+        dispatch_operation(
+            sg, "sift",
+            {"lens": dict(_SUBTREE_LENS), "query": "deploy",
+             "tier": "headings", "max_nodes": 1},
+        )
+    )
+    assert isinstance(sifted, str)
+    assert sifted.startswith(
+        "> Node limit (max_nodes=1): showing the first 1 of 2 matching nodes"
+    )
+
+    # push_to_modal refuses the cap on both verbs (each at its headings
+    # tier -- sift DEFAULTS to 'context', whose own push refusal fires
+    # first): a pushed render shows the full selection in the tab.
+    for registry, verb, extra in (
+        (lr, "render_search", {"root_handle": "R", "query": "deploy"}),
+        (sg, "sift", {"lens": dict(_SUBTREE_LENS), "query": "deploy", "tier": "headings"}),
+    ):
+        refused = asyncio.run(
+            dispatch_operation(
+                registry, verb,
+                {**extra, "max_nodes": 1, "push_to_modal": True},
+            )
+        )
+        assert refused["success"] is False
+        assert "max_nodes" in refused["error"]["message"]

@@ -610,6 +610,94 @@ def _rebuild_forest_from_kept_leaves(
 
 
 # @beacon[
+#   id=since-policy@cap-forest-first-node-count,
+#   slice_labels=nexus--md-preview,slices,glimpse-render,
+#   kind=ast,
+#   comment=THE ONE node-limit cap for the search verbs' headings tier ([ap:O3MDOY] half 2, unit 5e): slice_group.sift / lightning_rod.render_search with max_nodes truncate the FINAL render forest (after the sort and the since prune, so selection -> order -> cap compose in that order, mirroring the grep tier) to the first max_nodes MATCHING nodes in display order, counted through the caller's member predicate (the lens's sift predicate / the search predicate); connective ancestors never consume budget and survive only while a kept descendant does. Not a since form and not a ranking: a positional display cap beside the prune family -- the count-and-stop mechanic mirrors prune_tree_to_last_leaf_count's positional tail at the node level. Returns (new_forest, echo|None); echo is None when nothing was hidden (the whole forest fit), so callers stay byte-identical otherwise. Pure; inputs never mutated.,
+# ]
+def cap_forest_to_first_node_count(
+    nodes: list[dict[str, Any]] | None,
+    max_nodes: int,
+    *,
+    member_predicate: Callable[[dict[str, Any]], bool] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Cap a final render forest to the first ``max_nodes`` matching nodes.
+
+    Display order (preorder, parents before children) decides which matching
+    nodes survive: each node satisfying ``member_predicate`` (every node when
+    the predicate is None) consumes one unit of budget until it is exhausted;
+    a matching node with no budget left is dropped WITH its subtree, and a
+    connective ancestor is kept only while it still has a kept descendant.
+    Composition is the ONE rule ([ap:O3MDOY]): recency selection first, then
+    the presentation sort, then this display cap -- so ``recent='last 10'
+    max_nodes=5`` shows the 5 oldest-displayed of the 10 newest.
+
+    Returns ``(forest, echo)``; ``echo`` is ``None`` when nothing was hidden,
+    else ``{"max_nodes", "matched", "shown", "hidden"}`` where ``matched``
+    counts the matching nodes the WHOLE forest carried (connective excluded)
+    and ``shown`` the ones retained.
+    """
+
+    def counts(node: dict[str, Any]) -> int:
+        total = 1 if (member_predicate is None or member_predicate(node)) else 0
+        for child in (node.get("children") or []):
+            if isinstance(child, dict):
+                total += counts(child)
+        return total
+
+    budget = max(0, int(max_nodes))
+    total_matched = sum(counts(top) for top in (nodes or []) if isinstance(top, dict))
+    if total_matched <= budget:
+        return (list(nodes or []), None)
+    hidden = total_matched - budget
+
+    def prune(node: dict[str, Any]) -> dict[str, Any] | None:
+        """Return the kept copy of ``node`` (or None when dropped)."""
+        nonlocal budget
+        consumes = member_predicate is None or bool(member_predicate(node))
+        if consumes:
+            # Display order is parents before children: this node consumes
+            # its budget unit BEFORE its descendants get theirs.
+            if budget <= 0:
+                return None
+            budget -= 1
+        children = [c for c in (node.get("children") or []) if isinstance(c, dict)]
+        kept_children: list[dict[str, Any]] = []
+        for child in children:
+            if budget <= 0:
+                # Budget exhausted: nothing further can be kept -- further
+                # matching nodes drop with their subtrees, and connective
+                # ancestors survive only while a kept descendant does.
+                break
+            kept = prune(child)
+            if kept is not None:
+                kept_children.append(kept)
+        if not children:
+            return dict(node) if consumes else None
+        if not kept_children and not consumes:
+            return None
+        out = dict(node)
+        out["children"] = kept_children
+        return out
+
+    out_forest: list[dict[str, Any]] = []
+    for top in (nodes or []):
+        if not isinstance(top, dict):
+            continue
+        kept = prune(top)
+        if kept is not None:
+            out_forest.append(kept)
+    shown = total_matched - hidden
+    echo = {
+        "max_nodes": int(max_nodes),
+        "matched": total_matched,
+        "shown": shown,
+        "hidden": hidden,
+    }
+    return (out_forest, echo)
+
+
+# @beacon[
 #   id=since-policy@branch-timestamp-key,
 #   slice_labels=nexus--md-preview,
 #   kind=ast,

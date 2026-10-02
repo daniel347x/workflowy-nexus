@@ -267,3 +267,65 @@ def test_registry_level_validation_and_alias(monkeypatch):
     assert "HIT here" in via_alias
     conflict = _dispatch_raw({"dock_handle": DOCK, "root_handle": DOCK, "query": "hit"})
     assert conflict["error"]["code"] == "forbidden_parameter"
+
+
+# ---------------------------------------------------------------------------
+# [ap:O3MDOY] half 2 (unit G11-5e): the ONE node-level match controls.
+# Every assertion below fails against the pre-unit code: the controls did
+# not exist, so the schema refused the call outright.
+# ---------------------------------------------------------------------------
+
+def _dated_cache():
+    cache = _cache()
+    cache[KID]["createdAt"] = 10
+    cache[KID]["modifiedAt"] = 10
+    cache[TOD]["createdAt"] = 20
+    cache[TOD]["modifiedAt"] = 20
+    cache[BOTH]["createdAt"] = 30
+    cache[BOTH]["modifiedAt"] = 30
+    # TITLE carries no timestamp: it sinks last, never newest.
+    return cache
+
+
+def test_recent_keeps_newest_matching_nodes_and_counts_the_footer(monkeypatch):
+    _setup(monkeypatch, _dated_cache())
+    result = _dispatch(query="HIT", context_lines=0, recent="last 1")
+    # BOTH (modified 30) is the newest matching node; the child-Dock
+    # signpost (20), the kid (10) and the two undated markers (the Dock
+    # root's own note hit, the title match) sink away -- undated sinks last.
+    assert "HIT in note" in result
+    assert "HIT here" not in result
+    assert "nested dock note HIT" not in result
+    assert "(title match)" not in result
+    assert "dock note hit" not in result
+    assert "returned_nodes=1" in result
+    assert "matching_nodes=5" in result
+    assert "nodes_hidden_by_recent=4" in result
+
+
+def test_sort_by_orders_groups_and_max_nodes_caps(monkeypatch):
+    _setup(monkeypatch, _dated_cache())
+    ordered = _dispatch(query="HIT", context_lines=0, sort_by="created", sort_direction="desc")
+    # Descending by the node's own createdAt: BOTH, TOD, KID, then the
+    # undated TITLE marker last.
+    assert ordered.index("HIT in note") < ordered.index("nested dock note HIT")
+    assert ordered.index("nested dock note HIT") < ordered.index("HIT here")
+
+    capped = _dispatch(
+        query="HIT", context_lines=0,
+        sort_by="created", sort_direction="desc", max_nodes=2,
+    )
+    assert "HIT in note" in capped
+    assert "nested dock note HIT" in capped
+    assert "HIT here" not in capped
+    assert "(title match)" not in capped
+    assert "returned_nodes=2" in capped
+    assert "matching_nodes=5" in capped
+    # BOTH and TOD kept; KID plus the two undated markers capped away.
+    assert "nodes_hidden_by_max_nodes=3" in capped
+
+
+def test_sort_direction_without_sort_by_is_loud(monkeypatch):
+    _setup(monkeypatch)
+    result = _dispatch(query="hit", sort_direction="desc")
+    assert result["error"]["code"] == "sort_direction_without_sort_by"

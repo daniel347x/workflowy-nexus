@@ -434,23 +434,34 @@ def test_sift_grep_refuses_push_modal_bad_tier_and_inert_knobs(monkeypatch):
     )
     assert bad_tier["error"]["code"] == "invalid_enum_value"
 
-    inert = asyncio.run(
+    # [ap:O3MDOY] half 2: sort_by/recent are now ACTIVE node-level controls
+    # on the grep tier (the ONE match-control set) -- accepted, not inert.
+    controls = asyncio.run(
         dispatch_operation(
             registry, "sift", {**base, "sort_by": "created"}
         )
     )
-    assert inert["error"]["code"] == "invalid_parameter_combination"
-    assert "sort_by" in inert["error"]["message"]
-
-    inert_recent = asyncio.run(
+    assert isinstance(controls, str)
+    assert "Pagination: offset=0" in controls
+    controls_recent = asyncio.run(
         dispatch_operation(registry, "sift", {**base, "recent": "last 5"})
     )
-    assert inert_recent["error"]["code"] == "invalid_parameter_combination"
+    assert isinstance(controls_recent, str)
+    assert "returned_nodes=" in controls_recent
 
     bad_lines = asyncio.run(
         dispatch_operation(registry, "sift", {**base, "context_lines": 11})
     )
     assert bad_lines["error"]["code"] == "invalid_parameter_value"
+
+    # ...while the still-headings-only knobs stay inert-refused.
+    inert = asyncio.run(
+        dispatch_operation(
+            registry, "sift", {**base, "full_uuids": True}
+        )
+    )
+    assert inert["error"]["code"] == "invalid_parameter_combination"
+    assert "full_uuids" in inert["error"]["message"]
 
     # tier='headings' keeps every heading-tier knob legal.
     async def push_ok(**kwargs):
