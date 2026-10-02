@@ -167,7 +167,7 @@ def format_snippet_header(
 #   id=snippet-view@guard,
 #   slice_labels=nexus--mcp-api,ra-read-text-snippet,ra-snippet-range,node-ops,
 #   kind=ast,
-#   comment=THE one head+tail guard core behind beacon.snippet AND node.read (and anchor.point.read): clamps a span to max_lines rows (head + tail, ONE elision row naming the hidden range and the start_line/end_line window that reads it back), honors explicit start_line/end_line/limit windows in file or span-relative coordinates, and delegates the one-line size header to format_snippet_header (the one format render_symbols' metadata tier reuses verbatim). Pure, no I/O; render_snippet_view and the note fronts are thin wrappers over this.
+#   comment=THE one head+tail guard core behind beacon.snippet AND node.read (and anchor.point.read): clamps a span to max_lines rows (head + tail, ONE elision row naming the hidden range and the start_line/end_line window that reads it back) through the ONE clamp_span_to_head_tail arithmetic (shared with the note-edit diff renderer, [ap:4JSBO5]), honors explicit start_line/end_line/limit windows in file or span-relative coordinates, and delegates the one-line size header to format_snippet_header (the one format render_symbols' metadata tier reuses verbatim). Pure, no I/O; render_snippet_view and the note fronts are thin wrappers over this.
 # ]
 def render_guarded_lines(
     lines: Sequence[str],
@@ -262,11 +262,15 @@ def render_guarded_lines(
         and span_length > options.max_lines
     )
     if guarded:
-        tail = options.max_lines // 4
-        head = options.max_lines - tail
-        elided_start = span_start + head
-        elided_end = span_end - tail
-        elided_count = span_length - options.max_lines
+        # THE one clamp arithmetic (clamp_span_to_head_tail): tail =
+        # max_lines // 4, head = the rest. Extracted for [ap:4JSBO5] so the
+        # note-edit diff renderer shares this exact split; the elision row
+        # wording stays each surface's own (the read names its readback).
+        head_end, tail_start, elided_start, elided_end, elided_count = (
+            clamp_span_to_head_tail(span_start, span_end, options.max_lines)
+        )
+        head = head_end - span_start + 1
+        tail = span_end - tail_start + 1
         runs = [
             (max(1, span_start - options.context), span_start + head - 1),
             (span_end - tail + 1, min(total_lines, span_end + options.context)),
@@ -329,6 +333,35 @@ def render_guarded_lines(
     if not with_header:
         return "\n".join(pieces)
     return header + "\n" + "\n".join(pieces)
+
+
+# @beacon[
+#   id=snippet-view@clamp-span,
+#   slice_labels=nexus--mcp-api,ra-read-text-snippet,ra-snippet-range,node-ops,
+#   kind=ast,
+#   comment=THE one head+tail clamp arithmetic behind every guarded view ([ap:4JSBO5]): the exact split render_guarded_lines has always applied (tail = max_lines // 4, head = the rest), extracted so the note-edit diff renderer can share it and no second clamp can exist. Returns the 1-based span split (head_end, tail_start, elided_start, elided_end, elided_count); each caller renders its OWN elision row (the read names the start_line/end_line readback, the diff names the omitted hunks and the +/- totals). Pure; total_lines = span_end - span_start + 1 <= max_lines is the caller's guard.
+# ]
+def clamp_span_to_head_tail(
+    span_start: int, span_end: int, max_lines: int
+) -> tuple[int, int, int, int, int]:
+    """Split a 1-based inclusive span into head + tail with one elided middle.
+
+    Returns ``(head_end, tail_start, elided_start, elided_end, elided_count)``:
+    the head run is ``span_start .. head_end``, the tail run is
+    ``tail_start .. span_end``, and the middle ``elided_start .. elided_end``
+    (``elided_count`` lines) is what a guarded view hides. The split is the
+    exact arithmetic ``render_guarded_lines`` has always applied; the caller
+    must guarantee ``span_end - span_start + 1 > max_lines`` before calling.
+    """
+    tail = max_lines // 4
+    head = max_lines - tail
+    return (
+        span_start + head - 1,
+        span_end - tail + 1,
+        span_start + head,
+        span_end - tail,
+        (span_end - span_start + 1) - max_lines,
+    )
 
 
 # @beacon[
