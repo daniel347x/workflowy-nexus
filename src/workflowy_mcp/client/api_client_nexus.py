@@ -2925,11 +2925,11 @@ def unwrap_bracketed_uuid_handle(candidate: Any) -> Any:
 
 
 # @beacon[
-#   id=note-sessions@resolve_uuid_like_node_handle,
-#   role=resolve_uuid_like_node_handle(supplied_uuid: str, nodes_by_id),
-#   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,handle-resolution,
+#   id=nexus-archives@archive-keys-of,
+#   role=_archive_keys_of(nodes_by_id),
+#   slice_labels=nexus--archives,handle-resolution,
 #   kind=ast,
-#   comment=LAYER-1 UUID PRIMITIVE -- the single confluence point for ALL UUID-like node-handle resolution. Folds the EXACT-hit check and the shared prefix kernel (_resolve_uuid_with_prefix_fallback) into ONE pure function used by beacon_get_code_snippet / workflowy_scry / add_to_anchor / update_note_session / root_uuid GLIMPSE / the tag path. HYBRID CACHE LOAD (Commit 1.5, per Opus+GPT-5.5+Dan): nodes_by_id is OPTIONAL. If a caller already holds the cache map (because it needs it AFTER resolution -- ancestor walk, node classification, subtree projection), it PASSES the map and there is NO double read. If a caller only needs resolution (the tag path), it passes client= and nodes_by_id=None, and the primitive self-loads via the shared load_nodes_by_id_from_cache helper. EITHER WAY the primitive RETURNS the nodes_by_id it used, so a self-loading caller can reuse the exact same map downstream. Exactly one of {nodes_by_id, client} must be provided. Still does NOT render error strings (callers keep their own miss-policy: beacon SURFACES ambiguity as a loud did-you-mean carrying the candidates [ap:G5C9BX]; anchors SURFACE _anchor_uuid_cache_miss_error; scry SURFACES on ambiguous, FALLS THROUGH on no-match). Tri-state return + nodes_by_id: {success:True, resolved_uuid, input_kind:'exact_uuid'|'uuid_prefix', nodes_by_id} on hit; {success:False, candidates, matched_prefix_len, truncated, input_kind:None, nodes_by_id} on ambiguous; {success:False, input_kind:None, nodes_by_id} on unresolved. key_prefix passes to the kernel (slice-group 'grp-' parity); the slice-group resolver stays OUT of this wrapper by design (matches the config map, not the nodes cache). BRACKETED-UUID LENIENCY (Dan, 2026): the candidate passes through unwrap_bracketed_uuid_handle FIRST -- an AP-ID-style bracket wrapper around a pure-hex >=8-char body ('[a2e552e3]' / '[full-uuid]') is stripped ONCE here so EVERY funnel surface inherits the leniency with no per-site branching; '[ap:CORE]' and bracketed non-hex cores are never unwrapped and stay AP-leg territory. HANDLE-CORRECTION ECHO (23db916f): on a kernel UNIQUE hit the wrapper compares the kernel's matched_prefix_len against the normalized (key-prefix-stripped, hyphen-stripped, bracket-unwrapped) supplied length and records ONE correction via handle_corrections.record_handle_correction IFF the handle was SHAVED (matched_prefix_len < supplied length) -- an exact hit, an AP-ID and a clean prefix that matched at its own full length stay silent; _mcp_operation_result_finalizer drains the record into the one 'resolved: <short> <name> (corrected from <supplied>)' echo line / resolved_corrections key. The return SHAPE is unchanged (still pure tri-state + nodes_by_id); the echo state is side-band.,
+#   comment=The ARCHIVE PARTITION of a cache map (Archive Reads U1, §4.4.1), computed ONCE per call: the ids whose records carry the _nexus_archive marker — the marker, never the operation context, is the authority, so the partition is correct in any thread and everywhere the map travels. Consumed by the Layer-1 primitive and the AP primitive to split their candidate universes live-first; empty when the map is live-only, which keeps every kernel call byte-identical to pre-archive behaviour. (U2: the beacon block this helper inherited at the U1 insertion point carried a duplicate id — the map refresh flagged it; this is now the helper's own block with a unique id.)
 # ]
 def _archive_keys_of(nodes_by_id: Any) -> "frozenset[str]":
     """The archive partition of a cache map, computed ONCE per call (E39).
@@ -2947,10 +2947,12 @@ def _archive_keys_of(nodes_by_id: Any) -> "frozenset[str]":
     )
 
 
-def _maybe_record_archive_served(map_key: str, node: Any) -> None:
+def _maybe_record_archive_served(supplied: str, map_key: str, node: Any) -> None:
     """Record an archive-answered resolution, side-band (§4.4.4).
 
-    No-op unless the node is an overlay record carrying its provenance;
+    ``supplied`` is the handle exactly as the caller passed it (the §5.1
+    banner's ``handle`` field); ``map_key`` is the resolved id.  No-op
+    unless the node is an overlay record carrying its provenance;
     ``record_archive_served`` itself no-ops without a context.
     """
     if not isinstance(node, dict):
@@ -2959,7 +2961,7 @@ def _maybe_record_archive_served(map_key: str, node: Any) -> None:
 
     provenance = node.get(ARCHIVE_RECORD_KEY)
     if isinstance(provenance, dict):
-        record_archive_served(str(map_key), str(map_key), provenance)
+        record_archive_served(str(supplied), str(map_key), provenance)
 
 
 def _record_shave_correction_if_shaved(
@@ -3086,7 +3088,7 @@ def resolve_uuid_like_node_handle(
     # full UUID beats any shaved live match.  An archive record here is an
     # ARCHIVE ANSWER, recorded side-band; a live exact hit is unchanged.
     if supplied_uuid and nodes_by_id and supplied_uuid in nodes_by_id:
-        _maybe_record_archive_served(supplied_uuid, nodes_by_id.get(supplied_uuid))
+        _maybe_record_archive_served(supplied_uuid, supplied_uuid, nodes_by_id.get(supplied_uuid))
         return {
             "success": True,
             "resolved_uuid": supplied_uuid,
@@ -3182,7 +3184,7 @@ def resolve_uuid_like_node_handle(
         resolved_archive = fb_archive.get("resolved_uuid")
         if resolved_archive:
             _maybe_record_archive_served(
-                resolved_archive, nodes_by_id.get(resolved_archive)
+                supplied_uuid, resolved_archive, nodes_by_id.get(resolved_archive)
             )
             _record_shave_correction_if_shaved(
                 supplied_uuid,
@@ -3974,6 +3976,7 @@ def resolve_uuid_from_anchor_point(
     # A unique ARCHIVE match is recorded side-band (§4.4.4).
     if len(resolved_matches) == 1:
         _maybe_record_archive_served(
+            supplied_ap_id,
             resolved_matches[0]["uuid"],
             (nodes_by_id or {}).get(resolved_matches[0]["uuid"]),
         )
@@ -3994,7 +3997,7 @@ def resolve_uuid_from_anchor_point(
 #   role=resolve_uuid_or_anchor_point_handle(candidate: str, nodes_by_id),
 #   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,handle-resolution,
 #   kind=ast,
-#   comment=NARROW PURE-WORKFLOWY handle resolver: UUID-or-AP-ID ONLY (NO source-code symbol domain), for the Layer-1-direct callers that scope/target a GENERIC Workflowy node -- GLIMPSE root_uuid (raw-dump + slice-override), SCRY, add_to_anchor/ETCH parent, update_anchor -- where a code symbol is semantically meaningless. It is the shared home for 'try UUID, else AP-ID' so that conversion is NOT copy-pasted inline at each call site (GPT-5.5's design: a named narrow sibling to the Layer-3 resolve_node_handle, which is the WIDER UUID|AP-ID|symbol boundary). Preserves resolve_uuid_like_node_handle's EXACT tri-state shape byte-for-byte (success/resolved_uuid/input_kind/candidates/matched_prefix_len/truncated/nodes_by_id) so existing callers that branch on it need ZERO changes; it ONLY adds an AP-ID fallback on the UUID leg's UNRESOLVED branch (UUID exact/prefix wins first; an ambiguous UUID prefix STILL STOPS with its candidates and never falls through -- same stop-on-success-or-ambiguity invariant as Layer 3). Adds one extra key resolved_via ('uuid'|'anchor_point') for callers that care; ignore it and the shape is identical to Layer 1. HYBRID cache load like its siblings (pass nodes_by_id OR client; exactly one; the map used is echoed back). NO symbol leg by design -- callers wanting symbols use resolve_node_handle instead. ARCHIVE READS TWO-PHASE (U1): runs live UUID -> live AP -> archive UUID -> archive AP (legs at universe='live' then universe='archive'), each stage keeping today's stop-on-success-or-ambiguity rule; the archive legs only ever answer on a total live miss (Axiom 1), and a caller tells an archive answer by is_archive_record(nodes_by_id[resolved]) -- the return shape is unchanged.,
+#   comment=NARROW PURE-WORKFLOWY handle resolver: UUID-or-AP-ID ONLY (NO source-code symbol domain), for the Layer-1-direct callers that scope/target a GENERIC Workflowy node -- GLIMPSE root_uuid (raw-dump + slice-override), SCRY, add_to_anchor/ETCH parent, update_anchor -- where a code symbol is semantically meaningless. It is the shared home for 'try UUID, else AP-ID' so that conversion is NOT copy-pasted inline at each call site (GPT-5.5's design: a named narrow sibling to the Layer-3 resolve_node_handle, which is the WIDER UUID|AP-ID|symbol boundary). Preserves resolve_uuid_like_node_handle's EXACT tri-state shape byte-for-byte (success/resolved_uuid/input_kind/candidates/matched_prefix_len/truncated/nodes_by_id) so existing callers that branch on it need ZERO changes; it ONLY adds an AP-ID fallback on the UUID leg's UNRESOLVED branch (UUID exact/prefix wins first; an ambiguous UUID prefix STILL STOPS with its candidates and never falls through -- same stop-on-success-or-ambiguity invariant as Layer 3). Adds one extra key resolved_via ('uuid'|'anchor_point') for callers that care; ignore it and the shape is identical to Layer 1. HYBRID cache load like its siblings (pass nodes_by_id OR client; exactly one; the map used is echoed back). NO symbol leg by design -- callers wanting symbols use resolve_node_handle instead. ARCHIVE READS TWO-PHASE (U1): runs live UUID -> live AP -> archive UUID -> archive AP (legs at universe='live' then universe='archive'), each stage keeping today's stop-on-success-or-ambiguity rule; the archive legs only ever answer on a total live miss (Axiom 1), and a caller tells an archive answer by is_archive_record(nodes_by_id[resolved]) -- the return shape is unchanged. U2: an optional universe='live' skips the archive phase entirely -- the BEACON family's marker (Axiom 12: beacon serves nothing from archives; _resolve_beacon_graph_handle pins it).,
 # ]
 def resolve_uuid_or_anchor_point_handle(
     candidate: str,
@@ -4003,6 +4006,7 @@ def resolve_uuid_or_anchor_point_handle(
     client: Any = None,
     max_candidates: int = 25,
     min_prefix_len: int = 8,
+    universe: str = "auto",
 ) -> dict[str, Any]:
     """Resolve a pure-Workflowy node handle that is a UUID **or** an AP-ID.
 
@@ -4116,59 +4120,62 @@ def resolve_uuid_or_anchor_point_handle(
 
     # --- ARCHIVE phase (Archive Reads, §4.4.2): archive UUID, then archive
     # AP -- reached ONLY on a total live miss (Axiom 1).  Each archive leg
-    # keeps the same stop-on-success-or-ambiguity rule.
-    uh_a = resolve_uuid_like_node_handle(
-        candidate,
-        nodes_by_id,
-        max_candidates=max_candidates,
-        min_prefix_len=min_prefix_len,
-        universe="archive",
-    )
-    if uh_a.get("resolved_uuid"):
-        return {
-            "success": True,
-            "resolved_uuid": uh_a["resolved_uuid"],
-            "input_kind": uh_a.get("input_kind"),
-            "resolved_via": "uuid",
-            "nodes_by_id": nodes_by_id,
-        }
-    if uh_a.get("candidates"):
-        return {
-            "success": False,
-            "input_kind": None,
-            "resolved_via": None,
-            "candidates": uh_a["candidates"],
-            "candidates_via": "uuid",
-            "matched_prefix_len": uh_a.get("matched_prefix_len"),
-            "truncated": uh_a.get("truncated", 0),
-            "nodes_by_id": nodes_by_id,
-        }
+    # keeps the same stop-on-success-or-ambiguity rule.  U2 (Axiom 12):
+    # universe='live' (the beacon fronts) skips the phase entirely -- the
+    # beacon family serves nothing from archives.
+    if universe != "live":
+        uh_a = resolve_uuid_like_node_handle(
+            candidate,
+            nodes_by_id,
+            max_candidates=max_candidates,
+            min_prefix_len=min_prefix_len,
+            universe="archive",
+        )
+        if uh_a.get("resolved_uuid"):
+            return {
+                "success": True,
+                "resolved_uuid": uh_a["resolved_uuid"],
+                "input_kind": uh_a.get("input_kind"),
+                "resolved_via": "uuid",
+                "nodes_by_id": nodes_by_id,
+            }
+        if uh_a.get("candidates"):
+            return {
+                "success": False,
+                "input_kind": None,
+                "resolved_via": None,
+                "candidates": uh_a["candidates"],
+                "candidates_via": "uuid",
+                "matched_prefix_len": uh_a.get("matched_prefix_len"),
+                "truncated": uh_a.get("truncated", 0),
+                "nodes_by_id": nodes_by_id,
+            }
 
-    # --- archive AP-ID leg ---
-    ah_a = resolve_uuid_from_anchor_point(
-        candidate, nodes_by_id, max_candidates=max_candidates, universe="archive"
-    )
-    cands_a = ah_a.get("candidates") or []
-    mc_a = int(ah_a.get("match_count", len(cands_a)) or 0)
-    if mc_a == 1 and cands_a and cands_a[0].get("uuid"):
-        return {
-            "success": True,
-            "resolved_uuid": cands_a[0]["uuid"],
-            "input_kind": "anchor_point",
-            "resolved_via": "anchor_point",
-            "nodes_by_id": nodes_by_id,
-        }
-    if mc_a > 1:
-        return {
-            "success": False,
-            "input_kind": None,
-            "resolved_via": None,
-            "candidates": cands_a,
-            "candidates_via": "anchor_point",
-            "truncated": ah_a.get("truncated", 0),
-            "resolved_ap_id": ah_a.get("resolved_ap_id"),
-            "nodes_by_id": nodes_by_id,
-        }
+        # --- archive AP-ID leg ---
+        ah_a = resolve_uuid_from_anchor_point(
+            candidate, nodes_by_id, max_candidates=max_candidates, universe="archive"
+        )
+        cands_a = ah_a.get("candidates") or []
+        mc_a = int(ah_a.get("match_count", len(cands_a)) or 0)
+        if mc_a == 1 and cands_a and cands_a[0].get("uuid"):
+            return {
+                "success": True,
+                "resolved_uuid": cands_a[0]["uuid"],
+                "input_kind": "anchor_point",
+                "resolved_via": "anchor_point",
+                "nodes_by_id": nodes_by_id,
+            }
+        if mc_a > 1:
+            return {
+                "success": False,
+                "input_kind": None,
+                "resolved_via": None,
+                "candidates": cands_a,
+                "candidates_via": "anchor_point",
+                "truncated": ah_a.get("truncated", 0),
+                "resolved_ap_id": ah_a.get("resolved_ap_id"),
+                "nodes_by_id": nodes_by_id,
+            }
 
     # Neither domain resolved.
     return {
@@ -4274,7 +4281,7 @@ def _is_explicitly_shaped_ap_id(candidate: str) -> bool:
 #   role=async resolve_node_identity_record(candidate, prefer),
 #   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,handle-resolution,
 #   kind=ast,
-#   comment=The shared identity RECORD BUILDER behind node.resolve / anchor.point.resolve / beacon.resolve ([ap:CZ95R6]). Family routing is explicit order DATA consumed by WorkFlowyClientNexus.resolve_node_handle -- THE single arbitration loop, which owns unique/ambiguous stops, unresolved fall-through and self-load degradation. This function never calls the UUID/AP primitives or arbitrates domains itself. Enriches the arbiter's outcome with node_identity vocabulary and candidate rows, retaining the established non-raising 0/1/N MCP record, AP core, prefix and symbol/scope diagnostics. Beacon injects its lazy scoped/suppressed symbol runner and UUID-shape gate; enrichment reuses the arbiter's map or best-effort loads it after a symbol-first hit. No second resolver.,
+#   comment=The shared identity RECORD BUILDER behind node.resolve / anchor.point.resolve / beacon.resolve ([ap:CZ95R6]). Family routing is explicit order DATA consumed by WorkFlowyClientNexus.resolve_node_handle -- THE single arbitration loop, which owns unique/ambiguous stops, unresolved fall-through and self-load degradation. This function never calls the UUID/AP primitives or arbitrates domains itself. Enriches the arbiter's outcome with node_identity vocabulary and candidate rows, retaining the established non-raising 0/1/N MCP record, AP core, prefix and symbol/scope diagnostics. Beacon injects its lazy scoped/suppressed symbol runner and UUID-shape gate; enrichment reuses the arbiter's map or best-effort loads it after a symbol-first hit. No second resolver. Archive Reads U2 (§5.4): a 0-match record for an AP-SHAPED candidate gains a top-level hint -- the beacon line for beacon.resolve (never the store, Axiom 12), states A/B/C for node.resolve and anchor.point.resolve; UUID-shaped misses stay byte-identical.,
 # ]
 async def resolve_node_identity_record(
     candidate: str,
@@ -4432,6 +4439,15 @@ async def resolve_node_identity_record(
     for key in ("resolved_ap_id", "scope_filtered_count"):
         if key in outcome:
             unresolved[key] = outcome[key]
+    # Archive Reads U2 (§5.4): a 0-match record for an AP-shaped candidate
+    # gains the light hint — the beacon line for beacon.resolve (the beacon
+    # family never consults the store, Axiom 12), states A/B/C for every
+    # other resolver.  UUID-shaped misses carry no hint ([ap:O8R74F]).
+    from ..archive_context import ap_miss_hint
+
+    hint = ap_miss_hint(candidate, beacon=(prefer == "symbol"))
+    if hint:
+        unresolved["hint"] = hint
     return unresolved
 
 
@@ -12520,11 +12536,24 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         if _handle.get("resolved_uuid"):
             parent_uuid = _handle["resolved_uuid"]
         else:
-            raise NetworkError(
-                _anchor_uuid_cache_miss_error(
-                    parent_uuid, _handle, noun="parent"
-                )
+            # Archive Reads U2 (§4.7.2): the archived-PARENT refusal precedes
+            # today's miss text (§5.2.3 — nothing can be created under an
+            # archived node); a handle neither live nor archived keeps
+            # today's miss text, gaining the §5.4 hint when AP-shaped.
+            from ..archive_context import (
+                ArchivedNodeReadOnlyError,
+                archive_miss,
+                ap_miss_hint,
             )
+
+            miss_text, provenance = archive_miss(parent_uuid, role="parent")
+            if miss_text is not None:
+                raise ArchivedNodeReadOnlyError(miss_text, extra=provenance)
+            _miss_error = _anchor_uuid_cache_miss_error(
+                parent_uuid, _handle, noun="parent"
+            )
+            _hint = ap_miss_hint(parent_uuid)
+            raise NetworkError(_miss_error + (f"\n{_hint}" if _hint else ""))
         parent_verdict = _classify_node_map_state(parent_uuid, nodes_by_id)
         _guard_err = _anchor_target_guard_error(parent_verdict)
         if _guard_err:
@@ -12760,9 +12789,23 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 node_id = _resolved
                 node = nodes_by_id.get(node_id)
             else:
-                raise NetworkError(
-                    _anchor_uuid_cache_miss_error(node_id, _handle, noun="node")
+                # Archive Reads U2 (§4.7.2): an archived node refuses with
+                # the §5.2.1 story; otherwise today's miss text gains the
+                # §5.4 hint when the handle is AP-shaped.
+                from ..archive_context import (
+                    ArchivedNodeReadOnlyError,
+                    archive_miss,
+                    ap_miss_hint,
                 )
+
+                miss_text, provenance = archive_miss(node_id)
+                if miss_text is not None:
+                    raise ArchivedNodeReadOnlyError(miss_text, extra=provenance)
+                _miss_error = _anchor_uuid_cache_miss_error(
+                    node_id, _handle, noun="node"
+                )
+                _hint = ap_miss_hint(node_id)
+                raise NetworkError(_miss_error + (f"\n{_hint}" if _hint else ""))
 
         current_name = str(node.get("name") or node.get("nm") or "")
         if description is not None:
@@ -13498,7 +13541,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # run its symbol fallback for it -- the same stop-on-ambiguity
         # invariant Layer 3 enforces).
         if not beacon_node:
-            _handle = resolve_uuid_like_node_handle(beacon_node_id, nodes_by_id)
+            # Archive Reads U2 (Axiom 12): this is a BEACON front -- the
+            # UUID leg is pinned to the LIVE universe so an archived id can
+            # never answer here (and never fires the fallback gate's
+            # pointless re-run); a miss keeps today's not-found.
+            _handle = resolve_uuid_like_node_handle(
+                beacon_node_id, nodes_by_id, universe="live"
+            )
             _resolved = _handle.get("resolved_uuid")
             if _resolved:
                 beacon_node = nodes_by_id.get(_resolved)
@@ -14502,7 +14551,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@resolve_node_handle,
     #   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,ra-read-text-snippet,handle-resolution,
     #   kind=ast,
-#   comment=LAYER-3 UNIVERSAL BOUNDARY RESOLVER -- THE single arbitration loop for UUID / AP-ID / symbol handles, shared by tag/mutator callers and resolve_node_identity_record (all three resolve verbs). Delegates mechanics to Layer 1 / the AP primitive / Layer 2 or the injectable async symbol_runner (beacon's scoped/suppressed leg). The DEFAULT symbol leg honours the global suppression list too ([ap:7ORCPL]): when the caller passes suppress_tags_provider (the tag and mutator fronts do), the leg awaits it ONLY when it actually runs -- after the UUID and AP-ID legs came back unresolved -- and drops suppressed candidates before the 0/1/N decision; without a provider the leg stays unfiltered (the established tri-state, other callers unchanged). Default order remains [prefer] + RESOLUTION_DOMAIN_ORDER; domain_order can supply the ruled beacon orders as data. Unique or ambiguous STOPS, only unresolved falls through; self-load failure is unresolved. Existing prefer/allow_* callers retain byte-identical tri-state results. The internal _with_leg_details posture exposes the raw leg extras (AP core, prefix, truncation, symbol/scope fields) and the reused map to the record builder, which never resolves again. No domain loop or primitive calls remain in the record builder. ARCHIVE READS TWO-PHASE (U1): the UUID and AP legs run at universe='live' in the family's order, and ONLY after every allowed domain missed live do they run again at universe='archive' in the same relative order -- the symbol leg NEVER runs on the archive phase (Axiom 12: symbols are live-only).,
+#   comment=LAYER-3 UNIVERSAL BOUNDARY RESOLVER -- THE single arbitration loop for UUID / AP-ID / symbol handles, shared by tag/mutator callers and resolve_node_identity_record (all three resolve verbs). Delegates mechanics to Layer 1 / the AP primitive / Layer 2 or the injectable async symbol_runner (beacon's scoped/suppressed leg). The DEFAULT symbol leg honours the global suppression list too ([ap:7ORCPL]): when the caller passes suppress_tags_provider (the tag and mutator fronts do), the leg awaits it ONLY when it actually runs -- after the UUID and AP-ID legs came back unresolved -- and drops suppressed candidates before the 0/1/N decision; without a provider the leg stays unfiltered (the established tri-state, other callers unchanged). Default order remains [prefer] + RESOLUTION_DOMAIN_ORDER; domain_order can supply the ruled beacon orders as data. Unique or ambiguous STOPS, only unresolved falls through; self-load failure is unresolved. Existing prefer/allow_* callers retain byte-identical tri-state results. The internal _with_leg_details posture exposes the raw leg extras (AP core, prefix, truncation, symbol/scope fields) and the reused map to the record builder, which never resolves again. No domain loop or primitive calls remain in the record builder. ARCHIVE READS TWO-PHASE (U1): the UUID and AP legs run at universe='live' in the family's order, and ONLY after every allowed domain missed live do they run again at universe='archive' in the same relative order -- the symbol leg NEVER runs on the archive phase (Axiom 12: symbols are live-only). U2 (Axiom 12, §U2.4): the whole archive phase is SKIPPED when prefer='symbol' -- the beacon family's marker (beacon.resolve is the only such caller) -- so beacon.resolve of an archived handle keeps today's 0-match record plus the beacon hint.,
 # ]
     async def resolve_node_handle(
         self,
@@ -14830,16 +14879,21 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # ARCHIVE PHASE (Archive Reads, §4.4.2): every live leg missed, so
         # the UUID and AP legs run once more over the archive partition, in
         # the same relative order.  The symbol leg NEVER runs here (Axiom
-        # 12: symbols are live-only; disk is truth).
-        for domain in order:
-            if domain == "symbol" or not allowed.get(domain):
-                continue
-            if domain == "uuid":
-                outcome = _run_uuid(universe="archive")
-            else:
-                outcome = _run_anchor_point(universe="archive")
-            if outcome is not None:
-                return _finish(outcome)
+        # 12: symbols are live-only; disk is truth).  U2 (Axiom 12, §U2.4):
+        # the BEACON family serves NOTHING from archives either --
+        # ``prefer == "symbol"`` is beacon.resolve's marker (the only caller
+        # that passes it), so the whole archive phase is skipped there and a
+        # beacon miss keeps today's 0-match record (plus the beacon hint).
+        if prefer != "symbol":
+            for domain in order:
+                if domain == "symbol" or not allowed.get(domain):
+                    continue
+                if domain == "uuid":
+                    outcome = _run_uuid(universe="archive")
+                else:
+                    outcome = _run_anchor_point(universe="archive")
+                if outcome is not None:
+                    return _finish(outcome)
 
         return _finish({
             "success": False,

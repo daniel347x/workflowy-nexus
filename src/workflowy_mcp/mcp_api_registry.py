@@ -45,6 +45,10 @@ CORE_ERROR_CODES = (
     # domain-code declarations.
     "coherence_barrier_active",
     "refresh_required",
+    # Archive Reads U2 (§4.7.3): the universal archive read-only refusal —
+    # every family expresses "this handle is an archived node; the full
+    # story is in the message" through this ONE code.
+    "archived_node_read_only",
 )
 READ_SAFE_FINAL_SEGMENTS = frozenset(
     {

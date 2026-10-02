@@ -5827,6 +5827,16 @@ def _cache_root_resolution_error(
             "(and no prefix match was found). It may be mistyped, or the cache "
             "may be stale -- call workflowy_refresh_nodes_export_cache and retry."
         )
+        # Archive Reads U2 (§5.4): an AP-shaped root miss ends with the light
+        # hint (states A/B/C); UUID-shaped misses are byte-identical. The
+        # shared composer serves every cache-root front — the MCP render
+        # sites and the WS handlers that share it (Tier 3: the hint teaches,
+        # it never serves).
+        from .archive_context import ap_miss_hint
+
+        _hint = ap_miss_hint(display)
+        if _hint:
+            base["error"] = f"{base['error']}\n{_hint}"
     if extra:
         base.update(extra)
     return base
@@ -14256,10 +14266,26 @@ async def _resolve_tag_node_id(node_id: str) -> "tuple[str | None, dict | None]"
             "No tag change was made."
         )
     else:
+        # Archive Reads U2 (§4.7.2): an ARCHIVED handle refuses with the full
+        # §5.2.1 story — the friendly no-op dict is gone for it (E44). A
+        # handle that is neither live nor archived keeps today's dict, its
+        # note gaining the §5.4 hint when AP-shaped.
+        from .archive_context import (
+            ArchivedNodeReadOnlyError,
+            archive_miss,
+            ap_miss_hint,
+        )
+
+        miss_text, provenance = archive_miss(candidate)
+        if miss_text is not None:
+            raise ArchivedNodeReadOnlyError(miss_text, extra=provenance)
         note = (
             f"node_id {candidate!r} did not resolve to a UUID (exact/prefix) and matched "
             "no symbol. No tag change was made."
         )
+        hint = ap_miss_hint(candidate)
+        if hint:
+            note = f"{note}\n{hint}"
     early = dict(outcome)
     early["success"] = True
     early["resolved"] = False
@@ -14279,7 +14305,7 @@ async def _resolve_tag_node_id(node_id: str) -> "tuple[str | None, dict | None]"
 #   comment=Shared handle-resolution front door for the MUTATOR tools (workflowy_edit_node / delete_node / complete_node / uncomplete_node / move_node). Mirrors _resolve_tag_node_id but for mutators: routes the supplied handle through the Layer-3 universal resolver client.resolve_node_handle(prefer='uuid', allow_uuid=True, allow_symbol=True) so a mutator gains the SAME UUID-hallucination grace the tag tools got in Commit 1 (exact hit -> unique prefix -> ambiguous STOP -> symbol fallback) instead of posting a raw node_id to a zero-tolerance REST endpoint. UUID leg self-loads the cache (resolve-only; no map reuse downstream). DIFFERENCE from the tag path: a mutator that cannot identify its target must FAIL LOUDLY, not silently no-op -- so on ambiguous/unresolved this RAISES RuntimeError with actionable guidance (candidates listed on ambiguity) rather than returning a friendly no-op dict. On success returns the single resolved UUID. label is the tool name, used only in messages. The RAW REST client methods (WorkFlowyClientCore.update_node/move_node/...) stay exact-UUID-only by design: resolution belongs at the BOUNDARY (here), not in transport.,
 # ]
 async def _resolve_mutator_node_id(
-    node_id: str, *, label: str, required: bool = True
+    node_id: str, *, label: str, required: bool = True, role: str = "handle"
 ) -> str:
     """Resolve a mutator tool's handle to a concrete UUID.
 
@@ -14300,6 +14326,13 @@ async def _resolve_mutator_node_id(
         NO-MATCH passes the ORIGINAL value through UNCHANGED (so special keys /
         root survive); only genuine AMBIGUITY still raises (a prefix that hits
         several nodes is a real mistake, not a special key).
+
+    Archive Reads U2 (§4.7.2): ``role`` names the slot (``handle`` |
+    ``parent``); on a total live miss the archive-aware miss runs FIRST — an
+    archived handle raises :class:`ArchivedNodeReadOnlyError` with the exact
+    §5.2.1/§5.2.3 text (and the OPTIONAL pass-through checks the store before
+    passing an unresolved value through, E19); otherwise the not-found message
+    gains the §5.4 light hint when the handle is AP-shaped.
     """
     candidate = (node_id or "").strip()
     if not candidate:
@@ -14307,6 +14340,12 @@ async def _resolve_mutator_node_id(
             return node_id  # None/'' -> pass through (root move)
         raise RuntimeError(f"{label}: node_id must be a non-empty string.")
     client = get_client()
+
+    from .archive_context import (
+        ArchivedNodeReadOnlyError,
+        archive_miss,
+        ap_miss_hint,
+    )
 
     if _rate_limiter:
         await _rate_limiter.acquire()
@@ -14349,15 +14388,30 @@ async def _resolve_mutator_node_id(
             f"{label}: handle {candidate!r} is ambiguous ({len(candidates)} candidates); "
             f"pass an exact UUID. Candidates: {preview}. No change was made."
         )
+    # Archive Reads U2: total live miss — the archive-aware miss runs before
+    # today's texts, in BOTH modes (the optional pass-through checks the
+    # store first, E19 — a move under an archived parent must never reach
+    # the REST API with a dead UUID).
+    miss_text, provenance = archive_miss(candidate, role=role)
+    if miss_text is not None:
+        raise ArchivedNodeReadOnlyError(miss_text, extra=provenance)
+    hint = ap_miss_hint(candidate)
     if not required:
         # Optional secondary handle (e.g. move_node parent_id): a no-match is
         # a legitimate special target key ('inbox', ...) -> pass it through
         # unchanged rather than failing.
+        if hint:
+            log_event(
+                f"{label}: {candidate!r} not found (optional {role}); passed "
+                f"through. {hint}",
+                "MUTATOR",
+            )
         return candidate
     raise RuntimeError(
         f"{label}: node_id {candidate!r} did not resolve to a UUID (exact/prefix) and "
         "matched no symbol. No change was made. Check the UUID, or run "
         "workflowy_refresh_nodes_export_cache if you believe the cache is stale."
+        + (f"\n{hint}" if hint else "")
     )
 
 
@@ -14369,7 +14423,11 @@ async def _resolve_mutator_node_id(
 #   comment=Shared boundary front door for the NON-mutating, NON-symbol GENERIC-NODE tools (workflowy_read_node / workflowy_export_node / raw workflowy_etch parent_id / create_anchor parent_uuid). The NARROW sibling of _resolve_mutator_node_id: it routes the handle through resolve_uuid_or_anchor_point_handle (UUID exact -> UUID unique-prefix -> [ap:CORE] AP-ID; ambiguous STOPS, only fully-unresolved falls through), deliberately WITHOUT the source-code SYMBOL domain -- a function name resolving to some mapped node is a footgun when the slot names a plain Workflowy node to read/export/parent. Self-loads the /nodes-export cache (resolve-only; cache-only, no rate-limited refresh). An EXACT-UUID input is returned verbatim after a trivially-successful resolve (no behavior/latency change on the common path). Ambiguous/unresolved RAISES RuntimeError with actionable guidance (candidates on ambiguity) -- the raw REST client methods stay exact-UUID-only, so resolution belongs HERE at the boundary, not in transport. required=False mirrors the mutator variant: a no-match passes the ORIGINAL value through unchanged (for optional slots), only ambiguity still raises.,
 # ]
 async def _resolve_generic_node_handle_with_cache(
-    node_id: str, *, label: str, required: bool = True
+    node_id: str,
+    *,
+    label: str,
+    required: bool = True,
+    role: str = "handle",
 ) -> tuple[str, dict[str, dict[str, Any]]]:
     """Resolve a GENERIC Workflowy node handle AND return the cache map used.
 
@@ -14379,6 +14437,15 @@ async def _resolve_generic_node_handle_with_cache(
     returns ``(resolved_or_original, nodes_by_id)`` so a caller can weld the
     SAME cache snapshot into downstream classification instead of loading
     the cache a second time. The resolver echoes the map it actually used.
+
+    Archive Reads U2 (§4.7.2): ``role`` names the slot this handle fills
+    (``handle`` | ``parent`` | ``destination``); on a total live miss the
+    archive-aware miss runs FIRST — an archived handle raises
+    :class:`ArchivedNodeReadOnlyError` with the exact §5.2.1/§5.2.3 text
+    instead of the not-found text; otherwise the normal not-found message
+    gains the §5.4 light hint when the handle is AP-shaped.  The
+    ``required=False`` pass-through checks the store BEFORE passing an
+    unresolved value through (E19).
     """
     candidate = (node_id or "").strip()
     if not candidate:
@@ -14387,6 +14454,11 @@ async def _resolve_generic_node_handle_with_cache(
         raise RuntimeError(f"{label}: node_id must be a non-empty string.")
     client = get_client()
 
+    from .archive_context import (
+        ArchivedNodeReadOnlyError,
+        archive_miss,
+        ap_miss_hint,
+    )
     from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
 
     if _rate_limiter:
@@ -14423,13 +14495,26 @@ async def _resolve_generic_node_handle_with_cache(
             f"{label}: handle {candidate!r} is ambiguous ({len(candidates)} candidates); "
             f"pass an exact UUID. Candidates: {preview}. No action was taken."
         )
+    # Archive Reads U2: total live miss — an archived handle refuses with
+    # the full §5.2/§5.3 story before any not-found text is built.
+    miss_text, provenance = archive_miss(candidate, role=role)
+    if miss_text is not None:
+        raise ArchivedNodeReadOnlyError(miss_text, extra=provenance)
+    hint = ap_miss_hint(candidate)
     if not required:
+        if hint:
+            log_event(
+                f"{label}: {candidate!r} not found (optional {role}); passed "
+                f"through. {hint}",
+                "NODE_HANDLE",
+            )
         return candidate, nodes_by_id
     raise RuntimeError(
         f"{label}: handle {candidate!r} did not resolve to a Workflowy node (exact "
         "UUID, unique UUID-prefix, or [ap:CORE] anchor-point handle). No action was "
         "taken. Check the UUID/AP-ID, or run workflowy_refresh_nodes_export_cache if "
         "you believe the cache is stale."
+        + (f"\n{hint}" if hint else "")
     )
 
 
@@ -14440,7 +14525,7 @@ async def _resolve_generic_node_handle_with_cache(
 #   kind=ast,
 # ]
 async def _resolve_generic_node_handle(
-    node_id: str, *, label: str, required: bool = True
+    node_id: str, *, label: str, required: bool = True, role: str = "handle"
 ) -> str:
     """Resolve a GENERIC Workflowy node handle (UUID / prefix / AP-ID) to a UUID.
 
@@ -14450,10 +14535,11 @@ async def _resolve_generic_node_handle(
     string-returning front over
     :func:`_resolve_generic_node_handle_with_cache` (same policy, one cache
     load); callers that also need the classification snapshot use the
-    with-cache variant directly.
+    with-cache variant directly.  ``role`` (``handle`` | ``parent`` |
+    ``destination``) rides the archive-aware miss texts (§5.2).
     """
     resolved, _nodes_by_id = await _resolve_generic_node_handle_with_cache(
-        node_id, label=label, required=required
+        node_id, label=label, required=required, role=role
     )
     return resolved
 
@@ -14657,12 +14743,45 @@ async def _tag_rename_legacy_impl(
 #   id=server@live-note-read,
 #   slice_labels=nexus--mcp-api,node-ops,ra-snippet-range,
 #   kind=ast,
-#   comment=THE one rate-limited live GET and wire-to-semantic note decode behind node.read and anchor.point.read. Accepts an already-resolved UUID; returns the live node plus its decoded note without framing, windowing, cache publication or another read. Structured node.read sets decode_note=False to preserve its raw WorkFlowyNode contract.
+#   comment=THE one rate-limited live GET and wire-to-semantic note decode behind node.read and anchor.point.read. Accepts an already-resolved UUID; returns the live node plus its decoded note without framing, windowing, cache publication or another read. Structured node.read sets decode_note=False to preserve its raw WorkFlowyNode contract. Archive Reads U2 (§4.6): ONE branch before the GET — when the operation's pinned map holds an overlay record for the id, the node is built from the record (WorkFlowyNode.model_validate) and returned with the note VERBATIM: no live GET, no rate-limiter acquire, no wire decode (archive text is cache-semantic; E7), the name the 📦 overlay name. Every note read (node.read, anchor.point.read, dock.get_description, single-node search, estate note reads) inherits it.
 # ]
 async def _read_live_node_note(
     node_id: str, *, decode_note: bool = True
 ) -> tuple[WorkFlowyNode, str]:
-    """Fetch once and decode once for the note fronts (never a cache note)."""
+    """Fetch once and decode once for the note fronts (never a cache note).
+
+    Archive Reads U2 (§4.6): when the current operation's pinned map holds
+    an OVERLAY record for this id (the re-run's augmented snapshot, or an
+    include run), the node is built from the record and returned with its
+    note VERBATIM — no live GET, no rate-limiter acquire, no wire decode
+    (E7: archive text is cache-semantic already; the name is the overlay
+    name, 📦-marked).  ``decode_note`` is irrelevant on this branch: the
+    record's note is served as stored, in both spellings.
+    """
+    from .archive_context import is_archive_record
+    from .coherence.operation_cache import current_operation_cache
+
+    snapshot = current_operation_cache(required=False)
+    record = (
+        (snapshot.nodes_by_id or {}).get(node_id)
+        if snapshot is not None
+        else None
+    )
+    if record is not None and is_archive_record(record):
+        node = WorkFlowyNode.model_validate(
+            {
+                "id": str(record.get("id") or node_id),
+                "name": record.get("name"),
+                "note": record.get("note"),
+                "priority": record.get("priority"),
+                "data": record.get("data"),
+                "createdAt": record.get("createdAt"),
+                "modifiedAt": record.get("modifiedAt"),
+                "completedAt": record.get("completedAt"),
+                "parentId": record.get("parentId"),
+            }
+        )
+        return node, str(record.get("note") or "")
     if _rate_limiter:
         await _rate_limiter.acquire()
     try:
@@ -15130,7 +15249,10 @@ async def _node_move_impl(
         parent_id = "inbox"
     else:
         parent_id = await _resolve_mutator_node_id(
-            parent_id, label="workflowy_move_node (parent_id)", required=False
+            parent_id,
+            label="workflowy_move_node (parent_id)",
+            required=False,
+            role="parent",
         )
     # U01 §6.3 seam: {node, old-parent, new-parent} sorted (the helper sorts
     # and dedupes). Old-parent = the node's parent_id in the pinned cache
@@ -17584,10 +17706,17 @@ async def _apply_render_symbols_tier(
 
     async def _read_all() -> "dict[str, Any]":
         reads: "dict[str, Any]" = {}
+        from .archive_context import is_archive_record
+
         for member in members:
             mid = str(member.get("id"))
             node = cache_by_id.get(mid)
             if node is None:
+                continue
+            # Archive Reads U2 (§4.8): a member that resolved to an OVERLAY
+            # record renders from the record (its name and note) and is
+            # never passed to a disk or snippet tier.
+            if is_archive_record(node):
                 continue
             try:
                 reads[mid] = await client.get_code_snippet_for_resolved_node(
@@ -18830,6 +18959,7 @@ async def _lightning_rod_mutate_tags(*, spec) -> dict:
     failure_rows: dict[str, dict[str, Any]] = {}
     resolution_failures = 0
     n_resolved = n_unresolved = n_ambiguous = 0
+    n_archived_skipped = 0
     for op in operations:
         try:
             outcome = await client.resolve_node_handle(
@@ -18864,6 +18994,25 @@ async def _lightning_rod_mutate_tags(*, spec) -> dict:
                 error_kind="ambiguous_handle",
             )
         else:
+            # Archive Reads U2 (§5.2.4, E20): an ARCHIVED handle is a SKIPPED
+            # row with the full §5.2.1 story — it does NOT abort the batch
+            # (only a handle neither live nor archived does). The commit
+            # phase below proceeds for the remaining, live handles.
+            from .archive_context import archive_miss
+
+            _miss_text, _provenance = archive_miss(op.handle)
+            if _miss_text is not None:
+                n_archived_skipped += 1
+                failure_rows[op.handle] = _row(
+                    op,
+                    status="skipped",
+                    detail={
+                        "reason": "archived_node",
+                        "detail": _miss_text,
+                        "archive": dict(_provenance or {}),
+                    },
+                )
+                continue
             resolution_failures += 1
             n_unresolved += 1
             failure_rows[op.handle] = _row(
@@ -18947,6 +19096,13 @@ async def _lightning_rod_mutate_tags(*, spec) -> dict:
     for op in operations:
         uid = resolved.get(op.handle)
         if not uid:
+            # Archive Reads U2 (§5.2.4): an ARCHIVED handle was already
+            # recorded as a SKIPPED row in preflight — carry that exact row
+            # into the ledger (the batch continues around it).
+            _preflight_row = failure_rows.get(op.handle)
+            if _preflight_row is not None:
+                rows.append(_preflight_row)
+                continue
             # Defensive: every handle resolved above; the ledger invariant
             # demands a row for EVERY operation regardless.
             rows.append(_row(op, status="error",
@@ -21409,6 +21565,14 @@ async def _glimpse_push_slice_to_modal(
         if _rh.get("resolved_uuid"):
             resolved_root = str(_rh["resolved_uuid"])
         else:
+            # Archive Reads U2 (§5.3.2): a push is a SINK — an archived root
+            # refuses with the sink text (code archived_node_read_only)
+            # before the shared miss envelope.
+            from .archive_context import ArchivedNodeReadOnlyError, archive_miss
+
+            _miss_text, _prov = archive_miss(_root_in)
+            if _miss_text is not None:
+                raise ArchivedNodeReadOnlyError(_miss_text, extra=_prov)
             # Ambiguous / missing -> the shared envelope (bare; no group fields).
             return _cache_root_resolution_error(_rh, display=str(root_uuid))
 
@@ -24255,6 +24419,19 @@ def _resolve_simple_form_from_snapshot(form, nodes, groups, vocabulary, *, insid
             group_hits = (id_error or {}).get("colliding_ids", [])
     decision = resolve_bare_string_decision(text, node_hits=node_hits, group_hits=group_hits)
     if decision.error_code:
+        if decision.error_code == "simple_form_unresolved":
+            # Archive Reads U2 (§5.4): an AP-shaped bare-handle miss ends
+            # with the light hint.  The ONE sanctioned impurity in this pure
+            # interpreter: a read-only store facts fetch (folder states),
+            # never a snapshot acquisition; never raises.
+            from .archive_context import ap_miss_hint
+
+            _hint = ap_miss_hint(text)
+            if _hint:
+                return fail(
+                    decision.error_code,
+                    f"{decision.error_message}\n{_hint}",
+                )
         return fail(decision.error_code, decision.error_message)
     if decision.role == "group":
         ready = normalize_simple_form({"group": decision.hit["id"]}, surface="estate_note")
@@ -26756,7 +26933,7 @@ async def create_anchor(
         # UUID from live config, so we only resolve the user-supplied value.
         if (parent_uuid or "").strip():
             resolved_parent = await _resolve_generic_node_handle(
-                resolved_parent, label="create_anchor (parent_uuid)"
+                resolved_parent, label="create_anchor (parent_uuid)", role="parent"
             )
         if not resolved_parent:
             return {
@@ -28106,7 +28283,9 @@ async def _node_etch_sync_impl(
     # would be a footgun. Ambiguous/unresolved raises; the raw
     # client.workflowy_etch stays exact-UUID-only. (add_to_anchor already does
     # this for its guarded-capture parent; this brings raw ETCH to parity.)
-    parent_id = await _resolve_generic_node_handle(parent_id, label="workflowy_etch")
+    parent_id = await _resolve_generic_node_handle(
+        parent_id, label="workflowy_etch", role="parent"
+    )
     # U01 §6.3 seam: {parent} — after resolution; the whole forest create
     # (ONE governed client.workflowy_etch operation) runs under the parent's
     # key. The ASYNC path acquires inside the job body instead, never in the
@@ -28237,7 +28416,7 @@ async def _node_etch_async_impl(
     # source-symbol fallback. Resolution happens before a job is created so an
     # invalid parent cannot enqueue doomed background work.
     parent_id = await _resolve_generic_node_handle(
-        parent_id, label="workflowy_etch_async"
+        parent_id, label="workflowy_etch_async", role="parent"
     )
 
     # Resolve nodes source for the background job
@@ -31576,6 +31755,9 @@ async def _anchor_dock_root_guard(
         # fetch and could return an entire Anchor Dock in-band (the original
         # 2MB-class failure mode, precisely during cache staleness). No
         # config read is spent: there is no node to classify.
+        from .archive_context import ap_miss_hint
+
+        _hint = ap_miss_hint(root_handle)
         raise _FullDumpRootCacheMiss(
             "root_not_in_cache",
             (
@@ -31589,6 +31771,7 @@ async def _anchor_dock_root_guard(
                 "this vault -- check the UUID / unique prefix / [ap:CORE] "
                 "handle. To bypass the guard entirely, pass "
                 "allow_anchor_dock=true."
+                + (f"\n{_hint}" if _hint else "")
             ),
             extra={
                 "root_handle": root_handle,
@@ -32176,7 +32359,9 @@ async def _anchor_dock_create_impl(
     resolved_parent = str(parent_handle or "").strip() or str(default_parent or "").strip()
     if parent_handle is not None and str(parent_handle).strip():
         resolved_parent = await _resolve_generic_node_handle(
-            str(parent_handle), label="anchor.dock.create (parent_handle)"
+            str(parent_handle),
+            label="anchor.dock.create (parent_handle)",
+            role="parent",
         )
     if not resolved_parent:
         raise RuntimeError(
@@ -33398,7 +33583,9 @@ async def _anchor_point_capture_impl(
         # above is unchanged and outside this lock's scope (§6.3).
         try:
             _capture_parent_key = await _resolve_generic_node_handle(
-                parent_handle, label="anchor.point.capture (parent_handle)"
+                parent_handle,
+                label="anchor.point.capture (parent_handle)",
+                role="parent",
             )
         except Exception:  # noqa: BLE001 — best-effort key discovery
             _capture_parent_key = str(parent_handle or "")
@@ -33992,6 +34179,8 @@ async def _anchor_point_touch_impl(
     warnings: list[str] = []
 
     # ---- Preflight A: resolve every handle (per-item SKIP on failure) -------
+    from .archive_context import ArchivedNodeReadOnlyError
+
     nodes_by_id = _anchor_cache_by_id()
     uuid_owner: dict[str, int] = {}
     for index, row in enumerate(rows):
@@ -33999,6 +34188,14 @@ async def _anchor_point_touch_impl(
             resolved = await _resolve_generic_node_handle(
                 row["handle"], label=f"anchor.point.touch (handles[{index}])"
             )
+        except ArchivedNodeReadOnlyError as exc:
+            # Archive Reads U2 (§5.2.4): an archived item is a SKIPPED row
+            # with the §5.2.1 story; the batch continues in order.
+            row["status"] = "skipped"
+            row["reason"] = "archived_node"
+            row["detail"] = str(exc)
+            row["archive"] = dict(exc.extra or {})
+            continue
         except RuntimeError as exc:
             row["status"] = "skipped"
             row["reason"] = "unresolvable_handle"
@@ -34662,7 +34859,7 @@ def _promote_layout_mode(node: Mapping[str, Any]) -> str | None:
 #   role=⚡ _anchor_point_promote_impl(items, handles, destination, tags, mode, children, include_completed, target_tab),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=anchor.point.promote: the curation pass made atomic -- batch move-with-provenance (mode: move, default) and promote-as-COPY (mode: derivative). Two grammars (items=[{handle, destination, tags?, mode?, children?}] | handles=[...] + destination + tags? + mode? + children?) normalized by the pure normalize_promote_items before any I/O. Per item: resolve handle + destination through the generic resolver against ONE pinned cache map; origin = nearest ancestor Anchor Dock (global or local; else the immediate parent) via nearest_anchor_dock_ancestor; STRUCTURAL mapped-node refusal on source AND destination (_classify_node_map_state != 'unmapped' -- stricter than capture's guard, Markdown included) plus the first-line Cartographer-metadata content check (delegated to the ONE managed-metadata registry, managed_metadata.py). Batch grammar modelled on beacon.tags.ensure: per-item SKIP (unresolvable, not in cache, mapped) continues; batch REFUSE with zero writes (malformed, duplicate handles literal or same resolved UUID, destination inside the source's own subtree); STOP on any ambiguous post-send outcome (remaining rows not_run, nothing re-sent). MOVE = _node_move_impl(src, dest, 'bottom') + ONE _node_edit_core(note=trail+old, _tag_transform=add, _current_node=live) = 2 governed writes; the trail line '↩ moved from <origin> (<uuid8>) · <date>' is plain text, newest on top. MANAGED METADATA ([ap:BNNUZ4]): a note carrying a recognised managed block (program_interface YAML, estate payloads, manifests, snapshot/ledger names, … -- detect_trail_skip_metadata over the registry) STILL moves/copies but writes NO trail line: the move path skips the trail write (tags-only edit when tags are wanted, zero second writes otherwise; trail_written stays false) and the derivative path bakes no '↩ derived from' line; the row's info field names the kind and row["trail_line"] keeps the would-be line for provenance. DERIVATIVE = ONE subtree ETCH (_node_etch_sync_impl) built from the pinned cache with a fresh AP core reserved for the root and every AP-bearing descendant BEFORE the create (zero transient duplicate AP-IDs), decoded wire text, the '↩ derived from … · source [ap:X] <uuid8>' line baked into the root note and the tags into the root name; completed descendants skipped unless include_completed (then re-completed after the create via list_nodes + complete_node); children:false copies the root alone; the source is never written. Ledger in input order + summary; success only when every row landed; partial_success on mixed outcomes.,
+#   comment=anchor.point.promote: the curation pass made atomic -- batch move-with-provenance (mode: move, default) and promote-as-COPY (mode: derivative). Two grammars (items=[{handle, destination, tags?, mode?, children?}] | handles=[...] + destination + tags? + mode? + children?) normalized by the pure normalize_promote_items before any I/O. Per item: resolve handle + destination through the generic resolver against ONE pinned cache map; origin = nearest ancestor Anchor Dock (global or local; else the immediate parent) via nearest_anchor_dock_ancestor; STRUCTURAL mapped-node refusal on source AND destination (_classify_node_map_state != 'unmapped' -- stricter than capture's guard, Markdown included) plus the first-line Cartographer-metadata content check (delegated to the ONE managed-metadata registry, managed_metadata.py). Batch grammar modelled on beacon.tags.ensure: per-item SKIP (unresolvable, not in cache, mapped) continues; batch REFUSE with zero writes (malformed, duplicate handles literal or same resolved UUID, destination inside the source's own subtree); STOP on any ambiguous post-send outcome (remaining rows not_run, nothing re-sent). MOVE = _node_move_impl(src, dest, 'bottom') + ONE _node_edit_core(note=trail+old, _tag_transform=add, _current_node=live) = 2 governed writes; the trail line '↩ moved from <origin> (<uuid8>) · <date>' is plain text, newest on top. MANAGED METADATA ([ap:BNNUZ4]): a note carrying a recognised managed block (program_interface YAML, estate payloads, manifests, snapshot/ledger names, … -- detect_trail_skip_metadata over the registry) STILL moves/copies but writes NO trail line: the move path skips the trail write (tags-only edit when tags are wanted, zero second writes otherwise; trail_written stays false) and the derivative path bakes no '↩ derived from' line; the row's info field names the kind and row["trail_line"] keeps the would-be line for provenance. DERIVATIVE = ONE subtree ETCH (_node_etch_sync_impl) built from the pinned cache with a fresh AP core reserved for the root and every AP-bearing descendant BEFORE the create (zero transient duplicate AP-IDs), decoded wire text, the '↩ derived from … · source [ap:X] <uuid8>' line baked into the root note and the tags into the root name; completed descendants skipped unless include_completed (then re-completed after the create via list_nodes + complete_node); children:false copies the root alone; the source is never written. ARCHIVED SOURCE (U2, Axiom 6/G8): a derivative's source may be an archived node -- the one sanctioned copy that reads archived content: move skips it with the §5.2.1 + how-to-copy story (reason archived_node, archive provenance on the row), derivative copies the archive file's VERBATIM records via ArchiveStore.verbatim_subtree_records (original names/parents/priorities, no 📦, no marker; text served verbatim, never re-decoded, E7), mints fresh AP-IDs, names the ARCHIVE as the trail-line origin ('↩ derived from archive "name" (basename, exported date) · date · source <uuid8>'), never installs an overlay, never touches the file; an archived DESTINATION refuses with §5.2.3 as a skipped row. Ledger in input order + summary; success only when every row landed; partial_success on mixed outcomes.,
 # ]
 async def _anchor_point_promote_impl(
     *,
@@ -34733,6 +34930,8 @@ async def _anchor_point_promote_impl(
     today = _promote_today()
 
     # ---- Preflight A: resolve handle + destination against ONE pinned map ---
+    from .archive_context import ArchivedNodeReadOnlyError, archive_miss_hit
+
     nodes_by_id = _anchor_cache_by_id()
     uuid_owner: dict[str, int] = {}
     for index, (row, item) in enumerate(zip(rows, normalized)):
@@ -34740,6 +34939,50 @@ async def _anchor_point_promote_impl(
             resolved = await _resolve_generic_node_handle(
                 item["handle"], label=f"anchor.point.promote (items[{index}].handle)"
             )
+        except ArchivedNodeReadOnlyError:
+            # Archive Reads U2 (Axiom 6, G8, E32): an ARCHIVED source.
+            #   move  -> a SKIPPED row with the §5.2.1 + how-to-copy story;
+            #   derivative -> the ONE sanctioned copy: the source rides the
+            #   archive file's verbatim records (no overlay is ever
+            #   installed; the file is untouched).
+            _text, _prov, _arch_uuid = archive_miss_hit(
+                item["handle"],
+                copy_hint="promote_move" if item["mode"] == "move" else None,
+            )
+            if item["mode"] == "move":
+                row["status"] = "skipped"
+                row["reason"] = "archived_node"
+                row["detail"] = _text or str("archived node")
+                row["archive"] = dict(_prov or {})
+                continue
+            item["archived_source"] = {
+                "file": (_prov or {}).get("archive_file") or "",
+                "uuid": str(_arch_uuid or ""),
+                "provenance": dict(_prov or {}),
+            }
+            row["uuid"] = str(_arch_uuid or "")
+            uuid_owner[row["uuid"]] = index
+            # The destination resolves exactly as for a live source (the
+            # archived-destination refusal below applies here too).
+            try:
+                dest_uuid = await _resolve_generic_node_handle(
+                    item["destination"],
+                    label=f"anchor.point.promote (items[{index}].destination)",
+                    role="destination",
+                )
+            except ArchivedNodeReadOnlyError as exc:
+                row["status"] = "skipped"
+                row["reason"] = "archived_node"
+                row["detail"] = str(exc)
+                row["archive"] = dict(exc.extra or {})
+                continue
+            except RuntimeError as exc:
+                row["status"] = "skipped"
+                row["reason"] = "unresolvable_destination"
+                row["detail"] = str(exc)
+                continue
+            item["dest_uuid"] = str(dest_uuid)
+            continue
         except RuntimeError as exc:
             row["status"] = "skipped"
             row["reason"] = "unresolvable_handle"
@@ -34758,8 +35001,18 @@ async def _anchor_point_promote_impl(
         uuid_owner[row["uuid"]] = index
         try:
             dest_uuid = await _resolve_generic_node_handle(
-                item["destination"], label=f"anchor.point.promote (items[{index}].destination)"
+                item["destination"],
+                label=f"anchor.point.promote (items[{index}].destination)",
+                role="destination",
             )
+        except ArchivedNodeReadOnlyError as exc:
+            # Archive Reads U2 (§5.2.3): an archived DESTINATION refuses
+            # with the parent/destination story, as a skipped row.
+            row["status"] = "skipped"
+            row["reason"] = "archived_node"
+            row["detail"] = str(exc)
+            row["archive"] = dict(exc.extra or {})
+            continue
         except RuntimeError as exc:
             row["status"] = "skipped"
             row["reason"] = "unresolvable_destination"
@@ -34773,6 +35026,25 @@ async def _anchor_point_promote_impl(
             continue
         src = row["uuid"]
         dest = item["dest_uuid"]
+        if item.get("archived_source") is not None:
+            # Archive Reads U2 (Axiom 6): the archived source has no live
+            # map state by definition — only the LIVE destination is
+            # checked here.  The map-state and metadata-content refusals
+            # are about preserving live mapped material; the archive's
+            # verbatim records carry none.
+            dest_cached = nodes_by_id.get(dest)
+            if dest_cached is None:
+                row["status"] = "skipped"
+                row["reason"] = "not_in_cache"
+                row["detail"] = (
+                    "the destination node is absent from the local /nodes-export snapshot, so its "
+                    "map state cannot be classified; system.cache.refresh once and retry."
+                )
+                continue
+            item["dest_uuid"] = str(dest)
+            row["to"] = {"uuid": dest, "title": _promote_title(nodes_by_id, dest)}
+            row["status"] = "eligible"
+            continue
         cached = nodes_by_id.get(src)
         dest_cached = nodes_by_id.get(dest)
         if cached is None or dest_cached is None:
@@ -34828,8 +35100,13 @@ async def _anchor_point_promote_impl(
     # ---- Origin: ONE Dock-vocabulary read per batch (only if anything runs) --
     if any(row["status"] == "eligible" for row in rows):
         base_tags, postfix_kwargs = await _read_anchor_dock_vocabulary(target_tab)
-        for row in rows:
+        for row, item in zip(rows, normalized):
             if row["status"] != "eligible":
+                continue
+            if item.get("archived_source") is not None:
+                # Archive Reads U2 (§U2.4): an archived derivative's origin
+                # is the ARCHIVE itself; its trail line is composed in
+                # _run_derivative from the file's provenance.
                 continue
             origin = nearest_anchor_dock_ancestor(nodes_by_id, row["uuid"], base_tags, **postfix_kwargs)
             row["from"] = origin
@@ -35058,20 +35335,83 @@ async def _anchor_point_promote_impl(
     async def _run_derivative(row: dict[str, Any], item: dict[str, Any]) -> None:
         nonlocal stopped, stop_reason, mapped_refusal
         src, dest = row["uuid"], item["dest_uuid"]
-        try:
-            plan = _promote_enumerate_subtree(
-                nodes_by_id, src, children=item["children"], include_completed=include_completed
+        archived = item.get("archived_source")
+        source_map: Any = nodes_by_id
+        if archived is not None:
+            # Archive Reads U2 (Axiom 6, G8): the ONE sanctioned copy that
+            # READS archived content.  The plan is the archive file's
+            # verbatim records (original names, parents, priorities — no
+            # 📦, no marker); the operation is never augmented (a write
+            # carries no overlay) and the archive file is untouched.
+            from .archive_store import get_archive_store
+
+            verbatim = get_archive_store().verbatim_subtree_records(
+                archived["file"], archived["uuid"]
             )
-        except ValueError as exc:
-            row["status"], row["reason"], row["detail"] = "failed", "subtree_enumeration_failed", str(exc)
-            return
+            if not verbatim:
+                row["status"], row["reason"], row["detail"] = (
+                    "failed",
+                    "archived_source_unavailable",
+                    (
+                        "the archive file's records for this handle are no longer "
+                        "visible (the file changed, is shadowed, or its root is "
+                        "live again); system(verb='archives.list') shows the states."
+                    ),
+                )
+                return
+            source_map = {str(rec.get("id")): rec for rec in verbatim}
+            from .f8_slice_policy import _node_is_completed
+
+            # The trail line names the ARCHIVE as the origin (§U2.4).
+            import os as _os
+
+            _prov = archived["provenance"]
+            row["trail_line"] = (
+                f"{_PROMOTE_DERIVATIVE_TRAIL_PREFIX} "
+                f"archive \"{_prov.get('archive_name') or archived['file']}\" "
+                f"({_os.path.basename(str(_prov.get('archive_file') or ''))}, "
+                f"exported {_prov.get('exported_at')}) · {today} · "
+                f"source {_short_handle_prefix(src)}"
+            )
+            plan: "list[dict[str, Any]]" = [
+                {"uuid": str(rec.get("id")), "parent": None, "depth": 0,
+                 "completed": _node_is_completed(rec)}
+                for rec in [verbatim[0]]
+            ]
+            if item["children"]:
+                by_parent: "dict[Any, list[dict[str, Any]]]" = {}
+                for rec in verbatim[1:]:
+                    parent = rec.get("parent_id") or rec.get("parentId")
+                    by_parent.setdefault(parent, []).append(rec)
+                stack = [(rec, verbatim[0].get("id"), 1) for rec in reversed(by_parent.get(verbatim[0].get("id"), []))]
+                while stack:
+                    rec, parent_id, depth = stack.pop()
+                    completed = _node_is_completed(rec)
+                    if completed and not include_completed:
+                        continue
+                    plan.append({
+                        "uuid": str(rec.get("id")), "parent": str(parent_id),
+                        "depth": depth, "completed": completed,
+                    })
+                    stack.extend(
+                        (kid, rec.get("id"), depth + 1)
+                        for kid in reversed(by_parent.get(rec.get("id"), []))
+                    )
+        else:
+            try:
+                plan = _promote_enumerate_subtree(
+                    nodes_by_id, src, children=item["children"], include_completed=include_completed
+                )
+            except ValueError as exc:
+                row["status"], row["reason"], row["detail"] = "failed", "subtree_enumeration_failed", str(exc)
+                return
         # Reserve a fresh core for the root and for EVERY AP-bearing descendant
         # BEFORE the create, so the payload never carries an old core.
         reserved: dict[str, str] = {}
         committed = False
         try:
             for entry in plan:
-                node = nodes_by_id[entry["uuid"]]
+                node = source_map[entry["uuid"]]
                 raw_name = str(node.get("name") or node.get("nm") or "")
                 if entry["depth"] == 0 or _anchor_leading_ap_core(raw_name):
                     reserved[entry["uuid"]] = await _anchor_reserve_ap_core("auto", nodes_by_id=nodes_by_id)
@@ -35089,15 +35429,24 @@ async def _anchor_point_promote_impl(
             forest_index: dict[str, dict[str, Any]] = {}
             want = list(item["tags"])
             for entry in plan:
-                node = nodes_by_id[entry["uuid"]]
-                semantic = _semantic_name_for_tag_merge(str(node.get("name") or node.get("nm") or ""))
+                node = source_map[entry["uuid"]]
+                raw_name_text = str(node.get("name") or node.get("nm") or "")
+                raw_note_text = str(node.get("note") or node.get("no") or "")
+                if archived is not None:
+                    # Archive Reads U2 (§4.6, E7): archive text is
+                    # CACHE-SEMANTIC — served verbatim, never re-decoded
+                    # through the wire-to-semantic layer.
+                    semantic = raw_name_text
+                    note = raw_note_text
+                else:
+                    semantic = _semantic_name_for_tag_merge(raw_name_text)
+                    note = _note_wire_to_semantic(raw_note_text)
                 parts = _split_leading_ap_handle(semantic)
                 new_core = reserved.get(entry["uuid"])
                 if new_core:
                     name = f"{parts['decoration']}[ap:{new_core}] {parts['title']}".strip()
                 else:
                     name = semantic
-                note = _note_wire_to_semantic(str(node.get("note") or node.get("no") or ""))
                 if entry["depth"] == 0:
                     # Managed metadata ([ap:BNNUZ4]): the COPY still lands, but
                     # the '↩ derived from …' line is NOT baked into its note
@@ -35135,13 +35484,26 @@ async def _anchor_point_promote_impl(
                 "completed_skipped": None if include_completed else 0,
             }
             if not include_completed:
-                from .dock_peek_metrics import build_dock_peek_index
+                if archived is not None:
+                    # Archive Reads U2: the verbatim plan already excluded
+                    # completed descendants; count them from the records.
+                    row["copy"]["completed_skipped"] = (
+                        sum(
+                            1
+                            for rec in verbatim[1:]
+                            if _node_is_completed(rec)
+                        )
+                        if item["children"]
+                        else 0
+                    )
+                else:
+                    from .dock_peek_metrics import build_dock_peek_index
 
-                ordered, _m = build_dock_peek_index(nodes_by_id, src)
-                copied = {entry["uuid"] for entry in plan}
-                row["copy"]["completed_skipped"] = sum(
-                    1 for parent in copied for child in ordered.get(parent, ()) if child not in copied
-                ) if item["children"] else 0
+                    ordered, _m = build_dock_peek_index(nodes_by_id, src)
+                    copied = {entry["uuid"] for entry in plan}
+                    row["copy"]["completed_skipped"] = sum(
+                        1 for parent in copied for child in ordered.get(parent, ()) if child not in copied
+                    ) if item["children"] else 0
             try:
                 row["writes"] = int(row.get("writes") or 0) + len(plan)
                 result = await _node_etch_sync_impl(dest, nodes=[root_payload])
@@ -36128,7 +36490,8 @@ def build_anchor_registry() -> OperationRegistry:
                 "mode='move' (default) moves the node to the destination bottom and prepends the inert "
                 "'↩ moved from <origin> (<uuid8>) · <date>' trail line; mode='derivative' leaves the "
                 "source untouched and lands a COPY (subtree by default) with fresh AP-IDs and a "
-                "'↩ derived from …' line. A note carrying MANAGED METADATA (the ONE inventory in "
+                "'↩ derived from …' line; a derivative's source may be an archived node: copied from "
+                "the archive file's verbatim records. A note carrying MANAGED METADATA (the ONE inventory in "
                 "managed_metadata.py -- program_interface YAML, StageConfiguration/ConductorState "
                 "fences, dispatch blocks, estate payloads, seat manifests, snapshot/ledger names) "
                 "still moves/copies but writes NO trail line; the row's info field names the kind. "
@@ -36481,8 +36844,20 @@ def _build_lens_stage0_snapshot_from_config(
                 f"Workflowy root handle {handle!r} is ambiguous: "
                 f"{[row.get('uuid') for row in result['candidates']]!r}."
             )
+        # Archive Reads U2 (§4.7.2): this closure serves READ origins
+        # (slice_group render/sift/merge.render) AND the purge/merge path —
+        # the archive-aware miss returns §5.3.3 only for a purge-preview
+        # context; a read context falls through to the hint below (a read
+        # never refuses an archived node).
+        from .archive_context import ArchivedNodeReadOnlyError, archive_miss, ap_miss_hint
+
+        _miss_text, _prov = archive_miss(str(handle))
+        if _miss_text is not None:
+            raise ArchivedNodeReadOnlyError(_miss_text, extra=_prov)
+        _hint = ap_miss_hint(str(handle))
         raise ValueError(
             f"Workflowy root handle {handle!r} is absent from the nodes-export cache."
+            + (f"\n{_hint}" if _hint else "")
         )
 
     anchor_tags = list(raw_reply.get("note_session_tags") or [])
@@ -38387,12 +38762,20 @@ async def _beacon_tags_mutate_impl(
 #   kind=ast,
 # ]
 def _resolve_beacon_graph_handle(node_handle: str) -> tuple[str | None, dict[str, Any]]:
-    """Resolve UUID/prefix/AP-ID against one cache snapshot for Beacon fronts."""
+    """Resolve UUID/prefix/AP-ID against one cache snapshot for Beacon fronts.
+
+    Archive Reads U2 (Axiom 12): the composite runs at ``universe="live"``
+    -- the beacon family serves nothing from archives, so an archived root
+    handle misses here exactly as any unknown handle does (the scope-roots
+    caller appends the beacon hint for AP-shaped entries).
+    """
 
     from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
 
     cache_by_id = _current_cache_by_id()
-    outcome = resolve_uuid_or_anchor_point_handle(str(node_handle or "").strip(), cache_by_id)
+    outcome = resolve_uuid_or_anchor_point_handle(
+        str(node_handle or "").strip(), cache_by_id, universe="live"
+    )
     resolved = str(outcome.get("resolved_uuid") or "").strip()
     return (resolved or None), outcome
 
@@ -38448,11 +38831,20 @@ def _resolve_beacon_scope_roots(root_handles: Any) -> "list[str] | None":
                     "truncated": outcome.get("truncated", 0),
                 },
             )
+        # Archive Reads U2 (§5.4): the beacon family never consults the
+        # store (Axiom 12) — an AP-shaped entry carries the beacon line,
+        # never states A–C.
+        from .archive_context import ap_miss_hint
+
+        _beacon_hint = ap_miss_hint(display, beacon=True)
         raise _BeaconOperationError(
             "invalid_parameter_value",
-            f"root_handles entry {display!r} is not present in the /nodes-export "
-            "cache (and no prefix match was found). It may be mistyped, or the "
-            "cache may be stale -- refresh the cache and retry.",
+            (
+                f"root_handles entry {display!r} is not present in the /nodes-export "
+                "cache (and no prefix match was found). It may be mistyped, or the "
+                "cache may be stale -- refresh the cache and retry."
+                + (f"\n{_beacon_hint}" if _beacon_hint else "")
+            ),
         )
     return list(dict.fromkeys(resolved))
 
@@ -40142,6 +40534,9 @@ def build_lightning_rod_registry() -> OperationRegistry:
                         truncated=_h.get("truncated", 0),
                     )
                 else:
+                    from .archive_context import ap_miss_hint
+
+                    _hint = ap_miss_hint(str(_handle))
                     return _refuse(
                         f"render_nodes item {_handle!r} did not resolve to "
                         "a node in the /nodes-export cache. Without "
@@ -40150,6 +40545,7 @@ def build_lightning_rod_registry() -> OperationRegistry:
                         "explicit root_handles (or beacon.resolve first). "
                         "The cache may also be stale -- call "
                         "workflowy_refresh_nodes_export_cache and retry."
+                        + (f"\n{_hint}" if _hint else "")
                     )
             params["root_handles"] = resolved_roots
         return await _call("render_symbols", params, operation_verb="render_nodes")
@@ -40531,6 +40927,65 @@ def _apply_handle_correction_echo(result: Any) -> Any:
     return result
 
 
+def _apply_archive_banner(result: Any) -> Any:
+    """Archive Reads U2 (§5.1): drain this operation's archive-answered
+    handles into the result, as the finalizer's LAST step so the banner is
+    the FIRST line of the output — above the coherence read advisory and
+    above every ``resolved:`` correction line.
+
+    A string result gains the banner line(s), each followed by ``\\n``,
+    prefixed above everything else (one line per archive file that answered
+    at least one handle, in first-answered order).  A dict result gains
+    ``archive_warning`` (the lines joined by ``\\n``) and ``archived`` (the
+    answered handles, in first-answered order, each with ``handle, uuid,
+    archive_file, archive_name, exported_at, archive_root``).  No archive
+    answered, no context, or any other result shape: byte-identical return.
+    """
+
+    from .archive_context import current_archive_context
+    from .archive_texts import banner_line
+
+    context = current_archive_context()
+    if context is None or context.state is None:
+        return result
+    served = context.state.served
+    if not served:
+        return result
+    lines: "list[str]" = []
+    seen_files: "set[str]" = set()
+    for entry in served:
+        if entry.archive_file in seen_files:
+            continue
+        seen_files.add(entry.archive_file)
+        lines.append(banner_line(entry.archive_file, entry.exported_at))
+    if isinstance(result, str):
+        return "".join(line + "\n" for line in lines) + result
+    if isinstance(result, dict):
+        return {
+            **result,
+            "archive_warning": "\n".join(lines),
+            "archived": [
+                {
+                    "handle": entry.handle,
+                    "uuid": entry.uuid,
+                    "archive_file": entry.archive_file,
+                    "archive_name": entry.archive_name,
+                    "exported_at": entry.exported_at,
+                    "archive_root": entry.archive_root,
+                }
+                for entry in served
+            ],
+        }
+    return result
+
+
+# @beacon[
+#   id=mcp-api@mcp-operation-result-finalizer,
+#   role=_mcp_operation_result_finalizer(spec, result),
+#   slice_labels=nexus--mcp-api,ra-coherence,
+#   kind=ast,
+#   comment=S04 §7.5 MCP result finalizer + Archive Reads U2 banner order: the coherence layers run first (handle-correction echo, then the ONE hard-barrier read advisory on cache-backed read-safe non-render results), and the ARCHIVE BANNER drains LAST (§5.1) — applied as the finalizer's final step so the ⚠️⚠️⚠️ ARCHIVED NODE line is the FIRST line of the result, above the advisory and above every resolved: correction line, on EVERY family (the two render families included: their internal seams advise, the banner still drains here). Strings gain the banner line(s) (one per archive file that answered, first-answered order) prefixed above the body; dicts gain archive_warning + archived; operations where no archive answered are byte-identical.,
+# ]
 def _mcp_operation_result_finalizer(spec: Any, result: Any) -> Any:
     """S04 §7.5: the MCP read-advisory finalizer (post-handler, in-boundary).
 
@@ -40557,23 +41012,28 @@ def _mcp_operation_result_finalizer(spec: Any, result: Any) -> Any:
     shaved-prefix correction is visible on read, render and mutation results
     alike — one ``resolved: …`` line on strings, ``resolved_corrections`` on
     dicts — and never on an exact match.
+
+    Archive Reads U2 (§5.1): the archive banner drains LAST, so the
+    ``⚠️⚠️⚠️ ARCHIVED NODE`` line is the FIRST line of any result an archive
+    answered — above the advisory and above every correction line — on every
+    family; operations where no archive answered are byte-identical.
     """
 
     result = _apply_handle_correction_echo(result)
 
     if spec.family in ("glimpse", "lightning_rod"):
-        return result
+        return _apply_archive_banner(result)
     if not spec.cache_backed:
-        return result
+        return _apply_archive_banner(result)
     if set(spec.side_effects) - {"pure_read", "render", "modal_push", "artifact_write"}:
         if "workflowy_mutation" in spec.side_effects and isinstance(result, dict):
             serialization = _mutation_serialization_field()
             if serialization is not None and "serialization" not in result:
                 result = {**result, "serialization": serialization}
-        return result
+        return _apply_archive_banner(result)
     from .coherence.read_advisory import apply_coherence_read_advisory
 
-    return apply_coherence_read_advisory(result)
+    return _apply_archive_banner(apply_coherence_read_advisory(result))
 
 
 async def _mcp_mutation_admission(spec: Any) -> Any:
@@ -40646,18 +41106,32 @@ def _mcp_exception_mapper(spec: Any, exc: BaseException) -> Any:
             },
             operation_spec=spec,
         )
+    # Archive Reads U2 (§4.7.3): the archive read-only refusal rides the
+    # SAME universal envelope — code archived_node_read_only, the exact
+    # §5.2–§5.3 text, the record's provenance in error.extra.
+    from .archive_context import ArchivedNodeReadOnlyError
+
+    if isinstance(exc, ArchivedNodeReadOnlyError):
+        return make_error(
+            family=spec.family,
+            operation=spec.canonical_name,
+            code=ArchivedNodeReadOnlyError.code,
+            message=str(exc),
+            extra=dict(exc.extra or {}),
+            operation_spec=spec,
+        )
     return None
 
 
 # ---------------------------------------------------------------------------
-# Archive Reads (U1) — the per-operation archive decision and the invoker
+# Archive Reads (U1/U2) — the per-operation archive decision and the invoker
 # ---------------------------------------------------------------------------
 
-# U1 ships the automatic fallback DISABLED (§4.3.2): the decision never
-# returns "fallback" until Unit 2 flips this constant.  `include` arises
-# only when the params carry `include_archives: true`, which no schema
-# allows yet — tests call the invoker directly.
-_ARCHIVE_FALLBACK_ENABLED = False
+# U2 (§U2.2 deliverable 1): the automatic fallback is ON — a read operation
+# runs mode ``fallback`` and the §4.5 re-run serves archive-answered handles.
+# ``include`` arises only when the params carry ``include_archives: true``,
+# which no schema allows until Unit 3 (tests call the invoker directly).
+_ARCHIVE_FALLBACK_ENABLED = True
 
 # §1.4: the read-operation deny list (never archive-served).
 _ARCHIVE_READ_DENY_LIST = frozenset(
@@ -40711,7 +41185,7 @@ def _archive_mode_for(spec: Any, params: Any) -> "tuple[str, str | None]":
 #   role=⚡ _mcp_archive_operation_invoker(spec, normalized_params, invoke),
 #   slice_labels=nexus--archives,nexus--mcp-api,
 #   kind=ast,
-#   comment=THE injected operation_invoker every family front passes to dispatch_operation (§4.3): classifies the operation ONCE per call with _archive_mode_for (include on include_archives:true for reads; fallback for reads when _ARCHIVE_FALLBACK_ENABLED — OFF in U1; none with reason write/export/purge_preview/beacon/system/sink otherwise; a sink refuses before include), consumes the flag so handlers never see it, and runs the handler inside archive_operation_scope — include installs the augmented snapshot when the store has a visible record (byte-identical when none), fallback/none run on the live view carrying the decision for the gate and the miss texts. A fallback run whose gate requested it re-runs the handler EXACTLY once, augmented, reason 'automatic', corrections reset, first outcome (return or exception) discarded (§4.5).,
+#   comment=THE injected operation_invoker every family front passes to dispatch_operation (§4.3): classifies the operation ONCE per call with _archive_mode_for (include on include_archives:true for reads; fallback for reads — ON since U2 (_ARCHIVE_FALLBACK_ENABLED); none with reason write/export/purge_preview/beacon/system/sink otherwise; a sink refuses before include), consumes the flag so handlers never see it, and runs the handler inside archive_operation_scope — include installs the augmented snapshot when the store has a visible record (byte-identical when none), fallback/none run on the live view carrying the decision for the gate and the miss texts. A fallback run whose gate requested it re-runs the handler EXACTLY once, augmented, reason 'automatic', corrections reset, first outcome (return or exception) discarded (§4.5).,
 # ]
 async def _mcp_archive_operation_invoker(
     spec: Any, normalized_params: dict, invoke: Any
