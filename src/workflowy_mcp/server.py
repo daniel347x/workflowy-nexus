@@ -12874,16 +12874,10 @@ def _apply_note_search_replace(
 
 # @beacon[
 #   id=server@_render_note_unified_diff,
-#   role=ƒ _render_note_unified_diff(before, after, context_lines),
+#   role=_render_note_unified_diff(before, after, context_lines) | _render_note_unified_diff(before, after, context_lines=3),
 #   slice_labels=nexus-core-v1,node-ops,
 #   kind=ast,
-# ]
-# @beacon[
-#   id=server@_render_note_unified_diff,
-#   role=ƒ _render_note_unified_diff(before, after, context_lines=3),
-#   slice_labels=nexus-core-v1,node-ops,
-#   kind=ast,
-#   comment=THE one note-diff renderer behind every note-edit report (search/replace and whole-note — the public default since [ap:4JSBO5]). Stdlib difflib only; line-oriented. Size-guarded by the ONE shared head+tail clamp (snippet_view.clamp_span_to_head_tail — the same arithmetic the read guard uses) at DEFAULT_NOTE_MAX_LINES: past the threshold the middle is elided behind ONE row naming the omitted diff-line region, the hidden hunk count and the whole-diff totals (+added / -removed); an EMPTY before-note renders the one line 'note was empty; N lines written' instead of a wall of + lines. Pure; no I/O; no second clamp and no second diff renderer exist.
+#   comment=THE one note-diff renderer behind every note-edit report (search/replace and whole-note — the public default since [ap:4JSBO5]). Stdlib difflib only; line-oriented. Size-guarded by the ONE shared head+tail clamp (snippet_view.clamp_span_to_head_tail — the same arithmetic the read guard uses) at DEFAULT_NOTE_MAX_LINES: past the threshold the middle is elided behind ONE row naming the omitted diff-line region, the hidden hunk count and the whole-diff totals (+added / -removed); an EMPTY before-note renders the one line 'note was empty; N lines written' instead of a wall of + lines. Pure; no I/O; no second clamp and no second diff renderer exist.,
 # ]
 def _render_note_unified_diff(before: str, after: str, *, context_lines: int = 3) -> str:
     """Render a unified diff of two semantic (GUI-visible) note bodies.
