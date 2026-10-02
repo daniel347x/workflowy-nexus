@@ -163,6 +163,7 @@ from .f8_slice_policy import (
     slice_tag_variant_match,
 )
 from .lightning_rod_search import (
+    build_line_span_matcher,
     build_search_predicate,
     LightningRodQueryError,
 )
@@ -34331,12 +34332,163 @@ def _render_lens_empty_result(
     return apply_coherence_read_advisory(payload)
 
 
+def _sift_grep_documents(
+    tree: dict[str, Any] | None,
+    predicate: Callable[[dict[str, Any]], bool] | None,
+    match_scope: str,
+    line_matcher: Callable[[str], list[tuple[int, int]]],
+) -> list[tuple[str, str, str] | tuple[str, str, str, str]]:
+    """Documents for the sift grep tier: the lens's ADMITTED nodes only.
+
+    Preorders the already-sifted lens tree (Stage 1 ran unchanged) and keeps
+    exactly the nodes the ONE sift predicate admits -- never the connective
+    ancestors -- as ``(uuid, name, note)`` documents for the ONE formatter
+    (``note_lines.search_note_documents``). D6: a node the predicate
+    admitted whose note carries no single matching line still appears, as a
+    4-element marker document -- ``(title match)`` when the predicate hits
+    the NAME alone (the only case under ``match_scope='name'``, which
+    reports title rows and never searches note lines), else
+    ``(match spans lines)`` (a DOTALL regex or spanning glob matched across
+    lines). Pure; no I/O.
+    """
+    from .note_lines import split_note_lines
+
+    documents: list[tuple[str, str, str] | tuple[str, str, str, str]] = []
+    stack: list[dict[str, Any]] = [tree] if isinstance(tree, dict) else []
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict):
+            continue
+        children = [
+            child
+            for child in (node.get("children") or [])
+            if isinstance(child, dict)
+        ]
+        stack.extend(reversed(children))  # preorder: parents before children
+        node_id = str(node.get("id") or "")
+        if not node_id:
+            continue
+        name = str(node.get("name") or "")
+        note = str(node.get("note") or "")
+        if match_scope == "name":
+            # Title rows only: the query field never searched note lines, so
+            # the document carries NO note for the one formatter to search --
+            # the node reports its header row alone (D6 marker below).
+            documents.append((node_id, name, "", "(title match)"))
+            continue
+        hit_lines = any(
+            line_matcher(line) for line in split_note_lines(note)
+        )
+        if hit_lines:
+            documents.append((node_id, name, note))
+        elif predicate is not None and predicate({"name": name, "note": ""}):
+            documents.append((node_id, name, note, "(title match)"))
+        else:
+            documents.append((node_id, name, note, "(match spans lines)"))
+    return documents
+
+
+def _render_sift_grep_result(
+    *,
+    spec: RenderProjectionSpec,
+    projected: Mapping[str, Any],
+    source_meta: dict[str, Any],
+    output_file: str | None,
+    grep_params: Mapping[str, Any],
+) -> dict[str, Any]:
+    """The sift grep tier's return: the ONE formatter's report, format-aware.
+
+    Runs AFTER projection (Stage 1 selection is untouched) and bypasses the
+    Stage-2 Markdown composer: the documents are the lens's admitted nodes
+    and the matcher is the ONE per-line span matcher built from the same
+    query, so the report is ``node.search``'s shape by construction
+    ([ap:47B7WO]). Markdown mode fills ``preview_text`` -- the family
+    shaper's raw-text slot -- so the agent receives the report string;
+    ``as_markdown=false`` returns the structured variant (``text`` +
+    paging facts); ``output_file`` writes exactly the composed bytes.
+    """
+    from .coherence.read_advisory import (
+        apply_coherence_advisory_to_text,
+        apply_coherence_read_advisory,
+    )
+    from .note_lines import search_note_documents
+
+    adopted = projected["adopted_selection"]
+    query = str(adopted.get("query") or "")
+    query_mode = str(adopted.get("query_mode") or "smart")
+    match_scope = str(adopted.get("match_scope") or "name_and_note")
+    try:
+        line_matcher = build_line_span_matcher(query, query_mode)
+    except LightningRodQueryError as exc:
+        # The node-level predicate already accepted this exact query; the
+        # translation is defensive symmetry with the projection boundary.
+        raise LensSpecError(
+            "lightning_rod_query_error", str(exc), "$.query"
+        ) from exc
+    documents = _sift_grep_documents(
+        projected.get("final_tree"),
+        projected.get("sift_predicate"),
+        match_scope,
+        line_matcher,
+    )
+    page: dict[str, Any] = {}
+    report = search_note_documents(
+        documents,
+        line_matcher,
+        context_lines=int(grep_params["context_lines"]),
+        max_matches=int(grep_params["max_matches"]),
+        offset=int(grep_params["offset"]),
+        header_line=(
+            "Source: slice_group.sift grep (tier 'context') over the lens's "
+            f"admitted nodes; query_mode={query_mode}; match_scope={match_scope}."
+        ),
+        context_width=grep_params.get("context_width", 160),
+        match_width=grep_params.get("match_width", 1000),
+        collect=page,
+    )
+    report = apply_coherence_advisory_to_text(report)
+    payload: dict[str, Any] = {
+        "success": True,
+        "tier": "context",
+        "node_count": len(documents),
+        "empty_selection": projected.get("final_tree") is None,
+    }
+    if output_file is not None:
+        try:
+            _path_res, _bytes_written = write_tool_text_file(
+                output_file, report, param="output_file", context="render",
+            )
+        except ToolPathError as e:
+            return {"success": False, "error": f"Failed to write output_file: {e}"}
+        payload.update({
+            "output_file": output_file,
+            "bytes_written": _bytes_written,
+            "path_record": _path_res.as_dict(),
+        })
+        payload.update(source_meta)
+        return apply_coherence_read_advisory(payload)
+    if spec.as_markdown:
+        # Raw-text delivery slot: the family shaper returns this string.
+        payload["preview_text"] = report
+        payload.update(source_meta)
+        return apply_coherence_read_advisory(payload)
+    payload.update({
+        "text": report,
+        "has_more": bool(page.get("has_more")),
+        "next_offset": page.get("next_offset"),
+        "returned_matches": page.get("returned_matches", 0),
+        "returned_occurrences": page.get("returned_occurrences", 0),
+    })
+    payload.update(source_meta)
+    return apply_coherence_read_advisory(payload)
+
+
 # @beacon[
 #   id=mcp-api@project-render-lens-from-cache,
 #   role=⚡ _project_render_lens_from_cache(selection, snapshot),
 #   slice_labels=nexus--mcp-api,nexus--md-preview,slices,glimpse-render,
 #   kind=ast,
-#   comment=Transport-free shared LensSpec projection core. Both the MCP family path and the docked-modal handler inject one already-read Lens Stage-0 snapshot, then reuse this single normalize/evaluate/materialize/sift implementation so canonical adoption, leaf algebra, and cache identity cannot drift. Threads the surface match_scope as the default for lens atoms that omit their own (recipe render = the surface value, default name-only; sift = 'name' for tag atoms while the query keeps its own name_and_note scope).,
+#   comment=Transport-free shared LensSpec projection core. Both the MCP family path and the docked-modal handler inject one already-read Lens Stage-0 snapshot, then reuse this single normalize/evaluate/materialize/sift implementation so canonical adoption, leaf algebra, and cache identity cannot drift. Threads the surface match_scope as the default for lens atoms that omit their own (recipe render = the surface value, default name-only; sift = 'name' for tag atoms while the query keeps its own name_and_note scope). A sift query returns sift_predicate -- the ONE build_search_predicate instance that decided the sifted tree -- so the MCP grep tier (tier 'context') classifies its documents with the SAME predicate instead of a second matcher; connective ancestors are the tree nodes it rejects.,
 # ]
 async def _project_render_lens_from_cache(
     selection: Mapping[str, Any] | None,
@@ -34347,7 +34499,10 @@ async def _project_render_lens_from_cache(
 
     This helper performs no WebSocket, broker, config, or cache acquisition.
     Callers own transport and error-envelope shape; this core owns the one
-    interpretation/evaluation/materialization/sift pipeline.
+    interpretation/evaluation/materialization/sift pipeline. When the
+    selection carries a sift ``query``, the result also carries
+    ``sift_predicate`` -- the ONE ``build_search_predicate`` instance that
+    selected the sifted tree -- for the grep tier's document classification.
     """
 
     lens, query, query_mode, match_scope = _normalize_render_lens_selection(
@@ -34387,6 +34542,7 @@ async def _project_render_lens_from_cache(
     }
     final_tree: dict[str, Any] | None = None
     final_leaf_count = 0
+    sift_predicate: Callable[[dict[str, Any]], bool] | None = None
     if isinstance(materialized, LensResultTree):
         final_tree = materialized.tree
         final_leaf_count = materialized.leaf_count
@@ -34408,6 +34564,7 @@ async def _project_render_lens_from_cache(
             )
             final_tree = sifted[0] if sifted else None
             final_leaf_count = _lens_tree_leaf_count(final_tree)
+            sift_predicate = predicate
 
     lens_meta = {
         "atom_summary": _lens_atom_summary(evaluation.canonical_lens),
@@ -34420,6 +34577,7 @@ async def _project_render_lens_from_cache(
         "root_uuid": materialized.root_uuid,
         "final_tree": final_tree,
         "final_leaf_count": final_leaf_count,
+        "sift_predicate": sift_predicate,
         "cache_by_id": snapshot.cache_by_id,
         "atom_reports": evaluation.per_atom_reports,
         "warnings": list(evaluation.warnings),
@@ -34429,10 +34587,10 @@ async def _project_render_lens_from_cache(
 
 # @beacon[
 #   id=mcp-api@lightning-rod-render-lens,
-#   role=⚡ _lightning_rod_render_lens(spec, output_file, target_tab, operation_spec),
+#   role=⚡ _lightning_rod_render_lens(spec, output_file, target_tab, operation_spec, grep_params),
 #   slice_labels=nexus--mcp-api,nexus--md-preview,slices,glimpse-render,
 #   kind=ast,
-#   comment=Thin MCP-origin consumer of the shared render_lens projector. It performs the ordinary tab-agnostic config read, builds one Lens Stage-0 snapshot, delegates normalize/evaluate/materialize/sift to _project_render_lens_from_cache, then uses the shared Stage-2 render/file tail.,
+#   comment=Thin MCP-origin consumer of the shared render_lens projector. It performs the ordinary tab-agnostic config read, builds one Lens Stage-0 snapshot, delegates normalize/evaluate/materialize/sift to _project_render_lens_from_cache, then uses the shared Stage-2 render/file tail -- EXCEPT under the sift grep tier ([ap:47B7WO], grep_params set by slice_group.sift tier='context'): the branch after projection bypasses the Stage-2 composer and returns the ONE compact grep formatter's report over exactly the lens's admitted nodes, so selection is never re-decided and the report is node.search's shape by construction.,
 # ]
 async def _lightning_rod_render_lens(
     spec: RenderProjectionSpec,
@@ -34440,8 +34598,16 @@ async def _lightning_rod_render_lens(
     output_file: str | None,
     target_tab: str | None,
     operation_spec: OperationSpec | None = None,
+    grep_params: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Project, optionally sift, and render one recursive LensSpec recipe."""
+    """Project, optionally sift, and render one recursive LensSpec recipe.
+
+    ``grep_params`` (set only by slice_group.sift with ``tier: 'context'``)
+    switches the post-projection tail: instead of the Stage-2 Markdown
+    composer, the ONE compact grep formatter reports line hits over the
+    lens's admitted nodes (``context_lines`` / ``max_matches`` / ``offset``
+    / ``context_width`` / ``match_width``).
+    """
 
     try:
         if output_file is not None and not spec.as_markdown:
@@ -34494,6 +34660,17 @@ async def _lightning_rod_render_lens(
         if projected["warnings"]:
             source_meta["warnings"] = list(projected["warnings"])
 
+        if grep_params is not None:
+            # Sift grep tier ([ap:47B7WO]): presentation over the UNCHANGED
+            # Stage-1 selection -- the Stage-2 Markdown composer is bypassed,
+            # never the membership decision.
+            return _render_sift_grep_result(
+                spec=adopted_spec,
+                projected=projected,
+                source_meta=source_meta,
+                output_file=output_file,
+                grep_params=grep_params,
+            )
         if projected["final_tree"] is None:
             return _render_lens_empty_result(
                 spec=adopted_spec,
@@ -34528,7 +34705,7 @@ _SLICE_GROUP_HANDLE_GRAMMAR = (
 #   role=ƒ build_slice_group_registry(),
 #   slice_labels=nexus--mcp-api,nexus--config,slices,
 #   kind=ast,
-#   comment=Slice Group registry and existing render-recipe origin. Render/sift/merge.render lower simple forms through ONE pure grammar and snapshot interpretation before the unchanged render_lens pipeline; formal lens requests and merge.persist retain their grammar. Schemas/describe/errors remain registry-owned; recipe match_scope defaults name, sift query defaults name_and_note. Render/sift/merge.render return through _shape_glimpse_family_return: raw Markdown by default, the structured result without rows when as_markdown=false.,
+#   comment=Slice Group registry and existing render-recipe origin. Render/sift/merge.render lower simple forms through ONE pure grammar and snapshot interpretation before the unchanged render_lens pipeline; formal lens requests and merge.persist retain their grammar. Schemas/describe/errors remain registry-owned; recipe match_scope defaults name, sift query defaults name_and_note. Render/sift/merge.render return through _shape_glimpse_family_return: raw Markdown by default, the structured result without rows when as_markdown=false. Sift's tier 'context' (the default, [ap:47B7WO]) branches AFTER projection: the ONE grep formatter reports line hits over the lens's admitted nodes; tier 'headings' keeps the tree render; push_to_modal is headings-tier only.,
 # ]
 def build_slice_group_registry() -> OperationRegistry:
     """Build the S07 ``slice_group`` registry, including merge and purge."""
@@ -34618,6 +34795,7 @@ def build_slice_group_registry() -> OperationRegistry:
         if operation_spec is None:  # pragma: no cover - registry construction invariant
             raise RuntimeError("slice_group render operation is not registered")
         query: str | None = None
+        grep_params: dict[str, Any] | None = None
         if sift:
             query = str(params.get("query") or "")
             if not query.strip():
@@ -34631,6 +34809,98 @@ def build_slice_group_registry() -> OperationRegistry:
                     ),
                     operation_spec=operation_spec,
                 )
+            # [ap:47B7WO] + ruling D1/D2: `tier` picks the output shape.
+            # 'context' (the DEFAULT) is the node.search-style line report
+            # over the lens's admitted nodes; 'headings' is the lens tree
+            # this verb always returned before. A wrong or conflict-laden
+            # request is loud here, at the one registry boundary.
+            tier_value = params.get("tier")
+            tier = "context" if tier_value is None else str(tier_value)
+            if tier not in ("headings", "context"):
+                return make_error(
+                    family="slice_group",
+                    operation=operation_spec.canonical_name,
+                    code="invalid_enum_value",
+                    message=(
+                        f"Unknown tier {tier_value!r}; use 'context' (the "
+                        "default: node.search's line-numbered grep report "
+                        "over the lens's admitted nodes) or 'headings' (the "
+                        "lens's matching nodes as the usual tree)."
+                    ),
+                    operation_spec=operation_spec,
+                )
+            if tier == "context":
+                if params.get("push_to_modal"):
+                    return make_error(
+                        family="slice_group",
+                        operation=operation_spec.canonical_name,
+                        code="invalid_parameter_combination",
+                        message=(
+                            "tier='context' returns a line report and cannot "
+                            "push_to_modal; use tier='headings' or drop "
+                            "push_to_modal."
+                        ),
+                        operation_spec=operation_spec,
+                    )
+                inert = [
+                    f"{name}={value!r}"
+                    for name, default in (
+                        ("sort_by", None),
+                        ("sort_direction", "asc"),
+                        ("recent", None),
+                        ("recent_by", None),
+                        ("headings_only", True),
+                        ("ancestor_notes", False),
+                        ("full_uuids", False),
+                    )
+                    for value in [params.get(name)]
+                    if value is not None and value != default
+                ]
+                if inert:
+                    return make_error(
+                        family="slice_group",
+                        operation=operation_spec.canonical_name,
+                        code="invalid_parameter_combination",
+                        message=(
+                            "tier='context' returns the line report; these "
+                            "headings-tier knobs do not apply: "
+                            + ", ".join(inert)
+                            + ". Drop them or use tier='headings'."
+                        ),
+                        operation_spec=operation_spec,
+                    )
+                from .mcp_api_registry import OperationValidationError
+                from .note_lines import validate_crop_width, validate_line_integer
+
+                try:
+                    validate_line_integer(
+                        params.get("context_lines", 2), "context_lines", 0, 10
+                    )
+                    validate_line_integer(
+                        params.get("max_matches", 50), "max_matches", 1, 200
+                    )
+                    validate_line_integer(params.get("offset", 0), "offset", 0)
+                    validate_crop_width(
+                        params.get("context_width", 160), "context_width"
+                    )
+                    validate_crop_width(
+                        params.get("match_width", 1000), "match_width"
+                    )
+                except OperationValidationError as exc:
+                    return make_error(
+                        family="slice_group",
+                        operation=operation_spec.canonical_name,
+                        code=exc.code,
+                        message=exc.message,
+                        operation_spec=operation_spec,
+                    )
+                grep_params = {
+                    "context_lines": params.get("context_lines", 2),
+                    "max_matches": params.get("max_matches", 50),
+                    "offset": params.get("offset", 0),
+                    "context_width": params.get("context_width", 160),
+                    "match_width": params.get("match_width", 1000),
+                }
         since_obj, since_error = _since_from_edge_result(params.get("recent"))
         if since_error:
             return make_error(
@@ -34728,6 +34998,7 @@ def build_slice_group_registry() -> OperationRegistry:
             output_file=params.get("output_file"),
             target_tab=params.get("target_tab"),
             operation_spec=operation_spec,
+            grep_params=grep_params,
         )
         return _shape_glimpse_family_return(
             result,
@@ -35044,13 +35315,48 @@ def build_slice_group_registry() -> OperationRegistry:
     sift_properties.update({
         "query": {"type":"string"},
         "query_mode": {"type":"string", "enum":["smart","regex"]},
+        "tier": {
+            "type":"string", "enum":["headings","context"],
+            "description": (
+                "Output tier (default 'context'): 'context' returns "
+                "node.search's compact line-numbered grep report over exactly "
+                "the lens's ADMITTED nodes (suppress/deprecated/expand "
+                "honoured; connective ancestors never report; a node admitted "
+                "with no single matching note line still appears as its "
+                "header row marked '(title match)' or '(match spans lines)'); "
+                "'headings' renders the matching nodes as the usual lens "
+                "tree, where headings_only governs bodies."
+            ),
+        },
+        "context_lines": {
+            "type":"integer", "minimum":0, "maximum":10, "default":2,
+            "description": "Context tier only: context rows shown around each hit (0 = a bare hit list with no markers).",
+        },
+        "max_matches": {
+            "type":"integer", "minimum":1, "maximum":200, "default":50,
+            "description": "Context tier only: per-page matched-LINE cap across the lens's documents (the footer also reports occurrences; a multi-page report opens with the all-caps PAGINATION ACTIVE banner).",
+        },
+        "offset": {
+            "type":"integer", "minimum":0, "default":0,
+            "description": "Context tier only: matching lines to skip globally; page statelessly with next_offset.",
+        },
+        "context_width": {
+            "type":["integer","null"], "default":160,
+            "description": "Context tier only: crop context rows to their first N characters plus an ellipsis; null or 0 = no crop.",
+        },
+        "match_width": {
+            "type":["integer","null"], "default":1000,
+            "description": "Context tier only: crop hit rows to a match-centred window (null or 0 = the whole line; distant matches on one line repeat its number).",
+        },
         "match_scope": {
             "type":"string", "enum":["name","name_and_note"],
             "description": (
                 "QUERY-field scope for the free-text sift query (default "
                 "'name_and_note' -- Workflowy-search parity, F5). The lens's "
                 "TAG atoms default name-only (trailing tag region) "
-                "independently; an explicit per-atom match_scope wins."
+                "independently; an explicit per-atom match_scope wins. Under "
+                "tier 'context' this scope also governs the report: 'name' "
+                "reports title rows only."
             ),
         },
     })
@@ -35063,16 +35369,25 @@ def build_slice_group_registry() -> OperationRegistry:
                 "a node outside the lens. lens grammar as slice_group.render "
                 "(group name/{group}, {tags,root}, {dock[,descend]}, {subtree}, "
                 "the long {ref,kind} alias; {node}/{symbols} are refused here); "
-                "query is smart (boolean/glob) or regex. Defaults to "
-                "headings_only=true."
+                "query is smart (boolean/glob) or regex. tier 'context' (the "
+                "default) returns node.search's compact line-numbered grep "
+                "report over exactly the lens's admitted nodes (offset/"
+                "max_matches paging; a multi-page report opens with the "
+                "all-caps PAGINATION ACTIVE banner); tier 'headings' renders "
+                "the matching nodes as the usual tree (headings_only defaults "
+                "true; push_to_modal works only in this tier)."
             ),
             side_effects=("render","modal_push","artifact_write"), async_mode="never",
             params_schema={"type":"object","properties":sift_properties,"required":["lens","query"],"additionalProperties":False},
-            returns={"description":"Raw Markdown string by default (headings_only defaults true; zero matches return \"No matches.\"); the structured result when as_markdown=false; a file-write summary with output_file; a modal acknowledgement with push_to_modal."},
-            examples=({"call":{"verb":"sift","params":{"lens":{"kind":"group","group_handle":"Architecture"},"query":"resolver OR normalization"}}},),
+            returns={"description":"tier 'context' (the default): the compact grep report string -- one 'Matched N lines in <uuid> <title>' header per admitted node (a node admitted with no matching note line appears as its header row marked '(title match)' or '(match spans lines)'), ripgrep-style rows ('NN | text', '> ' marks hits beside context), the Source line below the banner when paged, and the Pagination footer (has_more/next_offset, occurrences). as_markdown=false returns the structured variant (text, has_more, next_offset, returned_matches, returned_occurrences, plus the lens metadata); output_file writes exactly the composed report and returns the file-write summary; push_to_modal is refused in this tier. tier 'headings': the lens tree render -- raw Markdown by default (headings_only defaults true; zero matches return \"No matches.\"), the structured result when as_markdown=false, a modal acknowledgement with push_to_modal."},
+            examples=(
+                {"call":{"verb":"sift","params":{"lens":{"kind":"group","group_handle":"Architecture"},"query":"resolver OR normalization"}}},
+                {"call":{"verb":"sift","params":{"lens":{"kind":"group","group_handle":"Architecture"},"query":"resolver","tier":"headings"}}},
+                {"call":{"verb":"sift","params":{"lens":{"kind":"group","group_handle":"Architecture"},"query":"error\\d+","query_mode":"regex","context_lines":0,"max_matches":20}}},
+            ),
             related=("slice_group.render","lightning_rod.render_search"), handler=_sift,
             param_aliases={"since":"recent","tail":"recent"},
-            domain_error_codes=lens_domain_codes + SIMPLE_FORM_ERROR_CODES,
+            domain_error_codes=lens_domain_codes + SIMPLE_FORM_ERROR_CODES + ("invalid_parameter_value",),
         )
     )
     registry.register(

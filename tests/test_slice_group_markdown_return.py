@@ -152,7 +152,10 @@ def test_output_file_push_and_error_returns_pass_through(monkeypatch):
 
 
 def test_sift_threads_headings_only_true_to_the_finalizer(monkeypatch):
-    """§9.2 item 29 — sift defaults headings_only=True into the finalizer."""
+    """§9.2 item 29 — sift tier='headings' defaults headings_only=True into
+    the finalizer. (Since [ap:47B7WO] the DEFAULT tier is 'context', which
+    bypasses the finalizer's tree result entirely; the tree render is the
+    explicit headings tier.)"""
     registry = _registry()
     _patch_render_lens(monkeypatch, dict(_FULL_RESULT))
     seen = []
@@ -164,7 +167,13 @@ def test_sift_threads_headings_only_true_to_the_finalizer(monkeypatch):
 
     monkeypatch.setattr(server, "_shape_glimpse_family_return", spy)
 
-    asyncio.run(dispatch_operation(registry, "sift", {"lens": _LENS, "query": "q"}))
+    asyncio.run(
+        dispatch_operation(
+            registry,
+            "sift",
+            {"lens": _LENS, "query": "q", "tier": "headings"},
+        )
+    )
     assert seen == [True]
 
     asyncio.run(
