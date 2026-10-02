@@ -69,10 +69,14 @@ def test_cause_vocabulary_is_the_expected_causes():
     # occurrence/index-path keyed like ``breadcrumb`` (never uuid keyed) and
     # consumed by BOTH renderers through the same render_key branch; the
     # uuid-keyed ``deprecated`` cause stays Markdown-only.
+    # [ap:I506WY] unit 5g added the FOURTH cause: ``lens_scaffold_ancestor`` —
+    # occurrence-keyed too (the scaffolding above a lens's input roots,
+    # heading-only even in document order), same render_key branch.
     assert BODY_SUPPRESSION_CAUSES == (
         "breadcrumb",
         "deprecated",
         "chronological_ancestor",
+        "lens_scaffold_ancestor",
     )
 
 

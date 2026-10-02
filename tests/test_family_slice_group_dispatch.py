@@ -216,12 +216,15 @@ def test_legacy_list_slice_groups_defaults_compact_with_full_escape(monkeypatch)
     assert calls[1] == ("core", "t")
 
 
-def test_render_exposes_ancestor_notes_sift_and_merge_render_do_not(monkeypatch):
-    """U6 (ap:E03BN3): slice_group.render is one of the THREE surfaces
-    exposing the ancestor_notes teaching flag; sift and merge.render keep the
-    flag-free shared view schema (their specs default the field False — the
-    chronological rule still applies to them, only the opt-out knob is not
-    exposed, §4 OUT). The recipe folds the param onto the lens render spec."""
+def test_all_three_lens_surfaces_expose_ancestor_notes(monkeypatch):
+    """U6 (ap:E03BN3) + [ap:I506WY] (unit 5g): ALL THREE lens surfaces --
+    render, sift, and merge.render -- expose the ancestor_notes flag. Since
+    5g the flag on a lens render is ALSO the opt-out of the lens-scaffold
+    suppression (the connective scaffolding above the input roots renders
+    heading-only even in document order), so a flag-free sift/merge.render
+    schema would ship an unrestorable suppression. lightning_rod keeps its
+    schema flag-free (the U6 surface list minus the lens verbs). The recipe
+    folds the param onto the lens render spec for all three."""
     registry = server.build_slice_group_registry()
 
     render_props = registry.resolve("render").params_schema["properties"]
@@ -232,8 +235,16 @@ def test_render_exposes_ancestor_notes_sift_and_merge_render_do_not(monkeypatch)
         in render_props["ancestor_notes"]["description"]
     )
     assert "suppress ancestor notes" in registry.resolve("render").summary
-    assert "ancestor_notes" not in registry.resolve("sift").params_schema["properties"]
-    assert "ancestor_notes" not in registry.resolve("merge.render").params_schema["properties"]
+    assert "ancestor_notes" in registry.resolve("sift").params_schema["properties"]
+    assert (
+        "ancestor_notes"
+        in registry.resolve("merge.render").params_schema["properties"]
+    )
+    # lightning_rod's own schema stays flag-free (not a lens surface).
+    lightning_registry = server.build_lightning_rod_registry()
+    for verb in ("render_tags", "render_search", "render_symbols"):
+        props = lightning_registry.resolve(verb).params_schema["properties"]
+        assert "ancestor_notes" not in props, verb
 
     captured = []
 
@@ -252,5 +263,20 @@ def test_render_exposes_ancestor_notes_sift_and_merge_render_do_not(monkeypatch)
     asyncio.run(dispatch_operation(
         registry, "render",
         {"lens": lens, "sort_by": "created", "ancestor_notes": True},
+    ))
+    assert captured[-1].ancestor_notes is True
+
+    # [ap:I506WY]: the override threads through sift (headings tier) and
+    # merge.render onto the same spec field.
+    asyncio.run(dispatch_operation(
+        registry,
+        "sift",
+        {"lens": lens, "query": "x", "tier": "headings", "ancestor_notes": True},
+    ))
+    assert captured[-1].ancestor_notes is True
+    asyncio.run(dispatch_operation(
+        registry,
+        "merge.render",
+        {"lens": lens, "ancestor_notes": True},
     ))
     assert captured[-1].ancestor_notes is True
