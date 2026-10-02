@@ -258,3 +258,181 @@ def archive_write_guard(operation: str) -> None:
         "Archived material is read-only; no write may ever happen in an "
         "augmented operation (Axiom 5)."
     )
+
+
+# ---------------------------------------------------------------------------
+# The archive-aware miss (§4.7.2) and the light hint (§5.4) — Unit 2
+# ---------------------------------------------------------------------------
+
+
+class ArchivedNodeReadOnlyError(RuntimeError):
+    """A write (or export/sink/preview) aimed at an archived node.
+
+    Raised by the archive-aware miss sites with the exact §5.2–§5.3 text;
+    ``_mcp_exception_mapper`` turns it into the universal
+    ``archived_node_read_only`` error envelope (the
+    ``MutationSerializationTimeoutError`` precedent — §4.7.3).
+    """
+
+    code = "archived_node_read_only"
+
+    def __init__(self, message: str, extra: "dict[str, Any] | None" = None) -> None:
+        super().__init__(message)
+        self.extra = dict(extra or {})
+
+
+def _is_uuid_shaped_handle(supplied: Any) -> bool:
+    """True for a UUID-shaped handle: after
+    :func:`unwrap_bracketed_uuid_handle`, a hyphen-stripped pure-hex string
+    of >= 8 characters (§5.4)."""
+
+    text = supplied if isinstance(supplied, str) else str(supplied or "")
+    from .client.api_client_nexus import unwrap_bracketed_uuid_handle
+
+    unwrapped = unwrap_bracketed_uuid_handle(text.strip())
+    compact = unwrapped.replace("-", "").lower()
+    if len(compact) < 8:
+        return False
+    return all(c in "0123456789abcdef" for c in compact)
+
+
+def _is_ap_shaped_handle(supplied: Any) -> bool:
+    """§5.4: AP-shaped = ``_normalize_ap_id_input`` returns a core for it
+    AND it is not UUID-shaped."""
+
+    if _is_uuid_shaped_handle(supplied):
+        return False
+    from .client.api_client_nexus import _normalize_ap_id_input
+
+    return _normalize_ap_id_input(str(supplied or "")) is not None
+
+
+def _handle_lookup_kind(supplied: Any) -> str:
+    """The store lookup kind for one handle: ``"ap"`` when AP-shaped, else
+    ``"uuid"`` (the gate's own split, read from the handle's shape)."""
+
+    return "ap" if _is_ap_shaped_handle(supplied) else "uuid"
+
+
+def _snapshot_live_view() -> Any:
+    """The current operation's live view, or None outside any boundary."""
+
+    from .coherence.operation_cache import current_operation_cache
+
+    snapshot = current_operation_cache(required=False)
+    return snapshot.view if snapshot is not None else None
+
+
+# @beacon[
+#   id=nexus-archives@archive-miss-text,
+#   role=archive_miss_text(supplied, *, verb, role, copy_hint),
+#   slice_labels=nexus--archives,handle-resolution,
+#   kind=ast,
+#   comment=THE archive-aware miss (§4.7.2): every site that reports a node handle as not found calls this FIRST. Returns the exact §5.2–§5.3 text (chosen by the context's reason: write -> §5.2.1 with the §5.2.2 how-to-copy sentence for extract / promote-move; export -> §5.3.1; sink -> §5.3.2; purge_preview -> §5.3.3; no context -> §5.3.4) when the store's lookup — against the active overlay for the operation's live view, exactly as the gate does — HITS, else None (the site then appends the light hint when the handle is AP-shaped, ap_miss_hint). The texts come only from archive_texts.py; the site raises ArchivedNodeReadOnlyError(message, extra=provenance) with what this returns — or, in a batch ledger, writes the skip row. The beacon family never calls it (Axiom 12). An unexpected reason (a read's fallback/flag context) returns None: a read never refuses an archived node — its gate hit is served by the re-run before any not-found text is built.,
+# ]
+def archive_miss_text(
+    supplied: str,
+    *,
+    verb: "str | None" = None,
+    role: str = "handle",
+    copy_hint: "str | None" = None,
+) -> "str | None":
+    """The §5.2–§5.3 text for one archived-handle miss, or ``None``.
+
+    ``None`` when there is no folder, or the store's lookup (against the
+    active overlay for the operation's live view, exactly as the gate does)
+    misses — the site then keeps its own not-found text, appending the
+    light hint (§5.4) when the handle is AP-shaped.  ``verb`` defaults to
+    the context's canonical operation name; ``role`` is ``handle``,
+    ``parent`` or ``destination``; ``copy_hint`` names the §5.2.2 sentence
+    (``"extract"`` or ``"promote_move"`` — the extract sentence is also
+    derived from the context's operation name alone, so
+    ``anchor.point.extract``'s source resolution needs no call-site change).
+    Never raises.
+    """
+    from .archive_store import get_archive_store
+    from .archive_texts import (
+        archived_export_refusal_text,
+        archived_node_read_only_text,
+        archived_no_context_text,
+        archived_parent_read_only_text,
+        archived_purge_preview_text,
+        archived_sink_refusal_text,
+        EXTRACT_COPY_SENTENCE,
+        PROMOTE_COPY_SENTENCE,
+    )
+
+    context = current_archive_context()
+    kind = _handle_lookup_kind(supplied)
+    try:
+        store = get_archive_store()
+        uuid_hit, provenance = store.miss_lookup(
+            supplied, kind, live_view=_snapshot_live_view()
+        )
+    except Exception:  # noqa: BLE001 - the miss text never raises
+        return None
+    if not uuid_hit or not isinstance(provenance, dict):
+        return None
+    path = str(provenance.get("archive_file") or "")
+    exported_at = str(provenance.get("exported_at") or "")
+    verb_name = verb or (context.operation if context is not None else "") or "operation"
+    if context is None:
+        return archived_no_context_text(verb_name, supplied, path, exported_at)
+    reason = context.reason
+    if reason == "write":
+        if role in ("parent", "destination"):
+            return archived_parent_read_only_text(
+                verb_name, role, supplied, path, exported_at
+            )
+        text = archived_node_read_only_text(verb_name, supplied, path, exported_at)
+        if copy_hint == "promote_move":
+            return text + PROMOTE_COPY_SENTENCE
+        if copy_hint == "extract" or (not copy_hint and verb_name == "anchor.point.extract"):
+            return text + EXTRACT_COPY_SENTENCE
+        return text
+    if reason == "export":
+        return archived_export_refusal_text(verb_name, supplied, path, exported_at)
+    if reason == "sink":
+        return archived_sink_refusal_text(verb_name, supplied, path, exported_at)
+    if reason == "purge_preview":
+        return archived_purge_preview_text(verb_name, supplied, path, exported_at)
+    # A read context (fallback / include / none-with-no-reason): a read
+    # never refuses an archived node — the gate's hit is served by the
+    # re-run before any not-found text would be built.  Fall through.
+    return None
+
+
+def ap_miss_hint(supplied: str, *, beacon: bool = False) -> "str | None":
+    """The §5.4 light hint for one AP-shaped not-found, or ``None``.
+
+    ``beacon=True`` (the beacon family's resolve and scope-root surfaces)
+    returns the beacon line without consulting the store (Axiom 12);
+    otherwise the hint state comes from the store's facts for the current
+    live view: A (no folder), C (folder not fully readable) or B (searched,
+    ``n`` active archives, not found).  ``None`` when the handle is not
+    AP-shaped — UUID-shaped misses keep today's text exactly ([ap:O8R74F]).
+    """
+    from .archive_texts import (
+        ap_hint_beacon,
+        ap_hint_no_folder,
+        ap_hint_not_found,
+        ap_hint_unreadable,
+    )
+
+    if not _is_ap_shaped_handle(supplied):
+        return None
+    if beacon:
+        return ap_hint_beacon()
+    from .archive_store import get_archive_store
+
+    try:
+        facts = get_archive_store().ap_hint_facts(_snapshot_live_view())
+    except Exception:  # noqa: BLE001 - the hint never raises
+        return ap_hint_no_folder()
+    state = facts.get("state")
+    folder = str(facts.get("folder") or "")
+    if state == "A":
+        return ap_hint_no_folder()
+    if state == "C":
+        return ap_hint_unreadable(folder)
+    return ap_hint_not_found(int(facts.get("n") or 0), folder)

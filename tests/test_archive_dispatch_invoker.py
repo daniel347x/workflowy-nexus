@@ -511,3 +511,14 @@ def test_no_schema_accepts_include_archives():
             assert "include_archives" not in properties, spec.canonical_name
             additional = (spec.params_schema or {}).get("additionalProperties")
             assert additional is False, spec.canonical_name
+
+
+def test_u2_ships_the_fallback_constant_on():
+    # §U2.2 deliverable 1: U2 flips the module constant; the classification
+    # above already proves both spellings behave.  This pins the SHIPPED
+    # value so a silent revert fails loudly.
+    assert server._ARCHIVE_FALLBACK_ENABLED is True
+    # The universal archive error code is declared (§4.7.3).
+    from workflowy_mcp.mcp_api_registry import CORE_ERROR_CODES
+
+    assert "archived_node_read_only" in CORE_ERROR_CODES

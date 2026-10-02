@@ -14657,12 +14657,45 @@ async def _tag_rename_legacy_impl(
 #   id=server@live-note-read,
 #   slice_labels=nexus--mcp-api,node-ops,ra-snippet-range,
 #   kind=ast,
-#   comment=THE one rate-limited live GET and wire-to-semantic note decode behind node.read and anchor.point.read. Accepts an already-resolved UUID; returns the live node plus its decoded note without framing, windowing, cache publication or another read. Structured node.read sets decode_note=False to preserve its raw WorkFlowyNode contract.
+#   comment=THE one rate-limited live GET and wire-to-semantic note decode behind node.read and anchor.point.read. Accepts an already-resolved UUID; returns the live node plus its decoded note without framing, windowing, cache publication or another read. Structured node.read sets decode_note=False to preserve its raw WorkFlowyNode contract. Archive Reads U2 (§4.6): ONE branch before the GET — when the operation's pinned map holds an overlay record for the id, the node is built from the record (WorkFlowyNode.model_validate) and returned with the note VERBATIM: no live GET, no rate-limiter acquire, no wire decode (archive text is cache-semantic; E7), the name the 📦 overlay name. Every note read (node.read, anchor.point.read, dock.get_description, single-node search, estate note reads) inherits it.
 # ]
 async def _read_live_node_note(
     node_id: str, *, decode_note: bool = True
 ) -> tuple[WorkFlowyNode, str]:
-    """Fetch once and decode once for the note fronts (never a cache note)."""
+    """Fetch once and decode once for the note fronts (never a cache note).
+
+    Archive Reads U2 (§4.6): when the current operation's pinned map holds
+    an OVERLAY record for this id (the re-run's augmented snapshot, or an
+    include run), the node is built from the record and returned with its
+    note VERBATIM — no live GET, no rate-limiter acquire, no wire decode
+    (E7: archive text is cache-semantic already; the name is the overlay
+    name, 📦-marked).  ``decode_note`` is irrelevant on this branch: the
+    record's note is served as stored, in both spellings.
+    """
+    from .archive_context import is_archive_record
+    from .coherence.operation_cache import current_operation_cache
+
+    snapshot = current_operation_cache(required=False)
+    record = (
+        (snapshot.nodes_by_id or {}).get(node_id)
+        if snapshot is not None
+        else None
+    )
+    if record is not None and is_archive_record(record):
+        node = WorkFlowyNode.model_validate(
+            {
+                "id": str(record.get("id") or node_id),
+                "name": record.get("name"),
+                "note": record.get("note"),
+                "priority": record.get("priority"),
+                "data": record.get("data"),
+                "createdAt": record.get("createdAt"),
+                "modifiedAt": record.get("modifiedAt"),
+                "completedAt": record.get("completedAt"),
+                "parentId": record.get("parentId"),
+            }
+        )
+        return node, str(record.get("note") or "")
     if _rate_limiter:
         await _rate_limiter.acquire()
     try:
@@ -17584,10 +17617,17 @@ async def _apply_render_symbols_tier(
 
     async def _read_all() -> "dict[str, Any]":
         reads: "dict[str, Any]" = {}
+        from .archive_context import is_archive_record
+
         for member in members:
             mid = str(member.get("id"))
             node = cache_by_id.get(mid)
             if node is None:
+                continue
+            # Archive Reads U2 (§4.8): a member that resolved to an OVERLAY
+            # record renders from the record (its name and note) and is
+            # never passed to a disk or snippet tier.
+            if is_archive_record(node):
                 continue
             try:
                 reads[mid] = await client.get_code_snippet_for_resolved_node(
@@ -38387,12 +38427,20 @@ async def _beacon_tags_mutate_impl(
 #   kind=ast,
 # ]
 def _resolve_beacon_graph_handle(node_handle: str) -> tuple[str | None, dict[str, Any]]:
-    """Resolve UUID/prefix/AP-ID against one cache snapshot for Beacon fronts."""
+    """Resolve UUID/prefix/AP-ID against one cache snapshot for Beacon fronts.
+
+    Archive Reads U2 (Axiom 12): the composite runs at ``universe="live"``
+    -- the beacon family serves nothing from archives, so an archived root
+    handle misses here exactly as any unknown handle does (the scope-roots
+    caller appends the beacon hint for AP-shaped entries).
+    """
 
     from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
 
     cache_by_id = _current_cache_by_id()
-    outcome = resolve_uuid_or_anchor_point_handle(str(node_handle or "").strip(), cache_by_id)
+    outcome = resolve_uuid_or_anchor_point_handle(
+        str(node_handle or "").strip(), cache_by_id, universe="live"
+    )
     resolved = str(outcome.get("resolved_uuid") or "").strip()
     return (resolved or None), outcome
 
@@ -40531,6 +40579,65 @@ def _apply_handle_correction_echo(result: Any) -> Any:
     return result
 
 
+def _apply_archive_banner(result: Any) -> Any:
+    """Archive Reads U2 (§5.1): drain this operation's archive-answered
+    handles into the result, as the finalizer's LAST step so the banner is
+    the FIRST line of the output — above the coherence read advisory and
+    above every ``resolved:`` correction line.
+
+    A string result gains the banner line(s), each followed by ``\\n``,
+    prefixed above everything else (one line per archive file that answered
+    at least one handle, in first-answered order).  A dict result gains
+    ``archive_warning`` (the lines joined by ``\\n``) and ``archived`` (the
+    answered handles, in first-answered order, each with ``handle, uuid,
+    archive_file, archive_name, exported_at, archive_root``).  No archive
+    answered, no context, or any other result shape: byte-identical return.
+    """
+
+    from .archive_context import current_archive_context
+    from .archive_texts import banner_line
+
+    context = current_archive_context()
+    if context is None or context.state is None:
+        return result
+    served = context.state.served
+    if not served:
+        return result
+    lines: "list[str]" = []
+    seen_files: "set[str]" = set()
+    for entry in served:
+        if entry.archive_file in seen_files:
+            continue
+        seen_files.add(entry.archive_file)
+        lines.append(banner_line(entry.archive_file, entry.exported_at))
+    if isinstance(result, str):
+        return "".join(line + "\n" for line in lines) + result
+    if isinstance(result, dict):
+        return {
+            **result,
+            "archive_warning": "\n".join(lines),
+            "archived": [
+                {
+                    "handle": entry.handle,
+                    "uuid": entry.uuid,
+                    "archive_file": entry.archive_file,
+                    "archive_name": entry.archive_name,
+                    "exported_at": entry.exported_at,
+                    "archive_root": entry.archive_root,
+                }
+                for entry in served
+            ],
+        }
+    return result
+
+
+# @beacon[
+#   id=mcp-api@mcp-operation-result-finalizer,
+#   role=_mcp_operation_result_finalizer(spec, result),
+#   slice_labels=nexus--mcp-api,ra-coherence,
+#   kind=ast,
+#   comment=S04 §7.5 MCP result finalizer + Archive Reads U2 banner order: the coherence layers run first (handle-correction echo, then the ONE hard-barrier read advisory on cache-backed read-safe non-render results), and the ARCHIVE BANNER drains LAST (§5.1) — applied as the finalizer's final step so the ⚠️⚠️⚠️ ARCHIVED NODE line is the FIRST line of the result, above the advisory and above every resolved: correction line, on EVERY family (the two render families included: their internal seams advise, the banner still drains here). Strings gain the banner line(s) (one per archive file that answered, first-answered order) prefixed above the body; dicts gain archive_warning + archived; operations where no archive answered are byte-identical.,
+# ]
 def _mcp_operation_result_finalizer(spec: Any, result: Any) -> Any:
     """S04 §7.5: the MCP read-advisory finalizer (post-handler, in-boundary).
 
@@ -40557,23 +40664,28 @@ def _mcp_operation_result_finalizer(spec: Any, result: Any) -> Any:
     shaved-prefix correction is visible on read, render and mutation results
     alike — one ``resolved: …`` line on strings, ``resolved_corrections`` on
     dicts — and never on an exact match.
+
+    Archive Reads U2 (§5.1): the archive banner drains LAST, so the
+    ``⚠️⚠️⚠️ ARCHIVED NODE`` line is the FIRST line of any result an archive
+    answered — above the advisory and above every correction line — on every
+    family; operations where no archive answered are byte-identical.
     """
 
     result = _apply_handle_correction_echo(result)
 
     if spec.family in ("glimpse", "lightning_rod"):
-        return result
+        return _apply_archive_banner(result)
     if not spec.cache_backed:
-        return result
+        return _apply_archive_banner(result)
     if set(spec.side_effects) - {"pure_read", "render", "modal_push", "artifact_write"}:
         if "workflowy_mutation" in spec.side_effects and isinstance(result, dict):
             serialization = _mutation_serialization_field()
             if serialization is not None and "serialization" not in result:
                 result = {**result, "serialization": serialization}
-        return result
+        return _apply_archive_banner(result)
     from .coherence.read_advisory import apply_coherence_read_advisory
 
-    return apply_coherence_read_advisory(result)
+    return _apply_archive_banner(apply_coherence_read_advisory(result))
 
 
 async def _mcp_mutation_admission(spec: Any) -> Any:
@@ -40646,18 +40758,32 @@ def _mcp_exception_mapper(spec: Any, exc: BaseException) -> Any:
             },
             operation_spec=spec,
         )
+    # Archive Reads U2 (§4.7.3): the archive read-only refusal rides the
+    # SAME universal envelope — code archived_node_read_only, the exact
+    # §5.2–§5.3 text, the record's provenance in error.extra.
+    from .archive_context import ArchivedNodeReadOnlyError
+
+    if isinstance(exc, ArchivedNodeReadOnlyError):
+        return make_error(
+            family=spec.family,
+            operation=spec.canonical_name,
+            code=ArchivedNodeReadOnlyError.code,
+            message=str(exc),
+            extra=dict(exc.extra or {}),
+            operation_spec=spec,
+        )
     return None
 
 
 # ---------------------------------------------------------------------------
-# Archive Reads (U1) — the per-operation archive decision and the invoker
+# Archive Reads (U1/U2) — the per-operation archive decision and the invoker
 # ---------------------------------------------------------------------------
 
-# U1 ships the automatic fallback DISABLED (§4.3.2): the decision never
-# returns "fallback" until Unit 2 flips this constant.  `include` arises
-# only when the params carry `include_archives: true`, which no schema
-# allows yet — tests call the invoker directly.
-_ARCHIVE_FALLBACK_ENABLED = False
+# U2 (§U2.2 deliverable 1): the automatic fallback is ON — a read operation
+# runs mode ``fallback`` and the §4.5 re-run serves archive-answered handles.
+# ``include`` arises only when the params carry ``include_archives: true``,
+# which no schema allows until Unit 3 (tests call the invoker directly).
+_ARCHIVE_FALLBACK_ENABLED = True
 
 # §1.4: the read-operation deny list (never archive-served).
 _ARCHIVE_READ_DENY_LIST = frozenset(
@@ -40711,7 +40837,7 @@ def _archive_mode_for(spec: Any, params: Any) -> "tuple[str, str | None]":
 #   role=⚡ _mcp_archive_operation_invoker(spec, normalized_params, invoke),
 #   slice_labels=nexus--archives,nexus--mcp-api,
 #   kind=ast,
-#   comment=THE injected operation_invoker every family front passes to dispatch_operation (§4.3): classifies the operation ONCE per call with _archive_mode_for (include on include_archives:true for reads; fallback for reads when _ARCHIVE_FALLBACK_ENABLED — OFF in U1; none with reason write/export/purge_preview/beacon/system/sink otherwise; a sink refuses before include), consumes the flag so handlers never see it, and runs the handler inside archive_operation_scope — include installs the augmented snapshot when the store has a visible record (byte-identical when none), fallback/none run on the live view carrying the decision for the gate and the miss texts. A fallback run whose gate requested it re-runs the handler EXACTLY once, augmented, reason 'automatic', corrections reset, first outcome (return or exception) discarded (§4.5).,
+#   comment=THE injected operation_invoker every family front passes to dispatch_operation (§4.3): classifies the operation ONCE per call with _archive_mode_for (include on include_archives:true for reads; fallback for reads — ON since U2 (_ARCHIVE_FALLBACK_ENABLED); none with reason write/export/purge_preview/beacon/system/sink otherwise; a sink refuses before include), consumes the flag so handlers never see it, and runs the handler inside archive_operation_scope — include installs the augmented snapshot when the store has a visible record (byte-identical when none), fallback/none run on the live view carrying the decision for the gate and the miss texts. A fallback run whose gate requested it re-runs the handler EXACTLY once, augmented, reason 'automatic', corrections reset, first outcome (return or exception) discarded (§4.5).,
 # ]
 async def _mcp_archive_operation_invoker(
     spec: Any, normalized_params: dict, invoke: Any

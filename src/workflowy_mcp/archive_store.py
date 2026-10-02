@@ -266,6 +266,7 @@ class ArchiveStore:
         self._store_generation = 0
         self._last_listing_signature: "tuple | None" = None
         self._folder_reason: "str | None" = None  # unreadable-folder reason
+        self._folder_value: str = ""  # the last configured folder value (§5.4 texts)
         self._all_cores: "dict[str, str]" = {}
         # The ONE overlay slot: (live_view, store_generation, overlay|None).
         self._overlay_slot: "tuple[Any, int, ArchiveOverlay | None] | None" = None
@@ -292,6 +293,7 @@ class ArchiveStore:
                 folder_value = ""
             if not folder_value:
                 self._folder_reason = None
+                self._folder_value = ""
                 if self._parsed:
                     self._parsed = {}
                     self._rebuild_all_cores()
@@ -300,6 +302,7 @@ class ArchiveStore:
                 return
 
             listed = self._list_folder(folder_value)
+            self._folder_value = folder_value
             if isinstance(listed, str):  # an unreadable-folder reason
                 self._folder_reason = listed
                 if self._parsed:
@@ -784,6 +787,69 @@ class ArchiveStore:
             return None
         except Exception:  # noqa: BLE001 - the gate's lookup never raises
             return None
+
+    def miss_lookup(
+        self,
+        supplied: str,
+        kind: str,
+        *,
+        live_view: Any = None,
+        exact_only: bool = False,
+    ) -> "tuple[str | None, dict[str, Any] | None]":
+        """``(uuid, provenance)`` for the archive-aware miss texts (§4.7.2).
+
+        The same match the gate's :meth:`lookup` makes, plus the matched
+        record's provenance (which file, which export date) so the §5.2–§5.3
+        texts can name them.  ``(None, None)`` on any miss.  Never raises.
+        """
+        try:
+            overlay = self.overlay_for(live_view) if live_view is not None else None
+            if overlay is None:
+                return None, None
+            if kind == "uuid":
+                uuid_hit = _lookup_uuid(overlay, supplied, exact_only=exact_only)
+            elif kind == "ap":
+                uuids = _lookup_ap(overlay, supplied) or []
+                uuid_hit = uuids[0] if uuids else None
+            else:
+                return None, None
+            if not uuid_hit:
+                return None, None
+            provenance = overlay.provenance.get(uuid_hit)
+            return uuid_hit, dict(provenance) if isinstance(provenance, dict) else None
+        except Exception:  # noqa: BLE001 - the miss text never raises
+            return None, None
+
+    def ap_hint_facts(self, live_view: Any = None) -> "dict[str, Any]":
+        """The §5.4 hint facts for one live view: ``{"state", "folder", "n"}``.
+
+        ``state="A"`` when no folder is configured; ``"C"`` when the folder
+        could not be resolved/listed or at least one file is ``unreadable``;
+        else ``"B"`` with ``n`` = the number of files in state ``active`` or
+        ``orphaned`` for this live generation.  Never raises.
+        """
+        try:
+            self.ensure_loaded()
+            with self._mutex:
+                folder = self._folder_value
+                if not folder:
+                    return {"state": "A", "folder": "", "n": 0}
+                if self._folder_reason is not None or any(
+                    parsed.get("state") == FILE_STATE_UNREADABLE
+                    for parsed in self._parsed.values()
+                ):
+                    return {"state": "C", "folder": folder, "n": 0}
+                overlay = (
+                    self._build_overlay(live_view) if live_view is not None else None
+                )
+                n = sum(
+                    1
+                    for entry in (overlay.files if overlay is not None else ())
+                    if entry.state in (FILE_STATE_ACTIVE, FILE_STATE_ORPHANED)
+                )
+                return {"state": "B", "folder": folder, "n": n}
+        except Exception:  # noqa: BLE001 - the hint never raises
+            return {"state": "A", "folder": "", "n": 0}
 
 
 def _numeric_priority(value: Any) -> "int | float":
