@@ -58,8 +58,8 @@ def test_each_node_verb_routes_with_exact_parameter_unpack(monkeypatch):
         calls.append(("delete", handle))
         return {"success": True, "deleted_id": handle}
 
-    async def export(handle):
-        calls.append(("export", handle))
+    async def export(handle, *, output_file=None, archive_name=None, archive_description=None):
+        calls.append(("export", handle, output_file, archive_name, archive_description))
         return {"nodes": []}
 
     async def scry(handle, depth, size_limit, output_file, allow_anchor_dock=False):
@@ -164,6 +164,18 @@ def test_each_node_verb_routes_with_exact_parameter_unpack(monkeypatch):
     assert asyncio.run(
         dispatch_operation(
             registry,
+            "export",
+            {
+                "node_handle": "N",
+                "output_file": "/x/y.json",
+                "archive_name": "A",
+                "archive_description": "D",
+            },
+        )
+    ) == {"nodes": []}
+    assert asyncio.run(
+        dispatch_operation(
+            registry,
             "scry",
             {
                 "root_uuid": "R",
@@ -211,7 +223,8 @@ def test_each_node_verb_routes_with_exact_parameter_unpack(monkeypatch):
         ("complete", "N"),
         ("uncomplete", "N"),
         ("delete", "N"),
-        ("export", None),
+        ("export", None, None, None, None),
+        ("export", "N", "/x/y.json", "A", "D"),
         ("scry", "R", 2, 50, "out.json", False),
         ("ancestors", "N", {
             "uuids": "every-level",

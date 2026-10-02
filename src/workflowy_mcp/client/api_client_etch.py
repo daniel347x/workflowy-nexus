@@ -1379,26 +1379,30 @@ async def export_nodes_impl(
     included_ids = {node_id}
     nodes_by_id = {node["id"]: node for node in all_nodes if node.get("id")}
 
-    def add_descendants(parent_id: str) -> None:
-        """Recursively add all descendants whose parent matches parent_id.
-
-        IMPORTANT: /nodes-export historically used `parent_id` (snake_case) in
-        its payload, but our in-memory cache may also contain nodes that were
-        appended via single-node operations (create_node, etc.) whose parent
-        linkage lives in `parentId` (camelCase). To avoid losing newly-created
-        children in subtree exports, we must honor BOTH keys here.
-        """
-        for node in all_nodes:
-            nid = node.get("id")
-            if not nid:
-                continue
-            pid = node.get("parent_id") or node.get("parentId")
-            if pid == parent_id and nid not in included_ids:
-                included_ids.add(nid)
-                add_descendants(str(nid))
+    # One-pass parent-to-children index + an explicit stack walk: the same
+    # id set and the same inclusion guard as the retired per-node rescan
+    # (one full scan of all_nodes per included node), in ONE scan total.
+    # IMPORTANT: /nodes-export historically used `parent_id` (snake_case) in
+    # its payload, but our in-memory cache may also contain nodes that were
+    # appended via single-node operations (create_node, etc.) whose parent
+    # linkage lives in `parentId` (camelCase). To avoid losing newly-created
+    # children in subtree exports, the index honors BOTH keys here.
+    children_by_parent: dict[Any, list[Any]] = {}
+    for node in all_nodes:
+        nid = node.get("id")
+        if not nid:
+            continue
+        pid = node.get("parent_id") or node.get("parentId")
+        children_by_parent.setdefault(pid, []).append(nid)
 
     if node_id in nodes_by_id:
-        add_descendants(node_id)
+        stack = [node_id]
+        while stack:
+            current = stack.pop()
+            for nid in children_by_parent.get(current, ()):
+                if nid not in included_ids:
+                    included_ids.add(nid)
+                    stack.append(str(nid))
 
     filtered_nodes = [node for node in all_nodes if node["id"] in included_ids]
 
