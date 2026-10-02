@@ -860,3 +860,159 @@ def test_update_note_session_detail_only_skips_the_live_get(monkeypatch):
     request = client.update_node.call_args[0][1]
     assert request.note == "replacement note"
     assert request.name is None
+
+
+# ---------------------------------------------------------------------------
+# Leading-emoji-run preservation on renames (Z8Q0PF + LITF2F, ruling
+# C609U1 A2): a free-form rename preserves the current leading emoji run
+# exactly like the AP-ID and trailing tags, UNLESS the supplied name brings
+# its own run (explicit wins); replace_leading_emoji=True hands the run to
+# the supplied name wholesale (its run wins; its absence clears the run).
+# The byte-verbatim fast path must not bypass the preservation.
+# ---------------------------------------------------------------------------
+
+
+def test_rename_preserves_leading_emoji_after_ap():
+    r = _compose_protected_name(
+        current_semantic_name="[ap:K7M2QF] 📋 Old", requested_name="New"
+    )
+    assert r["name"] == "[ap:K7M2QF] 📋 New"
+
+
+def test_rename_preserves_leading_emoji_on_plain_node():
+    r = _compose_protected_name(
+        current_semantic_name="📋 Old", requested_name="New"
+    )
+    assert r["name"] == "📋 New"
+
+
+def test_preserved_run_rejoins_tags_and_ap():
+    r = _compose_protected_name(
+        current_semantic_name="[ap:K7M2QF] 📋 Old #foo #bar", requested_name="New"
+    )
+    assert r["name"] == "[ap:K7M2QF] 📋 New #foo #bar"
+
+
+def test_supplied_leading_emoji_wins_after_ap():
+    # Explicit wins: a rename that brings its own state mark replaces the run.
+    r = _compose_protected_name(
+        current_semantic_name="[ap:K7M2QF] 📋 Old", requested_name="✅ New"
+    )
+    assert r["name"] == "[ap:K7M2QF] ✅ New"
+
+
+def test_supplied_run_wins_over_a_different_current_run():
+    r = _compose_protected_name(
+        current_semantic_name="🚀 Old", requested_name="✅ New"
+    )
+    assert r["name"] == "✅ New"
+
+
+def test_node_without_emoji_rename_unchanged():
+    r = _compose_protected_name(
+        current_semantic_name="[ap:K7M2QF] Old #t", requested_name="New"
+    )
+    assert r["name"] == "[ap:K7M2QF] New #t"
+
+
+def test_byte_verbatim_fast_path_survives_without_emoji():
+    r = _compose_protected_name(
+        current_semantic_name="Old title", requested_name="  New  title  "
+    )
+    assert r["name"] == "  New  title  "
+
+
+def test_fast_path_does_not_bypass_emoji_preservation():
+    # The fast path writes the caller's exact bytes when nothing is
+    # protected; a preserved emoji run IS protection, so the composition
+    # must run even on an untagged, AP-less node.
+    r = _compose_protected_name(
+        current_semantic_name="📋 Old title", requested_name="New title"
+    )
+    assert r["name"] == "📋 New title"
+
+
+def test_multi_glyph_run_preserved_whole():
+    r = _compose_protected_name(
+        current_semantic_name="👩‍💻 1️⃣ Task", requested_name="Renamed"
+    )
+    assert r["name"] == "👩‍💻 1️⃣ Renamed"
+
+
+def test_rename_to_empty_title_keeps_the_run():
+    r = _compose_protected_name(
+        current_semantic_name="[ap:K7M2QF] 📋 Old #t", requested_name=""
+    )
+    assert r["name"] == "[ap:K7M2QF] 📋 #t"
+
+
+def test_replace_leading_emoji_true_clears_run():
+    r = _compose_protected_name(
+        current_semantic_name="📋 Old", requested_name="New",
+        replace_leading_emoji=True,
+    )
+    assert r["name"] == "New"
+
+
+def test_replace_leading_emoji_true_supplied_run_wins():
+    r = _compose_protected_name(
+        current_semantic_name="📋 Old", requested_name="✅ New",
+        replace_leading_emoji=True,
+    )
+    assert r["name"] == "✅ New"
+
+
+def test_replace_leading_emoji_false_supplied_run_still_wins():
+    # The flag's ONLY extra power over the default is CLEARING; a supplied
+    # run wins under both settings.
+    r = _compose_protected_name(
+        current_semantic_name="📋 Old", requested_name="✅ New",
+        replace_leading_emoji=False,
+    )
+    assert r["name"] == "✅ New"
+
+
+def test_rename_flag_is_inert_without_requested_name():
+    # tag/AP channels and the emoji verbs never take the flag; without a
+    # requested_name it changes nothing.
+    r = _compose_protected_name(
+        current_semantic_name="📋 Old #t", tag_transform=lambda tags: tags,
+        replace_leading_emoji=True,
+    )
+    assert r["name"] == "📋 Old #t"
+
+
+# ASYNC CORE -- the flag rides the public edit surface end to end.
+
+
+def test_edit_name_preserves_existing_leading_emoji(monkeypatch):
+    client = MagicMock()
+    client.get_node = AsyncMock(
+        return_value=_fake_node(name="[ap:K7M2QF] 📋 Old #foo")
+    )
+    client.update_node = AsyncMock(return_value=_fake_node())
+    _patch_boundary(monkeypatch, client)
+
+    asyncio.run(server.edit_node("uuid-1", name="New"))
+    request = client.update_node.call_args[0][1]
+    assert request.name == "[ap:K7M2QF] 📋 New #foo"
+    client.get_node.assert_awaited_once()
+
+
+def test_edit_impl_accepts_replace_emoji_and_clears_run(monkeypatch):
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=_fake_node(name="📋 Old"))
+    client.update_node = AsyncMock(return_value=_fake_node())
+    _patch_boundary(monkeypatch, client)
+
+    asyncio.run(server._node_edit_impl("uuid-1", name="New", replace_emoji=True))
+    request = client.update_node.call_args[0][1]
+    assert request.name == "New"
+
+
+def test_node_edit_schema_declares_replace_emoji_default_false():
+    spec = server.build_node_registry().resolve("edit")
+    prop = spec.params_schema["properties"]["replace_emoji"]
+    assert prop["type"] == "boolean"
+    assert prop["default"] is False
+    assert "leading emoji run" in spec.summary

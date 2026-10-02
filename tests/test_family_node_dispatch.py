@@ -174,6 +174,7 @@ def test_each_node_verb_routes_with_exact_parameter_unpack(monkeypatch):
                 "layout_mode": None,
                 "replace_all": False,
                 "return_diff": False,
+                "replace_emoji": False,
             },
         ),
         ("update_emoji", "N", "✅"),
