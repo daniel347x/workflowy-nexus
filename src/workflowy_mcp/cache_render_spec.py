@@ -105,8 +105,11 @@ class FocusResolutionError(RuntimeError):
 #   * ``chronological_ancestor`` — U6 (ap:E03BN3, Dan's ruling: *any
 #     chronological sort of any form never displays ancestor notes*): on a
 #     CHRONOLOGICAL render (``glimpse_since_policy.render_is_chronological`` —
-#     a resolved created/modified sort in either direction, or a date-form
-#     ``since`` window/curated), EVERY non-leaf of the final render forest
+#     a resolved created/modified sort in either direction, or ANY ``since``:
+#     a window/curated on the SinceSpec's own axis, or an item-count tail
+#     since CF-13 — 'newest N'/'last N' and the positional 'bottom N' alike;
+#     the excerpt order stays document order unless the caller sorts), EVERY
+#     non-leaf of the final render forest
 #     (the root included when non-leaf) renders heading-only. OCCURRENCE /
 #     index-path keyed exactly like ``breadcrumb`` (a sorted render re-emits
 #     the same ancestor uuid at multiple index paths — uuid keying would be a
@@ -592,9 +595,13 @@ class RenderProjectionSpec:
         document order. ``render_scope`` is the RESOLVED echo boundary and must
         never receive an unresolved slice ``None``.
         ``ancestor_notes`` (U6, default ``False``) is the teaching opt-out of
-        the chronological-render rule: chronological renders suppress every
-        non-leaf's note body (heading-only ancestors); ``True`` restores the
-        old behavior for that request. It round-trips through the wire blob so
+        the ancestor-note suppression: chronological renders (a created/
+        modified sort in either direction, or ANY ``since`` -- window/
+        curated, or an item-count tail since CF-13) suppress every non-leaf's
+        note body (heading-only ancestors), and a LENS render additionally
+        suppresses the connective scaffold above the input roots even in
+        document order ([ap:I506WY]); ``True`` restores both for that
+        request. It round-trips through the wire blob so
         frozen/scoped re-projections keep it; it is deliberately NOT part of
         the ``render_scope`` echo (the echo stays byte-identical, §10).
 
@@ -683,14 +690,21 @@ class RenderProjectionSpec:
     full_uuids: bool = False
     # U6 (ap:E03BN3) TEACHING FLAG — default False = the rule ships: on a
     # CHRONOLOGICAL render (render_is_chronological: a resolved created/modified
-    # sort in either direction, or a date-form since window/curated) every
-    # non-leaf of the final render forest (root included when non-leaf) renders
-    # HEADING-ONLY; leaf notes print. Passing True is the sole opt-out: the
-    # materializer skips the chronological-ancestor cause entirely, restoring
-    # the old ancestor-notes behavior for that call. It exists so the schema
-    # itself teaches that ancestor notes are a choice. There is deliberately NO
-    # way to suppress ancestor notes in DOCUMENT order (Dan's rule doesn't ask
-    # for one). A VIEW knob: never request identity, never a `since` token.
+    # sort in either direction, or ANY since — a window/curated on the
+    # SinceSpec's own axis, or an item-count tail since CF-13 — 'newest N'/
+    # 'last N' and the positional 'bottom N' alike; the excerpt order stays
+    # document order unless the caller sorts) every non-leaf of the final
+    # render forest (root included when non-leaf) renders HEADING-ONLY; leaf
+    # notes print. On a LENS render the connective scaffold above the input
+    # roots is additionally suppressed even in document order ([ap:I506WY]).
+    # Passing True is the sole opt-out: the materializer skips the
+    # chronological-ancestor cause entirely (and the producer folds the flag
+    # off the lens-scaffold cause too), restoring the ancestor-notes behavior
+    # for that call. It exists so the schema itself teaches that ancestor
+    # notes are a choice. There is deliberately NO way to suppress ancestor
+    # notes in DOCUMENT order outside the lens-scaffold rule (Dan's rule
+    # doesn't ask for one). A VIEW knob: never request identity, never a
+    # `since` token.
     ancestor_notes: bool = False
 
     # --- output / render contract ---
