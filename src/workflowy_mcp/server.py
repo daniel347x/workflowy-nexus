@@ -19452,12 +19452,38 @@ def _normalize_lightning_postfix_policy(
     return pp, None
 
 
+def _lightning_recursive_refusal() -> dict[str, Any]:
+    """THE loud refusal for ``recursive=False`` on a Lightning Rod selection.
+
+    [ap:EPR86W] 4b: one refusal text, TWO placements -- the public boundary
+    (``_lightning_rod_legacy_impl``, before the push branch so a pushed
+    selection cannot silently drop the request) and the internal orchestrator
+    (``_lightning_rod_from_cache``, the backstop for every other caller). A
+    Lightning Rod selection is defined by its predicate over the WHOLE scope,
+    so a depth cap would silently change which nodes are selected -- exactly
+    the silent-ignore failure mode the to-do forbids. Pure; no I/O.
+    """
+    return {
+        "success": False,
+        "error": (
+            "recursive=False (render this scope's root + its DIRECT "
+            "children only) is a RAW-ROOT traversal policy and is not "
+            "meaningful for a Lightning Rod selection (gather / "
+            "render_tags / render_search): the selection is defined by "
+            "its predicate over the whole scope, so a depth cap would "
+            "silently change which nodes are selected. Use glimpse.run "
+            "with root_handle=... for a depth-capped raw dump, or omit "
+            "recursive."
+        ),
+    }
+
+
 # @beacon[
 #   id=lightning-rod@_lightning_rod_from_cache,
 #   role=async _lightning_rod_from_cache(mode, root_uuid, tags, query, query_mode, tag_match, postfix_policy, as_markdown, output_file, sort_by, sort_direction, headings_only, since, match_scope),
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=LIGHTNING ROD internal orchestrator -- the temporary/in-memory counterpart to _glimpse_slice_group_from_cache, but PURELY cache-only BY DEFAULT (NO WebSocket, NO slice-group config, NO Phase 2/3/4; render_tags postfix_policy='slice' is the ONE exception: ap:IMPPTX routes it through the FULL Stage-1 funnel build_stage1_base_tree with one _resolve_slice_group_config(None) read for the live postfix words + the real f8_global_never_expand_tags list, surfacing Phase-2 warnings / pruned-zombie count / body_suppressed_ids exactly like the persisted slice path). Resolves root_uuid prefix-tolerantly via the shared Layer-1 primitive resolve_uuid_like_node_handle, loads the /nodes-export cache, and dispatches on mode: 'gather' -> gather_tags_in_subtree (returns the sorted tag list; NO render); 'render_tags' -> build_tag_predicate (Option B prefix-family, NO postfix/deprecation semantics BY DEFAULT) -> build_selected_subtree_from_cache -> shared render tail; 'render_search' -> build_search_predicate (shlex 'smart' | 'regex') -> build_selected_subtree_from_cache -> shared render tail. match_scope (SELECTION-stage scope knob: 'name' = title only | 'name_and_note' = default title+body) is validated loudly at this boundary then threaded into ALL THREE modes' harvest/predicate (gather_tags_in_subtree / build_tag_predicate / build_search_predicate) and echoed in render_scope.lightning.match_scope. This is the THIRD cell of the Stage-1 SELECTION truth table (slice=is_slice_member, raw-dump=lambda True, lightning-rod=custom predicate), running Phase-1-only and skipping presentation policy BY DEFAULT. since='curated' is rejected here (no slice tag set defines 'curated'); live-GUI-sync is never supported. Reuses render_stage2_filter_sort verbatim, so Lightning Rod output is structurally identical to every other cache-sourced GLIMPSE.,
+#   comment=LIGHTNING ROD internal orchestrator -- the temporary/in-memory counterpart to _glimpse_slice_group_from_cache, but PURELY cache-only BY DEFAULT (NO WebSocket, NO slice-group config, NO Phase 2/3/4; render_tags postfix_policy='slice' is the ONE exception: ap:IMPPTX routes it through the FULL Stage-1 funnel build_stage1_base_tree with one _resolve_slice_group_config(None) read for the live postfix words + the real f8_global_never_expand_tags list, surfacing Phase-2 warnings / pruned-zombie count / body_suppressed_ids exactly like the persisted slice path). Resolves root_uuid prefix-tolerantly via the shared Layer-1 primitive resolve_uuid_like_node_handle, loads the /nodes-export cache, and dispatches on mode: 'gather' -> gather_tags_in_subtree (returns the sorted tag list; NO render); 'render_tags' -> build_tag_predicate (Option B prefix-family, NO postfix/deprecation semantics BY DEFAULT) -> build_selected_subtree_from_cache -> shared render tail; 'render_search' -> build_search_predicate (shlex 'smart' | 'regex') -> build_selected_subtree_from_cache -> shared render tail. match_scope (SELECTION-stage scope knob: 'name' = title only | 'name_and_note' = default title+body) is validated loudly at this boundary then threaded into ALL THREE modes' harvest/predicate (gather_tags_in_subtree / build_tag_predicate / build_search_predicate) and echoed in render_scope.lightning.match_scope. This is the THIRD cell of the Stage-1 SELECTION truth table (slice=is_slice_member, raw-dump=lambda True, lightning-rod=custom predicate), running Phase-1-only and skipping presentation policy BY DEFAULT. since='curated' is rejected here (no slice tag set defines 'curated'); live-GUI-sync is never supported. The traversal pair rides the shared selection fragment ([ap:EPR86W] 4b): descend_policy builds the anchor-boundary predicate for all three render modes, and recursive=False is refused LOUDLY here -- a Lightning Rod selection is defined by its predicate over the whole scope, so a depth cap would silently change membership (render_symbols and the mutation modes dispatch above and never carry the flag). Reuses render_stage2_filter_sort verbatim, so Lightning Rod output is structurally identical to every other cache-sourced GLIMPSE.,
 # ]
 async def _lightning_rod_from_cache(
     *,
@@ -19478,6 +19504,12 @@ async def _lightning_rod_from_cache(
     recent_by: str | None = None,
     match_scope: str = "name_and_note",
     descend_policy: str = "all",
+    # [ap:EPR86W] 4b: the depth leg of the traversal pair on the Lightning
+    # Rod walking verbs. Carried in the schemas (the shared selection
+    # fragment); recursive=False is refused LOUDLY below -- a Lightning Rod
+    # selection is defined by its predicate over the WHOLE scope, so a depth
+    # cap would silently change which nodes are selected.
+    recursive: bool = True,
     symbols: "list[str] | None" = None,
     root_uuids: "list[str] | None" = None,
     favor: str = "uuid",
@@ -19564,6 +19596,15 @@ async def _lightning_rod_from_cache(
     loud-rejected by the dispatcher, not here. Default None => the whole
     projected selection.
     """
+    # [ap:EPR86W] 4b: the depth leg, refused LOUDLY before any I/O (the
+    # earliest checkpoint of the orchestrator). The membership modes are the
+    # subject; render_symbols and the mutation modes dispatch below and never
+    # carry the flag. The public boundary refuses earlier (before the push
+    # branch); this is the orchestrator backstop -- one refusal text,
+    # _lightning_recursive_refusal.
+    if not recursive:
+        return _lightning_recursive_refusal()
+
     client = get_client()
 
     _mode = str(mode or "").strip().lower()
@@ -26642,7 +26683,7 @@ _LIGHTNING_ROD_LEGACY_TOOL_DECORATOR = _legacy_tool(
 #   role=⚡ lightning_rod(mode, root_uuid, tags, query, query_mode, tag_match, postfix_policy, as_markdown, sort_by, sort_direction, headings_only, since, output_file),
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=LIGHTNING ROD public MCP tool. Thin wrapper over the internal _lightning_rod_from_cache orchestrator: rate-limit acquire, then dispatch. Modes: gather (discover tags under a root -> feeds render_tags), render_tags (Option-B prefix-family tag filter; NO deprecation/suppress/expand semantics by DEFAULT -- the opt-in postfix_policy='slice' (ap:IMPPTX) instead routes it through the FULL Stage-1 funnel build_stage1_base_tree with the live postfix words + the real f8_global_never_expand_tags list), render_search (shlex 'smart' boolean/glob OR 'regex' free-text filter), render_symbols (dynamic tag-free beacon slice from a UUID/symbol/AP-ID list). Mutation modes: ensure_beacons/remove_beacon_tags (Q3 DISK beacons) and mutate_node_tags (Q4 batch Workflowy #tag add/remove/rename on NODES by UUID/[ap:CORE] handle -- operations-only; a thin ledger wrapper over the per-node tag primitives). Render modes are cache-only; no WebSocket (except one postfix config read for render_tags 'slice'), no slice-group persistence, no Workflowy-UI. Shared render knobs mirror glimpse and flow through render_stage2_filter_sort. since='curated' rejected (no slice tag set); live-GUI-sync never supported. The grammar docstring here is the AGENT-FACING interface (the caller is an LLM building the query from natural language, so it is small+explicit+deterministic with normative examples). PUSH-TO-MODAL: push_to_modal=True + target_tab route through the SAME _glimpse_push_slice_to_modal channel the GLIMPSE tool uses (the 4th push scope cell -> apply_slice_in_dock carrying a `lightning` scope -> the ONE shared applySliceGroupIntoDock apply path), so a pushed Lightning Rod render is identical to a ribbon-triggered one; as_markdown/output_file are inapplicable to a push (returns a small ack, not content). Only the injected predicate (or, under postfix_policy='slice', the shared funnel) differs from the other cache-projection + push scopes -- the same universal pipeline.,
+#   comment=LIGHTNING ROD public MCP tool. Thin wrapper over the internal _lightning_rod_from_cache orchestrator: rate-limit acquire, then dispatch. Modes: gather (discover tags under a root -> feeds render_tags), render_tags (Option-B prefix-family tag filter; NO deprecation/suppress/expand semantics by DEFAULT -- the opt-in postfix_policy='slice' (ap:IMPPTX) instead routes it through the FULL Stage-1 funnel build_stage1_base_tree with the live postfix words + the real f8_global_never_expand_tags list), render_search (shlex 'smart' boolean/glob OR 'regex' free-text filter), render_symbols (dynamic tag-free beacon slice from a UUID/symbol/AP-ID list). Mutation modes: ensure_beacons/remove_beacon_tags (Q3 DISK beacons) and mutate_node_tags (Q4 batch Workflowy #tag add/remove/rename on NODES by UUID/[ap:CORE] handle -- operations-only; a thin ledger wrapper over the per-node tag primitives). Render modes are cache-only; no WebSocket (except one postfix config read for render_tags 'slice'), no slice-group persistence, no Workflowy-UI. Shared render knobs mirror glimpse and flow through render_stage2_filter_sort. since='curated' rejected (no slice tag set); live-GUI-sync never supported. The traversal pair rides the shared selection fragment ([ap:EPR86W] 4b): the walking verbs (gather/render_tags/render_search) carry recursive+descend_policy, and recursive=False is refused LOUDLY at the top of this body -- before the push branch, so a pushed selection cannot silently drop the request (one refusal text with the orchestrator's backstop, _lightning_recursive_refusal). The grammar docstring here is the AGENT-FACING interface (the caller is an LLM building the query from natural language, so it is small+explicit+deterministic with normative examples). PUSH-TO-MODAL: push_to_modal=True + target_tab route through the SAME _glimpse_push_slice_to_modal channel the GLIMPSE tool uses (the 4th push scope cell -> apply_slice_in_dock carrying a `lightning` scope -> the ONE shared applySliceGroupIntoDock apply path), so a pushed Lightning Rod render is identical to a ribbon-triggered one; as_markdown/output_file are inapplicable to a push (returns a small ack, not content). Only the injected predicate (or, under postfix_policy='slice', the shared funnel) differs from the other cache-projection + push scopes -- the same universal pipeline.,
 # ]
 async def _lightning_rod_legacy_impl(
     mode: str,
@@ -26664,6 +26705,9 @@ async def _lightning_rod_legacy_impl(
     target_tab: str | None = None,
     match_scope: str = "name_and_note",
     descend_policy: str = "all",
+    # [ap:EPR86W] 4b: the depth leg, threaded to the ONE lightning
+    # orchestrator (which refuses recursive=False loudly for the render modes).
+    recursive: bool = True,
     symbols: list[str | _RenderSymbolsObjectItem] | None = None,
     root_uuids: list[str] | str | None = None,
     favor: str = "uuid",
@@ -26969,6 +27013,17 @@ async def _lightning_rod_legacy_impl(
         push_to_modal=True: a small ack (``{success, pushed_to_modal,
             lightning, root_uuid, ...}``), NOT content.
     """
+    # [ap:EPR86W] 4b: the depth leg of the traversal pair on the Lightning
+    # Rod walking verbs (gather / render_tags / render_search). recursive=False
+    # is refused LOUDLY at this public boundary -- BEFORE the push branch, so
+    # a pushed selection cannot silently drop the request either. True (the
+    # default) is the historical unbounded walk and is always fine; the
+    # orchestrator keeps the same refusal as its internal backstop (one
+    # refusal text, _lightning_recursive_refusal). render_symbols and the
+    # mutation modes never carry the flag in their schemas; a direct caller
+    # passing it gets this same honest refusal.
+    if not recursive:
+        return _lightning_recursive_refusal()
     # LENIENT INGRESS COERCION (Dan, 2026): root_uuids is conceptually "single
     # OR list", but the MCP boundary otherwise rejects a bare string with a
     # pydantic list_type error BEFORE any of our code runs -- so a caller who
@@ -27201,6 +27256,9 @@ async def _lightning_rod_legacy_impl(
             recent_by=recent_by,
             match_scope=match_scope,
             descend_policy=descend_policy,
+            # [ap:EPR86W] 4b: the depth leg (refused loudly inside for the
+            # membership modes).
+            recursive=recursive,
             symbols=symbols,
             root_uuids=root_uuids,
             favor=favor,
@@ -28438,6 +28496,9 @@ def build_node_registry() -> OperationRegistry:
                 "Docks are included; completed nodes are hidden by default (the dock.peek/render "
                 "default) unless include_completed, and the Source line names how many were "
                 "skipped; name_filter selects documents, never prunes branches. "
+                "Traversal ([ap:EPR86W] 4b): a grep has no recursive/descend_policy -- subtree "
+                "mode reads the whole subtree beneath the root (child Docks included; completed "
+                "hidden by default), and scry's depth is an export cap, not a traversal leg. "
                 "PAGINATION BANNER: when has_more is true, the FIRST line of the result is the "
                 "all-caps banner naming the page, the shown match range and the exact next offset "
                 "-- informational, never an error; omitted when the result is one page. "
@@ -28989,7 +29050,18 @@ def build_node_registry() -> OperationRegistry:
                 "type": "object",
                 "properties": {
                     "root_handle": node_handle_property,
-                    "depth": {"type": ["integer", "null"]},
+                    "depth": {
+                        "type": ["integer", "null"],
+                        "description": (
+                            "Export-payload cap, NOT the render verbs' "
+                            "traversal pair: depth truncates the exported "
+                            "terrain (with size_limit, it reserves the root's "
+                            "note first). scry reads the WHOLE cached subtree "
+                            "and has no recursive/descend_policy -- for a "
+                            "depth-capped walk WITH notes use glimpse.run "
+                            "root_handle recursive=false."
+                        ),
+                    },
                     "size_limit": {"type": "integer"},
                     "output_file": {
                         "type": ["string", "null"],
@@ -36299,7 +36371,7 @@ def build_slice_group_registry() -> OperationRegistry:
         _SORT_DIRECTION_WITHOUT_SORT_BY_ERROR,
     )
     common_view_properties = {
-        "lens": {"type":["object","string"], "description":"Recursive LensSpec object or JSON object string. Merge operations are union, intersection, and ordered difference (first input minus every later input; the result is always a subset of the first input). For a true symmetric difference (all non-overlapping elements of BOTH sides, e.g. overlapping A and B, neither a subset of the other), compose: difference(union(A,B), intersection(A,B))."},
+        "lens": {"type":["object","string"], "description":"Recursive LensSpec object or JSON object string. Merge operations are union, intersection, and ordered difference (first input minus every later input; the result is always a subset of the first input). For a true symmetric difference (all non-overlapping elements of BOTH sides, e.g. overlapping A and B, neither a subset of the other), compose: difference(union(A,B), intersection(A,B)). Traversal ([ap:EPR86W] 4b): the pair's spelling here is the subtree atom's (and the {dock} form's) descend key -- the {dock} form takes a boolean (true enters child Docks, false/absent stops at them), the subtree atom takes 'all' or 'stop_at_child_anchors' (alias 'stop_at_child_docks'). There is NO top-level recursive/descend_policy on this surface: a lens is a membership selection over the whole scope, so a depth cap does not exist (a depth-capped walk with notes is glimpse.run root_handle recursive=false)."},
         "sort_by": dict(sort_by, description=_SORT_BY_DESCRIPTION),
         "sort_direction": {"type":"string", "enum":["asc","desc"], "description": _SORT_DIRECTION_DESCRIPTION},
         "recent": {"type":["string","null"], "description": _RECENT_TOKEN_DESCRIPTION},
@@ -37845,6 +37917,25 @@ def _render_view_properties() -> dict[str, Any]:
     }
 
 
+# [ap:EPR86W] 4b: the ONE public description of the traversal pair's depth
+# leg, shared by every schema that carries it (glimpse.run and the Lightning
+# Rod walking verbs gather / render_tags / render_search, all through the
+# selection fragment). One definition site; the LOUD refusals live at the
+# boundaries (glimpse.run's guard, _lightning_rod_from_cache, the ONE spec
+# normalizer) and are spelled out here so the describe always says so.
+_RECURSIVE_DESCRIPTION = (
+    "Depth leg of the traversal pair (with descend_policy, the boundary "
+    "leg). True (default) = the ordinary unbounded walk. False = the scope "
+    "root's own heading and note plus each DIRECT child's heading and note, "
+    "and nothing deeper -- child Docks and plain nodes alike; descend_policy "
+    "is then moot. A RAW-ROOT traversal policy: honoured on the bare-root "
+    "surfaces (glimpse.run root_handle, anchor.dock.render, the estate {dock} "
+    "form); a slice-group, lens or Lightning Rod selection refuses it loudly "
+    "-- its membership is defined over the whole scope, so a depth cap would "
+    "silently change it."
+)
+
+
 def _render_selection_properties() -> dict[str, Any]:
     """Return a fresh canonical selection/traversal schema fragment."""
 
@@ -37872,10 +37963,24 @@ def _render_selection_properties() -> dict[str, Any]:
             "type": "string",
             "enum": ["all", "stop_at_child_anchors", "stop_at_child_docks"],
             "description": (
-                "Low-level wire vocabulary: stop_at_child_anchors means stop at "
-                "child Anchor Docks; stop_at_child_docks is an accepted alias. "
-                "The canonical wire spelling is stop_at_child_anchors; omitted still means all."
+                "Boundary leg of the traversal pair (with recursive, the "
+                "depth leg). 'all' (the default) descends into child Anchor "
+                "Docks; 'stop_at_child_anchors' stops the walk at them -- the "
+                "boundary node itself still matches and renders as a leaf "
+                "signpost. 'stop_at_child_docks' is an accepted alias; the "
+                "canonical wire spelling is stop_at_child_anchors. Under the "
+                "depth cap (recursive=False) the boundary is moot: the cap "
+                "stops the descent first."
             ),
+        },
+        # [ap:EPR86W] 4b: the depth leg rides the shared fragment, so every
+        # verb whose schema spreads it carries the pair under dock.peek's
+        # names and values. Only the raw-root surfaces honour recursive=False;
+        # the membership refusals are loud at the boundaries and taught in
+        # _RECURSIVE_DESCRIPTION (which rides inside this fragment).
+        "recursive": {
+            "type": "boolean",
+            "description": _RECURSIVE_DESCRIPTION,
         },
     }
 
@@ -37977,25 +38082,15 @@ def build_glimpse_registry() -> OperationRegistry:
             ),
         },
         **_render_view_properties(),
+        # [ap:EPR86W] part a + 4b: the traversal pair rides the shared
+        # selection fragment (recursive since 4b) -- one definition site for
+        # glimpse.run and the Lightning Rod walking verbs alike, the same
+        # reason ancestor_notes sits here alone (this fragment is shared with
+        # the lightning_rod registry). The fragment's _RECURSIVE_DESCRIPTION
+        # spells out both the raw-root honouring and the slice/lens/lightning
+        # refusal; the boundary guard below keeps glimpse.run's own refusal
+        # loud.
         **_render_selection_properties(),
-        # [ap:EPR86W] part a: the depth leg of the traversal pair. NOT in
-        # _render_view_properties() -- that fragment is SHARED with the
-        # lightning_rod registry (the same reason ancestor_notes sits here
-        # alone); only the raw-root scope honours it, and the slice/lens
-        # refusal is spelled out in the description. Unit 4b carries the pair
-        # to the other walking verbs.
-        "recursive": {
-            "type": "boolean",
-            "description": (
-                "Depth leg of the traversal pair (with descend_policy, the "
-                "boundary leg). True (default) = the ordinary unbounded walk. "
-                "False = a RAW-ROOT render of the scope root's own heading and "
-                "note plus each DIRECT child's heading and note, and nothing "
-                "deeper -- child Docks and plain nodes alike (descend_policy "
-                "is then moot). Honoured on a bare root_handle raw dump only: "
-                "a group_handle scope or a live-DOM render refuses it loudly."
-            ),
-        },
         # U6 (ap:E03BN3) teaching flag. NOT in _render_view_properties() --
         # that fragment is SHARED with the lightning_rod registry, which
         # deliberately does not expose the flag (§4 OUT); it is added here, on
@@ -38319,6 +38414,10 @@ def build_lightning_rod_registry() -> OperationRegistry:
             "descend_policy": RenderProjectionSpec.normalize_from_glimpse_args(
                 descend_policy=params.get("descend_policy", "all")
             ).descend_policy,
+            # [ap:EPR86W] 4b: the depth leg rides the shared selection
+            # fragment's schemas (gather / render_tags / render_search); the
+            # impl refuses recursive=False loudly at its boundary.
+            "recursive": bool(params.get("recursive", True)),
             "push_to_modal": params.get("push_to_modal", False),
             "target_tab": params.get("target_tab"),
         }
@@ -38347,6 +38446,10 @@ def build_lightning_rod_registry() -> OperationRegistry:
             kwargs.pop("root_uuid", None)
             kwargs.pop("match_scope", None)
             kwargs.pop("descend_policy", None)
+            # [ap:EPR86W] 4b: render_symbols has no traversal pair (the
+            # explicit node/root set + per-item expand is the selection); the
+            # default True is dropped so its kwargs stay as before.
+            kwargs.pop("recursive", None)
         if mode != "gather":
             kwargs.update(
                 as_markdown=params.get("as_markdown", True),
@@ -38504,7 +38607,7 @@ def build_lightning_rod_registry() -> OperationRegistry:
                 "additionalProperties": False,
             },
             returns={
-                "description": "Ordinary agent return is the raw tag-outline string; modal push returns the existing structured acknowledgement."
+                "description": "Ordinary agent return is the raw tag-outline string; modal push returns the existing structured acknowledgement. Traversal pair: descend_policy='stop_at_child_anchors' bounds the walk at child Anchor Docks (the boundary Dock's own tags are still gathered, its subtree is not surveyed); recursive=False is refused loudly -- a vocabulary gather is defined over the whole scope, so a depth cap would silently change it (use glimpse.run root_handle for a depth-capped raw dump)."
             },
             examples=(
                 {"call": {"verb": "gather", "params": {"root_handle": "UUID"}}, "note": "Feed chosen tags into render_tags."},
@@ -38553,7 +38656,7 @@ def build_lightning_rod_registry() -> OperationRegistry:
                 "additionalProperties": False,
             },
             returns={
-                "description": render_returns["description"] + " postfix_policy='none' is pure family membership; 'slice' applies the full persisted-slice Stage-1 policy and requires a reachable tab for live postfix config."
+                "description": render_returns["description"] + " postfix_policy='none' is pure family membership; 'slice' applies the full persisted-slice Stage-1 policy and requires a reachable tab for live postfix config. Traversal pair: descend_policy='stop_at_child_anchors' bounds the walk at child Anchor Docks (the boundary node still matches and renders as a leaf signpost); recursive=False is refused loudly -- a selection is defined over the whole scope, so a depth cap would silently change membership (glimpse.run root_handle takes a depth-capped raw dump)."
             },
             examples=(
                 {"call": {"verb": "render_tags", "params": {"root_handle": "UUID", "tags": ["monitor"]}}},
@@ -38588,7 +38691,7 @@ def build_lightning_rod_registry() -> OperationRegistry:
                 "additionalProperties": False,
             },
             returns={
-                "description": render_returns["description"] + " Smart grammar is case-insensitive: bare terms are ANDed; OR separates alternatives; leading - or ! negates; quoted phrases are exact; * and ? are globs. Examples: 'monitor dell', 'invoice OR receipt -draft', and '\"27 inch monitor\"'."
+                "description": render_returns["description"] + " Smart grammar is case-insensitive: bare terms are ANDed; OR separates alternatives; leading - or ! negates; quoted phrases are exact; * and ? are globs. Examples: 'monitor dell', 'invoice OR receipt -draft', and '\"27 inch monitor\"'. Traversal pair: descend_policy='stop_at_child_anchors' bounds the walk at child Anchor Docks (the boundary node still matches and renders as a leaf signpost); recursive=False is refused loudly -- a selection is defined over the whole scope, so a depth cap would silently change membership (glimpse.run root_handle takes a depth-capped raw dump)."
             },
             examples=(
                 {"call": {"verb": "render_search", "params": {"root_handle": "UUID", "query": "invoice OR receipt -draft"}}},
@@ -38671,7 +38774,7 @@ def build_lightning_rod_registry() -> OperationRegistry:
                 "additionalProperties": False,
             },
             returns={
-                "description": render_returns["description"] + " Items accept strings or exactly one of {uuid, symbol} plus optional boolean expand; AP-IDs are accepted in this ephemeral read mode. Unresolved/ambiguous/out-of-scope items remain non-fatal and are reported in-band and structurally; the in-band report prints candidate handles SHORT (paste-backable, lengthened just enough to be unique) while the structured resolution_report keeps full UUIDs. Suppression is absolute: candidates under a #wfy-suppress'd ancestor are dropped before bucketing (all_suppressed), the same rule every beacon symbol resolution (beacon.snippet, beacon.resolve, beacon.tags.ensure/remove) follows; the list is read from the connected Workflowy tab. Markdown-only remains implementation-enforced when as_markdown=false is supplied. `render_nodes`: the same capability, named for nodes. tier/context_lines/tail_lines select the body disclosure per the shared symbols_properties vocabulary: 'slice' (default) shows each node's own note; 'metadata' exactly the snippet size header line; 'context' the beacon comment + def line + first context_lines lines and a trailer row pointing at the rest -- MCP-return only (refused with push_to_modal, output_file, or headings_only)."
+                "description": render_returns["description"] + " Items accept strings or exactly one of {uuid, symbol} plus optional boolean expand; AP-IDs are accepted in this ephemeral read mode. Unresolved/ambiguous/out-of-scope items remain non-fatal and are reported in-band and structurally; the in-band report prints candidate handles SHORT (paste-backable, lengthened just enough to be unique) while the structured resolution_report keeps full UUIDs. Suppression is absolute: candidates under a #wfy-suppress'd ancestor are dropped before bucketing (all_suppressed), the same rule every beacon symbol resolution (beacon.snippet, beacon.resolve, beacon.tags.ensure/remove) follows; the list is read from the connected Workflowy tab. Markdown-only remains implementation-enforced when as_markdown=false is supplied. `render_nodes`: the same capability, named for nodes. tier/context_lines/tail_lines select the body disclosure per the shared symbols_properties vocabulary: 'slice' (default) shows each node's own note; 'metadata' exactly the snippet size header line; 'context' the beacon comment + def line + first context_lines lines and a trailer row pointing at the rest -- MCP-return only (refused with push_to_modal, output_file, or headings_only). Traversal: recursive/descend_policy are NOT accepted here -- the selection is an explicit node/root set (per-item expand is the depth knob; the roots' LCA is the projection root), not a descendant walk, so either flag is refused by the closed schema."
             },
             examples=(
                 {"call": {"verb": "render_symbols", "params": {"root_handles": "UUID", "symbols": ["handler", {"uuid": "[ap:K7M2QF]", "expand": True}]}}},
@@ -38709,7 +38812,7 @@ def build_lightning_rod_registry() -> OperationRegistry:
                 "additionalProperties": False,
             },
             returns={
-                "description": render_returns["description"] + " `render_nodes`: the same capability as render_symbols, named for nodes. Without root_handles every item must resolve as a NODE (UUID, its unique prefixes, bracketed hex, or [ap:CORE]) -- a mapped code symbol then needs explicit root_handles, or beacon.resolve first; one node renders alone with its note, several nodes share their LCA spine, and disjoint trees are a loud error. tier/context_lines/tail_lines ride the same shared symbols_properties vocabulary (render_nodes delegates to the ONE render_symbols path)."
+                "description": render_returns["description"] + " `render_nodes`: the same capability as render_symbols, named for nodes. Without root_handles every item must resolve as a NODE (UUID, its unique prefixes, bracketed hex, or [ap:CORE]) -- a mapped code symbol then needs explicit root_handles, or beacon.resolve first; one node renders alone with its note, several nodes share their LCA spine, and disjoint trees are a loud error. tier/context_lines/tail_lines ride the same shared symbols_properties vocabulary (render_nodes delegates to the ONE render_symbols path). Traversal: recursive/descend_policy are NOT accepted here -- the selection is an explicit node/root set (per-item expand is the depth knob), not a descendant walk, so either flag is refused by the closed schema."
             },
             examples=(
                 {"call": {"verb": "render_nodes", "params": {"symbols": ["[ap:K7M2QF]"]}}, "note": "Render one Anchor Point alone: the node itself is the default scope."},

@@ -103,6 +103,9 @@ def test_lightning_four_verbs_translate_to_one_legacy_authority(monkeypatch):
         "root_uuid": "R",
         "match_scope": "name",
         "descend_policy": "all",
+        # [ap:EPR86W] 4b: the depth leg rides the impl kwargs (default True;
+        # False is refused loudly at the impl boundary).
+        "recursive": True,
         "push_to_modal": False,
         "target_tab": None,
     }
@@ -129,6 +132,9 @@ def test_lightning_four_verbs_translate_to_one_legacy_authority(monkeypatch):
         "root_uuid": "R",
         "match_scope": "name",
         "descend_policy": "stop_at_child_anchors",
+        # [ap:EPR86W] 4b: the depth leg rides the impl kwargs (default True;
+        # False is refused loudly at the impl boundary).
+        "recursive": True,
         "push_to_modal": True,
         "target_tab": "spine",
         "tags": ["topic"],
