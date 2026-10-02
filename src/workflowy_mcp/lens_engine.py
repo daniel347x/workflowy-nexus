@@ -9,10 +9,12 @@ from .f8_slice_policy import (
     DEFAULT_AUTO_EXPAND_POSTFIX,
     DEFAULT_DEPRECATED_POSTFIX,
     DEFAULT_SUPPRESS_POSTFIX,
+    _ancestor_chain_ids,
     build_selected_subtree_from_cache,
     build_slice_subtree_from_cache,
     build_stage1_base_tree,
     compute_lca_from_cache,
+    is_descendant_of_any_root,
     normalize_slice_group_tags,
 )
 from .lens_spec import (
@@ -437,48 +439,58 @@ def build_lens_result_tree(
 
 # @beacon[
 #   id=mcp-api@lens-scaffold-ancestor-ids,
-#   role=ƒ lens_scaffold_ancestor_ids(tree, input_root_ids),
+#   role=ƒ lens_scaffold_ancestor_ids(tree, input_root_ids, cache_by_id),
 #   slice_labels=nexus--mcp-api,slices,
 #   kind=ast,
-#   comment=[ap:I506WY] THE lens-scaffold computation: the ids of the FINAL lens tree's connective nodes that lie OUTSIDE every input root's subtree -- i.e. the ancestor path above the lens's input roots (the LCA down to each input root, input roots excluded). Fed by _project_render_lens_from_cache (per-atom resolved_root_uuids + the final, post-sift tree) to the materializer's fourth body-suppression cause (lens_scaffold_ancestor_emit_body_false), so a merge-union/lens render shows that scaffolding HEADINGS-ONLY even in document order while input roots and their subtrees keep their notes. A node below an input root is member-region (never scaffold) even when it sits above ANOTHER nested input root -- the member region is everything at-or-below the topmost input roots. Pure; shadow walk; no I/O.,
+#   comment=[ap:I506WY] THE lens-scaffold computation: FINAL-tree ids strictly above an input root in the PINNED CACHE parent chain, excluding every input root's member region. Fed by _project_render_lens_from_cache (per-atom resolved roots + final post-sift tree + pinned cache) to the materializer's existing lens-scaffold cause. An input root absent from the final tree still protects all its descendants; if the final root is at-or-below an input root the scaffold set is empty. Distant-LCA connective paths stay heading-only by default; nested input roots never suppress an outer root's member notes. Reuses the canonical ancestor-chain/descendant predicates; pure, no I/O or second suppression path.,
 # ]
 def lens_scaffold_ancestor_ids(
     tree: dict[str, Any] | None,
     input_root_ids: Iterable[str],
+    cache_by_id: Mapping[str, dict[str, Any]] | None = None,
 ) -> frozenset[str]:
     """Ids of the final lens tree's connective scaffolding ABOVE the input roots.
 
-    A node is scaffold iff it appears in ``tree`` and is NOT a
-    descendant-or-self of any id in ``input_root_ids``. Every leaf of a lens
-    result lives at-or-below some atom's resolved root, so every such node is
-    pure connective ancestor (``[ap:I506WY]``: the ancestor path above the
-    input roots renders headings-only; member nodes are unaffected). In the
-    degenerate single-root case the LCA IS the input root, so the set is
-    empty and the render is unchanged. Pure.
+    Classify against the pinned parent graph, not the truncated final tree:
+    an input root may be absent because the effective leaves' LCA is below
+    it. Only strict ancestors of an input root can be scaffold, and nodes
+    at-or-below ANY input root remain member region (nested roots included).
+    The two-argument form retains tree-only compatibility for existing pure
+    callers; production supplies the full pinned cache. Both use the SAME
+    ancestor-chain and descendant predicates. Pure; inputs never mutated.
     """
 
     roots = {str(r).strip() for r in (input_root_ids or ()) if str(r).strip()}
     if not isinstance(tree, dict) or not roots:
         return frozenset()
 
-    scaffold: set[str] = set()
-    # Iterative member-region walk: ``inside`` is True at-or-below the first
-    # input root reached on a root->leaf path. A nested input root keeps the
-    # region inside (its ancestors between the outer root and it stay member
-    # region, matching "the input roots and their subtrees are unaffected").
-    stack: list[tuple[dict[str, Any], bool]] = [(tree, False)]
+    tree_ids: set[str] = set()
+    tree_cache: dict[str, dict[str, Any]] = {}
+    stack: list[tuple[dict[str, Any], str | None]] = [(tree, None)]
     while stack:
-        node, inside = stack.pop()
+        node, parent_id = stack.pop()
         if not isinstance(node, dict):
             continue
         node_id = str(node.get("id") or "").strip()
-        node_inside = inside or (node_id in roots)
-        if not node_inside and node_id:
-            scaffold.add(node_id)
+        if node_id:
+            tree_ids.add(node_id)
+            if cache_by_id is None:
+                tree_cache[node_id] = {"id": node_id, "parent_id": parent_id}
         for child in node.get("children") or []:
             if isinstance(child, dict):
-                stack.append((child, node_inside))
-    return frozenset(scaffold)
+                stack.append((child, node_id or parent_id))
+
+    graph = tree_cache if cache_by_id is None else cache_by_id
+    strict_ancestors = {
+        ancestor
+        for root_id in roots
+        for ancestor in _ancestor_chain_ids(graph, root_id)[:-1]
+    }
+    return frozenset(
+        node_id
+        for node_id in tree_ids & strict_ancestors
+        if not is_descendant_of_any_root(graph, node_id, roots)
+    )
 
 
 __all__ = [
