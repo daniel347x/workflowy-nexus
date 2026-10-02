@@ -182,8 +182,12 @@ def test_anchor_registry_metadata_aliases_domain_codes_and_registration():
         "point.extract", "point.assign_id", "point.remove_id", "point.resolve",
         "point.read", "point.touch", "point.promote",
     ]
-    assert registry.resolve("dock.create").param_aliases == {"parent_uuid": "parent_handle"}
-    assert registry.resolve("dock.update").param_aliases == {"node_id": "dock_handle"}
+    assert registry.resolve("dock.create").param_aliases == {
+        "parent_uuid": "parent_handle", "name": "topic", "note": "description",
+    }
+    assert registry.resolve("dock.update").param_aliases == {
+        "node_id": "dock_handle", "name": "topic", "note": "description",
+    }
     assert "dock_families_ambiguous" in registry.resolve("dock.update").domain_error_codes
     assert "dock_family_not_on_node" in registry.resolve("dock.update").domain_error_codes
     assert registry.resolve("dock.render").param_aliases == {"since": "recent", "tail": "recent"}
@@ -296,6 +300,123 @@ def test_dock_peek_harmless_headings_only_is_dropped_at_the_gate(monkeypatch):
         dispatch_operation(registry, "dock.peek", {"dock_handle": "D", "headings": True})
     )
     assert slip["error"]["code"] == "forbidden_parameter"
+
+
+def test_dock_create_name_note_aliases_and_optional_description(monkeypatch):
+    """Unit 7A (VBIKIZ): dock.create accepts name=topic and note=description
+    through the ONE existing param_aliases layer, and description is optional
+    (default empty) so {name, parent_handle, local} alone creates the Dock.
+    On the pre-fix tree (07c744d) every alias call below was refused with
+    forbidden_parameter and the bare-topic call failed the required
+    description check."""
+    calls = []
+
+    async def dock_create(topic, description="", parent=None, local=False,
+                          extra=None, tab=None, *, favorite=False):
+        calls.append(("create", topic, description, parent, local, extra, tab))
+        return {"success": True, "root_node_ids": ["D"]}
+
+    monkeypatch.setattr(server, "_anchor_dock_create_impl", dock_create)
+    registry = server.build_anchor_registry()
+
+    # Done-when 1: {name, parent_handle, local} and nothing else.
+    ack = asyncio.run(
+        dispatch_operation(
+            registry, "dock.create", {"name": "T", "parent_handle": "P", "local": True}
+        )
+    )
+    assert ack["changed"] is True
+    assert calls[-1][1] == "T"
+    assert calls[-1][2] == ""  # description defaulted to empty
+    assert calls[-1][3] == "P" and calls[-1][4] is True
+
+    # Done-when 3 (first half): description alone is no longer required.
+    asyncio.run(dispatch_operation(registry, "dock.create", {"topic": "T"}))
+    assert calls[-1][1] == "T" and calls[-1][2] == ""
+
+    # Done-when 2: note sets the description.
+    asyncio.run(
+        dispatch_operation(registry, "dock.create", {"topic": "T", "note": "D"})
+    )
+    assert calls[-1][1] == "T" and calls[-1][2] == "D"
+
+    # Mixed spellings in one call are accepted too.
+    asyncio.run(
+        dispatch_operation(
+            registry, "dock.create", {"name": "T", "description": "D"}
+        )
+    )
+    assert calls[-1][1] == "T" and calls[-1][2] == "D"
+
+    # Done-when 4: alias + canonical together is the alias system's existing
+    # conflict error (wording asserted so the test distinguishes the alias
+    # conflict from the pre-fix unknown-parameter refusal).
+    for conflict_params in (
+        {"name": "N", "topic": "T"},
+        {"topic": "T", "description": "D", "note": "N"},
+    ):
+        bad = asyncio.run(
+            dispatch_operation(registry, "dock.create", conflict_params)
+        )
+        assert bad["error"]["code"] == "forbidden_parameter"
+        assert "conflict" in bad["error"]["message"]
+        assert "pass only canonical" in bad["error"]["message"]
+    assert len(calls) == 4  # both conflicts rejected at the gate
+
+
+def test_dock_update_name_note_aliases(monkeypatch):
+    """Unit 7A (VBIKIZ): dock.update takes the same name=topic and
+    note=description aliases for consistency (pre-fix: forbidden_parameter
+    unknown-parameter refusals on both)."""
+    calls = []
+
+    async def dock_update(handle, topic=None, description=None, local=None,
+                          tab=None, *, favorite=None, families=None):
+        calls.append(("update", handle, topic, description))
+        return {"success": True, "no_op": False}
+
+    monkeypatch.setattr(server, "_anchor_dock_update_impl", dock_update)
+    registry = server.build_anchor_registry()
+
+    ack = asyncio.run(
+        dispatch_operation(
+            registry, "dock.update", {"dock_handle": "D", "name": "New", "note": "Desc"}
+        )
+    )
+    assert ack["operation"] == "anchor.dock.update"
+    assert calls[-1] == ("update", "D", "New", "Desc")
+
+    # Single alias spellings.
+    asyncio.run(
+        dispatch_operation(registry, "dock.update", {"dock_handle": "D", "name": "N2"})
+    )
+    assert calls[-1] == ("update", "D", "N2", None)
+    asyncio.run(
+        dispatch_operation(
+            registry, "dock.update", {"dock_handle": "D", "note": "D2"}
+        )
+    )
+    assert calls[-1] == ("update", "D", None, "D2")
+
+    # Alias + canonical together: the existing conflict error, wording
+    # asserted (pre-fix this refusal was an unknown-parameter one).
+    bad = asyncio.run(
+        dispatch_operation(
+            registry, "dock.update", {"dock_handle": "D", "name": "A", "topic": "B"}
+        )
+    )
+    assert bad["error"]["code"] == "forbidden_parameter"
+    assert "conflict" in bad["error"]["message"]
+    bad = asyncio.run(
+        dispatch_operation(
+            registry,
+            "dock.update",
+            {"dock_handle": "D", "note": "A", "description": "B"},
+        )
+    )
+    assert bad["error"]["code"] == "forbidden_parameter"
+    assert "conflict" in bad["error"]["message"]
+    assert len(calls) == 3  # both conflicts rejected at the gate
 
 
 def test_dock_list_include_local_and_canonical_rows(monkeypatch):
