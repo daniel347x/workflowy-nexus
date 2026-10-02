@@ -238,15 +238,17 @@ def test_peek_compact_global_ap_padding_blank_rows_and_suffixes():
     )
     lines = out.splitlines()
     assert lines[0] == (
-        "TODO — 3 children · AP-IDs aligned left · show_ids=true adds UUID prefixes · "
-        "detail='full' for JSON"
+        "TODO — 3 children · AP-IDs aligned left · [xxxxxxxx] short UUID handle on rows "
+        "without an AP-ID · detail='full' for JSON"
     )
     body = out.split("\n\n", 1)[1].splitlines()
     # Variable-length AP cores pad to the widest displayed id string.
     # These serializer-only fixtures omit new metrics: unknown is explicit.
     assert body[0] == "[ap:LONGERCORE9] Decorated task ▸0 · desc:? · self:? · tree:?"
     assert body[1] == "[ap:S]" + " " * 11 + "Sub Dock ▸4 · desc:? · self:? · tree:? ⚓"
-    assert body[2] == " " * 17 + "Local child Dock ▸0 · desc:? · self:? · tree:? ⚓ Ⓛ"
+    # [ap:0M6VP8] peek half: the AP-less row carries the short UUID handle
+    # by default, so it is never handle-less.
+    assert body[2] == " " * 17 + "[33333333] Local child Dock ▸0 · desc:? · self:? · tree:? ⚓ Ⓛ"
 
 
 def test_peek_compact_omits_ap_column_when_no_points_have_ap_ids():
@@ -265,8 +267,10 @@ def test_peek_compact_omits_ap_column_when_no_points_have_ap_ids():
         ],
     )
     body = out.split("\n\n", 1)[1].splitlines()
-    # No APs means width zero: no phantom column, separator or UUID fallback.
-    assert body == ["Plain child ▸1 · desc:? · self:? · tree:?"]
+    # No APs means width zero: no phantom AP column or separator -- but an
+    # AP-less row is never handle-less ([ap:0M6VP8] peek half): the short
+    # UUID handle shows by default.
+    assert body == ["[44444444] Plain child ▸1 · desc:? · self:? · tree:?"]
 
 
 def test_peek_compact_ap_shows_once_and_emoji_before_ap_survives():
@@ -308,10 +312,26 @@ def test_peek_compact_uuid_mode_keeps_ap_left_and_uuid_in_body():
         show_ids=True,
     )
     assert out.splitlines()[0].startswith(
-        "D — 1 child · AP-IDs aligned left · [xxxxxxxx] UUID prefixes in body"
+        "D — 1 child · AP-IDs aligned left · [xxxxxxxx] short UUID handle on every row"
     )
     # AP is always left; the optional UUID is ordinary body content.
     assert out.split("\n\n", 1)[1] == "[ap:ABC123] [66666666] Named point ▸0 · desc:? · self:? · tree:?"
+
+
+def test_peek_compact_default_handle_lengthens_when_the_prefix_collides():
+    # CF-22/O3: peek routes through the ONE shortener (unique_short_uuid_prefix),
+    # so a colliding 8-hex prefix is lengthened just enough to paste back
+    # and resolve uniquely -- never silently wrong.
+    colliding_a = "deadbeef-1111-4111-8111-111111111111"
+    colliding_b = "deadbeef-2222-4222-8222-222222222222"
+    out = srv._render_dock_peek_raw_text(
+        dock_name="D",
+        root_note="",
+        rows=[{"uuid": colliding_a, "ap_id": None, "name": "First twin", "child_count": 0}],
+        uuid_prefix_collisions=srv.build_uuid_prefix_collisions([colliding_a, colliding_b]),
+    )
+    body = out.split("\n\n", 1)[1].splitlines()
+    assert body == ["[deadbeef1] First twin ▸0 · desc:? · self:? · tree:?"]
 
 
 def test_peek_compact_description_excerpt_and_knobs():

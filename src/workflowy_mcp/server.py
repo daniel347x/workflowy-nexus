@@ -55,6 +55,7 @@ from .client.api_client_core import (
 from .client.api_client_nexus import (
     _anchor_target_guard_error,
     _classify_node_map_state,
+    build_uuid_prefix_collisions,
     LeadingEmojiMutation,
     ProtectedNameViolation,
     _compose_protected_name,
@@ -63,6 +64,7 @@ from .client.api_client_nexus import (
     _short_handle_prefix,
     _split_leading_ap_handle,
     resolve_uuid_like_node_handle,
+    unique_short_uuid_prefix,
     unwrap_bracketed_uuid_handle,
 )
 from .carto_job_governance import (  # noqa: E402
@@ -29831,10 +29833,10 @@ def _dock_peek_description_excerpt(root_note: Any) -> str | None:
 
 # @beacon[
 #   id=mcp-api@render-dock-peek-raw-text,
-#   role=ƒ _render_dock_peek_raw_text(dock_name, root_note, rows, show_ids, show_counts, show_description, max_chars, max_description_chars, root_metrics, recursive, descend_policy, selection, sort),
+#   role=ƒ _render_dock_peek_raw_text(dock_name, root_note, rows, show_ids, show_counts, show_description, max_chars, max_description_chars, root_metrics, recursive, descend_policy, selection, sort, root_uuid, uuid_prefix_collisions, parent_handles),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Pure compact Dock-peek serializer. One globally padded AP-only column over visible rows; blank for missing APs, no column if none. Names are shown in full (trailing #tags included) -- max_chars is an opt-in middle-ellipsis budget, 0/None = unlimited. The Dock's own '> …' description excerpt is budgeted SEPARATELY (max_description_chars, default 256, CF-MST-015; the name budget never touches it and show_description=false still suppresses it entirely). Only the trimmed body indents (four spaces per real node depth) and only while the rows are the plain document-order walk: a recent-N selection or a timestamp sort renders FLAT (a timestamp order is not a tree order; depth stays in the JSON). The header names the selection/order, including 'N completed hidden' whenever the default completed-exclusion removed rows (recency views AND the plain inventory alike, U6/J11). Optional UUID prefixes live in the body, not the AP column. Four source metrics and Dock/favorite/local/completed flags (marker order ⚓ ⭐ Ⓛ ✓; ⭐ only on a Dock row) with a policy-aware legend. No acquisition, source mutation, document rendering or traversal decisions.,
+#   comment=Pure compact Dock-peek serializer. One globally padded AP-only column over visible rows; blank for missing APs, no column if none. Names are shown in full (trailing #tags included) -- max_chars is an opt-in middle-ellipsis budget, 0/None = unlimited. The Dock's own '> …' description excerpt is budgeted SEPARATELY (max_description_chars, default 256, CF-MST-015; the name budget never touches it and show_description=false still suppresses it entirely). Only the trimmed body indents (four spaces per real node depth) and only while the rows are the plain document-order walk: a recent-N selection or a timestamp sort renders FLAT (a timestamp order is not a tree order), and UTAERZ shows the nesting per row there instead -- one ' ← in ‹parent handle›' hint (the parent's [ap:CORE], else its short UUID) on every row whose parent is not the peeked Dock (parent_handles is the impl's precomputed map; depth stays in the JSON). The header names the selection/order, including 'N completed hidden' whenever the default completed-exclusion removed rows (recency views AND the plain inventory alike, U6/J11). Row handles ([ap:0M6VP8] peek half): rows without an AP-ID show a bracketed short UUID handle in the body by default; show_ids=true adds it to every row; both route through the ONE shortener unique_short_uuid_prefix over the caller's uuid_prefix_collisions index (CF-22/O3), never a second shortener. Four source metrics and Dock/favorite/local/completed flags (marker order ⚓ ⭐ Ⓛ ✓; ⭐ only on a Dock row) with a policy-aware legend. No acquisition, source mutation, document rendering or traversal decisions.,
 # ]
 def _render_dock_peek_raw_text(
     *,
@@ -29851,6 +29853,9 @@ def _render_dock_peek_raw_text(
     descend_policy: str = "stop_at_child_anchors",
     selection: dict[str, Any] | None = None,
     sort: dict[str, Any] | None = None,
+    root_uuid: str | None = None,
+    uuid_prefix_collisions: dict[str, list[str]] | None = None,
+    parent_handles: dict[str, str] | None = None,
 ) -> str:
     """Keep one AP-only column left; indent only the trimmed body by node depth."""
     from .dock_peek_metrics import (
@@ -29872,23 +29877,23 @@ def _render_dock_peek_raw_text(
     if recent_active:
         child_noun = selection_phrase
         if recursive:
-            child_noun += f" (recursive; {recursive_note}; flat, depth in JSON)"
+            child_noun += f" (recursive; {recursive_note}; flat, parent shown per row)"
         count_prefix = ""
     else:
         child_noun = f"rows (recursive; {recursive_note})" if recursive else ("child" if count == 1 else "children")
         if timestamp_order:
             child_noun += f" · {selection_phrase}"
             if recursive:
-                child_noun += " · flat, depth in JSON"
+                child_noun += " · flat, parent shown per row"
         elif selection_phrase:
             # Document order: selection_phrase is exactly " · N completed
             # hidden" when the default exclusion removed rows ("" otherwise).
             child_noun += selection_phrase
         count_prefix = f"{count} "
     id_note = (
-        "AP-IDs aligned left · [xxxxxxxx] UUID prefixes in body"
+        "AP-IDs aligned left · [xxxxxxxx] short UUID handle on every row"
         if show_ids
-        else "AP-IDs aligned left · show_ids=true adds UUID prefixes"
+        else "AP-IDs aligned left · [xxxxxxxx] short UUID handle on rows without an AP-ID"
     )
     root_suffix = format_dock_peek_metrics(root_metrics) if show_counts and root_metrics is not None else ""
     header = (
@@ -29952,9 +29957,28 @@ def _render_dock_peek_raw_text(
         if row.get("completed"):
             suffix += " ✓"
         name = _middle_ellipsis(name, max_chars)
+        # UTAERZ: a flat view (recent-N or timestamp order) is not a tree
+        # order, so nesting is shown per row instead: a short parent hint on
+        # every row whose parent is not the peeked Dock itself. Document
+        # order keeps the indentation and never adds hints.
+        if flat:
+            parent_id = row.get("parent_id")
+            if parent_id and root_uuid and parent_id != root_uuid:
+                hint = (parent_handles or {}).get(parent_id)
+                if hint:
+                    name = f"{name} ← in {hint}"
         indent = "    " * int(row.get("depth") or 0) if (recursive and not flat) else ""
         ap_column = id_str.ljust(width) + " " if width else ""
-        uuid_prefix = f"[{_short_handle_prefix(row.get('uuid'))}] " if show_ids else ""
+        # [ap:0M6VP8] peek half: a usable handle on EVERY row. Default: the
+        # short UUID handle only on rows without an AP-ID (those rows would
+        # otherwise have no handle at all); show_ids=true adds it to every
+        # row. One shortener, 4g's unique_short_uuid_prefix (CF-22/O3), so a
+        # peek handle pastes back and resolves exactly like a rendered heading.
+        if show_ids or not id_str:
+            short = unique_short_uuid_prefix(row.get("uuid"), uuid_prefix_collisions)
+            uuid_prefix = f"[{short}] " if short else ""
+        else:
+            uuid_prefix = ""
         lines.append(f"{ap_column}{indent}{uuid_prefix}{name}{suffix}")
     return "\n".join(lines)
 
@@ -30604,7 +30628,7 @@ async def _anchor_dock_demote_impl(
 #   role=⚡ _anchor_dock_peek_impl(dock_handle, target_tab, detail, show_ids, show_counts, show_description, max_chars, recursive, descend_policy, recent, recent_by, sort_by, sort_direction, include_completed),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Dock-peek read-only inventory front: existing one config read/resolver/pinned map and owned source-metrics index. Direct children remain default; recursive=true uses real node depth and stops at nested Docks unless descend_policy='all' explicitly opens them (global and local alike). Rows carry the FULL node name verbatim (trailing #tags included; title/tags split alongside) plus the item's own created_at/modified_at. recent=N selects the N newest walked rows on recent_by (default modified) and sort_by/sort_direction order the whole inventory -- one pure policy (apply_dock_peek_recency) applied between the walk and BOTH renderers so compact and detail='full' select identical items; neither knob given = document order, unchanged. Completed rows are marked but HIDDEN by default on EVERY view -- recency, timestamp sort, and the plain document-order inventory alike (U6/J11; include_completed=true opts back in) -- the filter lives solely inside the policy. detail='full' additionally carries the Dock's untruncated one-line 'description'; the compact '> …' excerpt budgets it at 256 chars. Totals always cover the full subtree. No new live reads, mutation claims, cache publication, renderer or broker path.,
+#   comment=Dock-peek read-only inventory front: existing one config read/resolver/pinned map and owned source-metrics index. Direct children remain default; recursive=true uses real node depth and stops at nested Docks unless descend_policy='all' explicitly opens them (global and local alike). Rows carry the FULL node name verbatim (trailing #tags included; title/tags split alongside), the item's own created_at/modified_at, and parent_id (UTAERZ: the walked parent, so the flat recent/timestamp compact view shows a per-row ' ← in ‹parent handle›' hint for rows whose parent is not the peeked Dock; document order keeps indentation and no hints). Row handles ([ap:0M6VP8] peek half): rows without an AP-ID show a bracketed short UUID handle in the body by default; show_ids=true adds it to every row -- both through the ONE shortener unique_short_uuid_prefix over a build_uuid_prefix_collisions index built once per call from the same pinned cache map (CF-22/O3; parent hints use the same authority, the parent's [ap:CORE] when it carries one). recent=N selects the N newest walked rows on recent_by (default modified) and sort_by/sort_direction order the whole inventory -- one pure policy (apply_dock_peek_recency) applied between the walk and BOTH renderers so compact and detail='full' select identical items; neither knob given = document order, unchanged. Completed rows are marked but HIDDEN by default on EVERY view -- recency, timestamp sort, and the plain document-order inventory alike (U6/J11; include_completed=true opts back in) -- the filter lives solely inside the policy. detail='full' additionally carries the Dock's untruncated one-line 'description'; the compact '> …' excerpt budgets it at 256 chars. Totals always cover the full subtree. No new live reads, mutation claims, cache publication, renderer or broker path.,
 # ]
 async def _anchor_dock_peek_impl(
     dock_handle: str,
@@ -30633,7 +30657,7 @@ async def _anchor_dock_peek_impl(
     ``modified``, default ``modified`` -- the item's OWN timestamp) and
     implies ``sort_by=recent_by`` unless overridden; the presentation is
     ascending (oldest first) like every default -- ``sort_direction='desc'``
-    (newest first) is an explicit opt-in, never implied. ``sort_by`` alone
+    (newest first) is an explicit opt-in, never implied.     ``sort_by`` alone
     reorders the whole inventory (same ascending default); neither given =
     document order. Completed rows are hidden by
     default on EVERY view -- they neither consume ``recent`` slots nor
@@ -30641,8 +30665,9 @@ async def _anchor_dock_peek_impl(
     inventory (U6/J11) -- unless ``include_completed=true`` lists them
     again with their ✓ marker. With ``recursive=true``
     the selection is taken from every walked row (``descend_policy``
-    respected) and the output is flat in timestamp order -- ``depth`` stays
-    as data, ancestors are never injected or counted.
+    respected) and the output is flat in timestamp order -- ``depth`` and
+    ``parent_id`` stay as data (the flat compact view shows the parent per
+    row: ``← in ‹handle›``), ancestors are never injected or counted.
     """
     if not isinstance(recursive, bool):
         raise _AnchorOperationError("invalid_parameter_combination", "recursive must be a boolean")
@@ -30727,9 +30752,12 @@ async def _anchor_dock_peek_impl(
     # Owned ID lists/scalars only; never annotate or sort source nodes.
     children_by_parent, metrics = build_dock_peek_index(nodes_by_id, resolved)
     rows: list[dict[str, Any]] = []
-    pending = [(child_id, 0) for child_id in reversed(children_by_parent.get(resolved, ()))]
+    # UTAERZ: each walked row carries its parent_id so the flat (recent /
+    # timestamp) compact view can show a per-row parent hint; the JSON keeps
+    # it as data on every view.
+    pending = [(child_id, 0, resolved) for child_id in reversed(children_by_parent.get(resolved, ()))]
     while pending:
-        child_id, depth = pending.pop()
+        child_id, depth, parent_id = pending.pop()
         child = nodes_by_id[child_id]
         raw_name = str(child.get("name") or child.get("nm") or "")
         plain_name, child_tags = split_name_and_tags(raw_name)
@@ -30740,6 +30768,7 @@ async def _anchor_dock_peek_impl(
         rows.append(
             {
                 "uuid": child_id,
+                "parent_id": parent_id,
                 "ap_id": (
                     f"[ap:{_anchor_leading_ap_core(raw_name)}]"
                     if _anchor_leading_ap_core(raw_name)
@@ -30763,7 +30792,7 @@ async def _anchor_dock_peek_impl(
         )
         if recursive and (descend_policy == "all" or not child_verdict.get("is_anchor")):
             pending.extend(
-                (descendant, depth + 1)
+                (descendant, depth + 1, child_id)
                 for descendant in reversed(children_by_parent.get(child_id, ()))
             )
     # SKWSXO: ONE recency policy between the walk and BOTH renderers, so the
@@ -30780,6 +30809,30 @@ async def _anchor_dock_peek_impl(
         sort_direction=sort_direction,
         include_completed=include_completed,
     )
+    # [ap:0M6VP8] peek half + UTAERZ parent hints: one collision index over
+    # the SAME pinned cache map the handles resolve against (4g's precedent:
+    # built once per call beside the child counts), so a displayed short
+    # handle pastes back and resolves uniquely. Parent handles are computed
+    # only for the parents actually displayed (the parent's [ap:CORE] when
+    # it carries one, else its short UUID).
+    uuid_prefix_collisions = build_uuid_prefix_collisions(list(nodes_by_id.keys()))
+    parent_handles: dict[str, str] = {}
+    for row in rows:
+        hint_parent = row.get("parent_id")
+        if (
+            not hint_parent
+            or hint_parent == resolved
+            or hint_parent in parent_handles
+            or hint_parent not in nodes_by_id
+        ):
+            continue
+        parent_node = nodes_by_id[hint_parent]
+        parent_name = str(parent_node.get("name") or parent_node.get("nm") or "")
+        parent_core = _anchor_leading_ap_core(parent_name)
+        if parent_core:
+            parent_handles[hint_parent] = f"[ap:{parent_core}]"
+        else:
+            parent_handles[hint_parent] = f"[{unique_short_uuid_prefix(hint_parent, uuid_prefix_collisions)}]"
     root_note = str(root.get("note") or root.get("no") or "")
     if detail == "full":
         return {
@@ -30809,6 +30862,9 @@ async def _anchor_dock_peek_impl(
         descend_policy=descend_policy,
         selection=selection,
         sort=sort,
+        root_uuid=resolved,
+        uuid_prefix_collisions=uuid_prefix_collisions,
+        parent_handles=parent_handles,
     )
 
 
@@ -33328,14 +33384,16 @@ def build_anchor_registry() -> OperationRegistry:
                 "descend_policy='all' enters global/local Docks too. ⚓ Dock; ⭐ favorite; Ⓛ local; "
                 "✓ completed. "
                 "Four source metrics on rows/header. AP-IDs form one padded left column; "
-                "show_ids=true adds UUID prefixes. detail='full' returns JSON."
+                "a row without an AP-ID shows a [xxxxxxxx] short UUID handle by default "
+                "(show_ids=true adds the handle to every row); in flat recent/timestamp "
+                "views each row shows its parent (← in ‹handle›). detail='full' returns JSON."
             ),
             side_effects=("pure_read",), async_mode="never",
             params_schema={
                 "type": "object",
                 "properties": {
                     "dock_handle": handle,
-                    "recursive": {"type": "boolean", "default": False, "description": "List descendants in actual node hierarchy/document order (four spaces per level), not compressed Dock-only ancestry. Default false lists direct children only, regardless of descend_policy. Both compact/full; no pagination. Combined with recent/sort_by the output is FLAT in timestamp order (depth kept as JSON data; ancestors never injected or counted)."},
+                    "recursive": {"type": "boolean", "default": False, "description": "List descendants in actual node hierarchy/document order (four spaces per level), not compressed Dock-only ancestry. Default false lists direct children only, regardless of descend_policy. Both compact/full; no pagination. Combined with recent/sort_by the output is FLAT in timestamp order (depth kept as JSON data; each row shows its parent per row instead; ancestors never injected or counted)."},
                     "descend_policy": {"type": "string", "enum": ["all", "stop_at_child_anchors"], "default": "stop_at_child_anchors", "description": "With recursive=true: default stop_at_child_anchors emits nested Docks as marked leaf signposts; all explicitly enters them, global and local alike. Same traversal vocabulary as glimpse; local condition on the existing peek walk, not a separate renderer."},
                     "recent": {"type": ["integer", "null"], "description": "Most-recent N: keep only the N newest walked rows by recent_by -- a SELECTION that never reorders by itself: the presentation stays ascending (oldest first) like every default. Implies sort_by=recent_by unless overridden; pass sort_direction='desc' for a newest-first feed. Same items in compact and full. Completed children never consume slots by default -- see include_completed. Ad-hoc to-do use: recent=20 (attention) or recent=20, recent_by='created' (arrivals); add sort_direction='desc' to read either newest-first."},
                     "recent_by": {"type": ["string", "null"], "enum": ["created", "modified", None], "description": "Recency basis for recent=N: the item's OWN created_at or modified_at (int epoch seconds). Default 'modified'. Requires recent."},
@@ -33343,7 +33401,7 @@ def build_anchor_registry() -> OperationRegistry:
                     "sort_direction": {"type": ["string", "null"], "enum": ["asc", "desc", None], "description": "asc = oldest first (the default EVERYWHERE -- a bare sort_by and recent=N alike); desc = newest first (explicit opt-in only, never implied). The header always states which."},
                     "include_completed": {"type": "boolean", "default": False, "description": "Applies to EVERY view -- the plain document-order inventory as well as recency views (recent=N or a timestamp sort_by). Default false hides completed children everywhere: they consume no recency slots and no longer appear in the document-order inventory either -- completing a to-do modifies it, so time-ordered views would otherwise fill with ✓ rows and the inventory would hide what is left to do. selection.completed_excluded counts the hidden ones and the compact header says 'N completed hidden'. true lists them again with their ✓ marker (the escape hatch)."},
                     "detail": {"type": ["string", "null"], "enum": ["compact", "full", None], "description": "compact (default): raw-text inventory; full: structured rows, recursion flag, root_metrics, selection and sort."},
-                    "show_ids": {"type": "boolean", "description": "Compact-mode: add bracketed 8-char UUID prefixes to the indented body. The globally aligned left column ALWAYS contains only intact AP-IDs, blank when absent; if no displayed row has an AP-ID the column disappears. Default false: no UUID fallback."},
+                    "show_ids": {"type": "boolean", "description": "Compact-mode: add the bracketed short UUID handle to EVERY row (rows without an AP-ID already carry it by default, so they are never handle-less). The handle is the unique short form (8 hex, lengthened just enough when the pinned cache carries a colliding prefix), so it pastes back and resolves. The globally aligned left column ALWAYS contains only intact AP-IDs, blank when absent; if no displayed row has an AP-ID the column disappears. Default false: the handle appears only on AP-less rows."},
                     "show_counts": {"type": "boolean", "default": True, "description": "Compact-mode: show all four source metrics on rows and the Dock header (children, descendants, self size, subtree size)."},
                     "show_description": {"type": "boolean", "description": "Compact-mode: show the Dock's one-line description excerpt (default true). The excerpt carries its own 256-char middle-ellipsis budget, independent of max_name_chars; false suppresses it entirely."},
                     "max_name_chars": {"type": ["integer", "null"], "description": "Opt-in compact-mode middle-ellipsis budget per displayed NAME (Dock header and rows). Default null/0 = unlimited: names are shown in full, trailing #tags included, however long. Never applies to the description excerpt (own fixed 256-char default; detail='full' returns it untruncated as 'description'). Compact-only: rejected with detail='full'. Does not limit rows or alter metric values."},
@@ -33356,10 +33414,14 @@ def build_anchor_registry() -> OperationRegistry:
                 "(description = the Dock's metadata-stripped one-line note text, untruncated, null when blank). "
                 "Compact layout: max AP-ID width over displayed rows only, right padding outside the closing bracket, "
                 "one separator space (none if width zero), then four spaces per node depth and the trimmed body "
-                "(flat -- no indentation -- under recent or a timestamp sort_by; the header names the selection/order). "
+                "(flat -- no indentation -- under recent or a timestamp sort_by; the header names the selection/order, "
+                "and each row whose parent is not the peeked Dock carries a ' ← in ‹handle›' parent hint, the parent's "
+                "[ap:CORE] or its short UUID). "
                 "The compact '> …' description excerpt is budgeted at 256 chars (middle-ellipsis); names are never budgeted by default. "
-                "Optional UUIDs are body content, never AP-column substitutes. "
-                "Rows carry uuid/ap_id/name (the FULL name verbatim, trailing #tags included)/title (tag-stripped)/tags/"
+                "UUID handles are body content, never AP-column substitutes: rows without an AP-ID show a bracketed short "
+                "UUID handle by default; show_ids=true adds it to every row (the unique short form, lengthened when the "
+                "pinned cache carries a colliding prefix, so it pastes back and resolves). "
+                "Rows carry uuid/ap_id/parent_id/name (the FULL name verbatim, trailing #tags included)/title (tag-stripped)/tags/"
                 "is_dock/is_local_dock/is_favorite_dock/has_children/child_count, depth (direct children=0), completed, descendant_count, "
                 "self_bytes, subtree_bytes, created_at and modified_at (the item's own int epoch seconds, null if absent). "
                 "selection = {recent, recent_by, candidates (the eligible pool before trimming), selected, completed_excluded}; sort = {by, direction}. "

@@ -38,7 +38,9 @@ def test_one_global_width_across_ten_groups_and_four_levels(show_ids):
     for row, line in zip(source, lines):
         ap = row["ap_id"] or ""
         expected_body = f"Group {source.index(row) // 5} depth {row['depth']}"
-        optional_uuid = f"[{row['uuid'][:8]}] " if show_ids else ""
+        # [ap:0M6VP8] peek half: rows WITHOUT an AP-ID carry the short UUID
+        # handle by default; show_ids=true adds it to every row.
+        optional_uuid = f"[{row['uuid'][:8]}] " if (show_ids or not ap) else ""
         assert line == ap.ljust(width) + " " + "    " * row["depth"] + optional_uuid + expected_body
         if ap:
             assert line.startswith(ap)  # never indented or padded inside brackets
@@ -55,15 +57,47 @@ def test_no_ap_anywhere_means_zero_column_width(show_ids):
         {"uuid": "abcdef01-1111-4111-8111-111111111111", "name": "\tChild\t", "depth": 4},
     ]
     lines = body_rows(source, show_ids=show_ids)
-    assert lines == (
-        ["[12345678] Parent", "                [abcdef01] Child"]
-        if show_ids else ["Parent", "                Child"]
-    )
+    # The AP column stays zero-width (no phantom column or separator), but an
+    # AP-less row is never handle-less: the short UUID handle is the default.
+    assert lines == ["[12345678] Parent", "                [abcdef01] Child"]
 
 
 def test_ap_decoration_and_internal_title_spaces_survive_outer_trim():
     source = [{"uuid": R, "ap_id": "[ap:ABC123]", "name": "  🔱 [ap:ABC123] Title   with spaces  ", "depth": 2}]
     assert body_rows(source) == ["[ap:ABC123]         🔱 Title   with spaces"]
+
+
+def test_flat_view_shows_parent_hint_per_row_and_document_order_does_not():
+    # UTAERZ: in a flat view (recent-N / timestamp order) every row whose
+    # parent is not the peeked Dock carries a ' ← in ‹parent handle›' hint;
+    # the plain document-order peek keeps its indentation and adds none.
+    source = [
+        {"uuid": "aaaaaaaa-1111-4111-8111-111111111111", "ap_id": None,
+         "name": "Direct child", "depth": 0, "parent_id": "ROOT"},
+        {"uuid": "bbbbbbbb-1111-4111-8111-111111111111", "ap_id": None,
+         "name": "Nested child", "depth": 1, "parent_id": "aaaaaaaa-1111-4111-8111-111111111111"},
+    ]
+    flat = server._render_dock_peek_raw_text(
+        dock_name="Dock", root_note="", rows=source, recursive=True, show_counts=False,
+        selection={"recent": 2, "recent_by": "modified", "candidates": 2, "selected": 2, "completed_excluded": 0},
+        sort={"by": "modified", "direction": "asc"},
+        root_uuid="ROOT",
+        parent_handles={"aaaaaaaa-1111-4111-8111-111111111111": "[aaaaaaaa]"},
+    )
+    assert "flat, parent shown per row" in flat.splitlines()[0]
+    body = flat.split("\n\n", 1)[1].splitlines()
+    # Direct child: parent IS the peeked Dock, so no hint.
+    assert body[0] == "[aaaaaaaa] Direct child"
+    assert body[1] == "[bbbbbbbb] Nested child ← in [aaaaaaaa]"
+    doc_order = server._render_dock_peek_raw_text(
+        dock_name="Dock", root_note="", rows=source, recursive=True, show_counts=False,
+        root_uuid="ROOT",
+    )
+    assert "parent shown per row" not in doc_order
+    doc_body = doc_order.split("\n\n", 1)[1].splitlines()
+    assert doc_body[0] == "[aaaaaaaa] Direct child"
+    assert doc_body[1] == "    [bbbbbbbb] Nested child"
+    assert "← in" not in doc_order
 
 
 @pytest.mark.parametrize("policy", ["stop_at_child_anchors", "all"])

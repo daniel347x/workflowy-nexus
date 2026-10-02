@@ -286,16 +286,34 @@ def test_recursive_recent_selects_from_all_walked_rows_flat_with_depth_as_data(m
     result = _peek(detail="full", recursive=True, recent=2)
     # U3: selection unchanged (BB 960, C 900); presentation ascending.
     assert [(row["uuid"], row["depth"]) for row in result["rows"]] == [("C", 0), ("BB", 1)]
+    # UTAERZ: every row carries its walked parent, in the JSON too.
+    assert {row["uuid"]: row["parent_id"] for row in result["rows"]} == {"C": "D0", "BB": "B"}
     assert result["selection"]["candidates"] == 6  # A B BB C D E -- ancestors never re-injected
     # Ancestors are not counted: B (BB's parent) is not in the result.
     assert "B" not in {row["uuid"] for row in result["rows"]}
     compact = _peek(detail="compact", recursive=True, recent=2, show_counts=False)
     body = _body(compact)
-    # Flat: no four-space indentation even though BB has depth 1.
-    assert body[0] == "Charlie #later"
-    assert body[1] == "Bravo child"
-    assert "flat, depth in JSON" in compact.splitlines()[0]
+    # Flat: no four-space indentation even though BB has depth 1 -- UTAERZ
+    # shows the nesting per row instead (BB's hint names its parent B) and
+    # AP-less rows carry their short UUID handle by default.
+    assert body[0] == "[C] Charlie #later"
+    assert body[1] == "[BB] Bravo child ← in [B]"
+    assert "flat, parent shown per row" in compact.splitlines()[0]
     assert "2 most recent by modified of 6 descendants" in compact.splitlines()[0]
+
+
+def test_parent_id_survives_the_recency_policy_row_copies():
+    rows = [
+        {"uuid": "r", "parent_id": "ROOT", "created_at": 100, "modified_at": 500, "depth": 0},
+        {"uuid": "n", "parent_id": "r", "created_at": 400, "modified_at": 450, "depth": 1},
+    ]
+    selected, _selection, _sort = apply_dock_peek_recency(
+        rows, recent=1, recent_by=None, sort_by=None, sort_direction=None
+    )
+    # UTAERZ: the policy returns owned row COPIES; parent_id must survive
+    # them so the flat compact view can hint and the JSON can carry it.
+    assert [row["uuid"] for row in selected] == ["r"]
+    assert selected[0]["parent_id"] == "ROOT"
 
 
 def test_recursive_recent_respects_descend_policy_all(monkeypatch):
@@ -314,10 +332,11 @@ def test_whole_inventory_timestamp_sort_reorders_everything_and_flattens(monkeyp
     assert result["sort"] == {"by": "created", "direction": "desc"}
     compact = _peek(detail="compact", recursive=True, sort_by="modified", show_counts=False)
     header = compact.splitlines()[0]
-    assert "6 rows (recursive; stops at nested Docks) · sorted by modified (oldest first) · flat, depth in JSON" in header
-    # Flat: BB (depth 1) sits directly after the padded AP column, no indent.
+    assert "6 rows (recursive; stops at nested Docks) · sorted by modified (oldest first) · flat, parent shown per row" in header
+    # Flat: BB (depth 1) sits directly after the padded AP column, no indent,
+    # with its default short handle and its UTAERZ parent hint.
     pad = " " * len("[ap:AAAAAA]") + " "
-    assert pad + "Bravo child" in _body(compact)
+    assert pad + "[BB] Bravo child ← in [B]" in _body(compact)
     assert pad + "    Bravo child" not in _body(compact)
 
 
@@ -326,8 +345,9 @@ def test_no_knobs_is_unchanged_document_order_with_indentation(monkeypatch):
     compact = _peek(detail="compact", recursive=True, show_counts=False)
     body = _body(compact)
     assert body[0] == "[ap:AAAAAA] Alpha #topic-x #due"
-    assert body[1].endswith("Bravo")
-    assert body[2].endswith("    Bravo child")  # document order keeps the indent
+    assert body[1].endswith("[B] Bravo")  # AP-less rows carry the short UUID handle by default
+    assert body[2].endswith("    [BB] Bravo child")  # document order keeps the indent
+    assert "← in" not in compact  # and the plain document-order peek never hints
     assert compact.splitlines()[0].startswith("TODO Dock #wfy-ns — 6 rows (recursive; stops at nested Docks) · ")
 
 
