@@ -195,7 +195,7 @@ def _lower_long_form(data: dict, surface: str) -> SimpleFormResult:
 #   id=simple-form@normalize,
 #   slice_labels=nexus--mcp-api,
 #   kind=ast,
-#   comment=ONE pure simple-form grammar for estate notes/calls, glimpse render_spec and render-only lens ingress. Parcels: group/dock/tags/symbols/node/subtree simple forms, the {ref,kind} qualified alias, and the estate-only {lens} sugar; file/uri, path/URI strings and in-parcel settings keys refuse with teaching errors. Lowers to existing requests; no cache, transport, Dock classification or rendering.,
+#   comment=ONE pure simple-form grammar for estate notes/calls, glimpse render_spec and render-only lens ingress. Parcels: group/dock/tags/symbols/node/subtree simple forms, the {ref,kind} qualified alias, and the estate-only {lens} sugar; the {dock} parcel also takes recursive (ap:EPR86W part a: the depth leg, spec-consuming surfaces only -- the lens subtree atom has no recursion knob) beside descend; file/uri, path/URI strings and in-parcel settings keys refuse with teaching errors. Lowers to existing requests; no cache, transport, Dock classification or rendering.,
 # ]
 def normalize_simple_form(raw: Any, *, surface: str) -> SimpleFormResult:
     """Interpret one entry, retaining formal requests verbatim and owning copies."""
@@ -303,6 +303,13 @@ def normalize_simple_form(raw: Any, *, surface: str) -> SimpleFormResult:
         allowed = {form, "alias"}
     else:
         allowed = {form, "alias", "descend" if form == "dock" else "root"}
+        # [ap:EPR86W] part a: the depth leg of the traversal pair rides the
+        # dock parcel on the spec-consuming surfaces only. The lens subtree
+        # atom has no recursion knob (a membership/slice render is unbounded
+        # by construction), so the slice_group surface refuses the key via
+        # the usual unknown-key error rather than silently dropping it.
+        if form == "dock" and surface in {"estate_call", "estate_note", "glimpse_run"}:
+            allowed.add("recursive")
     if set(data) - allowed:
         return invalid(f"unknown keys on {form} form: {sorted(map(str, set(data) - allowed))}")
     value = data[form]
@@ -334,9 +341,20 @@ def normalize_simple_form(raw: Any, *, surface: str) -> SimpleFormResult:
             return invalid("dock must be a non-empty node handle")
         if "descend" in data and not isinstance(data["descend"], bool):
             return invalid("Dock descend must be a JSON boolean (true or false)")
+        if "recursive" in data and not isinstance(data["recursive"], bool):
+            return invalid("Dock recursive must be a JSON boolean (true or false)")
         root = text = value.strip()
         policy = "all" if data.get("descend", False) else "stop_at_child_anchors"
         spec = {"root_uuid": root, "descend_policy": policy}
+        # [ap:EPR86W] part a: the depth leg of the traversal pair, named and
+        # valued exactly like dock.peek's. Emitted ONLY when explicitly False
+        # (the deserializer treats an absent key as True -- the default), so
+        # today's parcels lower to byte-identical specs. The lens atom has no
+        # recursion knob; the key is only accepted on the spec-consuming
+        # surfaces (see the allowed-keys note above), where the lens is
+        # unused.
+        if data.get("recursive", True) is False:
+            spec["recursive"] = False
         # The public token is canonical; parse_lens_spec owns conversion to
         # the historical engine token. No engine comparison changes.
         lens = {"kind": "subtree", "root_handle": root, "descend": policy}

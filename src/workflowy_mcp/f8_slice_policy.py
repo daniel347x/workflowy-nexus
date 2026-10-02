@@ -2214,7 +2214,7 @@ def build_anchor_boundary_predicate(
 #   id=f8policy@phase1-build-subtree,
 #   slice_labels=slices,
 #   kind=ast,
-#   comment=THE generic Stage-1 SELECTION primitive: walk the /nodes-export cache subtree under root_uuid, admit a node iff member_predicate(node) is True, and build the minimal connective subtree (every admitted node + all ancestors up to and including root_uuid, children priority-ordered). Returns a nested {id,name,note,children} root, or None if root_uuid is absent from the cache. Every cache-sourced selection source converges here by supplying its own admit predicate over ONE tree-walk machinery: slice groups (the is_slice_member closure, via the build_slice_subtree_from_cache wrapper), the raw-dump root GLIMPSE (member_all -> lambda node: True), and Lightning Rod tag/text-search predicates. Two orthogonal TRAVERSAL policies ride alongside the membership predicate: exclude_completed prunes a completed CHILD at admit time (its whole subtree becomes invisible; no downstream --expand can un-hide it), and boundary_predicate is a stop-recursion boundary (a child satisfying it is still visited/admitted and anchors the connective spine, but the walk does not descend into it -- it renders as a leaf). Both policies exempt the root by construction (each is tested only when deciding whether to descend into a CHILD).,
+#   comment=THE generic Stage-1 SELECTION primitive: walk the /nodes-export cache subtree under root_uuid, admit a node iff member_predicate(node) is True, and build the minimal connective subtree (every admitted node + all ancestors up to and including root_uuid, children priority-ordered). Returns a nested {id,name,note,children} root, or None if root_uuid is absent from the cache. Every cache-sourced selection source converges here by supplying its own admit predicate over ONE tree-walk machinery: slice groups (the is_slice_member closure, via the build_slice_subtree_from_cache wrapper), the raw-dump root GLIMPSE (member_all -> lambda node: True), and Lightning Rod tag/text-search predicates. Two orthogonal TRAVERSAL policies ride alongside the membership predicate: exclude_completed prunes a completed CHILD at admit time (its whole subtree becomes invisible; no downstream --expand can un-hide it), and boundary_predicate is a stop-recursion boundary (a child satisfying it is still visited/admitted and anchors the connective spine, but the walk does not descend into it -- it renders as a leaf). Both policies exempt the root by construction (each is tested only when deciding whether to descend into a CHILD). A THIRD traversal policy, max_depth (ap:EPR86W part a; the spec's recursive=false maps to 1): the walk descends only while the CURRENT node's depth < max_depth (root = depth 0), so max_depth=1 renders the root + its DIRECT children and nothing deeper -- child Docks and plain nodes alike; descend_policy is moot under the cap (the cap stops the descent first). The same gate stops the materialize recursion, so a capped node is childless in the output by construction. None (the default) is the ordinary unbounded walk -- byte-for-byte prior behavior; only the raw-root surfaces thread the cap (a membership selection is unbounded by construction and refuses recursive=false loudly at the spec normalizer).,
 # ]
 def build_selected_subtree_from_cache(
     cache_by_id: dict[str, dict[str, Any]],
@@ -2223,6 +2223,7 @@ def build_selected_subtree_from_cache(
     *,
     exclude_completed: bool = False,
     boundary_predicate: "Callable[[dict[str, Any]], bool] | None" = None,
+    max_depth: int | None = None,
 ) -> dict[str, Any] | None:
     """Generic Phase-1 SELECTION: minimal connective subtree by a predicate.
 
@@ -2271,6 +2272,25 @@ def build_selected_subtree_from_cache(
     The same boundary set also stops the ``materialize`` recursion, so a
     boundary is guaranteed childless in the output even if a deeper descendant
     would otherwise re-attach via the ancestor-keep pass.
+
+    ``max_depth`` (default None) is a THIRD distinct traversal policy, the
+    depth-cap leg of the ``recursive`` traversal flag ([ap:EPR86W] part a; the
+    spec's ``recursive=False`` maps to ``max_depth=1``). The walk descends only
+    while the CURRENT node's depth is below the cap (the root is depth 0), so
+    ``max_depth=1`` renders the root plus its DIRECT children and nothing
+    deeper -- child Docks and plain nodes alike, exactly ``dock.peek``'s
+    ``recursive=False`` semantics (``descend_policy`` is moot under the cap:
+    the depth gate stops the descent before any boundary could). The same gate
+    stops the ``materialize`` recursion, so a capped node is childless in the
+    output even if a deeper descendant were marked 'keep' via another path.
+    Like the other two policies the ROOT is exempt by construction (the gate
+    is tested when deciding whether to descend FROM a node, never on the root
+    itself). None (the default) is the ordinary unbounded walk -- byte-for-byte
+    prior behavior. Only the RAW-ROOT surfaces thread a cap today (dock.render,
+    glimpse.run root_handle, the estate {dock} form, and the push/modal path
+    that re-projects their spec); a membership selection (slice groups, lenses,
+    Lightning Rod) is unbounded by construction and refuses ``recursive=False``
+    loudly at the spec normalizer.
     """
     if root_uuid not in cache_by_id:
         return None
@@ -2295,7 +2315,7 @@ def build_selected_subtree_from_cache(
     # boundary_predicate is supplied.
     boundary_ids: set[str] = set()
 
-    def collect(nid: str) -> None:
+    def collect(nid: str, depth: int = 0) -> None:
         node = cache_by_id.get(nid)
         if node is None:
             return
@@ -2308,6 +2328,16 @@ def build_selected_subtree_from_cache(
         # boundary root still renders its immediate subtree -- root-exempt like
         # the completed policy.
         if nid in boundary_ids:
+            return
+        # DEPTH CAP (ap:EPR86W part a; recursive=False -> max_depth=1). Tested
+        # when deciding whether to descend FROM a node (root = depth 0), so the
+        # root itself is exempt by construction -- the same root-exempt shape
+        # as the completed and boundary policies. Under the cap neither the
+        # completed test nor the boundary test below is reached for a capped
+        # node's children: the walk simply stops. The cap is the STRONGER
+        # policy: descend_policy is moot under recursive=False, exactly as on
+        # dock.peek.
+        if max_depth is not None and depth >= max_depth:
             return
         for ch in children_by_parent.get(nid, []):
             cid = _node_id(ch)
@@ -2332,7 +2362,7 @@ def build_selected_subtree_from_cache(
             # visible signpost; its descendants are pruned from this projection.
             if boundary_predicate is not None and boundary_predicate(ch):
                 boundary_ids.add(cid)
-            collect(cid)
+            collect(cid, depth + 1)
 
     collect(root_uuid)
 
@@ -2351,7 +2381,7 @@ def build_selected_subtree_from_cache(
     keep.add(root_uuid)  # root always kept as the connective anchor
 
     # 3. Materialize the pruned nested subtree (only kept nodes).
-    def materialize(nid: str) -> dict[str, Any] | None:
+    def materialize(nid: str, depth: int = 0) -> dict[str, Any] | None:
         node = cache_by_id.get(nid)
         if node is None or nid not in keep:
             return None
@@ -2368,9 +2398,13 @@ def build_selected_subtree_from_cache(
         # deeper descendant were marked 'keep' via another path.
         if nid in boundary_ids:
             return out
+        # DEPTH CAP: same gate as collect(), so a depth-capped node is ALWAYS
+        # childless in the output (mirrors the boundary guarantee).
+        if max_depth is not None and depth >= max_depth:
+            return out
         for ch in children_by_parent.get(nid, []):
             cid = _node_id(ch)
-            child = materialize(cid) if cid else None
+            child = materialize(cid, depth + 1) if cid else None
             if child is not None:
                 out["children"].append(child)
         return out
@@ -3071,7 +3105,7 @@ def render_tags_outline(tags: "Iterable[str] | None") -> str:
 #   id=f8policy@phase1-build-subtree-wrapper,
 #   slice_labels=slices,
 #   kind=ast,
-#   comment=SLICE-GROUP wrapper over the generic build_selected_subtree_from_cache: it supplies the slice-group admit predicate so the generic primitive does the tree walk. member_all=True -> lambda node: True (the raw-dump: every descendant is a member); otherwise -> the is_slice_member closure (per-prefix membership, deprecated-excluding, NAME-only or NAME+NOTE per match_scope). exclude_completed and boundary_predicate thread straight through to the generic primitive's traversal policies. Callers: the slice-group GLIMPSE, the Apply-slice modal, and (via member_all) the raw-dump root GLIMPSE.,
+#   comment=SLICE-GROUP wrapper over the generic build_selected_subtree_from_cache: it supplies the slice-group admit predicate so the generic primitive does the tree walk. member_all=True -> lambda node: True (the raw-dump: every descendant is a member); otherwise -> the is_slice_member closure (per-prefix membership, deprecated-excluding, NAME-only or NAME+NOTE per match_scope). exclude_completed, boundary_predicate and max_depth (ap:EPR86W part a: the raw-dump recursive=false depth cap; a membership projection is unbounded by construction) thread straight through to the generic primitive's traversal policies. Callers: the slice-group GLIMPSE, the Apply-slice modal, and (via member_all) the raw-dump root GLIMPSE.,
 # ]
 def build_slice_subtree_from_cache(
     cache_by_id: dict[str, dict[str, Any]],
@@ -3086,6 +3120,7 @@ def build_slice_subtree_from_cache(
     exclude_completed: bool = False,
     match_scope: str = "name_and_note",
     boundary_predicate: "Callable[[dict[str, Any]], bool] | None" = None,
+    max_depth: int | None = None,
 ) -> dict[str, Any] | None:
     """Build the minimal SLICE subtree from the cache (Phase 1, no DOM).
 
@@ -3122,6 +3157,14 @@ def build_slice_subtree_from_cache(
     a LEAF and does NOT descend into its subtree (root exempt). This is how a
     raw-dump (``member_all``) or slice projection stops at child anchors -- see
     :func:`build_anchor_boundary_predicate`.
+
+    ``max_depth`` (default None) threads straight through to the generic
+    primitive's THIRD traversal policy (ap:EPR86W part a): a depth cap where
+    the root is depth 0, so ``1`` renders the root + its direct children only
+    (the spec's ``recursive=False`` maps here). Only the raw-dump surfaces
+    (``member_all=True``) thread a cap today; a membership projection is
+    unbounded by construction and refuses ``recursive=False`` loudly at the
+    spec normalizer.
     """
     active_prefixes = list(active_prefixes)
     if member_all:
@@ -3144,6 +3187,7 @@ def build_slice_subtree_from_cache(
         member_predicate,
         exclude_completed=exclude_completed,
         boundary_predicate=boundary_predicate,
+        max_depth=max_depth,
     )
 
 

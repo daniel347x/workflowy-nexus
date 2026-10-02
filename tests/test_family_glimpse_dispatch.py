@@ -123,6 +123,9 @@ def test_glimpse_wrapper_zero_arg_and_translation_contract(monkeypatch):
         "push_to_modal": True,
         "match_scope": "name",
         "descend_policy": "stop_at_child_anchors",
+        # [ap:EPR86W] part a: the depth leg defaults True at the handler (the
+        # unbounded historical walk; a raw-root-only knob).
+        "recursive": True,
         "render_spec": "modal",
         "allow_anchor_dock": True,
         # U6 (ap:E03BN3): the teaching flag defaults False at the registry
