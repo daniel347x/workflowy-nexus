@@ -1017,12 +1017,40 @@ def _apply_harmless_param_drop(
     return normalized
 
 
+# 9a ([ap:G2UALX]): THE empty-output stub. A public verb whose whole result
+# is a bare whitespace-only string (raw Markdown / plain text) returns the
+# literal "(empty)" -- an empty string is indistinguishable from a fault or a
+# client-side fill-in stub; a literal marker is not. JSON is out by
+# construction (a dict result is its own envelope, with its own empty
+# representation). Applied ONCE per public boundary -- in
+# _dispatch_operation_core._invoke (consolidated) and the legacy profile's
+# single wrapper seam (_wrap_legacy_cache_operation_boundary) -- always on
+# the RAW handler result BEFORE the result finalizer, so an advisory,
+# correction echo or paging banner prepended above the body can never hide a
+# blank body from the stub (sequencing caveat C1). Never wired per verb,
+# never a side channel.
+EMPTY_RESULT_STUB = "(empty)"
+
+
+def stub_empty_text_result(result: Any) -> Any:
+    """9a ([ap:G2UALX]): the one pure empty-output stub.
+
+    A whitespace-only ``str`` result (``''`` included) becomes the literal
+    ``(empty)``; every other shape passes through byte-identically. Pure;
+    one implementation shared by the consolidated funnel and the legacy
+    wrapper seam.
+    """
+    if isinstance(result, str) and not result.strip():
+        return EMPTY_RESULT_STUB
+    return result
+
+
 # @beacon[
 #   id=mcp-api@dispatch-operation,
 #   role=⚡ dispatch_operation(registry, verb, params, error_logger, operation_boundary),
 #   slice_labels=nexus--mcp-api,ra-coherence,
 #   kind=ast,
-#   comment=One public family-dispatch and immediate failure-documentation funnel. The unchanged _dispatch_operation_core owns validation, admission, cache boundaries, handlers and advisory/exception hooks. After it returns, explicit success=false outcomes for known verbs receive the existing describe_full document on a new top-level envelope; successes and unknown verbs pass through. No new cache, transport, mutation, job or validation-classification path. 23db916f: the core also resets the per-operation handle-correction echo state (handle_corrections.reset_handle_corrections) right before each handler invocation, so a result can only echo THIS operation's prefix-adoption corrections.,
+#   comment=One public family-dispatch and immediate failure-documentation funnel. The unchanged _dispatch_operation_core owns validation, admission, cache boundaries, handlers and advisory/exception hooks. After it returns, explicit success=false outcomes for known verbs receive the existing describe_full document on a new top-level envelope; successes and unknown verbs pass through. No new cache, transport, mutation, job or validation-classification path. 23db916f: the core also resets the per-operation handle-correction echo state (handle_corrections.reset_handle_corrections) right before each handler invocation, so a result can only echo THIS operation's prefix-adoption corrections. 9a ([ap:G2UALX]): _invoke applies the ONE pure empty-output stub (stub_empty_text_result / EMPTY_RESULT_STUB) to the raw handler result BEFORE the finalizer -- a whitespace-only bare-string body becomes the literal '(empty)' (dicts untouched), so a prepended advisory or correction line can never hide a blank body from the stub; the legacy profile applies the same helper at its single wrapper seam.,
 # ]
 async def dispatch_operation(
     registry: OperationRegistry,
@@ -1194,6 +1222,11 @@ async def _dispatch_operation_core(
             result = await result
         else:
             raise TypeError("operation handler did not return an awaitable")
+        # 9a ([ap:G2UALX]): the empty-output stub runs on the RAW handler
+        # result, BEFORE the finalizer (sequencing caveat C1) -- a finalizer
+        # that prepends advisory/echo/banner lines above the body must never
+        # hide a blank body from the stub.
+        result = stub_empty_text_result(result)
         if result_finalizer is not None:
             finalized = result_finalizer(spec, result)
             if inspect.isawaitable(finalized):

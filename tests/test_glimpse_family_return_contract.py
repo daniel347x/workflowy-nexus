@@ -362,3 +362,98 @@ def test_lightning_rod_error_stays_structured(monkeypatch):
     reply = asyncio.run(srv.lightning_rod(mode="render_tags", root_uuid=_ROOT))
     assert isinstance(reply, dict), reply
     assert reply.get("success") is False
+
+
+# ---------------------------------------------------------------------------
+# 9a ([ap:G2UALX]) — the empty-output stub at the public funnel. In-scope row:
+# a gather over a subtree with no tags legitimately returns nothing; the
+# funnel delivers the literal "(empty)", never a bare ''. Out of scope by
+# construction: dict returns (error envelopes, full/UUID mode) are never
+# touched, and non-empty strings pass through byte-identically.
+# ---------------------------------------------------------------------------
+_UNTAGGED_CACHE_NODES = [
+    {"id": _ROOT, "name": "Bare Root", "note": "", "parent_id": None, "priority": 0},
+    {
+        "id": _CHILD_A,
+        "name": "Alpha point",
+        "note": "no tags anywhere",
+        "parent_id": _ROOT,
+        "priority": 0,
+    },
+]
+
+
+def _make_untagged_client():
+    c = WorkFlowyClientNexus.__new__(WorkFlowyClientNexus)
+    c._get_nodes_export_cache_nodes = lambda: [dict(n) for n in _UNTAGGED_CACHE_NODES]
+    return c
+
+
+def test_gather_over_untagged_subtree_returns_empty_stub(monkeypatch):
+    _patch_common(monkeypatch)
+    monkeypatch.setattr(srv, "get_client", _make_untagged_client)
+    # The one in-scope producer row, end-to-end through the ONE public
+    # funnel: zero tags in scope is a legitimate "nothing" answer, delivered
+    # as the literal stub so it can never be mistaken for a fault.
+    reply = asyncio.run(
+        dispatch_operation(
+            srv.LIGHTNING_ROD_REGISTRY, "gather", {"root_handle": _ROOT}
+        )
+    )
+    assert reply == "(empty)", reply
+
+
+def test_gather_over_tagged_subtree_still_returns_raw_outline(monkeypatch):
+    _patch_common(monkeypatch)
+    # Non-empty results are byte-identical: the stub only fires on a
+    # whitespace-only body.
+    reply = asyncio.run(
+        dispatch_operation(
+            srv.LIGHTNING_ROD_REGISTRY, "gather", {"root_handle": _ROOT}
+        )
+    )
+    assert isinstance(reply, str), reply
+    assert "mytag" in reply
+
+
+def test_legacy_wrapper_boundary_stubs_whitespace_only_result(monkeypatch):
+    # The legacy profile's single public seam wraps every cache-backed legacy
+    # tool; the stub runs on the raw handler result there too -- render
+    # families included, so the wrapper's glimpse/lightning_rod advisory skip
+    # must not hide the stub. The coherence boundary itself is S04's subject
+    # (tests/test_coherence_s04_legacy_wrapper_provenance.py owns it); this
+    # test bypasses it with a noop async CM and pins the stub ordering.
+    import contextlib
+
+    @contextlib.asynccontextmanager
+    async def _noop_boundary(_label):
+        yield
+
+    monkeypatch.setattr(srv, "_mcp_operation_boundary", _noop_boundary)
+
+    async def _blank(*_a, **_k):
+        return "  \n"
+
+    wrapped_blank = srv._wrap_legacy_cache_operation_boundary(
+        _blank, "workflowy_glimpse"
+    )
+    assert asyncio.run(wrapped_blank()) == "(empty)"
+
+    async def _body(*_a, **_k):
+        return "body"
+
+    wrapped_body = srv._wrap_legacy_cache_operation_boundary(
+        _body, "workflowy_glimpse"
+    )
+    assert asyncio.run(wrapped_body()) == "body"
+
+    async def _envelope(*_a, **_k):
+        return {"success": True, "preview_tree": []}
+
+    wrapped_envelope = srv._wrap_legacy_cache_operation_boundary(
+        _envelope, "workflowy_glimpse"
+    )
+    assert asyncio.run(wrapped_envelope()) == {
+        "success": True,
+        "preview_tree": [],
+    }

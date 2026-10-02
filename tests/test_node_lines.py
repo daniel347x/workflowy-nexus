@@ -73,8 +73,11 @@ def test_read_live_window_and_handle_grammar(monkeypatch, handle):
     ("a\nb\nc\n", {"limit": 2}, "a\nb"),
     ("a\nb\nc\n", {"offset": 1}, "b\nc"),
     ("a\nb", {"offset": 1, "limit": 500}, "b"),
-    ("a\nb", {"offset": 50, "with_line_numbers": True}, ""),
-    ("", {"limit": 1, "with_line_numbers": True}, ""),
+    # A window with no lines legitimately returns nothing: the 9a ([ap:G2UALX])
+    # empty-output stub at the dispatch funnel delivers the literal marker,
+    # never a bare '' (indistinguishable from a fault or a client fill-in).
+    ("a\nb", {"offset": 50, "with_line_numbers": True}, "(empty)"),
+    ("", {"limit": 1, "with_line_numbers": True}, "(empty)"),
     ("\n", {"limit": 1, "with_line_numbers": True}, "1 | "),
     ("a\r\nb\rc\n", {"limit": 10}, "a\nb\nc"),
     ("α\vβ\u2028γ\n", {"limit": 10}, "α\nβ\nγ"),

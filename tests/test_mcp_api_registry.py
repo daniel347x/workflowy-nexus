@@ -7,6 +7,7 @@ import pytest
 
 from workflowy_mcp.mcp_api_registry import (
     CORE_ERROR_CODES,
+    EMPTY_RESULT_STUB,
     OperationRegistry,
     OperationSpec,
     OperationSpecError,
@@ -16,6 +17,7 @@ from workflowy_mcp.mcp_api_registry import (
     make_error,
     make_job_record,
     make_mutation_ack,
+    stub_empty_text_result,
     validate_params,
 )
 
@@ -323,6 +325,104 @@ def test_dispatch_missing_unknown_passthrough_raw_and_exception_logger():
     assert result["error"]["code"] == "operation_failed"
     assert result["error"]["message"] == "RuntimeError: kaboom"
     assert logged and "demo.run failed" in logged[0]
+
+
+# ---------------------------------------------------------------------------
+# 9a ([ap:G2UALX]) — the empty-output stub at the one public funnel. A public
+# verb whose whole result is a bare whitespace-only string returns the literal
+# "(empty)"; JSON envelopes are out by construction.
+# ---------------------------------------------------------------------------
+def test_stub_empty_text_result_pure_shapes():
+    assert EMPTY_RESULT_STUB == "(empty)"
+    assert stub_empty_text_result("") == "(empty)"
+    assert stub_empty_text_result("   \n\t ") == "(empty)"
+    assert stub_empty_text_result("body") == "body"
+    payload = {"success": True, "count": 0}
+    assert stub_empty_text_result(payload) is payload
+    assert stub_empty_text_result(None) is None
+    assert stub_empty_text_result([]) == []
+
+
+def test_dispatch_stubs_whitespace_only_string_result():
+    async def blank(_params):
+        return ""
+
+    registry = OperationRegistry("demo", "Demo operations.")
+    registry.register(_spec(handler=blank))
+    assert asyncio.run(dispatch_operation(registry, "run", {})) == "(empty)"
+
+
+def test_dispatch_stubs_whitespace_only_string_result_blank_chars():
+    async def whitespace(_params):
+        return "  \n\t  "
+
+    registry = OperationRegistry("demo", "Demo operations.")
+    registry.register(_spec(handler=whitespace))
+    assert asyncio.run(dispatch_operation(registry, "run", {})) == "(empty)"
+
+
+def test_dispatch_non_empty_string_and_dicts_pass_through_untouched():
+    async def text(_params):
+        return "body"
+
+    async def envelope(_params):
+        return {"success": True, "count": 0}
+
+    async def failure(_params):
+        return {"success": False, "error": {"code": "x", "message": "m"}}
+
+    text_registry = OperationRegistry("demo", "Demo operations.")
+    text_registry.register(_spec(handler=text))
+    assert asyncio.run(dispatch_operation(text_registry, "run", {})) == "body"
+
+    ok_registry = OperationRegistry("demo", "Demo operations.")
+    ok_registry.register(_spec(handler=envelope))
+    assert asyncio.run(dispatch_operation(ok_registry, "run", {})) == {
+        "success": True,
+        "count": 0,
+    }
+
+    fail_registry = OperationRegistry("demo", "Demo operations.")
+    fail_registry.register(_spec(handler=failure))
+    result = asyncio.run(dispatch_operation(fail_registry, "run", {}))
+    # An explicit success:false dict gets the operation_doc attachment on the
+    # failure-documentation path, never the stub: JSON is out by construction.
+    assert result["success"] is False
+    assert result["error"]["code"] == "x"
+
+
+def test_dispatch_stub_runs_before_result_finalizer():
+    # Sequencing caveat C1: the stub replaces the blank body on the RAW
+    # handler result, BEFORE the finalizer, so a finalizer that prepends
+    # advisory/correction lines above the body can never hide an empty body
+    # from the stub.
+    seen = {}
+
+    def _finalizer(_spec, result):
+        seen["result"] = result
+        return result
+
+    async def blank(_params):
+        return "  \n"
+
+    registry = OperationRegistry("demo", "Demo operations.")
+    registry.register(_spec(handler=blank, cache_backed=True))
+    out = asyncio.run(
+        dispatch_operation(registry, "run", {}, result_finalizer=_finalizer)
+    )
+    assert out == "(empty)"
+    assert seen["result"] == "(empty)"
+
+
+def test_dispatch_exception_envelope_never_stubbed():
+    async def boom(_params):
+        raise RuntimeError("kaboom")
+
+    failing = OperationRegistry("demo", "Demo operations.")
+    failing.register(_spec(handler=boom))
+    result = asyncio.run(dispatch_operation(failing, "run", {}))
+    assert isinstance(result, dict)
+    assert result["error"]["code"] == "operation_failed"
 
 
 def test_registry_metadata_is_immutable_in_both_directions():

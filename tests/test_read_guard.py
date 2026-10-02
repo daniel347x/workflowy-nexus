@@ -185,9 +185,13 @@ def test_explicit_windows_are_never_guarded(monkeypatch):
     )
 
 
-def test_window_past_eof_returns_empty_text(monkeypatch):
+def test_window_past_eof_returns_empty_stub(monkeypatch):
+    # A past-EOF window legitimately returns nothing; the 9a ([ap:G2UALX])
+    # empty-output stub at the dispatch funnel delivers the literal marker,
+    # never a bare '' (the node.read offset/limit window has no header, so it
+    # is one of the stub's in-scope rows).
     client_for(monkeypatch, "\n".join(lines_of(3)))
-    assert dispatch("read", {"node_handle": ROOT, "start_line": 50}) == ""
+    assert dispatch("read", {"node_handle": ROOT, "start_line": 50}) == "(empty)"
 
 
 def test_guarded_elision_hint_round_trips_to_exactly_the_hidden_lines(monkeypatch):
