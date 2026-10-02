@@ -7088,6 +7088,24 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         # One source-graph index per request, shared by full/row/snapshot paths.
         # Never infer structural safety from the slice's visible children.
         _direct_child_counts = build_direct_child_counts(cache_by_id) if headings_only else None
+        # END-OF-LINE METADATA ([ap:0M6VP8]/[ap:UH0UOU]): the four-field
+        # headings vocabulary rides the same once-per-request channel --
+        # the ONE source-metrics aggregator over the prepared forest's
+        # top-level roots, from the same pinned cache map.
+        from .dock_peek_metrics import build_render_source_metrics
+
+        _source_metrics_modal = (
+            build_render_source_metrics(
+                cache_by_id,
+                [
+                    str(n.get("id") or n.get("uuid") or "")
+                    for n in preview_nodes
+                    if isinstance(n, dict)
+                ],
+            )
+            if headings_only
+            else None
+        )
         # [ap:0M6VP8] part a: the short-heading-id facts ride the same channel
         # (full_uuids comes off the incoming blob-driven spec).
         _full_uuid_headings_modal = bool(incoming_spec.full_uuids)
@@ -7119,6 +7137,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     direct_child_counts=_direct_child_counts,
                     uuid_prefix_collisions=_uuid_prefix_collisions_modal,
                     full_uuid_headings=_full_uuid_headings_modal,
+                    source_metrics=_source_metrics_modal,
                     deprecated_ids=(
                         set(_body_suppressed_ids) if _body_suppressed_ids else None
                     ),
@@ -7175,6 +7194,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 direct_child_counts=_direct_child_counts,
                 uuid_prefix_collisions=_uuid_prefix_collisions_modal,
                 full_uuid_headings=_full_uuid_headings_modal,
+                source_metrics=_source_metrics_modal,
                 deprecated_ids=(
                     set(_body_suppressed_ids) if _body_suppressed_ids else None
                 ),
@@ -7322,6 +7342,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 direct_child_counts=_direct_child_counts,
                 uuid_prefix_collisions=_uuid_prefix_collisions_modal,
                 full_uuid_headings=_full_uuid_headings_modal,
+                source_metrics=_source_metrics_modal,
                 # DEPRECATED-BODY SUPPRESSION (ap:DEPBOD): single on-demand
                 # per-row render -- MUST match the full-document render.
                 body_suppressed_ids=_body_suppressed_ids,
@@ -7407,6 +7428,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     direct_child_counts=_direct_child_counts,
                     uuid_prefix_collisions=_uuid_prefix_collisions_modal,
                     full_uuid_headings=_full_uuid_headings_modal,
+                    source_metrics=_source_metrics_modal,
                     # DEPRECATED-BODY SUPPRESSION (ap:DEPBOD): snapshot per-row
                     # pre-render -- MUST match the full-document render.
                     body_suppressed_ids=_body_suppressed_ids,
@@ -15828,7 +15850,7 @@ def prepare_stage2_render_forest(
 #   role=render_stage2_filter_sort(spec, final_subtree, cache_by_id, output_file, source_meta, since_pivot_ts, since_form),
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=STAGE 2 (filter+sort+render): the shared render/sort/write tail for every cache-sourced GLIMPSE (slice-group, bare root_uuid, and Lightning Rod). Runs OVER an already-built STAGE-1 base tree and does PRESENTATION only -- it never re-decides membership. Delegates the sort/since/empty-window/count prep to prepare_stage2_render_forest, then renders through the same composer the live-DOM GLIMPSE uses (_build_markdown_preview_from_tree in markdown mode, _annotate_preview_ids_and_build_tree in full/UUID mode), optionally resolving a row focus to render one node's option-Y view. Optionally writes a single compact .md (full-mode disk export is caller-guarded, not here). Merges the caller's source_meta into the payload. Knows NOTHING about slice-group or root_uuid resolution.,
+#   comment=STAGE 2 (filter+sort+render): the shared render/sort/write tail for every cache-sourced GLIMPSE (slice-group, bare root_uuid, and Lightning Rod). Runs OVER an already-built STAGE-1 base tree and does PRESENTATION only -- it never re-decides membership. Delegates the sort/since/empty-window/count prep to prepare_stage2_render_forest, then renders through the same composer the live-DOM GLIMPSE uses (_build_markdown_preview_from_tree in markdown mode, _annotate_preview_ids_and_build_tree in full/UUID mode), optionally resolving a row focus to render one node's option-Y view. headings_only renders also carry dock.peek's four-field end-of-line vocabulary ([ap:UH0UOU]): the source_metrics index is built once here (build_render_source_metrics over this render's top-level root) and rides the policy; managed source lines (Cartographer/beacon markers) stay bare. Optionally writes a single compact .md (full-mode disk export is caller-guarded, not here). Merges the caller's source_meta into the payload. Knows NOTHING about slice-group or root_uuid resolution.,
 # ]
 def render_stage2_filter_sort(
     *,
@@ -15886,6 +15908,26 @@ def render_stage2_filter_sort(
     from .node_child_counts import build_direct_child_counts
 
     direct_child_counts = build_direct_child_counts(cache_by_id) if headings_only else None
+    # END-OF-LINE METADATA ([ap:UH0UOU]): the four-field headings vocabulary
+    # rides the SAME once-per-render channel as the child counts -- the ONE
+    # source-metrics aggregator over this render's top-level root, from the
+    # same pinned cache map, so every cache-sourced GLIMPSE surface (run,
+    # slice_group render/sift, Lightning render_tags/render_search, dock
+    # render, estates) carries dock.peek's ▸/desc/self/tree heading metrics.
+    from .dock_peek_metrics import build_render_source_metrics
+
+    source_metrics = (
+        build_render_source_metrics(
+            cache_by_id,
+            [
+                str(final_subtree.get("id") or final_subtree.get("uuid") or "")
+            ]
+            if isinstance(final_subtree, dict)
+            else [],
+        )
+        if headings_only
+        else None
+    )
     # SHORT HEADING IDS ([ap:0M6VP8] part a + CF-22/O3): the collision index
     # rides the SAME channel as the child counts (built once per render from
     # the same pinned cache map) so an ambiguous 8-hex heading id is
@@ -16163,6 +16205,9 @@ def render_stage2_filter_sort(
             # [ap:0M6VP8] part a: short heading ids (or the full_uuids opt-in)
             # ride the policy, exactly like the child counts.
             uuid_prefix_collisions=_uuid_prefix_collisions,
+            # [ap:UH0UOU]: the four-field headings vocabulary rides the same
+            # channel (dock.peek parity for every cache-sourced surface).
+            source_metrics=source_metrics,
             full_uuid_headings=_full_uuid_headings,
             # A rows-focus (pre-validated above) wins; else the single-row
             # _mat_focus; else None (whole document).
@@ -16203,6 +16248,8 @@ def render_stage2_filter_sort(
             # structured serializer prints full ids by design; the policy
             # fields are simply unused there).
             uuid_prefix_collisions=_uuid_prefix_collisions,
+            # [ap:UH0UOU]: same channel as the markdown branch.
+            source_metrics=source_metrics,
             full_uuid_headings=_full_uuid_headings,
             focus=(_mat_focus_multi if _mat_focus_multi is not None else _mat_focus),
             deprecated_ids=None,
@@ -22464,6 +22511,23 @@ async def _glimpse_dispatch_dom_capture(
     _uuid_prefix_collisions_dc = (
         build_uuid_prefix_collisions(cache_by_id) if headings_only and cache_by_id else None
     )
+    # [ap:UH0UOU]: the four-field headings vocabulary rides the same channel
+    # (fail-soft like the rest of this path: an empty cache means no index,
+    # which keeps the child-count-only suffix).
+    from .dock_peek_metrics import build_render_source_metrics
+
+    source_metrics = (
+        build_render_source_metrics(
+            cache_by_id,
+            [
+                str(root.get("id") or root.get("uuid") or "")
+            ]
+            if isinstance(root, dict)
+            else [],
+        )
+        if headings_only and cache_by_id
+        else None
+    )
     forest: list[dict] = [root]
 
     _sort_by = sort_by if sort_by in ("created", "modified") else None
@@ -22607,6 +22671,7 @@ async def _glimpse_dispatch_dom_capture(
         _sorted_nodes,
         direct_child_counts=direct_child_counts,
         uuid_prefix_collisions=_uuid_prefix_collisions_dc,
+        source_metrics=source_metrics,
         # rows-focus (pre-validated) wins, else the single-row _mat_focus_dc,
         # else None (whole captured tree).
         focus=(_mat_focus_multi_dc if _mat_focus_multi_dc is not None else _mat_focus_dc),
@@ -37929,13 +37994,16 @@ def _render_family_result_or_error(
 
 
 _HEADINGS_ONLY_DESCRIPTION = (
-    "Titles/UUIDs plus ▸N total direct children from the operation cache, including "
-    "completed/suppressed/out-of-slice children (not the visible child count). "
-    "▸0 = known leaf; ▸? = node/count unavailable. Counts are snapshot metadata, "
-    "not live verification or permission to complete/delete a subtree. The [id] "
-    "token on each heading prints the node's SHORT resolver-compatible handle (8 "
-    "hex; lengthened just enough to be unique when the 8-hex prefix is ambiguous "
-    "in the cache) — pass full_uuids: true for full UUIDs."
+    "Titles/UUIDs plus dock.peek's four-field end-of-line metrics (▸N direct children "
+    "· desc:N descendants · self:title+note size · tree:self+all descendants) from the "
+    "operation cache, completed/suppressed/out-of-slice descendants included (not the "
+    "visible child count). Lines whose note carries Cartographer/beacon source-map "
+    "markers (mapped source code) carry none of it. ▸0 = known leaf; ▸? = "
+    "node/count unavailable. Counts are snapshot metadata, not live verification or "
+    "permission to complete/delete a subtree. The [id] token on each heading prints "
+    "the node's SHORT resolver-compatible handle (8 hex; lengthened just enough to be "
+    "unique when the 8-hex prefix is ambiguous in the cache) — pass full_uuids: true "
+    "for full UUIDs."
 )
 
 _FULL_UUIDS_DESCRIPTION = (

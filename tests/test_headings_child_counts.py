@@ -122,6 +122,10 @@ def test_stage2_source_counts_survive_filtered_leaf_set_and_focus(monkeypatch, f
     result = run(inside(client, lambda: server.render_stage2_filter_sort(spec=spec, final_subtree=forest()[0], cache_by_id=cache, output_file=None, source_meta={})))
     text = "\n".join(result["preview_tree"]) if full else result["preview_markdown"]
     assert "Root #wfy-ns ▸3" in text and "Alpha #view ▸1" in text
+    if not full:
+        # [ap:UH0UOU]: the cache-sourced tail carries dock.peek's four-field
+        # vocabulary on the markdown headings.
+        assert "Root #wfy-ns ▸3 · desc:" in text and "· tree:" in text
     assert "Completed" not in text and "Hidden grandchild" not in text
     assert cache == before
 
@@ -137,6 +141,9 @@ def test_dom_modal_snapshot_computes_count_index_once_for_all_rows(monkeypatch):
     for row in result["renders"].values():
         assert "Root #wfy-ns ▸3" in row["markdown"]
         assert "Alpha #view ▸1" in row["markdown"]
+        # [ap:UH0UOU]: the modal ctx carries the source-metrics index, so its
+        # rows carry the same four-field vocabulary as GLIMPSE (parity).
+        assert "· desc:" in row["markdown"] and "· tree:" in row["markdown"]
 
 
 @pytest.mark.parametrize("full", [False, True])
@@ -152,6 +159,9 @@ def test_frozen_dom_readback_uses_same_metadata(full, monkeypatch):
     result = run(render())
     text = "\n".join(result["preview_tree"]) if full else result["preview_markdown"]
     assert "Root #wfy-ns ▸3" in text and "Alpha #view ▸1" in text
+    if not full:
+        # [ap:UH0UOU]: the frozen-DOM readback carries the same vocabulary.
+        assert "· desc:" in text and "· tree:" in text
 
 
 def test_slice_row_reuses_supplied_counts_after_option_y_pruning():
@@ -180,6 +190,8 @@ def test_public_family_paths_disclose_hidden_descendants(monkeypatch, family, ve
     # directly now, like the other families in this table.
     assert isinstance(result, str), result
     assert "Alpha #view ▸1" in result
+    # [ap:UH0UOU]: every covered family carries the four-field vocabulary.
+    assert "· desc:" in result and "· tree:" in result
 
 
 @pytest.mark.parametrize("completed", [False, True])
