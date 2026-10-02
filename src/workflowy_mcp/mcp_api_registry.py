@@ -1050,7 +1050,7 @@ def stub_empty_text_result(result: Any) -> Any:
 #   role=⚡ dispatch_operation(registry, verb, params, error_logger, operation_boundary),
 #   slice_labels=nexus--mcp-api,ra-coherence,
 #   kind=ast,
-#   comment=One public family-dispatch and immediate failure-documentation funnel. The unchanged _dispatch_operation_core owns validation, admission, cache boundaries, handlers and advisory/exception hooks. After it returns, explicit success=false outcomes for known verbs receive the existing describe_full document on a new top-level envelope; successes and unknown verbs pass through. No new cache, transport, mutation, job or validation-classification path. 23db916f: the core also resets the per-operation handle-correction echo state (handle_corrections.reset_handle_corrections) right before each handler invocation, so a result can only echo THIS operation's prefix-adoption corrections. 9a ([ap:G2UALX]): _invoke applies the ONE pure empty-output stub (stub_empty_text_result / EMPTY_RESULT_STUB) to the raw handler result BEFORE the finalizer -- a whitespace-only bare-string body becomes the literal '(empty)' (dicts untouched), so a prepended advisory or correction line can never hide a blank body from the stub; the legacy profile applies the same helper at its single wrapper seam.,
+#   comment=One public family-dispatch and immediate failure-documentation funnel. The unchanged _dispatch_operation_core owns validation, admission, cache boundaries, handlers and advisory/exception hooks. After it returns, explicit success=false outcomes for known verbs receive the existing describe_full document on a new top-level envelope; successes and unknown verbs pass through. No new cache, transport, mutation, job or validation-classification path. 23db916f: the core also resets the per-operation handle-correction echo state (handle_corrections.reset_handle_corrections) right before each handler invocation, so a result can only echo THIS operation's prefix-adoption corrections. 9a ([ap:G2UALX]): _invoke applies the ONE pure empty-output stub (stub_empty_text_result / EMPTY_RESULT_STUB) to the raw handler result BEFORE the finalizer -- a whitespace-only bare-string body becomes the literal '(empty)' (dicts untouched), so a prepended advisory or correction line can never hide a blank body from the stub; the legacy profile applies the same helper at its single wrapper seam. Archive Reads U1: an optional injected operation_invoker(spec, normalized_params, _invoke) runs exactly where _invoke() runs today (inside the cache boundary for cache_backed specs, outside otherwise); absent, behaviour is byte-identical.,
 # ]
 async def dispatch_operation(
     registry: OperationRegistry,
@@ -1061,6 +1061,9 @@ async def dispatch_operation(
     mutation_admission: Callable[[OperationSpec], Any] | None = None,
     exception_mapper: Callable[[OperationSpec, BaseException], Any] | None = None,
     result_finalizer: Callable[[OperationSpec, Any], Any] | None = None,
+    operation_invoker: (
+        Callable[[OperationSpec, dict, Callable[[], Any]], Any] | None
+    ) = None,
 ) -> Any:
     """Dispatch once, then attach exact operation documentation to failures.
 
@@ -1074,6 +1077,12 @@ async def dispatch_operation(
     copy and no original error/ledger/advisory or nested payload is modified.
     A documentation failure must never mask the original operation outcome:
     expose operation_doc_error instead, without fabricating fallback docs.
+
+    ``operation_invoker`` (Archive Reads, §4.3.1) is an optional injected
+    hook the core calls with ``(spec, normalized_params, _invoke)`` exactly
+    where it would call ``_invoke()`` — inside the cache boundary for
+    ``cache_backed`` specs, outside it otherwise.  Absent: byte-identical
+    behaviour.  The kernel stays client/server independent (injected).
     """
     result = await _dispatch_operation_core(
         registry, verb, params,
@@ -1082,6 +1091,7 @@ async def dispatch_operation(
         mutation_admission=mutation_admission,
         exception_mapper=exception_mapper,
         result_finalizer=result_finalizer,
+        operation_invoker=operation_invoker,
     )
     if not isinstance(result, dict) or result.get("success") is not False:
         return result
@@ -1106,6 +1116,9 @@ async def _dispatch_operation_core(
     mutation_admission: Callable[[OperationSpec], Any] | None = None,
     exception_mapper: Callable[[OperationSpec, BaseException], Any] | None = None,
     result_finalizer: Callable[[OperationSpec, Any], Any] | None = None,
+    operation_invoker: (
+        Callable[[OperationSpec, dict, Callable[[], Any]], Any] | None
+    ) = None,
 ) -> Any:
     """Normalize, validate, resolve, and invoke one registered operation.
 
@@ -1243,7 +1256,11 @@ async def _dispatch_operation_core(
     try:
         if spec.cache_backed and operation_boundary is not None:
             async with operation_boundary(spec.canonical_name):
+                if operation_invoker is not None:
+                    return await operation_invoker(spec, normalized_params, _invoke)
                 return await _invoke()
+        if operation_invoker is not None:
+            return await operation_invoker(spec, normalized_params, _invoke)
         return await _invoke()
     except Exception as exc:  # noqa: BLE001 - dispatcher is the public boundary
         if exception_mapper is not None:

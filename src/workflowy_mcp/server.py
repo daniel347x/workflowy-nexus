@@ -15897,6 +15897,7 @@ async def system(verb: str, params: dict | str | None = None):  # type: ignore[n
         mutation_admission=_mcp_mutation_admission,
         exception_mapper=_mcp_exception_mapper,
         result_finalizer=_mcp_operation_result_finalizer,
+        operation_invoker=_mcp_archive_operation_invoker,
     )
 
 
@@ -17124,8 +17125,14 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
                     ids.append(str(c["uuid"]))
             return ids
 
-        def _try_uuid() -> list[str]:
-            h = resolve_uuid_like_node_handle(uuid_item, cache_by_id)
+        def _try_uuid(universe: str = "live") -> list[str]:
+            # Archive Reads (§4.4.2): the UUID leg takes the universe; the
+            # routing below runs the LIVE leg and the symbol leg in today's
+            # order, then -- only if both returned nothing -- the ARCHIVE
+            # UUID leg.
+            h = resolve_uuid_like_node_handle(
+                uuid_item, cache_by_id, universe=universe
+            )
             if h.get("resolved_uuid"):
                 uid = str(h["resolved_uuid"])
                 _remember({"uuid": uid, "name": (cache_by_id.get(uid) or {}).get("name")})
@@ -17156,13 +17163,17 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
                         _remember({"uuid": str(c["uuid"]), "name": c.get("name")})
                         raw_candidate_ids.append(str(c["uuid"]))
         elif try_uuid_first and looks_uuid:
-            raw_candidate_ids = _try_uuid()
+            raw_candidate_ids = _try_uuid(universe="live")
             if not raw_candidate_ids:
                 raw_candidate_ids = await _try_symbol()
+            if not raw_candidate_ids:
+                raw_candidate_ids = _try_uuid(universe="archive")
         else:
             raw_candidate_ids = await _try_symbol()
             if not raw_candidate_ids and looks_uuid:
-                raw_candidate_ids = _try_uuid()
+                raw_candidate_ids = _try_uuid(universe="live")
+                if not raw_candidate_ids:
+                    raw_candidate_ids = _try_uuid(universe="archive")
 
         raw_candidate_ids = list(dict.fromkeys(raw_candidate_ids))
         if not raw_candidate_ids:
@@ -31689,6 +31700,16 @@ async def _anchor_reserve_ap_core(
         _admission_coherence_paths, operation="anchor AP-ID uniqueness proof"
     )
 
+    # Archive Reads (§4.9, Axiom 11): read the archived cores ONCE, before
+    # the lock.  Allocation runs in write operations, so it reads the store,
+    # never the snapshot.  A core any readable archive carries -- whatever
+    # its state -- is taken (an unreachable folder contributes only what it
+    # can read, E42).
+    from .archive_store import get_archive_store
+    from .archive_texts import ap_core_collision_text
+
+    archived_cores = get_archive_store().all_ap_cores()
+
     async with _ANCHOR_AP_ID_ALLOCATION_LOCK:
         def _exists(core: str) -> bool:
             if (
@@ -31696,7 +31717,11 @@ async def _anchor_reserve_ap_core(
                 or core in _ANCHOR_AP_ID_ALLOCATED_CORES
             ):
                 return True
-            outcome = resolve_uuid_from_anchor_point(core, nodes_by_id)
+            if core in archived_cores:
+                return True
+            outcome = resolve_uuid_from_anchor_point(
+                core, nodes_by_id, universe="live"
+            )
             return int(outcome.get("match_count", 0) or 0) > 0
 
         if str(requested or "").strip().lower() == "auto":
@@ -31707,6 +31732,11 @@ async def _anchor_reserve_ap_core(
                 raise _AnchorOperationError(
                     "invalid_parameter_combination",
                     "ap_id must be null, 'auto', or a valid [ap:CORE] handle.",
+                )
+            if core in archived_cores:
+                raise _AnchorOperationError(
+                    "ap_id_collision",
+                    ap_core_collision_text(core, archived_cores[core]),
                 )
             if _exists(core):
                 raise _AnchorOperationError(
@@ -40619,6 +40649,183 @@ def _mcp_exception_mapper(spec: Any, exc: BaseException) -> Any:
     return None
 
 
+# ---------------------------------------------------------------------------
+# Archive Reads (U1) — the per-operation archive decision and the invoker
+# ---------------------------------------------------------------------------
+
+# U1 ships the automatic fallback DISABLED (§4.3.2): the decision never
+# returns "fallback" until Unit 2 flips this constant.  `include` arises
+# only when the params carry `include_archives: true`, which no schema
+# allows yet — tests call the invoker directly.
+_ARCHIVE_FALLBACK_ENABLED = False
+
+# §1.4: the read-operation deny list (never archive-served).
+_ARCHIVE_READ_DENY_LIST = frozenset(
+    {"node.export", "tag.purge.preview", "slice_group.purge.preview"}
+)
+
+_ARCHIVE_READ_SAFE_EFFECTS = frozenset(
+    {"pure_read", "render", "modal_push", "artifact_write"}
+)
+
+
+def _archive_mode_for(spec: Any, params: Any) -> "tuple[str, str | None]":
+    """The per-operation archive decision (§4.3.2) — computed once per call,
+    before the handler runs.
+
+    ``read`` = cache_backed, declared side effects read-safe, family not
+    beacon/system, canonical name not on the deny list (§1.4).  ``sink`` =
+    a non-blank ``output_file`` or ``push_to_modal: true``.  Returns
+    ``(mode, reason)``: ``include`` (flag, reads only; a sink refuses
+    first), ``fallback`` (a read without a sink — only when the U2 constant
+    is on; U1 keeps it off), or ``none`` with the reason why (write ·
+    export · purge_preview · beacon · system · sink).
+    """
+    family = getattr(spec, "family", "")
+    canonical = getattr(spec, "canonical_name", "")
+    if family == "beacon":
+        return "none", "beacon"
+    if family == "system":
+        return "none", "system"
+    if canonical == "node.export":
+        return "none", "export"
+    if canonical in ("tag.purge.preview", "slice_group.purge.preview"):
+        return "none", "purge_preview"
+    if not getattr(spec, "cache_backed", False):
+        return "none", "write"
+    if set(getattr(spec, "side_effects", ()) or ()) - _ARCHIVE_READ_SAFE_EFFECTS:
+        return "none", "write"
+    if (params.get("output_file") not in (None, "")) or (
+        params.get("push_to_modal") is True
+    ):
+        return "none", "sink"
+    if params.get("include_archives") is True:
+        return "include", "flag"
+    if _ARCHIVE_FALLBACK_ENABLED:
+        return "fallback", None
+    return "none", None
+
+
+# @beacon[
+#   id=nexus-archives@mcp-archive-operation-invoker,
+#   role=⚡ _mcp_archive_operation_invoker(spec, normalized_params, invoke),
+#   slice_labels=nexus--archives,nexus--mcp-api,
+#   kind=ast,
+#   comment=THE injected operation_invoker every family front passes to dispatch_operation (§4.3): classifies the operation ONCE per call with _archive_mode_for (include on include_archives:true for reads; fallback for reads when _ARCHIVE_FALLBACK_ENABLED — OFF in U1; none with reason write/export/purge_preview/beacon/system/sink otherwise; a sink refuses before include), consumes the flag so handlers never see it, and runs the handler inside archive_operation_scope — include installs the augmented snapshot when the store has a visible record (byte-identical when none), fallback/none run on the live view carrying the decision for the gate and the miss texts. A fallback run whose gate requested it re-runs the handler EXACTLY once, augmented, reason 'automatic', corrections reset, first outcome (return or exception) discarded (§4.5).,
+# ]
+async def _mcp_archive_operation_invoker(
+    spec: Any, normalized_params: dict, invoke: Any
+) -> Any:
+    """The injected ``operation_invoker`` (§4.3.2–§4.3.3, §4.5).
+
+    Consumes ``include_archives`` (handlers never see it), classifies the
+    operation once, and runs the handler inside an
+    :func:`archive_operation_scope` context: ``include`` installs the
+    augmented snapshot when the store has a visible record (byte-identical
+    when it has none); ``fallback`` and ``none`` run on the live view with
+    the decision carried for the gate and the miss texts.  A ``fallback``
+    run whose gate requested a re-run runs the handler EXACTLY once more,
+    augmented, and returns only the second outcome (§4.5).
+    """
+    from .archive_context import (
+        ARCHIVE_MODE_FALLBACK,
+        ARCHIVE_MODE_INCLUDE,
+        ARCHIVE_MODE_NONE,
+        ArchiveOperationContext,
+        ArchiveOperationState,
+    )
+    from .archive_store import get_archive_store
+    from .coherence.operation_cache import (
+        archive_operation_scope,
+        current_operation_cache,
+    )
+
+    if not getattr(spec, "cache_backed", False):
+        # No snapshot exists for a non-cache_backed spec: just invoke.
+        return await invoke()
+
+    mode, reason = _archive_mode_for(spec, normalized_params)
+    # The flag is consumed here; handlers never see it (Unit 3 adds it to
+    # the schemas).
+    normalized_params.pop("include_archives", None)
+
+    if mode == ARCHIVE_MODE_INCLUDE:
+        snapshot = current_operation_cache()
+        overlay = get_archive_store().overlay_for(snapshot.view)
+        if overlay is None:
+            # Nothing visible: run exactly as mode none/reason flag —
+            # byte-identical, no footer either (§4.3.3).
+            context = ArchiveOperationContext(
+                mode=ARCHIVE_MODE_NONE,
+                reason="flag",
+                overlay=None,
+                state=ArchiveOperationState(),
+                operation=spec.canonical_name,
+            )
+            with archive_operation_scope(context):
+                return await invoke()
+        context = ArchiveOperationContext(
+            mode=ARCHIVE_MODE_INCLUDE,
+            reason="flag",
+            overlay=overlay,
+            state=ArchiveOperationState(),
+            operation=spec.canonical_name,
+        )
+        with archive_operation_scope(context, view=overlay.augmented_view):
+            return await invoke()
+
+    if mode == ARCHIVE_MODE_FALLBACK:
+        state = ArchiveOperationState()
+        context = ArchiveOperationContext(
+            mode=ARCHIVE_MODE_FALLBACK,
+            reason=reason,
+            overlay=None,
+            state=state,
+            operation=spec.canonical_name,
+        )
+        first_outcome: Any = None
+        first_error: "BaseException | None" = None
+        try:
+            with archive_operation_scope(context):
+                first_outcome = await invoke()
+        except Exception as exc:  # noqa: BLE001 - the re-run decision comes first
+            first_error = exc
+        if not state.rerun_requested:
+            if first_error is not None:
+                raise first_error
+            return first_outcome
+        snapshot = current_operation_cache()
+        overlay = get_archive_store().overlay_for(snapshot.view)
+        if overlay is None:
+            # The archive vanished between the gate and now: the first
+            # outcome stands unchanged (§4.5 step 1).
+            if first_error is not None:
+                raise first_error
+            return first_outcome
+        from .handle_corrections import reset_handle_corrections
+
+        reset_handle_corrections()
+        rerun_context = ArchiveOperationContext(
+            mode=ARCHIVE_MODE_INCLUDE,
+            reason="automatic",
+            overlay=overlay,
+            state=ArchiveOperationState(),
+            operation=spec.canonical_name,
+        )
+        with archive_operation_scope(rerun_context, view=overlay.augmented_view):
+            return await invoke()
+
+    context = ArchiveOperationContext(
+        mode=ARCHIVE_MODE_NONE,
+        reason=reason,
+        overlay=None,
+        state=ArchiveOperationState(),
+        operation=spec.canonical_name,
+    )
+    with archive_operation_scope(context):
+        return await invoke()
+
+
 # @beacon[
 #   id=mcp-api@glimpse-family-tool,
 #   role=glimpse_family_tool(verb, params),
@@ -40641,6 +40848,7 @@ async def glimpse_family_tool(
         mutation_admission=_mcp_mutation_admission,
         exception_mapper=_mcp_exception_mapper,
         result_finalizer=_mcp_operation_result_finalizer,
+        operation_invoker=_mcp_archive_operation_invoker,
     )
 
 
@@ -40665,6 +40873,7 @@ async def lightning_rod_family_tool(
         mutation_admission=_mcp_mutation_admission,
         exception_mapper=_mcp_exception_mapper,
         result_finalizer=_mcp_operation_result_finalizer,
+        operation_invoker=_mcp_archive_operation_invoker,
     )
     if not isinstance(result, dict) or result.get("success") is not False:
         return result
@@ -40778,6 +40987,7 @@ async def slice_group(verb: str, params: dict | str | None = None):  # type: ign
         mutation_admission=_mcp_mutation_admission,
         exception_mapper=_mcp_exception_mapper,
         result_finalizer=_mcp_operation_result_finalizer,
+        operation_invoker=_mcp_archive_operation_invoker,
     )
 
 
@@ -40800,6 +41010,7 @@ async def node(verb: str, params: dict | str | None = None):  # type: ignore[no-
         mutation_admission=_mcp_mutation_admission,
         exception_mapper=_mcp_exception_mapper,
         result_finalizer=_mcp_operation_result_finalizer,
+        operation_invoker=_mcp_archive_operation_invoker,
     )
 
 
@@ -40816,6 +41027,7 @@ async def tag(verb: str, params: dict | str | None = None):  # type: ignore[no-u
         mutation_admission=_mcp_mutation_admission,
         exception_mapper=_mcp_exception_mapper,
         result_finalizer=_mcp_operation_result_finalizer,
+        operation_invoker=_mcp_archive_operation_invoker,
     )
 
 
@@ -40838,6 +41050,7 @@ async def anchor(verb: str, params: dict | str | None = None):  # type: ignore[n
         mutation_admission=_mcp_mutation_admission,
         exception_mapper=_mcp_exception_mapper,
         result_finalizer=_mcp_operation_result_finalizer,
+        operation_invoker=_mcp_archive_operation_invoker,
     )
 
 
@@ -40854,6 +41067,7 @@ async def beacon(verb: str, params: dict | str | None = None):  # type: ignore[n
         mutation_admission=_mcp_mutation_admission,
         exception_mapper=_mcp_exception_mapper,
         result_finalizer=_mcp_operation_result_finalizer,
+        operation_invoker=_mcp_archive_operation_invoker,
     )
 
 

@@ -187,6 +187,7 @@ def test_t4_layout_golden_exact_key_order_and_indentation():
             "exported_at": EXPORTED_AT,
             "root_ids": ["a"],
             "source_parent_id": "p-outside",
+            "scope": "subtree",
             "node_count": 3,
             "nodes_sha256": nodes_sha256(document["nodes"]),
             "text_encoding": TEXT_ENCODING,
@@ -581,3 +582,99 @@ def test_t13_build_input_checks():
     with pytest.raises(ArchiveError):
         # a subtree whose selection forms two roots
         _build([_rec("a", parent_id="outside"), _rec("b")], node_id="a")
+
+
+# ---------------------------------------------------------------------------
+# T14 · scope (Archive Reads U1, §4.1.2)
+# ---------------------------------------------------------------------------
+
+
+def test_t14a_builder_emits_scope_subtree_and_vault():
+    subtree = _build([_rec("a"), _rec("b", parent_id="a")], node_id="a")
+    vault = _build([_rec("a")], node_id=None)
+    block = subtree["archive"]
+    keys = list(block.keys())
+    assert block["scope"] == "subtree"
+    # scope sits immediately after source_parent_id in the archive block
+    assert keys[keys.index("source_parent_id") + 1] == "scope"
+    assert vault["archive"]["scope"] == "vault"
+    # the new key round-trips (the reader ignores unknown archive keys, and
+    # scope is now a known no-op key: presence only)
+    text = serialize_archive(subtree)
+    parsed = parse_archive(text.encode("utf-8"), nest=_nest)
+    assert parsed["archive"]["scope"] == "subtree"
+
+
+def test_t14b_archive_scope_matrix():
+    from workflowy_mcp.node_archive import archive_scope
+
+    # explicit valid values win
+    assert archive_scope({"scope": "vault"}) == "vault"
+    assert archive_scope({"scope": "subtree"}) == "subtree"
+    with pytest.raises(ArchiveFormatError):
+        archive_scope({"scope": "whole"})
+    # absent -> inference
+    assert archive_scope({"root_ids": ["a", "b"]}) == "vault"
+    assert archive_scope(
+        {"root_ids": ["a"], "source_parent_id": None, "name": "Workflowy vault"}
+    ) == "vault"
+    assert archive_scope(
+        {"root_ids": ["a"], "source_parent_id": None, "name": "custom"}
+    ) == "subtree"
+    assert archive_scope(
+        {"root_ids": ["a"], "source_parent_id": "p", "name": "anything"}
+    ) == "subtree"
+
+
+def test_t14c_archive_mount_parent_matrix():
+    from workflowy_mcp.node_archive import archive_mount_parent
+
+    assert archive_mount_parent({}) is None
+    assert archive_mount_parent({"mount_parent_id": None}) is None
+    assert archive_mount_parent({"mount_parent_id": "abc"}) == "abc"
+    with pytest.raises(ArchiveFormatError):
+        archive_mount_parent({"mount_parent_id": ""})
+    with pytest.raises(ArchiveFormatError):
+        archive_mount_parent({"mount_parent_id": 7})
+
+
+def test_t14d_with_mount_parent_set_and_clear():
+    from workflowy_mcp.node_archive import with_mount_parent
+
+    records = [_rec("a", name="root"), _rec("b", parent_id="a")]
+    document = _build(records, node_id="a")
+    before = serialize_archive(document)
+    nodes_object = document["nodes"]
+
+    set_doc = with_mount_parent(document, "live-parent")
+    # new document; input unchanged
+    assert set_doc is not document
+    assert serialize_archive(document) == before
+    # nodes is the SAME list object, untouched
+    assert set_doc["nodes"] is nodes_object
+    assert set_doc["archive"]["mount_parent_id"] == "live-parent"
+    # the key was appended at the end of the block when absent
+    assert list(set_doc["archive"].keys())[-1] == "mount_parent_id"
+    # nodes_sha256 unchanged and the result still parses
+    assert set_doc["archive"]["nodes_sha256"] == document["archive"]["nodes_sha256"]
+    parsed = parse_archive(serialize_archive(set_doc).encode("utf-8"), nest=_nest)
+    assert parsed["archive"]["mount_parent_id"] == "live-parent"
+    # nodes byte-identical between the documents
+    assert json.dumps(set_doc["nodes"]) == json.dumps(document["nodes"])
+
+    # clearing removes the key entirely
+    cleared = with_mount_parent(set_doc, None)
+    assert "mount_parent_id" not in cleared["archive"]
+    assert serialize_archive(cleared) == before
+
+    # setting over an existing mount preserves the key's position in the
+    # block and replaces the value
+    position = list(set_doc["archive"].keys()).index("mount_parent_id")
+    again = with_mount_parent(set_doc, "second-parent")
+    assert again["archive"]["mount_parent_id"] == "second-parent"
+    assert list(again["archive"].keys()).index("mount_parent_id") == position
+
+    with pytest.raises(ArchiveError):
+        with_mount_parent(document, "")
+    with pytest.raises(ArchiveError):
+        with_mount_parent({"nodes": []}, "x")

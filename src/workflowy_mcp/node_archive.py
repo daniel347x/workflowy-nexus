@@ -317,6 +317,7 @@ def build_archive_document(
             "exported_at": exported_at,
             "root_ids": root_ids,
             "source_parent_id": source_parent_id,
+            "scope": "vault" if node_id is None else "subtree",
             "node_count": len(nodes),
             "nodes_sha256": content_hash,
             "text_encoding": TEXT_ENCODING,
@@ -339,6 +340,90 @@ def serialize_archive(document: Mapping[str, Any]) -> str:
         return json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
     except ValueError as exc:
         raise ArchiveError(f"cannot serialize archive: {exc}; nothing was written") from exc
+
+
+# ---------------------------------------------------------------------------
+# Archive-block readers and the one mount edit (Archive Reads U1)
+# ---------------------------------------------------------------------------
+
+
+def archive_scope(block: Mapping[str, Any]) -> str:
+    """Read one parsed document's archive-block ``scope``.
+
+    ``"vault"`` (a whole-vault export: never read by consumers) or
+    ``"subtree"``.  An explicit ``scope`` of ``"vault"`` or ``"subtree"``
+    wins; any other explicit value raises ``ArchiveFormatError``.  Absent
+    (an older exporter) it is inferred: more than one root is a vault;
+    a null ``source_parent_id`` with the default vault name is a vault;
+    otherwise a subtree.  Pure; never mutates ``block``.
+    """
+    if "scope" in block:
+        value = block["scope"]
+        if value == "vault" or value == "subtree":
+            return str(value)
+        raise ArchiveFormatError(
+            f"archive scope must be 'vault' or 'subtree'; got {value!r}"
+        )
+    root_ids = block.get("root_ids")
+    if isinstance(root_ids, Sequence) and not isinstance(root_ids, str):
+        if len(root_ids) > 1:
+            return "vault"
+    if (
+        block.get("source_parent_id") is None
+        and block.get("name") == VAULT_ARCHIVE_NAME
+    ):
+        return "vault"
+    return "subtree"
+
+
+def archive_mount_parent(block: Mapping[str, Any]) -> "str | None":
+    """Read one parsed document's archive-block ``mount_parent_id``.
+
+    Absent or ``None`` yields ``None`` (no mount point); a non-empty
+    string yields it; anything else raises ``ArchiveFormatError``.  Pure;
+    never mutates ``block``.
+    """
+    value = block.get("mount_parent_id")
+    if value is None:
+        return None
+    if isinstance(value, str) and value:
+        return value
+    raise ArchiveFormatError(
+        "archive mount_parent_id must be null or a non-empty string; got "
+        f"{value!r}"
+    )
+
+
+def with_mount_parent(
+    document: Mapping[str, Any], parent_id: "str | None"
+) -> dict[str, Any]:
+    """Return a NEW document with ``mount_parent_id`` set or cleared.
+
+    The only sanctioned edit to an archive document (the mount verb's
+    write path): the returned ``archive`` block equals the input's with
+    ``mount_parent_id`` set to ``parent_id`` (appended at the end of the
+    block when absent), or removed when ``parent_id`` is ``None``.
+    ``nodes`` is the SAME list object -- never copied, never touched -- so
+    ``nodes_sha256`` still matches and the result re-parses.  The input
+    document is never mutated.  Raises ``ArchiveError`` (nothing written)
+    on an unusable input.
+    """
+    archive = document.get("archive")
+    if not isinstance(archive, Mapping):
+        raise ArchiveError("with_mount_parent: document has no archive block")
+    if "nodes" not in document:
+        raise ArchiveError("with_mount_parent: document has no nodes list")
+    block = dict(archive)
+    if parent_id is None:
+        block.pop("mount_parent_id", None)
+    else:
+        if not isinstance(parent_id, str) or not parent_id:
+            raise ArchiveError(
+                "with_mount_parent: parent_id must be a non-empty string or None; "
+                f"got {parent_id!r}"
+            )
+        block["mount_parent_id"] = parent_id
+    return {"archive": block, "nodes": document["nodes"]}
 
 
 def _refuse_constant(value: str) -> Any:

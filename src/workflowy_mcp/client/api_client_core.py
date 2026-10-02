@@ -1587,7 +1587,7 @@ class WorkFlowyClientCore:
     #   id=carto-governance@write-send-authority,
     #   slice_labels=ra-carto-jobs,nexus-core-v1,
     #   kind=ast,
-    #   comment=The sole Workflowy mutating HTTP transport authority: account-wide ticket pacing, final breaker recheck, one send, exhaustive WFB/probe/429 outcomes, and raw-response handoff to ordinary mapping.,
+    #   comment=The sole Workflowy mutating HTTP transport authority: account-wide ticket pacing, final breaker recheck, one send, exhaustive WFB/probe/429 outcomes, and raw-response handoff to ordinary mapping. Archive Reads U1 (§4.7.1): WRITE GUARD #1 — the first statement is archive_write_guard, refusing loudly (ArchiveReadOnlyViolation, never caught) when the running operation is augmented; it can only fire on a bug, since no write operation ever carries an overlay.,
     # ]
     async def _send_workflowy_write(
         self,
@@ -1600,6 +1600,15 @@ class WorkFlowyClientCore:
         **kwargs: Any,
     ) -> httpx.Response:
         """Govern and send exactly one mutating Workflowy HTTP request."""
+
+        # Archive Reads (§4.7.1): write guard #1 -- the sole mutating HTTP
+        # transport refuses loudly when the running operation is augmented
+        # (archive-including).  The guard can only fire on a bug: no write
+        # operation ever carries an overlay.  Never caught; it propagates to
+        # the dispatcher's operation_failed.
+        from ..archive_context import archive_write_guard
+
+        archive_write_guard(operation or "_send_workflowy_write")
 
         import asyncio
         import time
@@ -2218,7 +2227,15 @@ class WorkFlowyClientCore:
 
         ``patches`` is a list of ``{"id": <uuid>, "note"?: str, "name"?: str}``
         dicts.  Does NOT call the Workflowy API.
+
+        Archive Reads (§4.7.1): write guard #3 -- the compat epoch
+        publication refuses loudly when the running operation is augmented
+        (archive-including); the guard can only fire on a bug.
         """
+        from ..archive_context import archive_write_guard
+
+        archive_write_guard("patch_nodes_export_snapshot_on_disk")
+
         if not patches:
             return {"success": True, "patched": 0, "note": "no patches"}
 
