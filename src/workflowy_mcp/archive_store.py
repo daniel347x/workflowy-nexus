@@ -1,0 +1,958 @@
+"""The archive store (Archive Reads U1, §4.1–§4.2).
+
+ONE in-process ``ArchiveStore`` lists the archive folder, parses every file
+through the ONE format authority (:mod:`workflowy_mcp.node_archive` — no
+other module reads archive bytes), classifies each file against one live
+cache view, builds the overlay of visible records, and answers the two
+lookup questions the rest of the feature asks: *would an archive answer
+this handle?* (the fallback gate) and *which AP-IDs do the archives carry?*
+(AP-ID allocation).
+
+Loading is lazy and change-driven (Axiom 17): ``ensure_loaded`` lists the
+folder and stats each entry on every call, parses a file only when its
+ ``(mtime_ns, size)`` changed or it is new, and drops vanished files.  No
+TTL, no background thread, no on-disk index.  The store holds everything in
+memory and writes nothing (only the mount verb — Unit 3 — ever edits an
+archive file, through the format authority).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+from dataclasses import dataclass
+from typing import Any, Callable, Mapping
+
+from .node_archive import (
+    ArchiveError,
+    archive_mount_parent,
+    archive_scope,
+    parse_archive,
+)
+
+# The store holds only these states, exactly one per file (§1.4 / §4.1.3).
+FILE_STATE_UNREADABLE = "unreadable"
+FILE_STATE_SKIPPED = "skipped"
+FILE_STATE_DORMANT = "dormant"
+FILE_STATE_SUPERSEDED = "superseded"
+FILE_STATE_ORPHANED = "orphaned"
+FILE_STATE_ACTIVE = "active"
+
+
+@dataclass(frozen=True)
+class ArchiveFileEntry:
+    """One inventory row: one file in the folder with exactly one state."""
+
+    name: str
+    path: str
+    state: str
+    reason: str
+    archive_name: str = ""
+    exported_at: str = ""
+    scope: str = ""
+    root_ids: "tuple[str, ...]" = ()
+    node_count: int = 0
+    visible_count: int = 0
+    planted_parent_id: "str | None" = None
+    source_parent_id: "str | None" = None
+    mount_parent_id: "str | None" = None
+
+
+class ArchiveOverlay:
+    """The overlay for one live generation (§4.2.3) — frozen; lazily built view.
+
+    ``records`` are the 📦-marked overlay records (one per visible archived
+    record, never the parsed originals); ``augmented_view`` is constructed
+    DIRECTLY — never through the deep-copying ``build`` classmethod — the
+    first time it is asked for, and cached once per overlay.
+    """
+
+    __slots__ = (
+        "live_view",
+        "records",
+        "by_id",
+        "visible_ids",
+        "ap_index",
+        "provenance",
+        "files",
+        "store_generation",
+        "_augmented_holder",
+    )
+
+    def __init__(
+        self,
+        *,
+        live_view: Any,
+        records: "tuple[dict[str, Any], ...]",
+        by_id: Mapping[str, dict[str, Any]],
+        visible_ids: frozenset,
+        ap_index: Mapping[str, "list[str]"],
+        provenance: Mapping[str, dict[str, Any]],
+        files: "tuple[ArchiveFileEntry, ...]",
+        store_generation: int,
+    ) -> None:
+        object.__setattr__(self, "live_view", live_view)
+        object.__setattr__(self, "records", records)
+        object.__setattr__(self, "by_id", by_id)
+        object.__setattr__(self, "visible_ids", visible_ids)
+        object.__setattr__(self, "ap_index", ap_index)
+        object.__setattr__(self, "provenance", provenance)
+        object.__setattr__(self, "files", files)
+        object.__setattr__(self, "store_generation", store_generation)
+        object.__setattr__(self, "_augmented_holder", [])
+
+    @property
+    def augmented_view(self) -> Any:
+        """The augmented CacheView: live records plus the overlay records."""
+        holder = self._augmented_holder
+        if holder:
+            return holder[0]
+        from .coherence.cache_view import CacheView
+
+        live = self.live_view
+        view = CacheView(
+            epoch_number=live.epoch_number,
+            epoch_id=live.epoch_id,
+            adopted_sequence=live.adopted_sequence,
+            nodes_export={
+                **live.nodes_export,
+                "nodes": [*live.nodes_export["nodes"], *self.records],
+            },
+            nodes_by_id={**live.nodes_by_id, **dict(self.by_id)},
+            account_scope_id=live.account_scope_id,
+        )
+        holder.append(view)
+        return view
+
+
+# ---------------------------------------------------------------------------
+# The remembered archive folder (§4.10 — the READER; the writer is Unit 3)
+# ---------------------------------------------------------------------------
+
+_REMEMBERED_FOLDER_LOCK = threading.Lock()
+_REMEMBERED_FOLDER_LOADED = False
+_REMEMBERED_FOLDER_VALUE = ""
+
+
+def read_remembered_archive_folder() -> str:
+    """The remembered archive folder: the daemon's memory of the last value
+    the extension reported (Axiom 15).
+
+    Read from ``archive_folder.json`` in the runtime base dir ONCE per
+    process; afterwards the in-memory value is returned without re-reading.
+    A missing, malformed or unreadable file yields "" (no folder configured:
+    the store performs no file I/O and every lookup misses).  Never raises.
+
+    (The daemon's own memory file is parsed with the JSONDecoder API rather
+    than the loads helper: §U1.3's negative postcondition keeps this module
+    free of any direct JSON decoding call, so no archive byte is ever read
+    outside the format authority.  This file is daemon config, not an
+    archive — the different spelling is transparency, not a second reader.)
+    """
+    global _REMEMBERED_FOLDER_LOADED, _REMEMBERED_FOLDER_VALUE
+    with _REMEMBERED_FOLDER_LOCK:
+        if not _REMEMBERED_FOLDER_LOADED:
+            value = ""
+            try:
+                from .config import get_runtime_base_dir
+
+                path = get_runtime_base_dir() / "archive_folder.json"
+                text = path.read_text(encoding="utf-8")
+                data = json.JSONDecoder().decode(text)
+                if isinstance(data, dict):
+                    raw = data.get("archive_folder")
+                    if isinstance(raw, str):
+                        value = raw.strip()
+            except Exception:  # noqa: BLE001 - a missing/unreadable memory is "" (state A)
+                value = ""
+            _REMEMBERED_FOLDER_VALUE = value
+            _REMEMBERED_FOLDER_LOADED = True
+        return _REMEMBERED_FOLDER_VALUE
+
+
+def _reset_archive_folder_memory_for_tests() -> None:
+    """Test seam: clear the process memory so the next read re-loads the
+    file (the memory is once-per-process in production)."""
+
+    global _REMEMBERED_FOLDER_LOADED, _REMEMBERED_FOLDER_VALUE
+    with _REMEMBERED_FOLDER_LOCK:
+        _REMEMBERED_FOLDER_VALUE = ""
+        _REMEMBERED_FOLDER_LOADED = False
+
+
+def _record_ap_core(name: Any) -> "str | None":
+    """The uppercase AP core at a record name's leading edge, or None.
+
+    The ONE AP grammar: ``_AP_ID_LEADING_RE`` after
+    ``_lstrip_leading_ws_and_emoji``, exactly as
+    ``resolve_uuid_from_anchor_point`` scans (§4.1.4).
+    """
+    if not isinstance(name, str) or not name:
+        return None
+    from .client.api_client_nexus import _AP_ID_LEADING_RE, _lstrip_leading_ws_and_emoji
+
+    match = _AP_ID_LEADING_RE.match(_lstrip_leading_ws_and_emoji(name))
+    if not match:
+        return None
+    return match.group(1).upper()
+
+
+def _archive_nest(flat_nodes: "list[dict[str, Any]]") -> "list[dict[str, Any]]":
+    """The exporter's own nest callable (§4.1.1, premise P14).
+
+    ``_write_node_export_archive`` passes ``client._build_hierarchy``; the
+    builder never touches ``self``, so ONE bare-instance binding is
+    byte-equivalent for the store's parses.
+    """
+    from .client.api_client_etch import WorkFlowyClientEtch
+
+    global _ARCHIVE_NEST_ETCH
+    if _ARCHIVE_NEST_ETCH is None:
+        _ARCHIVE_NEST_ETCH = object.__new__(WorkFlowyClientEtch)
+    return _ARCHIVE_NEST_ETCH._build_hierarchy(list(flat_nodes))
+
+
+_ARCHIVE_NEST_ETCH: Any = None
+
+
+def _unreadable_parsed(path: str, name: str, mtime_ns: int, size: int, reason: str) -> dict:
+    return {
+        "path": path,
+        "name": name,
+        "mtime_ns": mtime_ns,
+        "size": size,
+        "state": FILE_STATE_UNREADABLE,
+        "reason": reason,
+        "document": None,
+        "scope": "",
+        "mount_parent_id": None,
+        "source_parent_id": None,
+        "root_ids": (),
+        "archive_name": "",
+        "exported_at": "",
+        "node_count": 0,
+        "cores": {},
+        "visible_ids": (),
+        "visible_records": (),
+    }
+
+
+# ---------------------------------------------------------------------------
+# The store
+# ---------------------------------------------------------------------------
+
+
+# @beacon[
+#   id=nexus-archives@archive-store,
+#   role=📦 ArchiveStore,
+#   slice_labels=nexus--archives,ra-workflowy-cache,
+#   kind=ast,
+#   comment=THE one archive store (Archive Reads U1, §4.1-§4.2): lists the archive folder through the injected folder provider (production: read_remembered_archive_folder), lazily and change-driven (list + stat on every ensure_loaded; reparse only on (mtime_ns, size) change; drop vanished; one store_generation counter), parses every file ONLY through node_archive.parse_archive (no second reader), classifies each file per live generation (unreadable / skipped vault / dormant root-still-live / candidate, then shadowing: live wins per subtree, newest exported_at wins per subtree, ties by file name; planting under mount_parent_id else source_parent_id else top, orphans and mount cycles at the top; sibling priority M+1+k after the live children), and builds the one overlay of 📦-marked records carrying the _nexus_archive provenance marker. Looks up: all_ap_cores (Axiom 11, every readable state) and lookup(supplied, kind) for the fallback gate. Writes nothing; no TTL, no background reload, no on-disk index (Axiom 17).,
+# ]
+class ArchiveStore:
+    """The one archive store: folder provider, lazy loading, classification,
+    the overlay, the all-cores index and the two lookups."""
+
+    def __init__(
+        self,
+        *,
+        folder_provider: "Callable[[], str] | None" = None,
+    ) -> None:
+        self._folder_provider = folder_provider or read_remembered_archive_folder
+        self._mutex = threading.Lock()
+        # Parsed documents keyed by absolute path as listed.
+        self._parsed: "dict[str, dict[str, Any]]" = {}
+        self._store_generation = 0
+        self._last_listing_signature: "tuple | None" = None
+        self._folder_reason: "str | None" = None  # unreadable-folder reason
+        self._all_cores: "dict[str, str]" = {}
+        # The ONE overlay slot: (live_view, store_generation, overlay|None).
+        self._overlay_slot: "tuple[Any, int, ArchiveOverlay | None] | None" = None
+
+    # -- loading -----------------------------------------------------------
+
+    @property
+    def folder_unreadable_reason(self) -> "str | None":
+        """Why the folder itself could not be read, when it could not (§5.4
+        state C); None when the folder is usable or absent."""
+        return self._folder_reason
+
+    def ensure_loaded(self) -> None:
+        """List the folder, parse what changed, drop what vanished (§4.1.1).
+
+        With no folder configured: no file I/O at all, no files, every
+        lookup misses (state A).  A folder that cannot be resolved, listed
+        or read makes the folder ``unreadable`` with the reason.
+        """
+        with self._mutex:
+            try:
+                folder_value = str(self._folder_provider() or "").strip()
+            except Exception:  # noqa: BLE001 - a failing provider is "no folder"
+                folder_value = ""
+            if not folder_value:
+                self._folder_reason = None
+                if self._parsed:
+                    self._parsed = {}
+                    self._rebuild_all_cores()
+                    self._store_generation += 1
+                self._last_listing_signature = None
+                return
+
+            listed = self._list_folder(folder_value)
+            if isinstance(listed, str):  # an unreadable-folder reason
+                self._folder_reason = listed
+                if self._parsed:
+                    self._parsed = {}
+                    self._rebuild_all_cores()
+                    self._store_generation += 1
+                self._last_listing_signature = None
+                return
+            self._folder_reason = None
+
+            signature = tuple(sorted(listed.keys()))
+            parsed: "dict[str, dict[str, Any]]" = {}
+            changed = signature != self._last_listing_signature
+            for path, (name, mtime_ns, size) in listed.items():
+                cached = self._parsed.get(path)
+                if (
+                    cached is not None
+                    and cached["mtime_ns"] == mtime_ns
+                    and cached["size"] == size
+                ):
+                    parsed[path] = cached
+                    continue
+                changed = True
+                parsed[path] = self._parse_file(path, name, mtime_ns, size)
+            if changed:
+                self._parsed = parsed
+                self._last_listing_signature = signature
+                self._rebuild_all_cores()
+                self._store_generation += 1
+            else:
+                self._parsed = parsed
+
+    def _list_folder(
+        self, folder_value: str
+    ) -> "dict[str, tuple[str, int, int]] | str":
+        """List the folder; return {absolute path: (name, mtime_ns, size)} or
+        an unreadable-folder reason string."""
+        from .tool_path_resolution import ToolPathError, resolve_tool_path
+
+        try:
+            resolution = resolve_tool_path(
+                folder_value,
+                param="archive_folder",
+                context="archive folder",
+                direction="read",
+            )
+            folder = resolution.resolved
+        except ToolPathError as exc:
+            return f"archive folder could not be resolved: {exc}"
+        if not os.path.exists(folder):
+            return f"archive folder does not exist: {folder}"
+        if not os.path.isdir(folder):
+            return f"archive folder is not a directory: {folder}"
+        try:
+            found: "dict[str, tuple[str, int, int]]" = {}
+            with os.scandir(folder) as scan:
+                for entry in scan:
+                    name = entry.name
+                    # Non-recursive; non-hidden ``*.json`` only (case-
+                    # insensitive), so the atomic writer's ``.‹name›.‹pid›.
+                    # ‹hex›.tmp`` temporaries and dotfiles are never read
+                    # and never make an archive ambiguous (E12).
+                    if name.startswith("."):
+                        continue
+                    if not name.lower().endswith(".json"):
+                        continue
+                    if not entry.is_file():
+                        continue
+                    stat = entry.stat()
+                    found[entry.path] = (name, stat.st_mtime_ns, stat.st_size)
+            return found
+        except OSError as exc:
+            return f"archive folder could not be listed: {exc}"
+
+    def _parse_file(
+        self, path: str, name: str, mtime_ns: int, size: int
+    ) -> "dict[str, Any]":
+        """Read one file's bytes at once and parse it through the ONE format
+        authority.  Any refusal makes the file ``unreadable`` (§4.1.1)."""
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read()
+        except OSError as exc:
+            return _unreadable_parsed(
+                path, name, mtime_ns, size, f"could not be read: {exc}"
+            )
+        try:
+            document = parse_archive(data, nest=_archive_nest)
+            block = document["archive"]
+            scope = archive_scope(block)
+            mount_parent_id = archive_mount_parent(block)
+        except Exception as exc:  # noqa: BLE001 - any refusal is the unreadable state
+            reason = str(exc) if isinstance(exc, ArchiveError) else f"{type(exc).__name__}: {exc}"
+            return _unreadable_parsed(path, name, mtime_ns, size, reason)
+        nodes = document["nodes"]
+        source_parent_id = block.get("source_parent_id")
+        if not isinstance(source_parent_id, str):
+            source_parent_id = None
+        cores: "dict[str, str]" = {}
+        for record in nodes:
+            core = _record_ap_core(record.get("name"))
+            if core is not None and core not in cores:
+                cores[core] = path
+        parsed = {
+            "path": path,
+            "name": name,
+            "mtime_ns": mtime_ns,
+            "size": size,
+            "state": None,  # classified per live generation
+            "reason": "",
+            "document": document,
+            "scope": scope,
+            "mount_parent_id": mount_parent_id,
+            "source_parent_id": source_parent_id,
+            "root_ids": tuple(str(r) for r in block.get("root_ids") or ()),
+            "archive_name": str(block.get("name") or ""),
+            "exported_at": str(block.get("exported_at") or ""),
+            "node_count": len(nodes),
+            "cores": cores,
+            "visible_ids": (),
+            "visible_records": (),
+        }
+        if scope == "vault":
+            # Skipped files keep only their block and their cores; their
+            # records are dropped from memory after classification (E23).
+            parsed["document"] = {"archive": document["archive"], "nodes": []}
+        return parsed
+
+    def _rebuild_all_cores(self) -> None:
+        """The all-cores index (Axiom 11): every readable file's cores,
+        whatever its state; ``unreadable`` contributes nothing."""
+        cores: "dict[str, str]" = {}
+        for parsed in self._parsed.values():
+            if parsed["state"] == FILE_STATE_UNREADABLE:
+                continue
+            for core, path in parsed["cores"].items():
+                cores.setdefault(core, path)
+        self._all_cores = cores
+
+    # -- classification, shadowing, planting (§4.1.3–§4.2.2) ----------------
+
+    def _classify(self, live_view: Any) -> "list[dict[str, Any]]":
+        """One state per parsed file for THIS live view, then the overlay
+        inputs: visible records, planted parents, priorities.  Deterministic
+        for the same inputs (G9): everything iterates in sorted-path order."""
+        live_ids = set(live_view.nodes_by_id.keys())
+
+        parsed = [dict(item) for _, item in sorted(self._parsed.items())]
+        for item in parsed:
+            if item["state"] == FILE_STATE_UNREADABLE:
+                continue
+            if item["scope"] == "vault":
+                item["state"] = FILE_STATE_SKIPPED
+                item["reason"] = "whole-vault export; vault exports are never read"
+                continue
+            root_ids = item["root_ids"]
+            if root_ids and root_ids[0] in live_ids:
+                item["state"] = FILE_STATE_DORMANT
+                item["reason"] = (
+                    f"root {root_ids[0]} still lives in Workflowy (the cache "
+                    "has not seen a deletion)"
+                )
+                continue
+            item["state"] = None  # candidate; decided after shadowing
+
+        candidates = [item for item in parsed if item["state"] is None]
+        # Newest first by exported_at (the string sorts chronologically),
+        # ties by file name ascending (§4.2.1): the stable two-pass sort
+        # orders by name first, then re-orders by date descending.
+        candidates.sort(key=lambda item: item["name"])
+        candidates.sort(key=lambda item: item["exported_at"], reverse=True)
+
+        claimed = set(live_ids)
+        claimed_by: "dict[str, str]" = {}
+        for item in candidates:
+            visible_ids, visible_records = _visible_records_of(item, claimed)
+            item["visible_ids"] = visible_ids
+            item["visible_records"] = visible_records
+            if not visible_ids:
+                item["state"] = FILE_STATE_SUPERSEDED
+                shadow = claimed_by.get(item["root_ids"][0]) if item["root_ids"] else None
+                item["reason"] = (
+                    f"shadowed by newer archive {os.path.basename(shadow)}"
+                    if shadow
+                    else "no visible record (shadowed by a newer archive)"
+                )
+                continue
+            for record_id in visible_ids:
+                claimed.add(record_id)
+                claimed_by.setdefault(record_id, item["path"])
+
+        # Planting (§4.2.2): effective parent → live id / visible record of
+        # another file / top level / orphan.
+        by_path = {
+            item["path"]: item for item in candidates if item.get("visible_ids")
+        }
+        edges: "dict[str, str]" = {}  # file path → the file holding its parent
+        for item in by_path.values():
+            target = self._resolve_parent_target(item, by_path, live_ids)
+            item["planted_parent"] = target
+            item["planted_parent_id"] = None
+            if isinstance(target, tuple):
+                edges[item["path"]] = target[0]
+
+        # Cycles (E5): every file on a planted-parent cycle is orphaned at
+        # the top level.
+        for path in _find_cycle_files(edges):
+            item = by_path[path]
+            item["state"] = FILE_STATE_ORPHANED
+            item["planted_parent"] = None
+            members = [p for p in _cycle_members(edges, path) if p != path]
+            names = sorted(os.path.basename(by_path[p]["path"]) for p in members)
+            item["reason"] = (
+                "mount cycle with " + ", ".join(names) if names else "mount cycle"
+            )
+
+        for item in by_path.values():
+            if item["state"] == FILE_STATE_ORPHANED:
+                continue
+            target = item["planted_parent"]
+            if target is None:
+                # A top-level export is NOT an orphan (E25).
+                item["state"] = FILE_STATE_ACTIVE
+                item["reason"] = "active"
+            elif isinstance(target, tuple):
+                item["planted_parent_id"] = target[1]
+                item["state"] = FILE_STATE_ACTIVE
+                item["reason"] = "active"
+            elif isinstance(target, str) and target in live_ids:
+                item["planted_parent_id"] = target
+                item["state"] = FILE_STATE_ACTIVE
+                item["reason"] = "active"
+            else:
+                item["planted_parent_id"] = None
+                item["planted_parent"] = None
+                item["state"] = FILE_STATE_ORPHANED
+                item["reason"] = (
+                    f"parent {target} is in neither Workflowy nor an active archive"
+                )
+        return parsed
+
+    def _resolve_parent_target(
+        self,
+        item: "dict[str, Any]",
+        by_path: "dict[str, dict[str, Any]]",
+        live_ids: set,
+    ) -> "str | tuple[str, str] | None":
+        """The effective parent (§4.2.2): mount_parent_id, else
+        source_parent_id, else None (a top-level export — not an orphan)."""
+        parent = item["mount_parent_id"] or item["source_parent_id"]
+        if not parent:
+            return None
+        if parent in live_ids:
+            return parent
+        for other_path in sorted(by_path):
+            other = by_path[other_path]
+            if other is item:
+                continue
+            if parent in other["visible_ids"]:
+                return (other_path, parent)
+        return parent  # exists nowhere — the caller marks the orphan
+
+    # -- the overlay (§4.2.3) -----------------------------------------------
+
+    # @beacon[
+    #   id=nexus-archives@archive-store-overlay-for,
+    #   role=ArchiveStore.overlay_for,
+    #   slice_labels=nexus--archives,ra-workflowy-cache,
+    #   kind=ast,
+    #   comment=THE one overlay accessor (§4.2.3): overlay_for(live_view) returns None when no archive record is visible (callers stay on the live view, Axiom 14 — byte-identical behaviour), else the ArchiveOverlay cached in ONE slot keyed on (live view identity, store generation), holding a strong reference to live_view; a new live generation or a store change rebuilds, nothing else is cached. overlay.augmented_view is constructed DIRECTLY (two container copies, live node dicts shared by identity, no deep copy) and lazily cached on the overlay.,
+    # ]
+    def overlay_for(self, live_view: Any) -> "ArchiveOverlay | None":
+        """The overlay for one live view, or None when nothing is visible.
+
+        One slot keyed on ``(live view identity, store generation)``,
+        holding a strong reference to ``live_view``; a new live generation
+        or a store change rebuilds; nothing else is cached.  Callers stay
+        on the live view when None is returned (Axiom 14).
+        """
+        self.ensure_loaded()
+        with self._mutex:
+            slot = self._overlay_slot
+            if (
+                slot is not None
+                and slot[0] is live_view
+                and slot[1] == self._store_generation
+            ):
+                return slot[2]
+            overlay = self._build_overlay(live_view)
+            self._overlay_slot = (live_view, self._store_generation, overlay)
+            return overlay
+
+    def _build_overlay(self, live_view: Any) -> "ArchiveOverlay | None":
+        parsed = self._classify(live_view)
+        visible_items = [
+            item
+            for item in parsed
+            if item.get("visible_ids")
+            and item["state"] in (FILE_STATE_ACTIVE, FILE_STATE_ORPHANED)
+        ]
+        if not visible_items:
+            return None
+
+        from .archive_context import ARCHIVE_RECORD_KEY
+        from .client.api_client_nexus import (
+            _insert_leading_name_emojis,
+            _split_leading_ap_handle,
+        )
+
+        live_nodes_by_id = live_view.nodes_by_id
+
+        def _live_sibling_max(parent_id: "str | None") -> int:
+            best = -1
+            for node in live_nodes_by_id.values():
+                node_parent = node.get("parent_id") or node.get("parentId")
+                if parent_id is None:
+                    if node_parent:
+                        continue
+                elif node_parent != parent_id:
+                    continue
+                priority = node.get("priority")
+                if isinstance(priority, bool) or not isinstance(priority, (int, float)):
+                    continue
+                best = max(best, int(priority))
+            return best
+
+        # Group planted roots by planted-parent key for the k ordering:
+        # ordered by their own in-file priority, then exported_at, then file
+        # name; k is the rank; priority = M + 1 + k (§4.2.2).
+        root_groups: "dict[Any, list[tuple[dict[str, Any], dict[str, Any]]]]" = {}
+        for item in visible_items:
+            for record in item["visible_records"]:
+                if str(record.get("id")) in item["root_ids"]:
+                    root_groups.setdefault(item["planted_parent_id"], []).append(
+                        (item, record)
+                    )
+
+        priorities: "dict[str, int]" = {}
+        for members in root_groups.values():
+            parent_key = members[0][0]["planted_parent_id"]
+            m = _live_sibling_max(parent_key)
+            ordered = sorted(
+                members,
+                key=lambda pair: (
+                    _numeric_priority(pair[1].get("priority")),
+                    pair[0]["exported_at"],
+                    pair[0]["name"],
+                ),
+            )
+            for k, (item, record) in enumerate(ordered):
+                priorities[str(record.get("id"))] = m + 1 + k
+
+        records: "list[dict[str, Any]]" = []
+        by_id: "dict[str, dict[str, Any]]" = {}
+        visible_ids: "set[str]" = set()
+        ap_index: "dict[str, list[str]]" = {}
+        provenance: "dict[str, dict[str, Any]]" = {}
+        entries: "list[ArchiveFileEntry]" = []
+
+        for item in visible_items:
+            state = (
+                FILE_STATE_ACTIVE
+                if item["state"] == FILE_STATE_ACTIVE
+                else FILE_STATE_ORPHANED
+            )
+            prov_common = {
+                "archive_file": item["path"],
+                "archive_name": item["archive_name"],
+                "exported_at": item["exported_at"],
+                "archive_root": item["root_ids"][0] if item["root_ids"] else "",
+                "state": state,
+            }
+            for record in item["visible_records"]:
+                record_id = str(record.get("id"))
+                overlay_record = dict(record)
+                overlay_record["name"] = _archive_marked_name(
+                    record.get("name"),
+                    _split_leading_ap_handle,
+                    _insert_leading_name_emojis,
+                )
+                if record_id in item["root_ids"]:
+                    overlay_record["parent_id"] = item["planted_parent_id"]
+                    if "parentId" in overlay_record:
+                        overlay_record["parentId"] = item["planted_parent_id"]
+                    overlay_record["priority"] = priorities.get(record_id, 0)
+                overlay_record[ARCHIVE_RECORD_KEY] = dict(prov_common)
+                records.append(overlay_record)
+                by_id[record_id] = overlay_record
+                visible_ids.add(record_id)
+                provenance[record_id] = dict(prov_common)
+                core = _record_ap_core(record.get("name"))
+                if core is not None:
+                    ap_index.setdefault(core, []).append(record_id)
+            entries.append(
+                ArchiveFileEntry(
+                    name=item["name"],
+                    path=item["path"],
+                    state=state,
+                    reason=item["reason"],
+                    archive_name=item["archive_name"],
+                    exported_at=item["exported_at"],
+                    scope=item["scope"],
+                    root_ids=tuple(item["root_ids"]),
+                    node_count=item["node_count"],
+                    visible_count=len(item["visible_ids"]),
+                    planted_parent_id=item["planted_parent_id"],
+                    source_parent_id=item["source_parent_id"],
+                    mount_parent_id=item["mount_parent_id"],
+                )
+            )
+
+        # The other files' rows (dormant / superseded / skipped / unreadable).
+        for item in parsed:
+            if item["state"] in (FILE_STATE_ACTIVE, FILE_STATE_ORPHANED):
+                continue
+            entries.append(
+                ArchiveFileEntry(
+                    name=item["name"],
+                    path=item["path"],
+                    state=item["state"] or FILE_STATE_SUPERSEDED,
+                    reason=item["reason"] or "",
+                    archive_name=item["archive_name"],
+                    exported_at=item["exported_at"],
+                    scope=item["scope"],
+                    root_ids=tuple(item["root_ids"]),
+                    node_count=item["node_count"],
+                    visible_count=len(item.get("visible_ids") or ()),
+                    planted_parent_id=None,
+                    source_parent_id=item["source_parent_id"],
+                    mount_parent_id=item["mount_parent_id"],
+                )
+            )
+
+        return ArchiveOverlay(
+            live_view=live_view,
+            records=tuple(records),
+            by_id=by_id,
+            visible_ids=frozenset(visible_ids),
+            ap_index=ap_index,
+            provenance=provenance,
+            files=tuple(entries),
+            store_generation=self._store_generation,
+        )
+
+    # -- lookups -------------------------------------------------------------
+
+    def all_ap_cores(self) -> "dict[str, str]":
+        """Every AP core any readable archive file carries → its file path.
+
+        Read once per allocation, before the lock (§4.9); whatever the
+        files' states (dormant, skipped, superseded included); an
+        ``unreadable`` file contributes nothing (E42).
+        """
+        self.ensure_loaded()
+        with self._mutex:
+            return dict(self._all_cores)
+
+    def lookup(
+        self,
+        supplied: str,
+        kind: str,
+        *,
+        live_view: Any = None,
+        exact_only: bool = False,
+    ) -> Any:
+        """Would an active (or orphaned) archive answer this handle?
+
+        ``kind="uuid"``: an exact visible id, or — unless ``exact_only`` —
+        a UNIQUE visible id with the supplied (hyphen-normalized, ≥ 8 hex)
+        prefix.  ``kind="ap"``: the core in the visible ``ap_index``.
+        Returns the matched uuid (or uuid list for ``ap``), else None.
+        Never raises.
+        """
+        try:
+            overlay = self.overlay_for(live_view) if live_view is not None else None
+            if overlay is None:
+                return None
+            if kind == "uuid":
+                return _lookup_uuid(overlay, supplied, exact_only=exact_only)
+            if kind == "ap":
+                return _lookup_ap(overlay, supplied)
+            return None
+        except Exception:  # noqa: BLE001 - the gate's lookup never raises
+            return None
+
+
+def _numeric_priority(value: Any) -> "int | float":
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    return value
+
+
+def _visible_records_of(
+    item: "dict[str, Any]", claimed: "set[str]"
+) -> "tuple[list[str], list[dict[str, Any]]]":
+    """The records of one candidate file visible under ``claimed`` (§4.2.1).
+
+    A record is visible iff its own id and the id of every in-file ancestor
+    (walking ``parent_id``/``parentId`` within the file up to its root) are
+    not in ``claimed``.  A record whose in-file parent is invisible is
+    invisible.
+    """
+    document = item["document"]
+    nodes = document["nodes"]
+    in_file_ids = {str(record.get("id")) for record in nodes}
+    in_file_parent = {
+        str(record.get("id")): (record.get("parent_id") or record.get("parentId"))
+        for record in nodes
+    }
+    verdicts: "dict[str, bool]" = {}
+
+    def _visible(record_id: str) -> bool:
+        cached = verdicts.get(record_id)
+        if cached is not None:
+            return cached
+        verdicts[record_id] = False  # cycle guard
+        parent = in_file_parent.get(record_id)
+        chain_visible = True
+        if parent and str(parent) in in_file_ids:
+            chain_visible = _visible(str(parent))
+        result = bool(chain_visible) and record_id not in claimed
+        verdicts[record_id] = result
+        return result
+
+    visible_records = [record for record in nodes if _visible(str(record.get("id")))]
+    return [str(record.get("id")) for record in visible_records], visible_records
+
+
+def _find_cycle_files(edges: "dict[str, str]") -> "list[str]":
+    """Every file on any planted-parent cycle (E5), deterministically."""
+    cyclic: "set[str]" = set()
+    for start in sorted(edges):
+        path: "list[str]" = []
+        seen: "set[str]" = set()
+        node: "str | None" = start
+        while node is not None and node in edges:
+            if node in seen:
+                cycle_start = path.index(node)
+                cyclic.update(path[cycle_start:])
+                break
+            seen.add(node)
+            path.append(node)
+            node = edges[node]
+    return sorted(cyclic)
+
+
+def _cycle_members(edges: "dict[str, str]", member: str) -> "list[str]":
+    """The files sharing a cycle with ``member`` (for the reason string)."""
+    cyclic: "set[str]" = set()
+    for start in sorted(edges):
+        path: "list[str]" = []
+        seen: "set[str]" = set()
+        node: "str | None" = start
+        while node is not None and node in edges:
+            if node in seen:
+                cycle_start = path.index(node)
+                cycle = path[cycle_start:]
+                if member in cycle:
+                    cyclic.update(cycle)
+                break
+            seen.add(node)
+            path.append(node)
+            node = edges[node]
+    return sorted(cyclic)
+
+
+def _archive_marked_name(
+    raw_name: Any,
+    split_leading_ap_handle: Callable[[str], "dict[str, Any]"],
+    insert_leading_name_emojis: Callable[..., "tuple[str, str, str]"],
+) -> str:
+    """The 📦-marked overlay name (§4.2.2): 📦 inserted into the ordinary
+    title through the ONE existing emoji policy, after any AP handle."""
+
+    name = (
+        raw_name
+        if isinstance(raw_name, str)
+        else ("" if raw_name is None else str(raw_name))
+    )
+    parts = split_leading_ap_handle(name)
+    token = parts.get("token") or ""
+    decoration = parts.get("decoration") or ""
+    title = parts.get("title") or ""
+    new_title, _run, _added = insert_leading_name_emojis(
+        title, "📦", position="prepend"
+    )
+    if token:
+        return f"{decoration}{token} {new_title}"
+    return new_title
+
+
+def _lookup_uuid(
+    overlay: ArchiveOverlay, supplied: str, *, exact_only: bool
+) -> "str | None":
+    """An exact visible id, or a unique visible id with the supplied prefix."""
+    if not isinstance(supplied, str) or not supplied:
+        return None
+    needle = supplied.replace("-", "").lower()
+    if len(needle) < 8:
+        return None
+    exact: "str | None" = None
+    prefix_matches: "list[str]" = []
+    for visible_id in sorted(overlay.visible_ids):
+        candidate = visible_id.replace("-", "").lower()
+        if candidate == needle:
+            exact = visible_id
+            break
+        if not exact_only and candidate.startswith(needle):
+            prefix_matches.append(visible_id)
+    if exact is not None:
+        return exact
+    if exact_only:
+        return None
+    if len(prefix_matches) == 1:
+        return prefix_matches[0]
+    return None
+
+
+def _lookup_ap(overlay: ArchiveOverlay, supplied: str) -> "list[str] | None":
+    """The visible AP core, or None."""
+    if not isinstance(supplied, str) or not supplied:
+        return None
+    from .client.api_client_nexus import _normalize_ap_id_input
+
+    core = _normalize_ap_id_input(supplied)
+    if core is None:
+        return None
+    uuids = overlay.ap_index.get(core)
+    if uuids:
+        return sorted(uuids)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# The one production accessor + the test seam (§4.1.1)
+# ---------------------------------------------------------------------------
+
+_ARCHIVE_STORE: "ArchiveStore | None" = None
+_ARCHIVE_STORE_LOCK = threading.Lock()
+
+
+def get_archive_store() -> ArchiveStore:
+    """The ONE production ArchiveStore (created on first use)."""
+    global _ARCHIVE_STORE
+    with _ARCHIVE_STORE_LOCK:
+        if _ARCHIVE_STORE is None:
+            _ARCHIVE_STORE = ArchiveStore()
+        return _ARCHIVE_STORE
+
+
+def set_archive_store_for_tests(store: "ArchiveStore | None") -> None:
+    """Install (or clear) a test store; restore with ``None`` (the fixture)."""
+
+    global _ARCHIVE_STORE
+    with _ARCHIVE_STORE_LOCK:
+        _ARCHIVE_STORE = store

@@ -31,8 +31,8 @@ import asyncio
 import contextvars
 import secrets
 from collections.abc import AsyncIterator, Callable, Mapping
-from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass, replace
 from typing import Any
 
 from .adoption import is_unpopulated_view
@@ -81,6 +81,14 @@ class OperationCacheSnapshot:
       and harness-double clients).  Read-advisory shaping consumes this
       captured value ONLY: no manifest read, journal adoption, or fresh
       hard-stop query ever happens during result shaping (H4).
+
+    - ``archive`` (Archive Reads U1, §4.3.1): the operation's archive
+      context (an ``ArchiveOperationContext`` from
+      :mod:`workflowy_mcp.archive_context` — mode/reason/overlay/state) or
+      None.  Installed by ``archive_operation_scope`` around the handler
+      invocation; ``_snapshot_for_view`` and ``rebase_during_admission``
+      carry it forward unchanged.  Writes never run with an overlay — the
+      three write guards make any violation loud.
     """
 
     operation_id: str
@@ -91,6 +99,7 @@ class OperationCacheSnapshot:
     dirty_ids: frozenset = frozenset()
     owner: Any = None
     boundary_status: Any = None
+    archive: Any = None
 
 
 _OPERATION_CACHE_SNAPSHOT: contextvars.ContextVar[OperationCacheSnapshot | None] = (
@@ -140,6 +149,7 @@ def _snapshot_for_view(
         nodes_by_id=view.nodes_by_id,
         dirty_ids=snapshot.dirty_ids if dirty_ids is None else dirty_ids,
         owner=snapshot.owner,
+        archive=snapshot.archive,
     )
 
 
@@ -275,6 +285,7 @@ async def rebase_during_admission(
         dirty_ids=fresh.dirty_ids,
         owner=snapshot.owner,
         boundary_status=fresh.boundary_status,
+        archive=snapshot.archive,
     )
     _OPERATION_CACHE_SNAPSHOT.set(rebased)
     return rebased
@@ -310,6 +321,56 @@ async def cache_operation_boundary(
     token = _OPERATION_CACHE_SNAPSHOT.set(snapshot)
     try:
         yield snapshot
+    finally:
+        _OPERATION_CACHE_SNAPSHOT.reset(token)
+
+
+# @beacon[
+#   id=nexus-archives@archive-operation-scope,
+#   role=archive_operation_scope(context, view=None),
+#   slice_labels=nexus--archives,ra-coherence,
+#   kind=ast,
+#   comment=THE one new writer of _OPERATION_CACHE_SNAPSHOT beside the boundary itself (Archive Reads U1, §4.3.1): sets the task's snapshot to a copy of the current one carrying archive=context — and, when view is given (an augmented view), that view's view/nodes_export/nodes_by_id — with operation_id, label, owner, dirty_ids and boundary_status copied unchanged; the outer snapshot is restored exactly on exit. _snapshot_for_view and rebase_during_admission carry archive forward unchanged; create_isolated_context_task clears the snapshot, so spawned NEW operations never inherit a context (E41).,
+# ]
+@contextmanager
+def archive_operation_scope(
+    context: Any, *, view: "CacheView | None" = None
+) -> Any:
+    """Run one block with the task's snapshot carrying an archive context.
+
+    Archive Reads (§4.3.1): the ONE new writer of
+    ``_OPERATION_CACHE_SNAPSHOT`` besides the boundary itself.  Sets the
+    task's snapshot to a copy of the current one carrying ``archive =
+    context`` — and, when ``view`` is given (an augmented view), that
+    view's ``view``/``nodes_export``/``nodes_by_id`` — with ``operation_id``,
+    ``label``, ``owner``, ``dirty_ids`` and ``boundary_status`` copied
+    unchanged.  The outer snapshot is restored exactly on exit.  Requires
+    an active operation snapshot (the invoker runs inside the boundary).
+    """
+
+    snapshot = _OPERATION_CACHE_SNAPSHOT.get()
+    if snapshot is None:
+        raise CacheViewError(
+            "archive_operation_scope requires an active operation cache "
+            "snapshot (the archive invoker runs inside the operation boundary)"
+        )
+    if view is not None:
+        augmented = OperationCacheSnapshot(
+            operation_id=snapshot.operation_id,
+            label=snapshot.label,
+            view=view,
+            nodes_export=view.nodes_export,
+            nodes_by_id=view.nodes_by_id,
+            dirty_ids=snapshot.dirty_ids,
+            owner=snapshot.owner,
+            boundary_status=snapshot.boundary_status,
+            archive=context,
+        )
+    else:
+        augmented = replace(snapshot, archive=context)
+    token = _OPERATION_CACHE_SNAPSHOT.set(augmented)
+    try:
+        yield
     finally:
         _OPERATION_CACHE_SNAPSHOT.reset(token)
 
@@ -376,7 +437,7 @@ async def pin_worker_operation_cache(
 #   id=coherence@publish-local-cache-view,
 #   slice_labels=ra-coherence,ra-workflowy-cache,mci-cache-boundary,
 #   kind=ast,
-#   comment=S03 transition COW bridge (§6.2): legacy eager patchers run against a private clone (bridge copies containers, transforms clone nodes before mutation), publish atomically with unchanged adopted markers + atomic dirty-ID commit, bounded CAS rebase on race (§12.4), and the §6.3 task-scoped read-your-writes snapshot overlay on success. S03-B audit amendments: A1 — the post-commit dirty sample is captured INSIDE the publisher critical section (commit wrapper -> attempt-local buffer, reset per CAS retry); A2 — the task-snapshot advance requires the publishing authority to match the snapshot owner (B1.2), never borrowing a foreign publisher's equal-marker COW chain. S03-CR-02 (sparse repair, supersedes the 4fb06a1 ID-only overlay + forward advance): the winning attempt's SPARSE transition effects (before/after field mask, canonical create record, tombstones) are derived per attempt and passed to the effect-aware commit INSIDE the critical section (the client's TransitionEffectPolicy accumulator); the task-snapshot advance now applies ONLY the operation's own sparse effect onto its PINNED view — markers NEVER move (Contracts A/B), never importing an unrelated newer generation.,
+#   comment=S03 transition COW bridge (§6.2): legacy eager patchers run against a private clone (bridge copies containers, transforms clone nodes before mutation), publish atomically with unchanged adopted markers + atomic dirty-ID commit, bounded CAS rebase on race (§12.4), and the §6.3 task-scoped read-your-writes snapshot overlay on success. S03-B audit amendments: A1 — the post-commit dirty sample is captured INSIDE the publisher critical section (commit wrapper -> attempt-local buffer, reset per CAS retry); A2 — the task-snapshot advance requires the publishing authority to match the snapshot owner (B1.2), never borrowing a foreign publisher's equal-marker COW chain. S03-CR-02 (sparse repair, supersedes the 4fb06a1 ID-only overlay + forward advance): the winning attempt's SPARSE transition effects (before/after field mask, canonical create record, tombstones) are derived per attempt and passed to the effect-aware commit INSIDE the critical section (the client's TransitionEffectPolicy accumulator); the task-snapshot advance now applies ONLY the operation's own sparse effect onto its PINNED view — markers NEVER move (Contracts A/B), never importing an unrelated newer generation. Archive Reads U1 (§4.7.1): WRITE GUARD #2 — the bridge is one of the three write chokepoints; archive_write_guard refuses loudly (ArchiveReadOnlyViolation, never caught) when the running operation is augmented — it can only fire on a bug, since no write operation ever carries an overlay.,
 # ]
 def publish_local_cache_view(
     publisher: CacheViewPublisher,
@@ -447,7 +508,17 @@ def publish_local_cache_view(
       DIFFERENT client/publisher never rewrites this task's snapshot,
       even when both authorities legitimately carry identical
       (epoch, adopted_sequence) markers from the same shared manifest.
+
+    Archive Reads (§4.7.1): write guard #2 — this COW bridge is one of the
+    three chokepoints every cache-mutating write passes; the archive write
+    guard refuses loudly when the running operation is augmented
+    (archive-including).  The guard can only fire on a bug: no write
+    operation ever carries an overlay.
     """
+
+    from ..archive_context import archive_write_guard
+
+    archive_write_guard("publish_local_cache_view")
 
     authority = publisher if publishing_authority is None else publishing_authority
     last_error: Exception | None = None
