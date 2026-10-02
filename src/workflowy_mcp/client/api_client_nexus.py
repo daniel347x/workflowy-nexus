@@ -9549,6 +9549,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 sort_by=sort_by,
                 direction=sort_direction,
                 cache_by_id=cache_by_id,
+                # [ap:TVIIBN] 4d(a): the 'newest' item_count selection's basis.
+                recent_by=recent_by,
             )
             if not _since_err2 and _since_applied2 is not None:
                 since_applied = _since_applied2
@@ -9644,6 +9646,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         focus_occurrence: int | None = None,
         headings_only: bool = False,
         since: _SinceSpec | None = None,
+        recent_by: str | None = None,
     ) -> dict[str, Any]:
         """Compose ONE docked-modal row's option-Y Markdown view (server-side).
 
@@ -10268,6 +10271,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         as_markdown: bool = True, target_tab: str | None = None,
         sort_by: str | None = None, sort_direction: str = "asc",
         headings_only: bool = False, since: _SinceSpec | None = None,
+        # [ap:TVIIBN] 4d(a): recency basis of a 'newest' item_count selection.
+        recent_by: str | None = None,
         # [ap:0M6VP8] part a: the heading-id form (short by default).
         full_uuids: bool = False,
         _ws_connection=None, _ws_queue=None
@@ -10586,6 +10591,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                     sort_by=_sort_by,
                                     direction=_sort_dir,
                                     cache_by_id=_since_cache,
+                                    # [ap:TVIIBN] 4d(a): the 'newest'
+                                    # item_count selection's basis.
+                                    recent_by=recent_by,
                                 )
                                 if not _err2:
                                     _sorted_preview_nodes = (
@@ -10736,6 +10744,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                         sort_by=_sort_by,
                                         direction=_sort_dir,
                                         cache_by_id=_of_since_cache,
+                                        # [ap:TVIIBN] 4d(a): the same basis the
+                                        # in-memory path used (byte parity).
+                                        recent_by=recent_by,
                                     )
                                     if not _of_err2:
                                         _of_sorted_nodes = (

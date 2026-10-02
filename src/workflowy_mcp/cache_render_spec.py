@@ -491,7 +491,7 @@ class MaterializedRenderDocument:
 #   id=cache-render-spec@render-projection-spec,
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=THE normalized cache-render request object -- the keystone of the cache-render pipeline. ONE immutable, frozen dataclass every cache-projected render (raw root dump / slice / slice+override / Lightning Rod) normalizes to before projection+render, so the same shared render pipeline is driven identically from EITHER origin: the SERVER (glimpse / lightning_rod MCP tools, and the push twin _glimpse_push_slice_to_modal) OR the CLIENT (Apply button, Refresh, row click, Lightning Rod ribbon). The origin fills the object with what it already knows and passes it through -- the server NEVER queries the client for a value it can supply itself (a server push forwards headings_only explicitly rather than inheriting the client dock toggle). Field groups: SOURCE/SCOPE identity (kind + root_uuid + group_id/group_name + opaque lightning selection); SELECTION/TRAVERSAL knobs (match_scope = WHERE to look for a tag/text match; descend_policy = HOW FAR to walk, a Phase-1 traversal boundary; exclude_completed); VIEW knobs (sort_by [wire spelling 'none'|'created'|'modified'] / sort_direction / since / headings_only / ancestor_notes [U6 teaching opt-out of the chronological ancestor-note suppression, default false]); OUTPUT/RENDER contract (as_markdown / content_format / tree_mode). Two orthogonal axes kept strictly separate and NEVER conflated: match_scope (selection predicate) vs descend_policy+exclude_completed (traversal) -- and descend_policy lives at the TOP LEVEL, never inside a Lightning Rod selection (which is about WHAT matches, not how far to walk) and never in Phase 2/3/4 (presentation policy). Two classmethod normalizers -- normalize_from_glimpse_args (the glimpse/lightning_rod public-arg surface) and normalize_from_modal_frame (an incoming client Apply/push frame) -- both encode the (slice_group, root_uuid, lightning) -> kind truth table identically (lightning>override>slice>raw_root); from_render_spec_blob deserializes the opaque wire blob through that SAME normalizer. sort_by_internal() is the ONE wire('none')<->internal(None) translation; to_render_scope_fields() serializes the scope-echo knobs for the server render_scope echo; to_render_spec_blob() serializes the FULL spec (incl. the opaque lightning selection) as the nested render_spec wire blob. WIRE CONTRACT: the nested render_spec blob is the SOLE scope/view contract on every render_slice_modal / render_slice_row / apply_slice_in_dock frame -- the only flat frame keys are the transport envelope (action / request_id / endpoint_id / row / max_prerender_chars). There is NO flat-scope-field fallback anywhere (client producers send blob-only; the server reads blob-only; the tab-side push receiver reconstructs the spec from the blob). BOTH origins are fully wired through this object: SERVER -- glimpse / lightning_rod / _glimpse_push_slice_to_modal build the spec (normalize_from_glimpse_args -> with_overrides(resolved scope)) and derive render_scope FROM it via the ONE bridge _compose_render_scope_from_spec (whose sole delegate is the scalar _compose_render_scope -- the single render_scope birthplace); _handle_render_slice_modal builds ONE incoming_spec (normalize_from_modal_frame) and derives every scope/view local from it. CLIENT -- requestSliceModalRender / requestSliceRowRender send frame.render_spec only; dockedSliceContext.render_spec is the SOLE client scope handle (adoptRenderScope -> normalizeRenderScopeToSpec), reused verbatim by Refresh + per-row re-render. So this object is the one and only cache-render request contract on BOTH origins.,
+#   comment=THE normalized cache-render request object -- the keystone of the cache-render pipeline. ONE immutable, frozen dataclass every cache-projected render (raw root dump / slice / slice+override / Lightning Rod) normalizes to before projection+render, so the same shared render pipeline is driven identically from EITHER origin: the SERVER (glimpse / lightning_rod MCP tools, and the push twin _glimpse_push_slice_to_modal) OR the CLIENT (Apply button, Refresh, row click, Lightning Rod ribbon). The origin fills the object with what it already knows and passes it through -- the server NEVER queries the client for a value it can supply itself (a server push forwards headings_only explicitly rather than inheriting the client dock toggle). Field groups: SOURCE/SCOPE identity (kind + root_uuid + group_id/group_name + opaque lightning selection); SELECTION/TRAVERSAL knobs (match_scope = WHERE to look for a tag/text match; descend_policy = HOW FAR to walk, a Phase-1 traversal boundary; exclude_completed); VIEW knobs (sort_by [wire spelling 'none'|'created'|'modified'] / sort_direction / since / recent_by ([ap:TVIIBN] 4d(a): the recency basis of a 'newest' item_count selection; None = resolve at apply) / headings_only / ancestor_notes [U6 teaching opt-out of the chronological ancestor-note suppression, default false]); OUTPUT/RENDER contract (as_markdown / content_format / tree_mode). Two orthogonal axes kept strictly separate and NEVER conflated: match_scope (selection predicate) vs descend_policy+exclude_completed (traversal) -- and descend_policy lives at the TOP LEVEL, never inside a Lightning Rod selection (which is about WHAT matches, not how far to walk) and never in Phase 2/3/4 (presentation policy). Two classmethod normalizers -- normalize_from_glimpse_args (the glimpse/lightning_rod public-arg surface) and normalize_from_modal_frame (an incoming client Apply/push frame) -- both encode the (slice_group, root_uuid, lightning) -> kind truth table identically (lightning>override>slice>raw_root); from_render_spec_blob deserializes the opaque wire blob through that SAME normalizer. sort_by_internal() is the ONE wire('none')<->internal(None) translation; to_render_scope_fields() serializes the scope-echo knobs for the server render_scope echo; to_render_spec_blob() serializes the FULL spec (incl. the opaque lightning selection) as the nested render_spec wire blob. WIRE CONTRACT: the nested render_spec blob is the SOLE scope/view contract on every render_slice_modal / render_slice_row / apply_slice_in_dock frame -- the only flat frame keys are the transport envelope (action / request_id / endpoint_id / row / max_prerender_chars). There is NO flat-scope-field fallback anywhere (client producers send blob-only; the server reads blob-only; the tab-side push receiver reconstructs the spec from the blob). BOTH origins are fully wired through this object: SERVER -- glimpse / lightning_rod / _glimpse_push_slice_to_modal build the spec (normalize_from_glimpse_args -> with_overrides(resolved scope)) and derive render_scope FROM it via the ONE bridge _compose_render_scope_from_spec (whose sole delegate is the scalar _compose_render_scope -- the single render_scope birthplace); _handle_render_slice_modal builds ONE incoming_spec (normalize_from_modal_frame) and derives every scope/view local from it. CLIENT -- requestSliceModalRender / requestSliceRowRender send frame.render_spec only; dockedSliceContext.render_spec is the SOLE client scope handle (adoptRenderScope -> normalizeRenderScopeToSpec), reused verbatim by Refresh + per-row re-render. So this object is the one and only cache-render request contract on BOTH origins.,
 # ]
 @dataclass(frozen=True)
 class RenderProjectionSpec:
@@ -584,6 +584,14 @@ class RenderProjectionSpec:
     # --- view knobs ---
     sort_by: str | None = "none"  # None (slice request inherit) | 'none' | 'created' | 'modified'
     sort_direction: str = "asc"
+    # [ap:TVIIBN] 4d(a) recency BASIS for an item-count 'newest' selection
+    # ('last N'/'newest N'): 'created' | 'modified', or None (the default) =
+    # resolve at apply time (resolve_item_count_basis): the presentation
+    # sort_by axis when it is a timestamp, else 'modified'. A VIEW knob: never
+    # request identity; rides to_render_spec_blob (an old blob without the key
+    # deserializes to None -- the resolve-at-apply rule) and echoes in
+    # to_render_scope_fields beside `since` (it co-decides WHAT was selected).
+    recent_by: str | None = None
     since: SinceSpec | None = None
     headings_only: bool = False
     # SHORT/ FULL heading ids ([ap:0M6VP8] part a): False (the default) --
@@ -682,6 +690,7 @@ class RenderProjectionSpec:
         sort_by: str | None = None,
         sort_direction: str | None = None,
         since: SinceSpec | None = None,
+        recent_by: str | None = None,
     ) -> "RenderProjectionSpec":
         """Overlay agent-supplied VIEW knobs onto this spec, RE-NORMALIZED.
 
@@ -708,7 +717,7 @@ class RenderProjectionSpec:
         back on even if the modal was in titles-only mode — the symmetric
         override the agent needs.
 
-        This mutates ONLY the five VIEW/output knobs. Scope identity (``kind`` /
+        This mutates ONLY the VIEW/output knobs. Scope identity (``kind`` /
         ``group_id`` / ``group_name`` / ``root_uuid`` / ``lightning`` /
         ``focus``), the SELECTION/TRAVERSAL knobs (``match_scope`` /
         ``descend_policy`` / ``exclude_completed``), and the ``content_format`` /
@@ -731,6 +740,9 @@ class RenderProjectionSpec:
                 self.sort_direction if sort_direction is None else sort_direction
             ),
             since=(self.since if since is None else since),
+            # [ap:TVIIBN] 4d(a): the recency basis rides the same tri-state
+            # override channel as since (None = inherit; a value is explicit).
+            recent_by=(self.recent_by if recent_by is None else recent_by),
             headings_only=(
                 self.headings_only if headings_only is None else bool(headings_only)
             ),
@@ -780,6 +792,10 @@ class RenderProjectionSpec:
             "sort_by": self.sort_by if self.sort_by in ("created", "modified") else "none",
             "sort_direction": self.sort_direction if self.sort_direction in ("asc", "desc") else "asc",
             "since": since_to_wire(self.since),
+            # [ap:TVIIBN] 4d(a): echoed beside `since` (it co-decides WHAT was
+            # selected); null = the resolve-at-apply rule (sort axis, else
+            # modified).
+            "recent_by": self.recent_by if self.recent_by in ("created", "modified") else None,
             "headings_only": bool(self.headings_only),
             "content_format": self.content_format if self.content_format in CONTENT_FORMATS else "markdown",
             "tree_mode": self.tree_mode if self.tree_mode in TREE_MODES else "render_tree",
@@ -823,6 +839,12 @@ class RenderProjectionSpec:
             "sort_by": (self.sort_by if self.sort_by in ("none", "created", "modified") else None),
             "sort_direction": self.sort_direction if self.sort_direction in ("asc", "desc") else "asc",
             "since": since_to_wire(self.since),
+            # [ap:TVIIBN] 4d(a): the recency basis rides the blob so pushes /
+            # frozen specs round-trip it (an old blob without the key
+            # deserializes to None -- the resolve-at-apply rule). Also echoed
+            # in to_render_scope_fields (unlike ancestor_notes/full_uuids:
+            # like `since`, it co-decides WHAT was selected).
+            "recent_by": self.recent_by if self.recent_by in ("created", "modified") else None,
             "headings_only": bool(self.headings_only),
             # U6 teaching flag: rides the wire blob so frozen/scoped
             # re-projections round-trip it (an old blob WITHOUT the key
@@ -862,6 +884,7 @@ class RenderProjectionSpec:
         sort_by: str | None = None,
         sort_direction: str = "asc",
         since: SinceSpec | None = None,
+        recent_by: str | None = None,
         headings_only: bool = False,
         ancestor_notes: bool = False,
         full_uuids: bool = False,
@@ -948,6 +971,14 @@ class RenderProjectionSpec:
         if sd not in SORT_DIRECTIONS:
             sd = "asc"
 
+        # [ap:TVIIBN] 4d(a): the recency basis for a 'newest' item_count
+        # selection. Lenient like the other knobs: anything but the two axes
+        # (including None) degrades to None = resolve-at-apply
+        # (resolve_item_count_basis: the sort axis when it is a timestamp,
+        # else 'modified').
+        rb = str(recent_by or "").strip().lower()
+        recent_by_norm = rb if rb in ("created", "modified") else None
+
         cf = str(content_format or "markdown").strip().lower()
         if cf not in CONTENT_FORMATS:
             cf = "markdown"
@@ -976,6 +1007,7 @@ class RenderProjectionSpec:
             sort_by=sb,
             sort_direction=sd,
             since=since,
+            recent_by=recent_by_norm,
             headings_only=bool(headings_only),
             ancestor_notes=bool(ancestor_notes),
             # [ap:0M6VP8]: the full_uuids opt-in rides the one normalizer
@@ -1035,6 +1067,10 @@ class RenderProjectionSpec:
             sort_by=b.get("sort_by"),
             sort_direction=str(b.get("sort_direction") or "asc"),
             since=since_from_wire(b.get("since")),
+            # [ap:TVIIBN] 4d(a): an old blob without the key deserializes to
+            # None -- the resolve-at-apply recency basis (frozen modals
+            # re-project safely).
+            recent_by=(b.get("recent_by") or None),
             headings_only=bool(b.get("headings_only") or False),
             # U6: an old blob without the key deserializes to False (the
             # rule's default) — frozen modals re-project safely (§10).
