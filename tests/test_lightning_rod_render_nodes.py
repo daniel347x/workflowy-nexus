@@ -225,6 +225,10 @@ def test_render_nodes_delegates_to_render_symbols_with_defaulted_roots(monkeypat
         "symbols": [_F],
         "root_uuids": [_F],
         "favor": "uuid",
+        # 54e8356f(ii): the tier rides the impl kwargs (defaults = today).
+        "tier": "slice",
+        "context_lines": 5,
+        "tail_lines": 0,
         "as_markdown": True,
         "headings_only": False,
         # [ap:0M6VP8]: the heading-id form rides the impl kwargs (default False).

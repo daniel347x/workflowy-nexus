@@ -12,8 +12,10 @@ caching, no transport; numbered rows are produced only by
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
-from typing import Any, Mapping
+from pathlib import Path
+from typing import Any, Mapping, Sequence
 
 from .mcp_api_registry import OperationValidationError
 from .note_lines import (
@@ -123,10 +125,49 @@ def normalize_snippet_view_params(params: Mapping[str, Any]) -> SnippetViewOptio
 
 
 # @beacon[
+#   id=snippet-view@header-format,
+#   slice_labels=nexus--mcp-api,ra-read-text-snippet,glimpse-render,
+#   kind=ast,
+#   comment=THE one snippet size header — one format, never two: "[<prefix>lines S-E of N | L lines, B bytes, ~T tokens]" (bytes counted over the span, one newline per line; ~3 bytes/token; the " | relative 1 = line S" suffix when relative_start is given). Extracted verbatim out of render_guarded_lines so beacon.snippet and render_symbols' metadata tier (54e8356f(ii)) print the SAME line; the guard core delegates here and render_symbol_tier_note calls it directly. Pure, no I/O.
+# ]
+def format_snippet_header(
+    header_prefix: str,
+    lines: Sequence[str],
+    span_start: int,
+    span_end: int,
+    *,
+    relative_start: int | None = None,
+) -> str:
+    """Compose THE one snippet size header over an already-clamped span.
+
+    ``header_prefix`` is the exact text inside the brackets before
+    ``lines`` — ``"snippet: ‹path› | "`` for beacon.snippet, ``"note: "``
+    for a note view. ``relative_start`` (the span's first file line) adds
+    the ``| relative 1 = line N`` suffix exactly when the caller renders
+    relative numbering. This is the single format authority: the shared
+    guard core delegates here, and ``render_symbols``' metadata tier reuses
+    it verbatim so the header can never drift between the two surfaces.
+    """
+    total_lines = len(lines)
+    span_length = span_end - span_start + 1
+    byte_count = sum(
+        len(line.encode("utf-8")) + 1 for line in lines[span_start - 1 : span_end]
+    )
+    token_estimate = -(-byte_count // BYTES_PER_TOKEN_ESTIMATE)
+    header = (
+        f"[{header_prefix}lines {span_start}-{span_end} of {total_lines} | "
+        f"{span_length} lines, {byte_count} bytes, ~{token_estimate} tokens]"
+    )
+    if relative_start is not None:
+        header = header[:-1] + f" | relative 1 = line {relative_start}]"
+    return header
+
+
+# @beacon[
 #   id=snippet-view@guard,
 #   slice_labels=nexus--mcp-api,ra-read-text-snippet,ra-snippet-range,node-ops,
 #   kind=ast,
-#   comment=THE one head+tail guard core behind beacon.snippet AND node.read (and anchor.point.read): clamps a span to max_lines rows (head + tail, ONE elision row naming the hidden range and the start_line/end_line window that reads it back), honors explicit start_line/end_line/limit windows in file or span-relative coordinates, and composes the one-line size header from the caller's header_prefix ("snippet: <file> | " vs "note: "). Pure, no I/O; render_snippet_view and the note fronts are thin wrappers over this.
+#   comment=THE one head+tail guard core behind beacon.snippet AND node.read (and anchor.point.read): clamps a span to max_lines rows (head + tail, ONE elision row naming the hidden range and the start_line/end_line window that reads it back), honors explicit start_line/end_line/limit windows in file or span-relative coordinates, and delegates the one-line size header to format_snippet_header (the one format render_symbols' metadata tier reuses verbatim). Pure, no I/O; render_snippet_view and the note fronts are thin wrappers over this.
 # ]
 def render_guarded_lines(
     lines: Sequence[str],
@@ -241,16 +282,13 @@ def render_guarded_lines(
             )
         ]
 
-    byte_count = sum(
-        len(line.encode("utf-8")) + 1 for line in lines[span_start - 1 : span_end]
+    header = format_snippet_header(
+        header_prefix,
+        lines,
+        span_start,
+        span_end,
+        relative_start=span_start if options.numbering == "relative" else None,
     )
-    token_estimate = -(-byte_count // BYTES_PER_TOKEN_ESTIMATE)
-    header = (
-        f"[{header_prefix}lines {span_start}-{span_end} of {total_lines} | "
-        f"{span_length} lines, {byte_count} bytes, ~{token_estimate} tokens]"
-    )
-    if options.numbering == "relative":
-        header = header[:-1] + f" | relative 1 = line {span_start}]"
 
     if options.size_only:
         return header if with_header else ""
@@ -326,6 +364,147 @@ def render_snippet_view(result: Mapping[str, Any], options: SnippetViewOptions) 
         options,
         with_header=options.size_only or options.numbering != "none",
     )
+
+
+# ---------------------------------------------------------------------------
+# render_symbols tier bodies (54e8356f item ii) — same carrier dict, same
+# header format, one presentation authority.
+# ---------------------------------------------------------------------------
+
+# Per-language comment markers for the def-line fallback scan (a symbol whose
+# cached node carries no line metadata). A Markdown heading has no comment
+# marker: the first non-blank span line IS the "def".
+_TIER_COMMENT_MARKERS = {
+    ".py": "#",
+    ".sh": "#",
+    ".bash": "#",
+    ".yaml": "#",
+    ".yml": "#",
+    ".toml": "#",
+    ".js": "//",
+    ".jsx": "//",
+    ".ts": "//",
+    ".tsx": "//",
+    ".vue": "//",
+    ".sql": "--",
+}
+# The composer's fence grammar (api_client_nexus fence_re): "^ {0,3}(`{3,}|~{3,})"
+# — only a line STARTING with the marker (after <=3 spaces) can open or close
+# a fence, so the chooser only has to avoid those shapes.
+_TIER_FENCE_BACKTICK_RE = re.compile(r"^ {0,3}`{3,}")
+_TIER_FENCE_TILDE_RE = re.compile(r"^ {0,3}~{3,}")
+
+
+def _tier_fence_for(body_lines: Sequence[str]) -> str:
+    """Pick a fence the one composer parses and the body cannot close early."""
+    if any(_TIER_FENCE_BACKTICK_RE.match(line) for line in body_lines):
+        if not any(_TIER_FENCE_TILDE_RE.match(line) for line in body_lines):
+            return "~~~~"
+        return "`" * 12
+    return "```"
+
+
+def _symbol_context_span_lines(
+    file_lines: Sequence[str],
+    core_start: int,
+    core_end: int,
+    *,
+    file_path: str,
+    def_line: int | None,
+    context_lines: int,
+    tail_lines: int,
+) -> list[str]:
+    """The 'context' tier body: span head through the def line plus the first
+    ``context_lines`` body lines, then ONE trailer row naming the hidden
+    remainder, then the optional tail. The span itself always starts with the
+    beacon comment block when there is one, so 'comment + def + body' is
+    simply the span's head."""
+    marker = _TIER_COMMENT_MARKERS.get(Path(file_path).suffix.lower())
+    resolved_def = def_line if (
+        isinstance(def_line, int) and core_start <= def_line <= core_end
+    ) else None
+    if resolved_def is None:
+        resolved_def = core_start
+        for offset in range(core_start, core_end + 1):
+            text = file_lines[offset - 1].strip()
+            if not text:
+                continue
+            if marker and text.startswith(marker):
+                continue
+            resolved_def = offset
+            break
+    head_end = min(core_end, resolved_def + max(0, context_lines))
+    shown: list[str] = list(file_lines[core_start - 1 : head_end])
+    tail_start = core_end - max(0, tail_lines) + 1
+    if max(0, tail_lines) <= 0 or tail_start <= head_end:
+        tail_start = core_end + 1  # no tail (or the head already reaches it)
+    hidden_start = head_end + 1
+    hidden_end = tail_start - 1
+    hidden = hidden_end - hidden_start + 1
+    if hidden > 0:
+        shown.append(
+            f"… {hidden} more lines; start_line={hidden_start}, end_line={hidden_end}"
+        )
+    if tail_start <= core_end:
+        shown.extend(file_lines[tail_start - 1 : core_end])
+    return shown
+
+
+# @beacon[
+#   id=snippet-view@symbol-tier-note,
+#   slice_labels=nexus--mcp-api,ra-read-text-snippet,glimpse-render,
+#   kind=ast,
+#   comment=THE one tier-body presentation authority for lightning_rod render_symbols (54e8356f(ii)): consumes the SAME carrier dict render_snippet_view does (file_path/file_lines/core_start_line/core_end_line) and returns the complete fenced note for tier 'metadata' (exactly the format_snippet_header line — the same numbers beacon.snippet prints) or 'context' (beacon comment + def line + first context_lines body lines, one trailer row naming the rest, optional tail_lines footer). The def line comes from the cached node's mapped line when it lies inside the span, else the first non-comment non-blank span line. Everything rides in a composer-parseable fence so source '#' lines are never promoted to headings. Pure, no I/O.
+# ]
+def render_symbol_tier_note(
+    tier: str,
+    result: Mapping[str, Any],
+    *,
+    def_line: int | None = None,
+    context_lines: int = 5,
+    tail_lines: int = 0,
+) -> str:
+    """Render one symbol's tier body as a complete fenced note.
+
+    ``tier`` is ``'metadata'`` or ``'context'`` (the caller validates the
+    vocabulary and refuses the default ``'slice'`` before calling).
+    ``result`` is the client snippet dict (the same carrier keys
+    ``render_snippet_view`` reads); a missing key raises ``KeyError`` /
+    ``TypeError`` for the caller to report as a per-symbol tier failure.
+    """
+    file_lines = result["file_lines"]
+    core_start = int(result["core_start_line"])
+    core_end = int(result["core_end_line"])
+    file_path = result["file_path"]
+    total_lines = len(file_lines)
+    if total_lines == 0:
+        raise OperationValidationError(
+            "invalid_parameter_value",
+            f"source file {file_path!r} is empty; nothing to disclose",
+        )
+    core_start = min(max(1, core_start), total_lines)
+    core_end = min(max(core_start, core_end), total_lines)
+
+    header = format_snippet_header(f"snippet: {file_path} | ", file_lines, core_start, core_end)
+    if tier == "metadata":
+        body: list[str] = [header]
+    elif tier == "context":
+        body = _symbol_context_span_lines(
+            file_lines,
+            core_start,
+            core_end,
+            file_path=str(file_path),
+            def_line=def_line,
+            context_lines=context_lines,
+            tail_lines=tail_lines,
+        )
+    else:
+        raise OperationValidationError(
+            "invalid_parameter_value",
+            f"unknown tier {tier!r}; use 'slice', 'metadata', or 'context'",
+        )
+    fence = _tier_fence_for(body)
+    return "\n".join([fence, *body, fence])
 
 
 # @beacon[
