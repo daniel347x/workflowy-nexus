@@ -847,7 +847,8 @@ class RenderProjectionSpec:
         to reconstruct the request spec: the scope identity (``kind`` /
         ``group_id`` / ``group_name`` / ``root_uuid`` / the OPAQUE ``lightning``
         selection), the selection/traversal knobs (``match_scope`` /
-        ``descend_policy``),         the view knobs (``sort_by`` [wire ``'none'``] /
+        ``descend_policy`` / ``recursive`` [ap:EPR86W] part a),         the view
+        knobs (``sort_by`` [wire ``'none'``] /
         ``sort_direction`` / ``since`` object-or-null / ``headings_only`` /
         ``ancestor_notes``), and the output
         contract (``as_markdown`` / ``content_format`` / ``tree_mode``).
@@ -961,7 +962,12 @@ class RenderProjectionSpec:
         value falls back to its default) — the LOUD guards that reject bad
         combinations (e.g. ``match_scope='name'`` without a slice) live at the
         ``glimpse`` tool boundary, not here; this normalizer assumes
-        already-guarded inputs.
+        already-guarded inputs. THE ONE EXCEPTION is the traversal pair's
+        depth leg ([ap:EPR86W] part a): ``recursive=False`` on a membership
+        kind (slice / slice_override / lightning_rod) raises ValueError here,
+        because every ingress (MCP args, pasted blobs, modal frames) routes
+        through this one normalizer and a silently-ignored traversal request
+        is the exact failure mode the to-do forbids.
         """
         _group_id = group_id if group_id is not None else (slice_group or None)
 
