@@ -409,15 +409,33 @@ def test_edit_name_plus_note_edits_uses_one_live_get_and_one_write(monkeypatch):
     assert request.note == "gamma beta"
 
 
-def test_plain_note_only_edit_does_not_fetch_for_name_protection(monkeypatch):
+def test_plain_note_only_edit_fetches_once_for_the_default_diff(monkeypatch):
+    # [ap:4JSBO5]: a whole-note edit reports its size-guarded diff BY
+    # DEFAULT, so exactly ONE memoized live GET supplies the before text;
+    # the core still fetches nothing beyond it.
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=_fake_node(note="old"))
+    client.update_node = AsyncMock(return_value=_fake_node())
+    _patch_boundary(monkeypatch, client)
+
+    result = asyncio.run(server.edit_node("uuid-1", note="brand new note"))
+    client.get_node.assert_awaited_once()
+    client.update_node.assert_awaited_once()
+    assert isinstance(result, str) and result.startswith("{")
+
+
+def test_plain_note_only_edit_with_return_diff_false_fetches_nothing(monkeypatch):
+    # The explicit opt-out keeps the old no-fetch shape, and the
+    # acknowledgement is the [ap:PHO4BG] detail dict.
     client = MagicMock()
     client.get_node = AsyncMock()
     client.update_node = AsyncMock(return_value=_fake_node())
     _patch_boundary(monkeypatch, client)
 
-    asyncio.run(server.edit_node("uuid-1", note="brand new note"))
+    result = asyncio.run(server._node_edit_impl("uuid-1", note="brand new note", return_diff=False))
     client.get_node.assert_not_called()
     client.update_node.assert_awaited_once()
+    assert isinstance(result, dict)
 
 
 def test_layout_only_edit_does_not_fetch_for_name_protection(monkeypatch):

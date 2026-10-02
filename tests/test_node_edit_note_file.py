@@ -70,15 +70,22 @@ def test_replace_note_existing_identity_title_children_and_file_unchanged(monkey
     snapshot = copy.deepcopy(view.nodes_export)
     reader = Mock(wraps=nx._read_note_file_text)
     monkeypatch.setattr(nx, "_read_note_file_text", reader)
-    result = dispatch({"node_handle": handle, "note_file": str(path)})
+    result = dispatch({"node_handle": handle, "note_file": str(path), "return_diff": False})
     assert result["success"] is True
     client.update_node.assert_awaited_once()
     node_id, request = client.update_node.await_args.args
     assert node_id == ROOT
     assert request.note == "# Heading\n\t\u00a0📊 &lt; <tool-arg>\nLast\n"
     assert request.name is None and request.layoutMode is None
-    assert result["detail"].id == ROOT and result["detail"].name == NAME
-    assert result["detail"].note is None  # metadata-only acknowledgement
+    detail = result["detail"]
+    assert isinstance(detail, dict)
+    assert detail["id"] == ROOT and detail["name"] == NAME
+    # [ap:PHO4BG] metadata-only acknowledgement: the note body and children
+    # are absent from the detail dict, never null; a written note states its
+    # size instead.
+    assert "note" not in detail and "children" not in detail
+    assert detail["note_written"] is True
+    assert detail["note_chars"] == len("# Heading\n\t\u00a0📊 &lt; <tool-arg>\nLast\n")
     assert current.note == "old note"
     assert path.read_bytes() == before
     # The reader/front never patches cache or touches a sibling/child. The
@@ -100,7 +107,9 @@ def test_empty_bom_and_json_text_match_capture_reader(monkeypatch, tmp_path, tex
     path = tmp_path / "replacement.md"
     path.write_bytes(text.encode("utf-8"))
     captured, _ = nx._node_payload_from_note_file(str(path))
-    result = dispatch({"note_file": str(path)})
+    # return_diff=false keeps this reader-parity test on the acknowledgement
+    # path ([ap:4JSBO5] made the unflagged whole-note default the diff report).
+    result = dispatch({"note_file": str(path), "return_diff": False})
     assert result["success"] is True
     assert client.update_node.await_args.args[1].note == captured[0]["note"]
 
@@ -109,7 +118,7 @@ def test_name_and_layout_still_follow_existing_protected_edit_path(monkeypatch, 
     client, _, current = setup(monkeypatch, tmp_path)
     path = tmp_path / "ignored title.md"
     path.write_text("new note", encoding="utf-8")
-    result = dispatch({"note_file": str(path), "name": "Renamed", "layout_mode": "h2"})
+    result = dispatch({"note_file": str(path), "name": "Renamed", "layout_mode": "h2", "return_diff": False})
     assert result["success"] is True
     request = client.update_node.await_args.args[1]
     assert request.note == "new note"
@@ -190,7 +199,7 @@ def test_null_file_preserves_inline_edit_and_no_param_mutation(monkeypatch):
     before = copy.deepcopy(params)
     result = asyncio.run(dispatch_operation(server.build_node_registry(), "edit", params))
     assert result["success"] is True and params == before
-    impl.assert_awaited_once_with(ROOT, name=None, note="inline", note_search=None, note_replace=None, note_edits=None, layout_mode=None, replace_all=False, return_diff=False, replace_emoji=False)
+    impl.assert_awaited_once_with(ROOT, name=None, note="inline", note_search=None, note_replace=None, note_edits=None, layout_mode=None, replace_all=False, return_diff=None, replace_emoji=False)
     reader.assert_not_called()
 
 
