@@ -15863,6 +15863,14 @@ def render_stage2_filter_sort(
     since_pivot_ts: int | None = None,
     since_form: str | None = None,
     body_suppressed_ids: list[str] | set[str] | None = None,
+    # [ap:O3MDOY] half 2 (unit 5e): the search verbs' headings-tier node cap
+    # (slice_group.sift / lightning_rod.render_search only -- nothing else
+    # passes it, so every other render is byte-identical). Applied AFTER the
+    # sort and the since prune (selection -> order -> cap), counted through
+    # ``member_predicate`` (the caller's own admission predicate) so only
+    # MATCHING nodes consume the budget; connective ancestors stay free.
+    max_nodes: int | None = None,
+    member_predicate: Callable[[dict[str, Any]], bool] | None = None,
 ) -> dict:
     """STAGE 2 (filter+sort+render): render + optionally disk-write a base tree.
 
@@ -15991,6 +15999,28 @@ def render_stage2_filter_sort(
         err_payload: dict[str, Any] = {"success": False, "error": _since_err}
         err_payload.update(source_meta)
         return err_payload
+
+    # NODE LIMIT ([ap:O3MDOY] half 2): cap the FINAL forest to the first
+    # max_nodes matching nodes in display order -- AFTER the sort and the
+    # since prune, so the composition is always selection -> order -> cap.
+    # Nothing else passes max_nodes; without it this is a no-op and the
+    # render is byte-identical.
+    node_limit_applied: dict[str, Any] | None = None
+    if max_nodes is not None:
+        from .glimpse_since_policy import cap_forest_to_first_node_count
+
+        _sorted_nodes, node_limit_applied = cap_forest_to_first_node_count(
+            _sorted_nodes, int(max_nodes), member_predicate=member_predicate,
+        )
+        if node_limit_applied is not None:
+            # The stats must describe what the render actually shows.
+            node_count = sum(
+                _forest_node_count(n) for n in _sorted_nodes if isinstance(n, dict)
+            )
+            depth = max(
+                (_forest_depth(n) for n in _sorted_nodes if isinstance(n, dict)),
+                default=0,
+            )
 
     # EMPTY-WINDOW short-circuit: a `since` prune can legitimately leave the
     # forest empty. Return an explicit "nothing in the window" payload (a
@@ -16317,6 +16347,8 @@ def render_stage2_filter_sort(
         written.update(source_meta)
         if _since_applied is not None:
             written["since_applied"] = _since_applied
+        if node_limit_applied is not None:
+            written["node_limit_applied"] = node_limit_applied
         # S04 §7.5: the returned file summary carries the structured advisory.
         return apply_coherence_read_advisory(written)
 
@@ -16328,6 +16360,8 @@ def render_stage2_filter_sort(
     payload.update(source_meta)
     if _since_applied is not None:
         payload["since_applied"] = _since_applied
+    if node_limit_applied is not None:
+        payload["node_limit_applied"] = node_limit_applied
     if preview_markdown is not None:
         payload["preview_markdown"] = preview_markdown
     else:
@@ -19661,6 +19695,10 @@ async def _lightning_rod_from_cache(
     # compact grep report over the SAME selection through the ONE shared
     # tail (_sift_grep_documents + _render_sift_grep_result, CF-30).
     grep_params: "Mapping[str, Any] | None" = None,
+    # [ap:O3MDOY] half 2: render_search's headings-tier node cap (the context
+    # tier carries its controls inside grep_params). The cap rides the
+    # Stage-2 tail BELOW so it composes after the sort and the since prune.
+    max_nodes: int | None = None,
 ) -> dict:
     """Lightning Rod: temporary/in-memory cache-only selection + render.
 
@@ -20240,6 +20278,7 @@ async def _lightning_rod_from_cache(
                 source_meta=_source_meta,
                 output_file=output_file,
                 grep_params=grep_params,
+                nodes_by_id=cache_by_id,
             )
         # D7: a selection that admits NOTHING (the predicate matched no node,
         # root included) renders the ONE shared empty result -- the same
@@ -20261,6 +20300,11 @@ async def _lightning_rod_from_cache(
         # postfix_policy='slice' funnel produced a plan (None on every other
         # path -> no suppression, correct by construction).
         body_suppressed_ids=(plan or {}).get("body_suppressed_ids") or None,
+        # [ap:O3MDOY] half 2: render_search's headings-tier node cap, counted
+        # through this mode's own member predicate (a search control; other
+        # modes never pass it).
+        max_nodes=(max_nodes if _mode == "render_search" else None),
+        member_predicate=member_predicate,
     )
 
 
@@ -23346,6 +23390,32 @@ def _recency_header_sentence(result: dict[str, Any]) -> str | None:
     return None
 
 
+def _node_limit_sentence(result: dict[str, Any]) -> str | None:
+    """One plain sentence naming an active node-limit cap, or None.
+
+    [ap:O3MDOY] half 2 (unit 5e), the headings-tier twin of the grep tiers'
+    ``nodes_hidden_by_max_nodes`` footer: reads only the raw result's
+    ``node_limit_applied`` echo (set by ``render_stage2_filter_sort`` when
+    slice_group.sift / lightning_rod.render_search truncated the final
+    forest to max_nodes matching nodes). Pure; returns None when no cap
+    fired, so renders without one are byte-identical to before.
+    """
+    applied = result.get("node_limit_applied")
+    if not isinstance(applied, dict):
+        return None
+    shown = applied.get("shown")
+    matched = applied.get("matched")
+    cap = applied.get("max_nodes")
+    if not isinstance(shown, int) or not isinstance(matched, int):
+        return None
+    return (
+        f"Node limit (max_nodes={cap}): showing the first {shown} of "
+        f"{matched} matching nodes in the final render order; the remaining "
+        f"{matched - shown} are hidden -- raise max_nodes, narrow the "
+        "search, or page another way to see them."
+    )
+
+
 def _shape_glimpse_family_return(result, *, output_file, headings_only: bool = False):
     """Shape a GLIMPSE-family internal result into the agent-facing return.
 
@@ -23383,10 +23453,17 @@ def _shape_glimpse_family_return(result, *, output_file, headings_only: bool = F
         # through the ONE empty-output stub (9a) per sequencing caveat C1, so
         # an empty window reads as the header plus the literal '(empty)' and
         # the header can never hide a blank body. No selection active ->
-        # byte-identical to before.
+        # byte-identical to before. NODE LIMIT ([ap:O3MDOY] 5e): the sift/
+        # render_search headings-tier cap composes the same way, AFTER the
+        # recency line (C1 order: correction echo -> recency header ->
+        # node-limit line -> body).
         _header = _recency_header_sentence(result)
-        if _header is not None:
-            return f"> {_header}\n{stub_empty_text_result(_md)}"
+        _node_limit = _node_limit_sentence(result)
+        _lines = [
+            f"> {line}" for line in (_header, _node_limit) if line is not None
+        ]
+        if _lines:
+            return "\n".join(_lines) + "\n" + stub_empty_text_result(_md)
         return _md
     _txt = result.get("preview_text")
     if isinstance(_txt, str):
@@ -23409,10 +23486,15 @@ def _shape_glimpse_family_return(result, *, output_file, headings_only: bool = F
         _structured = {k: v for k, v in result.items() if k not in _drop}
         # RECENCY HEADER [ap:TVIIBN] 4e: the structured twin of the Markdown
         # header line -- the same sentence as a metadata key (no '> ' quote),
-        # present only when a recency selection is active.
+        # present only when a recency selection is active. NODE LIMIT
+        # ([ap:O3MDOY] 5e): the cap's structured twin rides the same way;
+        # the raw ``node_limit_applied`` echo is already in the payload.
         _structured_header = _recency_header_sentence(result)
         if _structured_header is not None:
             _structured["recency_header"] = _structured_header
+        _structured_node_limit = _node_limit_sentence(result)
+        if _structured_node_limit is not None:
+            _structured["node_limit_header"] = _structured_node_limit
         return _structured
     # Errors / push acks / discovery lists / empty payloads -> unchanged.
     return result
@@ -26915,6 +26997,9 @@ async def _lightning_rod_legacy_impl(
     # _normalize_note_grep_params; the orchestrator runs the ONE shared grep
     # tail (_sift_grep_documents + _render_sift_grep_result, CF-30).
     grep_params: "Mapping[str, Any] | None" = None,
+    # [ap:O3MDOY] half 2: render_search's headings-tier node cap (the context
+    # tier carries its controls inside grep_params). MCP-return only.
+    max_nodes: int | None = None,
 ) -> Any:
     """Temporary, in-memory slice over any UUID root (cache-projected).
 
@@ -27481,6 +27566,8 @@ async def _lightning_rod_legacy_impl(
             tail_lines=tail_lines,
             # 5c ([ap:2EG7TD]): render_search's grep tier (None = headings).
             grep_params=grep_params,
+            # [ap:O3MDOY] half 2: the headings-tier node cap.
+            max_nodes=max_nodes,
         )
         if _rate_limiter:
             _rate_limiter.on_success()
@@ -28043,12 +28130,22 @@ def _result_warnings(result: Any) -> tuple[Any, ...]:
 
 
 def _normalize_note_grep_params(params: Mapping[str, Any]) -> dict[str, Any]:
-    """Own the five grep values, defaults and validation; never compile a query.
+    """Own the five grep values + the ONE match-control set; never compile a query.
 
     _note_grep_plan and sift's context tier share this pure normalizer.
     render_search's tier 'context' ([ap:2EG7TD], landed) uses it too, together
     with _note_grep_properties for its schema. Values are not coerced: the
     existing note_lines validators retain their exact errors and messages.
+
+    MATCH CONTROLS ([ap:O3MDOY] half 2, unit 5e): ``sort_by`` ('none' |
+    'created' | 'modified' -- None means the same as 'none'), ``sort_direction``
+    ('asc' | 'desc'; a direction without a timestamp ``sort_by`` is the same
+    loud ``sort_direction_without_sort_by`` refusal the render verbs make),
+    ``recent`` (an integer >= 1 or the token 'last N' / 'newest N' -- the N
+    NEWEST matching nodes; 'bottom N' and the date-window / 'curated' forms
+    are refused: no ``since`` machinery exists on the searches), ``recent_by``
+    ('created' | 'modified') and ``max_nodes`` (integer >= 1, a node cap
+    distinct from the matched-line cap ``max_matches``). All default inactive.
     """
     from .note_lines import validate_crop_width, validate_line_integer
 
@@ -28064,7 +28161,88 @@ def _normalize_note_grep_params(params: Mapping[str, Any]) -> dict[str, Any]:
     validate_line_integer(normalized["offset"], "offset", 0)
     validate_crop_width(normalized["context_width"], "context_width")
     validate_crop_width(normalized["match_width"], "match_width")
+
+    # [ap:O3MDOY] half 2: the ONE match-control normalization, shared by all
+    # four searches. Inactive by default; every failure is loud and named.
+    raw_sort_by = params.get("sort_by")
+    if raw_sort_by is not None and raw_sort_by not in ("none", "created", "modified"):
+        raise OperationValidationError(
+            "invalid_enum_value",
+            "sort_by must be 'none', 'created', or 'modified'",
+        )
+    sort_by = None if raw_sort_by in (None, "none") else str(raw_sort_by)
+    sort_direction = params.get("sort_direction")
+    if sort_direction is not None and sort_direction not in ("asc", "desc"):
+        raise OperationValidationError(
+            "invalid_enum_value", "sort_direction must be 'asc' or 'desc'"
+        )
+    if sort_direction is not None and sort_by is None:
+        raise OperationValidationError(
+            "sort_direction_without_sort_by",
+            _render_sort_direction_message(params)
+            or "sort_direction requires a timestamp sort_by ('created' or 'modified')",
+        )
+    recent_by = params.get("recent_by")
+    if recent_by is not None and recent_by not in ("created", "modified"):
+        raise OperationValidationError(
+            "invalid_enum_value", "recent_by must be 'created' or 'modified'"
+        )
+    max_nodes = params.get("max_nodes")
+    if max_nodes is not None:
+        validate_line_integer(max_nodes, "max_nodes", 1)
+    recent = params.get("recent")
+    if recent is not None:
+        if isinstance(recent, bool) or not isinstance(recent, (int, str)):
+            raise OperationValidationError(
+                "invalid_parameter_type",
+                "recent must be an integer >= 1 or a 'last N' / 'newest N' token",
+            )
+        if isinstance(recent, int):
+            validate_line_integer(recent, "recent", 1)
+        else:
+            recent = _normalize_search_recent_token(recent)
+    normalized.update({
+        "sort_by": sort_by,
+        "sort_direction": sort_direction,
+        "recent": int(recent) if recent is not None else None,
+        "recent_by": recent_by,
+        "max_nodes": int(max_nodes) if max_nodes is not None else None,
+    })
     return normalized
+
+
+def _normalize_search_recent_token(token: str) -> int:
+    """Parse ONE search-side ``recent`` token to the newest-N count.
+
+    The searches accept only the item-count 'newest' selection of the ONE
+    token grammar: 'last N' / 'newest N' (an integer argument means the same
+    thing). 'bottom N' (the render verbs' positional tail) and the
+    date-window / 'curated' forms are refused loudly -- the to-do rules new
+    'since' machinery out of scope for the searches ([ap:O3MDOY] half 2).
+    """
+    from .glimpse_since_policy import SinceCodec
+
+    if not isinstance(token, str) or not token.strip():
+        raise OperationValidationError(
+            "invalid_parameter_value",
+            "recent must be 'last N' or 'newest N' (or an integer >= 1)",
+        )
+    spec, error = SinceCodec.from_token_result(token.strip())
+    if error or spec is None or spec.form != "item_count":
+        raise OperationValidationError(
+            "invalid_parameter_value",
+            "recent supports only the newest-N selection: 'last N' / 'newest N' "
+            "(or an integer >= 1). Date windows, 'bottom N' and 'curated' are "
+            "render-verb knobs; the searches have no since machinery.",
+        )
+    if str(getattr(spec, "selection", "") or "") != "newest":
+        raise OperationValidationError(
+            "invalid_parameter_value",
+            "recent supports only the newest-N selection: 'last N' / 'newest N'. "
+            "The positional tail ('bottom N') is a render-verb knob; a search "
+            "report is a match list, not a positioned render.",
+        )
+    return int(spec.count)
 
 
 def _note_grep_properties(
@@ -28083,17 +28261,105 @@ def _note_grep_properties(
         "match_width": {"type": ["integer", "null"], "default": 1000, "description": "Hit rows, with or without context: a line longer than N characters is cropped to at most N characters centred on the match, … at each cut end; several distant matches on one line give one row per match on the same repeated line number (windows that would overlap merge). null or 0 = the whole line."},
         "max_matches": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "Per-page matched-line cap across all selected documents, not occurrence/context count. One extra hit determines has_more; use next_offset to continue beyond 200."},
         "offset": {"type": "integer", "minimum": 0, "default": 0, "description": "0-based count of matching note lines to skip globally after name_filter, NOT a note-line offset. Stateless: repeat the same scope/query/options with next_offset; edits between calls can shift results."},
+        # [ap:O3MDOY] half 2 (unit 5e): the node cap rides the ONE shared
+        # grep fragment, so all four search surfaces carry it with one wording.
+        "max_nodes": {"type": ["integer", "null"], "minimum": 1, "default": None, "description": _SEARCH_MAX_NODES_DESCRIPTION},
     }
     for name, description in (descriptions or {}).items():
         properties[name]["description"] = description
     return properties
 
 
+# [ap:O3MDOY] half 2 (unit 5e): THE ONE public wording of the searches'
+# node-level match controls. The render verbs' sort/recent vocabulary
+# (_SORT_BY_DESCRIPTION / _RECENT_TOKEN_DESCRIPTION / ...) is the ONE rule;
+# these texts restate it at the NODE level the four searches share
+# (node.search, anchor.search, sift tier 'context', render_search tier
+# 'context'), so every describe documents the same rule and no surface
+# re-invents it. The full describe sweep is 9b.
+_SEARCH_SORT_BY_DESCRIPTION = (
+    "Order of the MATCHING NODES: 'created' | 'modified' order the node "
+    "groups by the node's own createdAt/modifiedAt (dock.peek's per-item "
+    "rule -- never GLIMPSE's branch-max); 'none' (default) keeps the scope's "
+    "traversal (document) order. The query and the paging are unchanged."
+)
+_SEARCH_SORT_DIRECTION_DESCRIPTION = (
+    "'asc' (default) = oldest first, 'desc' = newest first; it only orders, "
+    "never changes which nodes were selected. Requires a timestamp sort_by "
+    "('created'|'modified'): a direction with no sort basis is refused loudly "
+    "(sort_direction_without_sort_by). A recency selection (recent) never "
+    "needs it."
+)
+_SEARCH_RECENT_DESCRIPTION = (
+    "Most-recent SELECTION over the matching nodes: 'last N' / 'newest N' "
+    "(or the integer N) keep only the N NEWEST matching NODES by recent_by -- "
+    "a 100-node hit list is cut to the 10 newest in one call. Trimmed-away "
+    "nodes are never lost silently: the footer counts them "
+    "(nodes_hidden_by_recent). sort_by/sort_direction only order what "
+    "survived; the line paging (max_matches/offset) then pages the lines of "
+    "the selected nodes. Date windows, 'bottom N' and 'curated' are "
+    "render-verb knobs -- the searches have no since machinery and refuse "
+    "them loudly."
+)
+_SEARCH_RECENT_BY_DESCRIPTION = (
+    "Recency basis of a recent selection: 'created' | 'modified'. Omitted: "
+    "the sort_by axis when it is a timestamp, else 'modified' (the ONE "
+    "resolve_item_count_basis rule the render verbs share)."
+)
+_SEARCH_MAX_NODES_DESCRIPTION = (
+    "Node cap, distinct from max_matches' matched-LINE cap: the result is "
+    "cut to the first N matching NODES -- on the grep surfaces (node.search, "
+    "anchor.search, and the 'context' tier of sift/render_search) the "
+    "matched-node list, on the 'headings' tiers the rendered nodes in final "
+    "display order. Hidden nodes are counted in the footer "
+    "(nodes_hidden_by_max_nodes) / the node_limit echo, never dropped "
+    "silently. Composes with sort_by/sort_direction/recent: selection "
+    "(recent) first, then order, then this display cap."
+)
+
+
+def _search_match_controls_properties() -> dict[str, Any]:
+    """The ONE match-control schema block for the grep search verbs.
+
+    Spread into node.search and anchor.search; sift and render_search carry
+    sort_by/sort_direction/recent/recent_by through the render fragments
+    (common_view) whose constants teach the same rule for the 'headings'
+    tier, and pick max_nodes up from _note_grep_properties. One wording, one
+    rule, no per-verb rewrites.
+    """
+    return {
+        "sort_by": {
+            "type": ["string", "null"],
+            "enum": ["none", "created", "modified", None],
+            "default": "none",
+            "description": _SEARCH_SORT_BY_DESCRIPTION,
+        },
+        "sort_direction": {
+            "type": ["string", "null"],
+            "enum": ["asc", "desc", None],
+            "default": "asc",
+            "description": _SEARCH_SORT_DIRECTION_DESCRIPTION,
+        },
+        "recent": {
+            "type": ["string", "integer", "null"],
+            "description": _SEARCH_RECENT_DESCRIPTION,
+        },
+        "recent_by": {
+            "type": ["string", "null"],
+            "enum": ["created", "modified", None],
+            "description": _SEARCH_RECENT_BY_DESCRIPTION,
+        },
+    }
+
+
 def _note_grep_plan(
     query: str, *, is_regex: bool, case_sensitive: bool, name_filter: str | None,
     context_lines: int, max_matches: int, offset: int,
     context_width: int | None, match_width: int | None,
-) -> tuple[Callable[[str], list[tuple[int, int]]], Callable[[str], bool]]:
+    sort_by: str | None = None, sort_direction: str | None = None,
+    recent: int | str | None = None, recent_by: str | None = None,
+    max_nodes: int | None = None,
+) -> tuple[Callable[[str], list[tuple[int, int]]], Callable[[str], bool], dict[str, Any]]:
     """Shared validation + compile for the ONE note-line grep report tail.
 
     node.search and anchor.search both run this BEFORE any I/O (an invalid
@@ -28101,22 +28367,29 @@ def _note_grep_plan(
     :func:`_note_grep_report`. The ONE matcher is
     ``note_lines.compile_note_query``; the ONE name filter is
     ``note_lines.compile_note_name_filter``. _normalize_note_grep_params is
-    the ONE owner of grep values/defaults/bounds, shared with sift; schemas
-    come from _note_grep_properties. render_search's tier 'context'
-    ([ap:2EG7TD], landed) calls both too, without adopting this literal/regex
-    query compiler (its smart grammar stays build_search_predicate).
+    the ONE owner of grep values/defaults/bounds AND of the [ap:O3MDOY] match
+    controls (sort_by / sort_direction / recent / recent_by / max_nodes),
+    shared with sift and render_search; schemas come from
+    _note_grep_properties + _search_match_controls_properties. render_search's
+    tier 'context' ([ap:2EG7TD], landed) calls both too, without adopting this
+    literal/regex query compiler (its smart grammar stays
+    build_search_predicate). Returns ``(matches, accepts_name, controls)``
+    where ``controls`` is the normalized match-control dict (inactive knobs
+    are None) for the report tail.
     """
     from .note_lines import (
         compile_note_name_filter, compile_note_query,
     )
 
-    _normalize_note_grep_params({
+    controls = _normalize_note_grep_params({
         "context_lines": context_lines, "max_matches": max_matches,
         "offset": offset, "context_width": context_width,
         "match_width": match_width,
+        "sort_by": sort_by, "sort_direction": sort_direction,
+        "recent": recent, "recent_by": recent_by, "max_nodes": max_nodes,
     })
     matches = compile_note_query(query, is_regex=is_regex, case_sensitive=case_sensitive)
-    return matches, compile_note_name_filter(name_filter)
+    return matches, compile_note_name_filter(name_filter), controls
 
 
 def _note_grep_report(
@@ -28127,6 +28400,8 @@ def _note_grep_report(
     context_lines: int, max_matches: int, offset: int,
     context_width: int | None, match_width: int | None,
     header_line: str,
+    controls: Mapping[str, Any] | None = None,
+    nodes_by_id: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> str:
     """Render the ONE compact grep report over a producer's documents.
 
@@ -28134,15 +28409,47 @@ def _note_grep_report(
     anchor.search beside it): apply the compiled name filter to the
     documents, then the ONE formatter ``note_lines.search_note_documents``
     -- which owns the all-caps pagination banner and the ``header_line``
-    slot. No second formatter or document filter exists.
+    slot. When ``controls`` (the normalized match-control dict) carries any
+    active knob, the node-level controls run inside the formatter over these
+    documents; ``nodes_by_id`` (the caller's pinned cache map) supplies each
+    document's ``created_at`` / ``modified_at`` through the ONE
+    ``dock_peek_metrics.node_timestamp`` extractor. No second formatter or
+    document filter exists.
     """
-    from .note_lines import search_note_documents
+    from .note_lines import build_search_node_controls, search_note_documents
 
+    document_list = list(documents)
+    node_controls = None
+    if controls is not None:
+        timestamps: dict[str, dict[str, int | None]] = {}
+        if nodes_by_id:
+            from .dock_peek_metrics import node_timestamp
+
+            for document in document_list:
+                key = str(document[0])
+                if key in timestamps:
+                    continue
+                node = nodes_by_id.get(key)
+                if node is None:
+                    continue
+                timestamps[key] = {
+                    "created_at": node_timestamp(node, "created"),
+                    "modified_at": node_timestamp(node, "modified"),
+                }
+        node_controls = build_search_node_controls(
+            sort_by=controls.get("sort_by"),
+            sort_direction=controls.get("sort_direction"),
+            recent=controls.get("recent"),
+            recent_by=controls.get("recent_by"),
+            max_nodes=controls.get("max_nodes"),
+            timestamps=timestamps,
+        )
     return search_note_documents(
-        (document for document in documents if accepts_name(document[1])),
+        (document for document in document_list if accepts_name(document[1])),
         matches, context_lines=context_lines, max_matches=max_matches,
         offset=offset, header_line=header_line,
         context_width=context_width, match_width=match_width,
+        node_controls=node_controls,
     )
 
 
@@ -28150,7 +28457,7 @@ def _note_grep_report(
 #   id=mcp-api@node-search,
 #   slice_labels=nexus--mcp-api,node-ops,
 #   kind=ast,
-#   comment=Node-as-a-file paged grep front: single-node search delegates to the existing ONE live read and decoder; subtree search consumes the operation-pinned canonical map and established ordered scope walker, never live publisher state or per-descendant GETs, and hides completed nodes (plus their descendants) by default -- the dock.peek/render default; include_completed opts back in; suppressed nodes and child Docks stay included (search is a grep). The query is the ONE span matcher compile_note_query; the report is the ONE compact grep formatter search_note_documents (ripgrep-style rows, match_width/context_width crops, occurrences in the footer), which also owns the all-caps pagination banner that opens every multi-page report (the Source line rides the formatter's header_line slot, below the banner); each call uses the standard family boundary/finalizer for adoption and advisories. _note_grep_plan delegates grep values/defaults/bounds to the ONE _normalize_note_grep_params; node.search/anchor.search/sift schemas share _note_grep_properties. lightning_rod.render_search's tier 'context' ([ap:2EG7TD], landed) calls both owners too -- through the SAME _render_sift_grep_result tail (CF-30, no third producer). The plan keeps literal/regex query compilation and the report tail (_note_grep_report) stays shared with anchor.search. No retained snapshot, cache writes, transport fork, or renderer.,
+#   comment=Node-as-a-file paged grep front: single-node search delegates to the existing ONE live read and decoder; subtree search consumes the operation-pinned canonical map and established ordered scope walker, never live publisher state or per-descendant GETs, and hides completed nodes (plus their descendants) by default -- the dock.peek/render default; include_completed opts back in; suppressed nodes and child Docks stay included (search is a grep). The query is the ONE span matcher compile_note_query; the report is the ONE compact grep formatter search_note_documents (ripgrep-style rows, match_width/context_width crops, occurrences in the footer), which also owns the all-caps pagination banner that opens every multi-page report (the Source line rides the formatter's header_line slot, below the banner); each call uses the standard family boundary/finalizer for adoption and advisories. _note_grep_plan delegates grep values/defaults/bounds AND the [ap:O3MDOY] match controls (sort_by orders the node groups; recent='last N'/'newest N' keeps the N newest matching NODES by resolve_item_count_basis -- trimmed ones counted in the footer; max_nodes caps matching nodes distinct from the matched-line cap; ranking is dock_peek_metrics.apply_dock_peek_recency, the ONE idiom) to the ONE _normalize_note_grep_params; node.search/anchor.search/sift schemas share _note_grep_properties + _search_match_controls_properties. lightning_rod.render_search's tier 'context' ([ap:2EG7TD], landed) calls both owners too -- through the SAME _render_sift_grep_result tail (CF-30, no third producer). The plan keeps literal/regex query compilation and the report tail (_note_grep_report) stays shared with anchor.search. No retained snapshot, cache writes, transport fork, or renderer.,
 # ]
 async def _node_search_impl(
     query: str, *, node_handle: str | None = None, root_handle: str | None = None,
@@ -28158,6 +28465,9 @@ async def _node_search_impl(
     case_sensitive: bool = False, context_lines: int = 2, max_matches: int = 50,
     offset: int = 0, include_completed: bool = False,
     context_width: int | None = 160, match_width: int | None = 1000,
+    sort_by: str | None = None, sort_direction: str | None = None,
+    recent: int | str | None = None, recent_by: str | None = None,
+    max_nodes: int | None = None,
 ) -> str:
     """Search note lines only, including the root and hidden historical nodes.
 
@@ -28199,11 +28509,13 @@ async def _node_search_impl(
         raise OperationValidationError(
             "invalid_parameter_combination", "include_completed requires root_handle",
         )
-    matches, accepts_name = _note_grep_plan(
+    matches, accepts_name, controls = _note_grep_plan(
         query, is_regex=is_regex, case_sensitive=case_sensitive,
         name_filter=name_filter, context_lines=context_lines,
         max_matches=max_matches, offset=offset,
         context_width=context_width, match_width=match_width,
+        sort_by=sort_by, sort_direction=sort_direction,
+        recent=recent, recent_by=recent_by, max_nodes=max_nodes,
     )
 
     if node_handle is not None:
@@ -28264,6 +28576,7 @@ async def _node_search_impl(
         matches, accepts_name, documents, context_lines=context_lines,
         max_matches=max_matches, offset=offset, header_line=source,
         context_width=context_width, match_width=match_width,
+        controls=controls, nodes_by_id=(None if node_handle is not None else nodes),
     )
 
 
@@ -28374,6 +28687,11 @@ def build_node_registry() -> OperationRegistry:
                 include_completed=params.get("include_completed", False),
                 context_width=params.get("context_width", 160),
                 match_width=params.get("match_width", 1000),
+                sort_by=params.get("sort_by"),
+                sort_direction=params.get("sort_direction"),
+                recent=params.get("recent"),
+                recent_by=params.get("recent_by"),
+                max_nodes=params.get("max_nodes"),
             )
         except OperationValidationError as exc:
             return make_error(
@@ -28709,7 +29027,7 @@ def build_node_registry() -> OperationRegistry:
             family="node",
             verb="search",
             cache_backed=True,
-            summary="Grep semantic note lines: one live node or a pinned-cache subtree; compact ripgrep-style rows (one UUID/title header per node; NN | text; > marks hits beside context; a single ... row only where line numbers jump). context_width crops context rows (default 160; null/0 off); match_width crops hit rows to a match-centred window (default 1000; null/0 off; distant matches on one line repeat its number). Page with matched-line offset/max_matches; returns has_more/next_offset plus the page's occurrences, and a multi-page result opens with the all-caps PAGINATION ACTIVE banner. Not a rendered outline or smart/Boolean search; for node-level selection with the smart grammar, render_search searches every node under a root; sift is the same search inside a slice group or lens (both share this report's row format on their tier 'context').",
+            summary="Grep semantic note lines: one live node or a pinned-cache subtree; compact ripgrep-style rows (one UUID/title header per node; NN | text; > marks hits beside context; a single ... row only where line numbers jump). context_width crops context rows (default 160; null/0 off); match_width crops hit rows to a match-centred window (default 1000; null/0 off; distant matches on one line repeat its number). Page with matched-line offset/max_matches; returns has_more/next_offset plus the page's occurrences, and a multi-page result opens with the all-caps PAGINATION ACTIVE banner. Node-level match controls ([ap:O3MDOY]): recent='last N'/'newest N' keeps the N newest matching NODES (trimmed ones counted in the footer), sort_by/sort_direction order the node groups, max_nodes caps the matched nodes -- all composing with the line paging. Not a rendered outline or smart/Boolean search; for node-level selection with the smart grammar, render_search searches every node under a root; sift is the same search inside a slice group or lens (both share this report's row format on their tier 'context').",
             side_effects=("pure_read",),
             async_mode="never",
             params_schema={
@@ -28722,6 +29040,7 @@ def build_node_registry() -> OperationRegistry:
                     "is_regex": {"type": "boolean", "default": False},
                     "case_sensitive": {"type": "boolean", "default": False},
                     **_note_grep_properties(),
+                    **_search_match_controls_properties(),
                     "include_completed": {"type": "boolean", "default": False, "description": "Subtree mode only (rejected with node_handle): completed nodes and their descendants are hidden by default -- the same default as dock.peek and server renders; true searches them too. Suppressed nodes and child Docks stay included either way (search is a grep, not a render)."},
                 },
                 "required": ["query"],
@@ -28742,8 +29061,19 @@ def build_node_registry() -> OperationRegistry:
                 "Pagination footer always reports offset, returned_matches (matched LINES, the "
                 "paging unit), returned_occurrences (matches on the returned lines), has_more and "
                 "next_offset (null at end, including empty/past-end pages); no total-count scan. "
-                "Context may overlap adjacent pages without counting those lines twice. Matching "
-                "lines follow existing scope traversal order, then ascending note-line order. "
+                "Context may overlap adjacent pages without counting those lines twice. "
+                "MATCH CONTROLS ([ap:O3MDOY]): recent='last N'/'newest N' (or an integer) keeps "
+                "only the N newest matching NODES by recent_by (the sort_by axis when it is a "
+                "timestamp, else 'modified') and the footer counts the trimmed ones "
+                "(nodes_hidden_by_recent); sort_by='created'|'modified' orders the node groups by "
+                "the node's own timestamp ('none' keeps traversal order), with sort_direction "
+                "(asc default; desc = newest first) -- a direction without a timestamp sort_by is "
+                "refused (sort_direction_without_sort_by); max_nodes caps the matched nodes "
+                "(nodes_hidden_by_max_nodes in the footer). Controls act at NODE level BEFORE the "
+                "line paging, so a 100-node hit list is cut to the 10 newest in one call and the "
+                "composition is always selection -> order -> node cap -> line paging. With no "
+                "control given, matching lines follow existing scope traversal order, then "
+                "ascending note-line order (unchanged). "
                 "Pages are independent reads, not a frozen multi-call snapshot: source changes "
                 "can shift results. "
                 "Exactly one of node_handle (ONE live GET) or root_handle (pinned operation "
@@ -28764,11 +29094,12 @@ def build_node_registry() -> OperationRegistry:
                 {"call": {"verb": "search", "params": {"node_handle": "[ap:K7M2QF]", "query": "architecture"}}},
                 {"call": {"verb": "search", "params": {"node_handle": "[ap:K7M2QF]", "query": "architecture", "max_matches": 200, "offset": 200}}},
                 {"call": {"verb": "search", "params": {"root_handle": "[ap:K7M2QF]", "name_filter": "*Spec*", "query": "^## ", "is_regex": True, "context_lines": 1}}},
+                {"call": {"verb": "search", "params": {"root_handle": "[ap:K7M2QF]", "query": "TODO", "recent": "last 10", "max_matches": 100}}},
                 {"call": {"verb": "search", "params": {"node_handle": "[ap:K7M2QF]", "query": "architecture", "context_lines": 0, "match_width": 200}}},
             ),
             related=("node.read", "node.edit", "lightning_rod.render_search", "slice_group.sift"),
             handler=_search,
-            domain_error_codes=("invalid_parameter_value", "invalid_query"),
+            domain_error_codes=("invalid_parameter_value", "invalid_query", "sort_direction_without_sort_by"),
         )
     )
     registry.register(
@@ -32196,7 +32527,7 @@ def _anchor_scope_documents(
 #   id=anchors@point-search,
 #   slice_labels=nexus--anchors,node-ops,nexus--mcp-api,
 #   kind=ast,
-#   comment=anchor.search: a node.search-shaped grep scoped to ONE Anchor Dock's subtree. Acquisition is dock.peek's own pattern -- the ONE note-session config read (the live Dock vocabulary; loud with no tab, like dock.peek), the generic handle resolver, the pinned operation cache -- then the ONE generic Stage-1 walk build_selected_subtree_from_cache with member_all=True, the shared build_anchor_boundary_predicate (descend_policy='stop_at_child_anchors' default stops at child Docks; each child Dock's own name/note is still searched as a signpost; 'all' enters them) and exclude_completed (completed nodes hidden by default, root exempt -- node.search's own default; include_completed opts back in). Documents from _anchor_scope_documents feed the ONE shared grep tail (_note_grep_plan + _note_grep_report + note_lines.search_note_documents): query machinery identical to node.search (literal or is_regex line-local, context_lines/context_width/match_width, matched-LINE offset/max_matches paging with the all-caps banner). _note_grep_plan delegates grep values/defaults/bounds to _normalize_note_grep_params; the registry takes the ONE schema fragment _note_grep_properties, shared with node.search/sift/render_search. lightning_rod.render_search's tier 'context' ([ap:2EG7TD], landed) calls both owners too. match_scope ('name_and_note' default, sift's vocabulary) picks WHAT the query reads: name_and_note = note lines plus the TITLE (a title-only match renders its header row with the D6 '(title match)' marker -- the formatter drops the marker when note lines also hit); 'name' = title rows only (the document carries no note, so the shared formatter cannot leak note rows). No second formatter, second matcher, second walk or second vocabulary reader exists.,
+#   comment=anchor.search: a node.search-shaped grep scoped to ONE Anchor Dock's subtree. Acquisition is dock.peek's own pattern -- the ONE note-session config read (the live Dock vocabulary; loud with no tab, like dock.peek), the generic handle resolver, the pinned operation cache -- then the ONE generic Stage-1 walk build_selected_subtree_from_cache with member_all=True, the shared build_anchor_boundary_predicate (descend_policy='stop_at_child_anchors' default stops at child Docks; each child Dock's own name/note is still searched as a signpost; 'all' enters them) and exclude_completed (completed nodes hidden by default, root exempt -- node.search's own default; include_completed opts back in). Documents from _anchor_scope_documents feed the ONE shared grep tail (_note_grep_plan + _note_grep_report + note_lines.search_note_documents): query machinery identical to node.search (literal or is_regex line-local, context_lines/context_width/match_width, matched-LINE offset/max_matches paging with the all-caps banner). _note_grep_plan delegates grep values/defaults/bounds AND the [ap:O3MDOY] match controls (sort_by/sort_direction/recent/recent_by/max_nodes -- node-level: recent keeps the N newest matching nodes, hidden ones counted in the footer; max_nodes caps matching nodes) to _normalize_note_grep_params; the registry takes the ONE schema fragment _note_grep_properties + _search_match_controls_properties, shared with node.search/sift/render_search. lightning_rod.render_search's tier 'context' ([ap:2EG7TD], landed) calls both owners too. match_scope ('name_and_note' default, sift's vocabulary) picks WHAT the query reads: name_and_note = note lines plus the TITLE (a title-only match renders its header row with the D6 '(title match)' marker -- the formatter drops the marker when note lines also hit); 'name' = title rows only (the document carries no note, so the shared formatter cannot leak note rows). No second formatter, second matcher, second walk, second vocabulary reader or second ranking idiom exists.,
 # ]
 async def _anchor_search_impl(
     dock_handle: str,
@@ -32214,6 +32545,11 @@ async def _anchor_search_impl(
     match_width: int | None = 1000,
     match_scope: str = "name_and_note",
     descend_policy: str = "stop_at_child_anchors",
+    sort_by: str | None = None,
+    sort_direction: str | None = None,
+    recent: int | str | None = None,
+    recent_by: str | None = None,
+    max_nodes: int | None = None,
 ) -> str:
     """Grep name+note lines inside one Anchor Dock's subtree.
 
@@ -32252,11 +32588,13 @@ async def _anchor_search_impl(
         raise _AnchorOperationError(
             "invalid_parameter_combination", "descend_policy must be 'all' or 'stop_at_child_anchors'",
         )
-    matches, accepts_name = _note_grep_plan(
+    matches, accepts_name, controls = _note_grep_plan(
         query, is_regex=is_regex, case_sensitive=case_sensitive,
         name_filter=name_filter, context_lines=context_lines,
         max_matches=max_matches, offset=offset,
         context_width=context_width, match_width=match_width,
+        sort_by=sort_by, sort_direction=sort_direction,
+        recent=recent, recent_by=recent_by, max_nodes=max_nodes,
     )
 
     # dock.peek's own acquisition: ONE config read (the live Dock
@@ -32312,6 +32650,7 @@ async def _anchor_search_impl(
         matches, accepts_name, documents, context_lines=context_lines,
         max_matches=max_matches, offset=offset, header_line=source,
         context_width=context_width, match_width=match_width,
+        controls=controls, nodes_by_id=nodes_by_id,
     )
 
 
@@ -34837,6 +35176,11 @@ def build_anchor_registry() -> OperationRegistry:
                 match_width=params.get("match_width", 1000),
                 match_scope=params.get("match_scope", "name_and_note"),
                 descend_policy=params.get("descend_policy", "stop_at_child_anchors"),
+                sort_by=params.get("sort_by"),
+                sort_direction=params.get("sort_direction"),
+                recent=params.get("recent"),
+                recent_by=params.get("recent_by"),
+                max_nodes=params.get("max_nodes"),
             )
         except _AnchorOperationError as exc:
             return _error("search", exc)
@@ -35392,7 +35736,10 @@ def build_anchor_registry() -> OperationRegistry:
                 "only. Completed nodes are hidden by default (the Dock root itself is exempt; "
                 "include_completed=true searches them). Compact ripgrep-style rows, the "
                 "context_width/match_width crops, matched-line offset/max_matches paging and the "
-                "all-caps PAGINATION ACTIVE banner are exactly node.search's. Needs a connected "
+                "all-caps PAGINATION ACTIVE banner are exactly node.search's. Node-level match "
+                "controls ([ap:O3MDOY]): recent='last N'/'newest N' keeps the N newest matching "
+                "NODES (trimmed ones counted in the footer), sort_by/sort_direction order the "
+                "node groups, max_nodes caps the matched nodes. Needs a connected "
                 "Workflowy tab (the Dock-vocabulary read, like dock.peek). Not a smart/Boolean "
                 "search; it searches the scope, it never prunes it."
             ),
@@ -35408,6 +35755,7 @@ def build_anchor_registry() -> OperationRegistry:
                     **_note_grep_properties(descriptions={
                         "max_matches": "Per-page matched-line cap across all selected documents, not occurrence/context count. One extra hit determines has_more; use next_offset to continue.",
                     }),
+                    **_search_match_controls_properties(),
                     "match_scope": {"type": "string", "enum": ["name", "name_and_note"], "default": "name_and_note", "description": "WHAT the query reads: name_and_note (default) matches note lines AND each node's title; 'name' reports title rows only -- the '(title match)' header rows, never note lines. The query grammar does not change."},
                     "descend_policy": {"type": "string", "enum": ["all", "stop_at_child_anchors"], "default": "stop_at_child_anchors", "description": "The Anchor Dock default: stop_at_child_anchors searches each child Dock's own name/note as a signpost but not its descendants; 'all' enters child Docks, global and local alike. Same traversal vocabulary as dock.peek/dock.render/glimpse."},
                     "include_completed": {"type": "boolean", "default": False, "description": "Completed nodes are hidden by default -- the dock.peek/node.search default; the Dock root itself is exempt and always searched. true searches completed nodes too."},
@@ -35428,8 +35776,18 @@ def build_anchor_registry() -> OperationRegistry:
                 "footer always reports offset, returned_matches (matched LINES, the paging unit), "
                 "returned_occurrences, has_more and next_offset (null at end); when has_more the "
                 "FIRST line is the all-caps PAGINATION ACTIVE banner, with the Source line "
-                "directly below it -- informational, never an error. Matching lines follow the "
-                "scope walk (document order), then ascending note-line order. The Source line "
+                "directly below it -- informational, never an error. MATCH CONTROLS "
+                "([ap:O3MDOY]): recent='last N'/'newest N' (or an integer) keeps only the N "
+                "newest matching NODES by recent_by (the sort_by axis when it is a timestamp, "
+                "else 'modified') and the footer counts the trimmed ones "
+                "(nodes_hidden_by_recent); sort_by='created'|'modified' orders the node groups by "
+                "the node's own timestamp ('none' keeps the scope walk's order), with "
+                "sort_direction (asc default) -- a direction without a timestamp sort_by is "
+                "refused (sort_direction_without_sort_by); max_nodes caps the matched nodes "
+                "(nodes_hidden_by_max_nodes in the footer). Controls act at NODE level BEFORE the "
+                "line paging. With no control given, matching lines follow "
+                "the scope walk (document order), then ascending note-line order (unchanged). The "
+                "Source line "
                 "names the scope: the Dock's subtree, the child-Dock stop (descend_policy), and "
                 "the completed default. The Dock vocabulary comes from ONE live tab read -- with "
                 "no Workflowy tab connected anchor.search fails loudly, like dock.peek. Pages are "
@@ -35443,11 +35801,12 @@ def build_anchor_registry() -> OperationRegistry:
                 {"call": {"verb": "search", "params": {"dock_handle": "UUID", "query": "^## ", "is_regex": True, "context_lines": 1}}},
                 {"call": {"verb": "search", "params": {"dock_handle": "[ap:K7M2QF]", "query": "deploy", "match_scope": "name"}}},
                 {"call": {"verb": "search", "params": {"dock_handle": "UUID", "query": "deploy", "descend_policy": "all", "max_matches": 200, "offset": 200}}},
+                {"call": {"verb": "search", "params": {"dock_handle": "UUID", "query": "deploy", "recent": "last 10"}}},
             ),
             related=("node.search", "anchor.dock.peek", "anchor.dock.render", "slice_group.sift", "lightning_rod.render_search"),
             handler=_search,
             param_aliases={"root_handle": "dock_handle"},
-            domain_error_codes=("invalid_parameter_value", "invalid_query"),
+            domain_error_codes=("invalid_parameter_value", "invalid_query", "sort_direction_without_sort_by"),
         ),
     )
     for spec in specs:
@@ -35960,6 +36319,7 @@ def _render_sift_grep_result(
     source_meta: dict[str, Any],
     output_file: str | None,
     grep_params: Mapping[str, Any],
+    nodes_by_id: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """The shared grep-tier return (slice_group.sift AND render_search).
 
@@ -35973,8 +36333,11 @@ def _render_sift_grep_result(
     line (one line of identity, never a second formatter). Markdown mode
     fills ``preview_text`` -- the family shaper's raw-text slot -- so the
     agent receives the report string; ``as_markdown=false`` returns the
-    structured variant (``text`` + paging facts); ``output_file`` writes
-    exactly the composed bytes.
+    structured variant (``text`` + paging facts + the [ap:O3MDOY] node-level
+    match-control facts); ``output_file`` writes exactly the composed bytes.
+    ``nodes_by_id`` (the caller's pinned cache map) supplies each document's
+    timestamps to the ONE match-control policy through
+    ``_note_grep_report``.
     """
     from .coherence.read_advisory import (
         apply_coherence_advisory_to_text,
@@ -36010,6 +36373,7 @@ def _render_sift_grep_result(
         context_width=grep_params.get("context_width", 160),
         match_width=grep_params.get("match_width", 1000),
         collect=page,
+        node_controls=_grep_node_controls(grep_params, documents, nodes_by_id),
     )
     report = apply_coherence_advisory_to_text(report)
     payload: dict[str, Any] = {
@@ -36044,8 +36408,57 @@ def _render_sift_grep_result(
         "returned_matches": page.get("returned_matches", 0),
         "returned_occurrences": page.get("returned_occurrences", 0),
     })
+    # [ap:O3MDOY] half 2: the node-level match-control facts ride the
+    # structured variant exactly when the controls were active.
+    for fact in (
+        "returned_nodes", "matching_nodes",
+        "nodes_hidden_by_recent", "nodes_hidden_by_max_nodes",
+    ):
+        if fact in page:
+            payload[fact] = page[fact]
     payload.update(source_meta)
     return apply_coherence_read_advisory(payload)
+
+
+def _grep_node_controls(
+    grep_params: Mapping[str, Any],
+    documents: list[tuple[str, str, str] | tuple[str, str, str, str]],
+    nodes_by_id: Mapping[str, Mapping[str, Any]] | None,
+) -> Mapping[str, Any] | None:
+    """Build the ONE match-control payload for a grep-tier report.
+
+    The lens/search grep tiers reach the formatter through this seam instead
+    of ``_note_grep_report`` (their documents are already produced), so the
+    controls assembly stays in ONE place per tail: timestamps from the
+    caller's pinned map via the ONE ``node_timestamp`` extractor, then
+    ``note_lines.build_search_node_controls`` (None when inactive --
+    byte-identical report).
+    """
+    from .note_lines import build_search_node_controls
+
+    timestamps: dict[str, dict[str, int | None]] = {}
+    if nodes_by_id:
+        from .dock_peek_metrics import node_timestamp
+
+        for document in documents:
+            key = str(document[0])
+            if key in timestamps:
+                continue
+            node = nodes_by_id.get(key)
+            if node is None:
+                continue
+            timestamps[key] = {
+                "created_at": node_timestamp(node, "created"),
+                "modified_at": node_timestamp(node, "modified"),
+            }
+    return build_search_node_controls(
+        sort_by=grep_params.get("sort_by"),
+        sort_direction=grep_params.get("sort_direction"),
+        recent=grep_params.get("recent"),
+        recent_by=grep_params.get("recent_by"),
+        max_nodes=grep_params.get("max_nodes"),
+        timestamps=timestamps,
+    )
 
 
 # @beacon[
@@ -36164,6 +36577,9 @@ async def _lightning_rod_render_lens(
     target_tab: str | None,
     operation_spec: OperationSpec | None = None,
     grep_params: Mapping[str, Any] | None = None,
+    # [ap:O3MDOY] half 2: the node cap on the headings tier (MCP-return only;
+    # the grep tier carries its controls inside grep_params instead).
+    max_nodes: int | None = None,
 ) -> dict[str, Any]:
     """Project, optionally sift, and render one recursive LensSpec recipe.
 
@@ -36172,7 +36588,10 @@ async def _lightning_rod_render_lens(
     post-projection tail: instead of the Stage-2 Markdown composer, the ONE
     compact grep formatter reports line hits over the lens's admitted nodes
     (``context_lines`` / ``max_matches`` / ``offset`` / ``context_width`` /
-    ``match_width``).
+    ``match_width``, plus the [ap:O3MDOY] node-level match controls).
+    ``max_nodes`` (headings tier only) caps the final render to the first N
+    matching nodes AFTER the sort and the since prune -- selection -> order
+    -> cap, the ONE composition.
     """
 
     try:
@@ -36244,6 +36663,7 @@ async def _lightning_rod_render_lens(
                 source_meta=source_meta,
                 output_file=output_file,
                 grep_params=grep_params,
+                nodes_by_id=projected.get("cache_by_id"),
             )
         if projected["final_tree"] is None:
             return _render_lens_empty_result(
@@ -36257,6 +36677,11 @@ async def _lightning_rod_render_lens(
             cache_by_id=projected["cache_by_id"],
             output_file=output_file,
             source_meta=source_meta,
+            # [ap:O3MDOY] half 2: the node cap rides the Stage-2 tail so it
+            # composes AFTER the sort and the since prune, counted through
+            # the lens's own sift predicate.
+            max_nodes=max_nodes,
+            member_predicate=projected.get("sift_predicate"),
         )
     except LensSpecError as exc:
         return _lens_error_result(exc, operation_spec)
@@ -36420,13 +36845,26 @@ def build_slice_group_registry() -> OperationRegistry:
                         ),
                         operation_spec=operation_spec,
                     )
+                if params.get("max_nodes") is not None:
+                    return make_error(
+                        family="slice_group",
+                        operation=operation_spec.canonical_name,
+                        code="invalid_parameter_combination",
+                        message=(
+                            "max_nodes is a display cap and cannot push_to_modal "
+                            "(the push renders the full selection); drop "
+                            "max_nodes or push_to_modal."
+                        ),
+                        operation_spec=operation_spec,
+                    )
                 inert = [
                     f"{name}={value!r}"
                     for name, default in (
-                        ("sort_by", None),
-                        ("sort_direction", "asc"),
-                        ("recent", None),
-                        ("recent_by", None),
+                        # [ap:O3MDOY] half 2: sort_by/sort_direction/recent/
+                        # recent_by are now ACTIVE node-level controls on this
+                        # tier (the ONE match-control set, normalized by
+                        # _normalize_note_grep_params below) -- they left the
+                        # inert list. max_nodes is active on BOTH tiers.
                         ("headings_only", True),
                         ("ancestor_notes", False),
                         ("full_uuids", False),
@@ -36451,8 +36889,23 @@ def build_slice_group_registry() -> OperationRegistry:
                 try:
                     # ONE value owner and ONE schema source (below):
                     # lightning_rod.render_search's tier 'context' ([ap:2EG7TD],
-                    # landed) adopts both too.
+                    # landed) adopts both too. [ap:O3MDOY] half 2: the grep
+                    # owner also normalizes the ONE match-control set.
                     grep_params = _normalize_note_grep_params(params)
+                except OperationValidationError as exc:
+                    return make_error(
+                        family="slice_group",
+                        operation=operation_spec.canonical_name,
+                        code=exc.code,
+                        message=exc.message,
+                        operation_spec=operation_spec,
+                    )
+            if params.get("max_nodes") is not None:
+                # [ap:O3MDOY] half 2: validate the node cap on BOTH tiers
+                # through the ONE owner (the grep five stay headings-inert).
+                from .mcp_api_registry import OperationValidationError
+                try:
+                    _normalize_note_grep_params({"max_nodes": params.get("max_nodes")})
                 except OperationValidationError as exc:
                     return make_error(
                         family="slice_group",
@@ -36470,6 +36923,12 @@ def build_slice_group_registry() -> OperationRegistry:
                 message=since_error,
                 operation_spec=operation_spec,
             )
+        if sift and tier == "context":
+            # [ap:O3MDOY] half 2: on the grep tier the match controls own the
+            # recency/sort knobs at NODE level; the render-side since/sort
+            # path stays out of it (the spec's since would only leak into the
+            # render_scope echo of a report that never renders).
+            since_obj = None
         # [ap:TVIIBN] 4d(a): the public sort_direction rule (loud, never a
         # silent no-op) -- on the RAW params, before any scope resolution.
         _sd_msg = _render_sort_direction_message(params)
@@ -36541,6 +37000,20 @@ def build_slice_group_registry() -> OperationRegistry:
             full_uuids=bool(params.get("full_uuids") or False),
         )
         if params.get("push_to_modal"):
+            if params.get("max_nodes") is not None:
+                # [ap:O3MDOY] half 2: max_nodes is an MCP-return display cap;
+                # a pushed render shows the full selection in the tab.
+                return make_error(
+                    family="slice_group",
+                    operation=operation_spec.canonical_name,
+                    code="invalid_parameter_combination",
+                    message=(
+                        "max_nodes is a display cap and cannot push_to_modal "
+                        "(the push renders the full selection); drop max_nodes "
+                        "or push_to_modal."
+                    ),
+                    operation_spec=operation_spec,
+                )
             return await _glimpse_push_slice_to_modal(
                 sort_by=params.get("sort_by"),
                 sort_direction=str(params.get("sort_direction") or "asc"),
@@ -36559,6 +37032,7 @@ def build_slice_group_registry() -> OperationRegistry:
             target_tab=params.get("target_tab"),
             operation_spec=operation_spec,
             grep_params=grep_params,
+            max_nodes=params.get("max_nodes"),
         )
         return _shape_glimpse_family_return(
             result,
@@ -36890,7 +37364,14 @@ def build_slice_group_registry() -> OperationRegistry:
                 "with no single matching note line still appears as its "
                 "header row marked '(title match)' or '(match spans lines)'); "
                 "'headings' renders the matching nodes as the usual lens "
-                "tree, where headings_only governs bodies."
+                "tree, where headings_only governs bodies. The match controls "
+                "([ap:O3MDOY]) act at NODE level on BOTH tiers: on 'context' "
+                "sort_by/sort_direction order the report's node groups and "
+                "recent='last N'/'newest N' keeps the N newest ADMITTED nodes "
+                "(hidden ones counted in the footer); on 'headings' they keep "
+                "the render semantics described above (and recent stays the "
+                "leaf-level selection). max_nodes caps the matching nodes on "
+                "both tiers and counts what it hid."
             ),
         },
         **_note_grep_properties(descriptions={
@@ -36932,13 +37413,17 @@ def build_slice_group_registry() -> OperationRegistry:
                 "report opens with the all-caps PAGINATION ACTIVE banner); "
                 "tier 'headings' renders the matching nodes as the usual tree "
                 "(headings_only defaults true; push_to_modal works only in "
-                "this tier)."
+                "this tier). The node-level match controls ([ap:O3MDOY]) work "
+                "on both tiers: recent='last N' keeps the N newest matching "
+                "nodes, sort_by orders them, max_nodes caps them -- trimmed "
+                "nodes are counted in the footer, never lost."
             ),
             side_effects=("render","modal_push","artifact_write"), async_mode="never",
             params_schema={"type":"object","properties":sift_properties,"required":["lens","query"],"additionalProperties":False},
-            returns={"description":"tier 'context' (the default): the compact grep report string -- one 'Matched N lines in <uuid> <title>' header per admitted node (a node admitted with no matching note line appears as its header row marked '(title match)' or '(match spans lines)'), ripgrep-style rows ('NN | text', '> ' marks hits beside context), the Source line below the banner when paged, and the Pagination footer (has_more/next_offset, occurrences); a selection with no documents reports the ONE formatter's zero-match text ('No matching note lines.'), byte-identical to render_search's context tier. as_markdown=false returns the structured variant (text, has_more, next_offset, returned_matches, returned_occurrences, plus the lens metadata); output_file writes exactly the composed report and returns the file-write summary; push_to_modal is refused in this tier. tier 'headings': the lens tree render -- raw Markdown by default (headings_only defaults true; a selection that matches nothing returns the literal '(empty)', the same one empty-selection text render_search returns), the structured result when as_markdown=false, a modal acknowledgement with push_to_modal."},
+            returns={"description":"tier 'context' (the default): the compact grep report string -- one 'Matched N lines in <uuid> <title>' header per admitted node (a node admitted with no matching note line appears as its header row marked '(title match)' or '(match spans lines)'), ripgrep-style rows ('NN | text', '> ' marks hits beside context), the Source line below the banner when paged, and the Pagination footer (has_more/next_offset, occurrences). The node-level match controls ([ap:O3MDOY]) run BEFORE the line paging: recent='last N'/'newest N' keeps the N newest ADMITTED nodes by recent_by (the footer counts nodes_hidden_by_recent), sort_by/sort_direction order the node groups, max_nodes caps the matched nodes (footer counts nodes_hidden_by_max_nodes) -- with no control the report is byte-identical to before. A selection with no documents reports the ONE formatter's zero-match text ('No matching note lines.'), byte-identical to render_search's context tier. as_markdown=false returns the structured variant (text, has_more, next_offset, returned_matches, returned_occurrences, the match-control facts when active, plus the lens metadata); output_file writes exactly the composed report and returns the file-write summary; push_to_modal is refused in this tier. tier 'headings': the lens tree render -- raw Markdown by default (headings_only defaults true; a selection that matches nothing returns the literal '(empty)', the same one empty-selection text render_search returns), the structured result when as_markdown=false, a modal acknowledgement with push_to_modal. On 'headings' max_nodes caps the rendered matching nodes AFTER the sort and the recency selection (the one-line 'Node limit (max_nodes=N): showing the first K of M matching nodes' note opens the Markdown render; node_limit_applied rides the structured result); sort_by/sort_direction/recent keep the render semantics documented above."},
             examples=(
                 {"call":{"verb":"sift","params":{"lens":{"kind":"group","group_handle":"Architecture"},"query":"resolver OR normalization"}}},
+                {"call":{"verb":"sift","params":{"lens":{"kind":"group","group_handle":"Architecture"},"query":"resolver","recent":"last 10","max_matches":100}}},
                 {"call":{"verb":"sift","params":{"lens":{"kind":"group","group_handle":"Architecture"},"query":"resolver","tier":"headings"}}},
                 {"call":{"verb":"sift","params":{"lens":{"kind":"group","group_handle":"Architecture"},"query":"error\\d+","query_mode":"regex","context_lines":0,"max_matches":20}}},
             ),
@@ -38893,6 +39378,9 @@ def build_lightning_rod_registry() -> OperationRegistry:
             kwargs.update(
                 query=params["query"],
                 query_mode=params.get("query_mode", "smart"),
+                # [ap:O3MDOY] half 2: the node cap on the headings tier (the
+                # context tier carries it inside grep_params).
+                max_nodes=params.get("max_nodes"),
             )
             # 5c ([ap:2EG7TD]): the tier picks the output shape -- 'headings'
             # (the DEFAULT) renders the matching nodes as the usual tree;
@@ -38918,13 +39406,28 @@ def build_lightning_rod_registry() -> OperationRegistry:
                             ),
                         },
                     )
+                if params.get("max_nodes") is not None:
+                    return _render_family_result_or_error(
+                        registry,
+                        mode,
+                        {
+                            "success": False,
+                            "code": "invalid_parameter_combination",
+                            "error": (
+                                "max_nodes is a display cap and cannot push_to_modal "
+                                "(the push renders the full selection); drop "
+                                "max_nodes or push_to_modal."
+                            ),
+                        },
+                    )
                 inert = [
                     f"{name}={value!r}"
                     for name, default in (
-                        ("sort_by", None),
-                        ("sort_direction", "asc"),
-                        ("recent", None),
-                        ("recent_by", None),
+                        # [ap:O3MDOY] half 2: sort_by/sort_direction/recent/
+                        # recent_by are now ACTIVE node-level controls on this
+                        # tier (the ONE match-control set, normalized by
+                        # _normalize_note_grep_params below); max_nodes is
+                        # active on BOTH tiers.
                         ("headings_only", True),
                         ("full_uuids", False),
                     )
@@ -38948,6 +39451,31 @@ def build_lightning_rod_registry() -> OperationRegistry:
                     )
                 try:
                     kwargs["grep_params"] = _normalize_note_grep_params(params)
+                except OperationValidationError as exc:
+                    return _render_family_result_or_error(
+                        registry,
+                        mode,
+                        {"success": False, "code": exc.code, "error": exc.message},
+                    )
+            elif params.get("max_nodes") is not None:
+                # [ap:O3MDOY] half 2: validate the node cap on BOTH tiers
+                # through the ONE owner (the grep five stay headings-inert).
+                if params.get("push_to_modal"):
+                    return _render_family_result_or_error(
+                        registry,
+                        mode,
+                        {
+                            "success": False,
+                            "code": "invalid_parameter_combination",
+                            "error": (
+                                "max_nodes is a display cap and cannot push_to_modal "
+                                "(the push renders the full selection); drop "
+                                "max_nodes or push_to_modal."
+                            ),
+                        },
+                    )
+                try:
+                    _normalize_note_grep_params({"max_nodes": params.get("max_nodes")})
                 except OperationValidationError as exc:
                     return _render_family_result_or_error(
                         registry,
@@ -39215,7 +39743,14 @@ def build_lightning_rod_registry() -> OperationRegistry:
                 "line-numbered grep report over exactly the matching nodes "
                 "(a node the query admitted with no single matching note line "
                 "still appears as its header row marked '(title match)' or "
-                "'(match spans lines)')."
+                "'(match spans lines)'). The match controls ([ap:O3MDOY]) act "
+                "at NODE level on BOTH tiers: on 'context' sort_by/"
+                "sort_direction order the report's node groups and "
+                "recent='last N'/'newest N' keeps the N newest MATCHING nodes "
+                "(hidden ones counted in the footer); on 'headings' they keep "
+                "the render semantics described above (and recent stays the "
+                "leaf-level selection). max_nodes caps the matching nodes on "
+                "both tiers and counts what it hid."
             ),
         },
         **_note_grep_properties(descriptions={
@@ -39242,7 +39777,11 @@ def build_lightning_rod_registry() -> OperationRegistry:
                 "result rows. tier 'headings' (the default) renders the "
                 "matching nodes as the usual tree (headings_only defaults "
                 "true); tier 'context' returns node.search's compact grep "
-                "report over the same selection."
+                "report over the same selection. The node-level match "
+                "controls ([ap:O3MDOY]) work on both tiers: recent='last N' "
+                "keeps the N newest matching nodes, sort_by orders them, "
+                "max_nodes caps them -- trimmed nodes are counted in the "
+                "footer, never lost."
             ),
             side_effects=("render", "modal_push", "artifact_write"),
             async_mode="never",
@@ -39253,11 +39792,12 @@ def build_lightning_rod_registry() -> OperationRegistry:
                 "additionalProperties": False,
             },
             returns={
-                "description": render_returns["description"] + " Smart grammar is case-insensitive: bare terms are ANDed; OR separates alternatives; leading - or ! negates; quoted phrases are exact; * and ? are globs. Examples: 'monitor dell', 'invoice OR receipt -draft', and '\"27 inch monitor\"'. Traversal pair: descend_policy='stop_at_child_anchors' bounds the walk at child Anchor Docks (the boundary node still matches and renders as a leaf signpost); recursive=False is refused loudly -- a selection is defined over the whole scope, so a depth cap would silently change membership (glimpse.run root_handle takes a depth-capped raw dump). tier 'headings': the tree render; a selection that matches nothing returns the literal '(empty)' (the same one empty-selection text slice_group.sift returns), never a bare root skeleton. tier 'context': the compact grep report -- the same row format, footer and all-caps PAGINATION ACTIVE banner as node.search and slice_group.sift's context tier (as_markdown=false returns the structured variant with text/has_more/next_offset; output_file writes the report; push_to_modal is refused in this tier); a selection with no documents reports the ONE formatter's zero-match text ('No matching note lines.'), identical to sift's."
+                "description": render_returns["description"] + " Smart grammar is case-insensitive: bare terms are ANDed; OR separates alternatives; leading - or ! negates; quoted phrases are exact; * and ? are globs. Examples: 'monitor dell', 'invoice OR receipt -draft', and '\"27 inch monitor\"'. Traversal pair: descend_policy='stop_at_child_anchors' bounds the walk at child Anchor Docks (the boundary node still matches and renders as a leaf signpost); recursive=False is refused loudly -- a selection is defined over the whole scope, so a depth cap would silently change membership (glimpse.run root_handle takes a depth-capped raw dump). tier 'headings': the tree render; a selection that matches nothing returns the literal '(empty)' (the same one empty-selection text slice_group.sift returns), never a bare root skeleton; max_nodes caps the rendered matching nodes after the sort and the recency selection (the one-line 'Node limit (max_nodes=N): showing the first K of M matching nodes' note opens the Markdown render; node_limit_applied rides the structured result). tier 'context': the compact grep report -- the same row format, footer and all-caps PAGINATION ACTIVE banner as node.search and slice_group.sift's context tier; the node-level match controls ([ap:O3MDOY]) run BEFORE the line paging (recent='last N' keeps the N newest MATCHING nodes -- the footer counts nodes_hidden_by_recent; sort_by orders the node groups; max_nodes caps the matched nodes -- footer counts nodes_hidden_by_max_nodes; with no control the report is byte-identical to before); (as_markdown=false returns the structured variant with text/has_more/next_offset and the match-control facts; output_file writes the report; push_to_modal is refused in this tier); a selection with no documents reports the ONE formatter's zero-match text ('No matching note lines.'), identical to sift's."
             },
             examples=(
                 {"call": {"verb": "render_search", "params": {"root_handle": "UUID", "query": "invoice OR receipt -draft"}}},
                 {"call": {"verb": "render_search", "params": {"root_handle": "UUID", "query": "inv\\d{4}", "query_mode": "regex"}}},
+                {"call": {"verb": "render_search", "params": {"root_handle": "UUID", "query": "deploy", "recent": "last 10", "sort_by": "modified"}}},
                 {"call": {"verb": "render_search", "params": {"root_handle": "UUID", "query": "resolver", "tier": "context", "context_lines": 0, "max_matches": 20}}},
             ),
             related=("lightning_rod.render_tags", "slice_group.sift"),

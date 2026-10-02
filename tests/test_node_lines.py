@@ -352,7 +352,7 @@ def test_search_registry_contract_and_exact_unpack(monkeypatch):
     monkeypatch.setattr(server, "_node_search_impl", impl)
     params = {"root_handle": ROOT, "name_filter": "*Spec*", "query": "^test", "is_regex": True, "case_sensitive": True, "context_lines": 10, "max_matches": 200, "offset": 400, "context_width": 80, "match_width": 40}
     assert asyncio.run(dispatch_operation(server.build_node_registry(), "search", params)) == "grep report"
-    impl.assert_awaited_once_with("^test", node_handle=None, root_handle=ROOT, name_filter="*Spec*", is_regex=True, case_sensitive=True, context_lines=10, max_matches=200, offset=400, include_completed=False, context_width=80, match_width=40)
+    impl.assert_awaited_once_with("^test", node_handle=None, root_handle=ROOT, name_filter="*Spec*", is_regex=True, case_sensitive=True, context_lines=10, max_matches=200, offset=400, include_completed=False, context_width=80, match_width=40, sort_by=None, sort_direction=None, recent=None, recent_by=None, max_nodes=None)
     spec = server.build_node_registry().resolve("search")
     assert spec.cache_backed and spec.side_effects == ("pure_read",) and spec.async_mode == "never"
     assert mutation_admission_class(spec.canonical_name, spec.side_effects, spec.cache_backed) == "proceed"
