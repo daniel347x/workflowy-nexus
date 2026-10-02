@@ -454,11 +454,12 @@ def test_glimpse_run_schema_exposes_recursive_and_routes_it(monkeypatch):
     props = spec.params_schema["properties"]
     assert "recursive" in props and props["recursive"]["type"] == "boolean"
     validate_params(spec, {"root_handle": "r", "recursive": False})
-    # NOT on the lightning registry (the shared view fragment is untouched —
-    # unit 4b carries the pair to the other verbs).
+    # [ap:EPR86W] 4b: the pair now RIDES the shared selection fragment, so
+    # the Lightning Rod walking verbs carry it too (their boundary refuses
+    # recursive=False loudly; see test_traversal_flags_walking_verbs.py).
     lr = srv.build_lightning_rod_registry()
     lr_spec = lr.resolve("render_tags")
-    assert "recursive" not in lr_spec.params_schema["properties"]
+    assert "recursive" in lr_spec.params_schema["properties"]
 
     seen = []
 
