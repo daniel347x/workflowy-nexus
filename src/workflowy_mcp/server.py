@@ -27857,6 +27857,52 @@ def _result_warnings(result: Any) -> tuple[Any, ...]:
     return (warnings,)
 
 
+def _normalize_note_grep_params(params: Mapping[str, Any]) -> dict[str, Any]:
+    """Own the five grep values, defaults and validation; never compile a query.
+
+    _note_grep_plan and sift's context tier share this pure normalizer.
+    render_search's grep tier (unit 5c) must use it too, together with
+    _note_grep_properties for its schema. Values are not coerced: the
+    existing note_lines validators retain their exact errors and messages.
+    """
+    from .note_lines import validate_crop_width, validate_line_integer
+
+    normalized = {
+        "context_lines": params.get("context_lines", 2),
+        "max_matches": params.get("max_matches", 50),
+        "offset": params.get("offset", 0),
+        "context_width": params.get("context_width", 160),
+        "match_width": params.get("match_width", 1000),
+    }
+    validate_line_integer(normalized["context_lines"], "context_lines", 0, 10)
+    validate_line_integer(normalized["max_matches"], "max_matches", 1, 200)
+    validate_line_integer(normalized["offset"], "offset", 0)
+    validate_crop_width(normalized["context_width"], "context_width")
+    validate_crop_width(normalized["match_width"], "match_width")
+    return normalized
+
+
+def _note_grep_properties(
+    *, descriptions: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """The one grep schema fragment; callers may vary wording, not values.
+
+    node.search, anchor.search and slice_group.sift consume these properties;
+    render_search's grep tier (unit 5c) must do the same. Return fresh dicts
+    so a verb's description overrides cannot alter another verb's schema.
+    """
+    properties = {
+        "context_lines": {"type": "integer", "minimum": 0, "maximum": 10, "default": 2},
+        "context_width": {"type": ["integer", "null"], "default": 160, "description": "Context rows only (moot with context_lines 0): keep the first N characters, then …. null or 0 = no crop."},
+        "match_width": {"type": ["integer", "null"], "default": 1000, "description": "Hit rows, with or without context: a line longer than N characters is cropped to at most N characters centred on the match, … at each cut end; several distant matches on one line give one row per match on the same repeated line number (windows that would overlap merge). null or 0 = the whole line."},
+        "max_matches": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "Per-page matched-line cap across all selected documents, not occurrence/context count. One extra hit determines has_more; use next_offset to continue beyond 200."},
+        "offset": {"type": "integer", "minimum": 0, "default": 0, "description": "0-based count of matching note lines to skip globally after name_filter, NOT a note-line offset. Stateless: repeat the same scope/query/options with next_offset; edits between calls can shift results."},
+    }
+    for name, description in (descriptions or {}).items():
+        properties[name]["description"] = description
+    return properties
+
+
 def _note_grep_plan(
     query: str, *, is_regex: bool, case_sensitive: bool, name_filter: str | None,
     context_lines: int, max_matches: int, offset: int,
@@ -27868,19 +27914,20 @@ def _note_grep_plan(
     query or bound never performs a read), then hand the compiled pair to
     :func:`_note_grep_report`. The ONE matcher is
     ``note_lines.compile_note_query``; the ONE name filter is
-    ``note_lines.compile_note_name_filter``; the line-integer and crop-width
-    bounds are validated here, once -- no second validation line exists.
+    ``note_lines.compile_note_name_filter``. _normalize_note_grep_params is
+    the ONE owner of grep values/defaults/bounds, shared with sift; schemas
+    come from _note_grep_properties. render_search's grep tier (unit 5c) is
+    expected to call both, without adopting this literal/regex query compiler.
     """
     from .note_lines import (
         compile_note_name_filter, compile_note_query,
-        validate_crop_width, validate_line_integer,
     )
 
-    validate_line_integer(context_lines, "context_lines", 0, 10)
-    validate_line_integer(max_matches, "max_matches", 1, 200)
-    validate_line_integer(offset, "offset", 0)
-    validate_crop_width(context_width, "context_width")
-    validate_crop_width(match_width, "match_width")
+    _normalize_note_grep_params({
+        "context_lines": context_lines, "max_matches": max_matches,
+        "offset": offset, "context_width": context_width,
+        "match_width": match_width,
+    })
     matches = compile_note_query(query, is_regex=is_regex, case_sensitive=case_sensitive)
     return matches, compile_note_name_filter(name_filter)
 
@@ -27916,7 +27963,7 @@ def _note_grep_report(
 #   id=mcp-api@node-search,
 #   slice_labels=nexus--mcp-api,node-ops,
 #   kind=ast,
-#   comment=Node-as-a-file paged grep front: single-node search delegates to the existing ONE live read and decoder; subtree search consumes the operation-pinned canonical map and established ordered scope walker, never live publisher state or per-descendant GETs, and hides completed nodes (plus their descendants) by default -- the dock.peek/render default; include_completed opts back in; suppressed nodes and child Docks stay included (search is a grep). The query is the ONE span matcher compile_note_query; the report is the ONE compact grep formatter search_note_documents (ripgrep-style rows, match_width/context_width crops, occurrences in the footer), which also owns the all-caps pagination banner that opens every multi-page report (the Source line rides the formatter's header_line slot, below the banner); each call uses the standard family boundary/finalizer for adoption and advisories. The validation/compile plan (_note_grep_plan) and the report tail (_note_grep_report) are the ONE shared grep machinery -- anchor.search reuses them rather than duplicating this verb's tail. No retained snapshot, cache writes, transport fork, or renderer.,
+#   comment=Node-as-a-file paged grep front: single-node search delegates to the existing ONE live read and decoder; subtree search consumes the operation-pinned canonical map and established ordered scope walker, never live publisher state or per-descendant GETs, and hides completed nodes (plus their descendants) by default -- the dock.peek/render default; include_completed opts back in; suppressed nodes and child Docks stay included (search is a grep). The query is the ONE span matcher compile_note_query; the report is the ONE compact grep formatter search_note_documents (ripgrep-style rows, match_width/context_width crops, occurrences in the footer), which also owns the all-caps pagination banner that opens every multi-page report (the Source line rides the formatter's header_line slot, below the banner); each call uses the standard family boundary/finalizer for adoption and advisories. _note_grep_plan delegates grep values/defaults/bounds to the ONE _normalize_note_grep_params; node.search/anchor.search/sift schemas share _note_grep_properties. render_search's grep tier (unit 5c) must call both owners too. The plan keeps literal/regex query compilation and the report tail (_note_grep_report) stays shared with anchor.search. No retained snapshot, cache writes, transport fork, or renderer.,
 # ]
 async def _node_search_impl(
     query: str, *, node_handle: str | None = None, root_handle: str | None = None,
@@ -28487,11 +28534,7 @@ def build_node_registry() -> OperationRegistry:
                     "query": {"type": "string", "description": "Non-empty literal substring or Python regex, evaluated per logical note line (not across newlines). Whitespace is valid literal text; no smart-query grammar."},
                     "is_regex": {"type": "boolean", "default": False},
                     "case_sensitive": {"type": "boolean", "default": False},
-                    "context_lines": {"type": "integer", "minimum": 0, "maximum": 10, "default": 2},
-                    "context_width": {"type": ["integer", "null"], "default": 160, "description": "Context rows only (moot with context_lines 0): keep the first N characters, then …. null or 0 = no crop."},
-                    "match_width": {"type": ["integer", "null"], "default": 1000, "description": "Hit rows, with or without context: a line longer than N characters is cropped to at most N characters centred on the match, … at each cut end; several distant matches on one line give one row per match on the same repeated line number (windows that would overlap merge). null or 0 = the whole line."},
-                    "max_matches": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "Per-page matched-line cap across all selected documents, not occurrence/context count. One extra hit determines has_more; use next_offset to continue beyond 200."},
-                    "offset": {"type": "integer", "minimum": 0, "default": 0, "description": "0-based count of matching note lines to skip globally after name_filter, NOT a note-line offset. Stateless: repeat the same scope/query/options with next_offset; edits between calls can shift results."},
+                    **_note_grep_properties(),
                     "include_completed": {"type": "boolean", "default": False, "description": "Subtree mode only (rejected with node_handle): completed nodes and their descendants are hidden by default -- the same default as dock.peek and server renders; true searches them too. Suppressed nodes and child Docks stay included either way (search is a grep, not a render)."},
                 },
                 "required": ["query"],
@@ -31966,7 +32009,7 @@ def _anchor_scope_documents(
 #   id=anchors@point-search,
 #   slice_labels=nexus--anchors,node-ops,nexus--mcp-api,
 #   kind=ast,
-#   comment=anchor.search: a node.search-shaped grep scoped to ONE Anchor Dock's subtree. Acquisition is dock.peek's own pattern -- the ONE note-session config read (the live Dock vocabulary; loud with no tab, like dock.peek), the generic handle resolver, the pinned operation cache -- then the ONE generic Stage-1 walk build_selected_subtree_from_cache with member_all=True, the shared build_anchor_boundary_predicate (descend_policy='stop_at_child_anchors' default stops at child Docks; each child Dock's own name/note is still searched as a signpost; 'all' enters them) and exclude_completed (completed nodes hidden by default, root exempt -- node.search's own default; include_completed opts back in). Documents from _anchor_scope_documents feed the ONE shared grep tail (_note_grep_plan + _note_grep_report + note_lines.search_note_documents): query machinery identical to node.search (literal or is_regex line-local, context_lines/context_width/match_width, matched-LINE offset/max_matches paging with the all-caps banner). match_scope ('name_and_note' default, sift's vocabulary) picks WHAT the query reads: name_and_note = note lines plus the TITLE (a title-only match renders its header row with the D6 '(title match)' marker -- the formatter drops the marker when note lines also hit); 'name' = title rows only (the document carries no note, so the shared formatter cannot leak note rows). No second formatter, second matcher, second walk or second vocabulary reader exists.,
+#   comment=anchor.search: a node.search-shaped grep scoped to ONE Anchor Dock's subtree. Acquisition is dock.peek's own pattern -- the ONE note-session config read (the live Dock vocabulary; loud with no tab, like dock.peek), the generic handle resolver, the pinned operation cache -- then the ONE generic Stage-1 walk build_selected_subtree_from_cache with member_all=True, the shared build_anchor_boundary_predicate (descend_policy='stop_at_child_anchors' default stops at child Docks; each child Dock's own name/note is still searched as a signpost; 'all' enters them) and exclude_completed (completed nodes hidden by default, root exempt -- node.search's own default; include_completed opts back in). Documents from _anchor_scope_documents feed the ONE shared grep tail (_note_grep_plan + _note_grep_report + note_lines.search_note_documents): query machinery identical to node.search (literal or is_regex line-local, context_lines/context_width/match_width, matched-LINE offset/max_matches paging with the all-caps banner). _note_grep_plan delegates grep values/defaults/bounds to _normalize_note_grep_params; the registry takes the ONE schema fragment _note_grep_properties, shared with node.search/sift. render_search's grep tier (unit 5c) must call both owners too. match_scope ('name_and_note' default, sift's vocabulary) picks WHAT the query reads: name_and_note = note lines plus the TITLE (a title-only match renders its header row with the D6 '(title match)' marker -- the formatter drops the marker when note lines also hit); 'name' = title rows only (the document carries no note, so the shared formatter cannot leak note rows). No second formatter, second matcher, second walk or second vocabulary reader exists.,
 # ]
 async def _anchor_search_impl(
     dock_handle: str,
@@ -35175,11 +35218,9 @@ def build_anchor_registry() -> OperationRegistry:
                     "name_filter": {"type": "string", "description": "Case-insensitive title substring or whole-title * / ? glob. Brackets are literal; selects documents, never prunes the scope."},
                     "is_regex": {"type": "boolean", "default": False},
                     "case_sensitive": {"type": "boolean", "default": False},
-                    "context_lines": {"type": "integer", "minimum": 0, "maximum": 10, "default": 2},
-                    "context_width": {"type": ["integer", "null"], "default": 160, "description": "Context rows only (moot with context_lines 0): keep the first N characters, then …. null or 0 = no crop."},
-                    "match_width": {"type": ["integer", "null"], "default": 1000, "description": "Hit rows, with or without context: a line longer than N characters is cropped to at most N characters centred on the match, … at each cut end; several distant matches on one line give one row per match on the same repeated line number (windows that would overlap merge). null or 0 = the whole line."},
-                    "max_matches": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "Per-page matched-line cap across all selected documents, not occurrence/context count. One extra hit determines has_more; use next_offset to continue."},
-                    "offset": {"type": "integer", "minimum": 0, "default": 0, "description": "0-based count of matching note lines to skip globally after name_filter, NOT a note-line offset. Stateless: repeat the same scope/query/options with next_offset; edits between calls can shift results."},
+                    **_note_grep_properties(descriptions={
+                        "max_matches": "Per-page matched-line cap across all selected documents, not occurrence/context count. One extra hit determines has_more; use next_offset to continue.",
+                    }),
                     "match_scope": {"type": "string", "enum": ["name", "name_and_note"], "default": "name_and_note", "description": "WHAT the query reads: name_and_note (default) matches note lines AND each node's title; 'name' reports title rows only -- the '(title match)' header rows, never note lines. The query grammar does not change."},
                     "descend_policy": {"type": "string", "enum": ["all", "stop_at_child_anchors"], "default": "stop_at_child_anchors", "description": "The Anchor Dock default: stop_at_child_anchors searches each child Dock's own name/note as a signpost but not its descendants; 'all' enters child Docks, global and local alike. Same traversal vocabulary as dock.peek/dock.render/glimpse."},
                     "include_completed": {"type": "boolean", "default": False, "description": "Completed nodes are hidden by default -- the dock.peek/node.search default; the Dock root itself is exempt and always searched. true searches completed nodes too."},
@@ -35887,7 +35928,7 @@ async def _project_render_lens_from_cache(
 #   role=⚡ _lightning_rod_render_lens(spec, output_file, target_tab, operation_spec, grep_params),
 #   slice_labels=nexus--mcp-api,nexus--md-preview,slices,glimpse-render,
 #   kind=ast,
-#   comment=Thin MCP-origin consumer of the shared render_lens projector. It performs the ordinary tab-agnostic config read, builds one Lens Stage-0 snapshot, delegates normalize/evaluate/materialize/sift to _project_render_lens_from_cache, then uses the shared Stage-2 render/file tail -- EXCEPT under the sift grep tier ([ap:47B7WO], grep_params set by slice_group.sift tier='context'): the branch after projection bypasses the Stage-2 composer and returns the ONE compact grep formatter's report over exactly the lens's admitted nodes, so selection is never re-decided and the report is node.search's shape by construction.,
+#   comment=Thin MCP-origin consumer of the shared render_lens projector. It performs the ordinary tab-agnostic config read, builds one Lens Stage-0 snapshot, delegates normalize/evaluate/materialize/sift to _project_render_lens_from_cache, then uses the shared Stage-2 render/file tail -- EXCEPT under the sift grep tier ([ap:47B7WO], grep_params set by slice_group.sift tier='context'): the branch after projection bypasses the Stage-2 composer and returns the ONE compact grep formatter's report over exactly the lens's admitted nodes, so selection is never re-decided and the report is node.search's shape by construction. Grep values/defaults/bounds are owned by _normalize_note_grep_params and the schema by _note_grep_properties; render_search's grep tier (unit 5c) must call both too.,
 # ]
 async def _lightning_rod_render_lens(
     spec: RenderProjectionSpec,
@@ -36002,7 +36043,7 @@ _SLICE_GROUP_HANDLE_GRAMMAR = (
 #   role=ƒ build_slice_group_registry(),
 #   slice_labels=nexus--mcp-api,nexus--config,slices,
 #   kind=ast,
-#   comment=Slice Group registry and existing render-recipe origin. Render/sift/merge.render lower simple forms through ONE pure grammar and snapshot interpretation before the unchanged render_lens pipeline; formal lens requests and merge.persist retain their grammar. Schemas/describe/errors remain registry-owned; recipe match_scope defaults name, sift query defaults name_and_note. Render/sift/merge.render return through _shape_glimpse_family_return: raw Markdown by default, the structured result without rows when as_markdown=false. Sift's tier 'context' (the default, [ap:47B7WO]) branches AFTER projection: the ONE grep formatter reports line hits over the lens's admitted nodes; tier 'headings' keeps the tree render; push_to_modal is headings-tier only.,
+#   comment=Slice Group registry and existing render-recipe origin. Render/sift/merge.render lower simple forms through ONE pure grammar and snapshot interpretation before the unchanged render_lens pipeline; formal lens requests and merge.persist retain their grammar. Schemas/describe/errors remain registry-owned; recipe match_scope defaults name, sift query defaults name_and_note. Render/sift/merge.render return through _shape_glimpse_family_return: raw Markdown by default, the structured result without rows when as_markdown=false. Sift's tier 'context' (the default, [ap:47B7WO]) branches AFTER projection: the ONE grep formatter reports line hits over the lens's admitted nodes; tier 'headings' keeps the tree render; push_to_modal is headings-tier only. _normalize_note_grep_params is the ONE grep value/default/bound owner and _note_grep_properties the ONE schema fragment shared with node.search/anchor.search; render_search's grep tier (unit 5c) must call both too.,
 # ]
 def build_slice_group_registry() -> OperationRegistry:
     """Build the S07 ``slice_group`` registry, including merge and purge."""
@@ -36167,22 +36208,10 @@ def build_slice_group_registry() -> OperationRegistry:
                         operation_spec=operation_spec,
                     )
                 from .mcp_api_registry import OperationValidationError
-                from .note_lines import validate_crop_width, validate_line_integer
-
                 try:
-                    validate_line_integer(
-                        params.get("context_lines", 2), "context_lines", 0, 10
-                    )
-                    validate_line_integer(
-                        params.get("max_matches", 50), "max_matches", 1, 200
-                    )
-                    validate_line_integer(params.get("offset", 0), "offset", 0)
-                    validate_crop_width(
-                        params.get("context_width", 160), "context_width"
-                    )
-                    validate_crop_width(
-                        params.get("match_width", 1000), "match_width"
-                    )
+                    # ONE value owner and ONE schema source (below): unit 5c's
+                    # render_search grep tier must adopt both too.
+                    grep_params = _normalize_note_grep_params(params)
                 except OperationValidationError as exc:
                     return make_error(
                         family="slice_group",
@@ -36191,13 +36220,6 @@ def build_slice_group_registry() -> OperationRegistry:
                         message=exc.message,
                         operation_spec=operation_spec,
                     )
-                grep_params = {
-                    "context_lines": params.get("context_lines", 2),
-                    "max_matches": params.get("max_matches", 50),
-                    "offset": params.get("offset", 0),
-                    "context_width": params.get("context_width", 160),
-                    "match_width": params.get("match_width", 1000),
-                }
         since_obj, since_error = _since_from_edge_result(params.get("recent"))
         if since_error:
             return make_error(
@@ -36630,26 +36652,13 @@ def build_slice_group_registry() -> OperationRegistry:
                 "tree, where headings_only governs bodies."
             ),
         },
-        "context_lines": {
-            "type":"integer", "minimum":0, "maximum":10, "default":2,
-            "description": "Context tier only: context rows shown around each hit (0 = a bare hit list with no markers).",
-        },
-        "max_matches": {
-            "type":"integer", "minimum":1, "maximum":200, "default":50,
-            "description": "Context tier only: per-page matched-LINE cap across the lens's documents (the footer also reports occurrences; a multi-page report opens with the all-caps PAGINATION ACTIVE banner).",
-        },
-        "offset": {
-            "type":"integer", "minimum":0, "default":0,
-            "description": "Context tier only: matching lines to skip globally; page statelessly with next_offset.",
-        },
-        "context_width": {
-            "type":["integer","null"], "default":160,
-            "description": "Context tier only: crop context rows to their first N characters plus an ellipsis; null or 0 = no crop.",
-        },
-        "match_width": {
-            "type":["integer","null"], "default":1000,
-            "description": "Context tier only: crop hit rows to a match-centred window (null or 0 = the whole line; distant matches on one line repeat its number).",
-        },
+        **_note_grep_properties(descriptions={
+            "context_lines": "Context tier only: context rows shown around each hit (0 = a bare hit list with no markers).",
+            "max_matches": "Context tier only: per-page matched-LINE cap across the lens's documents (the footer also reports occurrences; a multi-page report opens with the all-caps PAGINATION ACTIVE banner).",
+            "offset": "Context tier only: matching lines to skip globally; page statelessly with next_offset.",
+            "context_width": "Context tier only: crop context rows to their first N characters plus an ellipsis; null or 0 = no crop.",
+            "match_width": "Context tier only: crop hit rows to a match-centred window (null or 0 = the whole line; distant matches on one line repeat its number).",
+        }),
         "match_scope": {
             "type":"string", "enum":["name","name_and_note"],
             "description": (
