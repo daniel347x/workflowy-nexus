@@ -343,6 +343,19 @@ def test_plan_sql_partial_removal_is_update(tmp_path):
     assert plan.intended_slice_labels == ("other",)
 
 
+def test_plan_identity_conflict_error_names_the_map_refresh_remedy(tmp_path):
+    # [ap:LPC157] residue: the error names its deterministic remedy (one
+    # beacon.map.refresh / F12+1 over the containing file, then retry).
+    p = tmp_path / "q.sql"
+    p.write_text("SELECT 1;\n", encoding="utf-8")
+    cache = _cache(p, node_note=SQL_BEACON_NOTE)
+    plan = _plan(cache, ["new"])
+    assert not plan.success
+    assert plan.error_kind == "beacon_identity_conflict"
+    assert "beacon.map.refresh" in plan.error
+    assert "retry this item" in plan.error
+
+
 def test_plan_sql_ensure_create_unsupported(tmp_path):
     p = tmp_path / "q.sql"
     p.write_text("SELECT 1;\n", encoding="utf-8")
