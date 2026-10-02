@@ -181,6 +181,7 @@ def test_anchor_registry_metadata_aliases_domain_codes_and_registration():
         "dock.demote", "dock.peek", "dock.render", "point.capture",
         "point.extract", "point.assign_id", "point.remove_id", "point.resolve",
         "point.read", "point.touch", "point.promote",
+        "search",
     ]
     assert registry.resolve("dock.create").param_aliases == {
         "parent_uuid": "parent_handle", "name": "topic", "note": "description",
