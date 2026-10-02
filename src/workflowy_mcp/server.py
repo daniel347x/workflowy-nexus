@@ -27363,11 +27363,66 @@ def _result_warnings(result: Any) -> tuple[Any, ...]:
     return (warnings,)
 
 
+def _note_grep_plan(
+    query: str, *, is_regex: bool, case_sensitive: bool, name_filter: str | None,
+    context_lines: int, max_matches: int, offset: int,
+    context_width: int | None, match_width: int | None,
+) -> tuple[Callable[[str], list[tuple[int, int]]], Callable[[str], bool]]:
+    """Shared validation + compile for the ONE note-line grep report tail.
+
+    node.search and anchor.search both run this BEFORE any I/O (an invalid
+    query or bound never performs a read), then hand the compiled pair to
+    :func:`_note_grep_report`. The ONE matcher is
+    ``note_lines.compile_note_query``; the ONE name filter is
+    ``note_lines.compile_note_name_filter``; the line-integer and crop-width
+    bounds are validated here, once -- no second validation line exists.
+    """
+    from .note_lines import (
+        compile_note_name_filter, compile_note_query,
+        validate_crop_width, validate_line_integer,
+    )
+
+    validate_line_integer(context_lines, "context_lines", 0, 10)
+    validate_line_integer(max_matches, "max_matches", 1, 200)
+    validate_line_integer(offset, "offset", 0)
+    validate_crop_width(context_width, "context_width")
+    validate_crop_width(match_width, "match_width")
+    matches = compile_note_query(query, is_regex=is_regex, case_sensitive=case_sensitive)
+    return matches, compile_note_name_filter(name_filter)
+
+
+def _note_grep_report(
+    matches: Callable[[str], list[tuple[int, int]]],
+    accepts_name: Callable[[str], bool],
+    documents: Iterable[tuple[str, str, str] | tuple[str, str, str, str]],
+    *,
+    context_lines: int, max_matches: int, offset: int,
+    context_width: int | None, match_width: int | None,
+    header_line: str,
+) -> str:
+    """Render the ONE compact grep report over a producer's documents.
+
+    The shared tail of every note-line grep surface (node.search today,
+    anchor.search beside it): apply the compiled name filter to the
+    documents, then the ONE formatter ``note_lines.search_note_documents``
+    -- which owns the all-caps pagination banner and the ``header_line``
+    slot. No second formatter or document filter exists.
+    """
+    from .note_lines import search_note_documents
+
+    return search_note_documents(
+        (document for document in documents if accepts_name(document[1])),
+        matches, context_lines=context_lines, max_matches=max_matches,
+        offset=offset, header_line=header_line,
+        context_width=context_width, match_width=match_width,
+    )
+
+
 # @beacon[
 #   id=mcp-api@node-search,
 #   slice_labels=nexus--mcp-api,node-ops,
 #   kind=ast,
-#   comment=Node-as-a-file paged grep front: single-node search delegates to the existing ONE live read and decoder; subtree search consumes the operation-pinned canonical map and established ordered scope walker, never live publisher state or per-descendant GETs, and hides completed nodes (plus their descendants) by default -- the dock.peek/render default; include_completed opts back in; suppressed nodes and child Docks stay included (search is a grep). The query is the ONE span matcher compile_note_query; the report is the ONE compact grep formatter search_note_documents (ripgrep-style rows, match_width/context_width crops, occurrences in the footer), which also owns the all-caps pagination banner that opens every multi-page report (the Source line rides the formatter's header_line slot, below the banner); each call uses the standard family boundary/finalizer for adoption and advisories. No retained snapshot, cache writes, transport fork, or renderer.,
+#   comment=Node-as-a-file paged grep front: single-node search delegates to the existing ONE live read and decoder; subtree search consumes the operation-pinned canonical map and established ordered scope walker, never live publisher state or per-descendant GETs, and hides completed nodes (plus their descendants) by default -- the dock.peek/render default; include_completed opts back in; suppressed nodes and child Docks stay included (search is a grep). The query is the ONE span matcher compile_note_query; the report is the ONE compact grep formatter search_note_documents (ripgrep-style rows, match_width/context_width crops, occurrences in the footer), which also owns the all-caps pagination banner that opens every multi-page report (the Source line rides the formatter's header_line slot, below the banner); each call uses the standard family boundary/finalizer for adoption and advisories. The validation/compile plan (_note_grep_plan) and the report tail (_note_grep_report) are the ONE shared grep machinery -- anchor.search reuses them rather than duplicating this verb's tail. No retained snapshot, cache writes, transport fork, or renderer.,
 # ]
 async def _node_search_impl(
     query: str, *, node_handle: str | None = None, root_handle: str | None = None,
@@ -27397,10 +27452,6 @@ async def _node_search_impl(
     line.
     """
     from .mcp_api_registry import OperationValidationError
-    from .note_lines import (
-        compile_note_name_filter, compile_note_query, search_note_documents,
-        validate_crop_width, validate_line_integer,
-    )
 
     if (node_handle is None) == (root_handle is None):
         raise OperationValidationError(
@@ -27420,13 +27471,12 @@ async def _node_search_impl(
         raise OperationValidationError(
             "invalid_parameter_combination", "include_completed requires root_handle",
         )
-    validate_line_integer(context_lines, "context_lines", 0, 10)
-    validate_line_integer(max_matches, "max_matches", 1, 200)
-    validate_line_integer(offset, "offset", 0)
-    validate_crop_width(context_width, "context_width")
-    validate_crop_width(match_width, "match_width")
-    matches = compile_note_query(query, is_regex=is_regex, case_sensitive=case_sensitive)
-    accepts_name = compile_note_name_filter(name_filter)
+    matches, accepts_name = _note_grep_plan(
+        query, is_regex=is_regex, case_sensitive=case_sensitive,
+        name_filter=name_filter, context_lines=context_lines,
+        max_matches=max_matches, offset=offset,
+        context_width=context_width, match_width=match_width,
+    )
 
     if node_handle is not None:
         # Reuse live resolution/GET/rate-limiter/error handling verbatim.
@@ -27482,9 +27532,9 @@ async def _node_search_impl(
                 if hidden_descendants:
                     source += f", {hidden_descendants} descendant{'s' if hidden_descendants != 1 else ''} of a completed node"
             source += "; suppressed nodes and child Docks included; include_completed=true searches them too)."
-    return search_note_documents(
-        documents, matches, context_lines=context_lines, max_matches=max_matches,
-        offset=offset, header_line=source,
+    return _note_grep_report(
+        matches, accepts_name, documents, context_lines=context_lines,
+        max_matches=max_matches, offset=offset, header_line=source,
         context_width=context_width, match_width=match_width,
     )
 
@@ -31135,6 +31185,175 @@ async def _anchor_dock_peek_impl(
     )
 
 
+def _anchor_scope_documents(
+    tree: dict[str, Any],
+    line_matcher: Callable[[str], list[tuple[int, int]]],
+    match_scope: str,
+) -> list[tuple[str, str, str] | tuple[str, str, str, str]]:
+    """Preorder documents for the anchor.search grep over a scope tree.
+
+    Every in-scope node from the ONE Stage-1 walk (root first, priority
+    order) becomes a document for the ONE formatter, which selects the hits
+    -- a scope grep has no node-level predicate, so selection happens in the
+    formatter over these documents (node.search's own model). Under
+    ``match_scope='name_and_note'`` the document carries the note plus a
+    ``(title match)`` marker whenever the TITLE matches -- the formatter
+    drops the marker when note lines also hit, so a title-only match still
+    appears (D6). Under ``'name'`` only title-matching nodes are documents,
+    each carrying NO note, so the shared formatter cannot leak note rows.
+    NOT ``_sift_grep_documents``: that producer keeps exactly the nodes a
+    node-level predicate already admitted; this one has no predicate to
+    apply. Pure; no I/O.
+    """
+    documents: list[tuple[str, str, str] | tuple[str, str, str, str]] = []
+    stack: list[dict[str, Any]] = [tree]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict):
+            continue
+        stack.extend(
+            reversed([child for child in (node.get("children") or []) if isinstance(child, dict)])
+        )  # preorder: parents before children
+        node_id = str(node.get("id") or "")
+        if not node_id:
+            continue
+        name = str(node.get("name") or "")
+        note = str(node.get("note") or "")
+        title_hit = bool(line_matcher(name))
+        if match_scope == "name":
+            if title_hit:
+                documents.append((node_id, name, "", "(title match)"))
+            continue
+        if title_hit:
+            documents.append((node_id, name, note, "(title match)"))
+        else:
+            documents.append((node_id, name, note))
+    return documents
+
+
+# @beacon[
+#   id=anchors@point-search,
+#   slice_labels=nexus--anchors,node-ops,nexus--mcp-api,
+#   kind=ast,
+#   comment=anchor.search: a node.search-shaped grep scoped to ONE Anchor Dock's subtree. Acquisition is dock.peek's own pattern -- the ONE note-session config read (the live Dock vocabulary; loud with no tab, like dock.peek), the generic handle resolver, the pinned operation cache -- then the ONE generic Stage-1 walk build_selected_subtree_from_cache with member_all=True, the shared build_anchor_boundary_predicate (descend_policy='stop_at_child_anchors' default stops at child Docks; each child Dock's own name/note is still searched as a signpost; 'all' enters them) and exclude_completed (completed nodes hidden by default, root exempt -- node.search's own default; include_completed opts back in). Documents from _anchor_scope_documents feed the ONE shared grep tail (_note_grep_plan + _note_grep_report + note_lines.search_note_documents): query machinery identical to node.search (literal or is_regex line-local, context_lines/context_width/match_width, matched-LINE offset/max_matches paging with the all-caps banner). match_scope ('name_and_note' default, sift's vocabulary) picks WHAT the query reads: name_and_note = note lines plus the TITLE (a title-only match renders its header row with the D6 '(title match)' marker -- the formatter drops the marker when note lines also hit); 'name' = title rows only (the document carries no note, so the shared formatter cannot leak note rows). No second formatter, second matcher, second walk or second vocabulary reader exists.,
+# ]
+async def _anchor_search_impl(
+    dock_handle: str,
+    target_tab: str | None = None,
+    *,
+    query: str,
+    name_filter: str | None = None,
+    is_regex: bool = False,
+    case_sensitive: bool = False,
+    context_lines: int = 2,
+    max_matches: int = 50,
+    offset: int = 0,
+    include_completed: bool = False,
+    context_width: int | None = 160,
+    match_width: int | None = 1000,
+    match_scope: str = "name_and_note",
+    descend_policy: str = "stop_at_child_anchors",
+) -> str:
+    """Grep name+note lines inside one Anchor Dock's subtree.
+
+    Scope is dock.peek's: the Dock itself and its whole subtree, descending
+    stops at child Docks by default (each child Dock's own name and note are
+    searched as a signpost; its descendants are not) --
+    ``descend_policy='all'`` enters child Docks. The report is
+    ``node.search``'s: grouped UUID/title headers, 1-based note-line
+    numbers, ``>`` hit markers beside context, the width crops, the
+    pagination footer, and the all-caps banner on multi-page results. A node
+    whose TITLE matches but whose note has no matching line still appears,
+    as its header row marked ``(title match)``. Completed nodes are hidden
+    by default (the root is exempt; ``include_completed`` searches them).
+    Requires a connected Workflowy tab for the Dock vocabulary -- the same
+    one-read dependency as dock.peek. The query is line-local literal or
+    regex -- the ONE matcher node.search uses, no smart/Boolean grammar.
+    """
+    from .f8_slice_policy import (
+        build_anchor_boundary_predicate, build_selected_subtree_from_cache,
+    )
+    from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
+
+    if not isinstance(dock_handle, str) or not dock_handle.strip():
+        raise _AnchorOperationError("invalid_parameter_type", "dock_handle must be a non-blank string")
+    for name, value in (
+        ("is_regex", is_regex), ("case_sensitive", case_sensitive),
+        ("include_completed", include_completed),
+    ):
+        if not isinstance(value, bool):
+            raise _AnchorOperationError("invalid_parameter_type", f"{name} must be a boolean")
+    if match_scope not in ("name", "name_and_note"):
+        raise _AnchorOperationError(
+            "invalid_enum_value", "match_scope must be 'name' or 'name_and_note'",
+        )
+    if descend_policy not in ("all", "stop_at_child_anchors"):
+        raise _AnchorOperationError(
+            "invalid_parameter_combination", "descend_policy must be 'all' or 'stop_at_child_anchors'",
+        )
+    matches, accepts_name = _note_grep_plan(
+        query, is_regex=is_regex, case_sensitive=case_sensitive,
+        name_filter=name_filter, context_lines=context_lines,
+        max_matches=max_matches, offset=offset,
+        context_width=context_width, match_width=match_width,
+    )
+
+    # dock.peek's own acquisition: ONE config read (the live Dock
+    # vocabulary), the generic resolver, the pinned operation cache.
+    base_tags, _global_tags, _default_parent, reply = (
+        await _resolve_note_session_config(target_tab)
+    )
+    postfix_kwargs = _anchor_postfix_kwargs_from_reply(reply)
+    resolved = await _resolve_generic_node_handle(
+        dock_handle, label="anchor.search (dock_handle)"
+    )
+    nodes_by_id = _anchor_cache_by_id()
+    root = nodes_by_id.get(resolved)
+    if not root:
+        raise RuntimeError(f"Anchor Dock {resolved} is absent from the cache.")
+    _root_base, root_tags = split_name_and_tags(
+        str(root.get("name") or root.get("nm") or "")
+    )
+    root_verdict = classify_anchor_tags(root_tags, base_tags, **postfix_kwargs)
+    if not root_verdict.get("is_anchor"):
+        raise RuntimeError(f"Node {resolved} is not an Anchor Dock.")
+
+    boundary = (
+        build_anchor_boundary_predicate(base_tags, **postfix_kwargs)
+        if descend_policy == "stop_at_child_anchors"
+        else None
+    )
+    tree = build_selected_subtree_from_cache(
+        nodes_by_id, resolved, lambda _node: True,
+        exclude_completed=not include_completed,
+        boundary_predicate=boundary,
+    )
+    if tree is None:
+        # The root vanished from the pinned snapshot between resolution and
+        # the walk; fail closed the same way the pre-walk check does.
+        raise RuntimeError(f"Anchor Dock {resolved} is absent from the cache.")
+
+    documents = _anchor_scope_documents(tree, matches, match_scope)
+    if include_completed:
+        source = (
+            "Source: pinned operation cache (Anchor Dock subtree, including completed nodes;"
+            " descending stops at child Docks -- each child Dock's own name/note is searched, its"
+            " descendants are not; descend_policy='all' enters them)."
+        )
+    else:
+        source = (
+            "Source: pinned operation cache (Anchor Dock subtree; descending stops at child"
+            " Docks -- each child Dock's own name/note is searched, its descendants are not"
+            " (descend_policy='all' enters them); completed nodes hidden by default --"
+            " include_completed=true searches them too)."
+        )
+    return _note_grep_report(
+        matches, accepts_name, documents, context_lines=context_lines,
+        max_matches=max_matches, offset=offset, header_line=source,
+        context_width=context_width, match_width=match_width,
+    )
+
+
 # @beacon[
 #   id=mcp-api@anchor-dock-render,
 #   role=⚡ _anchor_dock_render_impl(dock_handle, sort_by, sort_direction, recent, headings_only, as_markdown, output_file, push_to_modal, target_tab),
@@ -33230,7 +33449,7 @@ async def _anchor_point_promote_impl(
 #   role=ƒ build_anchor_registry(),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Assembly point for the public Anchor family. Re-fronts Dock/Point primitives, verified-before-delete range extraction, bounded peek/render presets, and collision-checked AP-ID allocation while the registry remains the sole dispatch/describe/schema/effects authority.,
+#   comment=Assembly point for the public Anchor family. Re-fronts Dock/Point primitives, verified-before-delete range extraction, bounded peek/render presets, the Dock-scoped grep (anchor.search -- the ONE shared note-grep tail over a Dock boundary walk), and collision-checked AP-ID allocation while the registry remains the sole dispatch/describe/schema/effects authority.,
 # ]
 def build_anchor_registry() -> OperationRegistry:
     """Build the public Anchor Dock / Anchor Point registry."""
@@ -33249,7 +33468,9 @@ def build_anchor_registry() -> OperationRegistry:
             "shared read guard — numbered line windows "
             "(offset/limit/with_line_numbers) by default, head+tail clamped "
             "like node.read; node.search for line-numbered grep, and "
-            "node.edit for note edits. "
+            "node.edit for note edits. anchor.search greps ONE Dock's "
+            "subtree with node.search's machinery and report -- descending "
+            "stops at child Docks unless descend_policy='all'. "
             "Use point.extract to move one or several note-line ranges into new "
             "citable points, with all captures acknowledged before source deletion. "
             "A Dock doubles as an ad-hoc to-do list: dock.peek recent=N, "
@@ -33605,6 +33826,31 @@ def build_anchor_registry() -> OperationRegistry:
         )
         ack["partial_success"] = bool(ledger.get("partial_success"))
         return ack
+
+    async def _search(params: dict[str, Any]) -> Any:
+        from .mcp_api_registry import OperationValidationError
+
+        try:
+            return await _anchor_search_impl(
+                params["dock_handle"],
+                params.get("target_tab"),
+                query=params["query"],
+                name_filter=params.get("name_filter"),
+                is_regex=params.get("is_regex", False),
+                case_sensitive=params.get("case_sensitive", False),
+                context_lines=params.get("context_lines", 2),
+                max_matches=params.get("max_matches", 50),
+                offset=params.get("offset", 0),
+                include_completed=params.get("include_completed", False),
+                context_width=params.get("context_width", 160),
+                match_width=params.get("match_width", 1000),
+                match_scope=params.get("match_scope", "name_and_note"),
+                descend_policy=params.get("descend_policy", "stop_at_child_anchors"),
+            )
+        except _AnchorOperationError as exc:
+            return _error("search", exc)
+        except OperationValidationError as exc:
+            return _error("search", _AnchorOperationError(exc.code, exc.message))
 
     string_null = {"type": ["string", "null"]}
     handle = {
@@ -34119,6 +34365,78 @@ def build_anchor_registry() -> OperationRegistry:
             related=("anchor.point.capture", "anchor.dock.peek", "node.move", "node.search", "tag.batch"),
             handler=_promote_points,
             domain_error_codes=("duplicate_handles", "invalid_parameter_value", "promote_cycle_refused", "mutation_serialization_timeout"),
+        ),
+        OperationSpec(
+            family="anchor", verb="search",
+            cache_backed=True,
+            summary=(
+                "Grep name+note lines inside ONE Anchor Dock's subtree -- node.search's query "
+                "machinery and compact report, Dock-scoped. Descending stops at child Docks by "
+                "default (each child Dock's own name/note is searched as a signpost; its "
+                "descendants are not); descend_policy='all' enters child Docks. match_scope "
+                "'name_and_note' (default) reads note lines plus each node's TITLE (a title-only "
+                "match renders its header row marked '(title match)'); 'name' reports title rows "
+                "only. Completed nodes are hidden by default (the Dock root itself is exempt; "
+                "include_completed=true searches them). Compact ripgrep-style rows, the "
+                "context_width/match_width crops, matched-line offset/max_matches paging and the "
+                "all-caps PAGINATION ACTIVE banner are exactly node.search's. Needs a connected "
+                "Workflowy tab (the Dock-vocabulary read, like dock.peek). Not a smart/Boolean "
+                "search; it searches the scope, it never prunes it."
+            ),
+            side_effects=("pure_read",), async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {
+                    "dock_handle": handle,
+                    "query": {"type": "string", "description": "Non-empty literal substring or Python regex, evaluated per logical note line and against each node's title (not across newlines). Whitespace is valid literal text; no smart-query grammar."},
+                    "name_filter": {"type": "string", "description": "Case-insensitive title substring or whole-title * / ? glob. Brackets are literal; selects documents, never prunes the scope."},
+                    "is_regex": {"type": "boolean", "default": False},
+                    "case_sensitive": {"type": "boolean", "default": False},
+                    "context_lines": {"type": "integer", "minimum": 0, "maximum": 10, "default": 2},
+                    "context_width": {"type": ["integer", "null"], "default": 160, "description": "Context rows only (moot with context_lines 0): keep the first N characters, then …. null or 0 = no crop."},
+                    "match_width": {"type": ["integer", "null"], "default": 1000, "description": "Hit rows, with or without context: a line longer than N characters is cropped to at most N characters centred on the match, … at each cut end; several distant matches on one line give one row per match on the same repeated line number (windows that would overlap merge). null or 0 = the whole line."},
+                    "max_matches": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "Per-page matched-line cap across all selected documents, not occurrence/context count. One extra hit determines has_more; use next_offset to continue."},
+                    "offset": {"type": "integer", "minimum": 0, "default": 0, "description": "0-based count of matching note lines to skip globally after name_filter, NOT a note-line offset. Stateless: repeat the same scope/query/options with next_offset; edits between calls can shift results."},
+                    "match_scope": {"type": "string", "enum": ["name", "name_and_note"], "default": "name_and_note", "description": "WHAT the query reads: name_and_note (default) matches note lines AND each node's title; 'name' reports title rows only -- the '(title match)' header rows, never note lines. The query grammar does not change."},
+                    "descend_policy": {"type": "string", "enum": ["all", "stop_at_child_anchors"], "default": "stop_at_child_anchors", "description": "The Anchor Dock default: stop_at_child_anchors searches each child Dock's own name/note as a signpost but not its descendants; 'all' enters child Docks, global and local alike. Same traversal vocabulary as dock.peek/dock.render/glimpse."},
+                    "include_completed": {"type": "boolean", "default": False, "description": "Completed nodes are hidden by default -- the dock.peek/node.search default; the Dock root itself is exempt and always searched. true searches completed nodes too."},
+                    "target_tab": string_null,
+                },
+                "required": ["dock_handle", "query"],
+                "additionalProperties": False,
+            },
+            returns={"description": (
+                "node.search's compact grep report over the Dock's scope: one 'Matched N lines in "
+                "<uuid> <title>' header per node (a blank line between nodes only), then "
+                "ripgrep-style rows -- right-aligned 1-based note-line number, ' | ', the text. "
+                "With context_lines > 0 hit rows are marked '> ' and context rows carry two "
+                "spaces; overlapping context windows merge and a single '...' row separates "
+                "windows whose line numbers jump; with context_lines 0 every displayed row is a "
+                "hit and rows carry no marker. A node whose TITLE matched with no matching note "
+                "line still appears, as its header row alone marked '(title match)'. Pagination "
+                "footer always reports offset, returned_matches (matched LINES, the paging unit), "
+                "returned_occurrences, has_more and next_offset (null at end); when has_more the "
+                "FIRST line is the all-caps PAGINATION ACTIVE banner, with the Source line "
+                "directly below it -- informational, never an error. Matching lines follow the "
+                "scope walk (document order), then ascending note-line order. The Source line "
+                "names the scope: the Dock's subtree, the child-Dock stop (descend_policy), and "
+                "the completed default. The Dock vocabulary comes from ONE live tab read -- with "
+                "no Workflowy tab connected anchor.search fails loudly, like dock.peek. Pages are "
+                "independent reads of the pinned operation cache, not a frozen multi-call "
+                "snapshot: source changes can shift results. ADVISORY FRAMING: the standard "
+                "boundary finalizer may prepend system-state advisories; these are NOT note lines "
+                "and do not change displayed line numbers."
+            )},
+            examples=(
+                {"call": {"verb": "search", "params": {"dock_handle": "UUID", "query": "architecture"}}},
+                {"call": {"verb": "search", "params": {"dock_handle": "UUID", "query": "^## ", "is_regex": True, "context_lines": 1}}},
+                {"call": {"verb": "search", "params": {"dock_handle": "[ap:K7M2QF]", "query": "deploy", "match_scope": "name"}}},
+                {"call": {"verb": "search", "params": {"dock_handle": "UUID", "query": "deploy", "descend_policy": "all", "max_matches": 200, "offset": 200}}},
+            ),
+            related=("node.search", "anchor.dock.peek", "anchor.dock.render", "slice_group.sift", "lightning_rod.render_search"),
+            handler=_search,
+            param_aliases={"root_handle": "dock_handle"},
+            domain_error_codes=("invalid_parameter_value", "invalid_query"),
         ),
     )
     for spec in specs:
