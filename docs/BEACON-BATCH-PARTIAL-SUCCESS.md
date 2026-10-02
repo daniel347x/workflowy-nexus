@@ -60,6 +60,31 @@ governance/coherence checks. Acquisition, release, cancellation, and cleanup
 code are unchanged. This remains an in-request disk batch, not a new detached
 job; it performs no Workflowy mutation, cache patch, or automatic map refresh.
 
+## The atomic opt-in ([ap:LPC157] residue)
+
+`atomic: true` (batch-level, `beacon.tags.ensure` and `beacon.tags.remove`;
+default `false`) restores the old strict all-or-nothing gate for callers who
+want it: when ANY item fails preflight (unresolved/ambiguous symbol, returned
+planner rejection, disk-target collision), every other row becomes
+`not_run_due_to_batch_preflight_failure` with zero writes and no lease. The
+veto runs after Phase C and before lease acquisition; the failing item keeps
+its error row. A mid-batch commit failure is still reported per item — each
+write is individually CAS-atomic, and no batch rollback exists. The default
+(false) keeps the per-item partial-success behavior this document describes.
+
+## The one-line summary ([ap:LPC157] residue)
+
+The batch result carries a top-level `summary_line` (surfaced as
+`detail.summary_line` on the public acknowledgement), for example:
+`5 committed · 0 noop · 1 failed (sym: beacon_identity_conflict — <reason>)`.
+With exactly one failed item the parenthesized detail names its symbol,
+`error_kind`, and a bounded reason; with several it lists the distinct
+failure kinds. `detail.summary` keeps the counts.
+
+`beacon_identity_conflict` errors name their deterministic remedy: run ONE
+`beacon.map.refresh` (F12+1) over the containing file to resync the disk
+anchors and the map, then retry the item.
+
 ## Reading the existing result
 
 The public acknowledgement keeps the full ledger under `detail`:
@@ -72,6 +97,7 @@ The public acknowledgement keeps the full ledger under `detail`:
   with `changed=false` and no writes.
 - `detail.summary` reports committed/noop/preflight-failure/commit-failure
   counts; `detail.results` has one ordered row per normalized operation.
+- `detail.summary_line` condenses the ledger into one actable line.
 - `detail.files_changed` lists only committed files, deduplicated.
 
 Inspect the ledger rather than interpreting `success=false` as zero writes.
@@ -89,7 +115,10 @@ Behavior changes are confined to item-failure gating in
 instead of re-refusing it). The client preflight method's reduction of a plan
 to its outcome dict is unchanged except that a noop outcome now also carries
 the plan's `comment_outcome`/`comment_warning` (the kept-conflict warning
-must reach the batch row). Registry text advertises the new policy. No other
+must reach the batch row). The [ap:LPC157] residue adds the `atomic` opt-in
+(normalizer → orchestrator veto before lease acquisition), the top-level
+`summary_line`, and the `beacon_identity_conflict` remedy sentence in
+`_compute_beacon_write_plan`. Registry text advertises the new policy. No other
 batch operation adopts it implicitly:
 `tag.batch`, merge/purge, node edits, F12 pipelines, and governance retain their
 own contracts.

@@ -743,8 +743,12 @@ def _compute_beacon_write_plan(
                 )
 
     if identity_conflict is not None:
+        # [ap:LPC157] residue: the error names its deterministic remedy.
         return _fail(
-            f"beacon_identity_conflict: {identity_conflict}",
+            f"beacon_identity_conflict: {identity_conflict}. Remedy: run ONE "
+            "beacon.map.refresh (F12+1) over the containing file to resync "
+            "the disk anchors and the map, then retry this item; do NOT "
+            "guess a different symbol form.",
             "beacon_identity_conflict",
             cached_name=cached_name,
             file_node_id=file_node_id,

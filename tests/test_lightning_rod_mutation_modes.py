@@ -34,7 +34,8 @@ _ALIAS = "44444444-4444-4444-4444-444444444444"
 
 
 def _spec_for(
-    mode, *, operations=None, symbols=None, tags=None, comment=None, roots=None, favor="uuid"
+    mode, *, operations=None, symbols=None, tags=None, comment=None, roots=None, favor="uuid",
+    atomic=False
 ):
     spec, err = LightningRodMutationSpec.normalize_from_tool_args(
         mode=mode,
@@ -42,6 +43,7 @@ def _spec_for(
         tags=tags,
         operations=operations,
         comment=comment,
+        atomic=atomic,
         root_uuids=(roots if roots is not None else [_ROOT]),
         root_uuid=None,
         favor=favor,
@@ -421,7 +423,24 @@ def test_mutation_spec_to_dict_is_json_serializable():
     assert blob["root_handles"] == [_ROOT]
     assert blob["operations"][0]["tags"] == ["a", "b"]
     assert blob["operations"][0]["comment"] == {"mode": "fill_if_empty", "value": "c"}
+    assert blob["atomic"] is False  # [ap:LPC157]: the default is per-item
     json.dumps(blob)  # must not raise
+
+
+def test_mutation_normalization_atomic_opt_in():
+    # [ap:LPC157] residue: batch-level all-or-nothing opt-in, both verbs.
+    for mode in ("ensure_beacons", "remove_beacon_tags"):
+        spec = _spec_for(mode, symbols=["foo"], tags=["t"], atomic=True)
+        assert spec.atomic is True
+        assert _spec_for(mode, symbols=["foo"], tags=["t"]).atomic is False
+        assert _spec_for(mode, symbols=["foo"], tags=["t"], atomic=None).atomic is False
+    spec, err = LightningRodMutationSpec.normalize_from_tool_args(
+        mode="ensure_beacons",
+        operations=None,
+        symbols=["foo"], tags=["t"], comment=None, atomic="yes",
+        root_uuids=[_ROOT], root_uuid=None, favor="uuid",
+    )
+    assert spec is None and err is not None and "atomic must be a boolean" in err
 
 
 # ---------------------------------------------------------------------------
@@ -995,6 +1014,57 @@ def test_partial_batch_50_items_one_bad_49_updates(tmp_path, monkeypatch):
     assert leases.releases == [None]
     beacons = nmc.parse_python_beacon_blocks(path.read_text(encoding="utf-8").splitlines())
     assert len(beacons) == 49
+    assert all("new" in beacon["slice_labels"].split(",") for beacon in beacons)
+
+
+def test_summary_line_names_the_single_failure(tmp_path, monkeypatch):
+    # [ap:LPC157] residue: one actable line without re-reading the ledger --
+    # exactly the to-do's shape: 'N committed · M noop · K failed (sym: kind — reason)'.
+    path = tmp_path / "m.py"
+    client, _ = _partial_batch_fixture(path, monkeypatch)
+    res = _run(client, _spec_for("ensure_beacons", symbols=["foo", "ghost"], tags=["new"]))
+    line = res["summary_line"]
+    assert line.startswith("1 committed · 0 noop · 1 failed (ghost: no_beacon_anchor_for_node — ")
+    assert line.endswith(")")
+
+
+def test_atomic_opt_in_refuses_everything_when_any_item_fails(tmp_path, monkeypatch):
+    # [ap:LPC157] residue: atomic=true restores the strict all-or-nothing
+    # gate -- one bad item leaves every other row not_run with zero writes,
+    # no lease, and no plan/commit call at all.
+    path = tmp_path / "m.py"
+    client, identities = _partial_batch_fixture(path, monkeypatch)
+    before = path.read_bytes()
+    leases = _observe_batch_lease_boundary(monkeypatch)
+    res = _run(client, _spec_for(
+        "ensure_beacons", symbols=["foo", "ghost", "bar"], tags=["new"], atomic=True,
+    ))
+    assert res["success"] is False and res["partial_success"] is False
+    assert [row["status"] for row in res["results"]] == [
+        "not_run_due_to_batch_preflight_failure", "error", "not_run_due_to_batch_preflight_failure",
+    ]
+    # The failing item keeps its own error row; the veto is named at the top.
+    assert res["results"][1]["error_kind"] == "no_beacon_anchor_for_node"
+    assert "atomic=true" in res["error"]
+    assert client.plan_calls == client.commit_calls == []
+    assert leases.acquisitions == leases.releases == []  # veto precedes the lease
+    assert res["files_changed"] == []
+    assert path.read_bytes() == before
+    assert res["summary_line"].startswith("0 committed · 0 noop · 3 failed")
+
+
+def test_atomic_true_with_no_failures_commits_normally(tmp_path, monkeypatch):
+    # atomic=true changes nothing on an all-pass batch.
+    path = tmp_path / "m.py"
+    client, identities = _partial_batch_fixture(path, monkeypatch, names=("foo", "bar"))
+    leases = _observe_batch_lease_boundary(monkeypatch)
+    res = _run(client, _spec_for("ensure_beacons", symbols=["foo", "bar"], tags=["new"], atomic=True))
+    assert res["success"] is True and res["partial_success"] is False
+    assert [row["status"] for row in res["results"]] == ["committed", "committed"]
+    assert res["summary_line"] == "2 committed · 0 noop · 0 failed"
+    assert len(leases.acquisitions) == 1 and leases.releases == [None]
+    assert client.commit_calls == [identities["foo"], identities["bar"]]
+    beacons = nmc.parse_python_beacon_blocks(path.read_text(encoding="utf-8").splitlines())
     assert all("new" in beacon["slice_labels"].split(",") for beacon in beacons)
 
 

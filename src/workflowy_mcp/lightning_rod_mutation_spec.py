@@ -106,6 +106,11 @@ class LightningRodMutationSpec:
     root_handles: tuple
     favor: Literal["uuid", "symbol"]
     operations: tuple
+    # [ap:LPC157] residue: the all-or-nothing opt-in. False (the default)
+    # keeps per-item partial success; True restores the strict preflight
+    # veto -- any item failure leaves every other row not_run with zero
+    # writes and no lease. Interpreted by the batch orchestrator only.
+    atomic: bool = False
 
     @classmethod
     def normalize_from_tool_args(
@@ -117,6 +122,7 @@ class LightningRodMutationSpec:
         operations: Any,
         comment: Any,
         comment_mode: Any = None,
+        atomic: Any = False,
         root_uuids: Any,
         root_uuid: Any,
         favor: Any,
@@ -139,6 +145,12 @@ class LightningRodMutationSpec:
             comment. Accepted top-level (shorthand) or per-operation
             (granular); never with remove mode; an explicit comment_mode
             without a comment is a loud error; per-operation wins.
+          * atomic ([ap:LPC157] residue): batch-level all-or-nothing opt-in.
+            Default False (per-item partial success). True restores the
+            strict preflight veto at the orchestrator: any item failure
+            leaves every other row not_run with zero writes and no lease.
+            A boolean; None/absent is False; anything else is a loud
+            normalization error.
 
         Returns ``(spec, None)`` on success, ``(None, error)`` on any
         rejection -- errors are returned as strings, never raised, so the
@@ -152,6 +164,10 @@ class LightningRodMutationSpec:
             _favor = str(favor or "uuid").strip().lower()
             if _favor not in ("uuid", "symbol"):
                 return None, f"Unknown favor {favor!r}; use 'uuid' or 'symbol'."
+
+            _atomic = False if atomic is None else atomic
+            if not isinstance(_atomic, bool):
+                return None, f"atomic must be a boolean, got {atomic!r}."
 
             def _coerce_roots(value: Any) -> list[str]:
                 if value is None:
@@ -289,6 +305,7 @@ class LightningRodMutationSpec:
                     root_handles=root_handles,
                     favor=_favor,  # type: ignore[arg-type]
                     operations=tuple(ops),
+                    atomic=_atomic,
                 ), None
 
             # Shorthand mode.
@@ -324,6 +341,7 @@ class LightningRodMutationSpec:
                 root_handles=root_handles,
                 favor=_favor,  # type: ignore[arg-type]
                 operations=tuple(ops),
+                atomic=_atomic,
             ), None
         except ValueError as e:
             return None, str(e)
@@ -335,6 +353,7 @@ class LightningRodMutationSpec:
             "root_handles": list(self.root_handles),
             "favor": self.favor,
             "operations": [op.to_dict() for op in self.operations],
+            "atomic": self.atomic,
         }
 
 

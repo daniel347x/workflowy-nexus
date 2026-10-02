@@ -17754,7 +17754,7 @@ def _check_disk_target_uniqueness(preflighted: "list[dict[str, Any]]") -> "list[
 #   role=async _lightning_rod_mutate_beacons(*, spec),
 #   slice_labels=nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=Shared Q3 beacon batch orchestrator for ensure/remove. Ordinary per-item resolution and returned preflight failures are ledger rows, not batch vetoes; valid items continue through the existing JIT/CAS writer. Scope/cache/infrastructure failures and duplicate/disk-target collisions still abort. The ONE all-target lease acquisition, ownership, cancellation, and cleanup paths are unchanged; any lease refusal still blocks all eligible writes. Disk-only with complete partial-success ledger. Policy addendum: docs/BEACON-BATCH-PARTIAL-SUCCESS.md. NON-BLOCKING (NBBW): Phase B resolution runs in a worker thread (private loop, cache-only) and the client preflight/plan/commit bodies run in worker threads -- the commit thread is never abandoned on cancellation, so the lease release in finally still follows the last disk write. GLOBAL SUPPRESSION: symbol resolution honours #wfy-suppress via _beacon_symbol_suppress_tags (fail-loud read); a suppressed-only item is an item-local all_suppressed row, never written. COMMENT CONFLICTS (2R4E1P): a fill-mode conflict is KEPT, never an error -- the labels are still ensured, comment_outcome='kept_existing_conflict' rides every row status (committed/noop alike) with a warning carrying BOTH texts; the batch result gains a top-level warnings list and a summary.comment_conflicts_kept count, which make_mutation_ack lifts to the ack's warnings.,
+#   comment=Shared Q3 beacon batch orchestrator for ensure/remove. Ordinary per-item resolution and returned preflight failures are ledger rows, not batch vetoes; valid items continue through the existing JIT/CAS writer. Scope/cache/infrastructure failures and duplicate/disk-target collisions still abort. The ONE all-target lease acquisition, ownership, cancellation, and cleanup paths are unchanged; any lease refusal still blocks all eligible writes. Disk-only with complete partial-success ledger. Policy addendum: docs/BEACON-BATCH-PARTIAL-SUCCESS.md. NON-BLOCKING (NBBW): Phase B resolution runs in a worker thread (private loop, cache-only) and the client preflight/plan/commit bodies run in worker threads -- the commit thread is never abandoned on cancellation, so the lease release in finally still follows the last disk write. GLOBAL SUPPRESSION: symbol resolution honours #wfy-suppress via _beacon_symbol_suppress_tags (fail-loud read); a suppressed-only item is an item-local all_suppressed row, never written. COMMENT CONFLICTS (2R4E1P): a fill-mode conflict is KEPT, never an error -- the labels are still ensured, comment_outcome='kept_existing_conflict' rides every row status (committed/noop alike) with a warning carrying BOTH texts; the batch result gains a top-level warnings list and a summary.comment_conflicts_kept count, which make_mutation_ack lifts to the ack's warnings. ATOMIC OPT-IN ([ap:LPC157] residue): spec.atomic=true (default false) restores the strict preflight veto AFTER Phase C and BEFORE lease acquisition -- any item failure leaves every other row not_run with zero writes and no lease (the failing item keeps its error row); a mid-batch commit failure is still per item (writes are individually CAS-atomic, no rollback exists). ONE-LINE SUMMARY: the result carries a top-level summary_line ('N committed · M noop · K failed (...)' -- the single failure's symbol/kind/reason, else the distinct failure kinds) so an agent can act without reading the ledger.,
 # ]
 async def _lightning_rod_mutate_beacons(*, spec) -> dict:
     """Preflight-all-then-JIT-commit, with item-local domain failures.
@@ -17840,6 +17840,34 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
             for r in rows
             if r.get("warning")
         ]
+
+        def _summary_line() -> str:
+            """[ap:LPC157] residue: ONE line an agent can act on without
+            re-reading the ledger. 'N committed · M noop · K failed', with
+            the first failure's symbol/kind/reason when exactly one item
+            failed, else the distinct failure kinds (bounded)."""
+            committed_n = sum(1 for r in rows if r["status"] == "committed")
+            noop_n = sum(1 for r in rows if r["status"] == "noop")
+            failed_rows = [r for r in rows if r["status"] not in ("committed", "noop")]
+            line = f"{committed_n} committed · {noop_n} noop · {len(failed_rows)} failed"
+            if not failed_rows:
+                return line
+            if len(failed_rows) == 1:
+                r0 = failed_rows[0]
+                kind = r0.get("error_kind") or r0["status"]
+                reason = str(r0.get("error") or "").strip()
+                if len(reason) > 110:
+                    reason = reason[:107] + "..."
+                head = f"{r0.get('symbol') or '?'}: {kind}"
+                return f"{line} ({head} — {reason})" if reason else f"{line} ({head})"
+            kinds: list[str] = []
+            for r in failed_rows:
+                k = str(r.get("error_kind") or r["status"])
+                if k not in kinds:
+                    kinds.append(k)
+            shown = ", ".join(kinds[:4]) + (", ..." if len(kinds) > 4 else "")
+            return f"{line} ({shown})"
+
         out = {
             # success = True IFF every row is committed or noop (§8).
             "success": bool(rows) and all(r["status"] in ("committed", "noop") for r in rows),
@@ -17862,6 +17890,9 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
             },
             "resolution_report": resolution_report,
         }
+        # [ap:LPC157] residue: the one-line ledger summary (top level, so it
+        # is detail.summary_line on the public mutation ack).
+        out["summary_line"] = _summary_line()
         if top_error:
             out["error"] = top_error
         return out
@@ -18074,6 +18105,32 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
                 status="error",
                 error="disk_target_collision: multiple rows claim the same disk target",
                 error_kind="disk_target_collision",
+            )
+
+    # ATOMIC OPT-IN ([ap:LPC157] residue): atomic=true restores the strict
+    # all-or-nothing gate over the per-item outcomes -- any preflight item
+    # failure (unresolved/ambiguous symbol, returned planner rejection,
+    # disk-target collision) leaves every other row not_run with zero writes
+    # and NO lease. The default (false) keeps per-item partial success. This
+    # runs after Phase C and BEFORE lease acquisition, so an atomic veto
+    # never even applies for a lease. A mid-batch commit failure is still
+    # reported per item (each write is individually CAS-atomic; there is no
+    # batch rollback to restore).
+    if spec.atomic and not batch_aborted and preflight_failures:
+        batch_aborted = True
+        top_error = (
+            "atomic=true: item preflight failures present, so nothing was "
+            "written (all-or-nothing opt-in); fix or drop the failing items "
+            "and re-run, or omit atomic."
+        )
+        for h in ordered_handles:
+            existing = row_by_handle.get(h)
+            if existing is not None and existing.get("status") == "error":
+                continue  # the failing item keeps its error row
+            row_by_handle[h] = _row(
+                ops_by_handle.get(h),
+                uuid=(existing or {}).get("uuid"),
+                status="not_run_due_to_batch_preflight_failure",
             )
 
     # Q1 symmetric ownership: acquire every actionable file lease atomically
@@ -37267,10 +37324,10 @@ async def _beacon_resolve_impl(
 
 # @beacon[
 #   id=mcp-api@beacon-tags-mutate-impl,
-#   role=async _beacon_tags_mutate_impl(mode, operations, symbols, tags, comment, comment_mode, root_handles, favor),
+#   role=async _beacon_tags_mutate_impl(mode, operations, symbols, tags, comment, comment_mode, atomic, root_handles, favor),
 #   slice_labels=nexus--mcp-api,nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=Shared S08 Q3 re-front for beacon.tags.ensure/remove. Every request flows through LightningRodMutationSpec.normalize_from_tool_args and the unchanged disk-only preflight/JIT/CAS orchestrator. 2R4E1P: carries comment_mode (fill | replace | append) beside comment -- fill keeps a conflicting existing comment as a row warning (labels still ensured), replace/append apply the requested text explicitly.,
+#   comment=Shared S08 Q3 re-front for beacon.tags.ensure/remove. Every request flows through LightningRodMutationSpec.normalize_from_tool_args and the unchanged disk-only preflight/JIT/CAS orchestrator. 2R4E1P: carries comment_mode (fill | replace | append) beside comment -- fill keeps a conflicting existing comment as a row warning (labels still ensured), replace/append apply the requested text explicitly. [ap:LPC157] residue: carries atomic (batch-level all-or-nothing opt-in, default false) through to the orchestrator's post-preflight veto.,
 # ]
 async def _beacon_tags_mutate_impl(
     mode: str,
@@ -37280,6 +37337,7 @@ async def _beacon_tags_mutate_impl(
     tags: Any = None,
     comment: Any = None,
     comment_mode: Any = None,
+    atomic: Any = False,
     root_handles: Any = None,
     favor: Any = "uuid",
 ) -> dict[str, Any]:
@@ -37292,6 +37350,7 @@ async def _beacon_tags_mutate_impl(
         operations=operations,
         comment=comment,
         comment_mode=comment_mode,
+        atomic=atomic,
         root_uuids=root_handles,
         root_uuid=None,
         favor=favor,
@@ -37707,6 +37766,7 @@ def build_beacon_registry() -> OperationRegistry:
                 tags=params.get("tags"),
                 comment=params.get("comment"),
                 comment_mode=params.get("comment_mode"),
+                atomic=params.get("atomic", False),
                 root_handles=params.get("root_handles"),
                 favor=params.get("favor", "uuid"),
             )
@@ -37770,6 +37830,19 @@ def build_beacon_registry() -> OperationRegistry:
         },
         "root_handles": root_handles,
         "favor": {"type": "string", "enum": ["uuid", "symbol"]},
+        "atomic": {
+            "type": "boolean",
+            "description": (
+                "All-or-nothing opt-in ([ap:LPC157]): with true, ANY item "
+                "preflight failure (unresolved/ambiguous symbol, returned "
+                "preflight rejection, disk-target collision) refuses the "
+                "whole batch -- every other row is not_run with zero writes "
+                "and no lease. Default false: per-item outcomes (partial "
+                "success). A mid-batch commit failure is still reported per "
+                "item: each write is individually CAS-atomic and no rollback "
+                "exists."
+            ),
+        },
     }
     mutation_aliases = {
         "root_uuids": "root_handles",
@@ -37917,7 +37990,11 @@ def build_beacon_registry() -> OperationRegistry:
                 "Burn beacon slice labels into source files. Payload: granular "
                 "operations=[{symbol, tags, comment?, comment_mode?}] OR shorthand "
                 "symbols=[...] with tags=[...]; root_handles required. "
-                "Ordinary item failures do not block valid items; batch safety gates remain. "
+                "Labels match EXACTLY, per named symbol: ensuring `mci` never "
+                "satisfies or touches `mci-lease` -- the family match is a "
+                "render-side behaviour only. "
+                "Ordinary item failures do not block valid items; batch safety gates remain; "
+                "atomic=true opts into strict all-or-nothing instead. "
                 "A different existing beacon comment is a WARNING, never an error: the labels are "
                 "still ensured, the existing comment is kept (comment_mode fill, default); "
                 "replace overwrites it, append extends it. "
@@ -37933,6 +38010,9 @@ def build_beacon_registry() -> OperationRegistry:
                     "Invalid request/scope/cache, unexpected preflight exceptions, duplicate targets, and lease admission failures still refuse the batch. "
                     "Lease acquisition remains ONE atomic all-eligible-files call, never per-file best effort. "
                     "Mixed outcomes can return success=false with changed=true and detail.partial_success=true: inspect detail.summary/results and retry failed/not-run items only after addressing their errors. "
+                    "detail.summary_line condenses the ledger into one actable line, e.g. '5 committed · 0 noop · 1 failed (sym: beacon_identity_conflict — <reason>)'. "
+                    "atomic=true ([ap:LPC157] all-or-nothing opt-in; default false) refuses the whole batch -- every other row not_run, zero writes, no lease -- when ANY item fails preflight; a mid-batch commit failure is still reported per item (writes are individually CAS-atomic; no rollback exists). "
+                    "Labels match EXACTLY, per named symbol: ensuring `mci` never satisfies or touches `mci-lease`; the family match (`#mci` rendering every `#mci-*`) is a render-side behaviour only. "
                     "Performs zero Workflowy API mutations and no cache patch. Workflowy/cache visibility requires the orthogonal beacon.map.refresh/F12+1 path over files_changed. "
                     "Workflowy-side tag state is invisible here; run F12+2 first when GUI-side tags must be merged to disk. "
                     "Capability matrix: update/delete supports python, js_ts, markdown, vue-script, sql, shell, and yaml except Vue template/style spans; create supports python, js_ts, markdown, and vue-script only. "
@@ -37964,7 +38044,16 @@ def build_beacon_registry() -> OperationRegistry:
                 "Remove beacon slice labels from source files; removing a "
                 "beacon's final label deletes the empty block. Same payload "
                 "grammar as tags.ensure, including item-local failures and "
-                "batch safety gates. Disk-only; visuals follow the next map.refresh."
+                "batch safety gates; atomic=true opts into strict "
+                "all-or-nothing instead. "
+                "Removal matches each label EXACTLY, per named symbol: "
+                "removing `mci` never touches `mci-lease` or any other "
+                "postfix label -- no prefix or family cascade, and no "
+                "remove-everywhere mode. The family match (`#mci` rendering "
+                "every `#mci-*`) is a render-side behaviour only: build "
+                "removal lists from the exact labels on disk, not from a "
+                "family render. "
+                "Disk-only; visuals follow the next map.refresh."
             ),
             side_effects=("disk_mutation",),
             async_mode="never",
@@ -37976,6 +38065,9 @@ def build_beacon_registry() -> OperationRegistry:
                     "Invalid request/scope/cache, unexpected preflight exceptions, duplicate targets, and lease admission failures still refuse the batch. "
                     "Lease acquisition remains ONE atomic all-eligible-files call, never per-file best effort. "
                     "Mixed outcomes can return success=false with changed=true and detail.partial_success=true: inspect detail.summary/results and retry failed/not-run items only after addressing their errors. "
+                    "detail.summary_line condenses the ledger into one actable line, e.g. '5 committed · 0 noop · 1 failed (sym: beacon_identity_conflict — <reason>)'. "
+                    "atomic=true ([ap:LPC157] all-or-nothing opt-in; default false) refuses the whole batch -- every other row not_run, zero writes, no lease -- when ANY item fails preflight; a mid-batch commit failure is still reported per item (writes are individually CAS-atomic; no rollback exists). "
+                    "REMOVAL IS EXACT, per named symbol ([ap:IUXIJ2]): a label equal to a requested tag is dropped from that one symbol's beacon block; removing `mci` never touches `mci-lease` or `mci-lease-seams` -- no prefix or family cascade, and no remove-everywhere mode. The family match (`#mci` rendering every `#mci-*`) is a render-side behaviour only: build removal lists from the exact labels on disk (beacon.snippet's slice_labels), not from a family render. "
                     "Performs zero Workflowy API mutations and no cache patch. Workflowy/cache visibility requires the orthogonal beacon.map.refresh/F12+1 path over files_changed. "
                     "Workflowy-side tag state is invisible here; run F12+2 first when GUI-side tags must be merged to disk. "
                     "Capability matrix: update/delete supports python, js_ts, markdown, vue-script, sql, shell, and yaml except Vue template/style spans; create supports python, js_ts, markdown, and vue-script only; removing the final label deletes the empty beacon. "
