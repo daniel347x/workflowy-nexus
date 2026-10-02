@@ -36638,7 +36638,7 @@ def _grep_node_controls(
 #   role=⚡ _project_render_lens_from_cache(selection, snapshot),
 #   slice_labels=nexus--mcp-api,nexus--md-preview,slices,glimpse-render,
 #   kind=ast,
-#   comment=Transport-free shared LensSpec projection core. Both the MCP family path and the docked-modal handler inject one already-read Lens Stage-0 snapshot, then reuse this single normalize/evaluate/materialize/sift implementation so canonical adoption, leaf algebra, and cache identity cannot drift. Threads the surface match_scope as the default for lens atoms that omit their own (recipe render = the surface value, default name-only; sift = 'name' for tag atoms while the query keeps its own name_and_note scope). A sift query returns sift_predicate -- the ONE build_search_predicate instance that decided the sifted tree -- so the MCP grep tier (tier 'context') classifies its documents with the SAME predicate instead of a second matcher; connective ancestors are the tree nodes it rejects. The result ALWAYS carries lens_scaffold_ids ([ap:I506WY], unit 5g): the connective scaffolding ABOVE the input roots (lens_engine.lens_scaffold_ancestor_ids over the final tree + the per-atom resolved roots), which every lens render tail forwards to the materializer's lens-scaffold body-suppression cause so the ancestor path renders headings-only even in document order; the ancestor_notes opt-out is folded by each producer (a lens render whose caller passed ancestor_notes=true forwards nothing and stays byte-identical).,
+#   comment=Transport-free shared LensSpec projection core. Both the MCP family path and the docked-modal handler inject one already-read Lens Stage-0 snapshot, then reuse this single normalize/evaluate/materialize/sift implementation so canonical adoption, leaf algebra, and cache identity cannot drift. Threads the surface match_scope as the default for lens atoms that omit their own (recipe render = the surface value, default name-only; sift = 'name' for tag atoms while the query keeps its own name_and_note scope). A sift query returns sift_predicate -- the ONE build_search_predicate instance that decided the sifted tree -- so the MCP grep tier classifies its documents with the SAME predicate. The result ALWAYS carries lens_scaffold_ids ([ap:I506WY]): lens_engine.lens_scaffold_ancestor_ids receives the final tree, per-atom resolved roots AND the SAME pinned cache, so only strict input-root ancestors outside every member region become scaffold even when an input root is absent from the final tree. Every lens tail forwards this set to the existing materializer cause; ancestor_notes is folded producer-side. No second suppression path.,
 # ]
 async def _project_render_lens_from_cache(
     selection: Mapping[str, Any] | None,
@@ -36657,7 +36657,9 @@ async def _project_render_lens_from_cache(
     the FINAL tree's connective scaffolding ABOVE the lens's input roots (the
     LCA down to each input root, computed once by
     ``lens_engine.lens_scaffold_ancestor_ids`` over the per-atom resolved
-    roots), for the materializer's lens-scaffold body-suppression cause.
+    roots AND the pinned parent graph), for the materializer's existing
+    lens-scaffold body-suppression cause. Absent input roots still protect
+    their member region; the final tree alone cannot establish ancestry.
     """
 
     lens, query, query_mode, match_scope = _normalize_render_lens_selection(
@@ -36728,14 +36730,14 @@ async def _project_render_lens_from_cache(
         "sift_query": query,
     }
     # [ap:I506WY] (unit 5g): the scaffold ABOVE the input roots, over the SAME
-    # final tree that renders (post-sift, so an absent root is simply absent).
-    # The per-atom resolved roots are the input roots; everything in the tree
-    # outside their subtrees is pure connective scaffolding.
+    # final tree that renders (post-sift), classified against the pinned parent
+    # graph so an input root absent from this tree still protects its subtree.
     lens_scaffold: frozenset[str] = frozenset()
     if final_tree is not None:
         lens_scaffold = lens_scaffold_ancestor_ids(
             final_tree,
             (report.resolved_root_uuid for report in evaluation.per_atom_reports),
+            cache_by_id=snapshot.cache_by_id,
         )
     return {
         "adopted_selection": adopted_selection,
@@ -37041,18 +37043,6 @@ def build_slice_group_registry() -> OperationRegistry:
                             "tier='context' returns a line report and cannot "
                             "push_to_modal; use tier='headings' or drop "
                             "push_to_modal."
-                        ),
-                        operation_spec=operation_spec,
-                    )
-                if params.get("max_nodes") is not None:
-                    return make_error(
-                        family="slice_group",
-                        operation=operation_spec.canonical_name,
-                        code="invalid_parameter_combination",
-                        message=(
-                            "max_nodes is a display cap and cannot push_to_modal "
-                            "(the push renders the full selection); drop "
-                            "max_nodes or push_to_modal."
                         ),
                         operation_spec=operation_spec,
                     )
@@ -39630,20 +39620,6 @@ def build_lightning_rod_registry() -> OperationRegistry:
                                 "tier='context' returns a line report and cannot "
                                 "push_to_modal; use tier='headings' or drop "
                                 "push_to_modal."
-                            ),
-                        },
-                    )
-                if params.get("max_nodes") is not None:
-                    return _render_family_result_or_error(
-                        registry,
-                        mode,
-                        {
-                            "success": False,
-                            "code": "invalid_parameter_combination",
-                            "error": (
-                                "max_nodes is a display cap and cannot push_to_modal "
-                                "(the push renders the full selection); drop "
-                                "max_nodes or push_to_modal."
                             ),
                         },
                     )
