@@ -809,7 +809,10 @@ def test_registry_describe_examples_and_top_level_description():
     }
     index = "\n".join(registry.index_lines())
     assert "point.promote — Batch move-with-provenance" in index
-    assert [s.verb for s in registry.operations()][-2:] == ["point.touch", "point.promote"]
+    # G8-5d ([ap:O3MDOY] h1) appends anchor.search at the END of the specs
+    # tuple (the sequencing rule: never beside dock.peek/dock.render), so
+    # promote is no longer the tuple's last verb.
+    assert [s.verb for s in registry.operations()][-3:] == ["point.touch", "point.promote", "search"]
     desc = server._ANCHOR_TOOL_DESCRIPTION
     for token in ("anchor.point.promote", "↩ moved from", "derivative", "sealed", "Bad items are skipped"):
         assert token in desc, token
