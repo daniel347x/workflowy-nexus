@@ -1446,11 +1446,41 @@ _SYMBOL_INDEX_SLOT: "list[_SymbolResolutionIndex]" = []
 
 
 # @beacon[
+#   id=handle-resolution@_live_nodes_for_symbol_legs,
+#   role=_live_nodes_for_symbol_legs(client),
+#   slice_labels=handle-resolution,ra-read-text-snippet,ra-workflowy-cache,
+#   kind=ast,
+#   comment=THE ONE node list the symbol legs read (Archive Reads U1, §4.8): when the current snapshot's archive context carries an overlay, the LIVE view's nodes list -- the symbol legs never see an overlay record and the per-generation symbol index stays keyed on the live list (same identity as a non-augmented operation's, so no index thrash); otherwise today's export_nodes_impl list, byte-identically. read_text_snippet_by_symbol and beacon_get_code_snippet obtain all_nodes ONLY through it. A UUID or AP item of render_symbols/render_nodes that resolves to an archive record renders from the record and is never passed to a disk or snippet tier.,
+# ]
+async def _live_nodes_for_symbol_legs(client: Any) -> list:
+    """The node list for every symbol leg — always the LIVE list (Axiom 12).
+
+    Inside an archive-augmented operation the pinned map carries overlay
+    records; feeding them to the symbol legs would index archived mapped
+    nodes AND evict the live per-generation symbol index.  This ONE
+    accessor hands back the live view's own nodes list in that case, and
+    today's ``export_nodes_impl`` list otherwise (byte-identical; the same
+    loud CacheViewError outside a boundary).
+    """
+    from ..coherence.operation_cache import current_operation_cache
+
+    snapshot = current_operation_cache(required=False)
+    context = getattr(snapshot, "archive", None) if snapshot is not None else None
+    overlay = getattr(context, "overlay", None) if context is not None else None
+    if overlay is not None:
+        return overlay.live_view.nodes_export["nodes"]
+    raw = await export_nodes_impl(
+        client, node_id=None, use_cache=True, force_refresh=False
+    )
+    return raw.get("nodes") or []
+
+
+# @beacon[
 #   id=handle-resolution@_symbol_resolution_index_for,
 #   role=_symbol_resolution_index_for(all_nodes),
 #   slice_labels=handle-resolution,ra-read-text-snippet,ra-workflowy-cache,
 #   kind=ast,
-#   comment=The ONE accessor for the per-generation symbol index: a single slot keyed on the identity of the pinned CacheView's immutable nodes list (strong reference held, so identity is sound); a new generation rebuilds and replaces it under one lock. Called from worker threads only (the build walks the whole cache). No TTL, no knob.,
+#   comment=The ONE accessor for the per-generation symbol index: a single slot keyed on the identity of the pinned CacheView's immutable nodes list (strong reference held, so identity is sound); a new generation rebuilds and replaces it under one lock. Called from worker threads only (the build walks the whole cache). No TTL, no knob. Always the live list (archives never reach it) -- every symbol leg obtains all_nodes through _live_nodes_for_symbol_legs, so the slot never holds an augmented list.,
 # ]
 def _symbol_resolution_index_for(all_nodes: list) -> _SymbolResolutionIndex:
     with _SYMBOL_INDEX_LOCK:
@@ -2704,6 +2734,7 @@ def _resolve_uuid_with_prefix_fallback(
     max_candidates: int = 25,
     min_prefix_len: int = 8,
     key_prefix: str = "",
+    key_filter: "Callable[[str], bool] | None" = None,
 ) -> dict[str, Any]:
     """Progressive UUID-prefix fallback for a /nodes-export cache miss.
 
@@ -2715,6 +2746,12 @@ def _resolve_uuid_with_prefix_fallback(
     cache for nodes whose (hyphen-normalized) UUID starts with that prefix.
     We stop at the FIRST prefix length that yields one or more matches
     (longest prefix -> closest candidates).
+
+    ``key_filter`` (Archive Reads, §4.4.2): an optional predicate over map
+    keys; when given, ONLY keys for which it returns True are candidates.
+    The two-phase partition passes the live partition (overlay records
+    excluded) or the archive partition (only overlay records) — the ONE
+    kernel serves both phases; nothing here knows about archives.
 
     Returns one of:
       * ``{"resolved_uuid": <real uuid>, "matched_prefix_len": int}`` -- exactly
@@ -2761,7 +2798,8 @@ def _resolve_uuid_with_prefix_fallback(
         matches = [
             nid
             for nid in nodes_by_id.keys()
-            if _norm(nid).startswith(prefix)
+            if (key_filter is None or key_filter(nid))
+            and _norm(nid).startswith(prefix)
         ]
         if len(matches) == 1:
             return {"resolved_uuid": matches[0], "matched_prefix_len": prefix_len}
@@ -2893,6 +2931,75 @@ def unwrap_bracketed_uuid_handle(candidate: Any) -> Any:
 #   kind=ast,
 #   comment=LAYER-1 UUID PRIMITIVE -- the single confluence point for ALL UUID-like node-handle resolution. Folds the EXACT-hit check and the shared prefix kernel (_resolve_uuid_with_prefix_fallback) into ONE pure function used by beacon_get_code_snippet / workflowy_scry / add_to_anchor / update_note_session / root_uuid GLIMPSE / the tag path. HYBRID CACHE LOAD (Commit 1.5, per Opus+GPT-5.5+Dan): nodes_by_id is OPTIONAL. If a caller already holds the cache map (because it needs it AFTER resolution -- ancestor walk, node classification, subtree projection), it PASSES the map and there is NO double read. If a caller only needs resolution (the tag path), it passes client= and nodes_by_id=None, and the primitive self-loads via the shared load_nodes_by_id_from_cache helper. EITHER WAY the primitive RETURNS the nodes_by_id it used, so a self-loading caller can reuse the exact same map downstream. Exactly one of {nodes_by_id, client} must be provided. Still does NOT render error strings (callers keep their own miss-policy: beacon SURFACES ambiguity as a loud did-you-mean carrying the candidates [ap:G5C9BX]; anchors SURFACE _anchor_uuid_cache_miss_error; scry SURFACES on ambiguous, FALLS THROUGH on no-match). Tri-state return + nodes_by_id: {success:True, resolved_uuid, input_kind:'exact_uuid'|'uuid_prefix', nodes_by_id} on hit; {success:False, candidates, matched_prefix_len, truncated, input_kind:None, nodes_by_id} on ambiguous; {success:False, input_kind:None, nodes_by_id} on unresolved. key_prefix passes to the kernel (slice-group 'grp-' parity); the slice-group resolver stays OUT of this wrapper by design (matches the config map, not the nodes cache). BRACKETED-UUID LENIENCY (Dan, 2026): the candidate passes through unwrap_bracketed_uuid_handle FIRST -- an AP-ID-style bracket wrapper around a pure-hex >=8-char body ('[a2e552e3]' / '[full-uuid]') is stripped ONCE here so EVERY funnel surface inherits the leniency with no per-site branching; '[ap:CORE]' and bracketed non-hex cores are never unwrapped and stay AP-leg territory. HANDLE-CORRECTION ECHO (23db916f): on a kernel UNIQUE hit the wrapper compares the kernel's matched_prefix_len against the normalized (key-prefix-stripped, hyphen-stripped, bracket-unwrapped) supplied length and records ONE correction via handle_corrections.record_handle_correction IFF the handle was SHAVED (matched_prefix_len < supplied length) -- an exact hit, an AP-ID and a clean prefix that matched at its own full length stay silent; _mcp_operation_result_finalizer drains the record into the one 'resolved: <short> <name> (corrected from <supplied>)' echo line / resolved_corrections key. The return SHAPE is unchanged (still pure tri-state + nodes_by_id); the echo state is side-band.,
 # ]
+def _archive_keys_of(nodes_by_id: Any) -> "frozenset[str]":
+    """The archive partition of a cache map, computed ONCE per call (E39).
+
+    Archive Reads (§4.4.1): membership is read off the record MARKER (the
+    ``_nexus_archive`` key), never the operation context, so the partition
+    is correct in any thread and everywhere the map travels.
+    """
+    if not nodes_by_id:
+        return frozenset()
+    from ..archive_context import is_archive_record
+
+    return frozenset(
+        nid for nid, node in nodes_by_id.items() if is_archive_record(node)
+    )
+
+
+def _maybe_record_archive_served(map_key: str, node: Any) -> None:
+    """Record an archive-answered resolution, side-band (§4.4.4).
+
+    No-op unless the node is an overlay record carrying its provenance;
+    ``record_archive_served`` itself no-ops without a context.
+    """
+    if not isinstance(node, dict):
+        return
+    from ..archive_context import ARCHIVE_RECORD_KEY, record_archive_served
+
+    provenance = node.get(ARCHIVE_RECORD_KEY)
+    if isinstance(provenance, dict):
+        record_archive_served(str(map_key), str(map_key), provenance)
+
+
+def _record_shave_correction_if_shaved(
+    supplied_uuid: str,
+    resolved: str,
+    matched_prefix_len: Any,
+    key_prefix: str,
+    nodes_by_id: Any,
+) -> None:
+    """The ONE handle-correction echo for a SHAVED kernel hit (23db916f).
+
+    Shared by the live and the archive phase of the Layer-1 primitive so
+    the two can never drift; an exact hit and a clean prefix stay silent.
+    """
+    normalized_supplied = supplied_uuid
+    if key_prefix and normalized_supplied.startswith(key_prefix):
+        normalized_supplied = normalized_supplied[len(key_prefix):]
+    normalized_supplied = normalized_supplied.replace("-", "")
+    if (
+        isinstance(matched_prefix_len, int)
+        and matched_prefix_len < len(normalized_supplied)
+    ):
+        _corrected_node = (nodes_by_id or {}).get(resolved) or {}
+        record_handle_correction(
+            supplied=supplied_uuid,
+            resolved_uuid=resolved,
+            name=str(
+                _corrected_node.get("name") or _corrected_node.get("nm") or ""
+            ).strip(),
+            short=_short_handle_prefix(resolved),
+        )
+
+
+# @beacon[
+#   id=note-sessions@resolve_uuid_like_node_handle,
+#   role=resolve_uuid_like_node_handle(supplied_uuid: str, nodes_by_id),
+#   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,handle-resolution,
+#   kind=ast,
+#   comment=LAYER-1 UUID PRIMITIVE -- the single confluence point for ALL UUID-like node-handle resolution. Folds the EXACT-hit check and the shared prefix kernel (_resolve_uuid_with_prefix_fallback) into ONE pure function used by beacon_get_code_snippet / workflowy_scry / add_to_anchor / update_note_session / root_uuid GLIMPSE / the tag path. HYBRID CACHE LOAD (Commit 1.5, per Opus+GPT-5.5+Dan): nodes_by_id is OPTIONAL. If a caller already holds the cache map (because it needs it AFTER resolution -- ancestor walk, node classification, subtree projection), it PASSES the map and there is NO double read. If a caller only needs resolution (the tag path), it passes client= and nodes_by_id=None, and the primitive self-loads via the shared load_nodes_by_id_from_cache helper. EITHER WAY the primitive RETURNS the nodes_by_id it used, so a self-loading caller can reuse the exact same map downstream. Exactly one of {nodes_by_id, client} must be provided. Still does NOT render error strings (callers keep their own miss-policy: beacon SURFACES ambiguity as a loud did-you-mean carrying the candidates [ap:G5C9BX]; anchors SURFACE _anchor_uuid_cache_miss_error; scry SURFACES on ambiguous, FALLS THROUGH on no-match). Tri-state return + nodes_by_id: {success:True, resolved_uuid, input_kind:'exact_uuid'|'uuid_prefix', nodes_by_id} on hit; {success:False, candidates, matched_prefix_len, truncated, input_kind:None, nodes_by_id} on ambiguous; {success:False, input_kind:None, nodes_by_id} on unresolved. key_prefix passes to the kernel (slice-group 'grp-' parity); the slice-group resolver stays OUT of this wrapper by design (matches the config map, not the nodes cache). BRACKETED-UUID LENIENCY (Dan, 2026): the candidate passes through unwrap_bracketed_uuid_handle FIRST -- an AP-ID-style bracket wrapper around a pure-hex >=8-char body ('[a2e552e3]' / '[full-uuid]') is stripped ONCE here so EVERY funnel surface inherits the leniency with no per-site branching; '[ap:CORE]' and bracketed non-hex cores are never unwrapped and stay AP-leg territory. HANDLE-CORRECTION ECHO (23db916f): on a kernel UNIQUE hit the wrapper compares the kernel's matched_prefix_len against the normalized (key-prefix-stripped, hyphen-stripped, bracket-unwrapped) supplied length and records ONE correction via handle_corrections.record_handle_correction IFF the handle was SHAVED (matched_prefix_len < supplied length) -- an exact hit, an AP-ID and a clean prefix that matched at its own full length stay silent; _mcp_operation_result_finalizer drains the record into the one 'resolved: <short> <name> (corrected from <supplied>)' echo line / resolved_corrections key. The return SHAPE is unchanged (still pure tri-state + nodes_by_id); the echo state is side-band. ARCHIVE READS TWO-PHASE (universe param, U1): live first -- the kernel runs over the LIVE partition only -- and the archive phase (the kernel over the ARCHIVE partition, or the fallback gate when the map carries no partition) runs only after a TOTAL live miss; universe='live'/'archive' restrict to one phase. The EXACT hit over the whole map applies in EVERY universe (Axiom 2) and an exact archived full UUID beats a SHAVED live match (the gate discards the shave, no correction echo); callers tell an archive answer by is_archive_record(nodes_by_id[resolved]) -- the return shape is unchanged.,
+# ]
 def resolve_uuid_like_node_handle(
     supplied_uuid: str,
     nodes_by_id: "dict[str, dict[str, Any]] | None" = None,
@@ -2901,6 +3008,7 @@ def resolve_uuid_like_node_handle(
     max_candidates: int = 25,
     min_prefix_len: int = 8,
     key_prefix: str = "",
+    universe: "str" = "auto",
 ) -> dict[str, Any]:
     """Resolve a UUID-like handle; the Layer-1 resolution confluence point.
 
@@ -2973,7 +3081,12 @@ def resolve_uuid_like_node_handle(
     # falls through). Pure pass-through for every other input shape.
     supplied_uuid = unwrap_bracketed_uuid_handle(supplied_uuid)
 
+    # 2. EXACT hit over the WHOLE map -- position unchanged (before any
+    # prefix work), applying in EVERY universe (Axiom 2): an exact archived
+    # full UUID beats any shaved live match.  An archive record here is an
+    # ARCHIVE ANSWER, recorded side-band; a live exact hit is unchanged.
     if supplied_uuid and nodes_by_id and supplied_uuid in nodes_by_id:
+        _maybe_record_archive_served(supplied_uuid, nodes_by_id.get(supplied_uuid))
         return {
             "success": True,
             "resolved_uuid": supplied_uuid,
@@ -2981,55 +3094,125 @@ def resolve_uuid_like_node_handle(
             "nodes_by_id": nodes_by_id,
         }
 
-    fb = _resolve_uuid_with_prefix_fallback(
-        supplied_uuid,
-        nodes_by_id,
-        max_candidates=max_candidates,
-        min_prefix_len=min_prefix_len,
-        key_prefix=key_prefix,
-    )
-    resolved = fb.get("resolved_uuid")
-    if resolved:
-        # HANDLE-CORRECTION ECHO (23db916f): a UNIQUE kernel hit on a handle
-        # that was SHAVED (the matched prefix is shorter than the normalized
-        # supplied string) is a silent UUID correction. Record it side-band so
-        # the MCP result finalizer surfaces one
-        # 'resolved: <short> <name> (corrected from <supplied>)' line. An
-        # exact hit (handled above) and a clean prefix that matched at its own
-        # full length stay silent; the return shape is unchanged.
-        matched_prefix_len = fb.get("matched_prefix_len")
-        normalized_supplied = supplied_uuid
-        if key_prefix and normalized_supplied.startswith(key_prefix):
-            normalized_supplied = normalized_supplied[len(key_prefix):]
-        normalized_supplied = normalized_supplied.replace("-", "")
-        if (
-            isinstance(matched_prefix_len, int)
-            and matched_prefix_len < len(normalized_supplied)
-        ):
-            _corrected_node = nodes_by_id.get(resolved) or {}
-            record_handle_correction(
-                supplied=supplied_uuid,
-                resolved_uuid=resolved,
-                name=str(
-                    _corrected_node.get("name") or _corrected_node.get("nm") or ""
-                ).strip(),
-                short=_short_handle_prefix(resolved),
+    # The live/archive partition, computed ONCE per call from the record
+    # marker -- never from the operation context (E39).  Empty when the map
+    # is live-only (the common case), which keeps the kernel call
+    # byte-identical to before archives existed.
+    archive_keys = _archive_keys_of(nodes_by_id)
+
+    # 3. The LIVE phase (unless the caller asked for the archive universe):
+    # the ONE kernel over the live partition only.
+    fb: "dict[str, Any] | None" = None
+    if universe != "archive":
+        fb = _resolve_uuid_with_prefix_fallback(
+            supplied_uuid,
+            nodes_by_id,
+            max_candidates=max_candidates,
+            min_prefix_len=min_prefix_len,
+            key_prefix=key_prefix,
+            key_filter=(lambda nid, _a=archive_keys: nid not in _a)
+            if archive_keys
+            else None,
+        )
+        resolved = fb.get("resolved_uuid")
+        if resolved:
+            # HANDLE-CORRECTION ECHO (23db916f): a UNIQUE kernel hit on a
+            # handle that was SHAVED (the matched prefix is shorter than the
+            # normalized supplied string) is a silent UUID correction.
+            matched_prefix_len = fb.get("matched_prefix_len")
+            normalized_supplied = supplied_uuid
+            if key_prefix and normalized_supplied.startswith(key_prefix):
+                normalized_supplied = normalized_supplied[len(key_prefix):]
+            normalized_supplied = normalized_supplied.replace("-", "")
+            shaved = (
+                isinstance(matched_prefix_len, int)
+                and matched_prefix_len < len(normalized_supplied)
             )
-        return {
-            "success": True,
-            "resolved_uuid": resolved,
-            "input_kind": "uuid_prefix",
-            "nodes_by_id": nodes_by_id,
-        }
-    if fb.get("candidates"):
-        return {
-            "success": False,
-            "input_kind": None,
-            "candidates": fb["candidates"],
-            "matched_prefix_len": fb.get("matched_prefix_len"),
-            "truncated": fb.get("truncated", 0),
-            "nodes_by_id": nodes_by_id,
-        }
+            if shaved:
+                # E2 / Axiom 2 (§4.4.3): an exact visible archived full UUID
+                # beats a SHAVED live match -- discard the shaved hit, record
+                # NO correction, and leave the handle unresolved so the
+                # fallback re-run resolves it on the augmented view.
+                from ..archive_context import archive_fallback_gate
+
+                if archive_fallback_gate(supplied_uuid, "uuid", exact_only=True):
+                    return {
+                        "success": False,
+                        "input_kind": None,
+                        "nodes_by_id": nodes_by_id,
+                    }
+            _record_shave_correction_if_shaved(
+                supplied_uuid,
+                resolved,
+                matched_prefix_len,
+                key_prefix,
+                nodes_by_id,
+            )
+            return {
+                "success": True,
+                "resolved_uuid": resolved,
+                "input_kind": "uuid_prefix",
+                "nodes_by_id": nodes_by_id,
+            }
+        if fb.get("candidates"):
+            return {
+                "success": False,
+                "input_kind": None,
+                "candidates": fb["candidates"],
+                "matched_prefix_len": fb.get("matched_prefix_len"),
+                "truncated": fb.get("truncated", 0),
+                "nodes_by_id": nodes_by_id,
+            }
+
+    # 4. A live-restricted resolution that missed is simply unresolved.
+    if universe == "live":
+        return {"success": False, "input_kind": None, "nodes_by_id": nodes_by_id}
+
+    # 5. The ARCHIVE phase (§4.4.2) -- reached on a total live miss (or an
+    # explicit archive universe): the ONE kernel over the archive partition.
+    if archive_keys:
+        fb_archive = _resolve_uuid_with_prefix_fallback(
+            supplied_uuid,
+            nodes_by_id,
+            max_candidates=max_candidates,
+            min_prefix_len=min_prefix_len,
+            key_prefix=key_prefix,
+            key_filter=archive_keys.__contains__,
+        )
+        resolved_archive = fb_archive.get("resolved_uuid")
+        if resolved_archive:
+            _maybe_record_archive_served(
+                resolved_archive, nodes_by_id.get(resolved_archive)
+            )
+            _record_shave_correction_if_shaved(
+                supplied_uuid,
+                resolved_archive,
+                fb_archive.get("matched_prefix_len"),
+                key_prefix,
+                nodes_by_id,
+            )
+            return {
+                "success": True,
+                "resolved_uuid": resolved_archive,
+                "input_kind": "uuid_prefix",
+                "nodes_by_id": nodes_by_id,
+            }
+        if fb_archive.get("candidates"):
+            return {
+                "success": False,
+                "input_kind": None,
+                "candidates": fb_archive["candidates"],
+                "matched_prefix_len": fb_archive.get("matched_prefix_len"),
+                "truncated": fb_archive.get("truncated", 0),
+                "nodes_by_id": nodes_by_id,
+            }
+    else:
+        # No archive partition in this map: the gate asks the store (§4.4.3)
+        # -- inert unless the operation mode is fallback.
+        from ..archive_context import archive_fallback_gate
+
+        archive_fallback_gate(supplied_uuid, "uuid")
+
     return {"success": False, "input_kind": None, "nodes_by_id": nodes_by_id}
 
 
@@ -3664,7 +3847,7 @@ def _compose_protected_name(
 #   role=resolve_uuid_from_anchor_point(supplied_ap_id: str, nodes_by_id),
 #   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,handle-resolution,
 #   kind=ast,
-#   comment=THE SHARED AP-ID PRIMITIVE ([ap:APRSLV3]) -- resolve a Mechanical-Convention-1 anchor-point handle ([ap:CORE], variable-length base36 core) to its Workflowy UUID(s), for PURE-Workflowy (non-disk-backed) nodes that read_uuid_from_symbol (correctly) cannot resolve. Deliberately DEAD SIMPLE per Dan's v1 spec: a single EXACT WHOLE-core match (uppercased; VARIABLE length -- the live vault mixes 6-char hashes with mnemonic cores like APRSLV3/APCHILD/APFAMILY2, so no fixed {6}), found ONLY at the LEADING edge of a node NAME after whitespace+emoji left-strip (leading-only avoids matching notes that merely REFERENCE an AP-ID). NO prefix/fuzzy fallback, NO ancestor/suppression walk (unlike the UUID Layer-1 resolver). Lenient INPUT (brackets/ap: prefix optional, any case) via _normalize_ap_id_input. Returns the read_uuid_from_symbol candidate shape {success, match_count, candidates:[{uuid,name}]} -- 0/1/N, N>1 only on a duplicated handle (never auto-picked, returned as ambiguities with UUID+name, the richest reporting meaningful here since there are no file paths). HYBRID cache load like resolve_uuid_like_node_handle: pass nodes_by_id (caller-owned) OR client (self-load via load_nodes_by_id_from_cache); exactly one. This ONE function backs both the MCP tool and the forthcoming anchor-point family generalization ([ap:APFAMILY2]) + add_to_anchor-by-AP-ID ([ap:APCHILD]).,
+#   comment=THE SHARED AP-ID PRIMITIVE ([ap:APRSLV3]) -- resolve a Mechanical-Convention-1 anchor-point handle ([ap:CORE], variable-length base36 core) to its Workflowy UUID(s), for PURE-Workflowy (non-disk-backed) nodes that read_uuid_from_symbol (correctly) cannot resolve. Deliberately DEAD SIMPLE per Dan's v1 spec: a single EXACT WHOLE-core match (uppercased; VARIABLE length -- the live vault mixes 6-char hashes with mnemonic cores like APRSLV3/APCHILD/APFAMILY2, so no fixed {6}), found ONLY at the LEADING edge of a node NAME after whitespace+emoji left-strip (leading-only avoids matching notes that merely REFERENCE an AP-ID). NO prefix/fuzzy fallback, NO ancestor/suppression walk (unlike the UUID Layer-1 resolver). Lenient INPUT (brackets/ap: prefix optional, any case) via _normalize_ap_id_input. Returns the read_uuid_from_symbol candidate shape {success, match_count, candidates:[{uuid,name}]} -- 0/1/N, N>1 only on a duplicated handle (never auto-picked, returned as ambiguities with UUID+name, the richest reporting meaningful here since there are no file paths). HYBRID cache load like resolve_uuid_like_node_handle: pass nodes_by_id (caller-owned) OR client (self-load via load_nodes_by_id_from_cache); exactly one. This ONE function backs both the MCP tool and the forthcoming anchor-point family generalization ([ap:APFAMILY2]) + add_to_anchor-by-AP-ID ([ap:APCHILD]). ARCHIVE READS TWO-PHASE (universe param, U1): the scan partitions its matches off the record marker -- universe='auto' returns live matches if any, else archive matches; 'live'/'archive' restrict to one partition; a unique archive match is recorded side-band (record_archive_served); when the map carries no archive partition the fallback gate is consulted (inert outside fallback mode). The 0/1/N shape is unchanged.,
 # ]
 def resolve_uuid_from_anchor_point(
     supplied_ap_id: str,
@@ -3672,6 +3855,7 @@ def resolve_uuid_from_anchor_point(
     *,
     client: Any = None,
     max_candidates: int = 25,
+    universe: str = "auto",
 ) -> dict[str, Any]:
     """Resolve an AP-ID handle (``[ap:XXXXXX]``) to its Workflowy UUID(s).
 
@@ -3754,7 +3938,10 @@ def resolve_uuid_from_anchor_point(
             "truncated": 0,
         }
 
-    matches: list[dict[str, str]] = []
+    matches: "list[dict[str, str]]" = []
+    archive_matches: "list[dict[str, str]]" = []
+    from ..archive_context import is_archive_record
+
     for nid, node in (nodes_by_id or {}).items():
         if not isinstance(node, dict):
             continue
@@ -3762,16 +3949,43 @@ def resolve_uuid_from_anchor_point(
         stripped = _lstrip_leading_ws_and_emoji(raw_name)
         m = _AP_ID_LEADING_RE.match(stripped)
         if m and m.group(1).upper() == core:
-            matches.append({"uuid": str(nid), "name": raw_name.strip()})
+            candidate = {"uuid": str(nid), "name": raw_name.strip()}
+            # Two-phase partition (Archive Reads, §4.4.2): the scan splits
+            # its matches live-first; membership is read off the record
+            # marker, never the operation context (E39).
+            if is_archive_record(node):
+                archive_matches.append(candidate)
+            else:
+                matches.append(candidate)
 
-    matches.sort(key=lambda c: c["uuid"])
-    kept = matches[:max_candidates]
+    # universe='auto': live matches if any, else archive matches; a
+    # restricted universe scans one partition only.  When the map carries
+    # no archive partition at all and the archive phase ran, the fallback
+    # gate asks the store (§4.4.3) -- inert unless the mode is fallback.
+    if universe == "live":
+        resolved_matches = matches
+    else:
+        resolved_matches = matches if matches else archive_matches
+        if not matches and not archive_matches:
+            from ..archive_context import archive_fallback_gate
+
+            archive_fallback_gate(supplied_ap_id, "ap")
+
+    # A unique ARCHIVE match is recorded side-band (§4.4.4).
+    if len(resolved_matches) == 1:
+        _maybe_record_archive_served(
+            resolved_matches[0]["uuid"],
+            (nodes_by_id or {}).get(resolved_matches[0]["uuid"]),
+        )
+
+    resolved_matches.sort(key=lambda c: c["uuid"])
+    kept = resolved_matches[:max_candidates]
     return {
         "success": True,
-        "match_count": len(matches),
+        "match_count": len(resolved_matches),
         "resolved_ap_id": core,
         "candidates": kept,
-        "truncated": max(0, len(matches) - len(kept)),
+        "truncated": max(0, len(resolved_matches) - len(kept)),
     }
 
 
@@ -3780,7 +3994,7 @@ def resolve_uuid_from_anchor_point(
 #   role=resolve_uuid_or_anchor_point_handle(candidate: str, nodes_by_id),
 #   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,handle-resolution,
 #   kind=ast,
-#   comment=NARROW PURE-WORKFLOWY handle resolver: UUID-or-AP-ID ONLY (NO source-code symbol domain), for the Layer-1-direct callers that scope/target a GENERIC Workflowy node -- GLIMPSE root_uuid (raw-dump + slice-override), SCRY, add_to_anchor/ETCH parent, update_anchor -- where a code symbol is semantically meaningless. It is the shared home for 'try UUID, else AP-ID' so that conversion is NOT copy-pasted inline at each call site (GPT-5.5's design: a named narrow sibling to the Layer-3 resolve_node_handle, which is the WIDER UUID|AP-ID|symbol boundary). Preserves resolve_uuid_like_node_handle's EXACT tri-state shape byte-for-byte (success/resolved_uuid/input_kind/candidates/matched_prefix_len/truncated/nodes_by_id) so existing callers that branch on it need ZERO changes; it ONLY adds an AP-ID fallback on the UUID leg's UNRESOLVED branch (UUID exact/prefix wins first; an ambiguous UUID prefix STILL STOPS with its candidates and never falls through -- same stop-on-success-or-ambiguity invariant as Layer 3). Adds one extra key resolved_via ('uuid'|'anchor_point') for callers that care; ignore it and the shape is identical to Layer 1. HYBRID cache load like its siblings (pass nodes_by_id OR client; exactly one; the map used is echoed back). NO symbol leg by design -- callers wanting symbols use resolve_node_handle instead.,
+#   comment=NARROW PURE-WORKFLOWY handle resolver: UUID-or-AP-ID ONLY (NO source-code symbol domain), for the Layer-1-direct callers that scope/target a GENERIC Workflowy node -- GLIMPSE root_uuid (raw-dump + slice-override), SCRY, add_to_anchor/ETCH parent, update_anchor -- where a code symbol is semantically meaningless. It is the shared home for 'try UUID, else AP-ID' so that conversion is NOT copy-pasted inline at each call site (GPT-5.5's design: a named narrow sibling to the Layer-3 resolve_node_handle, which is the WIDER UUID|AP-ID|symbol boundary). Preserves resolve_uuid_like_node_handle's EXACT tri-state shape byte-for-byte (success/resolved_uuid/input_kind/candidates/matched_prefix_len/truncated/nodes_by_id) so existing callers that branch on it need ZERO changes; it ONLY adds an AP-ID fallback on the UUID leg's UNRESOLVED branch (UUID exact/prefix wins first; an ambiguous UUID prefix STILL STOPS with its candidates and never falls through -- same stop-on-success-or-ambiguity invariant as Layer 3). Adds one extra key resolved_via ('uuid'|'anchor_point') for callers that care; ignore it and the shape is identical to Layer 1. HYBRID cache load like its siblings (pass nodes_by_id OR client; exactly one; the map used is echoed back). NO symbol leg by design -- callers wanting symbols use resolve_node_handle instead. ARCHIVE READS TWO-PHASE (U1): runs live UUID -> live AP -> archive UUID -> archive AP (legs at universe='live' then universe='archive'), each stage keeping today's stop-on-success-or-ambiguity rule; the archive legs only ever answer on a total live miss (Axiom 1), and a caller tells an archive answer by is_archive_record(nodes_by_id[resolved]) -- the return shape is unchanged.,
 # ]
 def resolve_uuid_or_anchor_point_handle(
     candidate: str,
@@ -3845,12 +4059,13 @@ def resolve_uuid_or_anchor_point_handle(
     if nodes_by_id is None:
         nodes_by_id = load_nodes_by_id_from_cache(client)
 
-    # --- UUID leg FIRST (unique wins; ambiguous STOPS; only unresolved falls through) ---
+    # --- LIVE UUID leg FIRST (unique wins; ambiguous STOPS; only unresolved falls through) ---
     uh = resolve_uuid_like_node_handle(
         candidate,
         nodes_by_id,
         max_candidates=max_candidates,
         min_prefix_len=min_prefix_len,
+        universe="live",
     )
     if uh.get("resolved_uuid"):
         return {
@@ -3873,9 +4088,9 @@ def resolve_uuid_or_anchor_point_handle(
             "nodes_by_id": nodes_by_id,
         }
 
-    # --- UUID unresolved -> AP-ID leg ---
+    # --- LIVE UUID unresolved -> live AP-ID leg ---
     ah = resolve_uuid_from_anchor_point(
-        candidate, nodes_by_id, max_candidates=max_candidates
+        candidate, nodes_by_id, max_candidates=max_candidates, universe="live"
     )
     cands = ah.get("candidates") or []
     mc = int(ah.get("match_count", len(cands)) or 0)
@@ -3896,6 +4111,62 @@ def resolve_uuid_or_anchor_point_handle(
             "candidates_via": "anchor_point",
             "truncated": ah.get("truncated", 0),
             "resolved_ap_id": ah.get("resolved_ap_id"),
+            "nodes_by_id": nodes_by_id,
+        }
+
+    # --- ARCHIVE phase (Archive Reads, §4.4.2): archive UUID, then archive
+    # AP -- reached ONLY on a total live miss (Axiom 1).  Each archive leg
+    # keeps the same stop-on-success-or-ambiguity rule.
+    uh_a = resolve_uuid_like_node_handle(
+        candidate,
+        nodes_by_id,
+        max_candidates=max_candidates,
+        min_prefix_len=min_prefix_len,
+        universe="archive",
+    )
+    if uh_a.get("resolved_uuid"):
+        return {
+            "success": True,
+            "resolved_uuid": uh_a["resolved_uuid"],
+            "input_kind": uh_a.get("input_kind"),
+            "resolved_via": "uuid",
+            "nodes_by_id": nodes_by_id,
+        }
+    if uh_a.get("candidates"):
+        return {
+            "success": False,
+            "input_kind": None,
+            "resolved_via": None,
+            "candidates": uh_a["candidates"],
+            "candidates_via": "uuid",
+            "matched_prefix_len": uh_a.get("matched_prefix_len"),
+            "truncated": uh_a.get("truncated", 0),
+            "nodes_by_id": nodes_by_id,
+        }
+
+    # --- archive AP-ID leg ---
+    ah_a = resolve_uuid_from_anchor_point(
+        candidate, nodes_by_id, max_candidates=max_candidates, universe="archive"
+    )
+    cands_a = ah_a.get("candidates") or []
+    mc_a = int(ah_a.get("match_count", len(cands_a)) or 0)
+    if mc_a == 1 and cands_a and cands_a[0].get("uuid"):
+        return {
+            "success": True,
+            "resolved_uuid": cands_a[0]["uuid"],
+            "input_kind": "anchor_point",
+            "resolved_via": "anchor_point",
+            "nodes_by_id": nodes_by_id,
+        }
+    if mc_a > 1:
+        return {
+            "success": False,
+            "input_kind": None,
+            "resolved_via": None,
+            "candidates": cands_a,
+            "candidates_via": "anchor_point",
+            "truncated": ah_a.get("truncated", 0),
+            "resolved_ap_id": ah_a.get("resolved_ap_id"),
             "nodes_by_id": nodes_by_id,
         }
 
@@ -13173,10 +13444,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         # Step 1: Load /nodes-export snapshot (cached if available)
         # Gracefully handle cache-not-initialized so we can still do prefix matching.
+        # The symbol legs read the LIVE list only (Archive Reads §4.8) --
+        # _live_nodes_for_symbol_legs hands back the live view's list even
+        # inside an archive-augmented operation.
         nodes_by_id: dict[str, dict[str, Any]] = {}
         try:
-            raw = await export_nodes_impl(self, node_id=None, use_cache=True, force_refresh=False)
-            all_nodes = raw.get("nodes", []) or []
+            all_nodes = await _live_nodes_for_symbol_legs(self)
             nodes_by_id = {
                 str(n.get("id")): n for n in all_nodes if n.get("id")
             }
@@ -14059,9 +14332,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         if not symbol:
             raise NetworkError("read_text_snippet_by_symbol: symbol must be a non-empty string")
 
-        # 1) Load /nodes-export snapshot (cached if available).
-        raw = await export_nodes_impl(self, node_id=None, use_cache=True, force_refresh=False)
-        all_nodes = raw.get("nodes", []) or []
+        # 1) Load /nodes-export snapshot (cached if available).  The symbol
+        # legs read the LIVE list only (Archive Reads §4.8).
+        all_nodes = await _live_nodes_for_symbol_legs(self)
 
         # 2-6) Resolve OFF THE EVENT LOOP (NBBW follow-up) through the ONE
         # pipeline, over the per-cache-generation symbol index.
@@ -14229,8 +14502,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@resolve_node_handle,
     #   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,ra-read-text-snippet,handle-resolution,
     #   kind=ast,
-    #   comment=LAYER-3 UNIVERSAL BOUNDARY RESOLVER -- THE single arbitration loop for UUID / AP-ID / symbol handles, shared by tag/mutator callers and resolve_node_identity_record (all three resolve verbs). Delegates mechanics to Layer 1 / the AP primitive / Layer 2 or the injectable async symbol_runner (beacon's scoped/suppressed leg). The DEFAULT symbol leg honours the global suppression list too ([ap:7ORCPL]): when the caller passes suppress_tags_provider (the tag and mutator fronts do), the leg awaits it ONLY when it actually runs -- after the UUID and AP-ID legs came back unresolved -- and drops suppressed candidates before the 0/1/N decision; without a provider the leg stays unfiltered (the established tri-state, other callers unchanged). Default order remains [prefer] + RESOLUTION_DOMAIN_ORDER; domain_order can supply the ruled beacon orders as data. Unique or ambiguous STOPS, only unresolved falls through; self-load failure is unresolved. Existing prefer/allow_* callers retain byte-identical tri-state results. The internal _with_leg_details posture exposes the raw leg extras (AP core, prefix, truncation, symbol/scope fields) and the reused map to the record builder, which never resolves again. No domain loop or primitive calls remain in the record builder.,
-    # ]
+#   comment=LAYER-3 UNIVERSAL BOUNDARY RESOLVER -- THE single arbitration loop for UUID / AP-ID / symbol handles, shared by tag/mutator callers and resolve_node_identity_record (all three resolve verbs). Delegates mechanics to Layer 1 / the AP primitive / Layer 2 or the injectable async symbol_runner (beacon's scoped/suppressed leg). The DEFAULT symbol leg honours the global suppression list too ([ap:7ORCPL]): when the caller passes suppress_tags_provider (the tag and mutator fronts do), the leg awaits it ONLY when it actually runs -- after the UUID and AP-ID legs came back unresolved -- and drops suppressed candidates before the 0/1/N decision; without a provider the leg stays unfiltered (the established tri-state, other callers unchanged). Default order remains [prefer] + RESOLUTION_DOMAIN_ORDER; domain_order can supply the ruled beacon orders as data. Unique or ambiguous STOPS, only unresolved falls through; self-load failure is unresolved. Existing prefer/allow_* callers retain byte-identical tri-state results. The internal _with_leg_details posture exposes the raw leg extras (AP core, prefix, truncation, symbol/scope fields) and the reused map to the record builder, which never resolves again. No domain loop or primitive calls remain in the record builder. ARCHIVE READS TWO-PHASE (U1): the UUID and AP legs run at universe='live' in the family's order, and ONLY after every allowed domain missed live do they run again at universe='archive' in the same relative order -- the symbol leg NEVER runs on the archive phase (Axiom 12: symbols are live-only).,
+# ]
     async def resolve_node_handle(
         self,
         candidate: str,
@@ -14374,15 +14647,20 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         # --- domain runners (each returns a normalized tri-state or None-unresolved) ---
 
-        def _run_uuid() -> "dict[str, Any] | None":
+        def _run_uuid(universe: str = "live") -> "dict[str, Any] | None":
             """UUID leg via the Layer-1 primitive. None => unresolved (fall through).
 
             Passes the caller-owned map when present; otherwise hands the
             primitive ``client=self`` so it self-loads (and returns) the map.
+            ``universe`` (Archive Reads, §4.4.2) restricts the leg to the
+            live or the archive partition; the live phase runs first and the
+            archive phase only after every allowed domain missed live.
             """
             uuid_map = detail_map if _with_leg_details else nodes_by_id
             if uuid_map is not None:
-                h = resolve_uuid_like_node_handle(candidate, uuid_map, max_candidates=max_candidates)
+                h = resolve_uuid_like_node_handle(
+                    candidate, uuid_map, max_candidates=max_candidates, universe=universe
+                )
             else:
                 # Self-load form. Tolerate an uninitialized/malformed cache the
                 # same way a hand-rolled load-then-{} caller used to: treat a
@@ -14391,7 +14669,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # of the whole resolver. This preserves the tag path's prior
                 # graceful degradation on a missing cache.
                 try:
-                    h = resolve_uuid_like_node_handle(candidate, client=self, max_candidates=max_candidates)
+                    h = resolve_uuid_like_node_handle(
+                        candidate, client=self, max_candidates=max_candidates, universe=universe
+                    )
                 except Exception:  # noqa: BLE001
                     return None  # unresolved -> fall through to symbol leg
             _observe(h, "uuid")
@@ -14417,14 +14697,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 }
             return None  # unresolved
 
-        def _run_anchor_point() -> "dict[str, Any] | None":
+        def _run_anchor_point(universe: str = "live") -> "dict[str, Any] | None":
             """AP-ID leg via the shared resolver. None => unresolved (fall through).
 
             Uses the caller-owned map when present (no double read); otherwise
             self-loads via ``client=self``. A malformed handle simply yields
             match_count 0 (unresolved -> fall through); a load failure is
             tolerated as unresolved, mirroring the UUID leg's graceful
-            degradation on a missing cache.
+            degradation on a missing cache.  ``universe`` (Archive Reads,
+            §4.4.2) restricts the leg to the live or the archive partition.
             """
             nonlocal detail_map
             try:
@@ -14433,11 +14714,17 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     # it here once for both arbitration and record enrichment.
                     if detail_map is None:
                         detail_map = load_nodes_by_id_from_cache(self)
-                    r = resolve_uuid_from_anchor_point(candidate, detail_map, max_candidates=max_candidates)
+                    r = resolve_uuid_from_anchor_point(
+                        candidate, detail_map, max_candidates=max_candidates, universe=universe
+                    )
                 elif nodes_by_id is not None:
-                    r = resolve_uuid_from_anchor_point(candidate, nodes_by_id, max_candidates=max_candidates)
+                    r = resolve_uuid_from_anchor_point(
+                        candidate, nodes_by_id, max_candidates=max_candidates, universe=universe
+                    )
                 else:
-                    r = resolve_uuid_from_anchor_point(candidate, client=self, max_candidates=max_candidates)
+                    r = resolve_uuid_from_anchor_point(
+                        candidate, client=self, max_candidates=max_candidates, universe=universe
+                    )
             except Exception as exc:  # noqa: BLE001
                 if _with_leg_details:
                     details["resolved_ap_id"] = _normalize_ap_id_input(candidate)
@@ -14524,19 +14811,35 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         # THE one domain loop: success/ambiguity stop; unresolved alone falls
         # through. Family orders above are operands, not parallel loops.
+        # The UUID and AP legs run their LIVE partition here (Archive Reads,
+        # §4.4.2); the archive phase below runs only after a TOTAL live miss.
         for domain in order:
             if not allowed.get(domain):
                 continue
             if domain == "uuid":
-                outcome = _run_uuid()
+                outcome = _run_uuid(universe="live")
             elif domain == "anchor_point":
-                outcome = _run_anchor_point()
+                outcome = _run_anchor_point(universe="live")
             else:  # "symbol"
                 outcome = await _run_symbol()
             if outcome is not None:
                 # success OR ambiguity -> STOP (do not try another domain).
                 return _finish(outcome)
             # unresolved -> fall through to the next allowed domain.
+
+        # ARCHIVE PHASE (Archive Reads, §4.4.2): every live leg missed, so
+        # the UUID and AP legs run once more over the archive partition, in
+        # the same relative order.  The symbol leg NEVER runs here (Axiom
+        # 12: symbols are live-only; disk is truth).
+        for domain in order:
+            if domain == "symbol" or not allowed.get(domain):
+                continue
+            if domain == "uuid":
+                outcome = _run_uuid(universe="archive")
+            else:
+                outcome = _run_anchor_point(universe="archive")
+            if outcome is not None:
+                return _finish(outcome)
 
         return _finish({
             "success": False,

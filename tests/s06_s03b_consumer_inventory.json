@@ -12,7 +12,7 @@
     "export_nodes_impl(": {
       "src/workflowy_mcp/client/api_client_core.py": 2,
       "src/workflowy_mcp/client/api_client_etch.py": 3,
-      "src/workflowy_mcp/client/api_client_nexus.py": 13
+      "src/workflowy_mcp/client/api_client_nexus.py": 12
     },
     "._nodes_export_cache": {
       "src/workflowy_mcp/client/api_client_core.py": 3,
