@@ -185,9 +185,12 @@ def test_compact_flags_legend_ap_column_indentation_and_root_summary(monkeypatch
     body = result.split("\n\n", 1)[1].splitlines()
     assert len(body) == 6
     assert body[0].startswith("[ap:ALPHA]")
-    assert body[1].startswith(" " * (len("[ap:ALPHA]") + 1 + 4) + "Local Dock")
-    assert "33333333" not in body[1]
+    # The nested Local Dock keeps its indentation in document order and
+    # shows its default short UUID handle ([ap:0M6VP8] peek half: an AP-less
+    # row is never handle-less). No parent hint: this is not a flat view.
+    assert body[1].startswith(" " * (len("[ap:ALPHA]") + 1 + 4) + "[33333333] Local Dock")
     assert body[1].endswith(" ⚓ Ⓛ")
+    assert "← in" not in result
     assert body[3].endswith(" ⚓") and body[4].endswith(" ✓")
     assert "LOCAL HIDDEN BODY" not in result and "GLOBAL HIDDEN BODY" not in result
     assert "Behind local" not in result and "Behind global" not in result

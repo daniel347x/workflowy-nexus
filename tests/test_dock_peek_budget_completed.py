@@ -409,7 +409,8 @@ def test_document_order_compact_and_full_select_identical_items(monkeypatch):
     full = _peek(detail="full")
     compact = _peek(show_counts=False)
     names = [line.strip() for line in _body(compact)]
-    assert names == ["Bravo", "Delta", "Echo", "Sierra Dock #wfy-ns--local ⚓ Ⓛ"]
+    # [ap:0M6VP8] peek half: AP-less rows carry their short UUID handle.
+    assert names == ["[B] Bravo", "[D] Delta", "[E] Echo", "[S] Sierra Dock #wfy-ns--local ⚓ Ⓛ"]
     assert [row["uuid"] for row in full["rows"]] == ["B", "D", "E", "S"]
 
 
@@ -435,7 +436,7 @@ def test_compact_and_full_select_identical_items_under_completed_exclusion(monke
     compact = _peek(recent=3, show_counts=False)
     names = [line.strip() for line in _body(compact)]
     # Selected {B(500), D(450), E(400)}; U3 presents ascending.
-    assert names == ["Echo", "Delta", "Bravo"]
+    assert names == ["[E] Echo", "[D] Delta", "[B] Bravo"]
     assert [row["uuid"] for row in full["rows"]] == ["E", "D", "B"]
 
 

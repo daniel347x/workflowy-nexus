@@ -468,6 +468,9 @@ def test_peek_priority_shape_and_child_dock_signpost(monkeypatch):
     first = result["rows"][0]
     assert first == {
         "uuid": "A",
+        # UTAERZ: the walked parent, so the flat compact view can hint and
+        # the JSON carries it.
+        "parent_id": "D",
         "ap_id": "[ap:ABC123]",
         # WG3QTR: `name` is the FULL name verbatim, trailing #tags included;
         # `title`/`tags` carry the split for callers that want it.
