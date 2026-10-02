@@ -12536,11 +12536,24 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         if _handle.get("resolved_uuid"):
             parent_uuid = _handle["resolved_uuid"]
         else:
-            raise NetworkError(
-                _anchor_uuid_cache_miss_error(
-                    parent_uuid, _handle, noun="parent"
-                )
+            # Archive Reads U2 (§4.7.2): the archived-PARENT refusal precedes
+            # today's miss text (§5.2.3 — nothing can be created under an
+            # archived node); a handle neither live nor archived keeps
+            # today's miss text, gaining the §5.4 hint when AP-shaped.
+            from ..archive_context import (
+                ArchivedNodeReadOnlyError,
+                archive_miss,
+                ap_miss_hint,
             )
+
+            miss_text, provenance = archive_miss(parent_uuid, role="parent")
+            if miss_text is not None:
+                raise ArchivedNodeReadOnlyError(miss_text, extra=provenance)
+            _miss_error = _anchor_uuid_cache_miss_error(
+                parent_uuid, _handle, noun="parent"
+            )
+            _hint = ap_miss_hint(parent_uuid)
+            raise NetworkError(_miss_error + (f"\n{_hint}" if _hint else ""))
         parent_verdict = _classify_node_map_state(parent_uuid, nodes_by_id)
         _guard_err = _anchor_target_guard_error(parent_verdict)
         if _guard_err:
@@ -12776,9 +12789,23 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 node_id = _resolved
                 node = nodes_by_id.get(node_id)
             else:
-                raise NetworkError(
-                    _anchor_uuid_cache_miss_error(node_id, _handle, noun="node")
+                # Archive Reads U2 (§4.7.2): an ARCHIVED node refuses with
+                # the §5.2.1 story; otherwise today's miss text gains the
+                # §5.4 hint when the handle is AP-shaped.
+                from ..archive_context import (
+                    ArchivedNodeReadOnlyError,
+                    archive_miss,
+                    ap_miss_hint,
                 )
+
+                miss_text, provenance = archive_miss(node_id)
+                if miss_text is not None:
+                    raise ArchivedNodeReadOnlyError(miss_text, extra=provenance)
+                _miss_error = _anchor_uuid_cache_miss_error(
+                    node_id, _handle, noun="node"
+                )
+                _hint = ap_miss_hint(node_id)
+                raise NetworkError(_miss_error + (f"\n{_hint}" if _hint else ""))
 
         current_name = str(node.get("name") or node.get("nm") or "")
         if description is not None:

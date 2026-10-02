@@ -851,6 +851,62 @@ class ArchiveStore:
         except Exception:  # noqa: BLE001 - the hint never raises
             return {"state": "A", "folder": "", "n": 0}
 
+    def verbatim_subtree_records(
+        self,
+        archive_file: str,
+        uuid: str,
+        *,
+        live_view: Any = None,
+    ) -> "list[dict[str, Any]] | None":
+        """The visible records of ONE archive file under ``uuid``, verbatim.
+
+        The derivative copy's source (Axiom 6, §U2): the parsed ORIGINAL
+        records (original names, parents and priorities — no 📦 mark, no
+        ``_nexus_archive`` marker) for the subtree rooted at ``uuid``,
+        restricted to the records VISIBLE for the current live generation
+        (live wins per subtree, shadowing included), in the file's own
+        preorder emission order.  Returns owned shallow copies — the store's
+        parsed records are never handed out.  ``None`` when the file is
+        unknown, not visible for this generation, or ``uuid`` is not one of
+        its visible records.  Never raises.  (The one sanctioned copy that
+        READS archived content; it writes nothing.)
+        """
+        try:
+            self.ensure_loaded()
+            if live_view is None:
+                from .coherence.operation_cache import current_operation_cache
+
+                snapshot = current_operation_cache(required=False)
+                live_view = snapshot.view if snapshot is not None else None
+            if live_view is None:
+                return None
+            classified = {item["path"]: item for item in self._classify(live_view)}
+            item = classified.get(archive_file)
+            if item is None or not item.get("visible_records"):
+                return None
+            records = list(item["visible_records"])
+            by_id = {str(record.get("id")): record for record in records}
+            root = by_id.get(str(uuid))
+            if root is None:
+                return None
+            children: "dict[str, list[dict[str, Any]]]" = {}
+            for record in records:
+                parent = record.get("parent_id") or record.get("parentId")
+                children.setdefault(str(parent) if parent else "", []).append(record)
+            # Preorder DFS from the root; children in the file's own order —
+            # the file's emission IS preorder, so this reproduces it exactly.
+            subtree: "list[dict[str, Any]]" = []
+            stack = [root]
+            while stack:
+                record = stack.pop()
+                subtree.append(dict(record))
+                kids = children.get(str(record.get("id")), [])
+                for kid in reversed(kids):
+                    stack.append(kid)
+            return subtree
+        except Exception:  # noqa: BLE001 - the copy source never raises
+            return None
+
 
 def _numeric_priority(value: Any) -> "int | float":
     if isinstance(value, bool) or not isinstance(value, (int, float)):

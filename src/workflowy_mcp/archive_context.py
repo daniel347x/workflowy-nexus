@@ -339,16 +339,51 @@ def archive_miss_text(
 ) -> "str | None":
     """The §5.2–§5.3 text for one archived-handle miss, or ``None``.
 
-    ``None`` when there is no folder, or the store's lookup (against the
-    active overlay for the operation's live view, exactly as the gate does)
-    misses — the site then keeps its own not-found text, appending the
-    light hint (§5.4) when the handle is AP-shaped.  ``verb`` defaults to
-    the context's canonical operation name; ``role`` is ``handle``,
-    ``parent`` or ``destination``; ``copy_hint`` names the §5.2.2 sentence
-    (``"extract"`` or ``"promote_move"`` — the extract sentence is also
-    derived from the context's operation name alone, so
-    ``anchor.point.extract``'s source resolution needs no call-site change).
-    Never raises.
+    Thin text-only front over :func:`archive_miss` (the spec's named
+    signature); sites that need the record's provenance for the error's
+    ``extra`` call :func:`archive_miss` directly.
+    """
+    text, _provenance = archive_miss(
+        supplied, verb=verb, role=role, copy_hint=copy_hint
+    )
+    return text
+
+
+def archive_miss(
+    supplied: str,
+    *,
+    verb: "str | None" = None,
+    role: str = "handle",
+    copy_hint: "str | None" = None,
+) -> "tuple[str | None, dict[str, Any] | None]":
+    """``(text, provenance)`` for one archived-handle miss (§4.7.2).
+
+    ``(None, None)`` when there is no folder, or the store's lookup (against
+    the active overlay for the operation's live view, exactly as the gate
+    does) misses — the site then keeps its own not-found text, appending the
+    light hint (§5.4) when the handle is AP-shaped.  On a hit the text is
+    the exact §5.2–§5.3 message chosen by the context's reason and the
+    provenance dict is the matched record's (the raised
+    :class:`ArchivedNodeReadOnlyError`'s ``extra``).  Sites that also need
+    the matched archived id call :func:`archive_miss_hit`.  Never raises.
+    """
+    text, provenance, _uuid = archive_miss_hit(
+        supplied, verb=verb, role=role, copy_hint=copy_hint
+    )
+    return text, provenance
+
+
+def archive_miss_hit(
+    supplied: str,
+    *,
+    verb: "str | None" = None,
+    role: str = "handle",
+    copy_hint: "str | None" = None,
+) -> "tuple[str | None, dict[str, Any] | None, str | None]":
+    """``(text, provenance, archived_uuid)`` for one archived-handle miss.
+
+    The full form of :func:`archive_miss` (the promote branch needs the
+    matched archived id to read the file's verbatim records).  Never raises.
     """
     from .archive_store import get_archive_store
     from .archive_texts import (
@@ -370,36 +405,56 @@ def archive_miss_text(
             supplied, kind, live_view=_snapshot_live_view()
         )
     except Exception:  # noqa: BLE001 - the miss text never raises
-        return None
+        return None, None, None
     if not uuid_hit or not isinstance(provenance, dict):
-        return None
+        return None, None, None
     path = str(provenance.get("archive_file") or "")
     exported_at = str(provenance.get("exported_at") or "")
     verb_name = verb or (context.operation if context is not None else "") or "operation"
     if context is None:
-        return archived_no_context_text(verb_name, supplied, path, exported_at)
+        return (
+            archived_no_context_text(verb_name, supplied, path, exported_at),
+            provenance,
+            uuid_hit,
+        )
     reason = context.reason
     if reason == "write":
         if role in ("parent", "destination"):
-            return archived_parent_read_only_text(
-                verb_name, role, supplied, path, exported_at
+            return (
+                archived_parent_read_only_text(
+                    verb_name, role, supplied, path, exported_at
+                ),
+                provenance,
+                uuid_hit,
             )
         text = archived_node_read_only_text(verb_name, supplied, path, exported_at)
         if copy_hint == "promote_move":
-            return text + PROMOTE_COPY_SENTENCE
+            return text + PROMOTE_COPY_SENTENCE, provenance, uuid_hit
         if copy_hint == "extract" or (not copy_hint and verb_name == "anchor.point.extract"):
-            return text + EXTRACT_COPY_SENTENCE
-        return text
+            return text + EXTRACT_COPY_SENTENCE, provenance, uuid_hit
+        return text, provenance, uuid_hit
     if reason == "export":
-        return archived_export_refusal_text(verb_name, supplied, path, exported_at)
+        return (
+            archived_export_refusal_text(verb_name, supplied, path, exported_at),
+            provenance,
+            uuid_hit,
+        )
     if reason == "sink":
-        return archived_sink_refusal_text(verb_name, supplied, path, exported_at)
+        return (
+            archived_sink_refusal_text(verb_name, supplied, path, exported_at),
+            provenance,
+            uuid_hit,
+        )
     if reason == "purge_preview":
-        return archived_purge_preview_text(verb_name, supplied, path, exported_at)
+        return (
+            archived_purge_preview_text(verb_name, supplied, path, exported_at),
+            provenance,
+            uuid_hit,
+        )
     # A read context (fallback / include / none-with-no-reason): a read
     # never refuses an archived node — the gate's hit is served by the
     # re-run before any not-found text would be built.  Fall through.
-    return None
+    return None, None, None
 
 
 def ap_miss_hint(supplied: str, *, beacon: bool = False) -> "str | None":
