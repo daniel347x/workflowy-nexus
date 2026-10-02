@@ -236,6 +236,42 @@ def describe_dock_peek_selection(
     return hidden_note
 
 
+# @beacon[
+#   id=auto-beacon@describe_dock_peek_recency_rule-4e,
+#   role=describe_dock_peek_recency_rule,
+#   slice_labels=nexus--anchors,
+#   kind=ast,
+#   comment=[ap:TVIIBN] 4e the ONE peek-side recency-rule line: under recent=N the
+#   compact peek renders this explicit sentence on its own line right below the
+#   header (beside describe_dock_peek_selection's selection phrase, same
+#   vocabulary) naming what was selected and teaching the 4d(a) rule --
+#   sort_direction only orders these rows, it never changes which rows were
+#   chosen. The RENDER-verb twin (since_applied/render_scope wording) is
+#   server.py's _recency_header_sentence inside _shape_glimpse_family_return;
+#   two data shapes, one rule, each surface one composer. Pure.
+# ]
+def describe_dock_peek_recency_rule(
+    selection: Mapping[str, Any], sort: Mapping[str, Any],
+) -> str:
+    """One explicit rule line under the peek header when ``recent=N`` is active.
+
+    Dan's ask ([ap:TVIIBN] item 4): beside the existing selection phrase, say
+    plainly that ``sort_direction`` only orders the selected rows (asc = oldest
+    first) and never changes which rows were chosen. Reads the policy's
+    ``selection`` dict (``selected`` / ``recent_by``) and ``sort`` dict only.
+    """
+    selected = selection.get("selected")
+    basis = selection.get("recent_by")
+    direction_word = (
+        "desc = newest first" if sort.get("direction") == "desc" else "asc = oldest first"
+    )
+    return (
+        f"Recency selection: the {selected} newest by {basis}; "
+        f"sort_direction only orders these {selected} ({direction_word}); "
+        "it never changes which rows were chosen."
+    )
+
+
 def _content_size(value: int | None) -> str:
     if value is None:
         return "?"
