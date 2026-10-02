@@ -244,6 +244,8 @@ def test_modal_lens_empty_contract_and_stale_focus_precedence(monkeypatch):
     empty_lens = {"kind": "tags", "root_handle": R, "tags": ["missing"]}
     empty = _run_modal(monkeypatch, spec=_spec(lens=empty_lens, root_uuid=None))
     assert empty["success"] is True
+    # The DOCK's empty reply keeps its own human-facing message; the D7
+    # '(empty)' constant is the MCP verbs' contract (render_search/sift).
     assert empty["markdown"] == "No matches.\n"
     assert empty["rows"] == []
     assert empty["render_scope"]["root_uuid"] is None

@@ -11,7 +11,7 @@ Required tests:
 (a) hard-dirty empty-lens output_file:
     ``bytes_written == len(Path(output_file).read_bytes())``;
 (b) clean empty-lens output_file: the same equality AND unchanged bytes
-    (``b"No matches.\\n"`` exactly);
+    (``b"(empty)"`` exactly -- the D7 shared constant, [ap:2EG7TD]);
 (c) the structured advisory remains exactly once.
 
 Mutation note (step 4a): test (a) was verified to FAIL against the pre-fix
@@ -71,7 +71,7 @@ def test_hard_dirty_empty_lens_bytes_written_matches_actual_file_bytes(tmp_path)
     assert payload["bytes_written"] == len(data)
     # The advisory framing semantics are preserved exactly.
     assert data.startswith(COHERENCE_READ_ADVISORY_LINE.encode("utf-8") + b"\n\n")
-    assert data.endswith(b"No matches.\n")
+    assert data.endswith(b"(empty)")
     assert data.count(b"COHERENCE FAILURE") == 1
     # (c) the structured advisory appears exactly once.
     assert list(payload.keys()).count("coherence_advisory") == 1
@@ -86,5 +86,5 @@ def test_clean_empty_lens_bytes_written_matches_and_bytes_unchanged(tmp_path):
     payload = _run_empty_lens(out, None)
     data = out.read_bytes()
     assert payload["bytes_written"] == len(data)
-    assert data == b"No matches.\n"
+    assert data == b"(empty)"
     assert "coherence_advisory" not in payload

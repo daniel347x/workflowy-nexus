@@ -212,7 +212,9 @@ def test_sift_headings_tier_never_admits_outside_lens(monkeypatch):
         )
     )
     # U01: the zero-match empty result reaches the agent as its raw Markdown.
-    assert miss == "No matches.\n"
+    # D7 ([ap:2EG7TD], 5c): the ONE shared empty-selection text -- the same
+    # constant the (empty) stub uses -- for sift and render_search alike.
+    assert miss == server.EMPTY_RESULT_STUB
     assert len(calls) == 1
 
 
@@ -476,7 +478,8 @@ def test_empty_lens_shapes_markdown_and_full_mode_without_connective_root(monkey
     # U01: the Markdown-default render returns the raw string; the empty
     # payload's own shape (empty_selection, root_uuid, node_count) is pinned
     # by the full-mode leg below and by test_slice_group_markdown_return.
-    assert markdown == "No matches.\n"
+    # D7 ([ap:2EG7TD], 5c): the ONE shared empty-selection constant.
+    assert markdown == server.EMPTY_RESULT_STUB
 
     full = asyncio.run(
         dispatch_operation(
