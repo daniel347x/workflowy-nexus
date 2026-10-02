@@ -343,6 +343,25 @@ def test_plan_sql_partial_removal_is_update(tmp_path):
     assert plan.intended_slice_labels == ("other",)
 
 
+def test_plan_removal_matches_labels_exactly_no_family_cascade(tmp_path):
+    # [ap:IUXIJ2]: removal is the EXACT label, per named symbol -- removing
+    # `a` never touches `a-b` (and the mirror holds). No prefix/family
+    # cascade; ensuring the short form never satisfies the postfixed label.
+    p = tmp_path / "q.py"
+    p.write_text(PY_BEACONED.replace("slice_labels=old", "slice_labels=a,a-b"), encoding="utf-8")
+    cache = _cache(p, node_note=PY_BEACON_NOTE.replace("slice_labels: old", "slice_labels: a,a-b"))
+    plan = _plan(cache, ["a"], mode="remove_beacon_tags")
+    assert plan.success, plan.error
+    assert plan.planned_operation == "update"
+    assert plan.intended_slice_labels == ("a-b",)
+    plan = _plan(cache, ["a-b"], mode="remove_beacon_tags")
+    assert plan.success, plan.error
+    assert plan.intended_slice_labels == ("a",)
+    plan = _plan(cache, ["a"], mode="ensure_beacons")
+    assert plan.success, plan.error
+    assert plan.planned_operation == "noop"  # `a` present; `a-b` untouched
+
+
 def test_plan_identity_conflict_error_names_the_map_refresh_remedy(tmp_path):
     # [ap:LPC157] residue: the error names its deterministic remedy (one
     # beacon.map.refresh / F12+1 over the containing file, then retry).
