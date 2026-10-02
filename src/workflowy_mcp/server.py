@@ -30223,10 +30223,11 @@ async def _anchor_dock_list_impl(
 #   role=⚡ _anchor_dock_create_impl(topic, description, parent_handle, local, extra_tags, target_tab, favorite),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
+#   comment=Dock-create front: description is OPTIONAL (VBIKIZ) and defaults to empty -- the registry (not this impl) owns the name=topic / note=description aliases via param_aliases. Creates via client.create_note_session, so no tag-write path exists.,
 # ]
 async def _anchor_dock_create_impl(
     topic: str,
-    description: str,
+    description: str = "",
     parent_handle: str | None = None,
     local: bool = False,
     extra_tags: list[str] | str | None = None,
@@ -33131,12 +33132,13 @@ def build_anchor_registry() -> OperationRegistry:
     async def _create(params: dict[str, Any]) -> dict:
         # favorite is forwarded ONLY when the key is present; otherwise the
         # impl default (False) is the single authority (dock.list pattern).
+        # description is optional (VBIKIZ): absent -> the impl default "".
         create_kwargs: dict[str, Any] = {}
         if "favorite" in params:
             create_kwargs["favorite"] = params["favorite"]
         result = await _anchor_dock_create_impl(
             params["topic"],
-            params["description"],
+            params.get("description", ""),
             params.get("parent_handle"),
             params.get("local", False),
             params.get("extra_tags"),
@@ -33437,13 +33439,17 @@ def build_anchor_registry() -> OperationRegistry:
         OperationSpec(
             family="anchor", verb="dock.create",
             cache_backed=True,
-            summary="Create a node and promote it immediately into an Anchor Dock.",
+            summary=(
+                "Create a node and promote it immediately into an Anchor Dock. "
+                "Param aliases: name=topic, note=description (description is "
+                "optional and defaults to empty, so only a topic is required)."
+            ),
             side_effects=("workflowy_mutation",), async_mode="never",
-            params_schema={"type":"object","properties":{"topic":{"type":"string"},"description":{"type":"string"},"parent_handle":string_null,"local":{"type":"boolean"},"favorite":{"type":"boolean"},"extra_tags":tags,"target_tab":string_null},"required":["topic","description"],"additionalProperties":False},
+            params_schema={"type":"object","properties":{"topic":{"type":"string","description":"The Dock topic (ordinary title text; the Dock tag supplies identity). Alias: name."},"description":{"type":"string","description":"Optional one-line description stored as the Dock's note. Default empty; usually there is nothing worth writing. Alias: note."},"parent_handle":string_null,"local":{"type":"boolean"},"favorite":{"type":"boolean"},"extra_tags":tags,"target_tab":string_null},"required":["topic"],"additionalProperties":False},
             returns={"description":"Standardized mutation acknowledgement."},
-            examples=({"call":{"verb":"dock.create","params":{"topic":"Project notes","description":"Working context."}}},),
+            examples=({"call":{"verb":"dock.create","params":{"topic":"Project notes","description":"Working context."}}},{"call":{"verb":"dock.create","params":{"topic":"Manager-Session-086","local":True}}},),
             related=("anchor.dock.promote",), handler=_create,
-            param_aliases={"parent_uuid":"parent_handle"},
+            param_aliases={"parent_uuid":"parent_handle","name":"topic","note":"description"},
             domain_error_codes=("mutation_serialization_timeout",),
         ),
         OperationSpec(
@@ -33451,11 +33457,11 @@ def build_anchor_registry() -> OperationRegistry:
             cache_backed=True,
             summary="Update Dock topic or description, or set/unset local and favorite (one tag per attribute; other attributes and other families' tags preserved; `families` names the Dock family when a node carries more than one). Topic renames follow the protected-name rules: supplied trailing #tags or a new/changed leading [ap:] handle are loud errors; existing tags and AP-ID are preserved automatically.",
             side_effects=("workflowy_mutation",), async_mode="never",
-            params_schema={"type":"object","properties":{"dock_handle":handle,"topic":{"type":["string","null"],"description":"New Dock topic (ordinary title text only). Trailing #tags are rejected (use tag.add/remove/rename); a new/changed [ap:] handle is rejected (anchor.point.assign_id assigns, anchor.point.remove_id removes). Existing tags and AP-ID are preserved automatically."},"description":string_null,"local":{"type":["boolean","null"],"description":"Set (true) / unset (false) the LOCAL attribute -- adds/removes the one #‹base›--local-family tag; every other attribute and tag is preserved. Unsetting the last attribute leaves the bare Dock tag (identity is never deleted). Omit to leave locality untouched."},"favorite":{"type":["boolean","null"],"description":"Set (true) / unset (false) the ⭐ FAVORITE attribute -- adds/removes the one #‹base›--fav-family tag; every other attribute and tag is preserved. Unsetting the last attribute leaves the bare Dock tag (identity is never deleted). Omit to leave favorite untouched. The human path is tag.add/tag.remove of the favorite tag."},"families":{"type":["string","array","null"],"items":{"type":"string"},"description":"Family selector for the attribute write: one Dock family base tag (or a list of them), '#' optional. Omit when the node carries a single Dock family (that family is updated); REQUIRED when it carries proper tags from more than one family -- otherwise dock_families_ambiguous (the tool never picks one for you). A family with no proper Dock tag on the node is refused (dock_family_not_on_node); a family present only via a --deprecated tag does not count. Other families' tags are left alone."},"target_tab":string_null},"required":["dock_handle"],"additionalProperties":False},
+            params_schema={"type":"object","properties":{"dock_handle":handle,"topic":{"type":["string","null"],"description":"New Dock topic (ordinary title text only). Trailing #tags are rejected (use tag.add/remove/rename); a new/changed [ap:] handle is rejected (anchor.point.assign_id assigns, anchor.point.remove_id removes). Existing tags and AP-ID are preserved automatically. Alias: name."},"description":{"type":["string","null"],"description":"New Dock description (the note). Omit/null to leave it untouched. Alias: note."},"local":{"type":["boolean","null"],"description":"Set (true) / unset (false) the LOCAL attribute -- adds/removes the one #‹base›--local-family tag; every other attribute and tag is preserved. Unsetting the last attribute leaves the bare Dock tag (identity is never deleted). Omit to leave locality untouched."},"favorite":{"type":["boolean","null"],"description":"Set (true) / unset (false) the ⭐ FAVORITE attribute -- adds/removes the one #‹base›--fav-family tag; every other attribute and tag is preserved. Unsetting the last attribute leaves the bare Dock tag (identity is never deleted). Omit to leave favorite untouched. The human path is tag.add/tag.remove of the favorite tag."},"families":{"type":["string","array","null"],"items":{"type":"string"},"description":"Family selector for the attribute write: one Dock family base tag (or a list of them), '#' optional. Omit when the node carries a single Dock family (that family is updated); REQUIRED when it carries proper tags from more than one family -- otherwise dock_families_ambiguous (the tool never picks one for you). A family with no proper Dock tag on the node is refused (dock_family_not_on_node); a family present only via a --deprecated tag does not count. Other families' tags are left alone."},"target_tab":string_null},"required":["dock_handle"],"additionalProperties":False},
             returns={"description":"Standardized mutation acknowledgement; the detail echoes local, favorite, attributes (sorted), families_updated and the final tags."},
             examples=({"call":{"verb":"dock.update","params":{"dock_handle":"UUID","local":True}}},{"call":{"verb":"dock.update","params":{"dock_handle":"UUID","favorite":True}}},),
             related=("anchor.dock.demote","anchor.point.assign_id","anchor.point.remove_id"), handler=_update,
-            param_aliases={"node_id":"dock_handle"},
+            param_aliases={"node_id":"dock_handle","name":"topic","note":"description"},
             domain_error_codes=("tags_in_name_rejected","ap_id_mutation_rejected","dock_families_ambiguous","dock_family_not_on_node", "mutation_serialization_timeout"),
         ),
         OperationSpec(
