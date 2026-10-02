@@ -23050,8 +23050,71 @@ def _stale_focus_error_result(result: dict[str, Any]) -> dict[str, Any]:
 #   id=slice-groups@_shape_glimpse_family_return,
 #   slice_labels=nexus--md-preview,
 #   kind=ast,
-#   comment=THE ONE agent-facing output-contract finalizer for the GLIMPSE FAMILY of MCP tools -- its consumers are the glimpse family (workflowy_glimpse), lightning_rod, anchor.dock.render, and slice_group render/sift/merge.render. Given the rich internal result dict every render helper builds, it delivers to the AGENT exactly what the human wants to see -- and nothing redundant. Rule: (1) output_file set -> pass the file-write summary through unchanged (the disk write is the deliverable, not the string). (2) result is not a dict -> already a bare value, pass through. (3) MARKDOWN / RAW-TEXT mode -- a RENDERED TEXT STRING is present -> return it RAW (real newlines, like read_text_file), NOTHING ELSE: preview_markdown (every Markdown-mode render across GLIMPSE live-DOM / slice_group / raw root_uuid / render_spec modal+blob / dom_capture, AND Lightning Rod render_tags/render_search/render_symbols) OR preview_text (the Lightning Rod gather raw-text tag outline, byte-identical to the modal's Gather). The rendered string IS the whole semantic payload in this mode, so no envelope is wanted. This is the single future-proof seam: ANY future raw-text mode just fills preview_text (or preview_markdown) and is delivered raw with ZERO further change here. (4) FULL / UUID mode -- a preview_tree is present -> return the STRUCTURED DICT, preserving preview_tree AND all the genuinely-useful metadata (node_count, depth, _source, render_scope, since_applied, ...), but STRIPPING ONLY the redundant CONTENT twins: `rows` (modal tree-view metadata that duplicates preview_tree) and any stray preview_markdown/preview_text; additionally, when headings_only=True (the compact UUID-harvest pass), strip bulky live-DOM raw `root`/`children` to keep the payload small. Full mode is for structural / UUID work, so the stats ARE wanted here -- only the duplicative rows/markdown clutter is dropped. (5) everything else (errors success:false, push_to_modal acks, gather's structured tag list when preview_text is somehow absent, empty payloads with neither field) -> pass the structured dict through unchanged so failures/acks still signal correctly. The rich internal payloads (rows, render_scope, since_applied, node_count) are LEFT INTACT on the helper returns -- they still flow to the browser/modal WS reply handlers that need them; this finalizer only shapes the AGENT-facing tool return. preview_markdown is checked before preview_text before preview_tree: at most one is ever populated on a given result, so order is belt-and-suspenders. STALE-FOCUS GUARD [ap:XDVDRG]: a Markdown/raw-text result that carries focus_unresolved is NEVER delivered raw -- its always-empty string would read as a legitimately empty view; the structured stale payload is returned instead (success flipped to false, the empty preview twins and modal rows dropped, error + focus_unresolved kept) so the shared family error boundary surfaces the loud stale-focus error. A legitimate empty (empty since-window, no focus_unresolved) still returns its raw '' -- that is the (empty)-stub program's territory, not this guard's.,
+#   comment=THE ONE agent-facing output-contract finalizer for the GLIMPSE FAMILY of MCP tools -- its consumers are the glimpse family (workflowy_glimpse), lightning_rod, anchor.dock.render, and slice_group render/sift/merge.render. Given the rich internal result dict every render helper builds, it delivers to the AGENT exactly what the human wants to see -- and nothing redundant. Rule: (1) output_file set -> pass the file-write summary through unchanged (the disk write is the deliverable, not the string). (2) result is not a dict -> already a bare value, pass through. (3) MARKDOWN / RAW-TEXT mode -- a RENDERED TEXT STRING is present -> return it RAW (real newlines, like read_text_file), NOTHING ELSE: preview_markdown (every Markdown-mode render across GLIMPSE live-DOM / slice_group / raw root_uuid / render_spec modal+blob / dom_capture, AND Lightning Rod render_tags/render_search/render_symbols) OR preview_text (the Lightning Rod gather raw-text tag outline, byte-identical to the modal's Gather). The rendered string IS the whole semantic payload in this mode, so no envelope is wanted. This is the single future-proof seam: ANY future raw-text mode just fills preview_text (or preview_markdown) and is delivered raw with ZERO further change here. (4) FULL / UUID mode -- a preview_tree is present -> return the STRUCTURED DICT, preserving preview_tree AND all the genuinely-useful metadata (node_count, depth, _source, render_scope, since_applied, ...), but STRIPPING ONLY the redundant CONTENT twins: `rows` (modal tree-view metadata that duplicates preview_tree) and any stray preview_markdown/preview_text; additionally, when headings_only=True (the compact UUID-harvest pass), strip bulky live-DOM raw `root`/`children` to keep the payload small. Full mode is for structural / UUID work, so the stats ARE wanted here -- only the duplicative rows/markdown clutter is dropped. (5) everything else (errors success:false, push_to_modal acks, gather's structured tag list when preview_text is somehow absent, empty payloads with neither field) -> pass the structured dict through unchanged so failures/acks still signal correctly. The rich internal payloads (rows, render_scope, since_applied, node_count) are LEFT INTACT on the helper returns -- they still flow to the browser/modal WS reply handlers that need them; this finalizer only shapes the AGENT-facing tool return. preview_markdown is checked before preview_text before preview_tree: at most one is ever populated on a given result, so order is belt-and-suspenders. STALE-FOCUS GUARD [ap:XDVDRG]: a Markdown/raw-text result that carries focus_unresolved is NEVER delivered raw -- its always-empty string would read as a legitimately empty view; the structured stale payload is returned instead (success flipped to false, the empty preview twins and modal rows dropped, error + focus_unresolved kept) so the shared family error boundary surfaces the loud stale-focus error. A legitimate empty (empty since-window, no focus_unresolved) still returns its raw '' when NO recency selection is active -- the (empty) stub then fires at the public funnel (9a); when a recency selection IS active ([ap:TVIIBN] 4e), the Markdown body is passed through the ONE empty-output stub (stub_empty_text_result, caveat C1) and the result opens with ONE '> Recency selection: ...' rule line naming what was chosen and teaching that sort_direction only orders (the structured full/UUID twin carries the same sentence as a top-level recency_header key, no quote marker). The header text is composed ONLY by _recency_header_sentence -- one composer, no second header writer; the browser modal / push / file paths never pass through here and are untouched by construction.,
 # ]
+# [ap:TVIIBN] 4e: the ONE recency-header authority for the agent-facing
+# render return. When a `since`/`recent` selection is ACTIVE on a render
+# (``since_applied`` present in the raw result), the shaped render opens with
+# one explicit line (or carries ``recency_header`` in the structured result)
+# naming what was selected and teaching the 4d(a) rule: sort_direction only
+# orders, it never chooses. Vocabulary mirrors dock.peek's selection header
+# (``describe_dock_peek_selection``). Composed INSIDE the shaper -- the ONE
+# render shaper -- never per verb; the browser modal / push / file paths never
+# pass through here, so they are untouched by construction. The body is passed
+# through the ONE empty-output stub (``stub_empty_text_result``, 9a) BEFORE the
+# header is prepended (sequencing caveat C1), so a header can never sit above
+# a hidden blank body -- an empty window reads as the header plus the literal
+# '(empty)'.
+def _recency_header_sentence(result: dict[str, Any]) -> str | None:
+    """One plain sentence naming the active recency selection, or None.
+
+    Reads only the raw result's ``since_applied`` echo (4d(a): form, count,
+    selection, basis) and the ``render_scope`` sort echo (sort_direction).
+    Pure; returns None whenever no recency selection is active, so renders
+    without one are byte-identical to before.
+    """
+    applied = result.get("since_applied")
+    if not isinstance(applied, dict):
+        return None
+    scope = result.get("render_scope")
+    direction = None
+    if isinstance(scope, dict):
+        raw_direction = scope.get("sort_direction")
+        if raw_direction in ("asc", "desc"):
+            direction = raw_direction
+    dir_note = "asc = oldest first" if direction != "desc" else "desc = newest first"
+    form = applied.get("form")
+    if form == "item_count":
+        count = applied.get("count")
+        if applied.get("selection") == "newest":
+            basis = applied.get("basis") or "modified"
+            return (
+                f"Recency selection: the {count} newest by {basis}; "
+                f"sort_direction only orders these {count} ({dir_note}); "
+                "it never changes which items were chosen."
+            )
+        return (
+            f"Positional selection ('bottom {count}'): the last {count} rows "
+            "of the final render order; under a sort, the direction changes "
+            "which rows that is -- the direction-independent selection is "
+            "'last N'/'newest N'."
+        )
+    if form == "window":
+        return (
+            "Recency window: only items within the window back from the "
+            "NEWEST ITEM IN SCOPE (not the clock); sort_direction only "
+            f"orders ({dir_note}); it never changes which items were chosen."
+        )
+    if form == "curated":
+        return (
+            "Curation selection ('curated'): everything newer than the most "
+            "recently created already-tagged node (the curated cursor); "
+            f"sort_direction only orders ({dir_note}); it never changes "
+            "which items were chosen."
+        )
+    return None
+
+
 def _shape_glimpse_family_return(result, *, output_file, headings_only: bool = False):
     """Shape a GLIMPSE-family internal result into the agent-facing return.
 
@@ -23084,6 +23147,15 @@ def _shape_glimpse_family_return(result, *, output_file, headings_only: bool = F
         # its (always-empty) raw string -- surface the loud structured error.
         if result.get("focus_unresolved"):
             return _stale_focus_error_result(result)
+        # RECENCY HEADER [ap:TVIIBN] 4e: when a recency selection is active,
+        # open the render with ONE explicit rule line. The body first passes
+        # through the ONE empty-output stub (9a) per sequencing caveat C1, so
+        # an empty window reads as the header plus the literal '(empty)' and
+        # the header can never hide a blank body. No selection active ->
+        # byte-identical to before.
+        _header = _recency_header_sentence(result)
+        if _header is not None:
+            return f"> {_header}\n{stub_empty_text_result(_md)}"
         return _md
     _txt = result.get("preview_text")
     if isinstance(_txt, str):
@@ -23103,7 +23175,14 @@ def _shape_glimpse_family_return(result, *, output_file, headings_only: bool = F
         _drop = {"rows", "preview_markdown", "preview_text"}
         if headings_only:
             _drop.update({"root", "children"})
-        return {k: v for k, v in result.items() if k not in _drop}
+        _structured = {k: v for k, v in result.items() if k not in _drop}
+        # RECENCY HEADER [ap:TVIIBN] 4e: the structured twin of the Markdown
+        # header line -- the same sentence as a metadata key (no '> ' quote),
+        # present only when a recency selection is active.
+        _structured_header = _recency_header_sentence(result)
+        if _structured_header is not None:
+            _structured["recency_header"] = _structured_header
+        return _structured
     # Errors / push acks / discovery lists / empty payloads -> unchanged.
     return result
 
@@ -24257,35 +24336,43 @@ async def _glimpse_run_impl(
               on the live-DOM and bare-root_uuid paths, which have no slice
               membership to define "curated".
 
-            * Form C -- ITEM COUNT. ``"last N"`` (or ``"last N items"``), e.g.
-              ``"last 10"``. Keeps the LAST N LEAF nodes of the FINAL render
-              order -- the tail of whatever order is in effect. It is
-              ORTHOGONAL to sort: it needs NO ``sort_by`` (with a chronological
-              sort the tail is the most-recent N under ascending / earliest N
-              under descending; unsorted it is the last N in document order),
+            * Form C -- ITEM COUNT ([ap:TVIIBN] 4d(a)). ``"last N"`` /
+              ``"newest N"`` (or ``"last N items"``), e.g. ``"last 10"``.
+              SELECTS the N NEWEST leaf nodes by the recency basis
+              (``recent_by``; else the presentation ``sort_by`` axis when it
+              is a timestamp, else ``'modified'``) -- whatever the sort
+              direction. It is ORTHOGONAL to sort: it needs NO ``sort_by``,
+              the selected set is the same under ascending and descending,
               and it works on EVERY path (live-DOM, slice_group, root_uuid,
               and the docked modal). It counts LEAVES only -- a node with no
               visible children in the final tree -- so a subtree with K leaves
-              consumes K of the count (first pass: no nestedness weighting).
-              N >= the leaf count returns everything unchanged. A bare
+              consumes K of the count. N >= the leaf count returns everything
+              unchanged. ``"bottom N"`` instead keeps the POSITIONAL tail of
+              the current render order (the legacy ``"last N"`` behavior; an
+              old wire blob without a selection field means this). A bare
               ``"last"`` with no N is a malformed item-count (loud error), NOT
               a time window.
 
-            ``sort_direction`` participates (Forms A/B/C): ascending (the
-            intended mode) keeps the newest tail; descending keeps the oldest
-            tail (a don't-care corner, handled for completeness). The response
+            ``sort_direction`` only ORDERS the selected branches (Forms A/B/C)
+            -- it never changes which branches a recency selection chose; the
+            newest selection is direction-independent by rule. On the
+            consolidated render verbs a ``sort_direction`` without an explicit
+            timestamp ``sort_by`` is a loud ``sort_direction_without_sort_by``
+            error. The response
         echoes a ``since_applied`` block -- ``{form:"window"|"curated",
-        pivot_ts:N}`` for A/B or ``{form:"item_count", count:N}`` for C --
+        pivot_ts:N}`` for A/B or ``{form:"item_count", count:N,
+        selection:"newest"|"bottom", basis:...}`` for C --
         and, when nothing survives, ``empty_window: true`` (a valid answer,
         e.g. once the curation cursor has caught up).
     ancestor_notes: Defaults to False. U6 TEACHING FLAG (ap:E03BN3, Dan's
         ruling): ancestor notes are SUPPRESSED ON CHRONOLOGICAL RENDERS --
         an explicit ``sort_by`` of created OR modified (either direction), or
-        a date-form ``recent`` (a window like '1w', or 'curated') -- where
+        ANY ``recent`` selection (a date window like '1w', 'curated', or an
+        item-count 'last N'/'newest N'/'bottom N') -- where
         every non-leaf of the final render forest (the root included when it
         is a non-leaf) renders HEADING-ONLY and leaf notes print. Member set,
-        ordering and document-order renders (no sort; an item-count 'last N'
-        tail alone) are untouched -- there, ancestor notes genuinely frame
+        ordering and renders with no sort and no recent selection are
+        untouched -- there, ancestor notes genuinely frame
         what follows and stay. Pass ``ancestor_notes: true`` -- the sole
         opt-out -- to include ancestor notes on a chronological render (the
         old behavior). Applies to this tool's server-side cache scopes
@@ -30615,7 +30702,7 @@ def _dock_peek_description_excerpt(root_note: Any) -> str | None:
 #   role=ƒ _render_dock_peek_raw_text(dock_name, root_note, rows, show_ids, show_counts, show_description, max_chars, max_description_chars, root_metrics, recursive, descend_policy, selection, sort, root_uuid, uuid_prefix_collisions, parent_handles),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Pure compact Dock-peek serializer. One globally padded AP-only column over visible rows; blank for missing APs, no column if none. Names are shown in full (trailing #tags included) -- max_chars is an opt-in middle-ellipsis budget, 0/None = unlimited. The Dock's own '> …' description excerpt is budgeted SEPARATELY (max_description_chars, default 256, CF-MST-015; the name budget never touches it and show_description=false still suppresses it entirely). Only the trimmed body indents (four spaces per real node depth) and only while the rows are the plain document-order walk: a recent-N selection or a timestamp sort renders FLAT (a timestamp order is not a tree order), and UTAERZ shows the nesting per row there instead -- one ' ← in ‹parent handle›' hint (the parent's [ap:CORE], else its short UUID) on every row whose parent is not the peeked Dock (parent_handles is the impl's precomputed map; depth stays in the JSON). The header names the selection/order, including 'N completed hidden' whenever the default completed-exclusion removed rows (recency views AND the plain inventory alike, U6/J11). Row handles ([ap:0M6VP8] peek half): rows without an AP-ID show a bracketed short UUID handle in the body by default; show_ids=true adds it to every row; both route through the ONE shortener unique_short_uuid_prefix over the caller's uuid_prefix_collisions index (CF-22/O3), never a second shortener. Four source metrics and Dock/favorite/local/completed flags (marker order ⚓ ⭐ Ⓛ ✓; ⭐ only on a Dock row) with a policy-aware legend. No acquisition, source mutation, document rendering or traversal decisions.,
+#   comment=Pure compact Dock-peek serializer. One globally padded AP-only column over visible rows; blank for missing APs, no column if none. Names are shown in full (trailing #tags included) -- max_chars is an opt-in middle-ellipsis budget, 0/None = unlimited. The Dock's own '> …' description excerpt is budgeted SEPARATELY (max_description_chars, default 256, CF-MST-015; the name budget never touches it and show_description=false still suppresses it entirely). Only the trimmed body indents (four spaces per real node depth) and only while the rows are the plain document-order walk: a recent-N selection or a timestamp sort renders FLAT (a timestamp order is not a tree order), and UTAERZ shows the nesting per row there instead -- one ' ← in ‹parent handle›' hint (the parent's [ap:CORE], else its short UUID) on every row whose parent is not the peeked Dock (parent_handles is the impl's precomputed map; depth stays in the JSON). The header names the selection/order, including 'N completed hidden' whenever the default completed-exclusion removed rows (recency views AND the plain inventory alike, U6/J11); under a recent-N selection [ap:TVIIBN] 4e adds ONE explicit rule line directly below the header (describe_dock_peek_recency_rule, the peek-side twin of the render verbs' _recency_header_sentence): sort_direction only orders the selected rows, it never changes which rows were chosen. Row handles ([ap:0M6VP8] peek half): rows without an AP-ID show a bracketed short UUID handle in the body by default; show_ids=true adds it to every row; both route through the ONE shortener unique_short_uuid_prefix over the caller's uuid_prefix_collisions index (CF-22/O3), never a second shortener. Four source metrics and Dock/favorite/local/completed flags (marker order ⚓ ⭐ Ⓛ ✓; ⭐ only on a Dock row) with a policy-aware legend. No acquisition, source mutation, document rendering or traversal decisions.,
 # ]
 def _render_dock_peek_raw_text(
     *,
@@ -30639,6 +30726,7 @@ def _render_dock_peek_raw_text(
     """Keep one AP-only column left; indent only the trimmed body by node depth."""
     from .dock_peek_metrics import (
         DOCK_PEEK_RECENCY_BASES,
+        describe_dock_peek_recency_rule,
         describe_dock_peek_selection,
         format_dock_peek_metrics,
     )
@@ -30680,6 +30768,11 @@ def _render_dock_peek_raw_text(
         f"{id_note} · detail='full' for JSON"
     )
     lines: list[str] = [header]
+    if recent_active:
+        # [ap:TVIIBN] 4e: ONE explicit rule line right under the header when a
+        # recent-N selection is active -- sort_direction only orders the
+        # selected rows, it never changes which rows were chosen.
+        lines.append(describe_dock_peek_recency_rule(selection, sort))
     if show_description:
         # CF-MST-015: the description excerpt carries its OWN default budget
         # (256 chars, middle-ellipsis); the name budget (max_chars, default
@@ -34445,8 +34538,7 @@ def build_anchor_registry() -> OperationRegistry:
                 "(description = the Dock's metadata-stripped one-line note text, untruncated, null when blank). "
                 "Compact layout: max AP-ID width over displayed rows only, right padding outside the closing bracket, "
                 "one separator space (none if width zero), then four spaces per node depth and the trimmed body "
-                "(flat -- no indentation -- under recent or a timestamp sort_by; the header names the selection/order, "
-                "and each row whose parent is not the peeked Dock carries a ' ← in ‹handle›' parent hint, the parent's "
+                "(flat -- no indentation -- under recent or a timestamp sort_by; the header names the selection/order and, under recent=N, the next line spells the rule out (sort_direction only orders the selected rows, never chooses them), and each row whose parent is not the peeked Dock carries a ' ← in ‹handle›' parent hint, the parent's "
                 "[ap:CORE] or its short UUID). "
                 "The compact '> …' description excerpt is budgeted at 256 chars (middle-ellipsis); names are never budgeted by default. "
                 "UUID handles are body content, never AP-column substitutes: rows without an AP-ID show a bracketed short "
@@ -34490,9 +34582,9 @@ def build_anchor_registry() -> OperationRegistry:
         OperationSpec(
             family="anchor", verb="dock.render",
             cache_backed=True,
-            summary="Render a Dock fully while stopping at every child Dock. Markdown mode (as_markdown, default true) returns the rendered document as a raw Markdown string. recent='last N' | 'newest N' | '1w' | 'curated' keeps only the most recent part. Chronological renders (a sort_by date basis in either direction, or a date-form recent) suppress ancestor notes automatically; ancestor_notes=true includes them. recursive=false renders this Dock and its direct children only (child Docks and plain nodes alike), with descend_policy moot; the pair's names and values are exactly dock.peek's (defaults differ: recursive defaults true, descend_policy stop_at_child_anchors).",
+            summary="Render a Dock fully while stopping at every child Dock. Markdown mode (as_markdown, default true) returns the rendered document as a raw Markdown string. recent is a recency SELECTION: 'last N'/'newest N' keep the N NEWEST leaves by recent_by (the sort_by axis when it is a timestamp, else 'modified'), whatever the direction; 'bottom N' keeps the positional tail of the current order; '1w' etc. are windows back from the newest item in scope; 'curated' keeps everything newer than the curation cursor. sort_direction only orders (asc = oldest first) and never changes what was selected. Chronological renders (a sort_by date basis in either direction, or any recent selection) suppress ancestor notes automatically; ancestor_notes=true includes them. recursive=false renders this Dock and its direct children only (child Docks and plain nodes alike), with descend_policy moot; the pair's names and values are exactly dock.peek's (defaults differ: recursive defaults true, descend_policy stop_at_child_anchors).",
             side_effects=("render","modal_push","artifact_write"), async_mode="never",
-            params_schema={"type":"object","properties":{"dock_handle":handle,"sort_by":{"type":["string","null"],"enum":["none","created","modified",None]},"sort_direction":{"type":"string","enum":["asc","desc"]},"recent":{"type":["string","null"],"description":_RECENT_TOKEN_DESCRIPTION},"recent_by":{"type":["string","null"],"enum":["created","modified",None],"description":_RECENT_BY_DESCRIPTION},"headings_only":{"type":"boolean","description":_HEADINGS_ONLY_DESCRIPTION},"full_uuids":{"type":"boolean","description":"Print FULL 36-char UUIDs in headings-only [id] tokens instead of the short 8-hex handles (the default)."},"as_markdown":{"type":"boolean","description":"true (default): return the rendered document as a raw Markdown string; false: return the established structured render result with preview_tree and metadata."},"output_file":{"type":["string","null"],"description":"Write the rendered Dock document to this Markdown file; a compact file-write summary is returned instead of the content. " + _TOOL_PATH_HOST_RULE},"push_to_modal":{"type":"boolean"},"recursive":{"type":"boolean","default":True,"description":"Depth leg of the traversal pair, with exactly dock.peek's name and values. True (default) = render the whole Dock (today's behavior). False = render this Dock's own heading and note plus each DIRECT child's heading and note, and nothing deeper -- child Docks and plain nodes alike; descend_policy is then moot, exactly as on peek. headings_only still drops the notes."},"descend_policy":{"type":"string","enum":["all","stop_at_child_anchors"],"default":"stop_at_child_anchors","description":"With recursive=true (the default): stop_at_child_anchors (the default) stops at every child Dock (emitted as a visible leaf); all descends into child Docks. Moot under recursive=false. Same traversal vocabulary as dock.peek."},"target_tab":string_null,"ancestor_notes":{"type":"boolean","description":_ANCESTOR_NOTES_DESCRIPTION}},"required":["dock_handle"],"additionalProperties":False},
+            params_schema={"type":"object","properties":{"dock_handle":handle,"sort_by":{"type":["string","null"],"enum":["none","created","modified",None],"description":_SORT_BY_DESCRIPTION},"sort_direction":{"type":"string","enum":["asc","desc"],"description":_SORT_DIRECTION_DESCRIPTION},"recent":{"type":["string","null"],"description":_RECENT_TOKEN_DESCRIPTION},"recent_by":{"type":["string","null"],"enum":["created","modified",None],"description":_RECENT_BY_DESCRIPTION},"headings_only":{"type":"boolean","description":_HEADINGS_ONLY_DESCRIPTION},"full_uuids":{"type":"boolean","description":"Print FULL 36-char UUIDs in headings-only [id] tokens instead of the short 8-hex handles (the default)."},"as_markdown":{"type":"boolean","description":"true (default): return the rendered document as a raw Markdown string; false: return the established structured render result with preview_tree and metadata."},"output_file":{"type":["string","null"],"description":"Write the rendered Dock document to this Markdown file; a compact file-write summary is returned instead of the content. " + _TOOL_PATH_HOST_RULE},"push_to_modal":{"type":"boolean"},"recursive":{"type":"boolean","default":True,"description":"Depth leg of the traversal pair, with exactly dock.peek's name and values. True (default) = render the whole Dock (today's behavior). False = render this Dock's own heading and note plus each DIRECT child's heading and note, and nothing deeper -- child Docks and plain nodes alike; descend_policy is then moot, exactly as on peek. headings_only still drops the notes."},"descend_policy":{"type":"string","enum":["all","stop_at_child_anchors"],"default":"stop_at_child_anchors","description":"With recursive=true (the default): stop_at_child_anchors (the default) stops at every child Dock (emitted as a visible leaf); all descends into child Docks. Moot under recursive=false. Same traversal vocabulary as dock.peek."},"target_tab":string_null,"ancestor_notes":{"type":"boolean","description":_ANCESTOR_NOTES_DESCRIPTION}},"required":["dock_handle"],"additionalProperties":False},
             returns={"description":"Raw Markdown string (as_markdown=true, the default); the established structured render result when as_markdown=false; a file-write summary when output_file is set; or a modal acknowledgement when push_to_modal is set. recursive=false walks one level: the Dock's own heading and note, then each direct child's heading and note, nothing deeper; the traversal pair matches dock.peek's names and values, with render's own defaults (recursive=true, descend_policy=stop_at_child_anchors)."},
             examples=({"call":{"verb":"dock.render","params":{"dock_handle":"UUID","headings_only":True}}},{"call":{"verb":"dock.render","params":{"dock_handle":"UUID","recent":"newest 10","headings_only":True}}},{"call":{"verb":"dock.render","params":{"dock_handle":"UUID","recursive":False}}},),
             related=("anchor.dock.peek","glimpse.run"), handler=_render,
@@ -36208,8 +36300,8 @@ def build_slice_group_registry() -> OperationRegistry:
     )
     common_view_properties = {
         "lens": {"type":["object","string"], "description":"Recursive LensSpec object or JSON object string. Merge operations are union, intersection, and ordered difference (first input minus every later input; the result is always a subset of the first input). For a true symmetric difference (all non-overlapping elements of BOTH sides, e.g. overlapping A and B, neither a subset of the other), compose: difference(union(A,B), intersection(A,B))."},
-        "sort_by": sort_by,
-        "sort_direction": {"type":"string", "enum":["asc","desc"]},
+        "sort_by": dict(sort_by, description=_SORT_BY_DESCRIPTION),
+        "sort_direction": {"type":"string", "enum":["asc","desc"], "description": _SORT_DIRECTION_DESCRIPTION},
         "recent": {"type":["string","null"], "description": _RECENT_TOKEN_DESCRIPTION},
         "recent_by": {"type":["string","null"], "enum":["created","modified",None], "description": _RECENT_BY_DESCRIPTION},
         "headings_only": {"type":"boolean", "description": _HEADINGS_ONLY_DESCRIPTION},
@@ -36266,9 +36358,14 @@ def build_slice_group_registry() -> OperationRegistry:
                 "{kind:'merge', operation:'union'|'intersection'|'difference', "
                 "inputs:[...]}, nestable. A one-atom group lens does NOT "
                 "inherit that group's saved sort. Chronological renders "
-                "(sort_by created/modified, or a date-form recent) suppress "
-                "ancestor notes automatically; ancestor_notes=true includes "
-                "them. Simple forms on lens: group name/{group} → group atom; "
+                "(sort_by created/modified, or any recent selection -- a "
+                "date window, 'curated', or an item-count 'last N'/"
+                "'newest N'/'bottom N') suppress ancestor notes "
+                "automatically; ancestor_notes=true includes them. The "
+                "recency tokens are a SELECTION: 'last N'/'newest N' keep "
+                "the N newest leaves by recent_by, whatever the direction; "
+                "'bottom N' keeps the positional tail; sort_direction only "
+                "orders and never changes what was selected. Simple forms on lens: group name/{group} → group atom; "
                 "{tags,root} → tags atom; {dock[,descend]} or bare Dock handle → "
                 "subtree atom (default stop); {subtree:'UUID'} → subtree atom "
                 "of every descendant; the long {ref,kind,how?,descend?} alias "
@@ -37605,14 +37702,22 @@ _FULL_UUIDS_DESCRIPTION = (
 
 # COORGU: the ONE public description of the recency token (formerly `tail`;
 # `tail` and `since` remain silent aliases). Selection only -- presentation
-# order stays with sort_by/sort_direction.
+# order stays with sort_by/sort_direction. [ap:TVIIBN] 4e: teaches the 4d(a)
+# rule -- 'last N'/'newest N' SELECT the N newest by an explicit basis,
+# 'bottom N' is the positional tail, and the direction never chooses.
 _RECENT_TOKEN_DESCRIPTION = (
-    "Most-recent selection token. Count: 'last N' or 'newest N' (the N most "
-    "recent leaves of the final render order; needs no sort). Time window: "
-    "'1w', '3d', '12h' (measured back from the newest item in scope, not the "
-    "clock). 'curated' (slice-group scope only): everything newer than the "
-    "most recently CREATED already-tagged node -- the untagged material awaiting "
-    "curation."
+    "Most-recent selection token. A SELECTION -- it never reorders; "
+    "presentation order stays with sort_by/sort_direction. Count: 'last N' "
+    "or 'newest N' select the N NEWEST leaves by recent_by (the sort_by axis "
+    "when it is a timestamp, else 'modified') -- whatever the sort direction. "
+    "'bottom N' instead keeps the POSITIONAL tail of the current render "
+    "order (the legacy 'last N' behavior; an old wire blob without a "
+    "selection field means this). Time window: '1w', '3d', '12h' (measured "
+    "back from the newest item in scope, not the clock). 'curated' "
+    "(slice-group scope only): everything newer than the most recently "
+    "CREATED already-tagged node -- the untagged material awaiting "
+    "curation. sort_direction only orders the selected set (asc = oldest "
+    "first) and never changes which items were chosen."
 )
 
 # [ap:TVIIBN] 4d(a): the ONE public description of the recency basis for an
@@ -37621,6 +37726,30 @@ _RECENT_BY_DESCRIPTION = (
     "Recency basis for an item-count recent selection ('last N' / 'newest N'): "
     "'created' | 'modified'. Omitted: the sort_by axis when it is a timestamp, "
     "else 'modified'. Inert for time windows, 'curated' and 'bottom N'."
+)
+
+# [ap:TVIIBN] 4e: the ONE public descriptions of the presentation-sort pair on
+# the render verbs (shared by _render_view_properties, the slice_group
+# common_view_properties, and dock.render's inline schema; dock.peek keeps its
+# own -- a peek may order by recent_by without a sort_by, the render verbs
+# may not). 4d(a) made 'sort_direction without a timestamp sort_by' a LOUD
+# error at this boundary; these texts teach that rule and the
+# selection-vs-order independence it protects.
+_SORT_BY_DESCRIPTION = (
+    "Presentation sort axis: 'created' | 'modified'; 'none' forces document "
+    "order. Omitted on a group scope: the slice group's saved default sort is "
+    "inherited. A timestamp sort_by is also the default recency basis for an "
+    "item-count 'newest' selection when recent_by is omitted."
+)
+_SORT_DIRECTION_DESCRIPTION = (
+    "Presentation order only: 'asc' (default) = oldest first, 'desc' = newest "
+    "first. It NEVER changes which items a recency selection (recent) chose "
+    "-- selection and order are independent. Requires an explicit timestamp "
+    "sort_by ('created'|'modified'): a direction with no sort basis is "
+    "refused loudly (sort_direction_without_sort_by) -- even when a slice "
+    "group's saved default sort would supply one (the guard checks the raw "
+    "call params; pass sort_by explicitly). A recency selection never needs "
+    "it."
 )
 
 # [ap:TVIIBN] 4d(a): THE public sort_direction rule. A direction with no
@@ -37665,13 +37794,15 @@ _SORT_DIRECTION_WITHOUT_SORT_BY_ERROR = "sort_direction_without_sort_by"
 # still applies to them).
 _ANCESTOR_NOTES_DESCRIPTION = (
     "Ancestor notes are suppressed on chronological renders: when sort_by is "
-    "'created' or 'modified' (either direction), or recent is a date window "
-    "('1w') or 'curated', every non-leaf of the final render forest (the root "
+    "'created' or 'modified' (either direction), or recent is any selection "
+    "-- a date window ('1w'), 'curated', or an item-count 'last N'/'newest "
+    "N'/'bottom N' -- every non-leaf of the final render forest (the root "
     "included when it is a non-leaf) renders HEADING-ONLY and leaf notes "
-    "print -- membership and ordering are untouched. Document-order renders "
-    "(no sort; an item-count 'last N' tail alone) keep ancestor notes. Pass "
-    "ancestor_notes: true to include ancestor notes on a chronological render "
-    "(the sole opt-out; default false)."
+    "print -- membership and ordering are untouched. An item-count recent "
+    "selection alone still keeps document-order excerpts unless you also "
+    "pass a sort. Renders with no sort and no recent selection keep ancestor "
+    "notes. Pass ancestor_notes: true to include ancestor notes on a "
+    "chronological render (the sole opt-out; default false)."
 )
 
 
@@ -37682,8 +37813,16 @@ def _render_view_properties() -> dict[str, Any]:
         "as_markdown": {"type": "boolean"},
         "headings_only": {"type": "boolean", "description": _HEADINGS_ONLY_DESCRIPTION},
         "full_uuids": {"type": "boolean", "description": _FULL_UUIDS_DESCRIPTION},
-        "sort_by": {"type": "string", "enum": ["none", "created", "modified"]},
-        "sort_direction": {"type": "string", "enum": ["asc", "desc"]},
+        "sort_by": {
+            "type": "string",
+            "enum": ["none", "created", "modified"],
+            "description": _SORT_BY_DESCRIPTION,
+        },
+        "sort_direction": {
+            "type": "string",
+            "enum": ["asc", "desc"],
+            "description": _SORT_DIRECTION_DESCRIPTION,
+        },
         "recent": {
             "type": "string",
             "description": _RECENT_TOKEN_DESCRIPTION,
@@ -37899,10 +38038,10 @@ def build_glimpse_registry() -> OperationRegistry:
                     "Successful results preserve the established GLIMPSE-family contract: raw Markdown/text strings, structured full/UUID results, modal acknowledgements, or artifact summaries. "
                     "Scope truth table: neither group_handle nor root_handle = live DOM; root_handle only = raw dump; group_handle only = persisted slice group at its saved root; both = the group lens at an override root. "
                     "render_spec='modal' reads and exactly re-projects the dock, including frozen DOM captures; a render-spec object is the paste fallback. push_to_modal writes a server-side scope into the dock, the dual of modal readback: honored for explicit scopes AND for a render_spec blob (routed through the same push funnel; the blob's focus is dropped), invalid for a bare live-DOM call, and refused with an actionable error for render_spec='modal' (cross-tab read-then-push copy is a pending feature). "
-                    "recent (most-recent selection; legacy tail/since accepted) takes 'last N' | 'newest N', a window like '1w', or 'curated'; curated requires group_handle and pivots on creation time. match_scope selects WHERE a tag search reads tags and applies only to a slice-group scope: 'name' (default) = the trailing tag region of the node name, 'name_and_note' = tags anywhere in name or note. Suppression and postfixes follow the same scope (under 'name' they count only in the trailing tag region; the global never-expand tag is trailing-only under every scope). Omitted sort_by inherits a slice group's saved default; 'none' forces document order. headings_only=true in Markdown mode is the compact UUID harvest. "
+                    "recent (most-recent selection; legacy tail/since accepted) takes 'last N' | 'newest N' (the N NEWEST leaves by recent_by -- the sort_by axis when it is a timestamp, else 'modified' -- whatever the direction), 'bottom N' (the positional tail of the current order), a window like '1w' (measured back from the newest item in scope, not the clock), or 'curated' (requires group_handle and pivots on creation time). sort_direction only orders the selected set (asc = oldest first) and never changes which items were chosen. match_scope selects WHERE a tag search reads tags and applies only to a slice-group scope: 'name' (default) = the trailing tag region of the node name, 'name_and_note' = tags anywhere in name or note. Suppression and postfixes follow the same scope (under 'name' they count only in the trailing tag region; the global never-expand tag is trailing-only under every scope). Omitted sort_by inherits a slice group's saved default; 'none' forces document order. headings_only=true in Markdown mode is the compact UUID harvest. "
                     "Low-level descend_policy='stop_at_child_anchors' means stop at child Anchor Docks. "
                     "recursive (default true) is the depth leg of the traversal pair: false on a bare root_handle raw dump renders that root's own heading and note plus each DIRECT child's heading and note, and nothing deeper (child Docks and plain nodes alike; descend_policy is then moot); it is refused loudly for a group_handle scope or a live-DOM render. "
-                    "ancestor_notes (default false) is the U6 teaching flag: chronological renders -- sort_by created/modified in either direction, or a date-form recent window/'curated' -- suppress ancestor notes automatically (every non-leaf of the final render forest, the root included, renders heading-only; leaf notes print); pass ancestor_notes=true to include them. Document-order renders always keep ancestor notes."
+                    "ancestor_notes (default false) is the U6 teaching flag: chronological renders -- sort_by created/modified in either direction, or ANY recent selection (a date window, 'curated', or an item-count 'last N'/'newest N'/'bottom N') -- suppress ancestor notes automatically (every non-leaf of the final render forest, the root included, renders heading-only; leaf notes print); pass ancestor_notes=true to include them. Renders with no sort and no recent selection always keep ancestor notes."
                 )
             },
             examples=(
@@ -38049,7 +38188,7 @@ def build_glimpse_registry() -> OperationRegistry:
                     "FORMAL JSON: [{alias?,title?,url?,spec:{...}}, ...], a single {spec:{...}} wrapper or one bare render_spec blob. The spec fields are kind, root_uuid, group_id, group_name, lightning, focus, match_scope, descend_policy, sort_by, sort_direction, since, headings_only, ancestor_notes, as_markdown, content_format, tree_mode. Rich lenses use {spec:{lightning:{mode:'render_lens',lens:LensSpec}}}; a bare {lens:LensSpec} (optionally with alias/title) is sugar for exactly that; see slice_group.render describe for the separate recursive LensSpec grammar. Both parsers accept stop_at_child_anchors (canonical wire spelling) and stop_at_child_docks (historical lens spelling); formal raw scopes still default to all. No new wire kind. "
                     "OUTPUT mode (the only implemented mode) reads an estate Anchor Point's note LIVE through the one node-read core (direct views skip the note read), extracts the payload from fenced ```json or bare JSON, and renders EVERY entry through the EXISTING server render funnel. An entry may also be a NAMED SLICE GROUP, normalized to a slice spec at its stored root with saved sort/policy, via the same resolution glimpse(group_handle=…) uses. No new render kind, composer path or wire change. A {symbols} entry resolves through render_symbols and follows its global suppression: symbol resolution ignores subtrees under a global-suppress tag (#wfy-suppress, dropped before the 0/1/N decision), and that suppress list needs a connected tab, exactly as render_symbols does. "
                     "Saved focus is HONORED: {mode:'row'} renders that row's option-Y view and {mode:'rows'} the minimal covering-subtree selection, exactly as the modal readback does; a saved focus that cannot be resolved fails that entry LOUDLY (focus_intent_lost / slice_row_stale), never a silent whole-scope fallback. A raw_root entry at an Anchor Dock passes through with NO teaching error (every entry is treated as allow_anchor_dock=true). "
-                    "Per-call view overrides (as_markdown / headings_only / sort_by / sort_direction / recent) are TRI-STATE — unset inherits each entry's own saved view — and apply to every entry via the one normalized override path (with_view_overrides + the loud focus guards; sort_direction counts only alongside sort_by). "
+                    "Per-call view overrides (as_markdown / headings_only / sort_by / sort_direction / recent / recent_by) are TRI-STATE — unset inherits each entry's own saved view — and apply to every entry via the one normalized override path (with_view_overrides + the loud focus guards; sort_direction without an explicit timestamp sort_by is the loud sort_direction_without_sort_by error — the guard checks the raw call params, even where an entry's saved sort is a timestamp). "
                     "RESULT: one document per entry, payload order, each with its alias/title heading + a one-line render_scope echo — assembled into ONE Markdown string when every rendered entry is Markdown, else a structured dict with per-entry documents/results. output_file writes to disk with a COMPACT ACK: an existing DIRECTORY (one estate-NN-<name>.md per entry), a PATTERN with {index}/{alias}/{title} placeholders (per-entry files), or a PLAIN PATH (the assembled document); estate never creates directories and its disk writes are Markdown-only. "
                     + _TOOL_PATH_HOST_RULE + " "
                     "PER-ENTRY LOUD FAILURES: an unresolvable group handle, a root not in cache, a stale focus or a rejected override combination produces an error block for that entry while the others still render; only a zero-render run returns a top-level error. "
