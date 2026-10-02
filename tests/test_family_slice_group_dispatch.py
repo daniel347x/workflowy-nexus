@@ -216,7 +216,7 @@ def test_legacy_list_slice_groups_defaults_compact_with_full_escape(monkeypatch)
     assert calls[1] == ("core", "t")
 
 
-def test_render_exposes_ancestor_notes_sift_and_merge_render_do_not(monkeypatch):
+def test_all_three_lens_surfaces_expose_ancestor_notes(monkeypatch):
     """U6 (ap:E03BN3) + [ap:I506WY] (unit 5g): ALL THREE lens surfaces --
     render, sift, and merge.render -- expose the ancestor_notes flag. Since
     5g the flag on a lens render is ALSO the opt-out of the lens-scaffold
