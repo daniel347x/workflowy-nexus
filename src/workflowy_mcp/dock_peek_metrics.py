@@ -70,6 +70,46 @@ def build_dock_peek_index(
     return ordered, metrics
 
 
+# @beacon[
+#   id=dock-peek@render-source-metrics,
+#   role=ƒ build_render_source_metrics(nodes_by_id, root_ids),
+#   slice_labels=glimpse-render,nexus--mcp-api,nexus--anchors,
+#   kind=ast,
+#   comment=THE render-side source-metrics index ([ap:UH0UOU]): the SAME
+#   build_dock_peek_index bottom-up aggregator, merged over every top-level
+#   root of one render, so rendered headings carry dock.peek's four-field
+#   vocabulary (▸children · desc · self · tree) from the ONE metrics engine
+#   -- counts and byte totals cover the FULL pinned-cache subtree
+#   (completed/suppressed descendants included), never the filtered render
+#   forest, exactly dock.peek's semantics. Roots absent from the map are
+#   skipped (DOM-capture fail-soft); ids missing from the result stay
+#   unknown (the composer prints explicit '?' fields, never silent zeros).
+#   Consumed via RenderPolicy.source_metrics at the composer's ONE
+#   heading-metadata emitter. Pure; no I/O.,
+# ]
+def build_render_source_metrics(
+    nodes_by_id: Mapping[str, Mapping[str, Any]] | None,
+    root_ids: Any,
+) -> dict[str, dict[str, int]]:
+    """Merge :func:`build_dock_peek_index` metrics over a render's top roots.
+
+    One call per render, beside ``build_direct_child_counts`` over the same
+    pinned cache map. Top-level siblings own disjoint subtrees, so per-root
+    merges never double-count. A cycle in the source topology still fails
+    loudly (the index builder's own guard).
+    """
+    metrics: dict[str, dict[str, int]] = {}
+    if not nodes_by_id:
+        return metrics
+    for root_id in root_ids or ():
+        root_key = str(root_id or "")
+        if not root_key or root_key in metrics or root_key not in nodes_by_id:
+            continue
+        _ordered, root_metrics = build_dock_peek_index(nodes_by_id, root_key)
+        metrics.update(root_metrics)
+    return metrics
+
+
 DOCK_PEEK_RECENCY_BASES = ("created", "modified")
 DOCK_PEEK_SORT_KEYS = ("none",) + DOCK_PEEK_RECENCY_BASES
 DOCK_PEEK_SORT_DIRECTIONS = ("asc", "desc")

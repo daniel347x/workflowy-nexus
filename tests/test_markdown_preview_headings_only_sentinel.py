@@ -140,7 +140,10 @@ def test_headings_only_file_node_still_resets_to_h1():
     lines = out.splitlines()
 
     assert "# [outer-1] Outer ▸?" in lines
-    assert "# [file-1] foo.md ▸?" in lines
+    # [ap:UH0UOU] the file node's note opens with a Path: header -- a managed
+    # source line -- so it carries NO end-of-line metadata (not even ▸?).
+    assert "# [file-1] foo.md" in lines
+    assert "# [file-1] foo.md ▸" not in out
     assert "# [fchild-1] Inside File ▸?" in lines
 
 

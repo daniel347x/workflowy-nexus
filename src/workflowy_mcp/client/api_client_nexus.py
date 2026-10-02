@@ -6402,7 +6402,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=carto-rev-md-preview@materialize-from-document-forest,
     #   slice_labels=nexus--md-preview,glimpse-render,
     #   kind=ast,
-    #   comment=Phase 0.5 Step 5 (ap:EXECLDG) the SHARED MATERIALIZER CORE: build a MaterializedRenderDocument from a concrete document_forest + a (canonical or None) focus. This is the ONE place row construction, focus resolution (exact-or-error), render_forest construction, and render-forest-keyed policy live -- the producers (render_stage2_filter_sort, _render_slice_row_view, compose_markdown_modal_view, the DOM-capture dispatch, and -- Unit C, ap:W53A69 -- the bare live-DOM GLIMPSE compose in workflowy_glimpse, BOTH its in-memory and output_file-fallback sites) differ ONLY in how they obtain document_forest and converge here. OWNS: (1) document_rows via _iter_markdown_focus_rows over the UNPRUNED document_forest (focus never shrinks the top-half list); (2) focus resolution via _resolve_focus_index_path + _node_uuid_at_index_path round-trip -- a canonical focus that fails to resolve raises FocusResolutionError (exact-or-error §5-Correction#3/§9; NO whole-document / first-occurrence / uuid-set degrade), a root-row focus (top-level node, empty ancestor_path) is treated as the whole rooted document, and None renders the whole document; (3) render_forest via a NOTE-PRESERVING option-Y builder (_focused_render_forest_with_origin) that keeps every retained note INTACT (v3.1 hazard-a) and records each render node's ORIGIN document index_path so policy can be re-keyed exactly; (4) policy_by_occurrence: rebase VALUES computed from the UNPRUNED document_forest (hazard-b immune) then RE-KEYED to render-forest coords via the origin map (v3.3 #2) -- NOT recomputed over the pruned tree (which would lose an off-path sibling's shallower depth) -- PLUS the cause-labeled body-suppression sets: breadcrumb (focus spine, occurrence-keyed), deprecated (uuid-keyed), and, when the producer passes chronological=True, the U6 CHRONOLOGICAL-ANCESTOR cause (ap:E03BN3, Dan's ruling 'any chronological sort of any form never displays ancestor notes'): the occurrence/index-path-keyed STRICT PREFIXES of collect_leaf_branches(render_forest) -- every non-leaf of the FINAL forest (root included when non-leaf) renders heading-only, leaf notes print, computed ONLY here (never uuid-keyed, never producer-side; the ancestor_notes teaching opt-out is folded into the boolean by the producer); (5) focused node_count/depth over render_forest. Pure: builds shadow dicts; the input document_forest is never mutated. WIRED since Phase 0.5 Steps 6-12b (ap:S12BREMAIN / ap:S12BSURG): every production render path materializes through it, and the composer (_build_markdown_preview_from_tree) is focus-agnostic, consuming render_forest + policy_by_occurrence.,
+    #   comment=Phase 0.5 Step 5 (ap:EXECLDG) the SHARED MATERIALIZER CORE: build a MaterializedRenderDocument from a concrete document_forest + a (canonical or None) focus. This is the ONE place row construction, focus resolution (exact-or-error), render_forest construction, and render-forest-keyed policy live -- the producers (render_stage2_filter_sort, _render_slice_row_view, compose_markdown_modal_view, the DOM-capture dispatch, and -- Unit C, ap:W53A69 -- the bare live-DOM GLIMPSE compose in workflowy_glimpse, BOTH its in-memory and output_file-fallback sites) differ ONLY in how they obtain document_forest and converge here. OWNS: (1) document_rows via _iter_markdown_focus_rows over the UNPRUNED document_forest (focus never shrinks the top-half list); (2) focus resolution via _resolve_focus_index_path + _node_uuid_at_index_path round-trip -- a canonical focus that fails to resolve raises FocusResolutionError (exact-or-error §5-Correction#3/§9; NO whole-document / first-occurrence / uuid-set degrade), a root-row focus (top-level node, empty ancestor_path) is treated as the whole rooted document, and None renders the whole document; (3) render_forest via a NOTE-PRESERVING option-Y builder (_focused_render_forest_with_origin) that keeps every retained note INTACT (v3.1 hazard-a) and records each render node's ORIGIN document index_path so policy can be re-keyed exactly; (4) policy_by_occurrence: rebase VALUES computed from the UNPRUNED document_forest (hazard-b immune) then RE-KEYED to render-forest coords via the origin map (v3.3 #2) -- NOT recomputed over the pruned tree (which would lose an off-path sibling's shallower depth) -- PLUS the cause-labeled body-suppression sets: breadcrumb (focus spine, occurrence-keyed), deprecated (uuid-keyed), and, when the producer passes chronological=True, the U6 CHRONOLOGICAL-ANCESTOR cause (ap:E03BN3, Dan's ruling 'any chronological sort of any form never displays ancestor notes'): the occurrence/index-path-keyed STRICT PREFIXES of collect_leaf_branches(render_forest) -- every non-leaf of the FINAL forest (root included when non-leaf) renders heading-only, leaf notes print, computed ONLY here (never uuid-keyed, never producer-side; the ancestor_notes teaching opt-out is folded into the boolean by the producer); (5) focused node_count/depth over render_forest. Pure: builds shadow dicts; the input document_forest is never mutated. WIRED since Phase 0.5 Steps 6-12b (ap:S12BREMAIN / ap:S12BSURG): every production render path materializes through it, and the composer (_build_markdown_preview_from_tree) is focus-agnostic, consuming render_forest + policy_by_occurrence. The policy also carries the producer-built source-graph facts (direct_child_counts / uuid_prefix_collisions / full_uuid_headings and -- [ap:UH0UOU] -- source_metrics, the four-field headings-vocabulary index each producer builds once from its pinned cache map and forwards through the source_metrics param).,
     # ]
     def materialize_from_document_forest(
         cls,
@@ -6414,6 +6414,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         uuid_prefix_collisions: "dict[str, list[str]] | None" = None,
         full_uuid_headings: bool = False,
         chronological: bool = False,
+        source_metrics: "dict[str, dict[str, dict[str, int]]] | None" = None,
     ) -> Any:
         """Build a ``MaterializedRenderDocument`` from a document forest + focus.
 
@@ -6792,6 +6793,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # emission site).
             uuid_prefix_collisions=uuid_prefix_collisions,
             full_uuid_headings=bool(full_uuid_headings),
+            # [ap:UH0UOU]: the four-field headings vocabulary rides the SAME
+            # policy channel as the child counts (producer-computed once from
+            # the pinned cache; the composer's ONE heading-metadata emitter
+            # consumes it, exempting managed source lines).
+            source_metrics=source_metrics,
         )
 
         # (5) FOCUSED STATS over render_forest.
@@ -7071,14 +7077,61 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 render_forest.append(built)
         return render_forest, render_to_doc
 
+    # @beacon[
+    #   id=md-preview@headings-line-metadata,
+    #   role=ƒ _headings_line_metadata_suffix(node_uuid, note, render_policy),
+    #   slice_labels=nexus--md-preview,glimpse-render,
+    #   kind=ast,
+    #   comment=THE ONE headings-only end-of-line metadata emitter
+    #   ([ap:UH0UOU]): every covered surface's heading suffix comes from HERE
+    #   and nowhere else. One vocabulary with dock.peek: when the policy
+    #   carries the render's source_metrics index, the suffix is exactly
+    #   format_dock_peek_metrics over the same build_dock_peek_index engine
+    #   (counts/bytes cover the FULL pinned-cache subtree -- completed and
+    #   suppressed descendants included, never the filtered render forest).
+    #   THE EXEMPTION: a managed source line (managed_metadata.
+    #   is_managed_source_line -- a Cartographer/beacon source-map marker in
+    #   the note's FIRST line) is source code and carries NONE of it, not
+    #   even the legacy child count; an unmanaged parent of a managed subtree
+    #   still shows its metrics (they legitimately include the managed
+    #   descendants). No index in hand (an ad-hoc render with no cache
+    #   operand) keeps the prior child-count-only suffix byte-for-byte; a
+    #   uuid missing from a present index renders explicit '?' fields, never
+    #   a silent zero. Pure; no I/O.,
+    # ]
     @classmethod
+    def _headings_line_metadata_suffix(
+        cls, node_uuid: str, note: str, render_policy: Any
+    ) -> str:
+        """Compose the headings-only end-of-line suffix for ONE heading.
+
+        See the beacon block above for the contract. Called only for
+        uuid-bearing headings (uuid-less synthetic display headings get no
+        metadata, as before).
+        """
+        from ..managed_metadata import is_managed_source_line
+
+        if is_managed_source_line(note):
+            return ""
+        metrics_index = getattr(render_policy, "source_metrics", None)
+        if not metrics_index:
+            from ..node_child_counts import format_child_count_suffix
+
+            return format_child_count_suffix(
+                node_uuid, getattr(render_policy, "direct_child_counts", None)
+            )
+        from ..dock_peek_metrics import format_dock_peek_metrics
+
+        return format_dock_peek_metrics(metrics_index.get(node_uuid))
+
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus._build_markdown_preview_from_tree-1m02,
     #   role=ƒ _build_markdown_preview_from_tree(cls, nodes),
     #   slice_labels=nexus--md-preview,glimpse-render,
     #   kind=ast,
-    #   comment=Unified interleaved markdown-preview walk for GLIMPSE markdown mode + output_file write AND the docked Markdown modal (via compose_markdown_modal_view). Renders Markdown-mapped files (per-file H1 rebase) AND non-Markdown structural subtrees in one pass, with file-exit re-anchoring and MARKDOWN reset sentinel. The root_in_non_md_file seed (default False) lets a caller mark the render ROOT as living inside a non-Markdown source file when its FILE node is above the received tree (zoom-inside-.py fix) so source '#'-comment notes are not mis-promoted to headings; visible in-tree file boundaries still re-seed their own subtrees. SOLE renderer (the JS twin collectVisibleMarkdownTree was deleted July 2026). Headings-only [id] tokens print the node's SHORT resolver-compatible handle (8 hex, lengthened just enough when ambiguous across the policy's uuid_prefix_collisions index; the full_uuids opt-in rides RenderPolicy.full_uuid_headings) -- the ONE heading-id emission site ([ap:0M6VP8], CF-22/O3).,
+    #   comment=Unified interleaved markdown-preview walk for GLIMPSE markdown mode + output_file write AND the docked Markdown modal (via compose_markdown_modal_view). Renders Markdown-mapped files (per-file H1 rebase) AND non-Markdown structural subtrees in one pass, with file-exit re-anchoring and MARKDOWN reset sentinel. The root_in_non_md_file seed (default False) lets a caller mark the render ROOT as living inside a non-Markdown source file when its FILE node is above the received tree (zoom-inside-.py fix) so source '#'-comment notes are not mis-promoted to headings; visible in-tree file boundaries still re-seed their own subtrees. SOLE renderer (the JS twin collectVisibleMarkdownTree was deleted July 2026). Headings-only [id] tokens print the node's SHORT resolver-compatible handle (8 hex, lengthened just enough when ambiguous across the policy's uuid_prefix_collisions index; the full_uuids opt-in rides RenderPolicy.full_uuid_headings) -- the ONE heading-id emission site ([ap:0M6VP8], CF-22/O3). The same headings-only emission point composes the END-OF-LINE METADATA ([ap:UH0UOU]) through the ONE emitter _headings_line_metadata_suffix: dock.peek's four-field vocabulary (▸children · desc:N · self: · tree:) from RenderPolicy.source_metrics, the legacy child-count-only suffix without an index, and NOTHING on a managed source line (Cartographer/beacon markers in the note's first line).,
     # ]
+    @classmethod
     def _build_markdown_preview_from_tree(
         cls,
         nodes: list[dict[str, Any]] | None,
@@ -7880,7 +7933,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 if headings_only:
                     _ho_uuid = str(node.get("id") or node.get("uuid") or "")
                     if _ho_uuid:
-                        from ..node_child_counts import format_child_count_suffix
 
                         # SHORT HEADING IDS ([ap:0M6VP8] part a + CF-22/O3):
                         # the bracketed id prints the node's short
@@ -7902,8 +7954,20 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                 _ho_uuid,
                                 getattr(render_policy, "uuid_prefix_collisions", None),
                             )
-                        name = f"[{_ho_id}] {name}" + format_child_count_suffix(
-                            _ho_uuid, getattr(render_policy, "direct_child_counts", None)
+                        # END-OF-LINE METADATA ([ap:UH0UOU]): ONE emitter for
+                        # the whole suffix -- dock.peek's four-field
+                        # vocabulary when the policy carries the render's
+                        # source_metrics index, the legacy child-count-only
+                        # suffix when it does not, and NOTHING on a managed
+                        # source line (Cartographer/beacon markers in the
+                        # note's first line -- that line is source code).
+                        name = (
+                            f"[{_ho_id}] {name}"
+                            + cls._headings_line_metadata_suffix(
+                                _ho_uuid,
+                                str(node.get("note") or ""),
+                                render_policy,
+                            )
                         )
                 raw_note = str(node.get("note") or "")
                 # OCCURRENCE-KEYED BODY SUPPRESSION -- POLICY-DRIVEN ONLY (3b).
@@ -8824,6 +8888,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         uuid_prefix_collisions: "dict[str, list[str]] | None" = None,
         full_uuid_headings: bool = False,
         chronological: bool = False,
+        source_metrics: "dict[str, dict[str, dict[str, int]]] | None" = None,
     ) -> str:
         """Render one slice tree-view row's option-Y Markdown view.
 
@@ -8934,6 +8999,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             uuid_prefix_collisions=uuid_prefix_collisions,
             full_uuid_headings=full_uuid_headings,
             chronological=chronological,
+            # [ap:UH0UOU]: per-row views honor the SAME four-field headings
+            # facts as the full-document render (the callers forward both).
+            source_metrics=source_metrics,
         )
         markdown = cls._build_markdown_preview_from_tree(
             _mrd.render_forest,
@@ -9669,6 +9737,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # SAME once-per-context channel as the child counts (the DOM modal has
         # no full_uuids wire knob; headings always print the short form here).
         from .api_client_nexus import build_uuid_prefix_collisions
+        from ..dock_peek_metrics import build_render_source_metrics
 
         return {
             "root": root,
@@ -9682,6 +9751,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # never computed from the filtered/pruned render tree.
             "direct_child_counts": build_direct_child_counts(cache_by_id),
             "uuid_prefix_collisions": build_uuid_prefix_collisions(cache_by_id),
+            # [ap:UH0UOU]: the four-field headings vocabulary over the same
+            # cache map, rooted at the render root (GLIMPSE==modal parity).
+            "source_metrics": build_render_source_metrics(
+                cache_by_id,
+                [str(render_root.get("id") or render_root.get("uuid") or "")],
+            ),
             "abs_overrides": abs_overrides,
             "cache_stale": cache_stale,
             "stale_nodes": stale_nodes,
@@ -10054,6 +10129,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             deprecated_ids=None,  # DOM modal has no Phase-2 DEPBOD set
             direct_child_counts=ctx.get("direct_child_counts"),
             uuid_prefix_collisions=ctx.get("uuid_prefix_collisions"),
+            source_metrics=ctx.get("source_metrics"),
             chronological=_chronological_mv,
         )
         markdown = self._build_markdown_preview_from_tree(
@@ -10560,8 +10636,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
                         _ho_policy = None
                         _ho_counts = None
+                        _ho_source_metrics = None
                         if headings_only:
                             from ..cache_render_spec import RenderPolicy
+                            from ..dock_peek_metrics import build_render_source_metrics
                             from ..node_child_counts import build_direct_child_counts
                             from .api_client_nexus import build_uuid_prefix_collisions
 
@@ -10570,6 +10648,17 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             # branch feeds the SAME index to the materializer.
                             _ho_counts = build_direct_child_counts(
                                 self._modal_cache_nodes_by_id()
+                            )
+                            # [ap:UH0UOU]: the four-field headings vocabulary,
+                            # over the same cache map rooted at this render's
+                            # top-level preview nodes.
+                            _ho_source_metrics = build_render_source_metrics(
+                                self._modal_cache_nodes_by_id(),
+                                [
+                                    str(n.get("id") or n.get("uuid") or "")
+                                    for n in preview_nodes
+                                    if isinstance(n, dict)
+                                ],
                             )
                             # [ap:0M6VP8] part a: heading ids print SHORT (the
                             # same authority every other surface uses), lengthened
@@ -10585,6 +10674,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                     )
                                 ),
                                 full_uuid_headings=bool(full_uuids),
+                                source_metrics=_ho_source_metrics,
                             )
                         if as_markdown:
                             # ROOT REGIME SEED (zoom-inside-source-file fix),
@@ -10697,6 +10787,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                     False if _ho_policy is None
                                     else _ho_policy.full_uuid_headings
                                 ),
+                                # [ap:UH0UOU]: the same four-field headings facts.
+                                source_metrics=_ho_source_metrics,
                                 deprecated_ids=None,  # live DOM has no Phase-2 DEPBOD set
                                 chronological=_chronological_gl,
                             )
@@ -10834,6 +10926,22 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                     direct_child_counts=(
                                         build_direct_child_counts(_of_since_cache)
                                         if headings_only else None
+                                    ),
+                                    # [ap:UH0UOU]: the on-disk .md keeps matching
+                                    # the returned preview byte-for-byte (the same
+                                    # four-field headings facts the in-memory path
+                                    # carries).
+                                    source_metrics=(
+                                        build_render_source_metrics(
+                                            _of_since_cache,
+                                            [
+                                                str(n.get("id") or n.get("uuid") or "")
+                                                for n in _of_sorted_nodes
+                                                if isinstance(n, dict)
+                                            ],
+                                        )
+                                        if headings_only and _of_since_cache
+                                        else None
                                     ),
                                     deprecated_ids=None,
                                     chronological=_chronological_gl,

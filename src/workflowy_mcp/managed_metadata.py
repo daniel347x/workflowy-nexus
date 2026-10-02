@@ -18,6 +18,10 @@ Three queries over one registry (deterministic order = the registry order):
   kinds only: the text behind ``server._promote_mapped_metadata_reason``'s
   refusal detail (byte-identical: the same prefixes the old
   ``_PROMOTE_MAPPED_METADATA_RE`` always matched).
+- ``is_managed_source_line(note)`` -- the SOURCE-MAP MARKER question
+  ([ap:UH0UOU]): does the note's FIRST line carry a Cartographer/beacon
+  source-map marker, i.e. is this line source code? The headings-only
+  end-of-line metadata is suppressed on such lines.
 
 Guards:
 
@@ -62,6 +66,7 @@ __all__ = [
     "detect_managed_metadata",
     "detect_trail_skip_metadata",
     "first_refuse_guard_hit",
+    "is_managed_source_line",
 ]
 
 
@@ -302,3 +307,53 @@ def first_refuse_guard_hit(first_line: str) -> Optional[str]:
     """
     match = _REFUSE_FIRST_LINE_RE.match(first_line or "")
     return match.group(1) if match else None
+
+
+# ---------------------------------------------------------------------------
+# The source-map marker query ([ap:UH0UOU]).
+# ---------------------------------------------------------------------------
+
+# A note whose FIRST line opens with one of these is a Cartographer/beacon
+# source-map artifact: the display stripper
+# (WorkFlowyClientNexus._strip_cartographer_metadata_from_note_for_preview)
+# strips exactly these block shapes. ``@beacon[`` is the orphaned-residue
+# first line the refuse guard deliberately excludes but the display stripper
+# strips; here it is the same "this is source code" signal.
+_SOURCE_MARKER_PREFIXES = ("AST_QUALNAME:", "MD_PATH:", "BEACON (", "@beacon[")
+
+
+# @beacon[
+#   id=mcp-api@managed-source-line,
+#   role=ƒ is_managed_source_line(note),
+#   slice_labels=nexus--anchors,nexus--mcp-api,glimpse-render,
+#   kind=ast,
+#   comment=THE source-map marker test ([ap:UH0UOU]): True iff the note's
+#   FIRST line carries a Cartographer/beacon source-map marker --
+#   AST_QUALNAME: / MD_PATH: / BEACON ( / @beacon[ prefixes (the shapes the
+#   display stripper strips; the first three are also the refuse guard's
+#   first-line set) or a Path:/Root: header whose first whitespace-delimited
+#   token is exactly "Path:" or "Root:" (byte-identical to
+#   parse_path_or_root_from_note's first-line grammar, mirrored here to keep
+#   this module import-light -- the same mirror discipline as
+#   _REFUSE_FIRST_LINE_RE). This is the "the line is source code" signal the
+#   headings-only end-of-line metadata exemption keys on: the composer's ONE
+#   heading-metadata emitter suppresses the whole four-field vocabulary on
+#   such lines. Markers below line 1 are prose, never managed. Pure; no I/O.,
+# ]
+def is_managed_source_line(note: Optional[str]) -> bool:
+    """Does the note's FIRST line carry a Cartographer/beacon source marker?
+
+    The [ap:UH0UOU] exemption test: a mapped-source line (an AST node, a
+    mapped FILE/FOLDER/ROOT node, a Markdown dummy block, beacon residue)
+    carries none of the headings-only end-of-line metadata. Only line 1
+    counts -- the same first-line-only discipline as the refuse guard and
+    ``parse_path_or_root_from_note``.
+    """
+    lines = (note or "").splitlines()
+    first = lines[0].strip() if lines else ""
+    if not first:
+        return False
+    if first.startswith(_SOURCE_MARKER_PREFIXES):
+        return True
+    token = first.split(None, 1)[0]
+    return token in ("Path:", "Root:")
