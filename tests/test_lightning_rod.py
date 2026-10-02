@@ -56,6 +56,7 @@ from workflowy_mcp.f8_slice_policy import (  # noqa: E402
     extract_tags_from_text,
 )
 from workflowy_mcp.lightning_rod_search import (  # noqa: E402
+    build_line_span_matcher,
     build_search_predicate,
     LightningRodQueryError,
 )
@@ -436,3 +437,68 @@ def test_search_bare_negation_token_is_degenerate():
     # A query that parses to no usable positive/negative term is degenerate.
     with pytest.raises(LightningRodQueryError):
         build_search_predicate("-")
+
+
+# ---------------------------------------------------------------------------
+# build_line_span_matcher -- the grep tiers' per-line span matcher
+# ([ap:47B7WO]); shares _smart_terms with build_search_predicate and returns
+# the ONE span contract note_lines.search_note_documents consumes.
+# ---------------------------------------------------------------------------
+
+def test_line_span_matcher_smart_positive_terms_and_line_locality():
+    matcher = build_line_span_matcher("dell monitor")
+    assert matcher("Dell UltraSharp monitor arm") == [(0, 4), (16, 23)]
+    assert matcher("dell only") == [(0, 4)]
+    assert matcher("nothing here") == []
+    # A negated term never marks a line (node level enforced it already).
+    matcher = build_line_span_matcher("dell -monitor")
+    assert matcher("dell monitor") == [(0, 4)]
+    assert matcher("just dell") == [(5, 9)]
+
+
+def test_line_span_matcher_or_groups_any_positive_term_hits():
+    matcher = build_line_span_matcher("invoice OR receipt")
+    assert matcher("the INVOICE") == [(4, 11)]
+    assert matcher("a receipt") == [(2, 9)]
+    assert matcher("neither") == []
+
+
+def test_line_span_matcher_phrase_term_spans_contiguous_text():
+    matcher = build_line_span_matcher('"27 inch monitor"')
+    assert matcher('got a 27 INCH MONITOR today') == [(6, 21)]
+    assert matcher("27 inch or monitor") == []
+
+
+def test_line_span_matcher_glob_spans_the_concrete_match():
+    matcher = build_line_span_matcher("inv*2026")
+    spans = matcher("see INV-88-2026 filing")
+    assert spans == [(4, 15)]
+    # A bracketed contains-glob spans exactly the inner literal.
+    matcher = build_line_span_matcher("*deploy*")
+    assert matcher("redeploy now") == [(2, 8)]
+    # A degenerate all-wildcard glob spans the whole line.
+    matcher = build_line_span_matcher("*")
+    assert matcher("anything") == [(0, 8)]
+
+
+def test_line_span_matcher_regex_is_line_local_ignorecase_without_dotall():
+    matcher = build_line_span_matcher(r"error\d+", query_mode="regex")
+    assert matcher("first ERROR42 then error99") == [(6, 13), (19, 26)]
+    assert matcher("no digits error") == []
+    # A cross-line DOTALL pattern admitted the node at the node level but
+    # must hit NO single line here -- the caller's D6 marker covers it.
+    matcher = build_line_span_matcher("alpha.end", query_mode="regex")
+    assert matcher("start alpha") == []
+    assert matcher("end beta") == []
+
+
+def test_line_span_matcher_errors_mirror_the_predicate_builder():
+    with pytest.raises(LightningRodQueryError):
+        build_line_span_matcher("   ")
+    with pytest.raises(LightningRodQueryError):
+        build_line_span_matcher("([unclosed", query_mode="regex")
+    with pytest.raises(LightningRodQueryError):
+        build_line_span_matcher("x", query_mode="fuzzy")
+    # A query the predicate accepts, the matcher accepts too.
+    build_search_predicate("inv*2026")
+    build_line_span_matcher("inv*2026")

@@ -165,7 +165,7 @@ def test_slice_row_reuses_supplied_counts_after_option_y_pruning():
     ("anchor", "dock.render", {"dock_handle": R, "headings_only": True}),
     ("lightning_rod", "render_search", {"root_handle": R, "query": "Alpha", "headings_only": True}),
     ("lightning_rod", "render_tags", {"root_handle": R, "tags": ["view"], "headings_only": True}),
-    ("slice_group", "sift", {"lens": {"kind": "subtree", "root_handle": R}, "query": "Alpha"}),
+    ("slice_group", "sift", {"lens": {"kind": "subtree", "root_handle": R}, "query": "Alpha", "tier": "headings"}),
 ])
 def test_public_family_paths_disclose_hidden_descendants(monkeypatch, family, verb, params):
     setup(monkeypatch)

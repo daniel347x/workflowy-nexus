@@ -156,6 +156,130 @@ def _smart_group_matches(group: list[dict[str, Any]], text_lower: str) -> bool:
     return True
 
 
+def _glob_span_pattern(text: str) -> str:
+    """Translate a ``#``-free glob body into an UNANCHORED span regex.
+
+    ``*`` becomes a lazy join between the concrete segments and ``?`` any one
+    character, so ``re.search`` finds the leftmost CONCRETE match -- the span
+    a crop window can centre on. A leading/trailing ``*`` (the ``contains``
+    bracketing ``_term_matches`` applies) is dropped first, so ``*term*``
+    spans exactly ``term``. Pure; no I/O.
+    """
+    pieces: list[str] = []
+    for ch in text:
+        if ch == "*":
+            pieces.append("\x00")
+        elif ch == "?":
+            pieces.append(".")
+        else:
+            pieces.append(re.escape(ch))
+    segments = [s for s in "".join(pieces).split("\x00") if s]
+    return ".*?".join(segments)
+
+
+# @beacon[
+#   id=slices@line-span-matcher,
+#   role=ƒ build_line_span_matcher(query, query_mode),
+#   slice_labels=slices,glimpse-render,node-ops,
+#   kind=ast,
+#   comment=THE ONE per-line span matcher for a note-line grep over an already node-level-ADMITTED document set (slice_group.sift's tier='context' report today; render_search's and anchor.search's grep tiers adopt it rather than compiling a second matcher). Same query grammar as build_search_predicate -- it shares _smart_terms -- but applied to ONE logical line: smart mode hits on any POSITIVE term/phrase of any OR-group (negations and AND-grouping were enforced at the node level) with globs matched through a lazy unanchored span regex (_glob_span_pattern) so the span can centre a crop window; regex mode compiles IGNORECASE per line (line-local, so no DOTALL -- the same flags compile_note_query uses). Returns the ONE span contract: [] is no hit, otherwise every (start, end) character span left to right (end exclusive). Raises LightningRodQueryError exactly when the node-level predicate build would, so the two can never disagree on a valid query.,
+# ]
+def build_line_span_matcher(
+    query: str,
+    query_mode: str = "smart",
+) -> Callable[[str], list[tuple[int, int]]]:
+    """Build the per-line span matcher for a note-line grep tier.
+
+    The sibling of :func:`build_search_predicate` for the grep tiers: the
+    node-level predicate has ALREADY decided which documents are in scope;
+    this matcher locates the matching lines inside them. Same grammar, same
+    validation, one shared ``_smart_terms`` tokenizer:
+
+    * ``smart`` (default) -- a line hits on any POSITIVE term or phrase of
+      any OR-group. Negations and AND-grouping were enforced at the node
+      level and are deliberately NOT re-applied per line. A glob term
+      matches through a lazy unanchored span translation (``fnmatch``
+      semantics; leading/trailing ``*`` dropped), so the reported span is
+      the concrete match, not the whole line.
+    * ``regex`` -- the pattern compiled ONCE with ``re.IGNORECASE``
+      (line-local: no ``DOTALL``, the same flags
+      ``note_lines.compile_note_query`` uses) and run with ``finditer`` per
+      line.
+
+    Returns the line's match spans -- ``[]`` is no hit, otherwise every
+    ``(start, end)`` character span left to right (end exclusive) -- the
+    exact contract :func:`note_lines.search_note_documents` consumes. A
+    match found only ACROSS lines (a ``DOTALL`` regex or a spanning glob
+    admitted the node at the node level) hits no single line; the caller's
+    marker document (D6) keeps that node visible.
+
+    Raises :class:`LightningRodQueryError` exactly when
+    :func:`build_search_predicate` would, so the two builders can never
+    disagree on a valid query.
+    """
+    mode = (query_mode or "smart").strip().lower()
+    q = query if isinstance(query, str) else ""
+    if not q.strip():
+        raise LightningRodQueryError("Search query must be a non-empty string.")
+
+    if mode == "regex":
+        try:
+            rx = re.compile(q, re.IGNORECASE)
+        except re.error as e:
+            raise LightningRodQueryError(
+                f"Invalid regular expression: {e}"
+            ) from e
+
+        def _regex_line(line: str) -> list[tuple[int, int]]:
+            return [(match.start(), match.end()) for match in rx.finditer(line)]
+
+        return _regex_line
+
+    if mode != "smart":
+        raise LightningRodQueryError(
+            f"Unknown query_mode {query_mode!r}; use 'smart' or 'regex'."
+        )
+
+    or_groups = _smart_terms(q)
+    finders: list[Callable[[str], list[tuple[int, int]]]] = []
+    for group in or_groups:
+        for term in group:
+            if term["negate"]:
+                # Node-level constraint only: a negated term never marks a line.
+                continue
+            body = term["text"].lower()
+            if term["is_glob"]:
+                pattern = _glob_span_pattern(body)
+                if not pattern:
+                    # A degenerate all-wildcard glob matches the whole line.
+                    finders.append(
+                        lambda line: [(0, len(line))]
+                    )
+                else:
+                    rx = re.compile(pattern, re.IGNORECASE)
+                    finders.append(
+                        lambda line, _rx=rx: (
+                            [m.span()] if (m := _rx.search(line)) else []
+                        )
+                    )
+            else:
+                rx = re.compile(re.escape(body), re.IGNORECASE)
+                finders.append(
+                    lambda line, _rx=rx: [
+                        m.span() for m in _rx.finditer(line)
+                    ]
+                )
+
+    def _smart_line(line: str) -> list[tuple[int, int]]:
+        spans: list[tuple[int, int]] = []
+        for find in finders:
+            spans.extend(find(line))
+        spans.sort()
+        return spans
+
+    return _smart_line
+
+
 def build_search_predicate(
     query: str,
     query_mode: str = "smart",

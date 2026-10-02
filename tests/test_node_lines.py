@@ -794,3 +794,67 @@ def test_each_subtree_page_adopts_current_view_without_retaining_prior_view(monk
     client.get_node.assert_not_awaited()
     client.update_node.assert_not_awaited()
     assert current_operation_cache(required=False) is None
+
+
+# ---------------------------------------------------------------------------
+# [ap:47B7WO] formatter contract for the grep tiers: D6 marker documents and
+# the collect out-param. node.search never produces markers; sift's grep tier
+# and anchor.search do.
+# ---------------------------------------------------------------------------
+
+def test_marker_document_reports_header_alone_and_counts_zero_lines():
+    matcher = span_finder("needle")
+    documents = [
+        ("u1", "Has note hit", "before\nneedle line\nafter"),
+        ("u2", "Title only", "", "(title match)"),
+        ("u3", "Spanned", "alpha\nbeta", "(match spans lines)"),
+    ]
+    report = search_note_documents(
+        documents, matcher, context_lines=0, max_matches=50,
+    )
+    assert "Matched 1 lines in u1" in report
+    assert 'Matched 0 lines in u2 "Title only" (title match):' in report
+    assert 'Matched 0 lines in u3 "Spanned" (match spans lines):' in report
+    # Marker groups carry no rows; the hitting group does.
+    assert numbered_rows(report) == [2]
+    # Marker nodes count zero lines for paging.
+    assert page_metadata(report) == (0, 1, False, None)
+
+
+def test_marker_only_documents_skip_the_zero_match_section():
+    matcher = span_finder("needle")
+    report = search_note_documents(
+        [("u1", "Title only", "", "(title match)")],
+        matcher, context_lines=0, max_matches=50,
+    )
+    assert "(title match)" in report
+    assert "No matching note lines." not in report
+
+
+def test_collect_out_param_reports_page_facts_and_changes_nothing():
+    matcher = span_finder("hit")
+    documents = [("u1", "N", "hit one\nhit two"), ("u2", "M", "hit three")]
+    plain = search_note_documents(
+        documents, matcher, context_lines=0, max_matches=2,
+    )
+    collected: dict = {}
+    with_collect = search_note_documents(
+        documents, matcher, context_lines=0, max_matches=2, collect=collected,
+    )
+    assert with_collect == plain  # collect is an out-param, never a shape change
+    assert collected == {
+        "has_more": True,
+        "next_offset": 2,
+        "returned_matches": 2,
+        "returned_occurrences": 2,
+    }
+    complete: dict = {}
+    search_note_documents(
+        documents, matcher, context_lines=0, max_matches=50, collect=complete,
+    )
+    assert complete == {
+        "has_more": False,
+        "next_offset": None,
+        "returned_matches": 3,
+        "returned_occurrences": 3,
+    }

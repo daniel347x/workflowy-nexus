@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable, Iterable, Sequence
+from typing import Any
 
 from .mcp_api_registry import OperationValidationError
 
@@ -207,14 +208,15 @@ def format_pagination_banner(
 #   id=note-lines@grep,
 #   slice_labels=nexus--mcp-api,node-ops,
 #   kind=ast,
-#   comment=Pure paged COMPACT grep report over semantic (uuid, title, note) documents -- the ONE formatter every note-line grep surface shares (node.search today; sift's grep mode and anchor.search adopt it; the all-caps pagination banner format_pagination_banner, one implementation, opens every truncated report, then the optional header_line slot for a caller's Source line). One 'Matched N lines in <uuid> <title>:' header per node, then ripgrep-style rows through the shared format_note_lines: right-aligned 1-based number, ' | ', text; '> ' marks hits only when context is shown; context windows merge and a single '...' row separates windows whose line numbers jump (context only -- a bare hit list has no separators); no blank lines inside a node, one between nodes. match_width crops hit rows to match-centred windows (_match_row_texts: one row per distant match, same line number repeated; 0 = off like null); context_width crops context rows head-first (_crop_context_row); null/0 = no crop. matches is the ONE span matcher (compile_note_query): a hit is a non-empty span list. Paging stays in matched LINES (global offset, per-page cap, one-hit lookahead); the footer also reports returned_occurrences. Stateless, no tree composer, no I/O.,
+#   comment=Pure paged COMPACT grep report over semantic (uuid, title, note) documents -- the ONE formatter every note-line grep surface shares (node.search today; sift's grep tier and anchor.search adopt it; the all-caps pagination banner format_pagination_banner, one implementation, opens every truncated report, then the optional header_line slot for a caller's Source line). One 'Matched N lines in  :' header per node, then ripgrep-style rows through the shared format_note_lines: right-aligned 1-based number, ' | ', text; '> ' marks hits only when context is shown; context windows merge and a single '...' row separates windows whose line numbers jump (context only -- a bare hit list has no separators); no blank lines inside a node, one between nodes. match_width crops hit rows to match-centred windows (_match_row_texts: one row per distant match, same line number repeated; 0 = off like null); context_width crops context rows head-first (_crop_context_row); null/0 = no crop. matches is the ONE span matcher (compile_note_query or lightning_rod_search.build_line_span_matcher): a hit is a non-empty span list. A document may carry a 4th MARKER element (D6, grep tiers): a node the node-level predicate admitted whose note has no single matching line still appears -- its header row alone, marked '(title match)' or '(match spans lines)', zero lines for paging. Optional collect dict (out-param) reports the page facts (has_more/next_offset/returned_matches/returned_occurrences) for structured variants; omitted = byte-identical string. Paging stays in matched LINES (global offset, per-page cap, one-hit lookahead); the footer also reports returned_occurrences. Stateless, no tree composer, no I/O.,
 # ]
 def search_note_documents(
-    documents: Iterable[tuple[str, str, str]],
+    documents: Iterable[tuple[str, str, str] | tuple[str, str, str, str]],
     matches: Callable[[str], Sequence[tuple[int, int]]], *,
     context_lines: int, max_matches: int, offset: int = 0,
     header_line: str | None = None,
     context_width: int | None = 160, match_width: int | None = 1000,
+    collect: dict[str, Any] | None = None,
 ) -> str:
     """Compact paged grep report grouped by full UUID/title in document order.
 
@@ -237,13 +239,26 @@ def search_note_documents(
     the FIRST line is the all-caps pagination banner (never worded as an
     error); ``header_line`` (a caller's Source line) sits directly below the
     banner and above the body.
+
+    A document may carry a 4th MARKER element (a short suffix such as
+    ``(title match)``): a node whose note matched no single line still
+    appears, as its header row alone carrying the marker, and counts zero
+    lines for paging (D6 -- a matched node never silently vanishes).
+    ``collect``, when a dict, is filled with the page facts -- ``has_more``,
+    ``next_offset``, ``returned_matches``, ``returned_occurrences`` -- for a
+    caller's structured variant; omitted, the string return is
+    byte-identical to the pre-collect shape.
     """
-    groups: list[tuple[str, str, list[str], list[int], dict[int, list[tuple[int, int]]]]] = []
+    groups: list[
+        tuple[str, str, list[str], list[int], dict[int, list[tuple[int, int]]], str | None]
+    ] = []
     skipped = 0
     total = 0
     occurrences = 0
     truncated = False
-    for node_id, name, note in documents:
+    for document in documents:
+        node_id, name, note = document[0], document[1], document[2]
+        marker = document[3] if len(document) > 3 else None
         lines = split_note_lines(note)
         hits: list[int] = []
         spans_by_line: dict[int, list[tuple[int, int]]] = {}
@@ -262,7 +277,9 @@ def search_note_documents(
             total += 1
             occurrences += len(spans)
         if hits:
-            groups.append((node_id, name, lines, hits, spans_by_line))
+            groups.append((node_id, name, lines, hits, spans_by_line, None))
+        elif marker:
+            groups.append((node_id, name, [], [], {}, str(marker)))
         if truncated:
             break
 
@@ -279,7 +296,17 @@ def search_note_documents(
             f"No matching note lines at or after offset={offset}."
             if offset else "No matching note lines."
         )
-    for node_id, name, lines, hits, spans_by_line in groups:
+    for node_id, name, lines, hits, spans_by_line, marker in groups:
+        header = (
+            f"Matched {len(hits)} lines in {node_id} "
+            f"{json.dumps(name, ensure_ascii=False)}"
+        )
+        if marker:
+            header += f" {marker}"
+        if not hits:
+            # A marker document (D6): the header row alone, no line rows.
+            sections.append(header + ":")
+            continue
         windows: list[tuple[int, int]] = []
         for number in hits:
             start, end = max(1, number - context_lines), min(len(lines), number + context_lines)
@@ -310,11 +337,13 @@ def search_note_documents(
         # The `...` separator is a CONTEXT-window affordance (rg -C): with no
         # context the rows are a bare hit list -- no separators at all.
         separator = "\n...\n" if context_lines > 0 else "\n"
-        sections.append(
-            f"Matched {len(hits)} lines in {node_id} {json.dumps(name, ensure_ascii=False)}:\n"
-            + separator.join(chunks)
-        )
+        sections.append(header + ":\n" + separator.join(chunks))
     next_offset = str(offset + total) if truncated else "null"
+    if collect is not None:
+        collect["has_more"] = truncated
+        collect["next_offset"] = offset + total if truncated else None
+        collect["returned_matches"] = total
+        collect["returned_occurrences"] = occurrences
     sections.append(
         f"Pagination: offset={offset}; returned_matches={total}; "
         f"returned_occurrences={occurrences}; "
