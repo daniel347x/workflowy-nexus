@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, Optional
 
 from beacon_mutation_contract import (
+    COMMENT_MUTATION_MODES,
     BeaconCommentIntent,
     BeaconWriteIntent,
     validate_beacon_comment_text,
@@ -115,6 +116,7 @@ class LightningRodMutationSpec:
         tags: Any,
         operations: Any,
         comment: Any,
+        comment_mode: Any = None,
         root_uuids: Any,
         root_uuid: Any,
         favor: Any,
@@ -131,7 +133,12 @@ class LightningRodMutationSpec:
           * root-handle mutual exclusion: passing BOTH root_uuid AND
             root_uuids (after coercion, non-empty) is a loud normalization
             error -- no silent precedence;
-          * roots REQUIRED (mutation resolution must be scoped).
+          * roots REQUIRED (mutation resolution must be scoped);
+          * comment_mode (2R4E1P, ensure only): 'fill' (default) |
+            'replace' | 'append' -- how `comment` meets an existing beacon
+            comment. Accepted top-level (shorthand) or per-operation
+            (granular); never with remove mode; an explicit comment_mode
+            without a comment is a loud error; per-operation wins.
 
         Returns ``(spec, None)`` on success, ``(None, error)`` on any
         rejection -- errors are returned as strings, never raised, so the
@@ -177,11 +184,44 @@ class LightningRodMutationSpec:
             top_comment = validate_beacon_comment_text(comment)
             if _mode == "remove_beacon_tags" and top_comment is not None:
                 return None, "remove_beacon_tags does not accept a top-level comment."
+
+            def _validate_comment_mode(raw: Any, label: str) -> "str | None":
+                """Shared comment_mode validation (2R4E1P). None -> default."""
+                if raw is None or str(raw).strip() == "":
+                    return None
+                word = str(raw).strip().lower()
+                if word not in COMMENT_MUTATION_MODES:
+                    return f"unknown comment_mode {raw!r} on {label}; use 'fill', 'replace', or 'append'."
+                if _mode == "remove_beacon_tags":
+                    return f"{label} is not accepted in remove_beacon_tags."
+                return None
+
+            top_comment_mode = _validate_comment_mode(comment_mode, "comment_mode")
+            if top_comment_mode:
+                return None, top_comment_mode
+            top_mode_word = (
+                str(comment_mode).strip().lower()
+                if comment_mode is not None and str(comment_mode).strip()
+                else "fill"
+            )
+
+            def _intent_for(comment_value: Optional[str], mode_word: str) -> BeaconCommentIntent:
+                if mode_word == "replace":
+                    return BeaconCommentIntent.replace(comment_value)
+                if mode_word == "append":
+                    return BeaconCommentIntent.append(comment_value)
+                return BeaconCommentIntent.fill_if_empty(comment_value)
+
             top_intent = (
-                BeaconCommentIntent.fill_if_empty(top_comment)
+                _intent_for(top_comment, top_mode_word)
                 if top_comment is not None
                 else BeaconCommentIntent.preserve()
             )
+            if top_comment is None and comment_mode is not None and str(comment_mode).strip():
+                return None, (
+                    "comment_mode requires comment (there is no comment to "
+                    "apply it to)."
+                )
 
             has_operations = operations is not None
             has_symbols = bool([s for s in (symbols or []) if str(s).strip()])
@@ -191,9 +231,9 @@ class LightningRodMutationSpec:
             if has_operations:
                 if has_symbols or has_top_tags or top_comment is not None:
                     return None, (
-                        "Use either granular `operations=[{symbol,tags,comment?}, ...]` "
+                        "Use either granular `operations=[{symbol,tags,comment?,comment_mode?}, ...]` "
                         "OR shorthand `symbols=[...], tags=[...]`; do not mix operations "
-                        "with top-level symbols/tags/comment."
+                        "with top-level symbols/tags/comment/comment_mode."
                     )
                 if not isinstance(operations, list) or not operations:
                     return None, "operations must be a non-empty list of {symbol, tags, comment?} objects."
@@ -202,7 +242,7 @@ class LightningRodMutationSpec:
                 for idx, op in enumerate(operations):
                     if not isinstance(op, dict):
                         return None, f"operations[{idx}] must be an object."
-                    extra = set(op.keys()) - {"symbol", "tags", "comment"}
+                    extra = set(op.keys()) - {"symbol", "tags", "comment", "comment_mode"}
                     if extra:
                         return None, f"operations[{idx}] has unknown field(s): {sorted(extra)}."
                     sym = str(op.get("symbol") or "").strip()
@@ -215,10 +255,24 @@ class LightningRodMutationSpec:
                     if not op_tags:
                         return None, f"operations[{idx}].tags must be a non-empty list."
                     op_comment = validate_beacon_comment_text(op.get("comment"))
+                    op_comment_mode = _validate_comment_mode(
+                        op.get("comment_mode"), f"operations[{idx}].comment_mode"
+                    )
+                    if op_comment_mode:
+                        return None, op_comment_mode
                     if _mode == "remove_beacon_tags" and op_comment is not None:
                         return None, f"operations[{idx}].comment is not accepted in remove_beacon_tags."
+                    if (
+                        op_comment is None
+                        and op.get("comment_mode") is not None
+                        and str(op.get("comment_mode")).strip()
+                    ):
+                        return None, (
+                            f"operations[{idx}].comment_mode requires comment "
+                            "(there is no comment to apply it to)."
+                        )
                     op_intent = (
-                        BeaconCommentIntent.fill_if_empty(op_comment)
+                        _intent_for(op_comment, str(op.get("comment_mode") or "fill").strip().lower())
                         if op_comment is not None
                         else BeaconCommentIntent.preserve()
                     )
@@ -338,6 +392,10 @@ class BeaconWritePlan:
     # 'no_beacon_at_target'. Surfaced on the batch result row so a skipped
     # write is never silent (Manager-Session-088).
     noop_reason: Optional[str] = None
+    # 2R4E1P: the agent-facing kept-conflict message (both texts) when
+    # comment_outcome == 'kept_existing_conflict' -- a fill-mode comment
+    # conflict is a WARNING (labels still ensured), never a plan failure.
+    comment_warning: Optional[str] = None
 
     def to_dict(self) -> dict:
         return {
@@ -361,4 +419,5 @@ class BeaconWritePlan:
             "source_sha256": self.source_sha256,
             "error": self.error,
             "error_kind": self.error_kind,
+            "comment_warning": self.comment_warning,
         }

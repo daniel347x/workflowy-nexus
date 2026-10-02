@@ -285,6 +285,130 @@ def test_mutation_normalization_roots_favor_and_comment_rules():
     assert err and "comment" in err
 
 
+def test_mutation_normalization_comment_modes():
+    # 2R4E1P: comment_mode rides top-level (shorthand) and per-op (granular).
+    spec, err = LightningRodMutationSpec.normalize_from_tool_args(
+        mode="ensure_beacons",
+        symbols=["foo"],
+        tags=["a"],
+        operations=None,
+        comment="c",
+        comment_mode="replace",
+        root_uuids=["root"],
+        root_uuid=None,
+        favor="uuid",
+    )
+    assert err is None and spec is not None
+    assert spec.operations[0].comment.mode == "replace"
+
+    spec, err = LightningRodMutationSpec.normalize_from_tool_args(
+        mode="ensure_beacons",
+        symbols=None,
+        tags=None,
+        operations=[{"symbol": "foo", "tags": ["a"], "comment": "c", "comment_mode": "append"}],
+        comment=None,
+        root_uuids=["root"],
+        root_uuid=None,
+        favor="uuid",
+    )
+    assert err is None and spec is not None
+    assert spec.operations[0].comment.mode == "append"
+
+    # default (absent) stays fill_if_empty
+    spec, err = LightningRodMutationSpec.normalize_from_tool_args(
+        mode="ensure_beacons",
+        symbols=["foo"],
+        tags=["a"],
+        operations=None,
+        comment="c",
+        root_uuids=["root"],
+        root_uuid=None,
+        favor="uuid",
+    )
+    assert err is None and spec.operations[0].comment.mode == "fill_if_empty"
+
+    # an explicit comment_mode without a comment is a loud error
+    _, err = LightningRodMutationSpec.normalize_from_tool_args(
+        mode="ensure_beacons",
+        symbols=["foo"],
+        tags=["a"],
+        operations=None,
+        comment=None,
+        comment_mode="replace",
+        root_uuids=["root"],
+        root_uuid=None,
+        favor="uuid",
+    )
+    assert err and "comment_mode requires comment" in err
+
+    # unknown comment_mode
+    _, err = LightningRodMutationSpec.normalize_from_tool_args(
+        mode="ensure_beacons",
+        symbols=["foo"],
+        tags=["a"],
+        operations=None,
+        comment="c",
+        comment_mode="upsert",
+        root_uuids=["root"],
+        root_uuid=None,
+        favor="uuid",
+    )
+    assert err and "upsert" in err
+
+    # remove mode refuses comment_mode (top-level and per-op)
+    _, err = LightningRodMutationSpec.normalize_from_tool_args(
+        mode="remove_beacon_tags",
+        symbols=["foo"],
+        tags=["a"],
+        operations=None,
+        comment=None,
+        comment_mode="replace",
+        root_uuids=["root"],
+        root_uuid=None,
+        favor="uuid",
+    )
+    assert err and "comment_mode" in err and "remove_beacon_tags" in err
+    _, err = LightningRodMutationSpec.normalize_from_tool_args(
+        mode="remove_beacon_tags",
+        symbols=None,
+        tags=None,
+        operations=[{"symbol": "foo", "tags": ["a"], "comment": "c", "comment_mode": "fill"}],
+        comment=None,
+        root_uuids=["root"],
+        root_uuid=None,
+        favor="uuid",
+    )
+    assert err and "comment_mode" in err
+
+    # per-op comment_mode without a per-op comment is a loud error
+    _, err = LightningRodMutationSpec.normalize_from_tool_args(
+        mode="ensure_beacons",
+        symbols=None,
+        tags=None,
+        operations=[{"symbol": "foo", "tags": ["a"], "comment_mode": "append"}],
+        comment=None,
+        root_uuids=["root"],
+        root_uuid=None,
+        favor="uuid",
+    )
+    assert err and "comment_mode requires comment" in err
+
+    # top-level comment_mode with granular operations follows comment's
+    # mixing rule: rejected
+    _, err = LightningRodMutationSpec.normalize_from_tool_args(
+        mode="ensure_beacons",
+        symbols=None,
+        tags=None,
+        operations=[{"symbol": "foo", "tags": ["a"], "comment": "c"}],
+        comment=None,
+        comment_mode="replace",
+        root_uuids=["root"],
+        root_uuid=None,
+        favor="uuid",
+    )
+    assert err and "comment_mode" in err
+
+
 def test_mutation_spec_to_dict_is_json_serializable():
     import json
 
@@ -363,11 +487,14 @@ def test_validate_beacon_comment_text_strips_leading_decoration_fixpoint_a():
 
 
 def _resolve(mode, value, note, disk, exists=True):
-    intent = (
-        bmc.BeaconCommentIntent.preserve()
-        if mode == "preserve"
-        else bmc.BeaconCommentIntent.fill_if_empty(value)
-    )
+    if mode == "preserve":
+        intent = bmc.BeaconCommentIntent.preserve()
+    elif mode == "replace":
+        intent = bmc.BeaconCommentIntent.replace(value)
+    elif mode == "append":
+        intent = bmc.BeaconCommentIntent.append(value)
+    else:
+        intent = bmc.BeaconCommentIntent.fill_if_empty(value)
     return bmc.resolve_beacon_comment(
         intent=intent,
         note_comment=note,
@@ -400,27 +527,57 @@ def test_resolve_fill_idempotent_and_conflicts():
     assert r.outcome == "idempotent" and r.resolved == "req"
     r = _resolve("fill", "req", note="req", disk="req")
     assert r.outcome == "idempotent"
-    # conflict_existing: disk differs (never overwritten)
+    # 2R4E1P: a fill-mode conflict is KEPT, never an error -- labels still
+    # ensured, the existing comment wins, warning carries BOTH texts.
     r = _resolve("fill", "req", note="", disk="other")
-    assert r.outcome == "conflict_existing" and r.existing_comment == "other"
-    # conflict_existing: both sources agree on a DIFFERENT comment
+    assert r.outcome == "kept_existing_conflict" and r.resolved == "other"
+    assert r.existing_comment == "other"
+    assert "other" in (r.warning or "") and "req" in (r.warning or "")
+    assert "replace" in (r.warning or "") and "append" in (r.warning or "")
+    # both sources agree on a DIFFERENT comment -> kept (existing wins)
     r = _resolve("fill", "req", note="other", disk="other")
-    assert r.outcome == "conflict_existing" and r.existing_comment == "other"
-    # conflict_existing: disk empty but the note disagrees
+    assert r.outcome == "kept_existing_conflict" and r.resolved == "other"
+    # disk empty but the note disagrees -> kept (the note's claim wins)
     r = _resolve("fill", "req", note="other", disk="")
-    assert r.outcome == "conflict_existing" and r.existing_comment == "other"
-    # conflict_divergent: note and disk disagree with each other
+    assert r.outcome == "kept_existing_conflict" and r.resolved == "other"
+    assert r.existing_comment == "other"
+    # note and disk disagree with each other -> kept, DISK WINS
     r = _resolve("fill", "req", note="n1", disk="d1")
-    assert r.outcome == "conflict_divergent"
+    assert r.outcome == "kept_existing_conflict" and r.resolved == "d1"
+    assert "d1" in (r.warning or "") and "req" in (r.warning or "")
+
+
+def test_resolve_replace_and_append_modes():
+    # replace: explicit opt-in overwrite
+    r = _resolve("replace", "req", note="whatever", disk="other")
+    assert r.outcome == "replace" and r.resolved == "req"
+    assert r.warning is None  # an explicit overwrite is not a conflict
+    # replace on equal text stays idempotent (re-runs are noops)
+    r = _resolve("replace", "req", note="", disk="req")
+    assert r.outcome == "idempotent" and r.resolved == "req"
+    # replace with nothing on disk = a fill (create carries the comment)
+    r = _resolve("replace", "req", note="", disk="", exists=False)
+    assert r.outcome == "replace" and r.resolved == "req"
+    # append: empty disk fills
+    r = _resolve("append", "req", note="", disk="")
+    assert r.outcome == "fill" and r.resolved == "req"
+    # append extends the existing comment with one separating space
+    r = _resolve("append", "req", note="n", disk="other")
+    assert r.outcome == "append" and r.resolved == "other req"
+    # append re-runs are idempotent (exact text, or already-appended tail)
+    r = _resolve("append", "req", note="", disk="req")
+    assert r.outcome == "idempotent" and r.resolved == "req"
+    r = _resolve("append", "req", note="", disk="other req")
+    assert r.outcome == "idempotent" and r.resolved == "other req"
 
 
 def test_resolve_compares_in_parser_normalized_form():
     # NORMALIZATION LOCK (Finding A): a trailing-comma request vs a stripped
-    # disk parse converges (idempotent), never a false conflict.
+    # disk parse converges (idempotent), never a false kept-conflict.
     r = _resolve("fill", "req,", note="", disk="req")
     assert r.outcome == "idempotent"
     # a comma-carrying cached note vs a stripped disk parse does NOT produce
-    # conflict_divergent.
+    # kept_existing_conflict.
     r = _resolve("fill", "req", note="req,", disk="req")
     assert r.outcome == "idempotent"
     r = _resolve("fill", "req", note="req]", disk="req")
@@ -624,7 +781,15 @@ class _PipelineClient:
                 "target_key": plan.target_key,
             }
         if plan.planned_operation == "noop":
-            return {"outcome": "noop", "target_key": plan.target_key}
+            return {
+                "outcome": "noop",
+                "target_key": plan.target_key,
+                # mirror the real method's noop shape (2R4E1P: the kept
+                # fill-mode conflict warning rides the noop row too)
+                "noop_reason": getattr(plan, "noop_reason", None),
+                "comment_outcome": getattr(plan, "comment_outcome", None),
+                "comment_warning": getattr(plan, "comment_warning", None),
+            }
         return {
             "outcome": "actionable",
             "planned_operation": plan.planned_operation,
@@ -789,7 +954,7 @@ def test_partial_batch_keeps_order_same_file_jit_and_one_lease_call(tmp_path, mo
     assert [row["status"] for row in res["results"]] == ["error" if name == "ghost" else "committed" for name in order]
     assert all(row["operation"] == operation for row in res["results"] if row["status"] == "committed")
     assert client.plan_calls == client.commit_calls == [identities[name] for name in order if name != "ghost"]
-    assert res["summary"] == {"requested": 3, "committed": 2, "noop": 0, "preflight_failures": 1, "commit_failures": 0}
+    assert res["summary"] == {"requested": 3, "committed": 2, "noop": 0, "preflight_failures": 1, "commit_failures": 0, "comment_conflicts_kept": 0}
     assert res["files_changed"] == [str(path)]
     assert len(leases.acquisitions) == 1 and len(leases.acquisitions[0]) == 1
     assert leases.releases == [None] and not leases.held
@@ -822,7 +987,7 @@ def test_partial_batch_50_items_one_bad_49_updates(tmp_path, monkeypatch):
     leases = _observe_batch_lease_boundary(monkeypatch)
     order = [*names[:25], "ghost", *names[25:]]
     res = _run(client, _spec_for("ensure_beacons", symbols=order, tags=["new"]))
-    assert res["summary"] == {"requested": 50, "committed": 49, "noop": 0, "preflight_failures": 1, "commit_failures": 0}
+    assert res["summary"] == {"requested": 50, "committed": 49, "noop": 0, "preflight_failures": 1, "commit_failures": 0, "comment_conflicts_kept": 0}
     assert res["partial_success"] is True
     assert len(res["results"]) == 50 and res["results"][25]["status"] == "error"
     assert identities["ghost"] not in client.plan_calls
@@ -942,27 +1107,119 @@ def test_partial_batch_public_ack_preserves_changed_and_failure_ledger(tmp_path,
     assert leases.releases == [None]
 
 
-@pytest.mark.parametrize("kind", ["identity", "comment"])
-def test_partial_batch_real_domain_conflict_leaves_other_symbol_eligible(tmp_path, monkeypatch, kind):
+def test_partial_batch_real_domain_conflict_leaves_other_symbol_eligible(tmp_path, monkeypatch):
+    # 2R4E1P: the only remaining item-local comment-adjacent domain failure is
+    # the beacon IDENTITY conflict; a comment conflict is a KEPT warning, so
+    # the old parametrized "comment" kind moved to the kept-conflict test below.
     path = tmp_path / "m.py"
     client, identities = _partial_batch_fixture(path, monkeypatch)
     leases = _observe_batch_lease_boundary(monkeypatch)
     operations = [{"symbol": "foo", "tags": ["new"]}, {"symbol": "bar", "tags": ["new"]}]
-    if kind == "identity":
-        client.cache_by_id[identities["foo"]]["note"] += "BEACON (AST)\nid: b-bar\nkind: ast\n"
-        expected_error = "beacon_identity_conflict"
-    else:
-        path.write_text(path.read_text(encoding="utf-8").replace("id=b-foo,\n", "id=b-foo,\n#   comment=Existing documentation,\n"), encoding="utf-8")
-        operations[0]["comment"] = "Do not overwrite existing documentation"
-        expected_error = "conflict_existing"
+    client.cache_by_id[identities["foo"]]["note"] += "BEACON (AST)\nid: b-bar\nkind: ast\n"
     res = _run(client, _spec_for("ensure_beacons", operations=operations))
     assert [row["status"] for row in res["results"]] == ["error", "committed"]
-    assert res["results"][0]["error_kind"] == expected_error
+    assert res["results"][0]["error_kind"] == "beacon_identity_conflict"
     assert res["partial_success"] is True
     assert client.commit_calls == [identities["bar"]] and leases.releases == [None]
     beacons = {b["id"]: b for b in nmc.parse_python_beacon_blocks(path.read_text(encoding="utf-8").splitlines())}
     assert "new" not in beacons["b-foo"]["slice_labels"]
     assert "new" in beacons["b-bar"]["slice_labels"]
+
+
+def test_partial_batch_comment_conflict_kept_labels_ensured_sibling_commits(tmp_path, monkeypatch):
+    # 2R4E1P: a conflicting beacon comment is a WARNING, never an error --
+    # labels still ensured on the conflicted item, comment kept, sibling ops
+    # unaffected, and the batch reports the kept conflict.
+    path = tmp_path / "m.py"
+    client, identities = _partial_batch_fixture(path, monkeypatch)
+    leases = _observe_batch_lease_boundary(monkeypatch)
+    path.write_text(
+        path.read_text(encoding="utf-8").replace(
+            "id=b-foo,\n", "id=b-foo,\n#   comment=Existing documentation,\n"
+        ),
+        encoding="utf-8",
+    )
+    operations = [
+        {"symbol": "foo", "tags": ["new"], "comment": "Do not overwrite existing documentation"},
+        {"symbol": "bar", "tags": ["new"]},
+    ]
+    res = _run(client, _spec_for("ensure_beacons", operations=operations))
+    assert res["success"] is True and res["partial_success"] is False
+    assert [row["status"] for row in res["results"]] == ["committed", "committed"]
+    kept_row = res["results"][0]
+    assert kept_row["comment_outcome"] == "kept_existing_conflict"
+    assert "Existing documentation" in (kept_row["warning"] or "")
+    assert "Do not overwrite existing documentation" in (kept_row["warning"] or "")
+    assert kept_row["disk_changed"] is True  # labels WERE written
+    assert res["results"][1]["comment_outcome"] == "preserve"
+    assert res["summary"]["comment_conflicts_kept"] == 1
+    assert len(res["warnings"]) == 1 and res["warnings"][0].startswith("foo:")
+    assert client.commit_calls == [identities["foo"], identities["bar"]]
+    assert leases.releases == [None]
+    text = path.read_text(encoding="utf-8")
+    beacons = {b["id"]: b for b in nmc.parse_python_beacon_blocks(text.splitlines())}
+    assert "new" in beacons["b-foo"]["slice_labels"]
+    assert beacons["b-foo"]["comment"] == "Existing documentation"
+    assert "new" in beacons["b-bar"]["slice_labels"]
+
+
+def test_partial_batch_comment_conflict_labels_satisfied_is_noop_with_warning(tmp_path, monkeypatch):
+    # 2R4E1P: a kept conflict where the labels are ALREADY satisfied is a
+    # noop row that still carries the warning -- never silent, never an error.
+    path = tmp_path / "m.py"
+    client, identities = _partial_batch_fixture(path, monkeypatch)
+    path.write_text(
+        path.read_text(encoding="utf-8").replace(
+            "id=b-foo,\n", "id=b-foo,\n#   comment=Existing documentation,\n"
+        ),
+        encoding="utf-8",
+    )
+    before = path.read_bytes()
+    res = _run(
+        client,
+        _spec_for(
+            "ensure_beacons",
+            operations=[{"symbol": "foo", "tags": ["old"], "comment": "Different text"}],
+        ),
+    )
+    assert res["success"] is True
+    assert [row["status"] for row in res["results"]] == ["noop"]
+    row = res["results"][0]
+    assert row["comment_outcome"] == "kept_existing_conflict"
+    assert "Existing documentation" in (row["warning"] or "")
+    assert len(res["warnings"]) == 1
+    assert res["summary"]["comment_conflicts_kept"] == 1
+    assert client.commit_calls == []
+    assert path.read_bytes() == before  # nothing written
+
+
+def test_partial_batch_public_ack_surfaces_comment_warnings(tmp_path, monkeypatch):
+    # 2R4E1P: make_mutation_ack lifts the batch warnings to the ack's
+    # top-level warnings; a kept conflict is never an error envelope.
+    from workflowy_mcp.mcp_api_registry import dispatch_operation
+
+    path = tmp_path / "m.py"
+    client, identities = _partial_batch_fixture(path, monkeypatch)
+    _observe_batch_lease_boundary(monkeypatch)
+    path.write_text(
+        path.read_text(encoding="utf-8").replace(
+            "id=b-foo,\n", "id=b-foo,\n#   comment=Existing documentation,\n"
+        ),
+        encoding="utf-8",
+    )
+    ack = asyncio.run(dispatch_operation(srv.build_beacon_registry(), "tags.ensure", {
+        "operations": [
+            {"symbol": "foo", "tags": ["new"], "comment": "Requested text"},
+            {"symbol": "bar", "tags": ["new"]},
+        ],
+        "root_handles": [_ROOT],
+    }))
+    assert ack["success"] is True
+    assert ack["changed"] is True
+    assert ack["warnings"] and "foo:" in ack["warnings"][0]
+    detail = ack["detail"]
+    assert detail["summary"]["comment_conflicts_kept"] == 1
+    assert detail["results"][0]["comment_outcome"] == "kept_existing_conflict"
 
 
 @pytest.mark.parametrize("failure", ["cache", "resolver", "scope", "duplicate", "disk_collision"])

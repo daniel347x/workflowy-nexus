@@ -27,7 +27,6 @@ import unicodedata
 from beacon_mutation_contract import (  # noqa: F401
     NODE_DECORATION_SYMBOLS,
     strip_leading_decoration_symbols,
-    resolve_beacon_comment,
     parse_beacon_field_lines,
 )
 from markdown_it import MarkdownIt
@@ -10930,7 +10929,7 @@ def _vue_beacon_section_for_extent(lines: list[str], start_idx: int) -> str:
 #   role=_execute_beacon_write_plan(language, file_path, name, note, write_intent, write_plan, occurrence),
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=THE shared plan-branch execution engine for every language helper (SPEC v5 §6). VERIFIES the plan against live disk state (dispatch path, planned operation, plan-selected physical target, raw-bytes sha256 CAS) -- a sha divergence is source_changed_since_plan, every OTHER divergence is plan_mismatch, both with ZERO write. Then executes the planned operation with the plan-resolved comment, sourcing metadata per §5 step 10: slice_labels + comment from the plan; role/kind/show_span/start/end snippets from the FRESH DISK PARSE (a labels-only mutation never rewrites them). fill_if_empty carries the existing_comment_present defense-in-depth. Span deletes also remove the matching @beacon-close[ block. Exactly ONE atomic replacement via _write_markdown_lines_sanitized(expected_sha256=...).,
+#   comment=THE shared plan-branch execution engine for every language helper (SPEC v5 §6). VERIFIES the plan against live disk state (dispatch path, planned operation, plan-selected physical target, raw-bytes sha256 CAS) -- a sha divergence is source_changed_since_plan, every OTHER divergence is plan_mismatch, both with ZERO write. Then executes the planned operation with the plan-resolved comment, sourcing metadata per §5 step 10: slice_labels + comment from the plan; role/kind/show_span/start/end snippets from the FRESH DISK PARSE (a labels-only mutation never rewrites them). 2R4E1P: the plan's comment decision is authoritative -- fill keeps an existing comment (a kept conflict's resolved comment IS the on-disk text; only a fill plan that would overwrite a DIFFERENT live comment is refused, existing_comment_present/plan_mismatch); replace/append overwrite/extend explicitly. Span deletes also remove the matching @beacon-close[ block. Exactly ONE atomic replacement via _write_markdown_lines_sanitized(expected_sha256=...).,
 # ]
 def _execute_beacon_write_plan(
     *,
@@ -11049,19 +11048,22 @@ def _execute_beacon_write_plan(
             ]
             operation = "deleted_beacon"
         else:
-            # fill_if_empty defense-in-depth (§6): never overwrite an
-            # existing non-empty comment, even behind the CAS.
-            if write_intent is not None and getattr(write_intent.comment, "mode", None) == "fill_if_empty":
-                defense = resolve_beacon_comment(
-                    intent=write_intent.comment,
-                    note_comment=None,
-                    disk_comment=sel.get("comment"),
-                    beacon_exists_on_disk=True,
-                )
-                if defense.outcome in ("conflict_existing", "conflict_divergent"):
+            # Comment defense-in-depth (§6), 2R4E1P: the plan's comment
+            # decision is AUTHORITATIVE -- a fill_if_empty conflict is KEPT
+            # (resolved_comment IS the existing comment, labels still
+            # ensured) and replace/append overwrite/extend explicitly.
+            # Refuse only when a fill plan would overwrite a DIFFERENT live
+            # on-disk comment than the one it kept -- a state the sha256
+            # CAS should already have caught.
+            if (
+                write_intent is not None
+                and getattr(write_intent.comment, "mode", None) == "fill_if_empty"
+            ):
+                live_comment = sel.get("comment")
+                if (live_comment or "").strip() and (resolved_comment or "") != live_comment:
                     result["error"] = "existing_comment_present"
-                    result["existing_comment"] = defense.existing_comment
-                    result["error_kind"] = defense.outcome
+                    result["existing_comment"] = live_comment
+                    result["error_kind"] = "plan_mismatch"
                     return result
             # §5 step 10: slice_labels + comment from the plan; role/kind/
             # show_span/start/end snippets from the FRESH DISK PARSE.

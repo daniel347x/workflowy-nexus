@@ -421,7 +421,7 @@ def _is_carto_virtual_group_note(note: Any) -> bool:
 #   role=_compute_beacon_write_plan(nodes_by_id, node_id, operation, mode, include_fingerprint),
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=THE ONE shared preflight/JIT-plan computation (SPEC v5 §5 steps 1-11; PURE -- zero disk writes). Implements the independent ID/anchor reconciliation truth table (carried-identity applicability split, occurrence-aware MD matching, cardinality-aware lookups incl. ambiguous_beacon_id), the comment resolver, the end-state/noop rules, the conservative capability matrix, and the target_key contract (canonical realpath + case-normalized). include_fingerprint=False -> the Phase-C preflight artifact; True -> the Phase-D executable plan with the raw-bytes sha256 CAS.,
+#   comment=THE ONE shared preflight/JIT-plan computation (SPEC v5 §5 steps 1-11; PURE -- zero disk writes). Implements the independent ID/anchor reconciliation truth table (carried-identity applicability split, occurrence-aware MD matching, cardinality-aware lookups incl. ambiguous_beacon_id), the comment resolver, the end-state/noop rules, the conservative capability matrix, and the target_key contract (canonical realpath + case-normalized). 2R4E1P: a fill-mode comment conflict is KEPT, never a plan failure -- comment_outcome='kept_existing_conflict' + comment_warning on the plan (labels still ensured; replace/append apply the requested text explicitly); kept_existing_conflict counts as comment-satisfied for the noop rule (labels satisfied + kept conflict -> a noop row that still carries the warning). include_fingerprint=False -> the Phase-C preflight artifact; True -> the Phase-D executable plan with the raw-bytes sha256 CAS.,
 # ]
 def _compute_beacon_write_plan(
     nodes_by_id: dict,
@@ -766,26 +766,16 @@ def _compute_beacon_write_plan(
     requested_canon = _canonical_label_tokens(carto, ",".join(requested_tags))
 
     # 7) resolve_beacon_comment (ordered contract; parser-normalized form).
+    # 2R4E1P: a fill-mode conflict is KEPT, never a plan failure -- the
+    # resolver returns kept_existing_conflict (resolved = the kept comment)
+    # with a warning; the labels are still ensured below and the warning
+    # rides the plan to the batch row.
     resolution = resolve_beacon_comment(
         intent=intent,
         note_comment=note_comment,
         disk_comment=disk_comment,
         beacon_exists_on_disk=selected is not None,
     )
-    if resolution.outcome in ("conflict_existing", "conflict_divergent"):
-        return _fail(
-            resolution.conflict_detail or resolution.outcome,
-            resolution.outcome,
-            cached_name=cached_name,
-            file_node_id=file_node_id,
-            source_path=source_path,
-            language=language,
-            occurrence=occurrence,
-            beacon_id=disk_beacon_id,
-            note_comment=note_comment,
-            disk_comment=disk_comment,
-            comment_outcome=resolution.outcome,
-        )
 
     # 8) Intended disk end-state -> planned_operation.
     if mode == "ensure_beacons":
@@ -818,7 +808,14 @@ def _compute_beacon_write_plan(
     elif selected is not None:
         if mode == "ensure_beacons":
             labels_satisfied = all(tok in disk_labels for tok in requested_canon)
-            comment_satisfied = resolution.outcome in ("preserve", "idempotent")
+            # 2R4E1P: a kept fill-mode comment conflict is comment-satisfied
+            # (the existing comment stays), so labels-satisfied + kept
+            # conflict is a noop row that still carries the warning.
+            comment_satisfied = resolution.outcome in (
+                "preserve",
+                "idempotent",
+                "kept_existing_conflict",
+            )
             planned_operation = (
                 "noop" if (labels_satisfied and comment_satisfied) else "update"
             )
@@ -861,6 +858,7 @@ def _compute_beacon_write_plan(
             intended_slice_labels=tuple(intended),
             source_sha256=None,
             noop_reason=noop_reason,
+            comment_warning=resolution.warning,
         )
 
     # CREATE-PATH ID CHOICE: Markdown create REUSES the note-carried id when
@@ -924,6 +922,7 @@ def _compute_beacon_write_plan(
         resolved_comment=resolution.resolved,
         intended_slice_labels=tuple(intended),
         source_sha256=source_sha256,
+        comment_warning=resolution.warning,
     )
 
 
@@ -15668,6 +15667,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "node_id": str(node_id),
                 "target_key": plan.target_key,
                 "noop_reason": getattr(plan, "noop_reason", None),
+                # 2R4E1P: a preflight noop may still carry a kept fill-mode
+                # comment conflict (labels already satisfied) -- surface it
+                # so the batch row's warning is never silent.
+                "comment_outcome": getattr(plan, "comment_outcome", None),
+                "comment_warning": getattr(plan, "comment_warning", None),
             }
         return {
             "outcome": "actionable",
