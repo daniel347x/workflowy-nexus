@@ -117,10 +117,26 @@ class FocusResolutionError(RuntimeError):
 #     Member set, ordering and leaf identity are untouched — only what gets
 #     PRINTED. The ``RenderProjectionSpec.ancestor_notes`` teaching flag
 #     (default false) is the sole opt-out.
+#   * ``lens_scaffold_ancestor`` — [ap:I506WY] (unit 5g): on a LENS render
+#     (slice_group.render / sift / merge.render, or any render_lens
+#     selection) the connective SCAFFOLDING above the lens's input roots (the
+#     LCA down to each input root) renders heading-only EVEN IN DOCUMENT
+#     order — a distant-tree union must not drag in every ancestor's full
+#     note. Input roots and their subtrees are unaffected. OCCURRENCE /
+#     index-path keyed exactly like ``breadcrumb`` and
+#     ``chronological_ancestor`` (a sorted render re-emits the same uuid;
+#     uuid keying would be the same bug class), computed ONLY inside
+#     ``materialize_from_document_forest`` from the producer-supplied
+#     ``lens_scaffold_ids`` id set (computed once by the shared lens
+#     projection ``lens_engine.lens_scaffold_ancestor_ids`` over the final
+#     tree + the per-atom resolved roots). Consumed by BOTH renderers through
+#     the same render_key branch. The ``ancestor_notes`` opt-out (default
+#     false) restores the ancestor notes on sift / merge.render / render.
 BODY_SUPPRESSION_CAUSES: tuple[str, ...] = (
     "breadcrumb",
     "deprecated",
     "chronological_ancestor",
+    "lens_scaffold_ancestor",
 )
 
 # The render-forest occurrence key type. The occurrence-exact ``_index_path``
@@ -235,7 +251,7 @@ def _canonicalize_focus(focus: Any) -> dict[str, Any] | None:
 #   id=cache-render-spec@render-policy,
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=RenderPolicy — the immutable, RENDER-FOREST-KEYED carrier of the occurrence-local render directives a focused/deprecated/chronological render needs, DECOUPLED from the tree: (1) the per-file/heading H1 rebase baseline, keyed by render-forest _index_path (covers BOTH the file-node root and the bare-MD-heading root); and (2) body suppression, carried as THREE CAUSE-LABELED sets in DISTINCT keying disciplines — breadcrumb suppression is OCCURRENCE/index-path keyed (NOT a uuid-set, because a timestamp sort re-emits the same uuid and only SOME occurrences are focus breadcrumbs), deprecated-body suppression is uuid keyed (a per-node property), and chronological-ancestor suppression (U6, ap:E03BN3) is OCCURRENCE/index-path keyed like breadcrumb (every non-leaf of the final render forest on a chronological render — computed ONLY inside the materializer from the producer-supplied chronological boolean). The cause label is load-bearing: emit_body_false_for(render_key, uuid) lets BOTH renderers consume the TWO occurrence-keyed causes (breadcrumb ∪ chronological-ancestor) via the render_key branch, while deprecated-body suppression stays Markdown-only (include_deprecated). It is the policy the materializer fills and the composer/serializer consume, in place of loose side-channel params (focus_index_path / body_suppressed_ids / inline _min_md_depth_in_subtree). Frozen value object, no I/O; a sibling of RenderProjectionSpec (the request) — this is the derived RESULT-side policy. Also carries the UUID-keyed source-graph facts: direct_child_counts, and ([ap:0M6VP8] part a) uuid_prefix_collisions (the tiny 8-hex->colliding-ids index the headings-only serializer lengthens ambiguous short ids through, via the ONE unique_short_uuid_prefix authority) + full_uuid_headings (the full_uuids opt-in's result-side copy) + ([ap:UH0UOU]) source_metrics (the render-side four-field headings-vocabulary index — dock.peek's ▸/desc/self/tree from build_render_source_metrics over the same pinned cache; the composer's ONE heading-metadata emitter consumes it and suppresses the whole suffix on managed source lines).,
+#   comment=RenderPolicy — the immutable, RENDER-FOREST-KEYED carrier of the occurrence-local render directives a focused/deprecated/chronological render needs, DECOUPLED from the tree: (1) the per-file/heading H1 rebase baseline, keyed by render-forest _index_path (covers BOTH the file-node root and the bare-MD-heading root); and (2) body suppression, carried as FOUR CAUSE-LABELED sets in DISTINCT keying disciplines — breadcrumb suppression is OCCURRENCE/index-path keyed (NOT a uuid-set, because a timestamp sort re-emits the same uuid and only SOME occurrences are focus breadcrumbs), deprecated-body suppression is uuid keyed (a per-node property), chronological-ancestor suppression (U6, ap:E03BN3) is OCCURRENCE/index-path keyed like breadcrumb (every non-leaf of the final render forest on a chronological render — computed ONLY inside the materializer from the producer-supplied chronological boolean), and lens-scaffold-ancestor suppression ([ap:I506WY], unit 5g) is OCCURRENCE/index-path keyed too (on a LENS render the connective scaffolding above the lens's input roots renders heading-only even in document order; computed ONLY inside the materializer from the producer-supplied lens_scaffold_ids the shared lens projection derives). The cause label is load-bearing: emit_body_false_for(render_key, uuid) lets BOTH renderers consume the THREE occurrence-keyed causes (breadcrumb ∪ chronological-ancestor ∪ lens-scaffold-ancestor) via the render_key branch, while deprecated-body suppression stays Markdown-only (include_deprecated). It is the policy the materializer fills and the composer/serializer consume, in place of loose side-channel params (focus_index_path / body_suppressed_ids / inline _min_md_depth_in_subtree). Frozen value object, no I/O; a sibling of RenderProjectionSpec (the request) — this is the derived RESULT-side policy. Also carries the UUID-keyed source-graph facts: direct_child_counts, and ([ap:0M6VP8] part a) uuid_prefix_collisions (the tiny 8-hex->colliding-ids index the headings-only serializer lengthens ambiguous short ids through, via the ONE unique_short_uuid_prefix authority) + full_uuid_headings (the full_uuids opt-in's result-side copy) + ([ap:UH0UOU]) source_metrics (the render-side four-field headings-vocabulary index — dock.peek's ▸/desc/self/tree from build_render_source_metrics over the same pinned cache; the composer's ONE heading-metadata emitter consumes it and suppresses the whole suffix on managed source lines).,
 # ]
 @dataclass(frozen=True)
 class RenderPolicy:
@@ -297,6 +313,16 @@ class RenderPolicy:
         Consumed by BOTH renderers (the full/UUID serializer leaks the same
         ancestor notes inline otherwise). Membership, ordering and leaf
         identity are never affected — only what gets PRINTED.
+      * ``lens_scaffold_ancestor_emit_body_false`` — ``set[RenderKey]``
+        ([ap:I506WY], unit 5g). On a LENS render, the connective scaffolding
+        ABOVE the lens's input roots (the LCA down to each input root) renders
+        heading-only EVEN IN DOCUMENT order; input roots and their subtrees
+        are unaffected. OCCURRENCE/index-path keyed exactly like
+        ``chronological_ancestor``; computed ONLY inside
+        ``materialize_from_document_forest`` from the producer-supplied
+        ``lens_scaffold_ids`` id set (the shared lens projection computes it
+        once). Consumed by BOTH renderers. Empty on every non-lens render and
+        on a lens render whose caller passed the ``ancestor_notes`` opt-out.
 
     The cause labels survive INTO this object (not just debug) precisely
     because they determine the keying discipline AND which renderer consumes
@@ -328,6 +354,19 @@ class RenderPolicy:
     # emit_body_false_for's render_key branch. Empty (the default) on every
     # non-chronological render => byte-identical prior behavior.
     chronological_ancestor_emit_body_false: frozenset[RenderKey] = field(
+        default_factory=frozenset
+    )
+    # [ap:I506WY] (unit 5g): the FOURTH body-suppression cause — lens-scaffold
+    # ancestor. OCCURRENCE/index-path keyed (never uuid keyed — a sorted
+    # render re-emits the same ancestor uuid at multiple index paths). Filled
+    # ONLY by materialize_from_document_forest when the producer passes the
+    # lens's ``lens_scaffold_ids`` (computed once by
+    # lens_engine.lens_scaffold_ancestor_ids over the final tree + the
+    # per-atom resolved roots); consulted by BOTH renderers through
+    # emit_body_false_for's render_key branch. Empty (the default — every
+    # non-lens render, and every lens render whose caller passed the
+    # ancestor_notes opt-out) => byte-identical prior behavior.
+    lens_scaffold_ancestor_emit_body_false: frozenset[RenderKey] = field(
         default_factory=frozenset
     )
     deprecated_emit_body_false: frozenset[str] = field(default_factory=frozenset)
@@ -404,11 +443,13 @@ class RenderPolicy:
         The ONE consult point both renderers call, so the cause-keying
         discipline lives in exactly one place:
 
-          * ``render_key`` (a RenderKey / index_path) tests BOTH
+          * ``render_key`` (a RenderKey / index_path) tests ALL THREE
             OCCURRENCE-keyed causes — the ``breadcrumb`` cause (a focus
-            breadcrumb ancestor) and, since U6, the ``chronological_ancestor``
-            cause (a non-leaf of the final forest on a chronological render).
-            Both renderers pass this.
+            breadcrumb ancestor), since U6 the ``chronological_ancestor``
+            cause (a non-leaf of the final forest on a chronological render),
+            and, since [ap:I506WY], the ``lens_scaffold_ancestor`` cause (a
+            scaffold node above a lens's input roots). Both renderers pass
+            this.
           * ``uuid`` tests the uuid-keyed ``deprecated`` cause — a surviving
             ``--deprecated`` node. Only the Markdown composer consults it; the
             full/UUID serializer passes ``include_deprecated=False`` so DEPBOD
@@ -429,6 +470,14 @@ class RenderPolicy:
             # path, no gate changes in either renderer. Empty set (every
             # non-chronological render) => this test never fires.
             if _render_key in self.chronological_ancestor_emit_body_false:
+                return True
+            # [ap:I506WY] (unit 5g): the lens-scaffold-ancestor cause rides
+            # the SAME occurrence-keyed branch at the SAME gates — the
+            # scaffolding above a lens's input roots renders heading-only,
+            # both renderers, no second suppression path. Empty set (every
+            # non-lens render, and a lens render whose caller passed the
+            # ancestor_notes opt-out) => this test never fires.
+            if _render_key in self.lens_scaffold_ancestor_emit_body_false:
                 return True
         if (
             include_deprecated

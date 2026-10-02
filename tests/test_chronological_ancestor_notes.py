@@ -506,8 +506,10 @@ def test_render_is_chronological_truth_table():
 # ===========================================================================
 
 def test_cause_vocabulary_names_the_third_cause():
+    # [ap:I506WY] unit 5g added the FOURTH cause (``lens_scaffold_ancestor``).
     assert BODY_SUPPRESSION_CAUSES == (
         "breadcrumb", "deprecated", "chronological_ancestor",
+        "lens_scaffold_ancestor",
     )
 
 

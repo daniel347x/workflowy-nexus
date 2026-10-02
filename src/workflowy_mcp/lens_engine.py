@@ -435,6 +435,52 @@ def build_lens_result_tree(
     )
 
 
+# @beacon[
+#   id=mcp-api@lens-scaffold-ancestor-ids,
+#   role=ƒ lens_scaffold_ancestor_ids(tree, input_root_ids),
+#   slice_labels=nexus--mcp-api,slices,
+#   kind=ast,
+#   comment=[ap:I506WY] THE lens-scaffold computation: the ids of the FINAL lens tree's connective nodes that lie OUTSIDE every input root's subtree -- i.e. the ancestor path above the lens's input roots (the LCA down to each input root, input roots excluded). Fed by _project_render_lens_from_cache (per-atom resolved_root_uuids + the final, post-sift tree) to the materializer's fourth body-suppression cause (lens_scaffold_ancestor_emit_body_false), so a merge-union/lens render shows that scaffolding HEADINGS-ONLY even in document order while input roots and their subtrees keep their notes. A node below an input root is member-region (never scaffold) even when it sits above ANOTHER nested input root -- the member region is everything at-or-below the topmost input roots. Pure; shadow walk; no I/O.,
+# ]
+def lens_scaffold_ancestor_ids(
+    tree: dict[str, Any] | None,
+    input_root_ids: Iterable[str],
+) -> frozenset[str]:
+    """Ids of the final lens tree's connective scaffolding ABOVE the input roots.
+
+    A node is scaffold iff it appears in ``tree`` and is NOT a
+    descendant-or-self of any id in ``input_root_ids``. Every leaf of a lens
+    result lives at-or-below some atom's resolved root, so every such node is
+    pure connective ancestor (``[ap:I506WY]``: the ancestor path above the
+    input roots renders headings-only; member nodes are unaffected). In the
+    degenerate single-root case the LCA IS the input root, so the set is
+    empty and the render is unchanged. Pure.
+    """
+
+    roots = {str(r).strip() for r in (input_root_ids or ()) if str(r).strip()}
+    if not isinstance(tree, dict) or not roots:
+        return frozenset()
+
+    scaffold: set[str] = set()
+    # Iterative member-region walk: ``inside`` is True at-or-below the first
+    # input root reached on a root->leaf path. A nested input root keeps the
+    # region inside (its ancestors between the outer root and it stay member
+    # region, matching "the input roots and their subtrees are unaffected").
+    stack: list[tuple[dict[str, Any], bool]] = [(tree, False)]
+    while stack:
+        node, inside = stack.pop()
+        if not isinstance(node, dict):
+            continue
+        node_id = str(node.get("id") or "").strip()
+        node_inside = inside or (node_id in roots)
+        if not node_inside and node_id:
+            scaffold.add(node_id)
+        for child in node.get("children") or []:
+            if isinstance(child, dict):
+                stack.append((child, node_inside))
+    return frozenset(scaffold)
+
+
 __all__ = [
     "LensEvalContext",
     "LensAtomReport",
@@ -443,4 +489,5 @@ __all__ = [
     "LensEmptyResult",
     "evaluate_lens",
     "build_lens_result_tree",
+    "lens_scaffold_ancestor_ids",
 ]

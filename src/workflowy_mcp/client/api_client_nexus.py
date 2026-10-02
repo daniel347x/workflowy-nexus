@@ -6406,7 +6406,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=carto-rev-md-preview@materialize-from-document-forest,
     #   slice_labels=nexus--md-preview,glimpse-render,
     #   kind=ast,
-    #   comment=Phase 0.5 Step 5 (ap:EXECLDG) the SHARED MATERIALIZER CORE: build a MaterializedRenderDocument from a concrete document_forest + a (canonical or None) focus. This is the ONE place row construction, focus resolution (exact-or-error), render_forest construction, and render-forest-keyed policy live -- the producers (render_stage2_filter_sort, _render_slice_row_view, compose_markdown_modal_view, the DOM-capture dispatch, and -- Unit C, ap:W53A69 -- the bare live-DOM GLIMPSE compose in workflowy_glimpse, BOTH its in-memory and output_file-fallback sites) differ ONLY in how they obtain document_forest and converge here. OWNS: (1) document_rows via _iter_markdown_focus_rows over the UNPRUNED document_forest (focus never shrinks the top-half list); (2) focus resolution via _resolve_focus_index_path + _node_uuid_at_index_path round-trip -- a canonical focus that fails to resolve raises FocusResolutionError (exact-or-error §5-Correction#3/§9; NO whole-document / first-occurrence / uuid-set degrade), a root-row focus (top-level node, empty ancestor_path) is treated as the whole rooted document, and None renders the whole document; (3) render_forest via a NOTE-PRESERVING option-Y builder (_focused_render_forest_with_origin) that keeps every retained note INTACT (v3.1 hazard-a) and records each render node's ORIGIN document index_path so policy can be re-keyed exactly; (4) policy_by_occurrence: rebase VALUES computed from the UNPRUNED document_forest (hazard-b immune) then RE-KEYED to render-forest coords via the origin map (v3.3 #2) -- NOT recomputed over the pruned tree (which would lose an off-path sibling's shallower depth) -- PLUS the cause-labeled body-suppression sets: breadcrumb (focus spine, occurrence-keyed), deprecated (uuid-keyed), and, when the producer passes chronological=True, the U6 CHRONOLOGICAL-ANCESTOR cause (ap:E03BN3, Dan's ruling 'any chronological sort of any form never displays ancestor notes'): the occurrence/index-path-keyed STRICT PREFIXES of collect_leaf_branches(render_forest) -- every non-leaf of the FINAL forest (root included when non-leaf) renders heading-only, leaf notes print, computed ONLY here (never uuid-keyed, never producer-side; the ancestor_notes teaching opt-out is folded into the boolean by the producer); (5) focused node_count/depth over render_forest. Pure: builds shadow dicts; the input document_forest is never mutated. WIRED since Phase 0.5 Steps 6-12b (ap:S12BREMAIN / ap:S12BSURG): every production render path materializes through it, and the composer (_build_markdown_preview_from_tree) is focus-agnostic, consuming render_forest + policy_by_occurrence. The policy also carries the producer-built source-graph facts (direct_child_counts / uuid_prefix_collisions / full_uuid_headings and -- [ap:UH0UOU] -- source_metrics, the four-field headings-vocabulary index each producer builds once from its pinned cache map and forwards through the source_metrics param).,
+    #   comment=Phase 0.5 Step 5 (ap:EXECLDG) the SHARED MATERIALIZER CORE: build a MaterializedRenderDocument from a concrete document_forest + a (canonical or None) focus. This is the ONE place row construction, focus resolution (exact-or-error), render_forest construction, and render-forest-keyed policy live -- the producers (render_stage2_filter_sort, _render_slice_row_view, compose_markdown_modal_view, the DOM-capture dispatch, and -- Unit C, ap:W53A69 -- the bare live-DOM GLIMPSE compose in workflowy_glimpse, BOTH its in-memory and output_file-fallback sites) differ ONLY in how they obtain document_forest and converge here. OWNS: (1) document_rows via _iter_markdown_focus_rows over the UNPRUNED document_forest (focus never shrinks the top-half list); (2) focus resolution via _resolve_focus_index_path + _node_uuid_at_index_path round-trip -- a canonical focus that fails to resolve raises FocusResolutionError (exact-or-error §5-Correction#3/§9; NO whole-document / first-occurrence / uuid-set degrade), a root-row focus (top-level node, empty ancestor_path) is treated as the whole rooted document, and None renders the whole document; (3) render_forest via a NOTE-PRESERVING option-Y builder (_focused_render_forest_with_origin) that keeps every retained note INTACT (v3.1 hazard-a) and records each render node's ORIGIN document index_path so policy can be re-keyed exactly; (4) policy_by_occurrence: rebase VALUES computed from the UNPRUNED document_forest (hazard-b immune) then RE-KEYED to render-forest coords via the origin map (v3.3 #2) -- NOT recomputed over the pruned tree (which would lose an off-path sibling's shallower depth) -- PLUS the cause-labeled body-suppression sets: breadcrumb (focus spine, occurrence-keyed), deprecated (uuid-keyed), and, when the producer passes chronological=True, the U6 CHRONOLOGICAL-ANCESTOR cause (ap:E03BN3, Dan's ruling 'any chronological sort of any form never displays ancestor notes'): the occurrence/index-path-keyed STRICT PREFIXES of collect_leaf_branches(render_forest) -- every non-leaf of the FINAL forest (root included when non-leaf) renders heading-only, leaf notes print, computed ONLY here (never uuid-keyed, never producer-side; the ancestor_notes teaching opt-out is folded into the boolean by the producer) -- and, when the producer passes lens_scaffold_ids ([ap:I506WY], unit 5g), the LENS-SCAFFOLD-ANCESTOR cause: the NON-LEAF occurrences of those ids (the connective scaffolding above a lens's input roots, computed once by lens_engine.lens_scaffold_ancestor_ids) render heading-only EVEN IN DOCUMENT order, input roots and their subtrees unaffected; occurrence/index-path keyed exactly like the chronological cause, computed ONLY here; the ancestor_notes opt-out is folded producer-side so an overridden lens render passes nothing and stays byte-identical; (5) focused node_count/depth over render_forest. Pure: builds shadow dicts; the input document_forest is never mutated. WIRED since Phase 0.5 Steps 6-12b (ap:S12BREMAIN / ap:S12BSURG): every production render path materializes through it, and the composer (_build_markdown_preview_from_tree) is focus-agnostic, consuming render_forest + policy_by_occurrence. The policy also carries the producer-built source-graph facts (direct_child_counts / uuid_prefix_collisions / full_uuid_headings and -- [ap:UH0UOU] -- source_metrics, the four-field headings-vocabulary index each producer builds once from its pinned cache map and forwards through the source_metrics param).,
     # ]
     def materialize_from_document_forest(
         cls,
@@ -6418,6 +6418,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         uuid_prefix_collisions: "dict[str, list[str]] | None" = None,
         full_uuid_headings: bool = False,
         chronological: bool = False,
+        lens_scaffold_ids: "set[str] | frozenset[str] | None" = None,
         source_metrics: "dict[str, dict[str, dict[str, int]]] | None" = None,
     ) -> Any:
         """Build a ``MaterializedRenderDocument`` from a document forest + focus.
@@ -6487,6 +6488,22 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             non-chronological render) leaves the set empty and behavior
             byte-identical. Membership, ordering and leaf identity are never
             touched -- only what gets PRINTED.
+          * ``lens_scaffold_ancestor_emit_body_false`` (OCCURRENCE /
+            index-path keyed -- [ap:I506WY], unit 5g): when the producer
+            passes ``lens_scaffold_ids`` -- the connective scaffolding ABOVE
+            the lens's input roots (the LCA down to each input root), computed
+            once by ``lens_engine.lens_scaffold_ancestor_ids`` over the final
+            tree + the per-atom resolved roots -- every NON-LEAF occurrence of
+            one of those ids renders heading-only EVEN IN DOCUMENT order, so a
+            distant-tree union cannot drag in every ancestor's full note (the
+            ~100 KB Manager Sessions description case). Input roots and their
+            subtrees are unaffected (those ids are deliberately absent from
+            the set). Keyed by render index path exactly like the
+            chronological cause; computed HERE, POST-focus, so focused and
+            unfocused lens renders behave uniformly. The ancestor_notes
+            opt-out is folded PRODUCER-side -- an overridden lens render
+            passes nothing, leaving the set (and the render) byte-identical
+            to before; the common non-lens callers never pass it either.
 
         ``direct_child_counts`` is an optional, already-computed index from
         the caller's FULL pinned cache snapshot. The materializer carries it
@@ -6740,14 +6757,29 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # byte-identical. Membership, ordering and leaf identity are untouched
         # by construction -- this only decides what gets PRINTED.
         chronological_keys: frozenset[tuple[int, ...]] = frozenset()
-        if chronological:
+        # [ap:I506WY] (unit 5g): the FOURTH cause -- lens-scaffold ancestor.
+        # The producer passes the lens's scaffold id set (computed once by
+        # lens_engine.lens_scaffold_ancestor_ids over the final tree + the
+        # per-atom resolved roots); the materializer owns the occurrence
+        # keying, exactly like the chronological cause. None/empty => empty
+        # set => byte-identical render (every non-lens caller, and a lens
+        # render whose caller folded the ancestor_notes opt-out).
+        _scaffold_set: frozenset[str] = frozenset(
+            str(u) for u in (lens_scaffold_ids or ()) if u
+        )
+        lens_scaffold_keys: frozenset[tuple[int, ...]] = frozenset()
+        _positions: dict[int, tuple[int, ...]] = {}
+        _forest_pairs: list[tuple[Any, tuple[int, ...]]] = []
+        if chronological or _scaffold_set:
             # Positional coordinate map over the render_forest. Iterative (no
             # recursion-limit exposure on deep trees); child slots are
             # enumerated EXACTLY as the composer's descent and
             # _iter_markdown_focus_rows enumerate them (every child occupies a
             # slot; descent goes into dict children, which after the
-            # note-preserving clone is every child).
-            _positions: dict[int, tuple[int, ...]] = {}
+            # note-preserving clone is every child). ONE walk shared by both
+            # occurrence-keyed causes: the chronological-ancestor strict
+            # prefixes look nodes up by identity (id -> index path), the
+            # lens-scaffold cause filters the same (node, path) pairs by id.
             _pos_stack: list[tuple[Any, tuple[int, ...]]] = [
                 (top, (ti,)) for ti, top in enumerate(render_forest)
             ]
@@ -6755,9 +6787,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 _pn, _pip = _pos_stack.pop()
                 if not isinstance(_pn, dict):
                     continue
-                _positions[id(_pn)] = _pip
+                _forest_pairs.append((_pn, _pip))
                 for _ci, _ch in enumerate(_pn.get("children") or []):
                     _pos_stack.append((_ch, _pip + (_ci,)))
+            _positions = {id(_pn): _pip for _pn, _pip in _forest_pairs}
+        if chronological:
             _chrono_keys: set[tuple[int, ...]] = set()
             for _branch in _since_collect_leaf_branches(render_forest):
                 # STRICT prefixes only: every branch element EXCEPT the leaf
@@ -6767,6 +6801,21 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     if _bip is not None:
                         _chrono_keys.add(_bip)
             chronological_keys = frozenset(_chrono_keys)
+        if _scaffold_set:
+            # NON-LEAF occurrences only: a scaffold id at an occurrence with
+            # no dict children is a leaf THERE (its note is the branch body)
+            # and must print -- the cause is "the ancestor path renders
+            # heading-only", not "these ids never render notes".
+            _scaffold_keys: set[tuple[int, ...]] = set()
+            for _sn, _sip in _forest_pairs:
+                if (
+                    str(_sn.get("id") or "").strip() in _scaffold_set
+                    and any(
+                        isinstance(_c, dict) for _c in (_sn.get("children") or [])
+                    )
+                ):
+                    _scaffold_keys.add(_sip)
+            lens_scaffold_keys = frozenset(_scaffold_keys)
 
         # FILE-BOUNDARY PRESENTATION MODE (ap:MSFBP, Phase 1 multi-select).
         # A multi-select COVERING render (focus mode == 'rows', i.e.
@@ -6788,6 +6837,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             rebase_by_render_key=render_rebase,
             breadcrumb_emit_body_false=frozenset(breadcrumb_keys),
             chronological_ancestor_emit_body_false=chronological_keys,
+            # [ap:I506WY] (unit 5g): the lens-scaffold-ancestor cause -- the
+            # connective scaffolding above a lens's input roots renders
+            # heading-only, occurrence-keyed like the chronological cause.
+            lens_scaffold_ancestor_emit_body_false=lens_scaffold_keys,
             deprecated_emit_body_false=deprecated_keys,
             file_boundary_mode=file_boundary_mode,
             direct_child_counts=direct_child_counts,
@@ -8892,6 +8945,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         uuid_prefix_collisions: "dict[str, list[str]] | None" = None,
         full_uuid_headings: bool = False,
         chronological: bool = False,
+        lens_scaffold_ids: "set[str] | frozenset[str] | None" = None,
         source_metrics: "dict[str, dict[str, dict[str, int]]] | None" = None,
     ) -> str:
         """Render one slice tree-view row's option-Y Markdown view.
@@ -8911,6 +8965,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         any non-leaf inside the focused subtree) heading-only through the
         occurrence-keyed chronological-ancestor policy cause. Default False =>
         byte-for-byte the prior behavior.
+
+        ``lens_scaffold_ids`` ([ap:I506WY], unit 5g): the lens's connective
+        scaffolding ABOVE the input roots (computed once by
+        ``lens_engine.lens_scaffold_ancestor_ids``). Forwarded verbatim to the
+        materializer's FOURTH body-suppression cause so a per-row render of a
+        lens view withholds the SAME scaffold notes the full-document render
+        does (the clicked scaffold row itself included -- its body is
+        scaffold, not member content). Default None => no suppression
+        (unchanged; every non-lens caller).
 
         ``body_suppressed_ids`` (ap:DEPBOD): the Phase-2 surviving-
         ``--deprecated`` header-only set for THIS slice projection, forwarded
@@ -9003,6 +9066,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             uuid_prefix_collisions=uuid_prefix_collisions,
             full_uuid_headings=full_uuid_headings,
             chronological=chronological,
+            # [ap:I506WY] (unit 5g): per-row views honor the SAME lens-scaffold
+            # suppression as the full-document render (the modal callers
+            # forward the lens's scaffold ids; other callers pass None).
+            lens_scaffold_ids=lens_scaffold_ids,
             # [ap:UH0UOU]: per-row views honor the SAME four-field headings
             # facts as the full-document render (the callers forward both).
             source_metrics=source_metrics,
