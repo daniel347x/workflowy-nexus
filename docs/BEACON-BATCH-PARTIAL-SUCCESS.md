@@ -21,12 +21,28 @@ not a claim that the in-progress mutation/coherence integration is complete.
 - An unresolved, ambiguous, or out-of-scope symbol keeps its error/candidate row
   and is never written. Other eligible items proceed.
 - A returned preflight `outcome="failure"` (for example an invalid anchor,
-  beacon identity conflict, unsupported target, or comment conflict) keeps its
-  error row and is never sent to JIT planning or the writer.
+  beacon identity conflict, or unsupported target) keeps its error row and is
+  never sent to JIT planning or the writer. A conflicting beacon comment is
+  NOT one of these failures (see Comment conflicts below).
 - Preflight noops still skip writing. JIT failures/noops and commit failures
   retain their established per-item behavior.
 - Successful items keep input order and are JIT-replanned against the current
   file, including prior same-batch writes. CAS and per-write atomicity remain.
+
+## Comment conflicts (2R4E1P)
+
+A different existing beacon comment is a WARNING, never an error, and never a
+preflight failure. Under the default `comment_mode: fill` the requested
+comment is not applied, the existing comment is kept, and the labels are still
+ensured: the row carries `comment_outcome: "kept_existing_conflict"` plus a
+`warning` naming both texts (existing vs requested), whatever its status
+(committed or noop). The batch result reports kept conflicts in its top-level
+`warnings` list and `detail.summary.comment_conflicts_kept`. The public
+acknowledgement lifts the same list to its `warnings`. Re-running with
+`comment_mode: replace` (explicit overwrite) or `comment_mode: append`
+(extend) applies the requested text through the same pipeline; a comment-only
+edit is `tags.ensure` with the label already present plus `replace`/`append`.
+`tags.remove` accepts no comment or comment_mode.
 
 ## Batch-global refusals remain
 
@@ -66,9 +82,15 @@ condition first; do not repeatedly re-fire against a live lease conflict.
 ## Review and regression surface
 
 Behavior changes are confined to item-failure gating in
-`server._lightning_rod_mutate_beacons`. The client preflight method's
-implementation is unchanged (its docstring is corrected); registry text
-advertises the new policy. No other batch operation adopts it implicitly:
+`server._lightning_rod_mutate_beacons`, the comment-mode plumbing through
+`lightning_rod_mutation_spec` / `beacon_mutation_contract` /
+`_compute_beacon_write_plan`, and the comment defense-in-depth in
+`_execute_beacon_write_plan` (which now honours the plan's kept decision
+instead of re-refusing it). The client preflight method's reduction of a plan
+to its outcome dict is unchanged except that a noop outcome now also carries
+the plan's `comment_outcome`/`comment_warning` (the kept-conflict warning
+must reach the batch row). Registry text advertises the new policy. No other
+batch operation adopts it implicitly:
 `tag.batch`, merge/purge, node edits, F12 pipelines, and governance retain their
 own contracts.
 

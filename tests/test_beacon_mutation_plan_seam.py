@@ -31,16 +31,21 @@ _FILE = "22222222-2222-2222-2222-222222222222"
 _NODE = "33333333-3333-3333-3333-333333333333"
 
 
-def _op(tags, comment=None):
+def _op(tags, comment=None, comment_mode=None):
+    if comment:
+        if comment_mode == "replace":
+            intent = bmc.BeaconCommentIntent.replace(comment)
+        elif comment_mode == "append":
+            intent = bmc.BeaconCommentIntent.append(comment)
+        else:
+            intent = bmc.BeaconCommentIntent.fill_if_empty(comment)
+    else:
+        intent = bmc.BeaconCommentIntent.preserve()
     return BeaconMutationOperation(
         input_index=0,
         handle="foo",
         tags=tuple(tags),
-        comment=(
-            bmc.BeaconCommentIntent.fill_if_empty(comment)
-            if comment
-            else bmc.BeaconCommentIntent.preserve()
-        ),
+        comment=intent,
     )
 
 
@@ -61,11 +66,11 @@ def _cache(source_path, *, node_name="ƒ foo", node_note="", extra_nodes=None):
     return nodes
 
 
-def _plan(cache, tags, mode="ensure_beacons", comment=None, node_id=_NODE, fingerprint=True):
+def _plan(cache, tags, mode="ensure_beacons", comment=None, comment_mode=None, node_id=_NODE, fingerprint=True):
     return acn._compute_beacon_write_plan(
         cache,
         node_id,
-        _op(tags, comment=comment),
+        _op(tags, comment=comment, comment_mode=comment_mode),
         mode,
         include_fingerprint=fingerprint,
     )
@@ -457,16 +462,87 @@ def test_plan_comment_fill_on_empty_disk_comment(tmp_path):
     assert plan.resolved_comment == "hello"
 
 
-def test_plan_comment_conflict_existing(tmp_path):
+def test_plan_comment_conflict_is_kept_warning_labels_still_ensured(tmp_path):
+    # 2R4E1P: a fill-mode comment conflict is NO LONGER a plan failure.
+    p = tmp_path / "m.py"
+    p.write_text(
+        PY_BEACONED.replace("#   kind=ast,", "#   kind=ast,\n#   comment=other,"),
+        encoding="utf-8",
+    )
+    before = p.read_bytes()
+    cache = _cache(p, node_note=PY_BEACON_NOTE)
+    plan = _plan(cache, ["new"], comment="hello")
+    assert plan.success, plan.error
+    assert plan.planned_operation == "update"  # labels still ensured
+    assert plan.comment_outcome == "kept_existing_conflict"
+    assert plan.resolved_comment == "other"  # the existing comment is kept
+    assert plan.comment_warning and "other" in plan.comment_warning
+    assert "hello" in plan.comment_warning
+    assert p.read_bytes() == before  # PURE: zero writes
+
+
+def test_plan_comment_conflict_labels_satisfied_is_noop_with_warning(tmp_path):
+    # 2R4E1P: labels already satisfied + a kept comment conflict -> a noop
+    # plan that still carries the warning (never silent, never an error).
     p = tmp_path / "m.py"
     p.write_text(
         PY_BEACONED.replace("#   kind=ast,", "#   kind=ast,\n#   comment=other,"),
         encoding="utf-8",
     )
     cache = _cache(p, node_note=PY_BEACON_NOTE)
-    plan = _plan(cache, ["new"], comment="hello")
-    assert not plan.success
-    assert plan.error_kind in ("existing_comment_present", "conflict_existing")
+    plan = _plan(cache, ["old"], comment="hello")  # 'old' already on disk
+    assert plan.success, plan.error
+    assert plan.planned_operation == "noop"
+    assert plan.noop_reason == "already_satisfied"
+    assert plan.comment_outcome == "kept_existing_conflict"
+    assert plan.comment_warning and "other" in plan.comment_warning
+
+
+def test_plan_comment_replace_overwrites_explicitly(tmp_path):
+    p = tmp_path / "m.py"
+    p.write_text(
+        PY_BEACONED.replace("#   kind=ast,", "#   kind=ast,\n#   comment=other,"),
+        encoding="utf-8",
+    )
+    cache = _cache(p, node_note=PY_BEACON_NOTE)
+    plan = _plan(cache, ["new"], comment="hello", comment_mode="replace")
+    assert plan.success, plan.error
+    assert plan.planned_operation == "update"  # the comment changes
+    assert plan.comment_outcome == "replace"
+    assert plan.resolved_comment == "hello"
+    assert plan.comment_warning is None
+
+
+def test_plan_comment_append_extends_kept_text(tmp_path):
+    p = tmp_path / "m.py"
+    p.write_text(
+        PY_BEACONED.replace("#   kind=ast,", "#   kind=ast,\n#   comment=other,"),
+        encoding="utf-8",
+    )
+    cache = _cache(p, node_note=PY_BEACON_NOTE)
+    plan = _plan(cache, ["new"], comment="hello", comment_mode="append")
+    assert plan.success, plan.error
+    assert plan.planned_operation == "update"
+    assert plan.comment_outcome == "append"
+    assert plan.resolved_comment == "other hello"
+    assert plan.comment_warning is None
+
+
+def test_plan_comment_append_rerun_is_idempotent_noop(tmp_path):
+    # invariant 10: appending text that is already present stays a noop.
+    p = tmp_path / "m.py"
+    p.write_text(
+        PY_BEACONED.replace(
+            "#   kind=ast,", "#   kind=ast,\n#   comment=other hello,"
+        ),
+        encoding="utf-8",
+    )
+    cache = _cache(p, node_note=PY_BEACON_NOTE)
+    plan = _plan(cache, ["old"], comment="hello", comment_mode="append")
+    assert plan.success, plan.error
+    assert plan.planned_operation == "noop"
+    assert plan.comment_outcome == "idempotent"
+    assert plan.resolved_comment == "other hello"
 
 
 # --- Phase-C disk-target uniqueness ------------------------------------------

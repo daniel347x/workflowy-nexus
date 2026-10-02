@@ -17706,7 +17706,7 @@ def _check_disk_target_uniqueness(preflighted: "list[dict[str, Any]]") -> "list[
 #   role=async _lightning_rod_mutate_beacons(*, spec),
 #   slice_labels=nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=Shared Q3 beacon batch orchestrator for ensure/remove. Ordinary per-item resolution and returned preflight failures are ledger rows, not batch vetoes; valid items continue through the existing JIT/CAS writer. Scope/cache/infrastructure failures and duplicate/disk-target collisions still abort. The ONE all-target lease acquisition, ownership, cancellation, and cleanup paths are unchanged; any lease refusal still blocks all eligible writes. Disk-only with complete partial-success ledger. Policy addendum: docs/BEACON-BATCH-PARTIAL-SUCCESS.md. NON-BLOCKING (NBBW): Phase B resolution runs in a worker thread (private loop, cache-only) and the client preflight/plan/commit bodies run in worker threads -- the commit thread is never abandoned on cancellation, so the lease release in finally still follows the last disk write. GLOBAL SUPPRESSION: symbol resolution honours #wfy-suppress via _beacon_symbol_suppress_tags (fail-loud read); a suppressed-only item is an item-local all_suppressed row, never written.,
+#   comment=Shared Q3 beacon batch orchestrator for ensure/remove. Ordinary per-item resolution and returned preflight failures are ledger rows, not batch vetoes; valid items continue through the existing JIT/CAS writer. Scope/cache/infrastructure failures and duplicate/disk-target collisions still abort. The ONE all-target lease acquisition, ownership, cancellation, and cleanup paths are unchanged; any lease refusal still blocks all eligible writes. Disk-only with complete partial-success ledger. Policy addendum: docs/BEACON-BATCH-PARTIAL-SUCCESS.md. NON-BLOCKING (NBBW): Phase B resolution runs in a worker thread (private loop, cache-only) and the client preflight/plan/commit bodies run in worker threads -- the commit thread is never abandoned on cancellation, so the lease release in finally still follows the last disk write. GLOBAL SUPPRESSION: symbol resolution honours #wfy-suppress via _beacon_symbol_suppress_tags (fail-loud read); a suppressed-only item is an item-local all_suppressed row, never written. COMMENT CONFLICTS (2R4E1P): a fill-mode conflict is KEPT, never an error -- the labels are still ensured, comment_outcome='kept_existing_conflict' rides every row status (committed/noop alike) with a warning carrying BOTH texts; the batch result gains a top-level warnings list and a summary.comment_conflicts_kept count, which make_mutation_ack lifts to the ack's warnings.,
 # ]
 async def _lightning_rod_mutate_beacons(*, spec) -> dict:
     """Preflight-all-then-JIT-commit, with item-local domain failures.
@@ -17746,6 +17746,7 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
         source_path=None,
         disk_changed=False,
         comment_outcome=None,
+        warning=None,
         error=None,
         error_kind=None,
         candidates=None,
@@ -17760,6 +17761,10 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
             "disk_changed": bool(disk_changed),
             "comment_outcome": comment_outcome,
         }
+        if warning is not None:
+            # 2R4E1P: a kept fill-mode comment conflict is a warning, never
+            # an error -- the row carries BOTH texts (existing vs requested).
+            row["warning"] = warning
         if error is not None:
             row["error"] = error
         if error_kind is not None:
@@ -17780,6 +17785,13 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
     ):
         any_ok = any(r["status"] in ("committed", "noop") for r in rows)
         any_fail = any(r["status"] not in ("committed", "noop") for r in rows)
+        # 2R4E1P: kept fill-mode comment conflicts ride the batch as warnings
+        # (self-locating strings), never as failures; the summary counts them.
+        batch_warnings = [
+            f"{r.get('symbol') or '?'}: {r['warning']}"
+            for r in rows
+            if r.get("warning")
+        ]
         out = {
             # success = True IFF every row is committed or noop (§8).
             "success": bool(rows) and all(r["status"] in ("committed", "noop") for r in rows),
@@ -17789,12 +17801,16 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
             "mode": mode,
             "results": rows,
             "files_changed": sorted(files_changed),
+            "warnings": batch_warnings,
             "summary": {
                 "requested": len(operations),
                 "committed": sum(1 for r in rows if r["status"] == "committed"),
                 "noop": sum(1 for r in rows if r["status"] == "noop"),
                 "preflight_failures": preflight_failures,
                 "commit_failures": commit_failures,
+                "comment_conflicts_kept": sum(
+                    1 for r in rows if r.get("comment_outcome") == "kept_existing_conflict"
+                ),
             },
             "resolution_report": resolution_report,
         }
@@ -17973,7 +17989,14 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
             preflight_failures += 1
             # Structured domain failure: report it, but do not veto valid items.
         elif outcome == "noop":
-            row_by_handle[item] = _row(op, uuid=uid, status="noop", operation="noop")
+            row_by_handle[item] = _row(
+                op,
+                uuid=uid,
+                status="noop",
+                operation="noop",
+                comment_outcome=pf.get("comment_outcome"),
+                warning=pf.get("comment_warning"),
+            )
             if pf.get("noop_reason"):
                 # Say WHY nothing was written (Manager-Session-088): a skipped
                 # write must never be indistinguishable from a satisfied one.
@@ -18107,6 +18130,7 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
                         status="noop",
                         operation="noop",
                         comment_outcome=getattr(plan, "comment_outcome", None),
+                        warning=getattr(plan, "comment_warning", None),
                     )
                     continue
 
@@ -18133,6 +18157,7 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
                         source_path=src,
                         disk_changed=bool(commit_res.get("disk_changed", True)),
                         comment_outcome=getattr(plan, "comment_outcome", None),
+                        warning=getattr(plan, "comment_warning", None),
                     )
                 else:
                     row_by_handle[op.handle] = _row(
@@ -37044,10 +37069,10 @@ async def _beacon_resolve_impl(
 
 # @beacon[
 #   id=mcp-api@beacon-tags-mutate-impl,
-#   role=async _beacon_tags_mutate_impl(mode, operations, symbols, tags, comment, root_handles, favor),
+#   role=async _beacon_tags_mutate_impl(mode, operations, symbols, tags, comment, comment_mode, root_handles, favor),
 #   slice_labels=nexus--mcp-api,nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=Shared S08 Q3 re-front for beacon.tags.ensure/remove. Every request flows through LightningRodMutationSpec.normalize_from_tool_args and the unchanged disk-only preflight/JIT/CAS orchestrator.,
+#   comment=Shared S08 Q3 re-front for beacon.tags.ensure/remove. Every request flows through LightningRodMutationSpec.normalize_from_tool_args and the unchanged disk-only preflight/JIT/CAS orchestrator. 2R4E1P: carries comment_mode (fill | replace | append) beside comment -- fill keeps a conflicting existing comment as a row warning (labels still ensured), replace/append apply the requested text explicitly.,
 # ]
 async def _beacon_tags_mutate_impl(
     mode: str,
@@ -37056,6 +37081,7 @@ async def _beacon_tags_mutate_impl(
     symbols: Any = None,
     tags: Any = None,
     comment: Any = None,
+    comment_mode: Any = None,
     root_handles: Any = None,
     favor: Any = "uuid",
 ) -> dict[str, Any]:
@@ -37067,6 +37093,7 @@ async def _beacon_tags_mutate_impl(
         tags=tags,
         operations=operations,
         comment=comment,
+        comment_mode=comment_mode,
         root_uuids=root_handles,
         root_uuid=None,
         favor=favor,
@@ -37481,6 +37508,7 @@ def build_beacon_registry() -> OperationRegistry:
                 symbols=params.get("symbols"),
                 tags=params.get("tags"),
                 comment=params.get("comment"),
+                comment_mode=params.get("comment_mode"),
                 root_handles=params.get("root_handles"),
                 favor=params.get("favor", "uuid"),
             )
@@ -37537,6 +37565,11 @@ def build_beacon_registry() -> OperationRegistry:
         "symbols": {"type": ["array", "null"], "items": {"type": "string"}},
         "tags": {"type": ["string", "array", "null"], "items": {"type": "string"}},
         "comment": string_null,
+        "comment_mode": {
+            "type": "string",
+            "enum": ["fill", "replace", "append"],
+            "description": "How `comment` meets an existing beacon comment: fill (default) fills only an EMPTY comment and KEEPS a different existing one as a row warning (labels still ensured); replace overwrites it explicitly; append appends the requested text after the existing comment. ensure only; requires comment; accepted top-level or per operation.",
+        },
         "root_handles": root_handles,
         "favor": {"type": "string", "enum": ["uuid", "symbol"]},
     }
@@ -37684,9 +37717,12 @@ def build_beacon_registry() -> OperationRegistry:
             cache_backed=True,
             summary=(
                 "Burn beacon slice labels into source files. Payload: granular "
-                "operations=[{symbol, tags, comment?}] OR shorthand "
+                "operations=[{symbol, tags, comment?, comment_mode?}] OR shorthand "
                 "symbols=[...] with tags=[...]; root_handles required. "
                 "Ordinary item failures do not block valid items; batch safety gates remain. "
+                "A different existing beacon comment is a WARNING, never an error: the labels are "
+                "still ensured, the existing comment is kept (comment_mode fill, default); "
+                "replace overwrites it, append extends it. "
                 "Disk-only; visuals follow the next map.refresh."
             ),
             side_effects=("disk_mutation",),
@@ -37702,6 +37738,10 @@ def build_beacon_registry() -> OperationRegistry:
                     "Performs zero Workflowy API mutations and no cache patch. Workflowy/cache visibility requires the orthogonal beacon.map.refresh/F12+1 path over files_changed. "
                     "Workflowy-side tag state is invisible here; run F12+2 first when GUI-side tags must be merged to disk. "
                     "Capability matrix: update/delete supports python, js_ts, markdown, vue-script, sql, shell, and yaml except Vue template/style spans; create supports python, js_ts, markdown, and vue-script only. "
+                    "COMMENTS (comment_mode, with `comment`; default fill): fill materializes the comment ONLY where the beacon's comment is empty -- a DIFFERENT existing comment is never overwritten and never an error: the labels are still ensured and the row carries comment_outcome='kept_existing_conflict' plus a warning naming both texts (existing vs requested), also on a noop row when the labels were already satisfied; the batch result reports them in its top-level warnings list and detail.summary.comment_conflicts_kept. "
+                    "replace overwrites the existing comment explicitly (equal text stays a noop); append keeps the existing comment and appends the requested text after it (a re-run is a noop; the caller's text supplies any date). "
+                    "comment_mode requires comment, is accepted top-level (shorthand) or per operation, and is refused in tags.remove. "
+                    "COMMENT-ONLY EDITS need no separate verb: ensure an operation whose labels are already present with comment_mode 'replace' (or 'append') -- labels noop, the comment changes, under the same leases and ledger. "
                     "Acquires transient Q3 file-region leases before the first disk write: an overlapping active CARTO job or another Q3 mutation refuses symmetrically with overlap_conflict; no cooldown is left behind, and an immediate follow-up beacon.map.refresh/F12+1 is the expected workflow. "
                     + SUP +
                     "An item (symbol or UUID) whose only candidates sit under a suppressed ancestor is an item-local all_suppressed row and is never written: unsuppress the subtree first to change its beacons. "

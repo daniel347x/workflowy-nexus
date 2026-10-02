@@ -327,12 +327,29 @@ def parse_beacon_field_lines(texts: Any) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 
+# THE ONE comment_mode vocabulary (2R4E1P): shared by the MCP mutation
+# normalizer, the intent classmethods and the resolver, so the three can
+# never drift. 'fill' is the default (today's fill-if-empty semantics, with
+# conflicts KEPT as warnings); 'replace' overwrites; 'append' extends.
+COMMENT_MUTATION_MODES: tuple = ("fill", "replace", "append")
+
+
+def _kept_conflict_warning(existing: Optional[str], requested: str, source: str) -> str:
+    """The ONE kept-conflict warning text (both texts, plus the remedy)."""
+    return (
+        f"existing {source} comment {existing!r} kept; requested comment "
+        f"{requested!r} was NOT applied (comment_mode 'fill' never overwrites). "
+        "Re-run with comment_mode 'replace' to overwrite, or 'append' to extend."
+    )
+
+
 @dataclass(frozen=True)
 # @beacon[
 #   id=auto-beacon@BeaconCommentIntent-le7f,
 #   role=BeaconCommentIntent,
 #   slice_labels=beacon-writeback,
 #   kind=ast,
+#   comment=The typed comment intent carried by a mutation operation (2R4E1P). preserve: no comment requested -- keep the pre-existing comment (disk-parsed authoritative, note fallback), never rejects. fill_if_empty: the DEFAULT fill semantics -- fill ONLY an empty comment; a conflicting existing comment is now KEPT with a warning (kept_existing_conflict), labels still ensured, never an error. replace: explicit opt-in overwrite. append: keep the existing comment and extend it with the requested text.,
 # ]
 class BeaconCommentIntent:
     """The typed comment intent carried by a mutation operation.
@@ -342,11 +359,19 @@ class BeaconCommentIntent:
                                  fallback); never rejects; a label-only
                                  mutation never erases a comment.
     ``mode='fill_if_empty'``  -- a comment was requested: fill ONLY when the
-                                 disk field is empty; never overwrites an
-                                 existing non-empty comment.
+                                 disk field is empty; a DIFFERENT existing
+                                 comment is KEPT (kept_existing_conflict
+                                 resolution + warning), never an error and
+                                 never an overwrite (2R4E1P).
+    ``mode='replace'``        -- explicit opt-in overwrite: write the
+                                 requested comment even when one exists
+                                 (equal text stays idempotent).
+    ``mode='append'``         -- keep the existing comment and extend it
+                                 with the requested text (empty disk fills;
+                                 already-appended text stays idempotent).
     """
 
-    mode: Literal["preserve", "fill_if_empty"]
+    mode: Literal["preserve", "fill_if_empty", "replace", "append"]
     value: Optional[str] = None
 
     @classmethod
@@ -359,6 +384,20 @@ class BeaconCommentIntent:
         if validated is None:
             raise ValueError("fill_if_empty requires a non-empty comment value")
         return cls(mode="fill_if_empty", value=validated)
+
+    @classmethod
+    def replace(cls, value: Any) -> "BeaconCommentIntent":
+        validated = validate_beacon_comment_text(value)
+        if validated is None:
+            raise ValueError("replace requires a non-empty comment value")
+        return cls(mode="replace", value=validated)
+
+    @classmethod
+    def append(cls, value: Any) -> "BeaconCommentIntent":
+        validated = validate_beacon_comment_text(value)
+        if validated is None:
+            raise ValueError("append requires a non-empty comment value")
+        return cls(mode="append", value=validated)
 
     def to_dict(self) -> dict:
         return {"mode": self.mode, "value": self.value}
@@ -399,16 +438,20 @@ class CommentResolution:
     """The resolve result: outcome + resolved value + conflict detail.
 
     ``outcome`` is one of 'preserve' | 'fill' | 'idempotent' |
-    'conflict_existing' | 'conflict_divergent'. ``resolved`` is the value to
-    write (the parser-normalized form; ``None`` for conflicts or when there
-    is nothing to write). ``existing_comment`` carries the conflicting
-    pre-existing comment for the 'existing_comment_present' error payload.
+    'replace' | 'append' | 'kept_existing_conflict'. ``resolved`` is the
+    value to write (the parser-normalized form; ``None`` when there is
+    nothing to write). ``existing_comment`` carries the pre-existing
+    comment a resolution kept. ``warning`` is the agent-facing message for
+    a 'kept_existing_conflict' outcome (both texts: existing vs requested)
+    -- a fill-mode conflict is a WARNING, never an error (2R4E1P);
+    ``conflict_detail`` carries the same text for continuity.
     """
 
     outcome: str
     resolved: Optional[str] = None
     conflict_detail: Optional[str] = None
     existing_comment: Optional[str] = None
+    warning: Optional[str] = None
 
     def to_dict(self) -> dict:
         return {
@@ -416,6 +459,7 @@ class CommentResolution:
             "resolved": self.resolved,
             "conflict_detail": self.conflict_detail,
             "existing_comment": self.existing_comment,
+            "warning": self.warning,
         }
 
 
@@ -423,7 +467,7 @@ class CommentResolution:
 #   id=auto-beacon@resolve_beacon_comment-res1,
 #   slice_labels=nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=THE ONE comment resolver (SPEC v5 §5 step 7 ordered contract). NORMALIZATION FIRST: requested / note_comment / disk_comment are all compared in parser-normalized form (trailing run of , and ] stripped, replicating the legacy field parser) and the value WRITTEN is the normalized form. preserve never rejects (disk value wins, note fallback, divergence is NOT an error). fill_if_empty evaluates the DISK field in order: divergent note+disk -> conflict_divergent; disk == requested -> idempotent; disk != requested -> conflict_existing; disk empty + note != requested -> conflict_existing; disk empty (note empty or == requested) -> fill (materialize; a re-run then noops via the idempotent rule -- invariant 10).,
+#   comment=THE ONE comment resolver (SPEC v5 §5 step 7 ordered contract; 2R4E1P). NORMALIZATION FIRST: requested / note_comment / disk_comment are all compared in parser-normalized form (trailing run of , and ] stripped, replicating the legacy field parser) and the value WRITTEN is the normalized form. preserve never rejects (disk value wins, note fallback, divergence is NOT an error). fill_if_empty NEVER errors: divergent note+disk -> kept_existing_conflict (disk wins); disk == requested -> idempotent; disk != requested -> kept_existing_conflict (existing comment kept, WARNING carries both texts); disk empty + note != requested -> kept_existing_conflict (the note's claim is kept); disk empty (note empty or == requested) -> fill (materialize; a re-run then noops via the idempotent rule -- invariant 10). A kept conflict means LABELS STILL ENSURED, comment kept, comment_outcome='kept_existing_conflict' + warning; re-run with replace/append to change it. replace writes the requested text (equal text -> idempotent). append keeps the existing comment and extends it: empty disk -> fill, already-appended text -> idempotent, else existing + ' ' + requested.,
 # ]
 def resolve_beacon_comment(
     *,
@@ -434,7 +478,7 @@ def resolve_beacon_comment(
 ) -> CommentResolution:
     """Resolve the comment to write for a beacon mutation (THE ONE resolver).
 
-    PURE. Evaluate in EXACTLY this order (SPEC v5 §5 step 7):
+    PURE. Evaluate in EXACTLY this order (SPEC v5 §5 step 7, 2R4E1P):
 
     * NORMALIZATION FIRST: before ANY equality/conflict comparison,
       requested, note_comment and disk_comment are compared in
@@ -447,20 +491,40 @@ def resolve_beacon_comment(
       Note/disk divergence is NOT an error under preserve; a label-only
       mutation never erases a comment.
 
-    * intent = fill_if_empty (requested) -- 'empty' describes the DISK field:
-      1. note and disk BOTH non-empty and DIFFERENT -> conflict_divergent.
+    * intent = fill_if_empty (requested) -- 'empty' describes the DISK field.
+      A fill-mode conflict is a WARNING, never an error: the labels are
+      still ensured and the existing comment is kept
+      (outcome='kept_existing_conflict', warning carries BOTH texts):
+      1. note and disk BOTH non-empty and DIFFERENT -> kept_existing_conflict,
+         resolved = disk (disk wins), warning names both texts.
       2. disk non-empty and == requested -> idempotent (keeps existing).
-      3. disk non-empty and != requested -> conflict_existing.
-      4. disk empty and note non-empty and != requested -> conflict_existing
-         (never silently fill over the note's different claim).
+      3. disk non-empty and != requested -> kept_existing_conflict,
+         resolved = disk, warning names both texts and points at
+         comment_mode 'replace' / 'append'.
+      4. disk empty and note non-empty and != requested ->
+         kept_existing_conflict, resolved = note (never silently fill over
+         the note's claim), warning names both texts.
       5. disk empty (note empty or == requested) -> fill with requested. A
          note-side match does NOT make this idempotent: the disk field is
          empty and gets materialized; after the commit, a re-run hits rule 2
          and is a noop (invariant 10).
+
+    * intent = replace (explicit opt-in overwrite):
+      1. disk non-empty and == requested -> idempotent.
+      2. otherwise -> outcome='replace', resolved = requested (note/disk
+         divergence is irrelevant: the caller explicitly overwrites).
+
+    * intent = append (keep the existing comment, extend it):
+      1. disk empty -> fill with requested.
+      2. disk == requested, or disk already ends with ' ' + requested ->
+         idempotent (re-runs stay noops, invariant 10).
+      3. otherwise -> outcome='append', resolved = existing + ' ' +
+         requested (comments are single-line; the caller's text supplies
+         any date it wants).
     """
     norm_requested = (
         _parser_normalize_comment_value(intent.value)
-        if intent.mode == "fill_if_empty"
+        if intent.mode in ("fill_if_empty", "replace", "append")
         else ""
     )
     norm_note = _parser_normalize_comment_value(note_comment)
@@ -472,35 +536,58 @@ def resolve_beacon_comment(
         resolved = norm_disk or norm_note or None
         return CommentResolution(outcome="preserve", resolved=resolved)
 
-    # fill_if_empty
-    if norm_note and norm_disk and norm_note != norm_disk:
+    # fill_if_empty: conflicts are KEPT with a warning, never errors (2R4E1P).
+    if intent.mode == "fill_if_empty":
+        if norm_note and norm_disk and norm_note != norm_disk:
+            warning = _kept_conflict_warning(norm_disk, norm_requested, "on-disk")
+            return CommentResolution(
+                outcome="kept_existing_conflict",
+                resolved=norm_disk,
+                conflict_detail=warning,
+                existing_comment=norm_disk,
+                warning=warning,
+            )
+        if norm_disk and norm_disk == norm_requested:
+            return CommentResolution(outcome="idempotent", resolved=norm_disk)
+        if norm_disk and norm_disk != norm_requested:
+            warning = _kept_conflict_warning(norm_disk, norm_requested, "on-disk")
+            return CommentResolution(
+                outcome="kept_existing_conflict",
+                resolved=norm_disk,
+                conflict_detail=warning,
+                existing_comment=norm_disk,
+                warning=warning,
+            )
+        if not norm_disk and norm_note and norm_note != norm_requested:
+            warning = _kept_conflict_warning(
+                norm_note, norm_requested, "cached-note"
+            )
+            return CommentResolution(
+                outcome="kept_existing_conflict",
+                resolved=norm_note,
+                conflict_detail=warning,
+                existing_comment=norm_note,
+                warning=warning,
+            )
+        # disk empty (note empty or == requested) -> fill with requested.
+        return CommentResolution(outcome="fill", resolved=norm_requested or None)
+
+    # replace: explicit opt-in overwrite.
+    if intent.mode == "replace":
+        if norm_disk and norm_disk == norm_requested:
+            return CommentResolution(outcome="idempotent", resolved=norm_disk)
+        return CommentResolution(outcome="replace", resolved=norm_requested or None)
+
+    # append: keep the existing comment and extend it.
+    if intent.mode == "append":
+        if not norm_disk:
+            return CommentResolution(outcome="fill", resolved=norm_requested or None)
+        if norm_disk == norm_requested or norm_disk.endswith(" " + norm_requested):
+            return CommentResolution(outcome="idempotent", resolved=norm_disk)
         return CommentResolution(
-            outcome="conflict_divergent",
-            conflict_detail=(
-                f"note comment {norm_note!r} diverges from on-disk comment "
-                f"{norm_disk!r}; reconcile them first"
-            ),
-            existing_comment=norm_disk,
+            outcome="append",
+            resolved=f"{norm_disk} {norm_requested}",
         )
-    if norm_disk and norm_disk == norm_requested:
-        return CommentResolution(outcome="idempotent", resolved=norm_disk)
-    if norm_disk and norm_disk != norm_requested:
-        return CommentResolution(
-            outcome="conflict_existing",
-            conflict_detail=(
-                f"on-disk comment {norm_disk!r} differs from requested "
-                f"{norm_requested!r}; an existing comment is never overwritten"
-            ),
-            existing_comment=norm_disk,
-        )
-    if not norm_disk and norm_note and norm_note != norm_requested:
-        return CommentResolution(
-            outcome="conflict_existing",
-            conflict_detail=(
-                f"cached-note comment {norm_note!r} differs from requested "
-                f"{norm_requested!r}; never silently fill over the note's claim"
-            ),
-            existing_comment=norm_note,
-        )
-    # disk empty (note empty or == requested) -> fill with requested.
-    return CommentResolution(outcome="fill", resolved=norm_requested or None)
+
+    # Unreachable today (the mode Literal is closed); fail closed loudly.
+    raise ValueError(f"unknown comment intent mode {intent.mode!r}")
