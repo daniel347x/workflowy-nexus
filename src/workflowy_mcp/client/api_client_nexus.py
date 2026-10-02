@@ -53,7 +53,8 @@ from ..glimpse_since_policy import (
     # 'last N' tail exactly -- see _leaf_count_from_row.
     collect_leaf_branches as _since_collect_leaf_branches,
     # U6 (ap:E03BN3): THE chronological-render predicate (resolved created/
-    # modified sort in either direction, or a date-form since). The DOM-modal
+    # modified sort in either direction, or ANY since -- a window/curated on
+    # the SinceSpec's own axis, or an item-count tail since CF-13). The DOM-modal
     # producer computes its signal with it; the cache-tail producers live in
     # server.py and import it there.
     render_is_chronological as _since_render_is_chronological,
@@ -10571,7 +10572,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # _glimpse_dispatch_dom_capture). A window-form since is chronological
         # on its OWN axis even without a presentation sort (apply_since_to_forest
         # Forms A/B: no 'requires a sort' rejection exists there); an item-count
-        # tail alone is a document-order presentation and stays inert. The
+        # tail is ALSO chronological since CF-13 -- both selections ('newest
+        # N'/'last N' by the recency basis and the positional 'bottom N')
+        # withhold ancestor notes -- while its excerpt order stays document
+        # order unless a presentation sort is present. The
         # live-DOM surface carries no RenderProjectionSpec, so there is no
         # ancestor_notes opt-out to fold in here.
         _chronological_gl = _since_render_is_chronological(_sort_by, since)
@@ -10802,11 +10806,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             # reorder on the sorted forest via the ONE shared
                             # orchestrator apply_since_to_forest (the SAME entry
                             # point the cache tail + modal use). It classifies
-                            # the token's form and enforces the per-form sort
-                            # rule internally: a time WINDOW ('1w'/...) needs a
-                            # sort (guarded upstream) and computes its data-edge
-                            # pivot here; an ITEM COUNT ('last N') needs NO sort
-                            # and selects the tail of the current order. Form B
+                            # the token's form and applies each form's pivot
+                            # internally: a time WINDOW ('1w'/...) needs NO
+                            # presentation sort (the since<->sort decouple --
+                            # the pivot measures the SinceSpec's OWN
+                            # created/modified axis) and computes its data-edge
+                            # pivot here; an ITEM COUNT needs no sort either
+                            # and selects the N newest leaves by the recency
+                            # basis ('newest N'/'last N'; the sort axis when it
+                            # is a timestamp, else 'modified') or the
+                            # positional tail ('bottom N'). Form B
                             # (curated) never reaches the live-DOM path
                             # (slice-only; rejected upstream), so no curated
                             # pivot is injected. A malformed token was already
