@@ -69,7 +69,10 @@ class ArchiveOperationState:
     answer a handle the live phase missed; the invoker re-runs the handler
     once on an augmented view (§4.5).  ``served`` -- the archive-answered
     handles, deduplicated by uuid.  ``scope_roots`` -- the operation's
-    resolved scope roots (noted by Unit 3's footer seams; state only in U1).
+    resolved scope roots (noted by Unit 3's footer seams).  ``vault_scope``
+    -- set by :func:`note_archive_scope_vault` when the operation's scope
+    is the whole vault (``anchor.dock.list``): the §5.5 footer then counts
+    every active/orphaned archive instead of chain matches.
     """
 
     def __init__(self) -> None:
@@ -78,6 +81,7 @@ class ArchiveOperationState:
         self._served: list[ArchiveServed] = []
         self._served_uuids: set[str] = set()
         self._scope_roots: list[str] = []
+        self._vault_scope = False
 
     @property
     def rerun_requested(self) -> bool:
@@ -112,6 +116,15 @@ class ArchiveOperationState:
             for root_id in root_ids or []:
                 if root_id and root_id not in self._scope_roots:
                     self._scope_roots.append(root_id)
+
+    @property
+    def vault_scope(self) -> bool:
+        with self._lock:
+            return self._vault_scope
+
+    def note_vault_scope(self) -> None:
+        with self._lock:
+            self._vault_scope = True
 
 
 @dataclass(frozen=True)
@@ -171,16 +184,29 @@ def record_archive_served(supplied: str, uuid: str, provenance: Any) -> bool:
 
 
 def note_archive_scope(root_ids: "list[str] | None") -> None:
-    """Record the operation's resolved scope roots (state only in U1).
+    """Record the operation's resolved scope roots (§U3 footer, deliverable 3).
 
     Unit 3's footer consumes the recorded roots to count the archived
-    subtrees left out of a non-augmented result (§5.5).  No-op without a
-    context; never raises.
+    subtrees left out of a non-augmented result (§5.5): an archive counts
+    when its planted-parent chain contains one of these roots.  No-op
+    without a context; never raises.
     """
     context = current_archive_context()
     if context is None or context.state is None:
         return
     context.state.note_scope_roots(list(root_ids or []))
+
+
+def note_archive_scope_vault() -> None:
+    """Mark the operation's scope as the whole vault (§U3, ``anchor.dock.list``).
+
+    The §5.5 footer then counts every active/orphaned archive, not just
+    chain matches.  No-op without a context; never raises.
+    """
+    context = current_archive_context()
+    if context is None or context.state is None:
+        return
+    context.state.note_vault_scope()
 
 
 # @beacon[

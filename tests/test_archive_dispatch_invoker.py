@@ -246,9 +246,19 @@ def test_mode_decisions_sinks_flags_and_writes(monkeypatch):
     )
     # a sink refuses first — even with the flag
     assert server._archive_mode_for(read_spec, {"output_file": "x"}) == ("none", "sink")
-    assert server._archive_mode_for(
-        read_spec, {"output_file": "x", "include_archives": True}
-    ) == ("none", "sink")
+    # U3 (§5.9): the refused flag combinations RAISE before any handler
+    # work (was: ("none", "sink") — the classifier's decision moved from a
+    # silent mode to the loud invalid_parameter_combination refusal).
+    import pytest as _pytest
+
+    with _pytest.raises(server._ArchiveFlagRefusal):
+        server._archive_mode_for(
+            read_spec, {"output_file": "x", "include_archives": True}
+        )
+    with _pytest.raises(server._ArchiveFlagRefusal):
+        server._archive_mode_for(
+            read_spec, {"push_to_modal": True, "include_archives": True}
+        )
     assert server._archive_mode_for(read_spec, {"push_to_modal": True}) == (
         "none",
         "sink",
@@ -258,11 +268,16 @@ def test_mode_decisions_sinks_flags_and_writes(monkeypatch):
         "include",
         "flag",
     )
-    # writes never — even with the flag
+    # writes never — even with the flag (writes raise nothing: they never
+    # carry the flag in a schema, and the classifier's write branch returns
+    # before the flag check)
     assert server._archive_mode_for(write_spec, {"include_archives": True}) == (
         "none",
         "write",
     )
+    assert server._archive_mode_for(
+        write_spec, {"include_archives": True, "output_file": "x"}
+    ) == ("none", "write")
 
 
 # ---------------------------------------------------------------------------
@@ -500,17 +515,46 @@ def test_rerun_overlay_vanished_first_outcome_stands():
 
 
 # ---------------------------------------------------------------------------
-# U1's closed envelope: no schema carries the flag
+# U3's closed envelope: exactly the 16 flag verbs accept the flag (§U3.2 D1)
 # ---------------------------------------------------------------------------
 
+_FLAG_VERBS = {
+    "node.search",
+    "node.scry",
+    "anchor.search",
+    "anchor.dock.peek",
+    "anchor.dock.render",
+    "anchor.dock.list",
+    "slice_group.render",
+    "slice_group.sift",
+    "slice_group.merge.render",
+    "glimpse.run",
+    "glimpse.estate",
+    "lightning_rod.gather",
+    "lightning_rod.render_tags",
+    "lightning_rod.render_search",
+    "lightning_rod.render_nodes",
+    "lightning_rod.render_symbols",
+}
 
-def test_no_schema_accepts_include_archives():
+
+def test_flag_schema_on_exactly_the_sixteen_verbs():
+    carried = set()
     for registry in _all_registries():
         for spec in registry.operations():
             properties = (spec.params_schema or {}).get("properties") or {}
-            assert "include_archives" not in properties, spec.canonical_name
+            if "include_archives" in properties:
+                carried.add(spec.canonical_name)
+                # Registration deep-freezes metadata, so identity cannot
+                # survive; the VALUE equality plus the source-level
+                # single-definition grep (test_archive_describe_texts.py)
+                # pin the one-definition rule together.
+                assert dict(properties["include_archives"]) == dict(
+                    server._INCLUDE_ARCHIVES_PROPERTY
+                ), spec.canonical_name
             additional = (spec.params_schema or {}).get("additionalProperties")
             assert additional is False, spec.canonical_name
+    assert carried == _FLAG_VERBS, sorted(carried ^ _FLAG_VERBS)
 
 
 def test_u2_ships_the_fallback_constant_on():

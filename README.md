@@ -498,7 +498,79 @@ behavior. No scanner/widget changes, archival/deletion, cache refreshes,
 claim edits or lifecycle changes. **Terminal status does not prove claim or
 lease release**; existing ownership/governance remains authoritative.
 
+## Export archives: read what you archived
+
+NEXUS can now read back what `node.export` archived. The pitch: keep a
+small, dedicated Workflowy account that holds only the living, mutating
+material — export a finished subtree to a folder (`node.export` with
+`output_file`, then check `verified: true`), delete it in Workflowy, and
+repeat. Everything you archive stays searchable, sift-able, sliceable and
+renderable, as if nothing had been deleted.
+
+**Set the folder once.** The archive folder is the GLIMPSE extension's
+**Archive folder** option (one absolute folder; empty = archive reads off).
+The daemon remembers the last value the extension reported, so archive
+reads never need a connected tab.
+
+**Two ways archives answer, both read-only.**
+
+1. **Automatically.** Any read whose handle — an AP-ID, a UUID or its
+   8-hex segment, or every handle in a list — finds nothing in live
+   Workflowy is answered from the active archives. The result opens with a
+   banner nobody can miss:
+   `⚠️⚠️⚠️ ARCHIVED NODE: NOT IN WORKFLOWY. Served read-only from export file ‹path› (exported ‹date›). Tell the human.`
+2. **On request.** `include_archives: true` on a search, sift, slice group
+   or render adds each active archive's subtree under the parent it was
+   exported from, every archived node marked 📦, after the live children.
+   With the flag off and archived material under your scope, the result
+   ends with a one-line footer saying how many subtrees were left out.
+
+**The rules that make it safe.** Live always wins: archives are consulted
+only when live Workflowy has no match, and they never make a live handle
+ambiguous. The **parent rule** — in Dan's words — *"the exported subtree's
+parent must stay in Workflowy. It may be moved, but it must stay under the
+root you search or sift from, and suppression, completion and every other
+rule apply exactly as if nothing had been exported."* An archive whose
+parent exists nowhere is **orphaned**: it sits at the top level, reachable
+by its own handles, and `system.archives.mount` re-roots it under a live
+parent.
+
+**Writes never touch archives.** A write aimed at an archived node refuses
+with the file and the export date (batches skip the item and carry on).
+To copy archived material into Workflowy, read it and capture it — or use
+`anchor.point.promote` with `mode='derivative'`, the one sanctioned copy:
+it builds new live nodes from the archive's verbatim records with fresh
+AP-IDs and leaves the file untouched.
+
+**Never served from archives:** beacon (symbols are live only — disk is
+truth), `node.export`, `output_file`, `push_to_modal`, the GUI.
+
+**The inventory.** `system(verb='archives.list')` lists every file in the
+folder with exactly one state — `active` (its root is gone from
+Workflowy), `dormant` (the root still lives), `superseded` (a newer export
+shadows it), `skipped` (a whole-vault export), `orphaned`, `unreadable` —
+with the reason, and works with no tab connected. Its describe text is the
+one canonical rulebook:
+`system(verb='describe', params={'of': 'archives.list', 'detail': 'full'})`.
+
+**First try:** set **Archive folder** in the GLIMPSE options (then reload
+the extension), export a small subtree into it with
+`node.export output_file=…` and check `verified: true`, delete the subtree
+in Workflowy, and read one of its old handles — you should see the banner
+and the 📦 mark. Then run `system(verb='archives.list')`: the file shows
+as `active`.
+
 ## Release notes
+
+**Export archives are readable (Archive Reads).** `node.export` archives
+can now be read: a handle that misses live Workflowy is answered read-only
+from the configured archive folder under a ⚠️ banner;
+`include_archives=true` adds archived subtrees to searches and renders,
+each node marked 📦; writes refuse archived nodes and
+`anchor.point.promote mode='derivative'` copies them back with fresh
+AP-IDs; `system.archives.list` / `system.archives.mount` inventory and
+re-root them. Set the **Archive folder** option in the GLIMPSE extension
+to switch it on.
 
 **Salvageable subtrees retired (S06, Mutation Coherence Wave A).** The
 emoji-prefixed "Notes salvage" feature (NotesSalvageContext, park/restore

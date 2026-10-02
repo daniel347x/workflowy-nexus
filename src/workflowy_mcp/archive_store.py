@@ -12,8 +12,9 @@ Loading is lazy and change-driven (Axiom 17): ``ensure_loaded`` lists the
 folder and stats each entry on every call, parses a file only when its
  ``(mtime_ns, size)`` changed or it is new, and drops vanished files.  No
 TTL, no background thread, no on-disk index.  The store holds everything in
-memory and writes nothing (only the mount verb — Unit 3 — ever edits an
-archive file, through the format authority).
+memory; it writes ONLY the daemon's ``archive_folder.json`` memory and —
+through the mount verb — the one sanctioned ``mount_parent_id`` edit, both
+never touching archive ``nodes``.
 """
 
 from __future__ import annotations
@@ -21,14 +22,18 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
+from .carto_job_governance import atomic_write_text
 from .node_archive import (
     ArchiveError,
     archive_mount_parent,
     archive_scope,
     parse_archive,
+    serialize_archive,
+    with_mount_parent,
 )
 
 # The store holds only these states, exactly one per file (§1.4 / §4.1.3).
@@ -42,7 +47,15 @@ FILE_STATE_ACTIVE = "active"
 
 @dataclass(frozen=True)
 class ArchiveFileEntry:
-    """One inventory row: one file in the folder with exactly one state."""
+    """One inventory row: one file in the folder with exactly one state.
+
+    ``root_ap_id`` is the AP core carried by the root record's ORIGINAL
+    name ("" when the records are unavailable — a vault export dropped
+    them, or the file is unreadable); ``planted_under_name`` is the planted
+    parent's display name (a live node's, or an archived record's original
+    name) or None when the archive plants at the top level / is not
+    planted.
+    """
 
     name: str
     path: str
@@ -57,6 +70,8 @@ class ArchiveFileEntry:
     planted_parent_id: "str | None" = None
     source_parent_id: "str | None" = None
     mount_parent_id: "str | None" = None
+    root_ap_id: str = ""
+    planted_under_name: "str | None" = None
 
 
 class ArchiveOverlay:
@@ -77,6 +92,7 @@ class ArchiveOverlay:
         "provenance",
         "files",
         "store_generation",
+        "planted_chains",
         "_augmented_holder",
     )
 
@@ -91,6 +107,7 @@ class ArchiveOverlay:
         provenance: Mapping[str, dict[str, Any]],
         files: "tuple[ArchiveFileEntry, ...]",
         store_generation: int,
+        planted_chains: "Mapping[str, frozenset] | None" = None,
     ) -> None:
         object.__setattr__(self, "live_view", live_view)
         object.__setattr__(self, "records", records)
@@ -100,6 +117,9 @@ class ArchiveOverlay:
         object.__setattr__(self, "provenance", provenance)
         object.__setattr__(self, "files", files)
         object.__setattr__(self, "store_generation", store_generation)
+        object.__setattr__(
+            self, "planted_chains", dict(planted_chains or {})
+        )
         object.__setattr__(self, "_augmented_holder", [])
 
     @property
@@ -127,12 +147,20 @@ class ArchiveOverlay:
 
 
 # ---------------------------------------------------------------------------
-# The remembered archive folder (§4.10 — the READER; the writer is Unit 3)
+# The remembered archive folder (§4.10 — the daemon's memory; Axiom 15)
 # ---------------------------------------------------------------------------
 
 _REMEMBERED_FOLDER_LOCK = threading.Lock()
 _REMEMBERED_FOLDER_LOADED = False
 _REMEMBERED_FOLDER_VALUE = ""
+_REMEMBERED_FOLDER_LEARNED_AT: "str | None" = None
+_REMEMBERED_FOLDER_DIRTY = False
+
+
+def _archive_folder_memory_path():
+    from .config import get_runtime_base_dir
+
+    return get_runtime_base_dir() / "archive_folder.json"
 
 
 def read_remembered_archive_folder() -> str:
@@ -151,24 +179,95 @@ def read_remembered_archive_folder() -> str:
     archive — the different spelling is transparency, not a second reader.)
     """
     global _REMEMBERED_FOLDER_LOADED, _REMEMBERED_FOLDER_VALUE
+    global _REMEMBERED_FOLDER_LEARNED_AT
     with _REMEMBERED_FOLDER_LOCK:
         if not _REMEMBERED_FOLDER_LOADED:
             value = ""
+            learned_at: "str | None" = None
             try:
-                from .config import get_runtime_base_dir
-
-                path = get_runtime_base_dir() / "archive_folder.json"
-                text = path.read_text(encoding="utf-8")
+                text = _archive_folder_memory_path().read_text(encoding="utf-8")
                 data = json.JSONDecoder().decode(text)
                 if isinstance(data, dict):
                     raw = data.get("archive_folder")
                     if isinstance(raw, str):
                         value = raw.strip()
+                    raw_learned = data.get("learned_at")
+                    if isinstance(raw_learned, str) and raw_learned:
+                        learned_at = raw_learned
             except Exception:  # noqa: BLE001 - a missing/unreadable memory is "" (state A)
                 value = ""
+                learned_at = None
             _REMEMBERED_FOLDER_VALUE = value
+            _REMEMBERED_FOLDER_LEARNED_AT = learned_at
             _REMEMBERED_FOLDER_LOADED = True
         return _REMEMBERED_FOLDER_VALUE
+
+
+def remembered_archive_folder_learned_at() -> "str | None":
+    """When the remembered folder value was learned (the memory file's
+    ``learned_at``), or None when never learned.  Never raises."""
+
+    read_remembered_archive_folder()
+    with _REMEMBERED_FOLDER_LOCK:
+        return _REMEMBERED_FOLDER_LEARNED_AT
+
+
+def remember_archive_folder_from_reply(reply: Any) -> None:
+    """Learn the extension's ``archive_folder`` from one settings reply (§4.10).
+
+    Called from ``_resolve_note_session_config`` right after the reply
+    arrives.  A reply WITHOUT the key (an older extension) changes nothing.
+    Otherwise the in-memory value updates AT ONCE when it differs, and the
+    memory file is rewritten atomically with a fresh ``learned_at`` —
+    UNLESS the current operation is augmented (an overlay is installed):
+    then the FILE WRITE waits for the next settings read outside an
+    augmented operation (Axiom 5; E36) — the in-memory value is already the
+    truth for this process, and the deferred write flushes at the next
+    non-augmented call even when the reported value is unchanged.  Never
+    raises.
+    """
+    global _REMEMBERED_FOLDER_LOADED, _REMEMBERED_FOLDER_VALUE
+    global _REMEMBERED_FOLDER_LEARNED_AT, _REMEMBERED_FOLDER_DIRTY
+
+    if not isinstance(reply, dict) or "archive_folder" not in reply:
+        return
+    raw = reply.get("archive_folder")
+    value = raw.strip() if isinstance(raw, str) else ""
+    from .archive_context import current_archive_context
+
+    context = current_archive_context()
+    augmented = context is not None and context.overlay is not None
+    learned_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    with _REMEMBERED_FOLDER_LOCK:
+        if not _REMEMBERED_FOLDER_LOADED:
+            read_remembered_archive_folder()
+        if value == _REMEMBERED_FOLDER_VALUE:
+            # A deferred write still flushes here: the reported value being
+            # unchanged does not mean the FILE has it yet (E36).
+            if _REMEMBERED_FOLDER_DIRTY and not augmented:
+                _write_archive_folder_memory(value, _REMEMBERED_FOLDER_LEARNED_AT)
+                _REMEMBERED_FOLDER_DIRTY = False
+            return
+        _REMEMBERED_FOLDER_VALUE = value
+        _REMEMBERED_FOLDER_LEARNED_AT = learned_at
+        _REMEMBERED_FOLDER_LOADED = True
+        if augmented:
+            _REMEMBERED_FOLDER_DIRTY = True
+            return
+    _write_archive_folder_memory(value, learned_at)
+
+
+def _write_archive_folder_memory(value: str, learned_at: "str | None") -> None:
+    """Atomically write ``archive_folder.json`` (§4.10).  Never raises."""
+
+    try:
+        payload = {"archive_folder": value, "learned_at": learned_at}
+        atomic_write_text(
+            _archive_folder_memory_path(),
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        )
+    except Exception:  # noqa: BLE001 - a failed memory write is never loud
+        return
 
 
 def _reset_archive_folder_memory_for_tests() -> None:
@@ -176,9 +275,12 @@ def _reset_archive_folder_memory_for_tests() -> None:
     file (the memory is once-per-process in production)."""
 
     global _REMEMBERED_FOLDER_LOADED, _REMEMBERED_FOLDER_VALUE
+    global _REMEMBERED_FOLDER_LEARNED_AT, _REMEMBERED_FOLDER_DIRTY
     with _REMEMBERED_FOLDER_LOCK:
         _REMEMBERED_FOLDER_VALUE = ""
+        _REMEMBERED_FOLDER_LEARNED_AT = None
         _REMEMBERED_FOLDER_LOADED = False
+        _REMEMBERED_FOLDER_DIRTY = False
 
 
 def _record_ap_core(name: Any) -> "str | None":
@@ -248,7 +350,7 @@ def _unreadable_parsed(path: str, name: str, mtime_ns: int, size: int, reason: s
 #   role=📦 ArchiveStore,
 #   slice_labels=nexus--archives,ra-workflowy-cache,
 #   kind=ast,
-#   comment=THE one archive store (Archive Reads U1, §4.1-§4.2): lists the archive folder through the injected folder provider (production: read_remembered_archive_folder), lazily and change-driven (list + stat on every ensure_loaded; reparse only on (mtime_ns, size) change; drop vanished; one store_generation counter), parses every file ONLY through node_archive.parse_archive (no second reader), classifies each file per live generation (unreadable / skipped vault / dormant root-still-live / candidate, then shadowing: live wins per subtree, newest exported_at wins per subtree, ties by file name; planting under mount_parent_id else source_parent_id else top, orphans and mount cycles at the top; sibling priority M+1+k after the live children), and builds the one overlay of 📦-marked records carrying the _nexus_archive provenance marker. Looks up: all_ap_cores (Axiom 11, every readable state) and lookup(supplied, kind) for the fallback gate. Writes nothing; no TTL, no background reload, no on-disk index (Axiom 17).,
+#   comment=THE one archive store (Archive Reads U1, §4.1-§4.2; U3 adds the inventory, the mount write and the folder memory): lists the archive folder through the injected folder provider (production: read_remembered_archive_folder), lazily and change-driven (list + stat on every ensure_loaded; reparse only on (mtime_ns, size) change; drop vanished; one store_generation counter), parses every file ONLY through node_archive.parse_archive (no second reader), classifies each file per live generation (unreadable / skipped vault / dormant root-still-live / candidate, then shadowing: live wins per subtree, newest exported_at wins per subtree, ties by file name; planting under mount_parent_id else source_parent_id else top, orphans and mount cycles at the top; sibling priority M+1+k after the live children), and builds the one overlay of 📦-marked records carrying the _nexus_archive provenance marker. Looks up: all_ap_cores (Axiom 11, every readable state), lookup(supplied, kind) for the fallback gate, and inventory(live_view) — EVERY file as one row, whatever its state, also when no overlay exists. Writes ONLY the daemon's archive_folder.json memory (remember_archive_folder_from_reply, deferred inside augmented operations) and, for the mount verb, the ONE sanctioned mount_parent_id edit through with_mount_parent + serialize_archive + a parse-back/byte-identity verification (nodes untouched). No TTL, no background reload, no on-disk index (Axiom 17).,
 # ]
 class ArchiveStore:
     """The one archive store: folder provider, lazy loading, classification,
@@ -660,7 +762,6 @@ class ArchiveStore:
         visible_ids: "set[str]" = set()
         ap_index: "dict[str, list[str]]" = {}
         provenance: "dict[str, dict[str, Any]]" = {}
-        entries: "list[ArchiveFileEntry]" = []
 
         for item in visible_items:
             state = (
@@ -696,46 +797,8 @@ class ArchiveStore:
                 core = _record_ap_core(record.get("name"))
                 if core is not None:
                     ap_index.setdefault(core, []).append(record_id)
-            entries.append(
-                ArchiveFileEntry(
-                    name=item["name"],
-                    path=item["path"],
-                    state=state,
-                    reason=item["reason"],
-                    archive_name=item["archive_name"],
-                    exported_at=item["exported_at"],
-                    scope=item["scope"],
-                    root_ids=tuple(item["root_ids"]),
-                    node_count=item["node_count"],
-                    visible_count=len(item["visible_ids"]),
-                    planted_parent_id=item["planted_parent_id"],
-                    source_parent_id=item["source_parent_id"],
-                    mount_parent_id=item["mount_parent_id"],
-                )
-            )
 
-        # The other files' rows (dormant / superseded / skipped / unreadable).
-        for item in parsed:
-            if item["state"] in (FILE_STATE_ACTIVE, FILE_STATE_ORPHANED):
-                continue
-            entries.append(
-                ArchiveFileEntry(
-                    name=item["name"],
-                    path=item["path"],
-                    state=item["state"] or FILE_STATE_SUPERSEDED,
-                    reason=item["reason"] or "",
-                    archive_name=item["archive_name"],
-                    exported_at=item["exported_at"],
-                    scope=item["scope"],
-                    root_ids=tuple(item["root_ids"]),
-                    node_count=item["node_count"],
-                    visible_count=len(item.get("visible_ids") or ()),
-                    planted_parent_id=None,
-                    source_parent_id=item["source_parent_id"],
-                    mount_parent_id=item["mount_parent_id"],
-                )
-            )
-
+        entries = self._entries_for(live_view, parsed)
         return ArchiveOverlay(
             live_view=live_view,
             records=tuple(records),
@@ -743,9 +806,168 @@ class ArchiveStore:
             visible_ids=frozenset(visible_ids),
             ap_index=ap_index,
             provenance=provenance,
-            files=tuple(entries),
+            files=entries,
             store_generation=self._store_generation,
+            planted_chains=_planted_chains(parsed, live_view),
         )
+
+    def _entries_for(
+        self, live_view: Any, parsed: "list[dict[str, Any]]"
+    ) -> "tuple[ArchiveFileEntry, ...]":
+        """One inventory row per parsed file — active, orphaned, dormant,
+        superseded, skipped and unreadable alike (the §5.12 inventory lists
+        EVERY file, also when no archive is visible and the overlay itself
+        is ``None``).  Deterministic (sorted-path order, G9)."""
+
+        live_nodes = (
+            live_view.nodes_by_id if live_view is not None else {}
+        )
+        entries: "list[ArchiveFileEntry]" = []
+        for item in parsed:
+            state = item["state"] or FILE_STATE_SUPERSEDED
+            root_ap_id = ""
+            root_id = item["root_ids"][0] if item["root_ids"] else None
+            if root_id:
+                document = item.get("document") or {}
+                for record in document.get("nodes") or ():
+                    if str(record.get("id")) == root_id:
+                        core = _record_ap_core(record.get("name"))
+                        root_ap_id = core or ""
+                        break
+            planted_under_name: "str | None" = None
+            planted_parent_id = item.get("planted_parent_id")
+            if planted_parent_id:
+                live_parent = live_nodes.get(planted_parent_id)
+                if isinstance(live_parent, Mapping):
+                    planted_under_name = str(
+                        live_parent.get("name") or live_parent.get("nm") or ""
+                    )
+                else:
+                    # An archived parent: the ORIGINAL record name from the
+                    # file that holds it (the inventory names the record as
+                    # stored — the 📦 mark is a render-side behaviour).
+                    for other in parsed:
+                        for record in other.get("visible_records") or ():
+                            if str(record.get("id")) == planted_parent_id:
+                                planted_under_name = str(
+                                    record.get("name") or record.get("nm") or ""
+                                )
+                                break
+                        if planted_under_name is not None:
+                            break
+            entries.append(
+                ArchiveFileEntry(
+                    name=item["name"],
+                    path=item["path"],
+                    state=state,
+                    reason=item["reason"] or "",
+                    archive_name=item["archive_name"],
+                    exported_at=item["exported_at"],
+                    scope=item["scope"],
+                    root_ids=tuple(item["root_ids"]),
+                    node_count=item["node_count"],
+                    visible_count=len(item.get("visible_ids") or ()),
+                    planted_parent_id=planted_parent_id,
+                    source_parent_id=item["source_parent_id"],
+                    mount_parent_id=item["mount_parent_id"],
+                    root_ap_id=root_ap_id,
+                    planted_under_name=planted_under_name,
+                )
+            )
+        return tuple(entries)
+
+    def inventory(self, live_view: Any = None) -> "list[ArchiveFileEntry]":
+        """Every parsed file as one inventory row, whatever its state (§5.12).
+
+        Unlike :meth:`overlay_for` (which returns ``None`` when nothing is
+        visible, Axiom 14), the inventory always lists the whole folder —
+        dormant, superseded, skipped and unreadable rows included.  With no
+        ``live_view`` the current operation's pinned view is used; without
+        any populated cache this raises (the verb is cache-backed; E13).
+        Never writes.
+        """
+        self.ensure_loaded()
+        if live_view is None:
+            from .coherence.operation_cache import current_operation_cache
+
+            snapshot = current_operation_cache(required=False)
+            live_view = snapshot.view if snapshot is not None else None
+        if live_view is None:
+            raise RuntimeError(
+                "archive inventory: no populated /nodes-export cache is "
+                "available (call system.cache.refresh and retry)."
+            )
+        with self._mutex:
+            parsed = self._classify(live_view)
+            return list(self._entries_for(live_view, parsed))
+
+    def mount_target(self, archive: str) -> "dict[str, Any] | None":
+        """The named file's mount facts (§U3 D5): ``{"name", "path",
+        "document", "scope", "mount_parent_id"}`` or ``None`` when no file
+        of that name is listed.  The document is the store's parsed
+        document — :func:`with_mount_parent` never mutates it."""
+
+        self.ensure_loaded()
+        with self._mutex:
+            for path, parsed in sorted(self._parsed.items()):
+                if parsed["name"] == archive:
+                    return {
+                        "name": parsed["name"],
+                        "path": path,
+                        "document": parsed["document"],
+                        "scope": parsed["scope"],
+                        "mount_parent_id": parsed["mount_parent_id"],
+                    }
+            return None
+
+    def write_mount_parent(self, archive: str, parent_id: "str | None") -> dict:
+        """The ONE sanctioned archive-file edit (§5.11, §U3 D5).
+
+        ``with_mount_parent`` composes the new document (``nodes`` untouched,
+        so ``nodes_sha256`` stays valid) → ``serialize_archive`` → the new
+        bytes must re-parse to the new document → ``atomic_write_text`` →
+        read back and demand byte identity.  Returns ``{"path",
+        "mount_parent_id", "previous_mount_parent_id", "verified"}``;
+        ``verified`` is False when the read-back differed (the file is left
+        in place, UNVERIFIED — §5.11).  Raises ``FileNotFoundError`` /
+        ``OSError`` from the store's own parsed state when the file is gone
+        or unwritable; refuses nothing else (the caller owns the §5.11
+        refusal checks).  The next ``ensure_loaded`` sees the changed
+        ``(mtime_ns, size)`` and re-parses.
+        """
+        self.ensure_loaded()
+        with self._mutex:
+            target = None
+            for path, parsed in sorted(self._parsed.items()):
+                if parsed["name"] == archive:
+                    target = parsed
+                    break
+            if target is None:
+                raise FileNotFoundError(f"no archive file named {archive!r}")
+            document = target["document"]
+            if document is None:
+                raise ValueError(f"archive file {archive!r} is unreadable")
+            path = target["path"]
+            previous = target["mount_parent_id"]
+        new_document = with_mount_parent(document, parent_id)
+        serialized = serialize_archive(new_document)
+        reparsed = parse_archive(serialized.encode("utf-8"), nest=_archive_nest)
+        if reparsed != new_document:
+            return {
+                "path": path,
+                "mount_parent_id": parent_id,
+                "previous_mount_parent_id": previous,
+                "verified": False,
+            }
+        atomic_write_text(path, serialized)
+        with open(path, "rb") as handle:
+            read_back = handle.read()
+        return {
+            "path": path,
+            "mount_parent_id": parent_id,
+            "previous_mount_parent_id": previous,
+            "verified": read_back == serialized.encode("utf-8"),
+        }
 
     # -- lookups -------------------------------------------------------------
 
@@ -948,6 +1170,57 @@ def _visible_records_of(
 
     visible_records = [record for record in nodes if _visible(str(record.get("id")))]
     return [str(record.get("id")) for record in visible_records], visible_records
+
+
+def _planted_chains(
+    parsed: "list[dict[str, Any]]", live_view: Any
+) -> "dict[str, frozenset]":
+    """Per visible archive: its planted-parent chain (§5.5, E16).
+
+    The chain of one archive is the set containing its planted parent and
+    EVERY ancestor of that parent in the merged live+archived universe: a
+    live node's parent is its live parent; an archived record's parent is
+    its in-file parent, except a file's root, whose parent in the merged
+    universe is that file's own planted parent (the overlay re-parents
+    roots).  The §5.5 footer counts an archive when one of the operation's
+    recorded scope roots is in this chain.  Precomputed once per overlay.
+    """
+
+    live_nodes = live_view.nodes_by_id if live_view is not None else {}
+    archived_by_id: "dict[str, dict[str, Any]]" = {}
+    root_planting: "dict[str, str | None]" = {}
+    for item in parsed:
+        if item["state"] in (FILE_STATE_ACTIVE, FILE_STATE_ORPHANED):
+            for record in item.get("visible_records") or ():
+                archived_by_id[str(record.get("id"))] = record
+            for rid in item["root_ids"]:
+                root_planting[str(rid)] = item.get("planted_parent_id")
+    chains: "dict[str, frozenset]" = {}
+    for item in parsed:
+        if item["state"] not in (FILE_STATE_ACTIVE, FILE_STATE_ORPHANED):
+            continue
+        chain: "set[str]" = set()
+        node: "str | None" = item.get("planted_parent_id")
+        hops = 0
+        while node and hops < 100000:
+            if node in chain:
+                break  # a planting cycle is broken at planting; belt only
+            chain.add(node)
+            live = live_nodes.get(node)
+            if isinstance(live, Mapping):
+                parent = live.get("parent_id") or live.get("parentId")
+            elif node in root_planting:
+                parent = root_planting[node]
+            else:
+                record = archived_by_id.get(node)
+                if record is None:
+                    break
+                parent = record.get("parent_id") or record.get("parentId")
+            node = str(parent) if parent else None
+            hops += 1
+        if chain:
+            chains[item["path"]] = frozenset(chain)
+    return chains
 
 
 def _find_cycle_files(edges: "dict[str, str]") -> "list[str]":

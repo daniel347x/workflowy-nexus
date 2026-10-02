@@ -93,6 +93,16 @@ from .carto_job_governance import (  # noqa: E402
     release_q3_leases_async,
     _spawn_governed_worker,
 )
+# Archive Reads U3 (§5.8, §5.10): the ONE include_archives property and the
+# ONE describe sentences, defined once in archive_texts.py and embedded by
+# reference — the description strings exist exactly once in the tree.  Bound
+# at import time because the registry builders run at module import.
+from .archive_texts import (  # noqa: E402
+    ARCHIVE_AUTO_SENTENCE as _ARCHIVE_AUTO_SENTENCE,
+    ARCHIVE_FAMILY_SENTENCE as _ARCHIVE_FAMILY_SENTENCE_SERVER,
+    BEACON_FAMILY_SENTENCE as _BEACON_FAMILY_SENTENCE_SERVER,
+    INCLUDE_ARCHIVES_PROPERTY as _INCLUDE_ARCHIVES_PROPERTY,
+)
 from .config import (
     get_cartographer_file_refresh_dir,
     get_cartographer_jobs_dir,
@@ -15774,7 +15784,8 @@ def build_system_registry() -> OperationRegistry:
 
     registry = OperationRegistry(
         "system",
-        "Health, broker/config/cache access, and asynchronous job control.",
+        "Health, broker/config/cache access, and asynchronous job control."
+        + _ARCHIVE_FAMILY_SENTENCE_SERVER,
         handle_grammar="job_id = an asynchronous NEXUS job identifier",
     )
 
@@ -17029,6 +17040,11 @@ async def _glimpse_root_uuid_from_cache(
     handle = resolve_uuid_or_anchor_point_handle(_root, cache_by_id)
     if handle.get("resolved_uuid"):
         resolved = str(handle["resolved_uuid"])
+        # Archive Reads U3 (§U3.2 D3): the §5.5 footer's scope basis
+        # (glimpse.run raw dump / dock.render / estate entries).
+        from .archive_context import note_archive_scope
+
+        note_archive_scope([resolved])
     else:
         # Ambiguous / missing -> the shared envelope (bare; no group fields).
         return _cache_root_resolution_error(handle, display=str(root_uuid))
@@ -17947,6 +17963,11 @@ async def _lightning_rod_render_symbols(
             return _cache_root_resolution_error(h, display=r, label="root_uuid")
     # De-dupe while preserving order.
     resolved_roots = list(dict.fromkeys(resolved_roots))
+    # Archive Reads U3 (§U3.2 D3): the resolved root_handles are the §5.5
+    # footer's scope basis (render_symbols / render_nodes).
+    from .archive_context import note_archive_scope
+
+    note_archive_scope(resolved_roots)
 
     # ---- ONE WebSocket touch: read the global-suppression tag list -------
     # (f8_global_never_expand_tags, e.g. ['wfy-suppress']). This is the SAME
@@ -20513,6 +20534,11 @@ async def _lightning_rod_from_cache(
     handle = resolve_uuid_or_anchor_point_handle(_root, cache_by_id)
     if handle.get("resolved_uuid"):
         resolved = str(handle["resolved_uuid"])
+        # Archive Reads U3 (§U3.2 D3): the §5.5 footer's scope basis
+        # (gather / render_tags / render_search's single root).
+        from .archive_context import note_archive_scope
+
+        note_archive_scope([resolved])
     else:
         # Ambiguous / missing -> the shared envelope (bare; no group fields).
         return _cache_root_resolution_error(handle, display=str(root_uuid))
@@ -21005,6 +21031,11 @@ async def _glimpse_slice_group_from_cache(
                 "Set its Root UUID (update_slice_group) and retry."
             ),
         }
+    # Archive Reads U3 (§U3.2 D3): the group's stored root is the §5.5
+    # footer's scope basis (glimpse.run / glimpse.estate group entries).
+    from .archive_context import note_archive_scope
+
+    note_archive_scope([root_uuid])
 
     # Stored prefixes are canonical ('#'-less); normalize defensively for parity
     # with the expansion-plan handler.
@@ -21057,6 +21088,12 @@ async def _glimpse_slice_group_from_cache(
         _ov_handle = resolve_uuid_or_anchor_point_handle(_ov, cache_by_id)
         if _ov_handle.get("resolved_uuid"):
             root_uuid = str(_ov_handle["resolved_uuid"])
+            # Archive Reads U3 (§U3.2 D3): the override REPLACES the scope
+            # for the §5.5 footer — the group's stored root was noted above;
+            # the override root is what the lens now runs at.
+            from .archive_context import note_archive_scope
+
+            note_archive_scope([root_uuid])
         else:
             # Ambiguous / missing -> the shared envelope, carrying the group
             # fields + the 'override' wording.
@@ -27384,6 +27421,10 @@ async def _node_scry_impl(
             node_id, target_tab=None, tool_label="node.scry"
         )
         node_id = _guard_outcome["resolved"]
+        # Archive Reads U3 (§U3.2 D3): the §5.5 footer's scope basis.
+        from .archive_context import note_archive_scope
+
+        note_archive_scope([str(node_id)])
 
     if _rate_limiter:
         await _rate_limiter.acquire()
@@ -28856,6 +28897,10 @@ def _note_grep_properties(
         # [ap:O3MDOY] half 2 (unit 5e): the node cap rides the ONE shared
         # grep fragment, so all four search surfaces carry it with one wording.
         "max_nodes": {"type": ["integer", "null"], "minimum": 1, "default": None, "description": _SEARCH_MAX_NODES_DESCRIPTION},
+        # Archive Reads U3 (§U3.2 D1): the flag rides the ONE shared grep
+        # fragment (node.search, anchor.search, sift, render_search), the
+        # description defined ONCE in archive_texts.INCLUDE_ARCHIVES_PROPERTY.
+        "include_archives": _INCLUDE_ARCHIVES_PROPERTY,
     }
     for name, description in (descriptions or {}).items():
         properties[name]["description"] = description
@@ -29121,6 +29166,10 @@ async def _node_search_impl(
         from .tag_purge_policy import _walk_scope_ids
 
         root_id = await _resolve_generic_node_handle(root_handle, label="node.search")
+        # Archive Reads U3 (§U3.2 D3): the §5.5 footer's scope basis.
+        from .archive_context import note_archive_scope
+
+        note_archive_scope([str(root_id)])
         # Both resolution and traversal are pinned to the SAME operation.
         # Cache notes are already semantic: NEVER decode this map again.
         nodes = current_operation_cache().view.nodes_by_id
@@ -29203,6 +29252,7 @@ def build_node_registry() -> OperationRegistry:
             "text. A note too big for one call is written in parts: capture, then "
             "node.append_note, one part per call (node.prepend_note adds before "
             "the existing note)."
+            + _ARCHIVE_FAMILY_SENTENCE_SERVER
         ),
         handle_grammar=(
             "node_handle = exact UUID | its 8-hex first segment | unique "
@@ -29550,6 +29600,7 @@ def build_node_registry() -> OperationRegistry:
                 "header alone), offset/limit or start_line/end_line windows, "
                 "with_line_numbers/numbering, or exact note-only UTF-8 output_file "
                 "(never guarded; no line options with file output)."
+                + _ARCHIVE_AUTO_SENTENCE
             ),
             side_effects=("pure_read", "artifact_write"),
             async_mode="never",
@@ -30319,6 +30370,7 @@ def build_node_registry() -> OperationRegistry:
                             "this is true."
                         ),
                     },
+                    "include_archives": _INCLUDE_ARCHIVES_PROPERTY,
                 },
                 "required": ["root_handle"],
                 "additionalProperties": False,
@@ -30349,6 +30401,7 @@ def build_node_registry() -> OperationRegistry:
                 "an anchor point or other node is mapped: call this verb — a 🗺️/📄 "
                 "marker on an ancestor line is the authority; an unmapped node needs "
                 "only node.read. uuids: 'leaf' (F3) | 'every-level' (F2) | 'none' (F4)."
+                + _ARCHIVE_AUTO_SENTENCE
             ),
             side_effects=("pure_read",),
             async_mode="never",
@@ -30440,6 +30493,7 @@ def build_node_registry() -> OperationRegistry:
                 "when the node carries none). Pass the handle directly to "
                 "whichever verb you are calling instead: a resolve is for "
                 "citations and identifier records, never a prerequisite."
+                + _ARCHIVE_AUTO_SENTENCE
             ),
             side_effects=("pure_read",),
             async_mode="never",
@@ -31349,7 +31403,8 @@ def build_tag_registry() -> OperationRegistry:
 
     registry = OperationRegistry(
         "tag",
-        "Workflowy-side tag mutation and batch curation operations.",
+        "Workflowy-side tag mutation and batch curation operations."
+        + _ARCHIVE_FAMILY_SENTENCE_SERVER,
         handle_grammar=(
             "node_handle = exact UUID | its 8-hex first segment | unique "
             "longer prefix | [ap:CORE]; source "
@@ -32276,6 +32331,11 @@ async def _anchor_dock_list_impl(
     if view_error:
         code, message = view_error
         raise _AnchorOperationError(code, message)
+    # Archive Reads U3 (§U3.2 D3): dock.list's scope is the whole vault —
+    # the §5.5 footer then counts every active/orphaned archive.
+    from .archive_context import note_archive_scope_vault
+
+    note_archive_scope_vault()
     if detail == "compact":
         result = await _list_anchors_internal(
             target_tab=target_tab,
@@ -33020,6 +33080,10 @@ async def _anchor_dock_peek_impl(
     resolved = await _resolve_generic_node_handle(
         dock_handle, label="anchor.dock.peek (dock_handle)"
     )
+    # Archive Reads U3 (§U3.2 D3): the §5.5 footer's scope basis.
+    from .archive_context import note_archive_scope
+
+    note_archive_scope([str(resolved)])
     nodes_by_id = _anchor_cache_by_id()
     root = nodes_by_id.get(resolved)
     if not root:
@@ -33284,6 +33348,10 @@ async def _anchor_search_impl(
     resolved = await _resolve_generic_node_handle(
         dock_handle, label="anchor.search (dock_handle)"
     )
+    # Archive Reads U3 (§U3.2 D3): the §5.5 footer's scope basis.
+    from .archive_context import note_archive_scope
+
+    note_archive_scope([str(resolved)])
     nodes_by_id = _anchor_cache_by_id()
     root = nodes_by_id.get(resolved)
     if not root:
@@ -33376,6 +33444,10 @@ async def _anchor_dock_render_impl(
     resolved = await _resolve_generic_node_handle(
         dock_handle, label="anchor.dock.render (dock_handle)"
     )
+    # Archive Reads U3 (§U3.2 D3): the §5.5 footer's scope basis.
+    from .archive_context import note_archive_scope
+
+    note_archive_scope([str(resolved)])
     anchor_tags, _global_tags, _default_parent, reply = (
         await _resolve_note_session_config(target_tab)
     )
@@ -35662,6 +35734,7 @@ def build_anchor_registry() -> OperationRegistry:
             "estate payloads, manifests, snapshot/ledger names -- the ONE "
             "inventory in managed_metadata.py) still moves/copies but gains "
             "NO trail line; the result row's info field says so."
+            + _ARCHIVE_FAMILY_SENTENCE_SERVER
         ),
         handle_grammar=(
             "dock_handle/node_handle/parent_handle = exact UUID | its 8-hex "
@@ -36068,7 +36141,7 @@ def build_anchor_registry() -> OperationRegistry:
                 "dictionary (rows carry is_favorite)."
             ),
             side_effects=("pure_read",), async_mode="never",
-            params_schema={"type":"object","properties":{"include_local":{"type":"boolean"},"favorites_only":{"type":"boolean","description":"Default true: only Docks tagged #‹base›--fav (plus, with include_local, local Docks reachable from a favorite through local Docks only). false = the full inventory. With zero favorites in the vault the full list is returned with a header saying so."},"detail":{"type":["string","null"],"enum":["compact","full",None],"description":"compact (default): one raw-text inventory string; full: the established structured dictionary."},"max_name_chars":{"type":["integer","null"],"description":"Opt-in compact-mode middle-ellipsis budget per displayed name. Default null/0 = unlimited (names are never truncated unless asked). Compact-only: rejected with detail='full'."},"show_description":{"type":"boolean","description":"Compact-mode: show each Dock's first description line as a ' — excerpt' tail after the markers (default true; TODO [ap:YLHDIN] part 2). false suppresses the tail entirely."},"max_description_chars":{"type":["integer","null"],"description":"Compact-mode middle-ellipsis budget for the per-row description excerpt. Default null = 120 chars; 0 hides the excerpt entirely (the same as show_description=false). Never applies to names (max_name_chars owns those) and is rejected with detail='full'. The excerpt is the FIRST non-empty line of the same metadata-stripped description text detail='full' returns whole."},"target_tab":string_null},"additionalProperties":False},
+            params_schema={"type":"object","properties":{"include_local":{"type":"boolean"},"favorites_only":{"type":"boolean","description":"Default true: only Docks tagged #‹base›--fav (plus, with include_local, local Docks reachable from a favorite through local Docks only). false = the full inventory. With zero favorites in the vault the full list is returned with a header saying so."},"detail":{"type":["string","null"],"enum":["compact","full",None],"description":"compact (default): one raw-text inventory string; full: the established structured dictionary."},"max_name_chars":{"type":["integer","null"],"description":"Opt-in compact-mode middle-ellipsis budget per displayed name. Default null/0 = unlimited (names are never truncated unless asked). Compact-only: rejected with detail='full'."},"show_description":{"type":"boolean","description":"Compact-mode: show each Dock's first description line as a ' — excerpt' tail after the markers (default true; TODO [ap:YLHDIN] part 2). false suppresses the tail entirely."},"max_description_chars":{"type":["integer","null"],"description":"Compact-mode middle-ellipsis budget for the per-row description excerpt. Default null = 120 chars; 0 hides the excerpt entirely (the same as show_description=false). Never applies to names (max_name_chars owns those) and is rejected with detail='full'. The excerpt is the FIRST non-empty line of the same metadata-stripped description text detail='full' returns whole."},"include_archives":_INCLUDE_ARCHIVES_PROPERTY,"target_tab":string_null},"additionalProperties":False},
             returns={"description":"Raw-text inventory string (detail='compact', the default; each row with a description carries its first line as a ' — excerpt' tail after the markers) or the established structured Anchor Dock inventory dictionary (detail='full'; docks[] rows carry is_favorite and the result echoes favorites_only, favorites_fallback, favorites_notice, favorite_count, total_dock_count, shown counts and favorite_tag_hint)."},
             examples=({"call":{"verb":"dock.list","params":{}}},{"call":{"verb":"dock.list","params":{"favorites_only":False}}},{"call":{"verb":"dock.list","params":{"detail":"full","include_local":True}}},),
             related=("anchor.dock.peek",), handler=_list,
@@ -36137,6 +36210,7 @@ def build_anchor_registry() -> OperationRegistry:
                 "non-Dock is refused with a pointer to anchor.point.read. "
                 "Needs a connected Workflowy tab (the Dock check reads the "
                 "configured Dock vocabulary)."
+                + _ARCHIVE_AUTO_SENTENCE
             ),
             side_effects=("pure_read",), async_mode="never",
             params_schema={"type":"object","properties":{"dock_handle":handle,"target_tab":string_null},"required":["dock_handle"],"additionalProperties":False},
@@ -36181,6 +36255,7 @@ def build_anchor_registry() -> OperationRegistry:
                     "show_counts": {"type": "boolean", "default": True, "description": "Compact-mode: show all four source metrics on rows and the Dock header (children, descendants, self size, subtree size)."},
                     "show_description": {"type": "boolean", "description": "Compact-mode: show the Dock's one-line description excerpt (default true). The excerpt carries its own 256-char middle-ellipsis budget, independent of max_name_chars; false suppresses it entirely."},
                     "max_name_chars": {"type": ["integer", "null"], "description": "Opt-in compact-mode middle-ellipsis budget per displayed NAME (Dock header and rows). Default null/0 = unlimited: names are shown in full, trailing #tags included, however long. Never applies to the description excerpt (own fixed 256-char default; detail='full' returns it untruncated as 'description'). Compact-only: rejected with detail='full'. Does not limit rows or alter metric values."},
+                    "include_archives": _INCLUDE_ARCHIVES_PROPERTY,
                     "target_tab": string_null,
                 },
                 "required": ["dock_handle"], "additionalProperties": False,
@@ -36236,7 +36311,7 @@ def build_anchor_registry() -> OperationRegistry:
             cache_backed=True,
             summary="Render a Dock fully while stopping at every child Dock. Markdown mode (as_markdown, default true) returns the rendered document as a raw Markdown string. recent is a recency SELECTION: 'last N'/'newest N' keep the N NEWEST leaves by recent_by (the sort_by axis when it is a timestamp, else 'modified'), whatever the direction; 'bottom N' keeps the positional tail of the current order; '1w' etc. are windows back from the newest item in scope; 'curated' keeps everything newer than the curation cursor. sort_direction only orders (asc = oldest first) and never changes what was selected. Chronological renders (a sort_by date basis in either direction, or any recent selection) suppress ancestor notes automatically; ancestor_notes=true includes them. recursive=false renders this Dock and its direct children only (child Docks and plain nodes alike), with descend_policy moot; the pair's names and values are exactly dock.peek's (defaults differ: recursive defaults true, descend_policy stop_at_child_anchors).",
             side_effects=("render","modal_push","artifact_write"), async_mode="never",
-            params_schema={"type":"object","properties":{"dock_handle":handle,"sort_by":{"type":["string","null"],"enum":["none","created","modified",None],"description":_SORT_BY_DESCRIPTION},"sort_direction":{"type":"string","enum":["asc","desc"],"description":_SORT_DIRECTION_DESCRIPTION},"recent":{"type":["string","null"],"description":_RECENT_TOKEN_DESCRIPTION},"recent_by":{"type":["string","null"],"enum":["created","modified",None],"description":_RECENT_BY_DESCRIPTION},"headings_only":{"type":"boolean","description":_HEADINGS_ONLY_DESCRIPTION},"full_uuids":{"type":"boolean","description":"Print FULL 36-char UUIDs in headings-only [id] tokens instead of the short 8-hex handles (the default)."},"as_markdown":{"type":"boolean","description":"true (default): return the rendered document as a raw Markdown string; false: return the established structured render result with preview_tree and metadata."},"output_file":{"type":["string","null"],"description":"Write the rendered Dock document to this Markdown file; a compact file-write summary is returned instead of the content. " + _TOOL_PATH_HOST_RULE},"push_to_modal":{"type":"boolean"},"recursive":{"type":"boolean","default":True,"description":"Depth leg of the traversal pair, with exactly dock.peek's name and values. True (default) = render the whole Dock (today's behavior). False = render this Dock's own heading and note plus each DIRECT child's heading and note, and nothing deeper -- child Docks and plain nodes alike; descend_policy is then moot, exactly as on peek. headings_only still drops the notes."},"descend_policy":{"type":"string","enum":["all","stop_at_child_anchors"],"default":"stop_at_child_anchors","description":"With recursive=true (the default): stop_at_child_anchors (the default) stops at every child Dock (emitted as a visible leaf); all descends into child Docks. Moot under recursive=false. Same traversal vocabulary as dock.peek."},"target_tab":string_null,"ancestor_notes":{"type":"boolean","description":_ANCESTOR_NOTES_DESCRIPTION}},"required":["dock_handle"],"additionalProperties":False},
+            params_schema={"type":"object","properties":{"dock_handle":handle,"sort_by":{"type":["string","null"],"enum":["none","created","modified",None],"description":_SORT_BY_DESCRIPTION},"sort_direction":{"type":"string","enum":["asc","desc"],"description":_SORT_DIRECTION_DESCRIPTION},"recent":{"type":["string","null"],"description":_RECENT_TOKEN_DESCRIPTION},"recent_by":{"type":["string","null"],"enum":["created","modified",None],"description":_RECENT_BY_DESCRIPTION},"headings_only":{"type":"boolean","description":_HEADINGS_ONLY_DESCRIPTION},"full_uuids":{"type":"boolean","description":"Print FULL 36-char UUIDs in headings-only [id] tokens instead of the short 8-hex handles (the default)."},"as_markdown":{"type":"boolean","description":"true (default): return the rendered document as a raw Markdown string; false: return the established structured render result with preview_tree and metadata."},"output_file":{"type":["string","null"],"description":"Write the rendered Dock document to this Markdown file; a compact file-write summary is returned instead of the content. " + _TOOL_PATH_HOST_RULE},"push_to_modal":{"type":"boolean"},"include_archives":_INCLUDE_ARCHIVES_PROPERTY,"recursive":{"type":"boolean","default":True,"description":"Depth leg of the traversal pair, with exactly dock.peek's name and values. True (default) = render the whole Dock (today's behavior). False = render this Dock's own heading and note plus each DIRECT child's heading and note, and nothing deeper -- child Docks and plain nodes alike; descend_policy is then moot, exactly as on peek. headings_only still drops the notes."},"descend_policy":{"type":"string","enum":["all","stop_at_child_anchors"],"default":"stop_at_child_anchors","description":"With recursive=true (the default): stop_at_child_anchors (the default) stops at every child Dock (emitted as a visible leaf); all descends into child Docks. Moot under recursive=false. Same traversal vocabulary as dock.peek."},"target_tab":string_null,"ancestor_notes":{"type":"boolean","description":_ANCESTOR_NOTES_DESCRIPTION}},"required":["dock_handle"],"additionalProperties":False},
             returns={"description":"Raw Markdown string (as_markdown=true, the default); the established structured render result when as_markdown=false; a file-write summary when output_file is set; or a modal acknowledgement when push_to_modal is set. recursive=false walks one level: the Dock's own heading and note, then each direct child's heading and note, nothing deeper; the traversal pair matches dock.peek's names and values, with render's own defaults (recursive=true, descend_policy=stop_at_child_anchors). A legitimately empty result is delivered as the literal string '(empty)', never a bare blank string (the public funnel's empty-output stub)."},
             examples=({"call":{"verb":"dock.render","params":{"dock_handle":"UUID","headings_only":True}}},{"call":{"verb":"dock.render","params":{"dock_handle":"UUID","recent":"newest 10","headings_only":True}}},{"call":{"verb":"dock.render","params":{"dock_handle":"UUID","recursive":False}}},),
             related=("anchor.dock.peek","glimpse.run"), handler=_render,
@@ -36357,6 +36432,7 @@ def build_anchor_registry() -> OperationRegistry:
                 "node carries the AP-ID. Never needed before an ordinary "
                 "call — every handle parameter accepts an AP-ID directly; "
                 "resolve is for the candidate record and citations."
+                + _ARCHIVE_AUTO_SENTENCE
             ),
             side_effects=("pure_read",), async_mode="never",
             params_schema={"type":"object","properties":{"ap_id":{"type":"string","description":"[ap:CORE] (brackets/ap: optional, any case) | exact UUID | its 8-hex first segment"}},"required":["ap_id"],"additionalProperties":False},
@@ -36376,6 +36452,7 @@ def build_anchor_registry() -> OperationRegistry:
                 "(max_lines default 400; 0 = whole note; size_only = header plus the "
                 "size line). Numbered rows by default. Reads with NO Workflowy tab: "
                 "the ⚓/⭐/Ⓛ Dock markers degrade visibly instead of refusing."
+                + _ARCHIVE_AUTO_SENTENCE
             ),
             side_effects=("pure_read",), async_mode="never",
             params_schema={
@@ -36829,6 +36906,15 @@ def _build_lens_stage0_snapshot_from_config(
         supplied = str(handle).strip()
         group, error = _resolve_slice_group_handle(list(group_snapshot), supplied)
         if error is None and group is not None:
+            # Archive Reads U3 (§U3.2 D3): a group atom WITHOUT its own
+            # root_handle inherits the group's stored root — that stored
+            # root is the atom's scope root for the §5.5 footer (atoms with
+            # an explicit root_handle go through resolve_root instead).
+            _inherited_root = str(group.get("root_uuid") or "").strip()
+            if _inherited_root:
+                from .archive_context import note_archive_scope
+
+                note_archive_scope([_inherited_root])
             return dict(group)
         detail = error.get("error") if isinstance(error, dict) else error
         raise ValueError(detail or f"Unknown slice-group handle {supplied!r}.")
@@ -36838,7 +36924,15 @@ def _build_lens_stage0_snapshot_from_config(
 
         result = resolve_uuid_or_anchor_point_handle(str(handle), cache_snapshot)
         if result.get("resolved_uuid"):
-            return str(result["resolved_uuid"])
+            _resolved_root = str(result["resolved_uuid"])
+            # Archive Reads U3 (§U3.2 D3): every atom root of a lens is a
+            # scope root of the §5.5 footer (slice_group render/sift/
+            # merge.render; other lens consumers' notes are harmless — the
+            # footer applies only to the flag verbs).
+            from .archive_context import note_archive_scope
+
+            note_archive_scope([_resolved_root])
+            return _resolved_root
         if result.get("candidates"):
             raise ValueError(
                 f"Workflowy root handle {handle!r} is ambiguous: "
@@ -37614,6 +37708,7 @@ def build_slice_group_registry() -> OperationRegistry:
             "Persisted slice-group configuration and high-level lens "
             "operations: render_search searches every node under a root; sift "
             "is the same search inside a slice group or lens."
+            + _ARCHIVE_FAMILY_SENTENCE_SERVER
         ),
         handle_grammar=(
             _SLICE_GROUP_HANDLE_GRAMMAR + "; "
@@ -38181,6 +38276,9 @@ def build_slice_group_registry() -> OperationRegistry:
             ),
         },
         "push_to_modal": {"type":"boolean"},
+        # Archive Reads U3 (§U3.2 D1): the flag rides the slice_group shared
+        # view fragment (render / sift / merge.render).
+        "include_archives": _INCLUDE_ARCHIVES_PROPERTY,
         "target_tab": string_null,
     }
     # U6 (ap:E03BN3): slice_group.render exposes the ancestor_notes teaching
@@ -39112,7 +39210,8 @@ def build_beacon_registry() -> OperationRegistry:
         "beacon",
         "Disk-backed Cartographer source-map reads, mapping, and beacon metadata mutation; a mapped symbol needs no beacon block merely to be read.\n\n"
         "⚠️ DANGER — map.refresh launches a detached, bulk Workflowy-rewriting job whose write volume multiplies (one inserted symbol ≈ up to N sequential move calls). Over-use HAS CAUSED a full account-level write-lockout (403 WFB(3)). NEVER loop it, NEVER launch overlapping refreshes, and NEVER re-fire because the cache still looks stale — poll system.job.status instead (a stale cache is NOT a failed refresh). Prefer ONE whole-repository refresh over many per-file refreshes; non-overlapping repositories MAY run concurrently (all writes are globally paced account-wide), but you rarely need to.\n\n"
-        "🙈 SUPPRESSION — symbol resolution (snippet, resolve, tags.ensure, tags.remove) ignores every subtree under a global-suppress tag (#wfy-suppress, the extension option f8_global_never_expand_tags): suppressed candidates are dropped before the 0/1/N decision, so a suppressed duplicate never makes a symbol ambiguous. To hide a repository or a file copy from resolution, put #wfy-suppress on an ancestor and refresh the cache once; to change beacons inside a suppressed subtree, unsuppress it first (or rename the tag, e.g. #wfy-suppress-old). The list is read from the connected Workflowy tab; symbol resolution fails loudly when no tab is connected. Other disambiguators: file_path (one file), and root_handles (batch writes on tags.ensure/tags.remove; on snippet/resolve they scope symbol resolution beneath given roots). sync_node and map.refresh target node handles, not symbols, and are unaffected.",
+        "🙈 SUPPRESSION — symbol resolution (snippet, resolve, tags.ensure, tags.remove) ignores every subtree under a global-suppress tag (#wfy-suppress, the extension option f8_global_never_expand_tags): suppressed candidates are dropped before the 0/1/N decision, so a suppressed duplicate never makes a symbol ambiguous. To hide a repository or a file copy from resolution, put #wfy-suppress on an ancestor and refresh the cache once; to change beacons inside a suppressed subtree, unsuppress it first (or rename the tag, e.g. #wfy-suppress-old). The list is read from the connected Workflowy tab; symbol resolution fails loudly when no tab is connected. Other disambiguators: file_path (one file), and root_handles (batch writes on tags.ensure/tags.remove; on snippet/resolve they scope symbol resolution beneath given roots). sync_node and map.refresh target node handles, not symbols, and are unaffected."
+        + _BEACON_FAMILY_SENTENCE_SERVER,
         handle_grammar=(
             "source_handle = mapped source symbol | mapped-node UUID | its 8-hex segment "
             "(operation-specific); node_handle = exact UUID | its 8-hex first "
@@ -39812,6 +39911,7 @@ _RECURSIVE_DESCRIPTION = (
 
 def _render_selection_properties() -> dict[str, Any]:
     """Return a fresh canonical selection/traversal schema fragment."""
+    from .archive_texts import INCLUDE_ARCHIVES_PROPERTY
 
     return {
         "match_scope": {
@@ -39856,6 +39956,9 @@ def _render_selection_properties() -> dict[str, Any]:
             "type": "boolean",
             "description": _RECURSIVE_DESCRIPTION,
         },
+        # Archive Reads U3 (§U3.2 D1): the flag rides the ONE shared
+        # selection fragment (glimpse.run and the Lightning Rod verbs).
+        "include_archives": INCLUDE_ARCHIVES_PROPERTY,
     }
 
 
@@ -39873,7 +39976,8 @@ def build_glimpse_registry() -> OperationRegistry:
         "glimpse",
         "The NEXUS render entry point -- human and agent share one Workflowy "
         "tree, with source code mapped live from disk. Low-level renderer for "
-        "a live view, the docked modal, a known root, or a slice-group scope.",
+        "a live view, the docked modal, a known root, or a slice-group scope."
+        + _ARCHIVE_FAMILY_SENTENCE_SERVER,
         handle_grammar=(
             "root_handle = exact UUID | its 8-hex first segment | unique "
             "longer prefix | [ap:CORE]; "
@@ -40105,6 +40209,10 @@ def build_glimpse_registry() -> OperationRegistry:
             ),
         },
         **_render_view_properties(),
+        # Archive Reads U3 (§U3.2 D1): the estate carries the flag directly
+        # (its fragment spread above serves run, not estate; push_to_modal is
+        # popped below — estate is output-only).
+        "include_archives": _INCLUDE_ARCHIVES_PROPERTY,
     }
     # estate is OUTPUT-only: it never pushes into a modal (no tab involved).
     estate_properties.pop("push_to_modal", None)
@@ -40254,6 +40362,7 @@ def build_lightning_rod_registry() -> OperationRegistry:
             "demand: render_search searches every node under a root; sift is "
             "the same search inside a slice group or lens. Permanent mutation "
             "lives in tag.batch and beacon.tags.ensure/remove."
+            + _ARCHIVE_FAMILY_SENTENCE_SERVER
         ),
         handle_grammar=(
             "root_handle/root_handles = exact UUID | its 8-hex first segment | "
@@ -40775,6 +40884,10 @@ def build_lightning_rod_registry() -> OperationRegistry:
                 "trailer (default 0 = no tail)."
             ),
         },
+        # Archive Reads U3 (§U3.2 D1): render_symbols / render_nodes carry
+        # the flag directly (their schema rides the view fragment, not the
+        # selection fragment).
+        "include_archives": _INCLUDE_ARCHIVES_PROPERTY,
         **common_view,
     }
     registry.register(
@@ -40979,12 +41092,110 @@ def _apply_archive_banner(result: Any) -> Any:
     return result
 
 
+# The 16 verbs that carry ``include_archives`` in their schema (§U3.2 D1).
+# The §5.5 footer is THEIR success-shape signal when the flag is off.
+_ARCHIVE_FLAG_VERBS = frozenset(
+    {
+        "node.search",
+        "node.scry",
+        "anchor.search",
+        "anchor.dock.peek",
+        "anchor.dock.render",
+        "anchor.dock.list",
+        "slice_group.render",
+        "slice_group.sift",
+        "slice_group.merge.render",
+        "glimpse.run",
+        "glimpse.estate",
+        "lightning_rod.gather",
+        "lightning_rod.render_tags",
+        "lightning_rod.render_search",
+        "lightning_rod.render_nodes",
+        "lightning_rod.render_symbols",
+    }
+)
+
+
+def _archive_left_out_count(overlay: Any, state: Any) -> int:
+    """§5.5's ``{n}``: the active/orphaned archives "under this scope".
+
+    Chain basis (E16): an archive counts when its planted-parent chain
+    (the planted parent and every ancestor, live or archived — precomputed
+    per overlay as ``planted_chains``) contains one of the operation's
+    recorded scope roots.  Vault-wide scope (``anchor.dock.list``): every
+    active/orphaned archive.  An orphan (no planted parent) therefore only
+    ever counts for a vault-wide scope.
+    """
+
+    active_states = ("active", "orphaned")
+    if getattr(state, "vault_scope", False):
+        return sum(
+            1 for entry in overlay.files if entry.state in active_states
+        )
+    roots = set(state.scope_roots)
+    if not roots:
+        return 0
+    count = 0
+    for entry in overlay.files:
+        if entry.state not in active_states:
+            continue
+        chain = overlay.planted_chains.get(entry.path) or frozenset()
+        if roots & set(chain):
+            count += 1
+    return count
+
+
+def _apply_archive_footer(spec: Any, result: Any) -> Any:
+    """Archive Reads U3 (§5.5): the "left out" footer.
+
+    Composed when the operation ran in ``fallback`` mode (the flag was off
+    — never after an include run, where nothing was left out), the verb is
+    one of the 16 flag verbs, and the result is a SUCCESS: ``{n}`` counts
+    the active/orphaned archives planted under the operation's recorded
+    scope roots (E16), from the overlay for the operation's live view.
+    String results gain ``\\n`` + the footer as the LAST line; dict results
+    gain a top-level ``archives_left_out: {"count", "line"}``.  Every other
+    shape, ``n == 0``, or no overlay: byte-identical return.
+    """
+
+    from .archive_context import ARCHIVE_MODE_FALLBACK, current_archive_context
+    from .archive_store import get_archive_store
+    from .archive_texts import archives_left_out_footer
+    from .coherence.operation_cache import current_operation_cache
+
+    if getattr(spec, "canonical_name", "") not in _ARCHIVE_FLAG_VERBS:
+        return result
+    context = current_archive_context()
+    if context is None or context.mode != ARCHIVE_MODE_FALLBACK:
+        return result
+    if isinstance(result, dict) and (
+        result.get("success") is False or "error" in result
+    ):
+        return result
+    try:
+        snapshot = current_operation_cache()
+        overlay = get_archive_store().overlay_for(snapshot.view)
+    except Exception:  # noqa: BLE001 - the footer never raises
+        return result
+    if overlay is None:
+        return result
+    count = _archive_left_out_count(overlay, context.state)
+    if count <= 0:
+        return result
+    line = archives_left_out_footer(count)
+    if isinstance(result, str):
+        return result + "\n" + line
+    if isinstance(result, dict):
+        return {**result, "archives_left_out": {"count": count, "line": line}}
+    return result
+
+
 # @beacon[
 #   id=mcp-api@mcp-operation-result-finalizer,
 #   role=_mcp_operation_result_finalizer(spec, result),
 #   slice_labels=nexus--mcp-api,ra-coherence,
 #   kind=ast,
-#   comment=S04 §7.5 MCP result finalizer + Archive Reads U2 banner order: the coherence layers run first (handle-correction echo, then the ONE hard-barrier read advisory on cache-backed read-safe non-render results), and the ARCHIVE BANNER drains LAST (§5.1) — applied as the finalizer's final step so the ⚠️⚠️⚠️ ARCHIVED NODE line is the FIRST line of the result, above the advisory and above every resolved: correction line, on EVERY family (the two render families included: their internal seams advise, the banner still drains here). Strings gain the banner line(s) (one per archive file that answered, first-answered order) prefixed above the body; dicts gain archive_warning + archived; operations where no archive answered are byte-identical.,
+#   comment=S04 §7.5 MCP result finalizer + Archive Reads U2 banner order + U3 footer: the coherence layers run first (handle-correction echo, then the ONE hard-barrier read advisory on cache-backed read-safe non-render results), then the archive steps — the §5.5 FOOTER first (fallback-mode success of one of the 16 flag verbs: \n + the line as the LAST string line, archives_left_out on dicts, counted from the overlay's precomputed planted chains), and the ARCHIVE BANNER drains LAST (§5.1), applied as the finalizer's final step so the ⚠️⚠️⚠️ ARCHIVED NODE line is the FIRST line of the result, above the advisory and above every resolved: correction line, on EVERY family (the two render families included: their internal seams advise, the banner still drains here). Strings gain the banner line(s) (one per archive file that answered, first-answered order) prefixed above the body; dicts gain archive_warning + archived; operations where no archive answered and nothing was left out are byte-identical.,
 # ]
 def _mcp_operation_result_finalizer(spec: Any, result: Any) -> Any:
     """S04 §7.5: the MCP read-advisory finalizer (post-handler, in-boundary).
@@ -41022,18 +41233,20 @@ def _mcp_operation_result_finalizer(spec: Any, result: Any) -> Any:
     result = _apply_handle_correction_echo(result)
 
     if spec.family in ("glimpse", "lightning_rod"):
-        return _apply_archive_banner(result)
+        return _apply_archive_banner(_apply_archive_footer(spec, result))
     if not spec.cache_backed:
-        return _apply_archive_banner(result)
+        return _apply_archive_banner(_apply_archive_footer(spec, result))
     if set(spec.side_effects) - {"pure_read", "render", "modal_push", "artifact_write"}:
         if "workflowy_mutation" in spec.side_effects and isinstance(result, dict):
             serialization = _mutation_serialization_field()
             if serialization is not None and "serialization" not in result:
                 result = {**result, "serialization": serialization}
-        return _apply_archive_banner(result)
+        return _apply_archive_banner(_apply_archive_footer(spec, result))
     from .coherence.read_advisory import apply_coherence_read_advisory
 
-    return _apply_archive_banner(apply_coherence_read_advisory(result))
+    return _apply_archive_banner(
+        _apply_archive_footer(spec, apply_coherence_read_advisory(result))
+    )
 
 
 async def _mcp_mutation_admission(spec: Any) -> Any:
@@ -41143,6 +41356,44 @@ _ARCHIVE_READ_SAFE_EFFECTS = frozenset(
 )
 
 
+class _ArchiveFlagRefusal(ValueError):
+    """§5.9: a refused ``include_archives`` combination.
+
+    Raised by :func:`_archive_mode_for` BEFORE any handler work; the
+    invoker shapes it into the universal ``invalid_parameter_combination``
+    envelope (a kernel-owned code, so no per-verb domain-code change).
+    """
+
+
+def _archive_flag_refusal_text(
+    canonical: str, params: dict[str, Any]
+) -> "str | None":
+    """The §5.9 refusal message for one flag combination, or None.
+
+    ``output_file`` is checked before ``push_to_modal`` (the order §5.9
+    lists them in); ``glimpse.run`` refuses when no server-side scope is
+    present.  Only ever called with ``include_archives`` true.
+    """
+
+    from .archive_texts import (
+        flag_needs_scope_refusal_text,
+        flag_output_file_refusal_text,
+        flag_push_to_modal_refusal_text,
+    )
+
+    if params.get("output_file") not in (None, ""):
+        return flag_output_file_refusal_text()
+    if params.get("push_to_modal") is True:
+        return flag_push_to_modal_refusal_text()
+    if canonical == "glimpse.run" and not (
+        params.get("root_handle")
+        or params.get("group_handle")
+        or params.get("render_spec")
+    ):
+        return flag_needs_scope_refusal_text()
+    return None
+
+
 def _archive_mode_for(spec: Any, params: Any) -> "tuple[str, str | None]":
     """The per-operation archive decision (§4.3.2) — computed once per call,
     before the handler runs.
@@ -41150,10 +41401,15 @@ def _archive_mode_for(spec: Any, params: Any) -> "tuple[str, str | None]":
     ``read`` = cache_backed, declared side effects read-safe, family not
     beacon/system, canonical name not on the deny list (§1.4).  ``sink`` =
     a non-blank ``output_file`` or ``push_to_modal: true``.  Returns
-    ``(mode, reason)``: ``include`` (flag, reads only; a sink refuses
-    first), ``fallback`` (a read without a sink — only when the U2 constant
-    is on; U1 keeps it off), or ``none`` with the reason why (write ·
+    ``(mode, reason)``: ``include`` (flag, reads only), ``fallback`` (a
+    read without a sink), or ``none`` with the reason why (write ·
     export · purge_preview · beacon · system · sink).
+
+    U3 (§5.9): a refused ``include_archives`` combination raises
+    :class:`_ArchiveFlagRefusal` BEFORE any handler work — flag with
+    ``output_file``, flag with ``push_to_modal``, or ``glimpse.run`` with
+    the flag and no server-side scope.  The invoker shapes the raise into
+    the universal ``invalid_parameter_combination`` envelope.
     """
     family = getattr(spec, "family", "")
     canonical = getattr(spec, "canonical_name", "")
@@ -41169,12 +41425,18 @@ def _archive_mode_for(spec: Any, params: Any) -> "tuple[str, str | None]":
         return "none", "write"
     if set(getattr(spec, "side_effects", ()) or ()) - _ARCHIVE_READ_SAFE_EFFECTS:
         return "none", "write"
+    if params.get("include_archives") is True:
+        # §5.9 — the refused combinations are checked FIRST, before the
+        # include decision ("refused first if sink", §4.3.2).  Only reads
+        # carry schemas with the flag, so reaching here means a read.
+        refusal = _archive_flag_refusal_text(canonical, params)
+        if refusal is not None:
+            raise _ArchiveFlagRefusal(refusal)
+        return "include", "flag"
     if (params.get("output_file") not in (None, "")) or (
         params.get("push_to_modal") is True
     ):
         return "none", "sink"
-    if params.get("include_archives") is True:
-        return "include", "flag"
     if _ARCHIVE_FALLBACK_ENABLED:
         return "fallback", None
     return "none", None
@@ -41185,7 +41447,7 @@ def _archive_mode_for(spec: Any, params: Any) -> "tuple[str, str | None]":
 #   role=⚡ _mcp_archive_operation_invoker(spec, normalized_params, invoke),
 #   slice_labels=nexus--archives,nexus--mcp-api,
 #   kind=ast,
-#   comment=THE injected operation_invoker every family front passes to dispatch_operation (§4.3): classifies the operation ONCE per call with _archive_mode_for (include on include_archives:true for reads; fallback for reads — ON since U2 (_ARCHIVE_FALLBACK_ENABLED); none with reason write/export/purge_preview/beacon/system/sink otherwise; a sink refuses before include), consumes the flag so handlers never see it, and runs the handler inside archive_operation_scope — include installs the augmented snapshot when the store has a visible record (byte-identical when none), fallback/none run on the live view carrying the decision for the gate and the miss texts. A fallback run whose gate requested it re-runs the handler EXACTLY once, augmented, reason 'automatic', corrections reset, first outcome (return or exception) discarded (§4.5).,
+#   comment=THE injected operation_invoker every family front passes to dispatch_operation (§4.3): classifies the operation ONCE per call with _archive_mode_for (include on include_archives:true for reads; fallback for reads — ON since U2 (_ARCHIVE_FALLBACK_ENABLED); none with reason write/export/purge_preview/beacon/system/sink otherwise; U3 §5.9: a refused flag combination — with output_file, with push_to_modal, or glimpse.run with no server-side scope — raises BEFORE any handler work and returns the universal invalid_parameter_combination envelope), consumes the flag so handlers never see it, and runs the handler inside archive_operation_scope — include installs the augmented snapshot when the store has a visible record (byte-identical when none), fallback/none run on the live view carrying the decision for the gate and the miss texts. A fallback run whose gate requested it re-runs the handler EXACTLY once, augmented, reason 'automatic', corrections reset, first outcome (return or exception) discarded (§4.5).,
 # ]
 async def _mcp_archive_operation_invoker(
     spec: Any, normalized_params: dict, invoke: Any
@@ -41218,7 +41480,19 @@ async def _mcp_archive_operation_invoker(
         # No snapshot exists for a non-cache_backed spec: just invoke.
         return await invoke()
 
-    mode, reason = _archive_mode_for(spec, normalized_params)
+    try:
+        mode, reason = _archive_mode_for(spec, normalized_params)
+    except _ArchiveFlagRefusal as exc:
+        # §5.9: the refused combination shapes the universal envelope and
+        # returns BEFORE any handler work (no boundary work, no handler,
+        # no finalizer — the refusal is a validation outcome).
+        return make_error(
+            family=spec.family,
+            operation=spec.canonical_name,
+            code="invalid_parameter_combination",
+            message=str(exc),
+            operation_spec=spec,
+        )
     # The flag is consumed here; handlers never see it (Unit 3 adds it to
     # the schemas).
     normalized_params.pop("include_archives", None)
