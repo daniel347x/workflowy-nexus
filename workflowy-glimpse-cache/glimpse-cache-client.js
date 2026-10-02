@@ -3069,6 +3069,10 @@
                   headingsOnly: !!pushSpec.headings_only,
                   descendPolicy: (String(pushSpec.descend_policy || '').trim().toLowerCase() === 'stop_at_child_anchors')
                     ? 'stop_at_child_anchors' : 'all',
+                  // [ap:EPR86W] part a: the depth leg rides the pushed blob
+                  // (a raw-root-only knob; forwarded so the pushed render and
+                  // every later Refresh/per-row re-projection keep the cap).
+                  recursive: (pushSpec.recursive === false) ? false : true,
                   // SERVER-SIDE SCOPE root: bare raw-dump root (gid null) or
                   // slice override root (gid present) OR the lightning root
                   // (gid null + lightning present). '' => the group's default
@@ -20531,6 +20535,13 @@
     lightning: null,
     match_scope: 'name',
     descend_policy: 'all',
+    // [ap:EPR86W] part a: the depth leg of the traversal pair (the JS twin of
+    // the Python RenderProjectionSpec.recursive). True (default) = the
+    // ordinary unbounded walk; false = a RAW-ROOT render of the scope root +
+    // its DIRECT children only (descend_policy moot, exactly as on peek).
+    // Carried through normalizeRenderScopeToSpec so a Refresh / per-row
+    // re-projection reuses the SAME traversal; a raw-root-only knob today.
+    recursive: true,
     sort_by: 'none',        // wire spelling ('none' | 'created' | 'modified')
     sort_direction: 'asc',
     since: null,
@@ -20585,6 +20596,10 @@
     return {
       match_scope: (ms === 'name' || ms === 'name_and_note') ? ms : fallbackMs,
       descend_policy: (dp === 'stop_at_child_anchors') ? 'stop_at_child_anchors' : 'all',
+      // [ap:EPR86W] part a: the depth leg (JS twin of the Python normalizer's
+      // lenient reading -- anything but an explicit false is the unbounded
+      // default, so an older echo/blob without the key round-trips as true).
+      recursive: (o.recursive === false) ? false : true,
       sort_by: normalizeSpecSortBy(o.sort_by, kind),
       sort_direction: (sd === 'desc') ? 'desc' : 'asc',
       since: sinceFromWire(o.since),
@@ -20651,7 +20666,7 @@
   //   role=function normalizeRenderScopeToSpec(scope),
   //   slice_labels=nexus--md-preview,
   //   kind=ast,
-  //   comment=CLIENT-side reconstruction of a RenderProjectionSpec from the SERVER's authoritative render_scope echo -- the single fan-in that makes the client half of the shared-object architecture work. adoptRenderScope calls this and stores the result as the SOLE field of dockedSliceContext (dockedSliceContext.render_spec), so the client Refresh (refreshDockedMarkdownPanel) and per-row re-render (requestSliceRowRender) reuse the EXACT scope the server just rendered -- kind / group_id / group_name / root_uuid / opaque lightning selection / match_scope / descend_policy / sort / since / recent_by ([ap:TVIIBN] 4d(a): the recency basis of a 'newest' item_count selection; null = the server resolves it) / headings_only / content_format / tree_mode. This IS the client's scope handle: there are no separate scalar mirrors beside it. Derives kind from scope.kind, falling back to the (lightning|group_id+root_uuid|group_id|else) presence truth table for a partial/older scope; preserves the opaque lightning selection verbatim (never interprets it -- the server routes by selection.mode). Tolerant of missing fields (each falls back to RENDER_SPEC_DEFAULTS). This is the JS twin of the Python RenderProjectionSpec normalizers; the small make{Slice,RawRoot,Lightning}RenderSpec factories (used by the human Apply / Lightning ribbon spec-build sites) sit just above and ride under this block. descend_policy round-trips through here, so Refresh/per-row preserve it for free.,
+  //   comment=CLIENT-side reconstruction of a RenderProjectionSpec from the SERVER's authoritative render_scope echo -- the single fan-in that makes the client half of the shared-object architecture work. adoptRenderScope calls this and stores the result as the SOLE field of dockedSliceContext (dockedSliceContext.render_spec), so the client Refresh (refreshDockedMarkdownPanel) and per-row re-render (requestSliceRowRender) reuse the EXACT scope the server just rendered -- kind / group_id / group_name / root_uuid / opaque lightning selection / match_scope / descend_policy / recursive ([ap:EPR86W] part a: the depth leg of the traversal pair; false = the scope root + its DIRECT children only, raw-root-only today) / sort / since / recent_by ([ap:TVIIBN] 4d(a): the recency basis of a 'newest' item_count selection; null = the server resolves it) / headings_only / content_format / tree_mode. This IS the client's scope handle: there are no separate scalar mirrors beside it. Derives kind from scope.kind, falling back to the (lightning|group_id+root_uuid|group_id|else) presence truth table for a partial/older scope; preserves the opaque lightning selection verbatim (never interprets it -- the server routes by selection.mode). Tolerant of missing fields (each falls back to RENDER_SPEC_DEFAULTS). This is the JS twin of the Python RenderProjectionSpec normalizers; the small make{Slice,RawRoot,Lightning}RenderSpec factories (used by the human Apply / Lightning ribbon spec-build sites) sit just above and ride under this block. descend_policy and recursive round-trip through here, so Refresh/per-row preserve them for free.,
   // ]
   function normalizeRenderScopeToSpec(scope) {
     const s = (scope && typeof scope === 'object') ? scope : {};
@@ -21094,6 +21109,10 @@
       ? 'name' : 'name_and_note';
     const descendPolicy = (String(o.descendPolicy || '').trim().toLowerCase() === 'stop_at_child_anchors')
       ? 'stop_at_child_anchors' : 'all';
+    // [ap:EPR86W] part a: the depth leg of the traversal pair (the JS twin of
+    // the server push funnel's recursive). false = the scope root + its
+    // DIRECT children only; absent/true = the unbounded historical walk.
+    const recursive = (o.recursive === false) ? false : true;
     // RENDER-ROUND-TRIP TIMEOUT override ([ap:TMO20S-B]). The push path passes
     // a generous value (a large render_symbols slice takes ~a minute to
     // resolve+prerender server-side); absent/invalid => requestSliceModalRender
@@ -21147,6 +21166,7 @@
       lightning: lightning,
       match_scope: matchScope,
       descend_policy: descendPolicy,
+      recursive: recursive,
       sort_by: sortBy,
       sort_direction: sortDir,
       since: since,

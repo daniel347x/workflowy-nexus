@@ -523,6 +523,7 @@ class RenderProjectionSpec:
       * ``match_scope``       — SELECTION predicate scope (name vs name+note).
       * ``descend_policy``    — TRAVERSAL boundary policy (Phase-1).
       * ``exclude_completed`` — TRAVERSAL admission policy (Phase-1).
+      * ``recursive``         — TRAVERSAL depth policy ([ap:EPR86W] part a).
 
     VIEW KNOBS
       * ``sort_by`` / ``sort_direction`` / ``since`` / ``headings_only`` /
@@ -580,6 +581,25 @@ class RenderProjectionSpec:
     match_scope: MatchScope = "name_and_note"
     descend_policy: DescendPolicy = "all"
     exclude_completed: bool = SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED
+    # [ap:EPR86W] part a — the depth leg of the traversal pair, named and
+    # valued exactly like dock.peek's `recursive`. True (the default, the
+    # historical behavior) = the ordinary unbounded walk. False = render the
+    # scope root's own heading and note plus each DIRECT child's heading and
+    # note, and nothing deeper -- child Docks and plain nodes alike
+    # (walked as max_depth=1 through the ONE shared Phase-1 walker);
+    # `descend_policy` is then moot, exactly as on peek. A TRAVERSAL knob,
+    # never request identity: it rides to_render_spec_blob (an old blob
+    # without the key deserializes to True -- frozen modals re-project
+    # safely) and echoes in to_render_scope_fields beside `descend_policy`
+    # (the client stored spec must reconstruct the same traversal on a
+    # Refresh / per-row re-projection, or a depth-capped dock would repaint
+    # full-depth). ONLY the raw-root surfaces honour it today (dock.render,
+    # glimpse.run root_handle, the estate {dock} form, and the push/modal
+    # path that re-projects their spec); a MEMBERSHIP selection (slice /
+    # slice_override / lightning_rod) is unbounded by construction, so the
+    # ONE normalizer refuses recursive=False for those kinds LOUDLY rather
+    # than silently ignoring it.
+    recursive: bool = True
 
     # --- view knobs ---
     sort_by: str | None = "none"  # None (slice request inherit) | 'none' | 'created' | 'modified'
@@ -734,6 +754,11 @@ class RenderProjectionSpec:
             match_scope=self.match_scope,
             descend_policy=self.descend_policy,
             exclude_completed=self.exclude_completed,
+            # [ap:EPR86W] part a: recursive is a TRAVERSAL knob carried
+            # through unchanged (like descend_policy), never a tri-state
+            # agent-view override -- a view overlay never silently re-decides
+            # the depth of the walk.
+            recursive=self.recursive,
             # VIEW knobs: None => inherit this spec's current value.
             sort_by=(self.sort_by if sort_by is None else sort_by),
             sort_direction=(
@@ -789,6 +814,10 @@ class RenderProjectionSpec:
             "root_uuid": self.root_uuid or None,
             "match_scope": self.match_scope,
             "descend_policy": self.descend_policy,
+            # [ap:EPR86W] part a: echoed beside `descend_policy` (the other
+            # traversal leg) so the client's stored spec reconstructs the SAME
+            # depth on a Refresh / per-row re-projection; default True.
+            "recursive": bool(self.recursive),
             "sort_by": self.sort_by if self.sort_by in ("created", "modified") else "none",
             "sort_direction": self.sort_direction if self.sort_direction in ("asc", "desc") else "asc",
             "since": since_to_wire(self.since),
@@ -818,7 +847,8 @@ class RenderProjectionSpec:
         to reconstruct the request spec: the scope identity (``kind`` /
         ``group_id`` / ``group_name`` / ``root_uuid`` / the OPAQUE ``lightning``
         selection), the selection/traversal knobs (``match_scope`` /
-        ``descend_policy``),         the view knobs (``sort_by`` [wire ``'none'``] /
+        ``descend_policy`` / ``recursive`` [ap:EPR86W] part a),         the view
+        knobs (``sort_by`` [wire ``'none'``] /
         ``sort_direction`` / ``since`` object-or-null / ``headings_only`` /
         ``ancestor_notes``), and the output
         contract (``as_markdown`` / ``content_format`` / ``tree_mode``).
@@ -836,6 +866,13 @@ class RenderProjectionSpec:
             "focus": self.focus,
             "match_scope": self.match_scope,
             "descend_policy": self.descend_policy,
+            # [ap:EPR86W] part a: the depth leg of the traversal pair rides
+            # the blob so pushes / frozen specs round-trip it (an old blob
+            # WITHOUT the key deserializes to True -- the default -- so frozen
+            # modals re-project safely). Also echoed in to_render_scope_fields
+            # beside descend_policy: like that knob, losing it on a client
+            # re-projection would repaint a depth-capped dock full-depth.
+            "recursive": bool(self.recursive),
             "sort_by": (self.sort_by if self.sort_by in ("none", "created", "modified") else None),
             "sort_direction": self.sort_direction if self.sort_direction in ("asc", "desc") else "asc",
             "since": since_to_wire(self.since),
@@ -881,6 +918,7 @@ class RenderProjectionSpec:
         match_scope: str = "name_and_note",
         descend_policy: str = "all",
         exclude_completed: bool | None = None,
+        recursive: bool = True,
         sort_by: str | None = None,
         sort_direction: str = "asc",
         since: SinceSpec | None = None,
@@ -924,7 +962,12 @@ class RenderProjectionSpec:
         value falls back to its default) — the LOUD guards that reject bad
         combinations (e.g. ``match_scope='name'`` without a slice) live at the
         ``glimpse`` tool boundary, not here; this normalizer assumes
-        already-guarded inputs.
+        already-guarded inputs. THE ONE EXCEPTION is the traversal pair's
+        depth leg ([ap:EPR86W] part a): ``recursive=False`` on a membership
+        kind (slice / slice_override / lightning_rod) raises ValueError here,
+        because every ingress (MCP args, pasted blobs, modal frames) routes
+        through this one normalizer and a silently-ignored traversal request
+        is the exact failure mode the to-do forbids.
         """
         _group_id = group_id if group_id is not None else (slice_group or None)
 
@@ -954,6 +997,32 @@ class RenderProjectionSpec:
             dp = "stop_at_child_anchors"
         if dp not in DESCEND_POLICIES:
             dp = "all"
+
+        # [ap:EPR86W] part a — THE loud guard for the depth leg of the
+        # traversal pair. A MEMBERSHIP selection (slice, slice_override,
+        # lightning_rod) is defined by its predicate over the WHOLE scope; a
+        # depth cap would be a new semantic (which members survive a cap?)
+        # nobody asked for, so `recursive=False` on those kinds is refused
+        # here -- once, for EVERY ingress that routes through this one
+        # normalizer (MCP args, pasted blobs, modal frames) -- rather than
+        # silently ignored downstream. Only the raw-root surfaces honour the
+        # cap (dock.render, glimpse.run root_handle, the estate {dock} form,
+        # and the push/modal path that re-projects their spec); unit 4b adds
+        # the pair to the other walking verbs' schemas with the same refusal
+        # spelled out in their describes. Raising (not a safe fallback) is
+        # deliberate: a silently-ignored traversal request is the exact
+        # failure mode the to-do forbids.
+        _recursive = bool(recursive)
+        if not _recursive and kind in ("slice", "slice_override", "lightning_rod"):
+            raise ValueError(
+                "recursive=False (render this scope's root + direct children "
+                "only) is a RAW-ROOT traversal policy: dock.render, "
+                "glimpse.run with root_handle, and the estate {dock} form "
+                "honour it. A slice-group or Lightning Rod selection is "
+                "defined by its predicate over the whole scope, so a depth "
+                "cap would silently change membership; omit recursive (or "
+                "pass true) for that scope."
+            )
 
         # Sort is kind-aware. Python None / JSON null is meaningful only for
         # slice-associated request specs, where it means "inherit the group's
@@ -1004,6 +1073,8 @@ class RenderProjectionSpec:
                 if exclude_completed is None
                 else bool(exclude_completed)
             ),
+            # [ap:EPR86W] part a: the depth leg of the traversal pair.
+            recursive=_recursive,
             sort_by=sb,
             sort_direction=sd,
             since=since,
@@ -1064,6 +1135,9 @@ class RenderProjectionSpec:
             focus=focus,
             match_scope=str(b.get("match_scope") or "name_and_note"),
             descend_policy=str(b.get("descend_policy") or "all"),
+            # [ap:EPR86W] part a: an old blob without the key deserializes to
+            # True (the unbounded default) -- frozen modals re-project safely.
+            recursive=bool(b.get("recursive", True)),
             sort_by=b.get("sort_by"),
             sort_direction=str(b.get("sort_direction") or "asc"),
             since=since_from_wire(b.get("since")),

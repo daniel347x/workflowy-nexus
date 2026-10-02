@@ -5420,6 +5420,11 @@ def _compose_render_scope(
     lightning: dict[str, Any] | None = None,
     match_scope: str = "name_and_note",
     descend_policy: str = "all",
+    # [ap:EPR86W] part a: the depth leg of the traversal pair, echoed beside
+    # descend_policy for EVERY kind (default True = the unbounded historical
+    # walk) so the client stored spec reconstructs the SAME depth on a
+    # Refresh / per-row re-projection.
+    recursive: bool = True,
     search_too_many_variants: bool = False,
     focus: dict[str, Any] | None = None,
     lens_meta: Mapping[str, Any] | None = None,
@@ -5474,7 +5479,10 @@ def _compose_render_scope(
     thread the real value here, and it round-trips through the client stored
     spec so Refresh + per-row re-projection reuse the SAME traversal. A
     non-default 'stop_at_child_anchors' also drives the unmoored signal below
-    (it cannot be reproduced by a Workflowy search).
+    (it cannot be reproduced by a Workflowy search). EVERY kind also carries
+    the explicit depth leg ``recursive`` ([ap:EPR86W] part a; default True) --
+    False walks the scope root + its direct children only; raw-root-only
+    today.
 
     UNMOORED CONTRACT: EVERY kind carries a top-level
     ``live_gui_sync_supported`` bool (+ a
@@ -5534,6 +5542,17 @@ def _compose_render_scope(
         # scope, deliberately NEVER inside the lightning `selection` (that is
         # about WHAT matches; this is about HOW FAR to walk).
         "descend_policy": descend_policy if descend_policy in ("all", "stop_at_child_anchors") else "all",
+        # [ap:EPR86W] part a: the DEPTH leg of the traversal pair, echoed for
+        # EVERY kind beside descend_policy (which boundary to stop at) -- this
+        # is HOW DEEP to walk at all. True (default) = the ordinary unbounded
+        # walk; False = the scope root + its DIRECT children only, walked as
+        # max_depth=1 through the ONE shared Phase-1 walker (descend_policy is
+        # moot under the cap, exactly as on dock.peek). The client
+        # normalizeRenderScopeToSpec carries it so Refresh / per-row
+        # re-projection reuse the SAME traversal; a raw-root-only knob today
+        # (a membership selection refuses False loudly at the spec
+        # normalizer).
+        "recursive": bool(recursive),
         # FOCUS echo: the ONE render primitive naming WHICH row of the
         # projected document was rendered in
         # the bottom pane. A FULL-DOCUMENT render passes focus=None and this is
@@ -5740,6 +5759,8 @@ def _compose_render_scope_from_spec(
         lightning=spec.lightning,
         match_scope=spec.match_scope,
         descend_policy=spec.descend_policy,
+        # [ap:EPR86W] part a: the depth leg echoes off the SAME spec.
+        recursive=bool(spec.recursive),
         search_too_many_variants=search_too_many_variants,
         focus=spec.focus,
         lens_meta=lens_meta,
@@ -6869,6 +6890,11 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 # lightning cell above).
                 exclude_completed=incoming_spec.exclude_completed,
                 boundary_predicate=boundary_predicate,
+                # [ap:EPR86W] part a: the depth leg, READ OFF the resolved
+                # spec -- a pushed depth-capped dock (recursive=False rides
+                # the pushed blob; the client forwards it) re-projects the
+                # SAME root + direct-children shape here.
+                max_depth=(None if incoming_spec.recursive else 1),
             )
             if final_subtree is None:
                 await _reply({
@@ -16193,7 +16219,7 @@ def render_stage2_filter_sort(
 #   role=async _glimpse_root_uuid_from_cache(root_uuid, as_markdown, output_file, sort_by, sort_direction),
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=RAW-DUMP server-side GLIMPSE by BARE root_uuid: the content-return originator of a raw-dump render. NO WebSocket at all (not even the tab-agnostic slice-group config read) -- it needs only the /nodes-export cache. Resolves root_uuid prefix-tolerantly via the SHARED resolve_uuid_or_anchor_point_handle (UUID exact -> unique prefix -> [ap:CORE] AP-ID; multi -> did-you-mean; none -> cache-miss error), builds ONE RenderProjectionSpec (kind raw_root) so STAGE-1 admission (exclude_completed) is read off the spec, projects the COMPLETE subtree via build_slice_subtree_from_cache(..., member_all=True) (every descendant is a member; no slice filtering; NO Phase 2/3/4), then hands the base tree + the SAME spec to the shared STAGE-2 tail render_stage2_filter_sort. An optional boundary_predicate applies the descend_policy='stop_at_child_anchors' traversal. This is the pure SCRY-as-Markdown capability: GLIMPSE everything under any UUID server-side, no live Workflowy expansion state required. _source=cache_root_uuid.,
+#   comment=RAW-DUMP server-side GLIMPSE by BARE root_uuid: the content-return originator of a raw-dump render. NO WebSocket at all (not even the tab-agnostic slice-group config read) -- it needs only the /nodes-export cache. Resolves root_uuid prefix-tolerantly via the SHARED resolve_uuid_or_anchor_point_handle (UUID exact -> unique prefix -> [ap:CORE] AP-ID; multi -> did-you-mean; none -> cache-miss error), builds ONE RenderProjectionSpec (kind raw_root) so STAGE-1 admission (exclude_completed) is read off the spec, projects the COMPLETE subtree via build_slice_subtree_from_cache(..., member_all=True) (every descendant is a member; no slice filtering; NO Phase 2/3/4), then hands the base tree + the SAME spec to the shared STAGE-2 tail render_stage2_filter_sort. An optional boundary_predicate applies the descend_policy='stop_at_child_anchors' traversal. recursive ([ap:EPR86W] part a) is the depth leg: False walks the root + its DIRECT children only (max_depth=1 through the ONE shared walker; the boundary is moot under the cap, as on dock.peek). This is the pure SCRY-as-Markdown capability: GLIMPSE everything under any UUID server-side, no live Workflowy expansion state required. _source=cache_root_uuid.,
 # ]
 async def _glimpse_root_uuid_from_cache(
     *,
@@ -16208,6 +16234,11 @@ async def _glimpse_root_uuid_from_cache(
     # (None = resolve at apply: the sort axis when a timestamp, else modified).
     recent_by: str | None = None,
     boundary_predicate=None,
+    # [ap:EPR86W] part a: the depth leg of the traversal pair. True (default)
+    # = the ordinary unbounded raw dump; False = the scope root + its DIRECT
+    # children only, walked as max_depth=1 through the ONE shared Phase-1
+    # walker (descend_policy is moot under the cap, exactly as on dock.peek).
+    recursive: bool = True,
     focus: dict[str, Any] | None = None,
     # U6 (ap:E03BN3) teaching-flag threading: the surfaces that expose
     # ancestor_notes (glimpse run, anchor.dock.render) forward it here; it is a
@@ -16246,6 +16277,14 @@ async def _glimpse_root_uuid_from_cache(
     touch needed to read the anchor tags) and passed in here, so THIS function
     stays transport-free -- NO WebSocket, NO config read. Default None => an
     ordinary raw dump.
+
+    ``recursive`` (default True, [ap:EPR86W] part a) is the depth leg of the
+    traversal pair: False renders the scope root's own heading and note plus
+    each DIRECT child's heading and note, and nothing deeper -- child Docks
+    and plain nodes alike. It rides the hoisted spec (so the render_scope
+    echo carries it) and maps to ``max_depth=1`` on the ONE shared walker;
+    ``descend_policy`` is moot under the cap. The same knob threads to the
+    push funnel, so a pushed depth-capped dock renders the same shape.
     """
     client = get_client()
     # Shared UUID-OR-AP-ID resolver (exact-hit + prefix kernel).
@@ -16324,6 +16363,9 @@ async def _glimpse_root_uuid_from_cache(
         # subtree.
         focus=focus,
         descend_policy=_descend_policy,
+        # [ap:EPR86W] part a: the depth leg rides the hoisted spec (the
+        # render_scope echo reads it from here).
+        recursive=recursive,
         sort_by=sort_by,
         sort_direction=sort_direction,
         since=since,
@@ -16353,6 +16395,11 @@ async def _glimpse_root_uuid_from_cache(
         # Pre-built by the caller from the live anchor tags; None => a plain
         # raw dump. Threaded straight into the Phase-1 traversal.
         boundary_predicate=boundary_predicate,
+        # [ap:EPR86W] part a: the depth leg, READ OFF the spec (the walker's
+        # ONE depth gate): recursive=False -> max_depth=1 (root + direct
+        # children only). The boundary predicate above is moot under the cap
+        # (the depth gate stops the descent first), exactly as on dock.peek.
+        max_depth=(None if _raw_spec.recursive else 1),
     )
     if subtree is None:
         # Should not happen (we verified presence above), but stay fail-loud.
@@ -20135,6 +20182,11 @@ async def _glimpse_push_slice_to_modal(
     match_scope: str = "name_and_note",
     headings_only: bool = False,
     descend_policy: str = "all",
+    # [ap:EPR86W] part a: the depth leg rides the pushed spec blob so the
+    # tab's Apply render re-projects the SAME shape (a raw-root-only knob; a
+    # slice-kind spec with recursive=False refuses loudly at the ONE
+    # normalizer this funnel builds its spec through).
+    recursive: bool = True,
     # U6 (ap:E03BN3) teaching-flag threading: a pushed scope carries its
     # ancestor_notes opt-out on the spec, which rides the wire blob to the
     # tab's Apply handler -- so a push honors the same flag the in-band render
@@ -20494,6 +20546,10 @@ async def _glimpse_push_slice_to_modal(
             lightning=_lpayload,
             match_scope=_match_scope,
             descend_policy=_descend_policy,
+            # [ap:EPR86W] part a: the depth leg rides the pushed blob (a
+            # slice-kind push with recursive=False refuses loudly right here,
+            # via the ONE normalizer's guard).
+            recursive=recursive,
             sort_by=_sort_by,
             sort_direction=_sort_dir,
             since=since,
@@ -20761,6 +20817,9 @@ async def _glimpse_dispatch_spec(
             since=_since,
             recent_by=getattr(spec, "recent_by", None),
             boundary_predicate=_boundary_predicate,
+            # [ap:EPR86W] part a: the depth leg rides the spec blob (a pasted
+            # blob or a pushed depth-capped dock re-projects the SAME shape).
+            recursive=bool(spec.recursive),
             focus=spec.focus if isinstance(spec.focus, dict) else None,
             # U6: see the slice branch above -- the flag rides the spec blob.
             ancestor_notes=bool(spec.ancestor_notes),
@@ -23682,7 +23741,7 @@ _GLIMPSE_LEGACY_TOOL_DECORATOR = _legacy_tool(
 #   role=glimpse(output_file, as_markdown: bool, target_tab, sort_by, sort_direction, slice_group, root_uuid, headings_only, render_spec, allow_anchor_dock),
 #   slice_labels=nexus--md-preview,glimpse-render,live-dom,
 #   kind=ast,
-#   comment=GLIMPSE ingress: modal sentinel first; simple forms use the pure grammar and snapshot resolver before the existing spec/grace/view-override/push/render path. Explicit scope truth table and low-level defaults remain unchanged.,
+#   comment=GLIMPSE ingress: modal sentinel first; simple forms use the pure grammar and snapshot resolver before the existing spec/grace/view-override/push/render path. Explicit scope truth table and low-level defaults remain unchanged. [ap:EPR86W] part a: the raw-root cell honours recursive=False (root + direct children only, via the ONE shared walker's max_depth gate) and threads it to the push funnel; recursive=False on a slice-group scope or a live-DOM GLIMPSE is refused loudly at the boundary (and, for blobs, at the ONE spec normalizer).,
 # ]
 async def _glimpse_run_impl(
     output_file: str | None = None,
@@ -23698,6 +23757,12 @@ async def _glimpse_run_impl(
     push_to_modal: bool = False,
     match_scope: str = "name_and_note",
     descend_policy: str = "all",
+    # [ap:EPR86W] part a: the depth leg of the traversal pair. True (default)
+    # = the historical unbounded walk; False = a RAW-ROOT render of the scope
+    # root + its DIRECT children only. Refused loudly for a slice-group scope
+    # and on a live-DOM GLIMPSE (no server descent to bound) -- see the guard
+    # below.
+    recursive: bool = True,
     render_spec: str | dict[str, Any] | None = None,
     allow_anchor_dock: bool = False,
     ancestor_notes: bool = False,
@@ -24432,6 +24497,42 @@ async def _glimpse_run_impl(
             ),
         }
 
+    # recursive GUARD ([ap:EPR86W] part a; the depth leg of the traversal
+    # pair, same shape as the descend_policy guard above -- a knob that would
+    # otherwise be a silent no-op is refused loudly). recursive=False means
+    # "the scope root + its DIRECT children only", a RAW-ROOT traversal
+    # policy: it is honoured on the bare root_uuid path (and threaded to the
+    # push funnel), refused on a slice-group scope (membership is defined by
+    # the predicate over the whole scope -- a depth cap would silently change
+    # it; the ONE spec normalizer enforces the same refusal for blobs), and
+    # refused on a live-DOM GLIMPSE (the human's expansion is the selection;
+    # there is no server descent to cap). True (the default) is the
+    # historical unbounded walk and is always fine. With render_spec present
+    # this arg is ignored wholesale, like every other scope arg (the blob
+    # carries its own recursive, and the normalizer's guard covers blobs).
+    if not recursive and slice_group:
+        return {
+            "success": False,
+            "error": (
+                "recursive=False (render the scope root + its DIRECT children "
+                "only) is a RAW-ROOT traversal policy and is not meaningful for "
+                "a slice-group GLIMPSE: the slice's membership is defined by its "
+                "tag predicate over the whole scope, so a depth cap would "
+                "silently change which nodes render. Pass root_uuid=... alone "
+                "for a depth-capped raw dump, or omit recursive."
+            ),
+        }
+    if not recursive and not (root_uuid or slice_group):
+        return {
+            "success": False,
+            "error": (
+                "recursive=False is only meaningful for a server-side cache "
+                "projection (a bare root_uuid raw dump). A live-DOM GLIMPSE "
+                "walks the human's expansion, so there is no server descent to "
+                "cap. Pass root_uuid=..., or omit recursive."
+            ),
+        }
+
     # PUSH-TO-MODAL dispatch (any server-side scope; guarded above so at least
     # one of slice_group / root_uuid is present). Instead of RETURNING the
     # rendered content, command the target tab to render this scope into its
@@ -24457,6 +24558,10 @@ async def _glimpse_run_impl(
             # frame and NEVER inherits the tab's dock toggle.
             headings_only=headings_only,
             descend_policy=_descend_policy,
+            # [ap:EPR86W] part a: the depth leg rides the pushed spec blob
+            # (guarded above: False only ever reaches here on the raw-root
+            # cell).
+            recursive=recursive,
             # U6: the pushed spec carries the teaching flag on the wire blob,
             # so the tab's Apply render honors the same opt-out.
             ancestor_notes=ancestor_notes,
@@ -24577,6 +24682,9 @@ async def _glimpse_run_impl(
             since=_since_obj_for_guard,
             recent_by=recent_by,
             boundary_predicate=_boundary_predicate,
+            # [ap:EPR86W] part a: the depth leg (False = root + direct
+            # children only, via the ONE shared walker's max_depth gate).
+            recursive=recursive,
             # FOCUS is no longer an explicit GLIMPSE arg (see the slice_group
             # branch above): a focused per-row render arrives via render_spec
             # and short-circuits at the top. A bare root_uuid GLIMPSE renders
@@ -31032,7 +31140,7 @@ async def _anchor_dock_peek_impl(
 #   role=⚡ _anchor_dock_render_impl(dock_handle, sort_by, sort_direction, recent, headings_only, as_markdown, output_file, push_to_modal, target_tab),
 #   slice_labels=nexus--mcp-api,nexus--md-preview,nexus--anchors,
 #   kind=ast,
-#   comment=Named raw-root GLIMPSE preset for an Anchor Dock. Reuses the existing root projection/modal-push paths while hard-wiring the child-Dock traversal boundary and mapping the public most-recent token `recent` (legacy `tail`/`since` accepted as silent aliases at the registry) to the existing SinceSpec edge.,
+#   comment=Named raw-root GLIMPSE preset for an Anchor Dock. Reuses the existing root projection/modal-push paths while mapping the public most-recent token `recent` (legacy `tail`/`since` accepted as silent aliases at the registry) to the existing SinceSpec edge. [ap:EPR86W] part a: carries the traversal pair with EXACTLY dock.peek's names and values (defaults differ by design: recursive=True, descend_policy='stop_at_child_anchors' -- today's behavior unchanged); recursive=False renders the Dock + its DIRECT children (child Docks and plain nodes alike) and nothing deeper, with descend_policy moot, on both the content path (max_depth=1 through the ONE shared walker) and the push path (the flag rides the pushed spec blob).,
 # ]
 async def _anchor_dock_render_impl(
     dock_handle: str,
@@ -31047,6 +31155,14 @@ async def _anchor_dock_render_impl(
     output_file: str | None = None,
     push_to_modal: bool = False,
     target_tab: str | None = None,
+    # [ap:EPR86W] part a: the traversal pair, named and valued EXACTLY like
+    # dock.peek's (the defaults differ by design: render keeps today's
+    # behavior -- recursive=True, stop_at_child_anchors). recursive=False
+    # renders the Dock's own heading and note plus each DIRECT child's
+    # heading and note, and nothing deeper -- child Docks and plain nodes
+    # alike; descend_policy is then moot, exactly as on peek.
+    recursive: bool = True,
+    descend_policy: str = "stop_at_child_anchors",
     # U6 (ap:E03BN3) teaching flag: default False = the rule ships (a
     # chronological dock.render -- sort_by created/modified in either direction,
     # or a date-form recent window/curated -- renders every non-leaf ancestor
@@ -31081,7 +31197,17 @@ async def _anchor_dock_render_impl(
     boundary = build_anchor_boundary_predicate(
         anchor_tags,
         **_anchor_postfix_kwargs_from_reply(reply),
-    )
+    ) if descend_policy == "stop_at_child_anchors" else None
+    # [ap:EPR86W] part a: descend_policy takes exactly dock.peek's values
+    # (the registry schema enforces the enum; the impl re-checks so direct
+    # callers fail loudly too).
+    if descend_policy not in ("all", "stop_at_child_anchors"):
+        raise _AnchorOperationError(
+            "invalid_parameter_value",
+            f"Unknown descend_policy {descend_policy!r}; use "
+            "'stop_at_child_anchors' (default -- emit a child Dock as a "
+            "visible leaf but do not recurse into it) or 'all'.",
+        )
     since_obj, since_error = _since_from_edge_result(recent)
     if since_error:
         raise ValueError(since_error)
@@ -31100,7 +31226,8 @@ async def _anchor_dock_render_impl(
             recent_by=recent_by,
             match_scope="name_and_note",
             headings_only=headings_only,
-            descend_policy="stop_at_child_anchors",
+            descend_policy=descend_policy,
+            recursive=recursive,
             ancestor_notes=ancestor_notes,
             full_uuids=full_uuids,
         )
@@ -31114,6 +31241,11 @@ async def _anchor_dock_render_impl(
         since=since_obj,
         recent_by=recent_by,
         boundary_predicate=boundary,
+        # [ap:EPR86W] part a: the depth leg. Under recursive=False the
+        # boundary predicate above is moot (the walker's depth gate stops the
+        # descent at depth 1 first), exactly as on dock.peek -- passing both
+        # is harmless and keeps the spec echo faithful.
+        recursive=recursive,
         focus=None,
         ancestor_notes=ancestor_notes,
         full_uuids=full_uuids,
@@ -33325,6 +33457,11 @@ def build_anchor_registry() -> OperationRegistry:
                 output_file=params.get("output_file"),
                 push_to_modal=params.get("push_to_modal", False),
                 target_tab=params.get("target_tab"),
+                # [ap:EPR86W] part a: the traversal pair, dock.peek's names
+                # and values; render's defaults (recursive true,
+                # stop_at_child_anchors) live in the impl signature.
+                recursive=bool(params.get("recursive", True)),
+                descend_policy=params.get("descend_policy", "stop_at_child_anchors"),
                 ancestor_notes=bool(params.get("ancestor_notes", False)),
                 full_uuids=bool(params.get("full_uuids", False)),
             )
@@ -33637,14 +33774,14 @@ def build_anchor_registry() -> OperationRegistry:
         OperationSpec(
             family="anchor", verb="dock.render",
             cache_backed=True,
-            summary="Render a Dock fully while stopping at every child Dock. Markdown mode (as_markdown, default true) returns the rendered document as a raw Markdown string. recent='last N' | 'newest N' | '1w' | 'curated' keeps only the most recent part. Chronological renders (a sort_by date basis in either direction, or a date-form recent) suppress ancestor notes automatically; ancestor_notes=true includes them.",
+            summary="Render a Dock fully while stopping at every child Dock. Markdown mode (as_markdown, default true) returns the rendered document as a raw Markdown string. recent='last N' | 'newest N' | '1w' | 'curated' keeps only the most recent part. Chronological renders (a sort_by date basis in either direction, or a date-form recent) suppress ancestor notes automatically; ancestor_notes=true includes them. recursive=false renders this Dock and its direct children only (child Docks and plain nodes alike), with descend_policy moot; the pair's names and values are exactly dock.peek's (defaults differ: recursive defaults true, descend_policy stop_at_child_anchors).",
             side_effects=("render","modal_push","artifact_write"), async_mode="never",
-            params_schema={"type":"object","properties":{"dock_handle":handle,"sort_by":{"type":["string","null"],"enum":["none","created","modified",None]},"sort_direction":{"type":"string","enum":["asc","desc"]},"recent":{"type":["string","null"],"description":_RECENT_TOKEN_DESCRIPTION},"recent_by":{"type":["string","null"],"enum":["created","modified",None],"description":_RECENT_BY_DESCRIPTION},"headings_only":{"type":"boolean","description":_HEADINGS_ONLY_DESCRIPTION},"full_uuids":{"type":"boolean","description":"Print FULL 36-char UUIDs in headings-only [id] tokens instead of the short 8-hex handles (the default)."},"as_markdown":{"type":"boolean","description":"true (default): return the rendered document as a raw Markdown string; false: return the established structured render result with preview_tree and metadata."},"output_file":{"type":["string","null"],"description":"Write the rendered Dock document to this Markdown file; a compact file-write summary is returned instead of the content. " + _TOOL_PATH_HOST_RULE},"push_to_modal":{"type":"boolean"},"target_tab":string_null,"ancestor_notes":{"type":"boolean","description":_ANCESTOR_NOTES_DESCRIPTION}},"required":["dock_handle"],"additionalProperties":False},
-            returns={"description":"Raw Markdown string (as_markdown=true, the default); the established structured render result when as_markdown=false; a file-write summary when output_file is set; or a modal acknowledgement when push_to_modal is set."},
-            examples=({"call":{"verb":"dock.render","params":{"dock_handle":"UUID","headings_only":True}}},{"call":{"verb":"dock.render","params":{"dock_handle":"UUID","recent":"newest 10","headings_only":True}}},),
+            params_schema={"type":"object","properties":{"dock_handle":handle,"sort_by":{"type":["string","null"],"enum":["none","created","modified",None]},"sort_direction":{"type":"string","enum":["asc","desc"]},"recent":{"type":["string","null"],"description":_RECENT_TOKEN_DESCRIPTION},"recent_by":{"type":["string","null"],"enum":["created","modified",None],"description":_RECENT_BY_DESCRIPTION},"headings_only":{"type":"boolean","description":_HEADINGS_ONLY_DESCRIPTION},"full_uuids":{"type":"boolean","description":"Print FULL 36-char UUIDs in headings-only [id] tokens instead of the short 8-hex handles (the default)."},"as_markdown":{"type":"boolean","description":"true (default): return the rendered document as a raw Markdown string; false: return the established structured render result with preview_tree and metadata."},"output_file":{"type":["string","null"],"description":"Write the rendered Dock document to this Markdown file; a compact file-write summary is returned instead of the content. " + _TOOL_PATH_HOST_RULE},"push_to_modal":{"type":"boolean"},"recursive":{"type":"boolean","default":True,"description":"Depth leg of the traversal pair, with exactly dock.peek's name and values. True (default) = render the whole Dock (today's behavior). False = render this Dock's own heading and note plus each DIRECT child's heading and note, and nothing deeper -- child Docks and plain nodes alike; descend_policy is then moot, exactly as on peek. headings_only still drops the notes."},"descend_policy":{"type":"string","enum":["all","stop_at_child_anchors"],"default":"stop_at_child_anchors","description":"With recursive=true (the default): stop_at_child_anchors (the default) stops at every child Dock (emitted as a visible leaf); all descends into child Docks. Moot under recursive=false. Same traversal vocabulary as dock.peek."},"target_tab":string_null,"ancestor_notes":{"type":"boolean","description":_ANCESTOR_NOTES_DESCRIPTION}},"required":["dock_handle"],"additionalProperties":False},
+            returns={"description":"Raw Markdown string (as_markdown=true, the default); the established structured render result when as_markdown=false; a file-write summary when output_file is set; or a modal acknowledgement when push_to_modal is set. recursive=false walks one level: the Dock's own heading and note, then each direct child's heading and note, nothing deeper; the traversal pair matches dock.peek's names and values, with render's own defaults (recursive=true, descend_policy=stop_at_child_anchors)."},
+            examples=({"call":{"verb":"dock.render","params":{"dock_handle":"UUID","headings_only":True}}},{"call":{"verb":"dock.render","params":{"dock_handle":"UUID","recent":"newest 10","headings_only":True}}},{"call":{"verb":"dock.render","params":{"dock_handle":"UUID","recursive":False}}},),
             related=("anchor.dock.peek","glimpse.run"), handler=_render,
             param_aliases={"since":"recent","tail":"recent"},
-            domain_error_codes=(_SORT_DIRECTION_WITHOUT_SORT_BY_ERROR,),
+            domain_error_codes=(_SORT_DIRECTION_WITHOUT_SORT_BY_ERROR, "invalid_parameter_value"),
         ),
         OperationSpec(
             family="anchor", verb="point.capture",
@@ -36876,6 +37013,9 @@ def build_glimpse_registry() -> OperationRegistry:
             descend_policy=RenderProjectionSpec.normalize_from_glimpse_args(
                 descend_policy=params.get("descend_policy", "all")
             ).descend_policy,
+            # [ap:EPR86W] part a: the depth leg (raw-root scope only; the
+            # impl's guard refuses it loudly on the other scopes).
+            recursive=bool(params.get("recursive", True)),
             render_spec=params.get("render_spec"),
             allow_anchor_dock=params.get("allow_anchor_dock", False),
             ancestor_notes=bool(params.get("ancestor_notes", False)),
@@ -36911,6 +37051,24 @@ def build_glimpse_registry() -> OperationRegistry:
         },
         **_render_view_properties(),
         **_render_selection_properties(),
+        # [ap:EPR86W] part a: the depth leg of the traversal pair. NOT in
+        # _render_view_properties() -- that fragment is SHARED with the
+        # lightning_rod registry (the same reason ancestor_notes sits here
+        # alone); only the raw-root scope honours it, and the slice/lens
+        # refusal is spelled out in the description. Unit 4b carries the pair
+        # to the other walking verbs.
+        "recursive": {
+            "type": "boolean",
+            "description": (
+                "Depth leg of the traversal pair (with descend_policy, the "
+                "boundary leg). True (default) = the ordinary unbounded walk. "
+                "False = a RAW-ROOT render of the scope root's own heading and "
+                "note plus each DIRECT child's heading and note, and nothing "
+                "deeper -- child Docks and plain nodes alike (descend_policy "
+                "is then moot). Honoured on a bare root_handle raw dump only: "
+                "a group_handle scope or a live-DOM render refuses it loudly."
+            ),
+        },
         # U6 (ap:E03BN3) teaching flag. NOT in _render_view_properties() --
         # that fragment is SHARED with the lightning_rod registry, which
         # deliberately does not expose the flag (§4 OUT); it is added here, on
@@ -36955,6 +37113,7 @@ def build_glimpse_registry() -> OperationRegistry:
                     "render_spec='modal' reads and exactly re-projects the dock, including frozen DOM captures; a render-spec object is the paste fallback. push_to_modal writes a server-side scope into the dock, the dual of modal readback: honored for explicit scopes AND for a render_spec blob (routed through the same push funnel; the blob's focus is dropped), invalid for a bare live-DOM call, and refused with an actionable error for render_spec='modal' (cross-tab read-then-push copy is a pending feature). "
                     "recent (most-recent selection; legacy tail/since accepted) takes 'last N' | 'newest N', a window like '1w', or 'curated'; curated requires group_handle and pivots on creation time. match_scope selects WHERE a tag search reads tags and applies only to a slice-group scope: 'name' (default) = the trailing tag region of the node name, 'name_and_note' = tags anywhere in name or note. Suppression and postfixes follow the same scope (under 'name' they count only in the trailing tag region; the global never-expand tag is trailing-only under every scope). Omitted sort_by inherits a slice group's saved default; 'none' forces document order. headings_only=true in Markdown mode is the compact UUID harvest. "
                     "Low-level descend_policy='stop_at_child_anchors' means stop at child Anchor Docks. "
+                    "recursive (default true) is the depth leg of the traversal pair: false on a bare root_handle raw dump renders that root's own heading and note plus each DIRECT child's heading and note, and nothing deeper (child Docks and plain nodes alike; descend_policy is then moot); it is refused loudly for a group_handle scope or a live-DOM render. "
                     "ancestor_notes (default false) is the U6 teaching flag: chronological renders -- sort_by created/modified in either direction, or a date-form recent window/'curated' -- suppress ancestor notes automatically (every non-leaf of the final render forest, the root included, renders heading-only; leaf notes print); pass ancestor_notes=true to include them. Document-order renders always keep ancestor notes."
                 )
             },
