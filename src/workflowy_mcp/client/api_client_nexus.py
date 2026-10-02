@@ -5503,12 +5503,44 @@ def _middle_ellipsis(text: Any, max_chars: int | None) -> str:
 # The anchor-inventory sibling of Lightning Rod gather's raw-text serializer:
 # a domain object (the anchor tree) becomes one human-readable string. It is
 # not a Markdown/node-tree render and does not go through Stage-1/Stage-2.
+
+
+def _compact_description_excerpt(
+    node: dict[str, Any],
+    max_description_chars: int | None,
+    show_description: bool,
+) -> str:
+    """The dock.list compact row's `` — first description line`` tail.
+
+    TODO [ap:YLHDIN] part 2: the FIRST non-empty line of the row's
+    (already metadata-stripped) description, middle-ellipsised to
+    ``max_description_chars`` (``None`` = the built-in default 120;
+    ``0`` hides the tail entirely); ``show_description=False`` suppresses
+    it outright. A row without a description gets NO tail at all, so
+    pre-existing compact output stays byte-identical. Pure; no I/O.
+    """
+    if not show_description:
+        return ""
+    if max_description_chars is not None and int(max_description_chars) <= 0:
+        return ""
+    description = str(node.get("description") or "")
+    first_line = ""
+    for line in description.splitlines():
+        stripped = line.strip()
+        if stripped:
+            first_line = stripped
+            break
+    if not first_line:
+        return ""
+    budget = 120 if max_description_chars is None else int(max_description_chars)
+    return f" — {_middle_ellipsis(first_line, budget)}"
+
 # @beacon[
 #   id=anchor-widget@render-anchor-tree-raw-text,
-#   role=_render_anchor_tree_raw_text(anchor_tree, global_count, local_count, show_local, compact, max_chars, favorites_only, favorites_fallback, favorite_count, total_dock_count, favorite_tag_hint),
+#   role=_render_anchor_tree_raw_text(anchor_tree, global_count, local_count, show_local, compact, max_chars, max_description_chars, show_description, favorites_only, favorites_fallback, favorite_count, total_dock_count, favorite_tag_hint),
 #   slice_labels=ra-workflowy-cache,nexus--anchors,
 #   kind=ast,
-#   comment=Pure anchor-inventory raw-text serializer: renders the anchor-only tree as a UUID-left / indented-name-right text outline. Domain serializer like Lightning Rod gather, deliberately NOT a Markdown/node-tree render or Stage-1/Stage-2 path. TWO modes: legacy (the defaults -- byte-for-byte the established widget clipboard format: full 36-char UUID column, blank line per row, '  [local]' suffix) and compact=True (the consolidated anchor.dock.list default: an 8-char resolver-compatible [prefix] column that NEVER indents -- only the Dock name receives two spaces per Dock-ancestry level -- plus ' ⭐' favorite (BEFORE ' Ⓛ') and ' Ⓛ' local markers, no blank spacer rows, and a one-line teaching header ending detail='full' for JSON). The favorites kwargs (favorites_only EFFECTIVE value, favorites_fallback, favorite_count, total_dock_count, favorite_tag_hint) drive the compact header grammar ONLY -- fallback header says 'no favorites configured: showing all' + the composed #base--word hint; an effective favorites header reports shown/favorites/hidden counts with the 'favorites_only=false to show' teaching. Legacy mode IGNORES every favorites kwarg (byte-identical).,
+#   comment=Pure anchor-inventory raw-text serializer: renders the anchor-only tree as a UUID-left / indented-name-right text outline. Domain serializer like Lightning Rod gather, deliberately NOT a Markdown/node-tree render or Stage-1/Stage-2 path. TWO modes: legacy (the defaults -- byte-for-byte the established widget clipboard format: full 36-char UUID column, blank line per row, '  [local]' suffix) and compact=True (the consolidated anchor.dock.list default: an 8-char resolver-compatible [prefix] column that NEVER indents -- only the Dock name receives two spaces per Dock-ancestry level -- plus ' ⭐' favorite (BEFORE ' Ⓛ') and ' Ⓛ' local markers, no blank spacer rows, and a one-line teaching header ending detail='full' for JSON). The favorites kwargs (favorites_only EFFECTIVE value, favorites_fallback, favorite_count, total_dock_count, favorite_tag_hint) drive the compact header grammar ONLY -- fallback header says 'no favorites configured: showing all' + the composed #base--word hint; an effective favorites header reports shown/favorites/hidden counts with the 'favorites_only=false to show' teaching. [ap:YLHDIN] part 2: compact rows carry the Dock's FIRST description line as a ' -- excerpt' tail after the markers (_compact_description_excerpt: the first non-empty line of the row's metadata-stripped description, middle-ellipsised; show_description=true default, max_description_chars default 120, 0 hides; a row without a description gets no tail at all). Legacy mode IGNORES the favorites AND description kwargs (byte-identical).,
 # ]
 def _render_anchor_tree_raw_text(
     anchor_tree: dict[str, Any] | None,
@@ -5518,6 +5550,8 @@ def _render_anchor_tree_raw_text(
     show_local: bool,
     compact: bool = False,
     max_chars: int | None = None,
+    max_description_chars: int | None = 120,
+    show_description: bool = True,
     favorites_only: bool = False,
     favorites_fallback: bool = False,
     favorite_count: int = 0,
@@ -5608,8 +5642,13 @@ def _render_anchor_tree_raw_text(
             # ⭐ BEFORE Ⓛ (compact marker order).
             fav_mark = " ⭐" if node.get("is_favorite") else ""
             local_mark = " Ⓛ" if node.get("is_local") else ""
+            # [ap:YLHDIN] part 2: the first description line after the
+            # markers; absent for rows without a description (byte-identical).
+            desc_mark = _compact_description_excerpt(
+                node, max_description_chars, show_description
+            )
             compact_lines.append(
-                f"[{uid}] {'  ' * depth}{name}{fav_mark}{local_mark}"
+                f"[{uid}] {'  ' * depth}{name}{fav_mark}{local_mark}{desc_mark}"
             )
             for child in node.get("children", []):
                 _emit_compact(child, depth + 1)
@@ -11618,6 +11657,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     except Exception:  # noqa: BLE001
                         anchor_base_names[sid] = html.unescape(raw)
 
+            # [ap:YLHDIN] part 2: tree rows carry the SAME metadata-stripped
+            # description text the structured rows carry (the compact
+            # serializer shows its first line; legacy mode ignores it).
+            anchor_descriptions: dict[str, str] = {
+                str(entry.get("id")): str(entry.get("description") or "")
+                for entry in sessions
+                if isinstance(entry, dict) and entry.get("id")
+            }
+
             root_name = ""
             if lca_root and lca_root in nodes_by_id:
                 root_name = html.unescape(str(
@@ -11638,6 +11686,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         "name": anchor_base_names.get(nid, ""),
                         "is_local": anchor_is_local.get(nid, False),
                         "is_favorite": anchor_is_favorite.get(nid, False),
+                        "description": anchor_descriptions.get(nid, ""),
                         "children": [],
                     }
                     parent_list.append(tree_node)
@@ -11665,6 +11714,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             "name": anchor_base_names.get(sid, ""),
                             "is_local": anchor_is_local.get(sid, False),
                             "is_favorite": anchor_is_favorite.get(sid, False),
+                            "description": anchor_descriptions.get(sid, ""),
                             "children": [],
                         })
 

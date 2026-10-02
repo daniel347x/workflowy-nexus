@@ -30906,10 +30906,10 @@ def _render_slice_group_inventory_raw_text(
 
 # @beacon[
 #   id=mcp-api@anchor-dock-list,
-#   role=⚡ _anchor_dock_list_impl(include_local, target_tab, detail, max_chars, favorites_only),
+#   role=⚡ _anchor_dock_list_impl(include_local, target_tab, detail, max_chars, favorites_only, max_description_chars, show_description),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Anchor Dock inventory front. detail='compact' (THE default everywhere -- consolidated registry, impl, and the legacy list_anchors delegate) returns ONE raw-text inventory string from one _list_anchors_internal(tree_view=True) acquisition, serialized by the ONE shared _render_anchor_tree_raw_text compact mode; detail='full' is the explicit escape hatch returning the established structured payload (rows gain is_favorite; the favorites echo keys ride along). favorites_only defaults TRUE HERE (the public shortlist default; _list_anchors_internal and the legacy tool stay False): the ⭐ favorites shortlist with the zero-favorites fallback, compact header counts taken from the echoed shown_global_count/shown_local_count so the arithmetic is correct under favorites. An inventory serializer, never a document render: no RenderProjectionSpec, no Stage 1/2, no composer.,
+#   comment=Anchor Dock inventory front. detail='compact' (THE default everywhere -- consolidated registry, impl, and the legacy list_anchors delegate) returns ONE raw-text inventory string from one _list_anchors_internal(tree_view=True) acquisition, serialized by the ONE shared _render_anchor_tree_raw_text compact mode; detail='full' is the explicit escape hatch returning the established structured payload (rows gain is_favorite; the favorites echo keys ride along). favorites_only defaults TRUE HERE (the public shortlist default; _list_anchors_internal and the legacy tool stay False): the ⭐ favorites shortlist with the zero-favorites fallback, compact header counts taken from the echoed shown_global_count/shown_local_count so the arithmetic is correct under favorites. Row descriptions ([ap:YLHDIN] part 2): every compact row carries the Dock's FIRST description line as a ' — excerpt' tail (show_description=true default; max_description_chars budgets it, default 120, 0 hides; the same metadata-stripped text the structured rows carry). An inventory serializer, never a document render: no RenderProjectionSpec, no Stage 1/2, no composer.,
 # ]
 async def _anchor_dock_list_impl(
     include_local: bool = False,
@@ -30918,6 +30918,8 @@ async def _anchor_dock_list_impl(
     detail: str = "compact",
     max_chars: int | None = None,
     favorites_only: bool = True,
+    max_description_chars: int | None = 120,
+    show_description: bool = True,
 ) -> Any:
     """Return the configured Anchor Dock inventory in Workflowy visual order.
 
@@ -30930,8 +30932,11 @@ async def _anchor_dock_list_impl(
     ``favorites_only`` defaults TRUE (the public shortlist default, §6.5.2):
     only ⭐ favorite Docks (plus, with ``include_local``, local Docks reachable
     from a favorite through local Docks only); zero favorites in the vault
-    falls back to the full list with a header saying so. This is an inventory
-    serializer, never a document render.
+    falls back to the full list with a header saying so. Compact rows carry
+    the Dock's FIRST description line as a `` — excerpt`` tail (TODO
+    [ap:YLHDIN] part 2): ``show_description`` (default true) and
+    ``max_description_chars`` (default 120; 0 hides) shape it. This is an
+    inventory serializer, never a document render.
     """
     detail, max_chars, view_error = _normalize_inventory_view(detail, max_chars)
     if view_error:
@@ -30962,6 +30967,8 @@ async def _anchor_dock_list_impl(
             show_local=bool(include_local),
             compact=True,
             max_chars=max_chars,
+            max_description_chars=max_description_chars,
+            show_description=show_description,
             favorites_only=bool(result.get("favorites_only")),
             favorites_fallback=bool(result.get("favorites_fallback")),
             favorite_count=int(result.get("favorite_count") or 0),
@@ -31501,6 +31508,70 @@ async def _anchor_dock_demote_impl(
         result["dock_tags_removed"] = remove_tags
         result["subtree_preserved"] = True
     return result
+
+
+# @beacon[
+#   id=mcp-api@anchor-dock-get-description,
+#   role=⚡ _anchor_dock_get_description_impl(dock_handle, target_tab),
+#   slice_labels=nexus--mcp-api,nexus--anchors,
+#   kind=ast,
+#   comment=anchor.dock.get_description: the Dock-description getter (TODO [ap:YLHDIN] part 1, Dan's "get description") as a thin Dock-checked PRESET over the ONE metadata header -- it resolves against the pinned cache, checks Dock-hood with the same classify_anchor_tags matcher the dock mutation verbs use (a non-Dock is a loud not_an_anchor_dock teaching error pointing at anchor.point.read), counts DIRECT child Docks through build_dock_peek_index's priority-ordered child lists classified by the ONE boundary predicate (build_anchor_boundary_predicate), then delegates to _anchor_point_read_impl with extra_header_lines=("child docks: N",) -- the ONE header composer serves both verbs; no second metadata header exists. The description (the note) rides the getter UNGUARDED and untruncated: fetching the description is the point (dock.peek's compact excerpt budgets it at 256 and detail='full' carries it whole -- the same norm). The vocabulary read fails loudly with no Workflowy tab (dock.peek's rule): the Dock check itself needs it. Pure read.
+# ]
+async def _anchor_dock_get_description_impl(
+    dock_handle: str,
+    target_tab: str | None = None,
+) -> str:
+    """Return one Anchor Dock's description under the ONE metadata header.
+
+    TODO [ap:YLHDIN] part 1 (Dan's "get description"): the cheap one-shot
+    bootstrap read -- name + metadata (the ``anchor.point.read`` header,
+    plus one ``child docks: N`` line) + the FULL description (the note).
+    A thin Dock-checked preset over ``_anchor_point_read_impl``: the header
+    is composed there and nowhere else.
+    """
+    resolved, nodes_by_id = await _resolve_generic_node_handle_with_cache(
+        dock_handle, label="anchor.dock.get_description (dock_handle)"
+    )
+    if not nodes_by_id or resolved not in nodes_by_id:
+        raise RuntimeError(
+            f"anchor.dock.get_description: node {resolved} is absent from the "
+            "cached /nodes-export snapshot; call system.cache.refresh and retry."
+        )
+    base_tags, _global_tags, _default_parent, reply = (
+        await _resolve_note_session_config(target_tab)
+    )
+    postfix_kwargs = _anchor_postfix_kwargs_from_reply(reply)
+    node = nodes_by_id[resolved]
+    from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
+
+    _base, name_tags = split_name_and_tags(
+        str(node.get("name") or node.get("nm") or "")
+    )
+    verdict = classify_anchor_tags(name_tags, base_tags, **postfix_kwargs)
+    if not verdict.get("is_anchor"):
+        raise _AnchorOperationError(
+            "not_an_anchor_dock",
+            f"Node {resolved} is not an Anchor Dock; "
+            "anchor.dock.get_description reads Docks -- use anchor.point.read "
+            "for any node.",
+        )
+    from .dock_peek_metrics import build_dock_peek_index
+    from .f8_slice_policy import build_anchor_boundary_predicate
+
+    ordered, _metrics = build_dock_peek_index(nodes_by_id, resolved)
+    boundary = build_anchor_boundary_predicate(base_tags, **postfix_kwargs)
+    child_dock_count = sum(
+        1
+        for cid in ordered.get(resolved, ())
+        if cid in nodes_by_id and boundary(nodes_by_id[cid])
+    )
+    # THE one metadata header (anchor.point.read's), with the ONE Dock-only
+    # line spliced under the name/metrics line; the note rides unguarded.
+    return await _anchor_point_read_impl(
+        resolved,
+        target_tab=target_tab,
+        extra_header_lines=(f"child docks: {child_dock_count}",),
+    )
 
 
 # @beacon[
@@ -32508,10 +32579,10 @@ async def _anchor_point_resolve_impl(ap_id: str) -> dict:
 
 # @beacon[
 #   id=mcp-api@anchor-point-read,
-#   role=⚡ _anchor_point_read_impl(node_handle, offset, limit, with_line_numbers, view, target_tab),
+#   role=⚡ _anchor_point_read_impl(node_handle, offset, limit, with_line_numbers, view, target_tab, extra_header_lines),
 #   slice_labels=nexus--mcp-api,nexus--anchors,node-ops,
 #   kind=ast,
-#   comment=anchor.point.read: node.read with Anchor usability defaults — metadata header over the LIVE note through _read_live_node_note (ONE rate-limited fetch/decode) and snippet_view.render_note_body (ONE guard/window/number/exact body), with validate_note_read_lines before I/O and normalize_note_view_params at the public front. Numbered by default; guard 400, size_only = header plus size line; no output_file/as_raw_node. Header metadata still uses the resolver's echoed pinned map, walk_ancestor_chain/build_ancestor_path_document/node_timestamp, peek markers and source metrics, dates, 8-hex handle and path. Dock vocabulary still degrades VISIBLY with no tab; ✓/🗺️/📄 need no tab. Only the framing and defaults differ from node.read.,
+#   comment=anchor.point.read: node.read with Anchor usability defaults — metadata header over the LIVE note through _read_live_node_note (ONE rate-limited fetch/decode) and snippet_view.render_note_body (ONE guard/window/number/exact body), with validate_note_read_lines before I/O and normalize_note_view_params at the public front. Numbered by default; guard 400, size_only = header plus size line; no output_file/as_raw_node. Header metadata still uses the resolver's echoed pinned map, walk_ancestor_chain/build_ancestor_path_document/node_timestamp, peek markers and source metrics, dates, 8-hex handle and path. Dock vocabulary still degrades VISIBLY with no tab; ✓/🗺️/📄 need no tab. Only the framing and defaults differ from node.read. extra_header_lines (internal channel, anchor.dock.get_description only) splices Dock-only lines directly under the name/metrics line -- the ONE header composer serves both verbs.,
 # ]
 async def _anchor_point_read_impl(
     node_handle: str,
@@ -32521,6 +32592,7 @@ async def _anchor_point_read_impl(
     with_line_numbers: bool = True,
     view: SnippetViewOptions | None = None,
     target_tab: str | None = None,
+    extra_header_lines: tuple[str, ...] | None = None,
 ) -> str:
     """Read one Anchor Point (any node) with its metadata header.
 
@@ -32528,6 +32600,10 @@ async def _anchor_point_read_impl(
     ``node.read`` (one shared implementation), a numbered-rows default, and
     a metadata header answering *what is this and where is it* from the
     pinned operation cache before the live note body.
+
+    ``extra_header_lines`` (internal channel, anchor.dock.get_description
+    only) splices additional lines directly under the header's first
+    (name + metrics) line — the ONE header composer serves both verbs.
     """
     offset = validate_note_read_lines(offset, limit, with_line_numbers)
     windowed = offset > 0 or limit is not None
@@ -32611,6 +32687,10 @@ async def _anchor_point_read_impl(
             else "path: (document root)"
         ),
     ]
+    if extra_header_lines:
+        # anchor.dock.get_description's Dock-only lines sit directly under the
+        # name/metrics line — Dock metadata belongs beside the source metrics.
+        header_lines[1:1] = list(extra_header_lines)
     if markers_note:
         header_lines.append(markers_note)
     header = "\n".join(header_lines)
@@ -34044,7 +34124,10 @@ def build_anchor_registry() -> OperationRegistry:
             "(first handle = highest priority = newest afterwards; ~1 s per "
             "item) and dock.peek recent=N brings the set back without moving "
             "bullets -- ascending (oldest first) by default, so add "
-            "sort_direction='desc' to read it in priority order. Names are shown in full, tags included. Curation pass: "
+            "sort_direction='desc' to read it in priority order. Names are "
+            "shown in full, tags included. dock.get_description reads one "
+            "Dock's description: the anchor.point.read metadata header plus "
+            "a 'child docks: N' line, then the full note. Curation pass: "
             "capture everything into a session Dock, then anchor.point.promote the "
             "durable items into their topic Docks in one batch -- each moved node "
             "gains a grep-able '↩ moved from <origin> (<uuid8>) · <date>' trail line "
@@ -34079,12 +34162,20 @@ def build_anchor_registry() -> OperationRegistry:
         # Compact-inventory default flip: the consolidated surface defaults
         # detail to 'compact'; 'full' is the explicit escape hatch.
         detail = params.get("detail") or "compact"
-        if detail == "full" and params.get("max_name_chars") is not None:
+        compact_only = [
+            key
+            for key in ("show_description", "max_description_chars")
+            if key in params
+        ]
+        if params.get("max_name_chars") is not None:
+            compact_only.append("max_name_chars")
+        if detail == "full" and compact_only:
             return _error(
                 "dock.list",
                 _AnchorOperationError(
                     "invalid_parameter_combination",
-                    "max_name_chars is a compact-mode knob; omit it or pass detail='compact'.",
+                    f"{', '.join(compact_only)} are compact-mode knobs; "
+                    "omit them or pass detail='compact'.",
                 ),
             )
         try:
@@ -34099,6 +34190,8 @@ def build_anchor_registry() -> OperationRegistry:
                 params.get("target_tab"),
                 detail=detail,
                 max_chars=params.get("max_name_chars"),
+                max_description_chars=params.get("max_description_chars"),
+                show_description=params.get("show_description", True),
                 **list_kwargs,
             )
         except _AnchorOperationError as exc:
@@ -34180,6 +34273,14 @@ def build_anchor_registry() -> OperationRegistry:
             changed=not bool(isinstance(result, dict) and result.get("no_op")),
             warnings=_anchor_result_warnings(result),
         )
+
+    async def _dock_get_description(params: dict[str, Any]) -> Any:
+        try:
+            return await _anchor_dock_get_description_impl(
+                params["dock_handle"], params.get("target_tab")
+            )
+        except _AnchorOperationError as exc:
+            return _error("dock.get_description", exc)
 
     async def _peek(params: dict[str, Any]) -> Any:
         # Compact-inventory default flip: the consolidated surface defaults
@@ -34432,12 +34533,15 @@ def build_anchor_registry() -> OperationRegistry:
                 "detail='compact' (default) returns one raw-text inventory "
                 "string: a resolver-compatible 8-char [prefix] column (never "
                 "indented), names indented by Dock ancestry, ⭐ marking "
-                "favorite and Ⓛ local Docks. detail='full' returns the "
-                "established structured dictionary (rows carry is_favorite)."
+                "favorite and Ⓛ local Docks, and each row's Dock description "
+                "as a first-line ' — excerpt' tail (show_description=false "
+                "hides it; max_description_chars budgets it, default 120, "
+                "0 hides). detail='full' returns the established structured "
+                "dictionary (rows carry is_favorite)."
             ),
             side_effects=("pure_read",), async_mode="never",
-            params_schema={"type":"object","properties":{"include_local":{"type":"boolean"},"favorites_only":{"type":"boolean","description":"Default true: only Docks tagged #‹base›--fav (plus, with include_local, local Docks reachable from a favorite through local Docks only). false = the full inventory. With zero favorites in the vault the full list is returned with a header saying so."},"detail":{"type":["string","null"],"enum":["compact","full",None],"description":"compact (default): one raw-text inventory string; full: the established structured dictionary."},"max_name_chars":{"type":["integer","null"],"description":"Opt-in compact-mode middle-ellipsis budget per displayed name. Default null/0 = unlimited (names are never truncated unless asked). Compact-only: rejected with detail='full'."},"target_tab":string_null},"additionalProperties":False},
-            returns={"description":"Raw-text inventory string (detail='compact', the default) or the established structured Anchor Dock inventory dictionary (detail='full'; docks[] rows carry is_favorite and the result echoes favorites_only, favorites_fallback, favorites_notice, favorite_count, total_dock_count, shown counts and favorite_tag_hint)."},
+            params_schema={"type":"object","properties":{"include_local":{"type":"boolean"},"favorites_only":{"type":"boolean","description":"Default true: only Docks tagged #‹base›--fav (plus, with include_local, local Docks reachable from a favorite through local Docks only). false = the full inventory. With zero favorites in the vault the full list is returned with a header saying so."},"detail":{"type":["string","null"],"enum":["compact","full",None],"description":"compact (default): one raw-text inventory string; full: the established structured dictionary."},"max_name_chars":{"type":["integer","null"],"description":"Opt-in compact-mode middle-ellipsis budget per displayed name. Default null/0 = unlimited (names are never truncated unless asked). Compact-only: rejected with detail='full'."},"show_description":{"type":"boolean","description":"Compact-mode: show each Dock's first description line as a ' — excerpt' tail after the markers (default true; TODO [ap:YLHDIN] part 2). false suppresses the tail entirely."},"max_description_chars":{"type":["integer","null"],"description":"Compact-mode middle-ellipsis budget for the per-row description excerpt. Default null = 120 chars; 0 hides the excerpt entirely (the same as show_description=false). Never applies to names (max_name_chars owns those) and is rejected with detail='full'. The excerpt is the FIRST non-empty line of the same metadata-stripped description text detail='full' returns whole."},"target_tab":string_null},"additionalProperties":False},
+            returns={"description":"Raw-text inventory string (detail='compact', the default; each row with a description carries its first line as a ' — excerpt' tail after the markers) or the established structured Anchor Dock inventory dictionary (detail='full'; docks[] rows carry is_favorite and the result echoes favorites_only, favorites_fallback, favorites_notice, favorite_count, total_dock_count, shown counts and favorite_tag_hint)."},
             examples=({"call":{"verb":"dock.list","params":{}}},{"call":{"verb":"dock.list","params":{"favorites_only":False}}},{"call":{"verb":"dock.list","params":{"detail":"full","include_local":True}}},),
             related=("anchor.dock.peek",), handler=_list,
             param_aliases={"max_chars":"max_name_chars"},
@@ -34492,6 +34596,26 @@ def build_anchor_registry() -> OperationRegistry:
             examples=({"call":{"verb":"dock.demote","params":{"dock_handle":"UUID"}}},),
             related=("anchor.dock.promote","node.delete"), handler=_demote,
             domain_error_codes=("mutation_serialization_timeout",),
+        ),
+        OperationSpec(
+            family="anchor", verb="dock.get_description",
+            cache_backed=True,
+            summary=(
+                "Get one Anchor Dock's description: the anchor.point.read "
+                "metadata header (full name with ⚓/⭐/Ⓛ/✓ markers, ▸N "
+                "children and source sizes, created/modified, path) plus one "
+                "'child docks: N' line, then the FULL untruncated description "
+                "(the Dock's note). The cheap one-shot bootstrap read; a "
+                "non-Dock is refused with a pointer to anchor.point.read. "
+                "Needs a connected Workflowy tab (the Dock check reads the "
+                "configured Dock vocabulary)."
+            ),
+            side_effects=("pure_read",), async_mode="never",
+            params_schema={"type":"object","properties":{"dock_handle":handle,"target_tab":string_null},"required":["dock_handle"],"additionalProperties":False},
+            returns={"description":"One Markdown document: line 1 the Dock's full name with dock.peek's markers and four source metrics (▸N children · desc:N · self: · tree:), line 2 'child docks: N' (its DIRECT children that are themselves Docks), then created/modified (int epoch seconds, '-' when absent) and the 8-hex handle, the F3-style ancestor path, and the FULL description (the live note, unguarded and untruncated -- fetching the description is the point). Metadata is snapshot facts and can lag a just-made edit; the note body never does."},
+            examples=({"call":{"verb":"dock.get_description","params":{"dock_handle":"UUID"}}},),
+            related=("anchor.point.read","anchor.dock.peek","anchor.dock.list"), handler=_dock_get_description,
+            domain_error_codes=("not_an_anchor_dock",),
         ),
         OperationSpec(
             family="anchor", verb="dock.peek",

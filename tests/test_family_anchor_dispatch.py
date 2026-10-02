@@ -57,6 +57,15 @@ def test_anchor_registry_routes_all_verbs_and_wraps_mutations(monkeypatch):
         calls.append(("demote", handle, tab))
         return {"success": True, "no_op": False}
 
+    async def dock_get_description(handle, tab):
+        calls.append(("get_description", handle, tab))
+        return (
+            "[ap:ABC123] Doc ⚓ ▸0 · desc:0 · self:0 B · tree:0 B\n"
+            "child docks: 0\n"
+            "created - · modified - · abc123de\n\n"
+            "note body"
+        )
+
     async def peek(handle, tab, **_kwargs):
         calls.append(("peek", handle, tab))
         return {"success": True, "rows": []}
@@ -107,6 +116,7 @@ def test_anchor_registry_routes_all_verbs_and_wraps_mutations(monkeypatch):
     monkeypatch.setattr(server, "_anchor_dock_update_impl", dock_update)
     monkeypatch.setattr(server, "_anchor_dock_promote_impl", promote)
     monkeypatch.setattr(server, "_anchor_dock_demote_impl", demote)
+    monkeypatch.setattr(server, "_anchor_dock_get_description_impl", dock_get_description)
     monkeypatch.setattr(server, "_anchor_dock_peek_impl", peek)
     monkeypatch.setattr(server, "_anchor_dock_render_impl", render)
     monkeypatch.setattr(server, "_anchor_point_capture_impl", capture)
@@ -131,6 +141,12 @@ def test_anchor_registry_routes_all_verbs_and_wraps_mutations(monkeypatch):
     assert asyncio.run(dispatch_operation(registry, "dock.update", {"dock_handle": "D", "local": True}))["operation"] == "anchor.dock.update"
     assert asyncio.run(dispatch_operation(registry, "dock.promote", {"node_id": "N"}))["changed"]
     assert asyncio.run(dispatch_operation(registry, "dock.demote", {"dock_handle": "D"}))["changed"]
+    get_description_result = asyncio.run(
+        dispatch_operation(registry, "dock.get_description", {"dock_handle": "D"})
+    )
+    assert isinstance(get_description_result, str)
+    assert get_description_result.startswith("[ap:ABC123] Doc")
+    assert "child docks: 0" in get_description_result
     assert asyncio.run(dispatch_operation(registry, "dock.peek", {"dock_handle": "D"}))["rows"] == []
     # dock.render defaults to raw Markdown (the agent-facing GLIMPSE-family shaping);
     # as_markdown=false preserves the established structured render result.
@@ -156,29 +172,31 @@ def test_anchor_registry_routes_all_verbs_and_wraps_mutations(monkeypatch):
     assert promoted["partial_success"] is False and promoted["detail"]["summary"]["promoted"] == 1
 
     assert [row[0] for row in calls] == [
-        "list", "create", "update", "promote", "demote", "peek",
-        "render", "render", "capture", "assign", "remove_id", "resolve",
-        "point_read", "touch",
+        "list", "create", "update", "promote", "demote", "get_description",
+        "peek", "render", "render", "capture", "assign", "remove_id",
+        "resolve", "point_read", "touch",
         "promote_points",
     ]
-    assert calls[12][1] == "[ap:A]"
+    assert calls[5][1:] == ("D", None)
+    assert calls[13][1] == "[ap:A]"
     # point.read defaults to numbered rows via the shared flag set.
-    assert calls[12][2]["with_line_numbers"] is True
-    assert calls[13][1:] == (["[ap:A]", "B"], True, None)
-    assert calls[14][1]["items"] == [{"handle": "[ap:A]", "destination": "[ap:D]", "tags": ["t"]}]
-    assert calls[14][1]["include_completed"] is False and calls[14][1]["mode"] is None
+    assert calls[13][2]["with_line_numbers"] is True
+    assert calls[14][1:] == (["[ap:A]", "B"], True, None)
+    assert calls[15][1]["items"] == [{"handle": "[ap:A]", "destination": "[ap:D]", "tags": ["t"]}]
+    assert calls[15][1]["include_completed"] is False and calls[15][1]["mode"] is None
     assert calls[1][3] == "P"
     # COORGU: legacy `since` reaches the impl as the canonical `recent`.
-    assert calls[6][2]["recent"] == "last 2"
-    assert calls[7][2]["as_markdown"] is False
-    assert calls[8][2]["content"] == "B"
+    assert calls[7][2]["recent"] == "last 2"
+    assert calls[8][2]["as_markdown"] is False
+    assert calls[9][2]["content"] == "B"
 
 
 def test_anchor_registry_metadata_aliases_domain_codes_and_registration():
     registry = server.ANCHOR_REGISTRY
     assert [spec.verb for spec in registry.operations()] == [
         "dock.list", "dock.create", "dock.update", "dock.promote",
-        "dock.demote", "dock.peek", "dock.render", "point.capture",
+        "dock.demote", "dock.get_description", "dock.peek", "dock.render",
+        "point.capture",
         "point.extract", "point.assign_id", "point.remove_id", "point.resolve",
         "point.read", "point.touch", "point.promote",
         "search",

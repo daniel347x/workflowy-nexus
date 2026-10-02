@@ -508,3 +508,107 @@ def test_slice_group_list_impl_rejects_a_bool_budget_loudly():
     with pytest.raises(srv._S07OperationError) as excinfo:
         asyncio.run(srv._slice_group_list_impl(detail="compact", max_chars=True))
     assert excinfo.value.code == "invalid_parameter_type"
+
+
+# ---------------------------------------------------------------------------
+# [ap:YLHDIN] part 2 -- dock.list compact rows carry first-line descriptions
+# ---------------------------------------------------------------------------
+
+
+def _described_anchor_tree():
+    tree = _anchor_tree()
+    tree["children"][0]["description"] = (
+        "How the daemon is wired.\nSecond line: implementation details."
+    )
+    tree["children"][1]["description"] = "   \n  \nLocal only, one line."
+    return tree
+
+
+def test_compact_rows_carry_first_description_line_after_markers():
+    out = _render_anchor_tree_raw_text(
+        _described_anchor_tree(),
+        global_count=1,
+        local_count=1,
+        show_local=True,
+        compact=True,
+        max_chars=256,
+    )
+    lines = out.splitlines()
+    # First NON-empty line, after the markers; later lines never leak.
+    assert lines[2] == (
+        "[1126f2b0] System Architecture — How the daemon is wired."
+    )
+    assert "Second line" not in out
+    # A whitespace-only lead: the first non-empty line is shown.
+    assert "[77a69aa8] Local sub-dock Ⓛ — Local only, one line." in lines
+
+
+def test_compact_rows_without_description_stay_byte_identical():
+    # The pre-YLHDIN fixture has no description keys at all: every row must
+    # render exactly as before (no dangling separator).
+    out = _render_anchor_tree_raw_text(
+        _anchor_tree(),
+        global_count=1,
+        local_count=1,
+        show_local=True,
+        compact=True,
+        max_chars=256,
+    )
+    assert "[1126f2b0] System Architecture" in out.splitlines()
+    assert "[77a69aa8] Local sub-dock Ⓛ" in out.splitlines()
+    assert "—" not in out.replace("Anchor Docks — ", "", 1)
+
+
+def test_compact_description_knobs_hide_or_budget_the_excerpt():
+    tree = _described_anchor_tree()
+
+    hidden = _render_anchor_tree_raw_text(
+        tree, global_count=1, local_count=1, show_local=True,
+        compact=True, max_chars=256, show_description=False,
+    )
+    assert "[1126f2b0] System Architecture" in hidden.splitlines()
+
+    zeroed = _render_anchor_tree_raw_text(
+        tree, global_count=1, local_count=1, show_local=True,
+        compact=True, max_chars=256, max_description_chars=0,
+    )
+    assert "[1126f2b0] System Architecture" in zeroed.splitlines()
+
+    budgeted = _render_anchor_tree_raw_text(
+        tree, global_count=1, local_count=1, show_local=True,
+        compact=True, max_chars=256, max_description_chars=20,
+    )
+    row = next(l for l in budgeted.splitlines() if l.startswith("[1126f2b0]"))
+    excerpt = row.split(" — ", 1)[1]
+    assert excerpt.count("…") == 1 and len(excerpt) == 20
+
+
+def test_legacy_mode_ignores_the_description_kwargs():
+    tree = _described_anchor_tree()
+    legacy = _render_anchor_tree_raw_text(
+        tree, global_count=5, local_count=2, show_local=True,
+        max_description_chars=10, show_description=True,
+    )
+    assert "How the daemon" not in legacy
+    assert "Local only" not in legacy
+
+
+def test_compact_description_excerpt_helper_edges():
+    from workflowy_mcp.client.api_client_nexus import (
+        _compact_description_excerpt,
+    )
+
+    assert _compact_description_excerpt({}, 120, True) == ""
+    assert _compact_description_excerpt({"description": ""}, 120, True) == ""
+    assert _compact_description_excerpt({"description": None}, 120, True) == ""
+    assert (
+        _compact_description_excerpt(
+            {"description": "   \n \nReal line"}, 120, True
+        )
+        == " — Real line"
+    )
+    assert _compact_description_excerpt({"description": "Keep"}, 120, False) == ""
+    assert _compact_description_excerpt({"description": "Keep"}, 0, True) == ""
+    assert _compact_description_excerpt({"description": "Keep"}, None, True) == " — Keep"
+    long = _compact_description_excerpt({"description": "x" * 300}, 120, True)
+    assert long.startswith(" — ") and long.count("…") == 1
