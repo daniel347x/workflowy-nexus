@@ -34819,14 +34819,20 @@ def build_slice_group_registry() -> OperationRegistry:
                 "ancestor notes automatically; ancestor_notes=true includes "
                 "them. Simple forms on lens: group name/{group} → group atom; "
                 "{tags,root} → tags atom; {dock[,descend]} or bare Dock handle → "
-                "subtree atom (default stop). Symbols use lightning_rod.render_symbols; "
+                "subtree atom (default stop); {subtree:'UUID'} → subtree atom "
+                "of every descendant; the long {ref,kind,how?,descend?} alias "
+                "(kind slice_group/dock/node; how:'subtree' = the subtree "
+                "parcel) lowers to the same atoms, and an atom's descend key "
+                "is this surface's spelling of descend_policy. {node} and "
+                "{symbols} are refused here: a single node is glimpse estate's "
+                "{node} parcel; symbols use lightning_rod.render_symbols; "
                 "estate Anchor Points use glimpse estate. A lens is more general than a slice group: "
                 "it can also include Anchor Docks and plain subtrees, combined by set operations. "
                 "Render slice groups (and also lenses) here."
             ),
             side_effects=("render","modal_push","artifact_write"), async_mode="never",
             params_schema={"type":"object","properties":render_properties,"required":["lens"],"additionalProperties":False},
-            returns={"description":"Raw Markdown string (as_markdown=true, the default); the structured render result (preview_tree, canonical lens, render_scope echo and metadata) when as_markdown=false; a file-write summary when output_file is set; or a modal acknowledgement when push_to_modal is set. Simple forms: Recruiting or {group:'Recruiting'} → group atom; {tags:['x'],root:'UUID'} → tags atom (name-only, full slice postfix policy); {dock:'UUID'} or a bare Dock handle → subtree atom stopping at child Docks; {dock:'UUID',descend:true} traverses them. A symbol list is not a lens atom: use lightning_rod.render_symbols. An estate AP is multiple views: use glimpse estate. Formal LensSpec remains {kind:'group',group_handle,root_handle?,match_scope?}, {kind:'tags',root_handle,tags,match_scope?}, {kind:'subtree',root_handle,descend?}, or {kind:'merge',operation:'union'|'intersection'|'difference',inputs:[LensSpec,...]}. Simple forms are top-level alternatives, not new recursive atom kinds. Descend is semantic, not a view override; formal subtrees still default all."},
+            returns={"description":"Raw Markdown string (as_markdown=true, the default); the structured render result (preview_tree, canonical lens, render_scope echo and metadata) when as_markdown=false; a file-write summary when output_file is set; or a modal acknowledgement when push_to_modal is set. Simple forms: Recruiting or {group:'Recruiting'} → group atom; {tags:['x'],root:'UUID'} → tags atom (name-only, full slice postfix policy); {dock:'UUID'} or a bare Dock handle → subtree atom stopping at child Docks; {dock:'UUID',descend:true} traverses them; {subtree:'UUID'} → subtree atom of every descendant. The long qualified alias {ref:'…',kind:'slice_group'|'dock'|'node',how?:'note'|'subtree',descend?} lowers to the same atoms (how:'subtree' = the subtree parcel; an atom's descend key is the lens spelling of descend_policy, Dock-only). {node} and a symbol list are not lens atoms: a single node is glimpse estate's {node} parcel; a symbol list is lightning_rod.render_symbols. An estate AP is multiple views: use glimpse estate. Formal LensSpec remains {kind:'group',group_handle,root_handle?,match_scope?}, {kind:'tags',root_handle,tags,match_scope?}, {kind:'subtree',root_handle,descend?}, or {kind:'merge',operation:'union'|'intersection'|'difference',inputs:[LensSpec,...]}. Simple forms are top-level alternatives, not new recursive atom kinds. Descend is semantic, not a view override; formal subtrees still default all."},
             examples=(
                 {"call":{"verb":"render","params":{"lens":{"kind":"group","group_handle":"Architecture"}}}},
                 {"call":{"verb":"render","params":{"lens":"Recruiting"}}},
@@ -34858,7 +34864,9 @@ def build_slice_group_registry() -> OperationRegistry:
             cache_backed=True,
             summary=(
                 "Search only inside a fully projected LensSpec -- never admits "
-                "a node outside the lens. lens grammar as slice_group.render; "
+                "a node outside the lens. lens grammar as slice_group.render "
+                "(group name/{group}, {tags,root}, {dock[,descend]}, {subtree}, "
+                "the long {ref,kind} alias; {node}/{symbols} are refused here); "
                 "query is smart (boolean/glob) or regex. Defaults to "
                 "headings_only=true."
             ),
@@ -34875,7 +34883,7 @@ def build_slice_group_registry() -> OperationRegistry:
         OperationSpec(
             family="slice_group", verb="merge.render",
             cache_backed=True,
-            summary="Render a top-level recursive union, intersection, or ordered-difference recipe, or one simple form as on slice_group.render, without writing tags or configuration.",
+            summary="Render a top-level recursive union, intersection, or ordered-difference recipe, or one simple form as on slice_group.render ({subtree} atom and the long {ref,kind} alias included; {node}/{symbols} refused here), without writing tags or configuration.",
             side_effects=("render","modal_push","artifact_write"), async_mode="never",
             params_schema={"type":"object","properties":dict(common_view_properties),"required":["lens"],"additionalProperties":False},
             returns={"description":"The same return shapes and modal lifecycle as slice_group.render: raw Markdown by default, the structured result when as_markdown=false."},
@@ -36196,7 +36204,7 @@ def _render_selection_properties() -> dict[str, Any]:
 #   role=build_glimpse_registry(),
 #   slice_labels=nexus--mcp-api,nexus--md-preview,
 #   kind=ast,
-#   comment=GLIMPSE registry: run keeps the explicit-scope truth table and modal readback, with simple forms on render_spec; estate accepts simple forms/full JSON or Dock/estate handles on handle. ONE pure grammar, unchanged render funnel. Registry owns schema/describe/errors and the output-only reserved-tabs contract; default tag scope remains name-only.,
+#   comment=GLIMPSE registry: run keeps the explicit-scope truth table and modal readback, with simple forms on render_spec; estate accepts parcels and named estates on handle (simple / qualified short+long / {lens} sugar / formal JSON) and owns the per-kind default reads (named groups render as the group defines; {tags}/{dock}/{subtree} bake headings-only on the estate surfaces; the plain-node fallback). ONE pure grammar, unchanged render funnel. Registry owns schema/describe/errors and the output-only reserved-tabs contract; default tag scope remains name-only.,
 # ]
 def build_glimpse_registry() -> OperationRegistry:
     """Build the public ``glimpse`` family registry (run + estate)."""
@@ -36259,7 +36267,7 @@ def build_glimpse_registry() -> OperationRegistry:
         },
         "render_spec": {
             "type": ["string", "object"],
-            "description": "Literal 'modal', one simple form (group name, {group}, {dock}, {tags,root}, {symbols,root}, bare Dock handle), or a full render-spec object/JSON string; short-circuits explicit scope fields. Estate APs use estate, not run.",
+            "description": "Literal 'modal', one simple form (group name, {group}, {dock}, {node}, {subtree}, {tags,root}, {symbols,root}, the long {ref,kind} alias, bare Dock handle), or a full render-spec object/JSON string; short-circuits explicit scope fields. One PARCEL renders here; an estate of several parcels uses estate, not run.",
         },
         "allow_anchor_dock": {
             "type": "boolean",
@@ -36295,8 +36303,11 @@ def build_glimpse_registry() -> OperationRegistry:
                 "UUIDs. A raw dump rooted AT an Anchor Dock is refused "
                 "(anchor.dock.peek/render, or allow_anchor_dock=true). "
                 "A render specification is exactly one entry of an estate; see estate. "
-                "render_spec also accepts a group name/{group}, {dock}, {tags,root}, "
-                "{symbols,root}, or a bare Dock handle. Read slice groups (and also lenses) "
+                "render_spec also accepts a group name/{group}, {dock}, {node}, {subtree}, "
+                "{tags,root}, {symbols,root}, the long {ref,kind} alias, or a bare Dock "
+                "handle ({node} renders that node alone with its note; {subtree} every "
+                "descendant; see estate for the per-kind default reads). "
+                "Read slice groups (and also lenses) "
                 "through the same funnel; 'modal' remains the readback token."
             ),
             side_effects=("render", "modal_push", "artifact_write"),
@@ -36361,8 +36372,12 @@ def build_glimpse_registry() -> OperationRegistry:
         "handle": {
             "type": ["string", "object"],
             "description": (
-                "A Dock/estate [ap:CORE] or UUID, plain/quoted group name, simple-form object, "
-                "or formal JSON string (including an array). Dock first; estates do not nest."
+                "One estate — a parcel or a named estate's handle: a plain/quoted "
+                "group name, a bare handle ([ap:CORE] or UUID — the node decides: "
+                "Anchor Dock, named estate, or plain node on its own), a simple-form "
+                "object ({group}/{dock}/{node}/{subtree}/{tags,root}/{symbols,root}, "
+                "the long {ref,kind,how?,descend?} alias, or {lens}), or formal JSON "
+                "string (including an array). Dock first; estates do not nest."
             ),
         },
         "mode": {
@@ -36395,16 +36410,27 @@ def build_glimpse_registry() -> OperationRegistry:
             verb="estate",
             cache_backed=True,
             summary=(
-                "Render an ESTATE — a saved set of views, or one simple form directly: "
-                "slice groups (and also lenses), Anchor Docks, tag or symbol selections, "
-                "and full render_spec blobs re-projected server-side through the ONE "
-                "render funnel, saved focus honored, one document per entry "
-                "with its alias/title heading + render_scope echo; "
-                "mode='tabs' is reserved (Tier 3)."
-                ' Estate notes also accept simple forms: {"dock": "UUID"} '
-                '(default stop; descend:true opens child Docks), {"tags":["x"],"root":"UUID"}, '
-                '{"symbols":["fn"],"root":"UUID"}, or an unquoted group name.'
-                ' Bare handles check Dock tags first, then the estate note; estates do not nest.'
+                "Render an ESTATE — one PARCEL (one thing to render) or a NAMED ESTATE "
+                "(a handle whose note lists parcels, one per line): slice groups "
+                "(and also lenses), Anchor Docks, a node on its own or as its whole "
+                "subtree, tag or symbol selections, and full render_spec blobs "
+                "re-projected server-side through the ONE render funnel, saved focus "
+                "honored, one document per entry with its alias/title heading + "
+                "render_scope echo; mode='tabs' is reserved (Tier 3). A single parcel "
+                "is already an estate. Three ways to write a parcel: a bare string (a "
+                "group name, or a handle whose node decides: Anchor Dock, named "
+                "estate, or plain node on its own), a qualified JSON object whose key "
+                "names the kind ({group}, {dock}, {node}, {subtree}, {tags,root}, "
+                "{symbols,root}, or the long {ref,kind,how?,descend?} alias), or "
+                "formal JSON. Default reads live HERE: {tags}/{dock}/{subtree} "
+                "parcels render headings-only (a call-level flag overrides); a NAMED "
+                "slice group with no override renders the way the slice group itself "
+                "defines, never a headings-only promise; {node}/{symbols} render the "
+                "body. Settings keys (roles/read/load/note/view/entries) go BESIDE "
+                "the parcel, never inside it; kind:file/uri is not a parcel — read "
+                "files and URIs directly. Estate notes accept the same entries, one "
+                "per line; bare handles check Dock tags first, then the estate note; "
+                "estates do not nest."
             ),
             side_effects=("render", "artifact_write"),
             async_mode="never",
@@ -36416,8 +36442,13 @@ def build_glimpse_registry() -> OperationRegistry:
             },
             returns={
                 "description": (
-                    "INPUT: handle takes a Dock/estate AP-ID or UUID/prefix, a plain name Recruiting, a quoted JSON name \"Recruiting\", {group:'Recruiting'}, {dock:'[ap:DOCK01]'}, {dock:'[ap:DOCK01]',descend:true}, {tags:['x','y'],root:'[ap:ROOT01]'}, {symbols:['fn_a'],root:'[ap:MAP001]'}, or formal JSON (arrays must be JSON strings on handle). The same entries work in a note, singly or in an array, fenced or bare. Aliases are optional: new Dock/tag/symbol entries default to their handle or comma-joined list; existing Saved-Tabs alias/title/url remain untouched. "
-                    "RESOLUTION: bare handles resolve against BOTH nodes and slice groups; ambiguity within either or across both refuses with candidates, never a guess. A resolved node is checked for Dock tags first: a Dock renders without reading its description; otherwise its LIVE note must parse as an estate. Inside a note, a bare node handle may only name a Dock: estates do not nest. An explicit {dock} must actually name a Dock, never a plain-subtree fallback. "
+                    "INPUT: an ESTATE is one PARCEL or a NAMED ESTATE — an Anchor Point whose note lists parcels, one per line (bare or fenced); a single parcel is already an estate. Three ways to write a parcel: "
+                    "(1) SIMPLE: a bare string — a slice-group name (Recruiting, quoted \"Recruiting\" or not) or a handle (a Dock/estate AP-ID or UUID/prefix); the node decides what it is. "
+                    "(2) QUALIFIED: strict JSON whose key names the kind, short or long — {group:'Recruiting'}, {dock:'[ap:DOCK01]'} (+descend:true opens child Docks), {node:'[ap:P]'} (that node alone with its note, no descendants — the render_nodes mechanism), {subtree:'3f3754e2'} (every descendant), {tags:['x','y'],root:'[ap:ROOT01]'}, {symbols:['fn_a'],root:'[ap:MAP001]'}, or the long alias {ref:'…',kind:'slice_group'|'dock'|'node',how?:'note'|'subtree',descend?} — every place that takes one takes the other; how is legal only with kind:node (default 'note'; how:'subtree' IS the subtree parcel) and descend only with kind:dock. kind:'file' and kind:'uri' are NOT parcels: a loud teaching error points at the direct read (read a file with your file tools or fetch a URI — attachment-only forms); a bare string that looks like a file path or URI gets the same pointer. Always strict JSON (double-quoted keys): a YAML-style entry ({dock: '…'}) is refused as invalid JSON, and settings keys (roles, read, load, note, view, entries) belong BESIDE the parcel — on the dispatch line or as call arguments — never inside it (a loud teaching error, never stripped). A bare {lens:LensSpec} (optionally alias/title) is sugar for exactly {spec:{lightning:{mode:'render_lens',lens:L}}}; see slice_group.render describe for the separate recursive LensSpec grammar. "
+                    "(3) FORMAL: the full render specification (FORMAL JSON below). "
+                    "The same entries work in a note, singly or in an array, fenced or bare (arrays must be JSON strings on handle). Aliases are optional: new Dock/tag/symbol entries default to their handle or comma-joined list; existing Saved-Tabs alias/title/url remain untouched. "
+                    "DEFAULT READS (per parcel kind, the estate verb is where they live; a call-level view flag still overrides every entry): a NAMED slice group with no override renders the way the slice group itself defines — its stored root, saved sort and postfix policy; never a headings-only promise. An unnamed {tags} slice renders headings-only with the full postfix policy (--expand/--suppress/--deprecated). {dock} renders headings-only, stopping at child Docks (descend:true traverses them). {subtree} renders every descendant, headings-only. {node} and {symbols} render the body: the node alone with its note; a beacon slice of signatures + comments. "
+                    "RESOLUTION: bare handles resolve against BOTH nodes and slice groups; ambiguity within either or across both refuses with candidates, never a guess. A resolved node is checked for Dock tags first: a Dock renders without reading its description; otherwise its LIVE note is read once — if it parses as an estate (a named estate) every parcel renders, and every bare-name line must resolve to a real slice group or the node is not an estate. A top-level node that is neither a Dock nor an estate is read on its own (the plain-node fallback: one {node} entry, no descendants — never an unknown-group error). Inside a note, a bare node handle may only name a Dock: estates do not nest. An explicit {dock} must actually name a Dock, never a plain-subtree fallback. "
                     "HOW VS WHAT: view flags are saved per entry; a flag on the call overrides EVERY entry because the call never looks inside the estate to choose which view to override. Descend is saved in the view and never overridden by the call. Dock descend is a JSON boolean inline, default false/stop_at_child_anchors; true means all. It is the one-entry equivalent of a traversal choice; no call-level descend parameter exists. Descend on any other simple form is a teaching error. "
                     "FORMAL JSON: [{alias?,title?,url?,spec:{...}}, ...], a single {spec:{...}} wrapper or one bare render_spec blob. The spec fields are kind, root_uuid, group_id, group_name, lightning, focus, match_scope, descend_policy, sort_by, sort_direction, since, headings_only, ancestor_notes, as_markdown, content_format, tree_mode. Rich lenses use {spec:{lightning:{mode:'render_lens',lens:LensSpec}}}; a bare {lens:LensSpec} (optionally with alias/title) is sugar for exactly that; see slice_group.render describe for the separate recursive LensSpec grammar. Both parsers accept stop_at_child_anchors (canonical wire spelling) and stop_at_child_docks (historical lens spelling); formal raw scopes still default to all. No new wire kind. "
                     "OUTPUT mode (the only implemented mode) reads an estate Anchor Point's note LIVE through the one node-read core (direct views skip the note read), extracts the payload from fenced ```json or bare JSON, and renders EVERY entry through the EXISTING server render funnel. An entry may also be a NAMED SLICE GROUP, normalized to a slice spec at its stored root with saved sort/policy, via the same resolution glimpse(group_handle=…) uses. No new render kind, composer path or wire change. A {symbols} entry resolves through render_symbols and follows its global suppression: symbol resolution ignores subtrees under a global-suppress tag (#wfy-suppress, dropped before the 0/1/N decision), and that suppress list needs a connected tab, exactly as render_symbols does. "
@@ -36437,6 +36468,18 @@ def build_glimpse_registry() -> OperationRegistry:
                 {"call": {"verb": "estate", "params": {"handle": {"dock": "[ap:DOCK01]", "descend": True}}}},
                 {"call": {"verb": "estate", "params": {"handle": {"tags": ["x"], "root": "[ap:ROOT01]"}}}},
                 {"call": {"verb": "estate", "params": {"handle": {"symbols": ["parse_estate_note"], "root": "7834ca3d"}}}},
+                {
+                    "call": {"verb": "estate", "params": {"handle": {"node": "[ap:PNT01]"}}},
+                    "note": "The node on its own: its note, no descendants.",
+                },
+                {
+                    "call": {"verb": "estate", "params": {"handle": {"subtree": "3f3754e2"}}},
+                    "note": "Every descendant, headings-only by default.",
+                },
+                {
+                    "call": {"verb": "estate", "params": {"handle": {"ref": "[ap:DOCK01]", "kind": "dock", "descend": True}}},
+                    "note": "The long qualified alias of the {dock, descend:true} parcel.",
+                },
                 {
                     "call": {"verb": "estate", "params": {"handle": {"alias": "Merged", "lens": {"kind": "group", "group_handle": "Recruiting"}}}},
                     "note": "Lens sugar: {'lens': L} lowers to {spec: {lightning: {mode: 'render_lens', lens: L}}}.",
