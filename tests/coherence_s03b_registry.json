@@ -362,7 +362,21 @@
       "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
       "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
     },
+    "mcp:node.prepend_note": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'node' (dispatch_operation)",
+      "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
+      "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
+    },
     "mcp:node.append_emoji": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'node' (dispatch_operation)",
+      "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
+      "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
+    },
+    "mcp:node.append_note": {
       "class": "refuse_under_hard_dirt",
       "gate": "_mcp_mutation_admission (dispatch_operation hook)",
       "owner": "MCP family front 'node' (dispatch_operation)",

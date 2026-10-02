@@ -30,6 +30,14 @@ def test_each_node_verb_routes_with_exact_parameter_unpack(monkeypatch):
         calls.append(("append_emoji", handle, emoji))
         return {"success": True, "no_op": False, "emoji": emoji, "added_emoji": emoji}
 
+    async def append_note(handle, text, separator="\n"):
+        calls.append(("append_note", handle, text, separator))
+        return {"success": True, "position": "append", "note_chars": 3}
+
+    async def prepend_note(handle, text, separator="\n"):
+        calls.append(("prepend_note", handle, text, separator))
+        return {"success": True, "position": "prepend", "note_chars": 3}
+
     async def etch(handle, nodes=None, nodes_file=None, execution="sync"):
         calls.append(("etch", handle, nodes, nodes_file, execution))
         return {"route": "etch"}
@@ -71,6 +79,8 @@ def test_each_node_verb_routes_with_exact_parameter_unpack(monkeypatch):
     monkeypatch.setattr(server, "_node_update_emoji_impl", update_emoji)
     monkeypatch.setattr(server, "_node_prepend_emoji_impl", prepend_emoji)
     monkeypatch.setattr(server, "_node_append_emoji_impl", append_emoji)
+    monkeypatch.setattr(server, "_node_append_note_impl", append_note)
+    monkeypatch.setattr(server, "_node_prepend_note_impl", prepend_note)
     monkeypatch.setattr(server, "_node_etch_impl", etch)
     monkeypatch.setattr(server, "_node_move_impl", move)
     monkeypatch.setattr(server, "_node_complete_impl", complete)
@@ -113,6 +123,20 @@ def test_each_node_verb_routes_with_exact_parameter_unpack(monkeypatch):
             {"node_id": "N", "emoji": "✅"},
         )
     )["operation"] == "node.append_emoji"
+    assert asyncio.run(
+        dispatch_operation(
+            registry,
+            "append_note",
+            {"node_handle": "N", "text": "part 2"},
+        )
+    )["operation"] == "node.append_note"
+    assert asyncio.run(
+        dispatch_operation(
+            registry,
+            "prepend_note",
+            {"node_id": "N", "text": "part 0", "separator": ""},
+        )
+    )["operation"] == "node.prepend_note"
     assert asyncio.run(
         dispatch_operation(
             registry,
@@ -180,6 +204,8 @@ def test_each_node_verb_routes_with_exact_parameter_unpack(monkeypatch):
         ("update_emoji", "N", "✅"),
         ("prepend_emoji", "N", "✅"),
         ("append_emoji", "N", "✅"),
+        ("append_note", "N", "part 2", "\n"),
+        ("prepend_note", "N", "part 0", ""),
         ("etch", "P", [{"name": "x"}], None, "async"),
         ("move", "N", "inbox", "bottom"),
         ("complete", "N"),
@@ -375,6 +401,8 @@ def test_node_registry_metadata_examples_and_fastmcp_registration():
         "update_emoji",
         "prepend_emoji",
         "append_emoji",
+        "append_note",
+        "prepend_note",
         "etch",
         "move",
         "complete",

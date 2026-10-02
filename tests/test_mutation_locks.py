@@ -384,7 +384,8 @@ def test_every_affected_verb_declares_the_timeout_code():
     from workflowy_mcp import server
 
     expected = {
-        "node": {"edit", "update_emoji", "prepend_emoji", "append_emoji", "complete",
+        "node": {"edit", "update_emoji", "prepend_emoji", "append_emoji",
+                 "append_note", "prepend_note", "complete",
                  "uncomplete", "delete", "move", "etch"},
         "tag": {"add", "remove", "rename", "batch", "purge.apply"},
         "anchor": {"dock.create", "dock.update", "dock.promote", "dock.demote",
