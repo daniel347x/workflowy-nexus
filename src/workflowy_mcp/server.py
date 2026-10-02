@@ -231,6 +231,7 @@ from .snippet_view import (
     render_guarded_lines,
     render_note_body,
     render_snippet_view,
+    render_symbol_tier_note,
     validate_note_read_lines,
 )
 from .merge_slice_groups_policy import (
@@ -16941,11 +16942,133 @@ async def _project_render_symbols_from_cache(
 
 # @carto-group id=server-group-4 label="Server group four"
 
+# 54e8356f(ii): the render_symbols body-disclosure vocabulary. 'slice' is the
+# unchanged default (headings + beacon comments); 'metadata' / 'context' swap
+# each rendered member's note for a fenced measure-before-read body
+# (MCP-return only -- the parameter never enters the lightning selection /
+# spec blob, so the modal and push paths cannot see it).
+_RENDER_SYMBOLS_TIERS = ("slice", "metadata", "context")
+
+
+def _render_symbols_tier_failures_markdown(failures: list[dict[str, str]]) -> str:
+    """The in-band WARNING section for per-symbol tier read failures.
+
+    Same style as the resolution report's section: a tier read that failed
+    keeps the node's ORIGINAL note, and the render stays successful -- the
+    agent just loses the measured body for those symbols and is told so.
+    """
+    lines = [
+        "## WARNING Symbol tier reads",
+        (
+            f"{len(failures)} rendered symbol(s) could not be read from disk "
+            "for the tier body; their original notes are shown:"
+        ),
+        "",
+    ]
+    for failure in failures:
+        label = failure.get("name") or failure.get("uuid") or "(unknown symbol)"
+        lines.append(f"- {label} — {failure.get('error') or 'read failed'}")
+    return "\n".join(lines)
+
+
+async def _apply_render_symbols_tier(
+    final_subtree: dict[str, Any],
+    cache_by_id: "dict[str, dict]",
+    client: Any,
+    member_ids: "set[str]",
+    *,
+    tier: str,
+    context_lines: int,
+    tail_lines: int,
+) -> list[dict[str, str]]:
+    """Swap each rendered member's note for its fenced tier body in place.
+
+    The subtree nodes are the SHADOW dicts ``build_selected_subtree_from_cache``
+    materialized (never cache entries), so the note swap cannot corrupt the
+    cache. Reads run OFF the event loop in ONE worker thread on a private loop
+    (the same NBBW pattern ``_project_render_symbols_from_cache`` uses); each
+    member costs one disk read through the ONE Layer-4 extraction
+    (``get_code_snippet_for_resolved_node`` -- no second snippet machinery).
+    A failed read keeps the member's original note and is returned as one
+    failure row for the in-band WARNING section. Returns the failure list.
+    """
+    members: list[dict[str, Any]] = []
+
+    def _walk(node: dict[str, Any]) -> None:
+        if str(node.get("id")) in member_ids:
+            members.append(node)
+        for child in node.get("children") or []:
+            _walk(child)
+
+    _walk(final_subtree)
+
+    async def _read_all() -> "dict[str, Any]":
+        reads: "dict[str, Any]" = {}
+        for member in members:
+            mid = str(member.get("id"))
+            node = cache_by_id.get(mid)
+            if node is None:
+                continue
+            try:
+                reads[mid] = await client.get_code_snippet_for_resolved_node(
+                    mid, node, cache_by_id, 0
+                )
+            except Exception as e:  # noqa: BLE001
+                reads[mid] = e
+        return reads
+
+    # NBBW follow-up: the per-symbol disk reads are synchronous inside the
+    # client; run the whole batch in one worker thread so a large render never
+    # blocks the daemon loop.
+    reads = await asyncio.to_thread(asyncio.run, _read_all())
+
+    failures: list[dict[str, str]] = []
+    for member in members:
+        mid = str(member.get("id"))
+        read = reads.get(mid)
+        if read is None:
+            continue
+        if isinstance(read, Exception):
+            failures.append(
+                {
+                    "uuid": mid,
+                    "name": str((cache_by_id.get(mid) or {}).get("name") or ""),
+                    "error": str(read),
+                }
+            )
+            continue
+        try:
+            source_node = cache_by_id.get(mid) or {}
+            def_line = source_node.get("orig_lineno_start_unused")
+            if not isinstance(def_line, int):
+                def_line = (
+                    source_node.get("line")
+                    if isinstance(source_node.get("line"), int)
+                    else None
+                )
+            member["note"] = render_symbol_tier_note(
+                tier,
+                read,
+                def_line=def_line,
+                context_lines=context_lines,
+                tail_lines=tail_lines,
+            )
+        except Exception as e:  # noqa: BLE001
+            failures.append(
+                {
+                    "uuid": mid,
+                    "name": str((cache_by_id.get(mid) or {}).get("name") or ""),
+                    "error": str(e),
+                }
+            )
+    return failures
+
 # @beacon[
 #   id=auto-beacon@_lightning_rod_render_symbols-bs23,
 #   role=_lightning_rod_render_symbols,
 #   slice_labels=glimpse-render,
 #   kind=ast,
+#   comment=The MCP-return render_symbols cell over the SHARED _project_render_symbols_from_cache resolve->scope->suppress->bucket->LCA core and the ONE render tail. tier (54e8356f(ii), MCP-return ONLY) swaps each rendered member's note for a fenced body via _apply_render_symbols_tier + snippet_view.render_symbol_tier_note: 'slice' (default) unchanged; 'metadata' exactly the snippet size header (the ONE format_snippet_header format); 'context' comment + def + first context_lines lines + a trailer pointing at the rest. The parameter never enters the lightning selection / spec blob, so the docked-modal and push paths cannot see it; headings_only/output_file are refused with a non-slice tier, and a failed disk read keeps the member's original note plus a WARNING section.
 # ]
 async def _lightning_rod_render_symbols(
     *,
@@ -16963,6 +17086,12 @@ async def _lightning_rod_render_symbols(
     focus: dict[str, Any] | None = None,
     # [ap:0M6VP8] part a: the heading-id form (short handle by default).
     full_uuids: bool = False,
+    # 54e8356f(ii): body-disclosure tier, MCP-return only ('slice' default is
+    # today's behavior byte-for-byte; 'metadata'/'context' swap each rendered
+    # member's note for a fenced measure-before-read body).
+    tier: str = "slice",
+    context_lines: int = 5,
+    tail_lines: int = 0,
 ) -> dict:
     """Render a dynamic, tag-free beacon slice from a list of UUIDs/symbols.
 
@@ -17019,6 +17148,40 @@ async def _lightning_rod_render_symbols(
             "success": False,
             "error": f"Unknown favor {favor!r}; use 'uuid' (default) or 'symbol'.",
         }
+    # 54e8356f(ii): the tier vocabulary + its MCP-return-only combinations.
+    if tier not in _RENDER_SYMBOLS_TIERS:
+        return {
+            "success": False,
+            "error": (
+                f"Unknown tier {tier!r}; use 'slice' (default), 'metadata', "
+                "or 'context'."
+            ),
+        }
+    if tier != "slice":
+        for _name, _value in (("context_lines", context_lines), ("tail_lines", tail_lines)):
+            if isinstance(_value, bool) or not isinstance(_value, int) or _value < 0:
+                return {
+                    "success": False,
+                    "error": f"{_name} must be a non-negative integer (got {_value!r}).",
+                }
+        if headings_only:
+            return {
+                "success": False,
+                "error": (
+                    "headings_only is meaningless with tier 'metadata'/'context' "
+                    "(the tier body IS the point); drop it, or use the default "
+                    "tier 'slice' for a headings + notes render."
+                ),
+            }
+        if output_file is not None:
+            return {
+                "success": False,
+                "error": (
+                    "tier 'metadata'/'context' is MCP-return only in v1; drop "
+                    "output_file, or use the default tier 'slice' for a file "
+                    "write."
+                ),
+            }
     # MARKDOWN-ONLY CONTRACT (v1). render_symbols composes ONE Markdown
     # pseudo-document and appends its ambiguity/unresolved report to the
     # bottom of that Markdown; the full/UUID (preview_tree) form has no place
@@ -17211,6 +17374,22 @@ async def _lightning_rod_render_symbols(
             ),
         }
 
+    # 54e8356f(ii): the non-slice tiers swap each rendered member's note for
+    # its fenced measure-before-read body BEFORE the shared tail renders it,
+    # so the output still comes from the ONE composer (no second symbols
+    # renderer). Failures keep the original note and are reported in-band.
+    _tier_failures: list[dict[str, str]] = []
+    if tier != "slice":
+        _tier_failures = await _apply_render_symbols_tier(
+            final_subtree,
+            cache_by_id,
+            client,
+            member_ids,
+            tier=tier,
+            context_lines=context_lines,
+            tail_lines=tail_lines,
+        )
+
     # SPEC-DRIVEN: the ONE _symbols_spec (root already overridden to the LCA)
     # carries every render-request knob. output_file is passed None here on
     # PURPOSE -- the in-band ambiguity report must be appended to the Markdown
@@ -17227,6 +17406,14 @@ async def _lightning_rod_render_symbols(
     # ---- Append the in-band report to the Markdown (Markdown-only mode) ---
     if _report_md and isinstance(result, dict) and isinstance(result.get("preview_markdown"), str):
         result["preview_markdown"] = result["preview_markdown"].rstrip("\n") + "\n\n" + _report_md
+
+    # ---- 54e8356f(ii): report tier read failures in-band (non-fatal) ------
+    if _tier_failures and isinstance(result, dict) and isinstance(result.get("preview_markdown"), str):
+        result["preview_markdown"] = (
+            result["preview_markdown"].rstrip("\n")
+            + "\n\n"
+            + _render_symbols_tier_failures_markdown(_tier_failures)
+        )
 
     # ---- Optional disk write (AFTER report append, so the .md matches) ----
     # OUTPUT-FILE RETURN CONTRACT (Dan): when output_file is set, the DELIVERABLE
@@ -19212,6 +19399,10 @@ async def _lightning_rod_from_cache(
     # [ap:0M6VP8] part a: the heading-id form (short resolver-compatible
     # handle by default; full_uuids=True prints full UUIDs).
     full_uuids: bool = False,
+    # 54e8356f(ii): render_symbols body-disclosure tier, MCP-return only.
+    tier: str = "slice",
+    context_lines: int = 5,
+    tail_lines: int = 0,
 ) -> dict:
     """Lightning Rod: temporary/in-memory cache-only selection + render.
 
@@ -19330,6 +19521,12 @@ async def _lightning_rod_from_cache(
             since=since,
             recent_by=recent_by,
             focus=focus,
+            # 54e8356f(ii): the tier rides only this MCP-return dispatch; the
+            # spec-blob / modal call sites below never pass it, so the docked
+            # modal and push paths stay tier-free by construction.
+            tier=tier,
+            context_lines=context_lines,
+            tail_lines=tail_lines,
         )
 
     # MUTATION modes: resolve symbols and mutate on-disk beacon state.
@@ -26299,6 +26496,10 @@ async def _lightning_rod_legacy_impl(
     # [ap:0M6VP8] part a: the heading-id form (short resolver-compatible
     # handle by default; full_uuids=True prints full UUIDs).
     full_uuids: bool = False,
+    # 54e8356f(ii): render_symbols body-disclosure tier, MCP-return only.
+    tier: str = "slice",
+    context_lines: int = 5,
+    tail_lines: int = 0,
 ) -> Any:
     """Temporary, in-memory slice over any UUID root (cache-projected).
 
@@ -26712,6 +26913,35 @@ async def _lightning_rod_legacy_impl(
         if _pp_err:
             return {"success": False, "error": _pp_err}
 
+        # 54e8356f(ii): the tier is MCP-return only -- a push renders through
+        # the docked modal, which the tier does not serve, and the pushed
+        # selection never carries it. Loud rather than a silent no-op.
+        if str(tier or "slice") != "slice":
+            if tier not in _RENDER_SYMBOLS_TIERS:
+                return {
+                    "success": False,
+                    "error": (
+                        f"Unknown tier {tier!r}; use 'slice' (default), "
+                        "'metadata', or 'context'."
+                    ),
+                }
+            if push_to_modal:
+                return {
+                    "success": False,
+                    "error": (
+                        "tier 'metadata'/'context' is MCP-return only in v1; "
+                        "push_to_modal renders through the docked modal, which "
+                        "the tier does not serve. Drop push_to_modal, or use "
+                        "the default tier 'slice'."
+                    ),
+                }
+            for _name, _value in (("context_lines", context_lines), ("tail_lines", tail_lines)):
+                if isinstance(_value, bool) or not isinstance(_value, int) or _value < 0:
+                    return {
+                        "success": False,
+                        "error": f"{_name} must be a non-negative integer (got {_value!r}).",
+                    }
+
         # PUSH-TO-MODAL: route through the SAME server-push channel the GLIMPSE
         # tool uses (the 4th scope cell). We do NOT render+return here; we
         # command the tab to render this Lightning Rod selection into its dock
@@ -26802,6 +27032,11 @@ async def _lightning_rod_legacy_impl(
             comment=comment,
             # [ap:0M6VP8]: the heading-id form (short handle by default).
             full_uuids=full_uuids,
+            # 54e8356f(ii): render_symbols body-disclosure tier (MCP-return
+            # only; the push branch above refuses a non-slice tier).
+            tier=tier,
+            context_lines=context_lines,
+            tail_lines=tail_lines,
         )
         if _rate_limiter:
             _rate_limiter.on_success()
@@ -37411,6 +37646,11 @@ def build_lightning_rod_registry() -> OperationRegistry:
                 symbols=params["symbols"],
                 root_uuids=params["root_handles"],
                 favor=params.get("favor", "uuid"),
+                # 54e8356f(ii): body-disclosure tier (MCP-return only; the
+                # push branch in the impl refuses a non-slice tier).
+                tier=params.get("tier", "slice"),
+                context_lines=params.get("context_lines", 5),
+                tail_lines=params.get("tail_lines", 0),
             )
             kwargs.pop("root_uuid", None)
             kwargs.pop("match_scope", None)
@@ -37680,6 +37920,41 @@ def build_lightning_rod_registry() -> OperationRegistry:
             "items": {"type": "string"},
         },
         "favor": {"type": "string", "enum": ["uuid", "symbol"]},
+        # 54e8356f(ii): THE one tier vocabulary, documented once here (the
+        # dict is shared by render_symbols and render_nodes) and referenced
+        # from the verbs' returns text.
+        "tier": {
+            "type": "string",
+            "enum": ["slice", "metadata", "context"],
+            "description": (
+                "Body disclosure per rendered symbol (MCP-return only). "
+                "'slice' (default): each node's own note (headings + beacon "
+                "comments), unchanged. 'metadata': per symbol exactly the "
+                "snippet size header -- one line in the same format "
+                "beacon.snippet prints, so an agent can measure before "
+                "reading. 'context': the beacon comment + def line + the "
+                "first context_lines body lines (default 5), then ONE "
+                "trailer row naming the rest ('... N more lines; "
+                "start_line=..., end_line=...'); tail_lines (default 0) "
+                "appends that many final lines before the trailer. Costs one "
+                "disk read per rendered symbol; a failed read keeps the "
+                "original note and is listed in a WARNING section."
+            ),
+        },
+        "context_lines": {
+            "type": "integer",
+            "description": (
+                "tier 'context' only: body lines shown after the def line "
+                "(default 5; 0 = the def line only)."
+            ),
+        },
+        "tail_lines": {
+            "type": "integer",
+            "description": (
+                "tier 'context' only: final span lines appended after the "
+                "trailer (default 0 = no tail)."
+            ),
+        },
         **common_view,
     }
     registry.register(
@@ -37704,7 +37979,7 @@ def build_lightning_rod_registry() -> OperationRegistry:
                 "additionalProperties": False,
             },
             returns={
-                "description": render_returns["description"] + " Items accept strings or exactly one of {uuid, symbol} plus optional boolean expand; AP-IDs are accepted in this ephemeral read mode. Unresolved/ambiguous/out-of-scope items remain non-fatal and are reported in-band and structurally; the in-band report prints candidate handles SHORT (paste-backable, lengthened just enough to be unique) while the structured resolution_report keeps full UUIDs. Suppression is absolute: candidates under a #wfy-suppress'd ancestor are dropped before bucketing (all_suppressed), the same rule every beacon symbol resolution (beacon.snippet, beacon.resolve, beacon.tags.ensure/remove) follows; the list is read from the connected Workflowy tab. Markdown-only remains implementation-enforced when as_markdown=false is supplied. `render_nodes`: the same capability, named for nodes."
+                "description": render_returns["description"] + " Items accept strings or exactly one of {uuid, symbol} plus optional boolean expand; AP-IDs are accepted in this ephemeral read mode. Unresolved/ambiguous/out-of-scope items remain non-fatal and are reported in-band and structurally; the in-band report prints candidate handles SHORT (paste-backable, lengthened just enough to be unique) while the structured resolution_report keeps full UUIDs. Suppression is absolute: candidates under a #wfy-suppress'd ancestor are dropped before bucketing (all_suppressed), the same rule every beacon symbol resolution (beacon.snippet, beacon.resolve, beacon.tags.ensure/remove) follows; the list is read from the connected Workflowy tab. Markdown-only remains implementation-enforced when as_markdown=false is supplied. `render_nodes`: the same capability, named for nodes. tier/context_lines/tail_lines select the body disclosure per the shared symbols_properties vocabulary: 'slice' (default) shows each node's own note; 'metadata' exactly the snippet size header line; 'context' the beacon comment + def line + first context_lines lines and a trailer row pointing at the rest -- MCP-return only (refused with push_to_modal, output_file, or headings_only)."
             },
             examples=(
                 {"call": {"verb": "render_symbols", "params": {"root_handles": "UUID", "symbols": ["handler", {"uuid": "[ap:K7M2QF]", "expand": True}]}}},
@@ -37742,7 +38017,7 @@ def build_lightning_rod_registry() -> OperationRegistry:
                 "additionalProperties": False,
             },
             returns={
-                "description": render_returns["description"] + " `render_nodes`: the same capability as render_symbols, named for nodes. Without root_handles every item must resolve as a NODE (UUID, its unique prefixes, bracketed hex, or [ap:CORE]) -- a mapped code symbol then needs explicit root_handles, or beacon.resolve first; one node renders alone with its note, several nodes share their LCA spine, and disjoint trees are a loud error."
+                "description": render_returns["description"] + " `render_nodes`: the same capability as render_symbols, named for nodes. Without root_handles every item must resolve as a NODE (UUID, its unique prefixes, bracketed hex, or [ap:CORE]) -- a mapped code symbol then needs explicit root_handles, or beacon.resolve first; one node renders alone with its note, several nodes share their LCA spine, and disjoint trees are a loud error. tier/context_lines/tail_lines ride the same shared symbols_properties vocabulary (render_nodes delegates to the ONE render_symbols path)."
             },
             examples=(
                 {"call": {"verb": "render_nodes", "params": {"symbols": ["[ap:K7M2QF]"]}}, "note": "Render one Anchor Point alone: the node itself is the default scope."},

@@ -174,6 +174,10 @@ def test_lightning_four_verbs_translate_to_one_legacy_authority(monkeypatch):
         "symbols": symbols["symbols"],
         "root_uuids": "ROOT",
         "favor": "symbol",
+        # 54e8356f(ii): the tier rides the impl kwargs (defaults = today).
+        "tier": "slice",
+        "context_lines": 5,
+        "tail_lines": 0,
         "as_markdown": True,
         "headings_only": False,
         "full_uuids": False,
