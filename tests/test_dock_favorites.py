@@ -1346,3 +1346,41 @@ def test_registry_describe_discloses_the_favorite_surface():
     spec = registry.resolve("dock.update")
     for example in registry.describe_full("dock.update")["examples"]:
         validate_params(spec, example["call"].get("params") or {})
+
+
+# ---------------------------------------------------------------------------
+# [ap:YLHDIN] part 2 -- tree nodes carry the description; compact rows show
+# its first line
+# ---------------------------------------------------------------------------
+
+
+def test_tree_nodes_carry_description_and_compact_rows_show_first_line():
+    # Give two Docks notes (the fixture helper returns fresh dicts).
+    nodes = make_nodes()
+    for n in nodes:
+        if n["id"] == "ARCH":
+            n["note"] = "How the daemon is wired.\nSecond line: implementation details."
+        if n["id"] == "MGR":
+            n["note"] = "Connective hub; its own first line."
+
+    result = list_sessions(nodes)
+    rows = {nid: node for nid, _depth, node in tree_rows(result["anchor_tree"])}
+    # The SAME metadata-stripped text the structured rows carry.
+    assert (
+        rows["ARCH"]["description"]
+        == "How the daemon is wired.\nSecond line: implementation details."
+    )
+    assert rows["MGR"]["description"] == "Connective hub; its own first line."
+
+    out = _render_anchor_tree_raw_text(
+        result["anchor_tree"],
+        global_count=len(result["sessions"]),
+        local_count=0,
+        show_local=False,
+        compact=True,
+    )
+    arch_line = next(
+        line for line in out.splitlines() if "Architecture Hub" in line
+    )
+    assert " — How the daemon is wired." in arch_line
+    assert "Second line" not in out
