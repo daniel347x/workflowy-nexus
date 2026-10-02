@@ -1082,11 +1082,11 @@ def validate_q3_lease(value: Mapping[str, Any]) -> dict[str, Any]:
 #   id=carto-governance@durable-writer,
 #   slice_labels=ra-carto-jobs,nexus-core-v1,carto-governance,mci-epoch-paths,
 #   kind=ast,
-#   comment=THE one durable JSON writer: same-dir temp + flush + fsync + atomic replace with bounded Windows PermissionError retry, own-temp cleanup, never in-place. W2-extended in place with injectable DurableFileOps seams (the coherence fault harness's named fault points) and an opt-in best-effort parent-directory durability sync; all defaults preserve the historical two-argument contract byte-for-byte.,
+#   comment=THE one durable write loop (temp + flush + fsync + atomic replace with bounded Windows PermissionError retry, own-temp cleanup, never in-place) now lives in atomic_write_text; atomic_write_json is its JSON front (compact separators, byte-identical historical contract). W2-extended in place with injectable DurableFileOps seams (the coherence fault harness's named fault points) and an opt-in best-effort parent-directory durability sync; all defaults preserve the historical two-argument contract byte-for-byte.,
 # ]
 @dataclass(frozen=True)
 class DurableFileOps:
-    """Injectable filesystem operations for :func:`atomic_write_json` (W2).
+    """Injectable filesystem operations for the durable write loop in :func:`atomic_write_text` (W2).
 
     Every operation defaults to the real OS primitive.  Fault tests wrap or
     replace individual operations to inject failures at named boundaries.
@@ -1169,30 +1169,37 @@ def _resolve_durable_ops(fs_ops: DurableFileOps | None) -> dict[str, Any]:
     }
 
 
-def atomic_write_json(
+def atomic_write_text(
     path: str | os.PathLike[str],
-    payload: Mapping[str, Any],
+    text: str,
     *,
     fs_ops: DurableFileOps | None = None,
     sync_parent_dir: bool = False,
 ) -> Path:
-    """Atomically replace one JSON artifact for lock-free readers.
+    """Atomically replace one text artifact for lock-free readers.
 
-    W2 extension (in place, never a rewrite): optional injectable seams
-    (``fs_ops``) for fault-injection tests and an opt-in best-effort
-    parent-directory durability sync (``sync_parent_dir``; POSIX fsync-dir,
-    documented no-op on Windows).  With both defaulted, the historical
-    two-argument behavior is byte-identical: same-directory unique temp
-    naming, flush+fsync, bounded Windows sharing retry, own-temp cleanup,
-    never an in-place fallback.
+    THE one durable temp-write-fsync-replace loop: same-directory unique
+    temp naming, flush+fsync, bounded Windows sharing retry, own-temp
+    cleanup, never an in-place fallback.  W2 extension (in place, never a
+    rewrite): optional injectable seams (``fs_ops``) for fault-injection
+    tests and an opt-in best-effort parent-directory durability sync
+    (``sync_parent_dir``; POSIX fsync-dir, documented no-op on Windows).
+
+    ``text`` must be a ``str`` (a non-str raises TypeError before the
+    directory is created).  :func:`atomic_write_json` is this loop's JSON
+    front; callers with a different serialization hand the finished text
+    here directly.
     """
 
+    if not isinstance(text, str):
+        raise TypeError(
+            f"atomic_write_text text must be str, got {type(text).__name__}"
+        )
     target = Path(path)
     ops = _resolve_durable_ops(fs_ops)
     ops["mkdir"](target.parent)
     tmp = ops["tmp_name"](target)
     try:
-        text = json.dumps(dict(payload), ensure_ascii=False, separators=(",", ":"))
         ops["write_fsync"](tmp, text)
         replace_deadline = ops["monotonic"]() + 2.0
         while True:
@@ -1204,7 +1211,7 @@ def atomic_write_json(
                 # so a lock-free scanner can briefly deny replacement while it
                 # has the old complete file open.  Retry the atomic replace only;
                 # never fall back to an in-place write (which would expose torn
-                # JSON). POSIX does not normally enter this branch.
+                # text). POSIX does not normally enter this branch.
                 if ops["monotonic"]() >= replace_deadline:
                     raise
                 ops["sleep"](0.005)
@@ -1216,6 +1223,29 @@ def atomic_write_json(
             ops["unlink"](tmp)
         except Exception:
             pass
+
+
+def atomic_write_json(
+    path: str | os.PathLike[str],
+    payload: Mapping[str, Any],
+    *,
+    fs_ops: DurableFileOps | None = None,
+    sync_parent_dir: bool = False,
+) -> Path:
+    """Atomically replace one JSON artifact for lock-free readers.
+
+    The durable loop lives in :func:`atomic_write_text`; this function is
+    its JSON front: same-directory unique temp naming, flush+fsync,
+    bounded Windows sharing retry, own-temp cleanup, never an in-place
+    fallback, with compact separators and no trailing newline -- the
+    historical bytes, unchanged.  ``fs_ops`` and ``sync_parent_dir`` pass
+    through unchanged.
+    """
+
+    text = json.dumps(dict(payload), ensure_ascii=False, separators=(",", ":"))
+    return atomic_write_text(
+        path, text, fs_ops=fs_ops, sync_parent_dir=sync_parent_dir
+    )
 
 
 def _read_json(path: Path) -> dict[str, Any]:

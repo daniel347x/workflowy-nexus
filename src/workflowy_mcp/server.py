@@ -70,6 +70,7 @@ from .client.api_client_nexus import (
 from .carto_job_governance import (  # noqa: E402
     GovernanceCleanupError,
     AdmissionRefusal,
+    atomic_write_text,
     cancel_carto_job,
     carto_cancel_requested,
     cleanup_carto_auxiliary_artifacts_locked,
@@ -109,6 +110,7 @@ from .config import (
     setup_logging,
 )
 from .models import (
+    NetworkError,
     NodeCreateRequest,
     NodeListRequest,
     NodeUpdateRequest,
@@ -291,6 +293,16 @@ from .tool_path_resolution import (
     read_tool_text_file,
     resolve_tool_path,
     write_tool_text_file,
+)
+from .node_archive import (
+    ARCHIVE_FORMAT,
+    ARCHIVE_FORMAT_VERSION,
+    ArchiveError,
+    ArchiveFormatError,
+    ArchiveVerificationError,
+    build_archive_document,
+    parse_archive,
+    serialize_archive,
 )
 
 # §5: the ONE canonical definition site of the host-rule description fragment
@@ -15173,34 +15185,109 @@ async def _node_move_impl(
 )
 # @beacon[
 #   id=server@export_node,
-#   role=⚡ export_node(node_id),
+#   role=⚡ export_node(node_id, output_file, archive_name, archive_description),
 #   slice_labels=nexus-core-v1,node-ops,
 #   kind=ast,
 # ]
 async def _node_export_impl(
     node_id: str | None = None,
+    *,
+    output_file: str | None = None,
+    archive_name: str | None = None,
+    archive_description: str | None = None,
 ) -> dict:
     """Export all nodes or filter to specific node's subtree.
 
     Args:
         node_id: ID of the node to export (omit to export all nodes).
                  If provided, exports only that node and all its descendants.
+        output_file: Optional non-blank path. When supplied, the export is
+                 written as ONE verified workflowy-nexus-archive file (the
+                 nodes-export records plus an ``archive`` metadata block)
+                 and the call answers a small acknowledgement carrying
+                 ``verified: true`` -- never the nodes. The archive reads
+                 the local cache only: run system.cache.refresh first to
+                 include recent GUI edits.
+        archive_name: archive.name in the file (default: the root record's
+                 name, or "Workflowy vault" for the whole vault).
+        archive_description: archive.description in the file.
 
     Returns:
-        Dictionary containing 'nodes' list with exported node data.
-        Rate limit: 1 request per minute for full export.
+        Without output_file: dictionary containing 'nodes' list with
+        exported node data (unchanged). With output_file: the archive
+        acknowledgement. Rate limit: 1 request per minute for full export.
     """
+    # S1: type checks, before any path, cache or client call.
+    if output_file is not None and (
+        not isinstance(output_file, str) or not output_file.strip()
+    ):
+        raise OperationValidationError(
+            "invalid_parameter_type",
+            "output_file must be a non-blank path string",
+        )
+    if archive_name is not None and not isinstance(archive_name, str):
+        raise OperationValidationError(
+            "invalid_parameter_type", "archive_name must be a string or null"
+        )
+    if archive_description is not None and not isinstance(archive_description, str):
+        raise OperationValidationError(
+            "invalid_parameter_type",
+            "archive_description must be a string or null",
+        )
+    if output_file is not None and isinstance(node_id, str) and not node_id.strip():
+        raise OperationValidationError(
+            "invalid_parameter_type",
+            "node_handle must be a non-blank string when output_file is "
+            "supplied; omit it (or pass null) to export the whole vault",
+        )
+
+    # S2: combination check.
+    if output_file is None and (
+        archive_name is not None or archive_description is not None
+    ):
+        raise OperationValidationError(
+            "invalid_parameter_combination",
+            "archive_name and archive_description require output_file",
+        )
+
+    # S4: host-aware resolution BEFORE any cache or client call -- a refused
+    # path fails with zero reads and zero bytes written anywhere.
+    path_resolution = None
+    if output_file is not None:
+        path_resolution = resolve_tool_path(
+            output_file,
+            param="output_file",
+            context="node.export",
+            direction="write",
+        )
+        # S5: destination checks -- the only filesystem reads before the cache
+        # is read. The durable writer would create missing parent directories;
+        # this tool refuses them instead (matching node.read).
+        if os.path.isdir(path_resolution.resolved):
+            raise ToolPathError(
+                f"node.export output_file: {output_file} names a directory; "
+                "nothing was written"
+            )
+        parent_dir = os.path.dirname(path_resolution.resolved)
+        if not os.path.isdir(parent_dir):
+            raise ToolPathError(
+                f"node.export output_file: parent directory {parent_dir} does "
+                "not exist; create it first; nothing was written"
+            )
+
     client = get_client()
 
-    # Resolve the handle at the boundary (UUID / unique prefix / [ap:CORE]
+    # S6: resolve the handle at the boundary (UUID / unique prefix / [ap:CORE]
     # AP-ID; NO symbol) BEFORE the raw export. node_id is OPTIONAL here: None /
     # '' means "export ALL nodes", so only resolve when a handle was actually
     # supplied -- a bare export-all must pass straight through untouched.
+    # (With output_file a blank string was already refused at S1.)
     if node_id is not None and str(node_id).strip():
         node_id = await _resolve_generic_node_handle(
             node_id, label="workflowy_export_node"
         )
 
+    # S7: the one selection call, shared by the in-band and archive paths.
     if _rate_limiter:
         await _rate_limiter.acquire()
 
@@ -15208,11 +15295,162 @@ async def _node_export_impl(
         data = await client.export_nodes(node_id)
         if _rate_limiter:
             _rate_limiter.on_success()
-        return data
     except Exception as e:
         if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
             _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
         raise
+
+    # S3: without output_file, today's in-band result, byte for byte.
+    if output_file is None:
+        return data
+
+    return _write_node_export_archive(
+        client,
+        data,
+        node_id=node_id,
+        requested_output_file=output_file,
+        path_resolution=path_resolution,
+        archive_name=archive_name,
+        archive_description=archive_description,
+    )
+
+
+# @beacon[
+#   id=server@write_node_export_archive,
+#   slice_labels=node-ops,
+#   kind=ast,
+#   comment=The output_file half of node.export: one pure cache read that builds the workflowy-nexus-archive document through the format authority, verifies it BEFORE the write (parse-back plus value-for-value comparison with the pinned view), writes it atomically through the ONE durable text writer, then reads the file back and demands byte identity. verified:true is Dan's signal that deleting the source is safe -- every refusal keeps the destination untouched, and a read-back mismatch reports the file UNVERIFIED (left in place, never trusted). No refresh, no Workflowy write, no cache/journal/epoch publication.,
+# ]
+def _write_node_export_archive(
+    client,
+    data: dict,
+    *,
+    node_id: str | None,
+    requested_output_file: str,
+    path_resolution,
+    archive_name: str | None,
+    archive_description: str | None,
+) -> dict:
+    """Build, verify, write and re-verify one workflowy-nexus-archive file.
+
+    Pure cache read: no refresh, no Workflowy write, no cache, journal or
+    epoch publication, no mutation of anything the pinned view owns.  A
+    failure before the write leaves the destination untouched; a post-write
+    read-back mismatch reports the file UNVERIFIED (it stays in place and
+    is never grounds for deleting the source).
+    """
+    from datetime import timezone
+
+    from .coherence.operation_cache import current_operation_cache
+
+    unverified_prefix = (
+        f"node.export: the archive for {requested_output_file} is UNVERIFIED; "
+        "do not delete the source. "
+    )
+
+    # S8: provenance -- the pinned snapshot the selection was served from
+    # (S7 succeeded without the internal refresh guard, so this snapshot
+    # exists and its view IS the generation the records came from).
+    snapshot = current_operation_cache(required=True)
+    view = snapshot.view
+    source_cache = {
+        "epoch_number": view.epoch_number,
+        "epoch_id": view.epoch_id,
+        "adopted_sequence": view.adopted_sequence,
+    }
+
+    # S9: membership check -- a handle absent from the pinned view is a loud
+    # error, never an empty archive.
+    records = data["nodes"]
+    if node_id is not None:
+        present_ids = {record.get("id") for record in records}
+        if node_id not in present_ids:
+            raise NetworkError(
+                f"nodes-export cache does not include requested node {node_id}; "
+                "run system.cache.refresh "
+                "(workflowy_refresh_nodes_export_cache) and retry. "
+                "Nothing was written."
+            )
+
+    # S10-S11: the ordered document, built by the one format authority.
+    exported_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    document = build_archive_document(
+        records,
+        nest=client._build_hierarchy,
+        node_id=node_id,
+        name=archive_name,
+        description=archive_description,
+        exported_at=exported_at,
+        source_cache=source_cache,
+    )
+
+    # S12: serialize once; the same bytes are verified, written and read back.
+    text = serialize_archive(document)
+    try:
+        payload = text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ArchiveError(
+            f"archive text is not encodable as strict UTF-8: {exc}; "
+            "nothing was written"
+        ) from exc
+
+    # S13: pre-write verification -- the serialized text is parsed back by
+    # the format authority's reader and every parsed record is compared with
+    # the pinned view's record, value for value.  Any failure is loud and
+    # nothing has been written.
+    try:
+        parsed = parse_archive(payload, nest=client._build_hierarchy)
+    except ArchiveFormatError as exc:
+        raise ArchiveVerificationError(
+            unverified_prefix + f"pre-write parse failed: {exc}"
+        ) from exc
+    if parsed != document:
+        raise ArchiveVerificationError(
+            unverified_prefix
+            + "the parsed document differs from the built document"
+        )
+    parsed_by_id = {record["id"]: record for record in parsed["nodes"]}
+    source_by_id = {record["id"]: record for record in records}
+    if len(parsed["nodes"]) != len(records) or parsed_by_id != source_by_id:
+        raise ArchiveVerificationError(
+            unverified_prefix
+            + "the parsed records differ from the pinned view's records"
+        )
+    if node_id is not None and parsed["archive"]["root_ids"] != [node_id]:
+        raise ArchiveVerificationError(
+            unverified_prefix
+            + f"root_ids {parsed['archive']['root_ids']!r} != [{node_id!r}]"
+        )
+
+    # S14: the one durable write -- atomic replace, never a partial file.
+    atomic_write_text(path_resolution.resolved, text, sync_parent_dir=True)
+
+    # S15: post-write verification -- the file on disk must be byte-identical
+    # to the verified bytes.  On a mismatch the file stays in place, reported
+    # as untrustworthy.
+    written = Path(path_resolution.resolved).read_bytes()
+    if written != payload:
+        raise ArchiveVerificationError(
+            unverified_prefix
+            + "the file on disk differs from the verified bytes; it must not "
+            "be trusted or used as grounds to delete the source; the file "
+            "was left in place"
+        )
+
+    # S16: the acknowledgement -- small, and never the nodes.
+    return {
+        "success": True,
+        "output_file": requested_output_file,
+        "path_record": path_resolution.as_dict(),
+        "node_id": node_id,
+        "root_ids": document["archive"]["root_ids"],
+        "node_count": document["archive"]["node_count"],
+        "bytes_written": len(payload),
+        "nodes_sha256": document["archive"]["nodes_sha256"],
+        "format": ARCHIVE_FORMAT,
+        "format_version": ARCHIVE_FORMAT_VERSION,
+        "verified": True,
+    }
 
 
 # @beacon[
@@ -29049,7 +29287,12 @@ def build_node_registry() -> OperationRegistry:
         )
 
     async def _export(params: dict[str, Any]) -> dict:
-        return await _node_export_impl(params.get("node_handle"))
+        return await _node_export_impl(
+            params.get("node_handle"),
+            output_file=params.get("output_file"),
+            archive_name=params.get("archive_name"),
+            archive_description=params.get("archive_description"),
+        )
 
     async def _scry(params: dict[str, Any]) -> dict:
         try:
@@ -29771,17 +30014,67 @@ def build_node_registry() -> OperationRegistry:
             family="node",
             verb="export",
             cache_backed=True,
-            summary="Export one node and descendants, or the full vault when omitted.",
-            side_effects=("pure_read",),
+            summary=(
+                "Export one node and descendants, or the full vault when omitted. "
+                "With output_file, writes ONE verified archive file (the nodes-export "
+                "records plus an archive metadata block) atomically and returns a "
+                "small acknowledgement carrying verified: true, never the nodes; the "
+                "export reads the local cache only, so run system.cache.refresh first "
+                "to include recent GUI edits."
+            ),
+            side_effects=("pure_read", "artifact_write"),
             async_mode="never",
             params_schema={
                 "type": "object",
-                "properties": {"node_handle": string_or_null},
+                "properties": {
+                    "node_handle": string_or_null,
+                    "output_file": {
+                        "type": ["string", "null"],
+                        "description": (
+                            "Write a workflowy-nexus-archive of the subtree (or the "
+                            "whole vault) to this absolute path; a missing parent "
+                            "directory is refused, nothing is auto-created. "
+                            + _TOOL_PATH_HOST_RULE
+                        ),
+                    },
+                    "archive_name": {
+                        "type": ["string", "null"],
+                        "description": (
+                            "archive.name in the file; default: the root record's "
+                            "name, or 'Workflowy vault' for the whole vault."
+                        ),
+                    },
+                    "archive_description": {
+                        "type": ["string", "null"],
+                        "description": "archive.description in the file.",
+                    },
+                },
                 "additionalProperties": False,
             },
-            returns={"type": "object", "description": "Legacy export payload."},
-            examples=({"call": {"verb": "export", "params": {"node_handle": "UUID"}}},),
-            related=("node.scry",),
+            returns={
+                "type": "object",
+                "description": (
+                    "Without output_file: the legacy export payload ({nodes, ...}). "
+                    "With output_file: the archive acknowledgement {success, "
+                    "output_file, path_record, node_id, root_ids, node_count, "
+                    "bytes_written, nodes_sha256, format, format_version, "
+                    "verified} -- never the nodes."
+                ),
+            },
+            examples=(
+                {"call": {"verb": "export", "params": {"node_handle": "UUID"}}},
+                {
+                    "call": {
+                        "verb": "export",
+                        "params": {
+                            "node_handle": "UUID",
+                            "output_file": "/abs/archives/session.json",
+                            "archive_name": "Manager-Session-048",
+                        },
+                    }
+                },
+            ),
+            related=("node.scry", "system.cache.refresh"),
             handler=_export,
             param_aliases={"node_id": "node_handle"},
         )

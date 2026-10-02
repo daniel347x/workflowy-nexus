@@ -1,9 +1,10 @@
 """Coherence durable-publication facade (S01 §9.1, W2 end-state).
 
 There is exactly ONE temp+fsync+atomic-replace retry loop in the
-repository: the audited ``carto_job_governance.atomic_write_json``,
-extended in place (W2) with injectable seams and opt-in parent-directory
-durability sync.  This module is a THIN FACADE over it:
+repository: ``carto_job_governance.atomic_write_text``, extended in place
+(W2) with injectable seams and opt-in parent-directory durability sync;
+``carto_job_governance.atomic_write_json`` is that loop's JSON front.
+This module is a THIN FACADE over the JSON front:
 
 - re-exports :class:`DurableFileOps` (the injection adapter surface the
   coherence fault harness builds on — public shape preserved);
@@ -29,7 +30,7 @@ __all__ = ["DurableFileOps", "atomic_write_json_durable", "read_json_artifact"]
 #   id=coherence@durable-io,
 #   slice_labels=carto-governance,mci-epoch-paths,
 #   kind=ast,
-#   comment=S01 coherence durable-publication facade: thin JournalPublicationError-typed wrapper over the ONE audited durable writer (carto_job_governance.atomic_write_json, W2-extended), parent-dir sync enabled; DurableFileOps re-exported as the fault-harness injection surface.,
+#   comment=S01 coherence durable-publication facade: thin JournalPublicationError-typed wrapper over the ONE audited durable writer (the loop lives in carto_job_governance.atomic_write_text; atomic_write_json is its JSON front, W2-extended), parent-dir sync enabled; DurableFileOps re-exported as the fault-harness injection surface.,
 # ]
 def atomic_write_json_durable(
     path: str | Path,
