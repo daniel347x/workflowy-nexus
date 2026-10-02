@@ -12789,7 +12789,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 node_id = _resolved
                 node = nodes_by_id.get(node_id)
             else:
-                # Archive Reads U2 (§4.7.2): an ARCHIVED node refuses with
+                # Archive Reads U2 (§4.7.2): an archived node refuses with
                 # the §5.2.1 story; otherwise today's miss text gains the
                 # §5.4 hint when the handle is AP-shaped.
                 from ..archive_context import (
