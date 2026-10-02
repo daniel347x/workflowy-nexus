@@ -4490,6 +4490,13 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
     sort_direction = str(data.get("sort_direction") or "asc").strip().lower()
     if sort_direction not in ("asc", "desc"):
         sort_direction = "asc"
+    # [ap:TVIIBN] 4d(a): the recency basis of a 'newest' item_count selection
+    # rides the DOM-source frame as a flat optional key ('created'|'modified';
+    # anything else = None = resolve at apply).
+    _raw_recent_by = data.get("recent_by")
+    recent_by = str(_raw_recent_by).strip().lower() if _raw_recent_by else None
+    if recent_by not in ("created", "modified"):
+        recent_by = None
 
     # HEADINGS-ONLY (optional, forwarded from the dock's ribbon toggle AND the
     # GLIMPSE headings_only path through the same composer). Drops every note
@@ -4664,6 +4671,7 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
                 sort_by=sort_by,
                 sort_direction=sort_direction,
                 since=since,
+                recent_by=recent_by,
                 output_file=None,
                 # S04 Remediation Chain 4 (item 1): the modal's visible DOM
                 # tree is browser-captured content, not /nodes-export-derived
@@ -4775,6 +4783,8 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
                 focus_occurrence=focus_occurrence,
                 headings_only=headings_only,
                 since=since,
+                # [ap:TVIIBN] 4d(a): the 'newest' item_count selection's basis.
+                recent_by=recent_by,
             )
             await _reply({
                 "success": bool(result.get("success", False)),
@@ -5401,6 +5411,7 @@ def _compose_render_scope(
     sort_by: str | None,
     sort_direction: str,
     since: _SinceSpec | None,
+    recent_by: str | None = None,
     headings_only: bool,
     lightning: dict[str, Any] | None = None,
     match_scope: str = "name_and_note",
@@ -5488,6 +5499,12 @@ def _compose_render_scope(
         "sort_by": sort_by if sort_by in ("created", "modified") else "none",
         "sort_direction": sort_direction if sort_direction in ("asc", "desc") else "asc",
         "since": _since_to_wire(since),
+        # [ap:TVIIBN] 4d(a): the recency basis of a 'newest' item_count
+        # selection, echoed beside `since` (it co-decides WHAT was selected).
+        # None = the resolve-at-apply rule (sort axis when a timestamp, else
+        # modified). The client normalizeRenderScopeToSpec carries it so a
+        # Refresh / per-row re-projection reuses the SAME basis.
+        "recent_by": recent_by if recent_by in ("created", "modified") else None,
         "headings_only": bool(headings_only),
         # CONTENT/TREE CONTRACT (explicit for EVERY kind; the client never
         # guesses): content_format governs how the ONE rendered string is
@@ -5712,6 +5729,9 @@ def _compose_render_scope_from_spec(
         sort_by=spec.sort_by_internal(),
         sort_direction=spec.sort_direction,
         since=spec.since,
+        # [ap:TVIIBN] 4d(a): the recency basis echoes beside `since` (it
+        # co-decides WHAT was selected); None = the resolve-at-apply rule.
+        recent_by=getattr(spec, "recent_by", None),
         headings_only=spec.headings_only,
         lightning=spec.lightning,
         match_scope=spec.match_scope,
@@ -7011,6 +7031,8 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             sort_direction=sort_direction,
             since_spec=since,
             curated_pivot_ts=_curated_pivot_ts,
+            # [ap:TVIIBN] 4d(a): the recency basis rides the blob-decoded spec.
+            recent_by=getattr(incoming_spec, "recent_by", None),
         )
         if _since_err:
             await _reply({"success": False, "error": _since_err})
@@ -15561,10 +15583,10 @@ def _forest_depth(node: dict[str, Any], d: int = 1) -> int:
 
 # @beacon[
 #   id=slice-groups@prepare_stage2_render_forest,
-#   role=prepare_stage2_render_forest(final_subtree, cache_by_id, sort_by, sort_direction, since_spec, curated_pivot_ts),
+#   role=prepare_stage2_render_forest(final_subtree, cache_by_id, sort_by, sort_direction, since_spec, curated_pivot_ts, recent_by),
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=The shared STAGE-2 final-forest preparation: timestamp sort -> since prune -> empty-window detection -> node_count/depth, over a STAGE-1 base tree. Three render sites call it -- render_stage2_filter_sort (the GLIMPSE tail), _handle_render_slice_modal (the Apply-slice modal), and _glimpse_dispatch_dom_capture (the frozen-DOM render_spec=modal sibling) -- so all three produce an identical final forest. Returns the final forest as a tree OBJECT (not just a rendered string) because the modal walks it to build its rows / per-row views / last-N label. PURE: no WebSocket, no config read. It does NOT compute the curated pivot -- the caller passes curated_pivot_ts in, because that pivot needs the slice's active_prefixes. Returns (forest, since_applied, empty_window, node_count, depth, since_err); since_err is surfaced (never swallowed) so each caller shapes its own error reply.,
+#   comment=The shared STAGE-2 final-forest preparation: timestamp sort -> since prune -> empty-window detection -> node_count/depth, over a STAGE-1 base tree. Three render sites call it -- render_stage2_filter_sort (the GLIMPSE tail), _handle_render_slice_modal (the Apply-slice modal), and _glimpse_dispatch_dom_capture (the frozen-DOM render_spec=modal sibling) -- so all three produce an identical final forest. Returns the final forest as a tree OBJECT (not just a rendered string) because the modal walks it to build its rows / per-row views / last-N label. PURE: no WebSocket, no config read. It does NOT compute the curated pivot -- the caller passes curated_pivot_ts in, because that pivot needs the slice's active_prefixes. recent_by ([ap:TVIIBN] 4d(a)) is the recency basis of a 'newest' item_count selection, threaded verbatim into apply_since_to_forest (None = resolve at apply: the sort axis when it is a timestamp, else modified -- the ONE resolve_item_count_basis rule). Returns (forest, since_applied, empty_window, node_count, depth, since_err); since_err is surfaced (never swallowed) so each caller shapes its own error reply.,
 # ]
 def prepare_stage2_render_forest(
     *,
@@ -15574,6 +15596,7 @@ def prepare_stage2_render_forest(
     sort_direction: str,
     since_spec: Any,
     curated_pivot_ts: int | None = None,
+    recent_by: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None, bool, int, int, str | None]:
     """Prepare the shared STAGE-2 final render forest.
 
@@ -15629,6 +15652,10 @@ def prepare_stage2_render_forest(
             direction=_sort_dir,
             cache_by_id=cache_by_id,
             curated_pivot_ts=curated_pivot_ts,
+            # [ap:TVIIBN] 4d(a): the 'newest' item_count selection's recency
+            # basis (recent_by, else the sort axis, else modified -- resolved
+            # inside the ONE policy module).
+            recent_by=recent_by,
         )
         if since_err:
             # Surfaced, never swallowed -- the caller shapes its own error.
@@ -15766,6 +15793,8 @@ def render_stage2_filter_sort(
         sort_direction=_sort_dir,
         since_spec=since,
         curated_pivot_ts=since_pivot_ts,
+        # [ap:TVIIBN] 4d(a): the recency basis rides the ONE spec.
+        recent_by=getattr(spec, "recent_by", None),
     )
     if _since_err:
         # Invalid `since` combination. Callers guard the common cases
@@ -16145,6 +16174,9 @@ async def _glimpse_root_uuid_from_cache(
     sort_direction: str,
     headings_only: bool = False,
     since: _SinceSpec | None = None,
+    # [ap:TVIIBN] 4d(a): recency basis of a 'newest' item_count selection
+    # (None = resolve at apply: the sort axis when a timestamp, else modified).
+    recent_by: str | None = None,
     boundary_predicate=None,
     focus: dict[str, Any] | None = None,
     # U6 (ap:E03BN3) teaching-flag threading: the surfaces that expose
@@ -16265,6 +16297,7 @@ async def _glimpse_root_uuid_from_cache(
         sort_by=sort_by,
         sort_direction=sort_direction,
         since=since,
+        recent_by=recent_by,
         headings_only=headings_only,
         ancestor_notes=ancestor_notes,
         # [ap:0M6VP8]: the heading-id form (short by default).
@@ -16848,6 +16881,8 @@ async def _lightning_rod_render_symbols(
     sort_direction: str = "asc",
     headings_only: bool = False,
     since: _SinceSpec | None = None,
+    # [ap:TVIIBN] 4d(a): recency basis of a 'newest' item_count selection.
+    recent_by: str | None = None,
     focus: dict[str, Any] | None = None,
     # [ap:0M6VP8] part a: the heading-id form (short handle by default).
     full_uuids: bool = False,
@@ -17025,6 +17060,7 @@ async def _lightning_rod_render_symbols(
         sort_by=sort_by,
         sort_direction=sort_direction,
         since=since,
+        recent_by=recent_by,
         headings_only=headings_only,
         # [ap:0M6VP8]: the heading-id form (short handle by default).
         full_uuids=full_uuids,
@@ -19085,6 +19121,8 @@ async def _lightning_rod_from_cache(
     sort_direction: str = "asc",
     headings_only: bool = False,
     since: _SinceSpec | None = None,
+    # [ap:TVIIBN] 4d(a): recency basis of a 'newest' item_count selection.
+    recent_by: str | None = None,
     match_scope: str = "name_and_note",
     descend_policy: str = "all",
     symbols: "list[str] | None" = None,
@@ -19213,6 +19251,7 @@ async def _lightning_rod_from_cache(
             sort_direction=sort_direction,
             headings_only=headings_only,
             since=since,
+            recent_by=recent_by,
             focus=focus,
         )
 
@@ -19552,6 +19591,7 @@ async def _lightning_rod_from_cache(
         sort_by=sort_by,
         sort_direction=sort_direction,
         since=since,
+        recent_by=recent_by,
         headings_only=headings_only,
         # [ap:0M6VP8]: the heading-id form (short handle by default).
         full_uuids=full_uuids,
@@ -19665,6 +19705,8 @@ async def _glimpse_slice_group_from_cache(
     target_tab: str | None,
     headings_only: bool = False,
     since: _SinceSpec | None = None,
+    # [ap:TVIIBN] 4d(a): recency basis of a 'newest' item_count selection.
+    recent_by: str | None = None,
     root_uuid_override: str | None = None,
     match_scope: str = "name_and_note",
     descend_policy: str = "all",
@@ -19898,6 +19940,7 @@ async def _glimpse_slice_group_from_cache(
         sort_by=_sort_by_wire,
         sort_direction=_sort_dir,
         since=since,
+        recent_by=recent_by,
         headings_only=headings_only,
         ancestor_notes=ancestor_notes,
         # [ap:0M6VP8]: the heading-id form (short handle by default).
@@ -20055,6 +20098,9 @@ async def _glimpse_push_slice_to_modal(
     sort_direction: str,
     target_tab: str | None,
     since: _SinceSpec | None = None,
+    # [ap:TVIIBN] 4d(a): recency basis of a 'newest' item_count selection;
+    # rides the pushed wire blob so the tab's Apply render re-projects from it.
+    recent_by: str | None = None,
     lightning: dict[str, Any] | None = None,
     match_scope: str = "name_and_note",
     headings_only: bool = False,
@@ -20421,6 +20467,7 @@ async def _glimpse_push_slice_to_modal(
             sort_by=_sort_by,
             sort_direction=_sort_dir,
             since=since,
+            recent_by=recent_by,
             headings_only=headings_only,
             ancestor_notes=ancestor_notes,
             # [ap:0M6VP8]: the pushed blob carries the heading-id form.
@@ -20631,6 +20678,7 @@ async def _glimpse_dispatch_spec(
             target_tab=target_tab,
             headings_only=spec.headings_only,
             since=_since,
+            recent_by=getattr(spec, "recent_by", None),
             root_uuid_override=_override,
             match_scope=spec.match_scope,
             descend_policy=spec.descend_policy,
@@ -20681,6 +20729,7 @@ async def _glimpse_dispatch_spec(
             sort_direction=spec.sort_direction,
             headings_only=spec.headings_only,
             since=_since,
+            recent_by=getattr(spec, "recent_by", None),
             boundary_predicate=_boundary_predicate,
             focus=spec.focus if isinstance(spec.focus, dict) else None,
             # U6: see the slice branch above -- the flag rides the spec blob.
@@ -20772,6 +20821,7 @@ async def _glimpse_dispatch_spec(
                 sort_direction=spec.sort_direction,
                 headings_only=spec.headings_only,
                 since=_since,
+                recent_by=getattr(spec, "recent_by", None),
                 match_scope=_lr_match_scope,
                 descend_policy=spec.descend_policy,
                 # FOCUS: render_tags/render_search get the option-Y view of the
@@ -20799,6 +20849,7 @@ async def _glimpse_dispatch_spec(
                 sort_direction=spec.sort_direction,
                 headings_only=spec.headings_only,
                 since=_since,
+                recent_by=getattr(spec, "recent_by", None),
                 # FOCUS: the option-Y view of the selected row over the
                 # resolved-symbol LCA subtree, via the same shared tail.
                 focus=_lr_focus,
@@ -20839,6 +20890,7 @@ def _apply_modal_view_overrides_and_guard(
     sort_by: str | None,
     sort_direction: str | None,
     since: Any = None,
+    recent_by: str | None = None,
 ) -> tuple[RenderProjectionSpec, dict | None]:
     """Merge agent view overrides onto a resolved render_spec, then guard.
 
@@ -20907,6 +20959,8 @@ def _apply_modal_view_overrides_and_guard(
         sort_by=sort_by,
         sort_direction=sort_direction,
         since=since,
+        # [ap:TVIIBN] 4d(a): the recency basis rides the same tri-state seam.
+        recent_by=recent_by,
     )
 
     # Standard `since` preconditions, enforced on the FINAL merged spec.
@@ -21362,6 +21416,12 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
         sort_direction = str(data.get("sort_direction") or "asc").strip().lower()
         if sort_direction not in ("asc", "desc"):
             sort_direction = "asc"
+        # [ap:TVIIBN] 4d(a): the recency basis of a 'newest' item_count
+        # selection rides the DOM-source frame as a flat optional key.
+        _raw_recent_by_dc = data.get("recent_by")
+        recent_by_dc = str(_raw_recent_by_dc).strip().lower() if _raw_recent_by_dc else None
+        if recent_by_dc not in ("created", "modified"):
+            recent_by_dc = None
         try:
             since = _since_from_wire(data.get("since"))
         except TypeError as e:
@@ -21799,6 +21859,7 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
             sort_by=sort_by,
             sort_direction=sort_direction,
             since=(since or None),
+            recent_by=recent_by_dc,
             output_file=None,
             lightning_selection_echo=selection_echo,
             # S04 Remediation Chain 4 (item 1): provenance follows the
@@ -21881,6 +21942,7 @@ async def _glimpse_dispatch_dom_capture(
     sort_by: str | None,
     sort_direction: str,
     since: _SinceSpec | None,
+    recent_by: str | None = None,
     output_file: str | None,
     lightning_selection_echo: dict | None = None,
     cache_sourced: bool = False,
@@ -21988,6 +22050,9 @@ async def _glimpse_dispatch_dom_capture(
             sort_direction=_sort_dir,
             since_spec=since,
             curated_pivot_ts=None,
+            # [ap:TVIIBN] 4d(a): the recency basis of a 'newest' selection on
+            # the frozen-DOM sibling (flat frame key, decoded by the caller).
+            recent_by=recent_by,
         )
     )
     if _since_err:
@@ -22294,6 +22359,7 @@ async def _glimpse_read_modal(
     ov_sort_by: str | None = None,
     ov_sort_direction: str | None = None,
     ov_since: _SinceSpec | None = None,
+    ov_recent_by: str | None = None,
 ) -> dict:
     """GLIMPSE exactly what the docked Markdown modal is currently showing.
 
@@ -22423,6 +22489,16 @@ async def _glimpse_read_modal(
                     "error": "The docked modal returned an invalid object-only since value; re-apply or refresh the dock and retry.",
                     "since_error": "since_wire_shape_invalid",
                 }
+        # [ap:TVIIBN] 4d(a): the recency basis of a 'newest' item_count
+        # selection -- the agent's override wins; otherwise the dock's own
+        # echoed basis (a DOM-capture echo carries it beside `since`).
+        _eff_recent_by = (
+            ov_recent_by
+            if ov_recent_by is not None
+            else (reply.get("recent_by") or None)
+        )
+        if _eff_recent_by not in ("created", "modified"):
+            _eff_recent_by = None
 
         # LOUD focus guards (mods #6-adjacent, mirroring the spec seam): a
         # FOCUSED row cannot take a sort or since OVERRIDE (only an inherited
@@ -22470,6 +22546,7 @@ async def _glimpse_read_modal(
             sort_by=_eff_sort_by,
             sort_direction=_eff_sort_dir,
             since=_eff_since,
+            recent_by=_eff_recent_by,
             output_file=output_file,
             # S04 Remediation Chain 4 (item 1): a dom_captured_tree read is
             # browser-captured content, not /nodes-export-derived — it is
@@ -22561,6 +22638,8 @@ async def _glimpse_read_modal(
         sort_by=ov_sort_by,
         sort_direction=ov_sort_direction,
         since=ov_since,
+        # [ap:TVIIBN] 4d(a): the recency basis rides the same tri-state seam.
+        recent_by=ov_recent_by,
     )
     if _ov_err is not None:
         return _ov_err
@@ -23050,6 +23129,7 @@ async def _glimpse_estate_render_entry(
     ov_sort_by: str | None,
     ov_sort_direction: str | None,
     ov_since: Any,
+    ov_recent_by: str | None = None,
     target_tab: str | None,
     cache_by_id: dict[str, dict[str, Any]],
     disk_only_markdown: bool,
@@ -23130,6 +23210,7 @@ async def _glimpse_estate_render_entry(
             sort_by=ov_sort_by,
             sort_direction=ov_sort_direction,
             since=ov_since,
+            recent_by=ov_recent_by,
         )
         if ov_err is not None:
             rec["error"] = _estate_error_message(ov_err)
@@ -23217,6 +23298,7 @@ async def _glimpse_estate_impl(
     sort_by: str | None = None,
     sort_direction: str | None = None,
     since: str | None = None,
+    recent_by: str | None = None,
     target_tab: str | None = None,
 ) -> Any:
     """Render an estate note, Dock handle, simple form or direct full JSON.
@@ -23262,6 +23344,9 @@ async def _glimpse_estate_impl(
     # sort_direction is an override ONLY alongside sort_by (the run-path
     # rule: a direction with no sort_by is meaningless/undecidable).
     _ov_sort_direction = sort_direction if sort_by is not None else None
+    # [ap:TVIIBN] 4d(a): the recency basis of a 'newest' item_count selection
+    # rides the same tri-state channel as since (normalized here once).
+    _ov_recent_by = recent_by if recent_by in ("created", "modified") else None
 
     # ── output_file resolution + classification + fail-fast pre-checks ───
     out_form: str | None = None
@@ -23392,6 +23477,7 @@ async def _glimpse_estate_impl(
             ov_sort_by=sort_by,
             ov_sort_direction=_ov_sort_direction,
             ov_since=_since_obj,
+            ov_recent_by=_ov_recent_by,
             target_tab=target_tab,
             cache_by_id=cache_by_id,
             disk_only_markdown=out_form is not None,
@@ -23578,6 +23664,7 @@ async def _glimpse_run_impl(
     root_uuid: str | None = None,
     headings_only: bool | None = None,
     since: str | None = None,
+    recent_by: str | None = None,
     push_to_modal: bool = False,
     match_scope: str = "name_and_note",
     descend_policy: str = "all",
@@ -24046,6 +24133,7 @@ async def _glimpse_run_impl(
                     sort_direction if _sort_direction_explicit else None
                 ),
                 ov_since=_since_obj_for_guard,
+                ov_recent_by=recent_by,
             )
             return _shape_glimpse_family_return(_mr, output_file=output_file, headings_only=headings_only)
         # New surface spellings are interpreted once, before the unchanged
@@ -24100,6 +24188,7 @@ async def _glimpse_run_impl(
             sort_by=sort_by,
             sort_direction=(sort_direction if _sort_direction_explicit else None),
             since=_since_obj_for_guard,
+            recent_by=recent_by,
         )
         if _paste_ov_err is not None:
             return _paste_ov_err
@@ -24187,6 +24276,7 @@ async def _glimpse_run_impl(
                 sort_direction=_spec.sort_direction,
                 target_tab=target_tab,
                 since=_spec.since,
+                recent_by=getattr(_spec, "recent_by", None),
                 match_scope=_spec.match_scope,
                 headings_only=bool(_spec.headings_only),
                 descend_policy=_spec.descend_policy,
@@ -24330,6 +24420,7 @@ async def _glimpse_run_impl(
             sort_direction=sort_direction,
             target_tab=target_tab,
             since=_since_obj_for_guard,
+            recent_by=recent_by,
             match_scope=_match_scope,
             # HEADINGS-ONLY forwarded EXPLICITLY from the GLIMPSE tool arg:
             # a server-initiated push carries its own headings_only in the
@@ -24360,6 +24451,7 @@ async def _glimpse_run_impl(
             target_tab=target_tab,
             headings_only=headings_only,
             since=_since_obj_for_guard,
+            recent_by=recent_by,
             root_uuid_override=root_uuid,
             match_scope=_match_scope,
             descend_policy=_descend_policy,
@@ -24453,6 +24545,7 @@ async def _glimpse_run_impl(
             sort_direction=sort_direction,
             headings_only=headings_only,
             since=_since_obj_for_guard,
+            recent_by=recent_by,
             boundary_predicate=_boundary_predicate,
             # FOCUS is no longer an explicit GLIMPSE arg (see the slice_group
             # branch above): a focused per-row render arrives via render_spec
@@ -24504,6 +24597,8 @@ async def _glimpse_run_impl(
             sort_direction=sort_direction,
             headings_only=headings_only,
             since=_since_obj_for_guard,
+            # [ap:TVIIBN] 4d(a): the 'newest' item_count selection's basis.
+            recent_by=recent_by,
             # [ap:0M6VP8]: the live-DOM path honors the same heading-id form.
             full_uuids=full_uuids,
             _ws_connection=ws_conn,
@@ -26051,6 +26146,8 @@ async def _lightning_rod_legacy_impl(
     sort_direction: str = "asc",
     headings_only: bool = False,
     since: str | None = None,
+    # [ap:TVIIBN] 4d(a): recency basis of a 'newest' item_count selection.
+    recent_by: str | None = None,
     output_file: str | None = None,
     push_to_modal: bool = False,
     target_tab: str | None = None,
@@ -26529,6 +26626,7 @@ async def _lightning_rod_legacy_impl(
                 sort_direction=sort_direction,
                 target_tab=target_tab,
                 since=_since_obj_for_guard,
+                recent_by=recent_by,
                 lightning=_lightning_push,
                 match_scope=match_scope,
                 # HEADINGS-ONLY forwarded EXPLICITLY from the lightning_rod
@@ -26556,6 +26654,7 @@ async def _lightning_rod_legacy_impl(
             sort_direction=sort_direction,
             headings_only=headings_only,
             since=_since_obj_for_guard,
+            recent_by=recent_by,
             match_scope=match_scope,
             descend_policy=descend_policy,
             symbols=symbols,
@@ -30825,6 +30924,8 @@ async def _anchor_dock_render_impl(
     sort_by: str | None = None,
     sort_direction: str = "asc",
     recent: str | None = None,
+    # [ap:TVIIBN] 4d(a): recency basis of a 'newest' item_count selection.
+    recent_by: str | None = None,
     headings_only: bool = False,
     as_markdown: bool = True,
     output_file: str | None = None,
@@ -30880,6 +30981,7 @@ async def _anchor_dock_render_impl(
             sort_direction=sort_direction,
             target_tab=target_tab,
             since=since_obj,
+            recent_by=recent_by,
             match_scope="name_and_note",
             headings_only=headings_only,
             descend_policy="stop_at_child_anchors",
@@ -30894,6 +30996,7 @@ async def _anchor_dock_render_impl(
         sort_direction=sort_direction,
         headings_only=headings_only,
         since=since_obj,
+        recent_by=recent_by,
         boundary_predicate=boundary,
         focus=None,
         ancestor_notes=ancestor_notes,
@@ -33084,12 +33187,21 @@ def build_anchor_registry() -> OperationRegistry:
             return _error("dock.peek", exc)
 
     async def _render(params: dict[str, Any]) -> Any:
+        # [ap:TVIIBN] 4d(a): the public sort_direction rule (loud, never a
+        # silent no-op) -- checked on the RAW params before any live work.
+        _sd_msg = _render_sort_direction_message(params)
+        if _sd_msg:
+            return _error(
+                "dock.render",
+                _AnchorOperationError(_SORT_DIRECTION_WITHOUT_SORT_BY_ERROR, _sd_msg),
+            )
         try:
             result = await _anchor_dock_render_impl(
                 params["dock_handle"],
                 sort_by=params.get("sort_by"),
                 sort_direction=params.get("sort_direction", "asc"),
                 recent=params.get("recent"),
+                recent_by=params.get("recent_by"),
                 headings_only=params.get("headings_only", False),
                 as_markdown=params.get("as_markdown", True),
                 output_file=params.get("output_file"),
@@ -33399,11 +33511,12 @@ def build_anchor_registry() -> OperationRegistry:
             cache_backed=True,
             summary="Render a Dock fully while stopping at every child Dock. Markdown mode (as_markdown, default true) returns the rendered document as a raw Markdown string. recent='last N' | 'newest N' | '1w' | 'curated' keeps only the most recent part. Chronological renders (a sort_by date basis in either direction, or a date-form recent) suppress ancestor notes automatically; ancestor_notes=true includes them.",
             side_effects=("render","modal_push","artifact_write"), async_mode="never",
-            params_schema={"type":"object","properties":{"dock_handle":handle,"sort_by":{"type":["string","null"],"enum":["none","created","modified",None]},"sort_direction":{"type":"string","enum":["asc","desc"]},"recent":{"type":["string","null"],"description":_RECENT_TOKEN_DESCRIPTION},"headings_only":{"type":"boolean","description":_HEADINGS_ONLY_DESCRIPTION},"full_uuids":{"type":"boolean","description":"Print FULL 36-char UUIDs in headings-only [id] tokens instead of the short 8-hex handles (the default)."},"as_markdown":{"type":"boolean","description":"true (default): return the rendered document as a raw Markdown string; false: return the established structured render result with preview_tree and metadata."},"output_file":{"type":["string","null"],"description":"Write the rendered Dock document to this Markdown file; a compact file-write summary is returned instead of the content. " + _TOOL_PATH_HOST_RULE},"push_to_modal":{"type":"boolean"},"target_tab":string_null,"ancestor_notes":{"type":"boolean","description":_ANCESTOR_NOTES_DESCRIPTION}},"required":["dock_handle"],"additionalProperties":False},
+            params_schema={"type":"object","properties":{"dock_handle":handle,"sort_by":{"type":["string","null"],"enum":["none","created","modified",None]},"sort_direction":{"type":"string","enum":["asc","desc"]},"recent":{"type":["string","null"],"description":_RECENT_TOKEN_DESCRIPTION},"recent_by":{"type":["string","null"],"enum":["created","modified",None],"description":_RECENT_BY_DESCRIPTION},"headings_only":{"type":"boolean","description":_HEADINGS_ONLY_DESCRIPTION},"full_uuids":{"type":"boolean","description":"Print FULL 36-char UUIDs in headings-only [id] tokens instead of the short 8-hex handles (the default)."},"as_markdown":{"type":"boolean","description":"true (default): return the rendered document as a raw Markdown string; false: return the established structured render result with preview_tree and metadata."},"output_file":{"type":["string","null"],"description":"Write the rendered Dock document to this Markdown file; a compact file-write summary is returned instead of the content. " + _TOOL_PATH_HOST_RULE},"push_to_modal":{"type":"boolean"},"target_tab":string_null,"ancestor_notes":{"type":"boolean","description":_ANCESTOR_NOTES_DESCRIPTION}},"required":["dock_handle"],"additionalProperties":False},
             returns={"description":"Raw Markdown string (as_markdown=true, the default); the established structured render result when as_markdown=false; a file-write summary when output_file is set; or a modal acknowledgement when push_to_modal is set."},
             examples=({"call":{"verb":"dock.render","params":{"dock_handle":"UUID","headings_only":True}}},{"call":{"verb":"dock.render","params":{"dock_handle":"UUID","recent":"newest 10","headings_only":True}}},),
             related=("anchor.dock.peek","glimpse.run"), handler=_render,
             param_aliases={"since":"recent","tail":"recent"},
+            domain_error_codes=(_SORT_DIRECTION_WITHOUT_SORT_BY_ERROR,),
         ),
         OperationSpec(
             family="anchor", verb="point.capture",
@@ -34459,6 +34572,17 @@ def build_slice_group_registry() -> OperationRegistry:
                 message=since_error,
                 operation_spec=operation_spec,
             )
+        # [ap:TVIIBN] 4d(a): the public sort_direction rule (loud, never a
+        # silent no-op) -- on the RAW params, before any scope resolution.
+        _sd_msg = _render_sort_direction_message(params)
+        if _sd_msg:
+            return make_error(
+                family="slice_group",
+                operation=operation_spec.canonical_name,
+                code=_SORT_DIRECTION_WITHOUT_SORT_BY_ERROR,
+                message=_sd_msg,
+                operation_spec=operation_spec,
+            )
         # This is the existing render-only origin, not the mutation ingress.
         # Acquisition remains here; grammar and snapshot interpretation are
         # pure shared functions, never a second per-surface parser.
@@ -34507,6 +34631,7 @@ def build_slice_group_registry() -> OperationRegistry:
             sort_by=params.get("sort_by"),
             sort_direction=str(params.get("sort_direction") or "asc"),
             since=since_obj,
+            recent_by=params.get("recent_by"),
             headings_only=bool(headings_only),
             as_markdown=bool(params.get("as_markdown", True)),
             # U6 teaching flag: exposed on slice_group.render's schema ONLY
@@ -34523,6 +34648,7 @@ def build_slice_group_registry() -> OperationRegistry:
                 sort_direction=str(params.get("sort_direction") or "asc"),
                 target_tab=params.get("target_tab"),
                 since=since_obj,
+                recent_by=params.get("recent_by"),
                 lightning=selection,
                 match_scope=match_scope,
                 headings_only=bool(headings_only),
@@ -34755,12 +34881,14 @@ def build_slice_group_registry() -> OperationRegistry:
         "boundary_predicate_unavailable",
         "no_common_ancestor",
         "lightning_rod_query_error",
+        _SORT_DIRECTION_WITHOUT_SORT_BY_ERROR,
     )
     common_view_properties = {
         "lens": {"type":["object","string"], "description":"Recursive LensSpec object or JSON object string. Merge operations are union, intersection, and ordered difference (first input minus every later input; the result is always a subset of the first input). For a true symmetric difference (all non-overlapping elements of BOTH sides, e.g. overlapping A and B, neither a subset of the other), compose: difference(union(A,B), intersection(A,B))."},
         "sort_by": sort_by,
         "sort_direction": {"type":"string", "enum":["asc","desc"]},
         "recent": {"type":["string","null"], "description": _RECENT_TOKEN_DESCRIPTION},
+        "recent_by": {"type":["string","null"], "enum":["created","modified",None], "description": _RECENT_BY_DESCRIPTION},
         "headings_only": {"type":"boolean", "description": _HEADINGS_ONLY_DESCRIPTION},
         "full_uuids": {"type":"boolean", "description": _FULL_UUIDS_DESCRIPTION},
         "match_scope": {
@@ -36112,6 +36240,48 @@ _RECENT_TOKEN_DESCRIPTION = (
     "curation."
 )
 
+# [ap:TVIIBN] 4d(a): the ONE public description of the recency basis for an
+# item-count 'newest' selection (shared by every render verb's schema).
+_RECENT_BY_DESCRIPTION = (
+    "Recency basis for an item-count recent selection ('last N' / 'newest N'): "
+    "'created' | 'modified'. Omitted: the sort_by axis when it is a timestamp, "
+    "else 'modified'. Inert for time windows, 'curated' and 'bottom N'."
+)
+
+# [ap:TVIIBN] 4d(a): THE public sort_direction rule. A direction with no
+# timestamp sort_by used to be a SILENT no-op on the render verbs (the trap the
+# to-do records); it is now a LOUD teaching error at this public boundary only.
+# The internal spec, stored blobs and the DOM-source frames keep accepting it
+# (the browser always sends a default 'asc').
+def _render_sort_direction_message(params: dict[str, Any]) -> str | None:
+    """Teaching message for ``sort_direction`` without a timestamp ``sort_by``.
+
+    THE public-boundary guard behind the ``sort_direction_without_sort_by``
+    error ([ap:TVIIBN] 4d(a)): on the render verbs, ``sort_direction`` only
+    orders a timestamp-sorted render, so supplying it without ``sort_by`` is
+    refused loudly instead of being silently ignored. Returns ``None`` when the
+    call is fine (no direction, or a timestamp ``sort_by`` present). Pure param
+    inspection; the caller shapes its own family error from the message.
+    """
+    sd = params.get("sort_direction")
+    if sd is None or (isinstance(sd, str) and not sd.strip()):
+        return None
+    sb = params.get("sort_by")
+    if isinstance(sb, str) and sb.strip().lower() in ("created", "modified"):
+        return None
+    return (
+        "sort_direction requires a timestamp sort_by ('created' or "
+        "'modified') -- a direction with no sort basis has nothing to order "
+        "(this used to be silently ignored; it is now a loud error). Pass "
+        "sort_by='created'|'modified' with your direction, or drop "
+        "sort_direction. A recency selection (recent='last N'/'newest N') "
+        "never needs it: the selection is independent of the direction, and "
+        "the display order stays document order unless you pass sort_by."
+    )
+
+
+_SORT_DIRECTION_WITHOUT_SORT_BY_ERROR = "sort_direction_without_sort_by"
+
 # U6 (ap:E03BN3, Dan's ruling): the ONE public description of the
 # ancestor-notes teaching flag. The chronological-render semantics are stated
 # ONCE here and shared by the three exposing surfaces' schemas (glimpse.run,
@@ -36142,6 +36312,11 @@ def _render_view_properties() -> dict[str, Any]:
         "recent": {
             "type": "string",
             "description": _RECENT_TOKEN_DESCRIPTION,
+        },
+        "recent_by": {
+            "type": ["string", "null"],
+            "enum": ["created", "modified", None],
+            "description": _RECENT_BY_DESCRIPTION,
         },
         "output_file": {
             "type": "string",
@@ -36214,6 +36389,19 @@ def build_glimpse_registry() -> OperationRegistry:
     )
 
     async def _run(params: dict[str, Any]) -> Any:
+        # [ap:TVIIBN] 4d(a): the public sort_direction rule (loud, never a
+        # silent no-op) -- checked on the RAW params before any scope work.
+        _sd_msg = _render_sort_direction_message(params)
+        if _sd_msg:
+            return _render_family_result_or_error(
+                registry,
+                "run",
+                {
+                    "success": False,
+                    "code": _SORT_DIRECTION_WITHOUT_SORT_BY_ERROR,
+                    "error": _sd_msg,
+                },
+            )
         result = await _glimpse_run_impl(
             output_file=params.get("output_file"),
             as_markdown=params.get("as_markdown"),
@@ -36224,6 +36412,7 @@ def build_glimpse_registry() -> OperationRegistry:
             root_uuid=params.get("root_handle"),
             headings_only=params.get("headings_only"),
             since=params.get("recent"),
+            recent_by=params.get("recent_by"),
             push_to_modal=params.get("push_to_modal", False),
             # SELECTION-scope default: name-only (trailing-region tag search)
             # for a slice-group scope -- where a server tag predicate runs --
@@ -36333,7 +36522,11 @@ def build_glimpse_registry() -> OperationRegistry:
                 "since": "recent",
                 "tail": "recent",
             },
-            domain_error_codes=("glimpse_request_failed", *SIMPLE_FORM_ERROR_CODES),
+            domain_error_codes=(
+                "glimpse_request_failed",
+                _SORT_DIRECTION_WITHOUT_SORT_BY_ERROR,
+                *SIMPLE_FORM_ERROR_CODES,
+            ),
         )
     )
 
@@ -36343,6 +36536,19 @@ def build_glimpse_registry() -> OperationRegistry:
     # a thin param translator over _glimpse_estate_impl (like _run over
     # _glimpse_run_impl); the impl owns the whole contract.
     async def _estate(params: dict[str, Any]) -> Any:
+        # [ap:TVIIBN] 4d(a): the public sort_direction rule on the estate's
+        # call-level view overrides too (they apply to every entry's render).
+        _sd_msg = _render_sort_direction_message(params)
+        if _sd_msg:
+            return _render_family_result_or_error(
+                registry,
+                "estate",
+                {
+                    "success": False,
+                    "code": _SORT_DIRECTION_WITHOUT_SORT_BY_ERROR,
+                    "error": _sd_msg,
+                },
+            )
         result = await _glimpse_estate_impl(
             handle=params.get("handle"),
             mode=params.get("mode"),
@@ -36353,6 +36559,7 @@ def build_glimpse_registry() -> OperationRegistry:
             sort_by=params.get("sort_by"),
             sort_direction=params.get("sort_direction"),
             since=params.get("recent"),
+            recent_by=params.get("recent_by"),
             target_tab=params.get("target_tab"),
         )
         return _render_family_result_or_error(registry, "estate", result)
@@ -36480,7 +36687,11 @@ def build_glimpse_registry() -> OperationRegistry:
             related=("glimpse.run", "slice_group.render", "anchor.dock.render"),
             handler=_estate,
             param_aliases={"since": "recent", "tail": "recent"},
-            domain_error_codes=("glimpse_request_failed", *SIMPLE_FORM_ERROR_CODES),
+            domain_error_codes=(
+                "glimpse_request_failed",
+                _SORT_DIRECTION_WITHOUT_SORT_BY_ERROR,
+                *SIMPLE_FORM_ERROR_CODES,
+            ),
         )
     )
     return registry
@@ -36509,6 +36720,21 @@ def build_lightning_rod_registry() -> OperationRegistry:
     async def _call(
         mode: str, params: dict[str, Any], operation_verb: str | None = None
     ) -> Any:
+        # [ap:TVIIBN] 4d(a): the public sort_direction rule (loud, never a
+        # silent no-op) -- checked on the RAW params before any dispatch. The
+        # schemas without a sort_direction property (gather) can never carry
+        # one past validation, so the guard is inert there.
+        _sd_msg = _render_sort_direction_message(params)
+        if _sd_msg:
+            return _render_family_result_or_error(
+                registry,
+                operation_verb or mode,
+                {
+                    "success": False,
+                    "code": _SORT_DIRECTION_WITHOUT_SORT_BY_ERROR,
+                    "error": _sd_msg,
+                },
+            )
         # SELECTION-scope default per mode: the tag-search modes (gather,
         # render_tags) default to 'name' (trailing-region tag search); the
         # FREE-TEXT mode (render_search) keeps 'name_and_note' (its match_scope
@@ -36552,6 +36778,7 @@ def build_lightning_rod_registry() -> OperationRegistry:
                 sort_by=params.get("sort_by"),
                 sort_direction=params.get("sort_direction", "asc"),
                 since=params.get("recent"),
+                recent_by=params.get("recent_by"),
                 output_file=params.get("output_file"),
                 # [ap:0M6VP8]: the heading-id form (short handle by default).
                 full_uuids=params.get("full_uuids", False),
@@ -36759,7 +36986,7 @@ def build_lightning_rod_registry() -> OperationRegistry:
             related=("lightning_rod.gather", "slice_group.render"),
             handler=_render_tags,
             param_aliases={**legacy_root_aliases, **legacy_view_alias},
-            domain_error_codes=("lightning_request_failed",),
+            domain_error_codes=("lightning_request_failed", _SORT_DIRECTION_WITHOUT_SORT_BY_ERROR),
         )
     )
 
@@ -36794,7 +37021,7 @@ def build_lightning_rod_registry() -> OperationRegistry:
             related=("lightning_rod.render_tags",),
             handler=_render_search,
             param_aliases={**legacy_root_aliases, **legacy_view_alias},
-            domain_error_codes=("lightning_request_failed",),
+            domain_error_codes=("lightning_request_failed", _SORT_DIRECTION_WITHOUT_SORT_BY_ERROR),
         )
     )
 
@@ -36844,7 +37071,7 @@ def build_lightning_rod_registry() -> OperationRegistry:
                 "root_uuids": "root_handles",
                 **legacy_view_alias,
             },
-            domain_error_codes=("lightning_request_failed",),
+            domain_error_codes=("lightning_request_failed", _SORT_DIRECTION_WITHOUT_SORT_BY_ERROR),
         )
     )
 
@@ -36880,7 +37107,7 @@ def build_lightning_rod_registry() -> OperationRegistry:
             related=("lightning_rod.render_symbols", "beacon.snippet", "beacon.resolve"),
             handler=_render_nodes,
             param_aliases={"root_uuids": "root_handles", **legacy_view_alias},
-            domain_error_codes=("lightning_request_failed",),
+            domain_error_codes=("lightning_request_failed", _SORT_DIRECTION_WITHOUT_SORT_BY_ERROR),
         )
     )
     return registry

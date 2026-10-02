@@ -449,12 +449,17 @@ def test_since_item_count_flows_through_blob(monkeypatch):
     assert reply.get("success") is True, reply
     # The item-count form fired (proving `since` was read from the blob, not a
     # now-absent flat field): since_applied echoes the item_count form, and the
-    # render kept exactly the last leaf.
+    # render kept exactly the newest leaf. [ap:TVIIBN] 4d(a): 'last 1' now
+    # SELECTS the newest leaf; this fixture's cache carries NO timestamps, so
+    # every leaf is undated and undated leaves rank AFTER dated ones in
+    # document order -- the top-1 of that ranking is the FIRST leaf (_CHILD_A),
+    # the same rule dock.peek's missing-timestamps-sink-last policy implies.
     sa = reply.get("since_applied")
     assert isinstance(sa, dict) and sa.get("form") == "item_count", reply
+    assert sa.get("selection") == "newest", reply
     rows = reply.get("rows") or []
     leaf_uuids = [r["uuid"] for r in rows if r["uuid"] in (_CHILD_A, _CHILD_B)]
-    assert leaf_uuids == [_CHILD_B], reply
+    assert leaf_uuids == [_CHILD_A], reply
 
 
 # @beacon[

@@ -91,12 +91,16 @@ def test_wire_write_none_is_none():
 
 
 def test_wire_write_item_count_object():
-    wire = since_to_wire(SinceSpec(form="item_count", count=5))
+    # [ap:TVIIBN] 4d(a): the selection rides the wire EXPLICITLY (an old blob
+    # without the key still DECODES to the positional 'bottom' -- see
+    # test_wire_read_item_count_without_selection_is_positional_back_compat).
+    wire = since_to_wire(SinceSpec(form="item_count", count=5, selection="newest"))
     assert wire == {
         "form": "item_count",
         "axis": "created",
         "direction": "asc",
         "count": 5,
+        "selection": "newest",
     }
 
 

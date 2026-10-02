@@ -232,6 +232,8 @@ def test_render_nodes_delegates_to_render_symbols_with_defaulted_roots(monkeypat
         "sort_by": None,
         "sort_direction": "asc",
         "since": None,
+        # [ap:TVIIBN] 4d(a): the recency basis rides the impl kwargs.
+        "recent_by": None,
         "output_file": None,
     }
 

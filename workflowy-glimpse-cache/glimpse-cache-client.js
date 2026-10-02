@@ -9191,7 +9191,7 @@
   let _lightningBoxScope = 'name';
   let dockedFreezeNoteEl = null;   // small note shown under the ribbon when frozen
   let dockedCharCountEl = null;    // ribbon (far left): size of bottom render, in KB
-  let dockedLeafCountEl = null;    // ribbon: 'last N' leaf count from the selected row down (Feature 1)
+  let dockedLeafCountEl = null;    // ribbon: 'bottom N' leaf count from the selected row down (Feature 1; [ap:TVIIBN] 4d(a) renamed from 'last N' -- the ribbon means the POSITIONAL tail, which is now spelled 'bottom N')
   let dockedCopyBtnEl = null;      // ribbon: 'Copy MD' button (copies the source below)
   let dockedCopyIdBtnEl = null;    // ribbon: 'Copy ID' toggle button (label reflects on/off)
   let dockedCopyFocusBtnEl = null; // ribbon: '⌖ focus' button (copies GLIMPSE render_spec blob)
@@ -16009,14 +16009,19 @@
       const parsed = SinceCodec.splitTokenAndChronology(token);
       const tok = parsed.base;
       if (!tok) return { spec: null, error: null };
-      const mCount = tok.match(/^last\s+(\d+)(?:\s+items?)?$/i);
+      // [ap:TVIIBN] 4d(a): the keyword decides WHAT is selected -- 'last N' /
+      // 'newest N' keep the N NEWEST (Dan's ruling; the server selection field
+      // 'newest'), 'bottom N' keeps the POSITIONAL tail (selection 'bottom').
+      // The axis/direction suffix stays inert for item_count.
+      const mCount = tok.match(/^(last|newest|bottom)\s+(\d+)(?:\s+items?)?$/i);
       if (mCount) {
-        const n = parseInt(mCount[1], 10);
+        const n = parseInt(mCount[2], 10);
+        const selection = /^bottom$/i.test(mCount[1]) ? 'bottom' : 'newest';
         return n > 0
-          ? { spec: { form: 'item_count', count: n, axis: 'created', direction: 'asc' }, error: null }
+          ? { spec: { form: 'item_count', count: n, selection: selection, axis: 'created', direction: 'asc' }, error: null }
           : { spec: null, error: 'Malformed `since` item-count token.' };
       }
-      if (/^last\b/i.test(tok)) {
+      if (/^(last|newest|bottom)\b/i.test(tok)) {
         return { spec: null, error: 'Malformed `since` item-count token.' };
       }
       if (tok === 'curated') {
@@ -16035,7 +16040,12 @@
     },
     toToken(spec) {
       if (!spec || typeof spec !== 'object') return '';
-      if (spec.form === 'item_count') return 'last ' + (spec.count != null ? spec.count : '');
+      if (spec.form === 'item_count') {
+        // [ap:TVIIBN] 4d(a): the positional tail spells 'bottom N'; the newest
+        // selection keeps the established 'last N' display spelling.
+        if (spec.selection === 'bottom') return 'bottom ' + (spec.count != null ? spec.count : '');
+        return 'last ' + (spec.count != null ? spec.count : '');
+      }
       if (spec.form === 'curated') return SinceCodec.appendChronologySuffix('curated', spec);
       if (spec.form === 'window' && spec.window_seconds != null) return SinceCodec.appendChronologySuffix(spec.window_seconds + 's', spec);
       return '';
@@ -16056,7 +16066,12 @@
     }
     if (form === 'item_count') {
       const count = Number.isInteger(v.count) && v.count > 0 ? v.count : null;
-      return count == null ? null : { form, count, axis, direction };
+      if (count == null) return null;
+      // [ap:TVIIBN] 4d(a) WIRE BACK-COMPAT: an old item_count object with no
+      // `selection` field keeps its POSITIONAL meaning ('bottom') -- the
+      // selection is an ADDED field, never a re-reading of existing blobs.
+      const selection = (v.selection === 'newest' || v.selection === 'bottom') ? v.selection : 'bottom';
+      return { form, count, selection, axis, direction };
     }
     return { form, axis, direction };
   }
@@ -16814,10 +16829,11 @@
     charCount.textContent = '0 KB';
     dockedCharCountEl = charCount;
 
-    // LEAF COUNT label (Feature 1): 'last N' -- the number of LEAF nodes from
+    // LEAF COUNT label (Feature 1): 'bottom N' -- the number of LEAF nodes from
     // the currently-selected tree-view row DOWN to the end of the render, i.e.
-    // exactly the value to pass as since="last N" to keep 'this row and
-    // everything below it'. Sits just right of the KB size label. Hidden
+    // exactly the value to pass as since="bottom N" to keep 'this row and
+    // everything below it' ([ap:TVIIBN] 4d(a): the positional meaning is now
+    // spelled 'bottom N' -- 'last N' means the NEWEST N everywhere). Sits just right of the KB size label. Hidden
     // (empty text) until a row with a resolvable leaf count is selected, so it
     // never shows a stale/misleading number. The server computes it
     // (leaf_count_from_row) over the SAME final render tree using the shared
@@ -16825,8 +16841,9 @@
     const leafCount = document.createElement('span');
     leafCount.id = 'glimpse-md-dock-leafcount';
     leafCount.title = 'Leaf nodes from the selected row down to the end of this '
-      + 'view \u2014 the value to use as since="last N" to keep this row and '
-      + 'everything below it.';
+      + 'view \u2014 the value to use as since="bottom N" to keep this row and '
+      + 'everything below it (bottom = the positional tail; last/newest = the '
+      + 'N newest).';
     leafCount.style.fontSize = '11px';
     leafCount.style.color = '#8a9099';
     leafCount.style.whiteSpace = 'nowrap';
@@ -16999,7 +17016,7 @@
     const SINCE_GRAMMAR_HINT = [
       'since \u2014 recent-tail filter (leave blank = off). Three forms:',
       '  \u2022 window:  1w \u00b7 3d \u00b7 12h \u00b7 90m \u00b7 45s   (bare number = days, e.g. 7)',
-      '  \u2022 count:   last 10   (the last N leaves \u2014 needs no sort)',
+      '  \u2022 count:   last 10 / newest 10 / bottom 10   (last|newest = the N newest leaves; bottom = the positional tail \u2014 needs no sort)',
       '  \u2022 curated: curated   (applied slices only \u2014 everything since your last curation pass)',
       'Optional chronology suffix on window/curated:  1w@modified desc',
       'The server validates; an invalid combo shows in the yellow bar.',
@@ -17076,7 +17093,7 @@
         text = 'off';
         color = '#8a9099';
       } else if (shape === 'ok-count') {
-        text = '→ item count (last N)';
+        text = '→ item count (last/newest/bottom N)';
         color = '#9ecbff';
       } else if (shape === 'bad') {
         text = '⚠ bad token';
@@ -18921,7 +18938,7 @@
       })) {
         return;
       }
-      // The covering-subtree markdown is a whole document; leaf-count 'last N'
+      // The covering-subtree markdown is a whole document; leaf-count 'bottom N'
       // is meaningless for a multi-cover, so clear the label.
       setDockedLeafCount(null);
       applyDockedServerMarkdown(res.markdown || '', !!res.truncated);
@@ -18998,7 +19015,7 @@
       })) {
         return;
       }
-      // The covering-subtree markdown is a whole document; leaf-count 'last N'
+      // The covering-subtree markdown is a whole document; leaf-count 'bottom N'
       // is meaningless for a multi-cover, so clear the label.
       setDockedLeafCount(null);
       // Paint the bottom pane. Do NOT touch dockedListRows, dockedSliceContext,
@@ -19331,9 +19348,12 @@
     try { refreshDockSourceSearchUi(); } catch (e) { /* ignore */ }
   }
 
-  // Paint the ribbon LEAF COUNT label (Feature 1): the since="last N" value for
-  // the currently-selected row (leaves from that row down to end-of-render).
-  // Pass a non-negative number to show `last N`; pass null/undefined/negative
+  // Paint the ribbon LEAF COUNT label (Feature 1): the since="bottom N" value
+  // for the currently-selected row (leaves from that row down to
+  // end-of-render; [ap:TVIIBN] 4d(a): the positional tail is spelled
+  // 'bottom N' -- 'last N' now means the N NEWEST everywhere, so the ribbon's
+  // keep-this-row-and-everything-below-it suggestion MUST say bottom).
+  // Pass a non-negative number to show `bottom N`; pass null/undefined/negative
   // (an unresolvable or stale focus, a non-slice render, or a whole-document
   // view we don't want to advertise) to CLEAR the label so it never shows a
   // wrong/stale number. The server is the single computation source
@@ -19341,7 +19361,7 @@
   function setDockedLeafCount(n) {
     if (!dockedLeafCountEl) return;
     if (typeof n === 'number' && isFinite(n) && n >= 0) {
-      dockedLeafCountEl.textContent = `last ${n}`;
+      dockedLeafCountEl.textContent = `bottom ${n}`;
     } else {
       dockedLeafCountEl.textContent = '';
     }
@@ -20514,6 +20534,11 @@
     sort_by: 'none',        // wire spelling ('none' | 'created' | 'modified')
     sort_direction: 'asc',
     since: null,
+    // [ap:TVIIBN] 4d(a): the recency basis of a 'newest' item_count selection
+    // ('created'|'modified'|null; null = the server resolves: sort axis when
+    // a timestamp, else modified). Carried through normalizeRenderScopeToSpec
+    // so a Refresh / per-row re-projection reuses the SAME basis.
+    recent_by: null,
     headings_only: false,
     as_markdown: true,
     content_format: 'markdown',
@@ -20554,12 +20579,16 @@
     const sd = String(o.sort_direction || '').trim().toLowerCase();
     const fallbackMs = (String(defaultMatchScope || '').trim().toLowerCase() === 'name_and_note')
       ? 'name_and_note' : 'name';
+    // [ap:TVIIBN] 4d(a): the recency basis -- lenient like the other knobs
+    // (anything but the two axes degrades to null = the resolve-at-apply rule).
+    const rb = String(o.recent_by == null ? '' : o.recent_by).trim().toLowerCase();
     return {
       match_scope: (ms === 'name' || ms === 'name_and_note') ? ms : fallbackMs,
       descend_policy: (dp === 'stop_at_child_anchors') ? 'stop_at_child_anchors' : 'all',
       sort_by: normalizeSpecSortBy(o.sort_by, kind),
       sort_direction: (sd === 'desc') ? 'desc' : 'asc',
       since: sinceFromWire(o.since),
+      recent_by: (rb === 'created' || rb === 'modified') ? rb : null,
       headings_only: !!o.headings_only,
     };
   }
@@ -21743,7 +21772,7 @@
       }
       var shape = sinceShapeState(v);
       if (shape === 'bad') { sinceHint.textContent = '\u26a0 bad token'; sinceHint.style.color = '#e8c84d'; }
-      else if (shape === 'ok-count') { sinceHint.textContent = '\u2192 item count (last N)'; sinceHint.style.color = '#9ecbff'; }
+      else if (shape === 'ok-count') { sinceHint.textContent = '\u2192 item count (last/newest/bottom N)'; sinceHint.style.color = '#9ecbff'; }
       else if (shape === 'ok-window') { sinceHint.textContent = '\u2192 time window'; sinceHint.style.color = '#9ecbff'; }
       else if (shape === 'ok-curated') { sinceHint.textContent = '\u26a0 curated needs a persisted slice group'; sinceHint.style.color = '#e8c84d'; }
       else { sinceHint.textContent = 'off'; sinceHint.style.color = '#8a9099'; }

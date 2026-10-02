@@ -36,7 +36,12 @@ def test_glimpse_registry_inventory_describe_and_schema_examples():
         "since": "recent",
         "tail": "recent",
     }
-    assert spec.domain_error_codes == ("glimpse_request_failed", *server.SIMPLE_FORM_ERROR_CODES)
+    # [ap:TVIIBN] 4d(a): the family declares the loud sort_direction rule.
+    assert spec.domain_error_codes == (
+        "glimpse_request_failed",
+        server._SORT_DIRECTION_WITHOUT_SORT_BY_ERROR,
+        *server.SIMPLE_FORM_ERROR_CODES,
+    )
 
     index = registry.describe_index()
     assert [row["verb"] for row in index["operations"]] == ["run", "estate", "describe"]
@@ -112,6 +117,9 @@ def test_glimpse_wrapper_zero_arg_and_translation_contract(monkeypatch):
         "root_uuid": "R",
         "headings_only": True,
         "since": "last 3",
+        # [ap:TVIIBN] 4d(a): the recency basis rides the impl kwargs
+        # (default None = resolve at apply: the sort axis, else modified).
+        "recent_by": None,
         "push_to_modal": True,
         "match_scope": "name",
         "descend_policy": "stop_at_child_anchors",

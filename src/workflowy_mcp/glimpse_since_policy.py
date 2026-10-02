@@ -65,12 +65,29 @@ SINCE_FORMS = ("window", "item_count", "curated")
 SINCE_AXES = ("created", "modified")
 SINCE_DIRECTIONS = ("asc", "desc")
 
+# [ap:TVIIBN] 4d(a): what an item-count `since` selects. 'newest' keeps the N
+# NEWEST leaves by the recency basis (recent_by, resolved against the
+# presentation sort; see resolve_item_count_basis) -- the Dan ruling "last N
+# means the newest N, everywhere". 'bottom' keeps the POSITIONAL tail of the
+# current order -- exactly the legacy item-count behavior, and the meaning of
+# every OLD wire blob that predates the selection field (wire back-compat).
+SINCE_ITEM_SELECTIONS = ("newest", "bottom")
+
+# [ap:TVIIBN] 4d(a): the item-count keyword -> selection mapping (the ONE
+# token-grammar table). 'last N' and 'newest N' are synonyms selecting the
+# newest; 'bottom N' is the positional tail.
+_ITEM_COUNT_SELECTION_BY_KEYWORD = {
+    "last": "newest",
+    "newest": "newest",
+    "bottom": "bottom",
+}
+
 
 # @beacon[
 #   id=since-policy@since-spec,
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=THE opaque `since` handle: a normalized, immutable membership-filter request carrying its OWN timestamp axis (created|modified) + direction (asc|desc), so the date-form pivots (window / curated) measure branch-dates against the axis the SINCE object names rather than borrowing the PRESENTATION sort. form is 'window'|'item_count'|'curated'; window_seconds is set for a window, count for item_count, both None for curated. axis/direction default to created/asc and are INERT for form=='item_count' (a pure tail-count over the forest's current order has no date pivot). A raw human/API token string is parsed ONLY at the edge by since_from_edge, which delegates to SinceCodec.from_token; interior code carries SinceSpec or None only. since_to_wire serializes SinceSpec to an object dict or None; since_from_wire reads that object dict back and rejects strings. Display token text is produced only by SinceCodec.to_token.,
+#   comment=THE opaque `since` handle: a normalized, immutable membership-filter request carrying its OWN timestamp axis (created|modified) + direction (asc|desc), so the date-form pivots (window / curated) measure branch-dates against the axis the SINCE object names rather than borrowing the PRESENTATION sort. form is 'window'|'item_count'|'curated'; window_seconds is set for a window, count for item_count, both None for curated. axis/direction default to created/asc and are INERT for form=='item_count' (a pure tail-count over the forest's current order has no date pivot). item_count also carries selection ([ap:TVIIBN] 4d(a)): 'newest' keeps the N newest leaves by the recency basis (resolve_item_count_basis over recent_by/sort_by), 'bottom' keeps the positional tail of the current order; the FIELD default is 'bottom' (the legacy positional meaning, so a hand-built / old-wire item_count spec behaves exactly as before), and the token codec sets 'newest' for 'last N'/'newest N' and 'bottom' for 'bottom N' (since_from_wire defaults an object without the key to 'bottom' -- wire back-compat). A raw human/API token string is parsed ONLY at the edge by since_from_edge, which delegates to SinceCodec.from_token; interior code carries SinceSpec or None only. since_to_wire serializes SinceSpec to an object dict or None; since_from_wire reads that object dict back and rejects strings. Display token text is produced only by SinceCodec.to_token.,
 # ]
 @dataclass(frozen=True)
 class SinceSpec:
@@ -93,14 +110,24 @@ class SinceSpec:
         timestamp axis. Defaults to ``'created'``.
     direction : ``'asc'`` | ``'desc'`` — the SINCE object's own direction.
         Defaults to ``'asc'``.
+    selection : ``'newest'`` | ``'bottom'`` — what an item-count ``since``
+        SELECTS ([ap:TVIIBN] 4d(a)). ``'newest'`` keeps the N newest leaves by
+        the recency basis (Dan's ruling: ``'last N'`` means the newest N, and
+        ``sort_direction`` never changes which rows were chosen);
+        ``'bottom'`` keeps the positional tail of the current order — exactly
+        the legacy item-count behavior, and the meaning of every old wire
+        blob that predates this field. The FIELD default is ``'bottom'`` so a
+        hand-built or legacy-decoded item_count spec keeps yesterday's
+        semantics; the token codec and the wire writer always set it
+        explicitly.
 
     ⚠ ``axis`` / ``direction`` are LOAD-BEARING only for the DATE forms
     (``window`` + ``curated``). For ``form=='item_count'`` they are INERT: an
-    item count is a pure tail-selection over the forest's CURRENT order and has
-    no date pivot, so :func:`prune_tree_to_last_leaf_count` never reads them.
-    They still default cleanly (created/asc) so the object is uniform, but no
-    reader should treat item_count's axis as meaningful — item_count is
-    deliberately orthogonal to the date axis.
+    item count never pivots on a date it carries itself — a ``'newest'``
+    selection's basis comes from ``recent_by`` / the presentation sort
+    (see :func:`resolve_item_count_basis`), and a ``'bottom'`` selection is
+    positional. They still default cleanly (created/asc) so the object is
+    uniform.
 
     Immutable + normalized-at-construction, mirroring
     :class:`cache_render_spec.RenderProjectionSpec`: only
@@ -113,6 +140,7 @@ class SinceSpec:
     count: int | None = None
     axis: str = "created"
     direction: str = "asc"
+    selection: str = "bottom"
 
     def is_default_chronology(self) -> bool:
         """True iff axis=created AND direction=asc.
@@ -128,7 +156,7 @@ class SinceSpec:
 #   id=since-policy@render-is-chronological,
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=THE chronological-render predicate (U6, ap:E03BN3 -- Dan's ruling 'any chronological sort of any form => never display ancestor notes'): True iff a render is CHRONOLOGICAL -- a resolved presentation sort_by of 'created' or 'modified' (EITHER direction) OR ANY since (window / curated / item_count). An item-count since ('last N') ALONE counts since CF-13 = Option A (Dan's ruling 2026-09-22, relayed Manager-Session-033; supersedes U6 ap:UXYCID §2 invariant 6 + §9 tests 3/10): a bare item-count tail withholds ancestor notes exactly like the date forms, while its excerpt order STAYS document order -- the tail remains a positional trim with inert axis/direction, and the predicate classifies NOTE PRESENTATION only, never ordering. Callers evaluate it on the RESOLVED sort_by (after slice-group default inheritance; None/'none' = document order) and on the SinceSpec actually handed to Stage-2 prep. THE single definition of 'chronological' every materializer-fed render surface consults to decide ancestor-note body suppression (the third RenderPolicy cause, occurrence-keyed, computed ONLY inside materialize_from_document_forest). Direction is deliberately NOT a parameter: created OR modified, asc OR desc -- one rule, no created/modified distinction.,
+#   comment=THE chronological-render predicate (U6, ap:E03BN3 -- Dan's ruling 'any chronological sort of any form => never display ancestor notes'): True iff a render is CHRONOLOGICAL -- a resolved presentation sort_by of 'created' or 'modified' (EITHER direction) OR ANY since (window / curated / item_count). An item-count since ALONE counts since CF-13 = Option A (Dan's ruling 2026-09-22, relayed Manager-Session-033; supersedes U6 ap:UXYCID §2 invariant 6 + §9 tests 3/10) -- under [ap:TVIIBN] 4d(a) of EITHER selection: 'last N'/'newest N' is now the genuine newest-N recency cut, and the positional 'bottom N' (also the legacy-blob reading) keeps CF-13's tail behavior; both withhold ancestor notes exactly like the date forms while their excerpt order STAYS document order unless the caller sorts (the predicate classifies NOTE PRESENTATION only, never ordering). Callers evaluate it on the RESOLVED sort_by (after slice-group default inheritance; None/'none' = document order) and on the SinceSpec actually handed to Stage-2 prep. THE single definition of 'chronological' every materializer-fed render surface consults to decide ancestor-note body suppression (the third RenderPolicy cause, occurrence-keyed, computed ONLY inside materialize_from_document_forest). Direction is deliberately NOT a parameter: created OR modified, asc OR desc -- one rule, no created/modified distinction.,
 # ]
 def render_is_chronological(
     sort_by: str | None,
@@ -150,14 +178,18 @@ def render_is_chronological(
         'curated', 'item_count'}`` (the ``recent`` window / curated-tail /
         item-count-tail selections).
 
-    ``form == 'item_count'`` (``'last N'``) counts since CF-13 = Option A
+    ``form == 'item_count'`` counts since CF-13 = Option A
     (Dan's ruling 2026-09-22, relayed Manager-Session-033; supersedes the
-    LOCKED U6 spec's §2 invariant 6 and §9 test-3 expectation): a BARE
-    item-count tail — no sort, no date window — withholds ancestor notes
+    LOCKED U6 spec's §2 invariant 6 and §9 test-3 expectation) -- and under
+    [ap:TVIIBN] 4d(a) that holds for EITHER selection: ``'last N'`` /
+    ``'newest N'`` is the newest-N recency cut; the positional ``'bottom N'``
+    (and every old wire blob, which decode positional) keeps the tail trim.
+    A BARE
+    item-count selection — no sort, no date window — withholds ancestor notes
     exactly like the date forms, the Dock's own long description included.
-    What the ruling does NOT change: the excerpt's order. An item-count tail
-    stays a positional trim of the CURRENT order (document order when
-    unsorted) with inert axis/direction — this predicate classifies NOTE
+    What the ruling does NOT change: the excerpt's order. An item-count
+    selection stays a trim of the CURRENT order (document order when
+    unsorted, whatever the direction) — this predicate classifies NOTE
     PRESENTATION only; membership, ordering and leaf identity are never its
     concern.
 
@@ -230,7 +262,18 @@ class SinceCodec:
             return None, None
         if cls["form"] == "item_count":
             n = parse_since_item_count(tok)
-            return (SinceSpec(form="item_count", count=n), None) if n is not None else (None, cls["error"])
+            if n is None:
+                return None, cls["error"]
+            # [ap:TVIIBN] 4d(a): the FIRST keyword decides the selection --
+            # 'last N'/'newest N' select the newest N (Dan's ruling), 'bottom N'
+            # keeps the positional tail. The @axis/direction suffix stays INERT
+            # for item_count (selection is never direction-dependent).
+            first = tok.split()[0].lower()
+            selection = _ITEM_COUNT_SELECTION_BY_KEYWORD.get(first, "bottom")
+            return (
+                SinceSpec(form="item_count", count=n, selection=selection),
+                None,
+            )
         if cls["form"] == "curated":
             return SinceSpec(form="curated", axis=axis, direction=direction), None
         ws = parse_since_window(tok)
@@ -248,6 +291,11 @@ class SinceCodec:
         if spec is None:
             return ""
         if spec.form == "item_count":
+            # [ap:TVIIBN] 4d(a): the positional tail spells 'bottom N'; the
+            # newest selection keeps the established 'last N' display spelling
+            # (now truthfully meaning the newest N).
+            if str(getattr(spec, "selection", "bottom") or "bottom") == "bottom":
+                return f"bottom {int(spec.count)}"
             return f"last {int(spec.count)}"
         if spec.form == "curated":
             return SinceCodec._append_chronology_suffix("curated", spec)
@@ -310,7 +358,15 @@ def since_from_wire(value: Any) -> "SinceSpec | None":
         return SinceSpec(form="window", window_seconds=ws, axis=axis, direction=direction) if isinstance(ws, int) and ws > 0 else None
     if form == "item_count":
         n = value.get("count")
-        return SinceSpec(form="item_count", count=n, axis=axis, direction=direction) if isinstance(n, int) and n > 0 else None
+        if not (isinstance(n, int) and n > 0):
+            return None
+        # [ap:TVIIBN] 4d(a) WIRE BACK-COMPAT: an old item_count object with no
+        # `selection` field keeps its POSITIONAL meaning ('bottom') -- the
+        # selection is an ADDED field, never a re-reading of existing blobs.
+        selection = value.get("selection")
+        if selection not in SINCE_ITEM_SELECTIONS:
+            selection = "bottom"
+        return SinceSpec(form="item_count", count=n, axis=axis, direction=direction, selection=selection)
     return SinceSpec(form="curated", axis=axis, direction=direction)
 
 
@@ -340,6 +396,12 @@ def since_to_wire(spec: "SinceSpec | None") -> dict[str, Any] | None:
         out["window_seconds"] = int(spec.window_seconds)
     elif spec.form == "item_count":
         out["count"] = int(spec.count)
+        # [ap:TVIIBN] 4d(a): the selection rides the wire EXPLICITLY so every
+        # reader (server blob decode, JS twin) re-derives the same selection;
+        # an old blob without the key still decodes to 'bottom' (positional).
+        out["selection"] = (
+            spec.selection if spec.selection in SINCE_ITEM_SELECTIONS else "bottom"
+        )
     return out
 
 # @beacon[
@@ -381,29 +443,34 @@ def parse_since_window(token: Any) -> int | None:
 #   id=since-policy@parse-since-item-count,
 #   slice_labels=nexus--md-preview,
 #   kind=ast,
-#   comment=Parse a Form-C `since` ITEM-COUNT token: 'last N' or its synonym 'newest N' (optionally '... N item[s]'), N a positive integer. Case-insensitive, whitespace-tolerant. Returns the integer N, or None when the token is not an item-count token at all (so the caller can fall through to the Form-A window grammar) OR is a malformed 'last ...' (N missing / non-integer / <= 0) -- the caller distinguishes 'not mine' from 'mine but bad' by first checking the 'last' prefix. THE single item-count grammar for every GLIMPSE `since` path; the readable 'last 10' spelling was chosen over a '10i' pseudo-unit so it never collides with the bare-number=days Form-A rule.,
+#   comment=Parse a Form-C `since` ITEM-COUNT token: 'last N' / its synonym 'newest N' / the positional 'bottom N' (optionally '... N item[s]'), N a positive integer. Case-insensitive, whitespace-tolerant. Returns the integer N, or None when the token is not an item-count token at all (so the caller can fall through to the Form-A window grammar) OR is a malformed 'last ...' (N missing / non-integer / <= 0) -- the caller distinguishes 'not mine' from 'mine but bad' by first checking is_item_count_token. WHAT the N selects is decided by the FIRST keyword via _ITEM_COUNT_SELECTION_BY_KEYWORD (last/newest -> the newest N, [ap:TVIIBN] 4d(a); bottom -> the positional tail); this function owns only the count. THE single item-count grammar for every GLIMPSE `since` path; the readable 'last 10' spelling was chosen over a '10i' pseudo-unit so it never collides with the bare-number=days Form-A rule.,
 # ]
-_ITEM_COUNT_KEYWORDS = ("last", "newest")
+_ITEM_COUNT_KEYWORDS = ("last", "newest", "bottom")
 
 
 def parse_since_item_count(token: Any) -> int | None:
-    """Parse a Form-C `since` item-count token (``last N`` | ``newest N``) into an int.
+    """Parse a Form-C `since` item-count token into an int.
 
-    Grammar: ``last <N>`` or its synonym ``newest <N>`` with an optional
-    trailing ``item`` / ``items`` (e.g. ``"last 10"``, ``"newest 10"``,
-    ``"last 10 items"``). ``N`` must be a positive integer. Case-insensitive,
-    whitespace-tolerant. ``newest`` reads naturally under the public
-    ``recent`` property ("recent='newest 20'"); both spellings are the same
-    selection.
+    Grammar: ``last <N>`` | its synonym ``newest <N>`` | the positional
+    ``bottom <N>``, each with an optional trailing ``item`` / ``items`` (e.g.
+    ``"last 10"``, ``"newest 10"``, ``"bottom 10 items"``). ``N`` must be a
+    positive integer. Case-insensitive, whitespace-tolerant.
 
     Returns the integer ``N`` on a well-formed token, else ``None``. NOTE the
-    ``None`` return is INTENTIONALLY ambiguous between 'this is not a `last N`
-    token at all' (so a caller may fall through to :func:`parse_since_window`)
-    and 'this IS a `last ...` token but malformed'. Callers that need to tell
-    those apart test :func:`is_item_count_token` first (a cheap prefix check),
-    then treat a ``None`` from *this* function as a malformed count -> loud
-    error, exactly as :func:`parse_since_window` returning ``None`` on a
-    non-blank token is treated as a malformed window.
+    ``None`` return is INTENTIONALLY ambiguous between 'this is not an
+    item-count token at all' (so a caller may fall through to
+    :func:`parse_since_window`) and 'this IS an item-count token but
+    malformed'. Callers that need to tell those apart test
+    :func:`is_item_count_token` first (a cheap prefix check), then treat a
+    ``None`` from *this* function as a malformed count -> loud error, exactly
+    as :func:`parse_since_window` returning ``None`` on a non-blank token is
+    treated as a malformed window.
+
+    The keyword decides WHAT is selected (``_ITEM_COUNT_SELECTION_BY_KEYWORD``):
+    ``last`` / ``newest`` select the NEWEST N ([ap:TVIIBN] 4d(a), Dan's
+    ruling — ``sort_direction`` only orders, never chooses);
+    ``bottom`` keeps the POSITIONAL tail of the current order. This function
+    owns only the count grammar.
 
     The readable ``last N`` spelling is deliberate: a bare number already means
     DAYS in :func:`parse_since_window` (``since="7"`` == one week), so an
@@ -436,18 +503,19 @@ def parse_since_item_count(token: Any) -> int | None:
 #   id=since-policy@is-item-count-token,
 #   slice_labels=nexus--md-preview,
 #   kind=ast,
-#   comment=Cheap prefix classifier: does this `since` token START the item-count family ('last ...' | 'newest ...')? Lets callers ROUTE a token to the item-count grammar (parse_since_item_count) vs the window grammar (parse_since_window) BEFORE parsing, so a malformed 'last banana' is reported as a bad item-count rather than silently falling through to the window parser. Pure; no I/O.,
+#   comment=Cheap prefix classifier: does this `since` token START the item-count family ('last ...' | 'newest ...' | 'bottom ...')? Lets callers ROUTE a token to the item-count grammar (parse_since_item_count) vs the window grammar (parse_since_window) BEFORE parsing, so a malformed 'last banana' is reported as a bad item-count rather than silently falling through to the window parser. Pure; no I/O.,
 # ]
 def is_item_count_token(token: Any) -> bool:
-    """True iff ``token`` is (syntactically) an item-count token (``last ...`` | ``newest ...``).
+    """True iff ``token`` is (syntactically) an item-count token.
 
     A cheap prefix check used to ROUTE a `since` token to the item-count
-    grammar rather than the window grammar. It matches the ``last`` keyword
-    (or its synonym ``newest``) followed by whitespace (so ``"last"`` alone,
-    ``"lastly"``, ``"7"`` do NOT match). It does NOT validate ``N`` -- that is :func:`parse_since_item_count`
-    -- so ``"last banana"`` returns True here and then parses to ``None``,
-    which the caller treats as a MALFORMED item-count (loud error) instead of
-    silently trying the window grammar.
+    grammar rather than the window grammar. It matches the ``last`` /
+    ``newest`` / ``bottom`` keyword followed by whitespace (so ``"last"``
+    alone, ``"lastly"``, ``"7"`` do NOT match). It does NOT validate ``N`` --
+    that is :func:`parse_since_item_count` -- so ``"last banana"`` returns
+    True here and then parses to ``None``, which the caller treats as a
+    MALFORMED item-count (loud error) instead of silently trying the window
+    grammar.
     """
     if token is None:
         return False
@@ -947,7 +1015,7 @@ def compute_curated_high_water_mark(
 #   id=since-policy@prune-tree-to-last-leaf-count,
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=GLIMPSE `since="last N"` FORM-C prune -- the ITEM-COUNT tail filter. Runs LAST, exactly like the date prune, on the already-final (optionally sorted) forest, but is orthogonal to the sort: it does NOT require sort_by (unlike Form A/B whose pivot is a branch-DATE) because 'the last N' is defined purely by the forest's CURRENT leaf order. Counts LEAVES only (a node with no dict children in the final forest; hidden descendants are already absent) via the SHARED collect_leaf_branches, keeps the LAST N leaf branches in that order (the tail: most-recent under an ascending chronological sort, earliest under descending, last-in-document-order when unsorted), and rebuilds via the SHARED _rebuild_forest_from_kept_leaves. When N >= leaf count the whole forest is returned unchanged (by identity of the kept set). Does NOT re-sort/re-merge -- the input order IS the truth (first pass: no nestedness weighting; a subtree with K leaves consumes K of the count). Returns a NEW forest; [] only if the forest has no leaves at all. Pure; inputs never mutated.,
+#   comment=GLIMPSE `since` FORM-C POSITIONAL prune ([ap:TVIIBN] 4d(a): the selection spelled 'bottom N', and the legacy meaning of every old wire blob) -- the ITEM-COUNT tail filter over the forest's CURRENT order. Runs LAST, exactly like the date prune, on the already-final (optionally sorted) forest, but is orthogonal to the sort: 'the bottom N' is defined purely by the forest's CURRENT leaf order (the new 'newest N' SELECTION lives beside it in prune_tree_to_newest_leaf_count). Counts LEAVES only (a node with no dict children in the final forest; hidden descendants are already absent) via the SHARED collect_leaf_branches, keeps the LAST N leaf branches in that order (the tail: most-recent under an ascending chronological sort, earliest under descending, last-in-document-order when unsorted), and rebuilds via the SHARED _rebuild_forest_from_kept_leaves. When N >= leaf count the whole forest is returned unchanged (by identity of the kept set). Does NOT re-sort/re-merge -- the input order IS the truth (first pass: no nestedness weighting; a subtree with K leaves consumes K of the count). Returns a NEW forest; [] only if the forest has no leaves at all. Pure; inputs never mutated.,
 # ]
 def prune_tree_to_last_leaf_count(
     nodes: list[dict[str, Any]] | None,
@@ -956,13 +1024,17 @@ def prune_tree_to_last_leaf_count(
 ) -> list[dict[str, Any]] | None:
     """Keep only the LAST ``count`` leaf branches of the final forest.
 
-    The Form-C item-count tail. Unlike the date forms this is ORTHOGONAL to
-    the sort -- 'the last N' is defined by the forest's CURRENT leaf order,
+    The Form-C POSITIONAL tail prune -- the selection spelled ``'bottom N'``
+    ([ap:TVIIBN] 4d(a)), and the legacy meaning of every old wire blob.
+    Unlike the date forms this is ORTHOGONAL to
+    the sort -- 'the bottom N' is defined by the forest's CURRENT leaf order,
     which is:
       * the most-recent tail under an ascending created/modified sort,
       * the earliest tail under a descending sort,
       * the last N leaves in document order when unsorted.
     So it does NOT require an active ``sort_by`` (the guard is relaxed for it).
+    The RECENCY selection (``'last N'`` / ``'newest N'`` = the N newest) lives
+    beside it in :func:`prune_tree_to_newest_leaf_count`.
 
     Counting is by LEAF only (first pass: no nestedness weighting), using the
     SHARED :func:`collect_leaf_branches` so 'leaf' means exactly 'no visible
@@ -971,8 +1043,8 @@ def prune_tree_to_last_leaf_count(
     is >= the number of leaves the whole forest is returned unchanged.
 
     We deliberately do NOT re-sort or re-merge: the caller has already produced
-    the final order (natural or timestamp-sorted), and item-count is a pure
-    tail SELECTION over that order. We keep the surviving-leaf paths via the
+    the final order (natural or timestamp-sorted), and the positional tail is
+    a pure SELECTION over that order. We keep the surviving-leaf paths via the
     SHARED :func:`_rebuild_forest_from_kept_leaves`, which preserves the
     forest's existing structure/order for the kept branches. Returns a NEW
     forest; the input is never mutated; ``[]`` only when there are no leaves.
@@ -993,6 +1065,99 @@ def prune_tree_to_last_leaf_count(
         # (no rebuild needed -- identical structure + order).
         return nodes
     kept_leaf_objs = {id(branch[-1][1]) for branch in branches[-n:]}
+    return _rebuild_forest_from_kept_leaves(nodes, kept_leaf_objs)
+
+
+# @beacon[
+#   id=since-policy@resolve-item-count-basis,
+#   slice_labels=nexus--md-preview,glimpse-render,
+#   kind=ast,
+#   comment=[ap:TVIIBN] 4d(a) THE ONE recency-basis resolution for an item-count 'newest' selection: recent_by when the caller supplied one, else the PRESENTATION sort_by axis when it is a timestamp (so 'last 10 by modified' selects on the same axis it displays), else 'modified' (current attention -- dock.peek's default basis, the same rule). Pure; the ONE definition every caller (apply_since_to_forest and any direct prune_tree_to_newest_leaf_count caller) shares so the selection basis can never drift from the describe rule.,
+# ]
+def resolve_item_count_basis(
+    recent_by: str | None,
+    sort_by: str | None,
+) -> str:
+    """Resolve the recency BASIS for an item-count ``'newest'`` selection.
+
+    THE one rule ([ap:TVIIBN] 4d(a), the DECISION's default-basis clause):
+    ``recent_by`` wins when the caller supplied one; otherwise the
+    presentation ``sort_by`` axis when it is a timestamp (the selection then
+    measures the same axis the render is displayed by); otherwise
+    ``'modified'`` — current attention, the same default basis dock.peek's
+    recency view uses. Pure; no I/O.
+    """
+    if recent_by in SINCE_AXES:
+        return recent_by
+    if sort_by in SINCE_AXES:
+        return sort_by
+    return "modified"
+
+
+# @beacon[
+#   id=since-policy@prune-tree-to-newest-leaf-count,
+#   slice_labels=nexus--md-preview,glimpse-render,
+#   kind=ast,
+#   comment=[ap:TVIIBN] 4d(a) the 'newest N' SELECTION prune (beside prune_tree_to_last_leaf_count, never instead of it): keeps the N NEWEST leaf branches by branch_timestamp_key on the resolved recency basis (the SAME branch-date rule the sort and the date pivots share, so selection and sort can never disagree on a branch's date), whatever the presentation sort direction -- sort_direction only orders, never chooses (Dan's ruling). Ranking is newest-first with ties keeping document order; a branch with no resolvable timestamp ranks AFTER every dated branch (and is selected only when N exceeds the dated count), mirroring dock.peek's missing-timestamps-sink-last rule. Rebuilds via the SHARED _rebuild_forest_from_kept_leaves so the SURVIVORS keep the forest's CURRENT order (selection never reorders; display order stays with the caller's sort). When N >= leaf count the whole forest is returned unchanged; counts LEAVES only via the SHARED collect_leaf_branches. Pure; inputs never mutated.,
+# ]
+def prune_tree_to_newest_leaf_count(
+    nodes: list[dict[str, Any]] | None,
+    *,
+    count: int,
+    basis: str,
+    cache_by_id: dict[str, dict[str, Any]] | None,
+) -> list[dict[str, Any]] | None:
+    """Keep only the NEWEST ``count`` leaf branches of the final forest.
+
+    The ``'newest N'`` selection prune ([ap:TVIIBN] 4d(a)). Unlike the
+    positional :func:`prune_tree_to_last_leaf_count`, this prune is defined by
+    RECENCY, not by order: each leaf branch is keyed by
+    :func:`branch_timestamp_key` on the resolved ``basis`` (``'created'`` =
+    the leaf's own createdAt, ``'modified'`` = branch-max modifiedAt — the
+    SAME branch-date rule the sort and the date pivots use), the branches are
+    ranked newest-first (ties keep document order; a branch whose timestamp
+    cannot be resolved ranks after every dated branch, mirroring dock.peek's
+    missing-timestamps-sink-last rule), and the top ``count`` survive.
+
+    The SURVIVORS keep the forest's CURRENT structure and order (rebuilt via
+    the SHARED :func:`_rebuild_forest_from_kept_leaves`): the selection never
+    reorders — under the one recency rule, ``sort_direction`` only orders what
+    is shown, never which rows were chosen. Counting is by LEAF only, via the
+    SHARED :func:`collect_leaf_branches` (a subtree with K leaves consumes K
+    of the count). When ``count`` >= the number of leaves the whole forest is
+    returned unchanged. Returns a NEW forest; inputs never mutated; ``[]``
+    only when the forest has no leaves at all.
+    """
+    if not nodes:
+        return nodes
+    try:
+        n = int(count)
+    except (TypeError, ValueError):
+        return nodes
+    if n <= 0:
+        return []
+    branches = collect_leaf_branches(nodes)
+    if not branches:
+        return []
+    if n >= len(branches):
+        # Nothing to trim: every leaf survives the selection. Return the
+        # forest unchanged (identical structure + order, same as the
+        # positional prune's identity short-circuit).
+        return nodes
+    cache = cache_by_id or {}
+    dated: list[tuple[int, int, list[tuple[str, dict[str, Any]]]]] = []
+    undated: list[list[tuple[str, dict[str, Any]]]] = []
+    for doc_index, branch in enumerate(branches):
+        key = branch_timestamp_key(branch, sort_by=basis, cache_by_id=cache)
+        if key is None:
+            undated.append(branch)
+        else:
+            # Negate the key so a plain ascending sort ranks NEWEST first;
+            # the doc_index tiebreak keeps document order among equal keys.
+            dated.append((-key, doc_index, branch))
+    dated.sort(key=lambda item: (item[0], item[1]))
+    ranked = [branch for (_k, _i, branch) in dated] + undated
+    kept_leaf_objs = {id(branch[-1][1]) for branch in ranked[:n]}
     return _rebuild_forest_from_kept_leaves(nodes, kept_leaf_objs)
 
 
@@ -1050,7 +1215,10 @@ def classify_since_token(token: Any) -> dict[str, Any]:
             "error": None,
         }
 
-    # Form C: item-count ("last N") -- orthogonal to the sort AND the axis.
+    # Form C: item-count ("last N" / "newest N" / positional "bottom N") --
+    # orthogonal to the sort AND the axis. The keyword's SELECTION routing is
+    # the codec's job ([ap:TVIIBN] 4d(a)); this classifier only cares about
+    # the form + the count being well-formed.
     if is_item_count_token(tok):
         n = parse_since_item_count(tok)
         return {
@@ -1060,8 +1228,9 @@ def classify_since_token(token: Any) -> dict[str, Any]:
             "error": (
                 None if n is not None else (
                     f"Could not parse recent={tok!r} as an item count. Use "
-                    "'last N' or 'newest N' (a positive integer), e.g. "
-                    "'last 10', 'newest 10' or 'last 10 items'."
+                    "'last N' or 'newest N' (the N newest, a positive "
+                    "integer), the positional 'bottom N', or '... N items', "
+                    "e.g. 'last 10', 'newest 10', 'bottom 10 items'."
                 )
             ),
         }
@@ -1095,7 +1264,7 @@ def classify_since_token(token: Any) -> dict[str, Any]:
 #   id=since-policy@apply-since-to-forest,
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=Object-only `since` orchestrator: given an already-final forest + SinceSpec|None, it reads the object's form/axis/direction/count/window_seconds fields, computes the pivot when needed, runs the matching prune, and builds the since_applied echo. Token grammar is edge-only and is not visible here. Pure; no I/O (curated pivot is injected, not computed here).,
+#   comment=Object-only `since` orchestrator: given an already-final forest + SinceSpec|None, it reads the object's form/axis/direction/count/window_seconds/selection fields, computes the pivot when needed, runs the matching prune, and builds the since_applied echo. recent_by (optional, [ap:TVIIBN] 4d(a)) is the caller's explicit recency basis for a 'newest' item_count selection -- resolve_item_count_basis resolves it against the presentation sort. Token grammar is edge-only and is not visible here. Pure; no I/O (curated pivot is injected, not computed here).,
 # ]
 def apply_since_to_forest(
     nodes: list[dict[str, Any]] | None,
@@ -1105,6 +1274,7 @@ def apply_since_to_forest(
     direction: str,
     cache_by_id: dict[str, dict[str, Any]] | None,
     curated_pivot_ts: int | None = None,
+    recent_by: str | None = None,
 ) -> tuple[list[dict[str, Any]] | None, dict[str, Any] | None, str | None]:
     """Apply a SinceSpec to an already-final, already-sorted forest.
 
@@ -1117,12 +1287,18 @@ def apply_since_to_forest(
     nodes : the FINAL, already-sorted forest (Phase 1-4 + timestamp sort done).
     since_spec : the object-form since request. None means no since filter.
     sort_by / direction / cache_by_id : the ACTIVE sort context (needed by the
-        date forms; item-count ignores them).
+        date forms; a 'bottom' item-count ignores them; a 'newest' item-count
+        borrows only the sort AXIS as its default basis).
     curated_pivot_ts : for Form B only -- the curation high-water mark the
         SURFACE precomputed over its slice group's tag set (this pure module
         does not know slice membership). Ignored by Forms A / C. ``None`` here
         with a ``curated`` token means 'nothing curated yet' (whole forest is
         the uncurated tail -> no prune, honest echo).
+    recent_by : explicit recency basis ('created' | 'modified') for a
+        ``'newest'`` item_count selection ([ap:TVIIBN] 4d(a)). ``None`` (the
+        default) resolves to the presentation ``sort_by`` axis when it is a
+        timestamp, else ``'modified'`` -- the ONE
+        :func:`resolve_item_count_basis` rule. Ignored by the other forms.
 
     Returns
     -------
@@ -1149,12 +1325,36 @@ def apply_since_to_forest(
     since_axis = since.axis
     since_dir = since.direction
 
-    # ---- Form C: item-count ("last N") -- ORTHOGONAL to sort AND axis -------
+    # ---- Form C: item-count -- the ONE recency rule ([ap:TVIIBN] 4d(a)) ----
+    # 'last N' / 'newest N' (selection='newest') SELECT the N newest leaves by
+    # the recency basis (recent_by, else the presentation sort axis when it is
+    # a timestamp, else 'modified') -- whatever the presentation direction;
+    # sort_direction only orders, never chooses. 'bottom N'
+    # (selection='bottom') keeps the POSITIONAL tail of the current order --
+    # the legacy behavior, and the meaning of every old wire blob.
     if since.form == "item_count":
         n = since.count
+        selection = (
+            since.selection
+            if getattr(since, "selection", None) in SINCE_ITEM_SELECTIONS
+            else "bottom"
+        )
+        if selection == "newest":
+            basis = resolve_item_count_basis(recent_by, sort_by)
+            pruned = prune_tree_to_newest_leaf_count(
+                nodes, count=n, basis=basis, cache_by_id=cache_by_id
+            )
+            out = pruned if pruned else []
+            since_applied = {
+                "form": "item_count",
+                "count": n,
+                "selection": "newest",
+                "basis": basis,
+            }
+            return out, since_applied, None
         pruned = prune_tree_to_last_leaf_count(nodes, count=n)
         out = pruned if pruned else []
-        since_applied = {"form": "item_count", "count": n}
+        since_applied = {"form": "item_count", "count": n, "selection": "bottom"}
         return out, since_applied, None
 
     # ---- Forms A / B: date pivot -- axis comes from the SINCE object, which

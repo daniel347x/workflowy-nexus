@@ -750,7 +750,13 @@ def test_estate_registered_in_the_glimpse_family():
     assert spec.async_mode == "never"
     assert spec.param_aliases == {"since": "recent", "tail": "recent"}
     # U01 adds declared simple-form failures; retain the exact vocabulary lock.
-    assert spec.domain_error_codes == ("glimpse_request_failed", *srv.SIMPLE_FORM_ERROR_CODES)
+    # [ap:TVIIBN] 4d(a): the estate's call-level view overrides also declare
+    # the loud sort_direction rule.
+    assert spec.domain_error_codes == (
+        "glimpse_request_failed",
+        srv._SORT_DIRECTION_WITHOUT_SORT_BY_ERROR,
+        *srv.SIMPLE_FORM_ERROR_CODES,
+    )
     props = spec.params_schema["properties"]
     assert tuple(spec.params_schema["required"]) == ("handle",)
     assert spec.params_schema["additionalProperties"] is False

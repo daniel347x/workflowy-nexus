@@ -38,7 +38,14 @@ def test_lightning_registry_inventory_and_describe_contract():
         spec = registry.resolve(verb)
         assert spec.side_effects == ("render", "modal_push", "artifact_write")
         assert spec.async_mode == "never"
-        assert spec.domain_error_codes == ("lightning_request_failed",)
+        # [ap:TVIIBN] 4d(a): every render verb declares the loud
+        # sort_direction rule. (gather has no sort_direction property, so its
+        # schema can never carry one past validation and stays as it was.)
+        assert spec.domain_error_codes == (
+            "lightning_request_failed",
+            server._SORT_DIRECTION_WITHOUT_SORT_BY_ERROR,
+        )
+    assert registry.resolve("gather").domain_error_codes == ("lightning_request_failed",)
 
     index = registry.describe_index()
     assert [row["verb"] for row in index["operations"]] == [
@@ -134,6 +141,8 @@ def test_lightning_four_verbs_translate_to_one_legacy_authority(monkeypatch):
         "sort_by": "created",
         "sort_direction": "desc",
         "since": "last 4",
+        # [ap:TVIIBN] 4d(a): the recency basis rides the impl kwargs.
+        "recent_by": None,
         "output_file": "out.md",
     }
 
@@ -171,6 +180,8 @@ def test_lightning_four_verbs_translate_to_one_legacy_authority(monkeypatch):
         "sort_by": None,
         "sort_direction": "asc",
         "since": "1w",
+        # [ap:TVIIBN] 4d(a): the recency basis rides the impl kwargs.
+        "recent_by": None,
         "output_file": None,
     }
 
