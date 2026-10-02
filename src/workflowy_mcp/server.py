@@ -221,6 +221,7 @@ from .mcp_api_registry import (
     make_error,
     make_job_record,
     make_mutation_ack,
+    stub_empty_text_result,
 )
 from .snippet_view import (
     SnippetViewOptions,
@@ -9647,7 +9648,7 @@ def _legacy_admission_spec(tool_name: str, call_kwargs: dict) -> Any:
 #   id=coherence@legacy-tool-boundary-wrapper,
 #   slice_labels=nexus--mcp-api,ra-coherence,ra-workflowy-cache,
 #   kind=ast,
-#   comment=S03-CR-03 legacy-profile boundary migration: the selectable 'legacy' MCP profile is a first-class migrated surface — every cache-backed legacy tool is wrapped in ONE journal-adoption cache_operation_boundary at FastMCP registration (never a boundaryless loud failure, never a fail-soft cache-less render); cache-free legacy tools (system.* and slice-group CRUD equivalents per LEGACY_TOOL_MAPPING) keep zero-coherence-work contracts. Profile-inactive behavior is the unchanged identity decorator. S04: the same shared hard-stop admission gate and read advisory apply here too (resolved mode-aware through LEGACY_TOOL_MAPPING), with the legacy typed failure shape for refusals. S04 Remediation Chain 5 (expanded item 3): the canonical lookup is repaired (derived from LegacyToolMapping.routes — the gate is now LIVE for every legacy mutation tool) and the read advisory is shaped INSIDE the boundary while the captured status is live, with the glimpse/lightning_rod family skip (internal render seams own provenance).,
+#   comment=S03-CR-03 legacy-profile boundary migration: the selectable 'legacy' MCP profile is a first-class migrated surface — every cache-backed legacy tool is wrapped in ONE journal-adoption cache_operation_boundary at FastMCP registration (never a boundaryless loud failure, never a fail-soft cache-less render); cache-free legacy tools (system.* and slice-group CRUD equivalents per LEGACY_TOOL_MAPPING) keep zero-coherence-work contracts. Profile-inactive behavior is the unchanged identity decorator. S04: the same shared hard-stop admission gate and read advisory apply here too (resolved mode-aware through LEGACY_TOOL_MAPPING), with the legacy typed failure shape for refusals. S04 Remediation Chain 5 (expanded item 3): the canonical lookup is repaired (derived from LegacyToolMapping.routes — the gate is now LIVE for every legacy mutation tool) and the read advisory is shaped INSIDE the boundary while the captured status is live, with the glimpse/lightning_rod family skip (internal render seams own provenance). 9a ([ap:G2UALX]): the ONE empty-output stub (stub_empty_text_result) runs on the raw handler result BEFORE the advisory, so the legacy surface delivers the literal '(empty)' exactly as the consolidated funnel does.,
 # ]
 def _wrap_legacy_cache_operation_boundary(func: Any, tool_name: str) -> Any:
     """Wrap one cache-backed legacy tool in the S03 §7.1 operation boundary.
@@ -9693,6 +9694,12 @@ def _wrap_legacy_cache_operation_boundary(func: Any, tool_name: str) -> Any:
                 result = func(*args, **kwargs)
                 if inspect.isawaitable(result):
                     result = await result
+                # 9a ([ap:G2UALX]): the empty-output stub at the legacy
+                # profile's single public seam -- same helper, same order as
+                # the consolidated funnel: raw handler result first, advisory
+                # after, so a prepended advisory can never hide a blank body
+                # from the stub.
+                result = stub_empty_text_result(result)
                 if (
                     spec is not None
                     and spec.cache_backed
