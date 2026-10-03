@@ -2607,6 +2607,13 @@
                 (localPostfixes && localPostfixes.length) ? localPostfixes : ['local'],
               note_session_favorite_postfixes:
                 (favoritePostfixes && favoritePostfixes.length) ? favoritePostfixes : ['fav'],
+              // Archive Reads: the ONE folder NEXUS reads export archives
+              // from; the daemon remembers the last value it saw here, so
+              // archive reads never need a connected tab.
+              archive_folder:
+                typeof extensionSettings.archive_folder === 'string'
+                  ? extensionSettings.archive_folder.trim()
+                  : '',
               request_id: request.request_id,
             };
             ws.send(JSON.stringify(reply));

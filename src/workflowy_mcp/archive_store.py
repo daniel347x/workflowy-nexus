@@ -150,7 +150,9 @@ class ArchiveOverlay:
 # The remembered archive folder (§4.10 — the daemon's memory; Axiom 15)
 # ---------------------------------------------------------------------------
 
-_REMEMBERED_FOLDER_LOCK = threading.Lock()
+# Reentrant: remember_archive_folder_from_reply holds it while calling
+# read_remembered_archive_folder() for the once-per-process cold load.
+_REMEMBERED_FOLDER_LOCK = threading.RLock()
 _REMEMBERED_FOLDER_LOADED = False
 _REMEMBERED_FOLDER_VALUE = ""
 _REMEMBERED_FOLDER_LEARNED_AT: "str | None" = None
@@ -212,6 +214,13 @@ def remembered_archive_folder_learned_at() -> "str | None":
         return _REMEMBERED_FOLDER_LEARNED_AT
 
 
+# @beacon[
+#   id=nexus-archives@remember-archive-folder,
+#   role=remember_archive_folder_from_reply(reply),
+#   slice_labels=nexus--archives,nexus--config,
+#   kind=ast,
+#   comment=§4.10 (Axiom 15): the daemon's memory of the extension's archive_folder option, called from _resolve_note_session_config right after every settings reply. A reply without the key (an older extension) changes nothing; a changed trimmed value updates the in-memory value AT ONCE and rewrites archive_folder.json in the runtime dir atomically ({"archive_folder", "learned_at"}) — UNLESS the current operation is augmented, in which case the file write DEFERS to the next non-augmented settings read (the dirty flag flushes even on an unchanged value; Axiom 5, E36). Every archive read uses the remembered value; no archive read ever performs a settings round trip.,
+# ]
 def remember_archive_folder_from_reply(reply: Any) -> None:
     """Learn the extension's ``archive_folder`` from one settings reply (§4.10).
 
@@ -903,9 +912,9 @@ class ArchiveStore:
 
     def mount_target(self, archive: str) -> "dict[str, Any] | None":
         """The named file's mount facts (§U3 D5): ``{"name", "path",
-        "document", "scope", "mount_parent_id"}`` or ``None`` when no file
-        of that name is listed.  The document is the store's parsed
-        document — :func:`with_mount_parent` never mutates it."""
+        "document", "scope", "mount_parent_id", "reason"}`` or ``None``
+        when no file of that name is listed.  The document is the store's
+        parsed document — :func:`with_mount_parent` never mutates it."""
 
         self.ensure_loaded()
         with self._mutex:
@@ -917,7 +926,96 @@ class ArchiveStore:
                         "document": parsed["document"],
                         "scope": parsed["scope"],
                         "mount_parent_id": parsed["mount_parent_id"],
+                        "reason": parsed.get("reason") or "",
                     }
+            return None
+
+    def holding_archive_of(self, record_id: str) -> "tuple[str, str] | None":
+        """``(path, name)`` of the archive whose VISIBLE record is
+        ``record_id`` (for the current live generation), or None — the
+        mount verb's inside-self and cycle checks' first question."""
+
+        try:
+            self.ensure_loaded()
+            from .coherence.operation_cache import current_operation_cache
+
+            snapshot = current_operation_cache(required=False)
+            live_view = snapshot.view if snapshot is not None else None
+            if live_view is None:
+                return None
+            with self._mutex:
+                for item in self._classify(live_view):
+                    if item["state"] not in (FILE_STATE_ACTIVE, FILE_STATE_ORPHANED):
+                        continue
+                    for record in item.get("visible_records") or ():
+                        if str(record.get("id")) == str(record_id):
+                            return (item["path"], item["name"])
+            return None
+        except Exception:  # noqa: BLE001 - the check never raises
+            return None
+
+    def mount_cycle_check(
+        self, archive_path: str, parent_id: str
+    ) -> "str | None":
+        """The §5.11 cycle check: would planting ``archive_path``'s root
+        under ``parent_id`` close a cycle?
+
+        Walks the merged live+archived ancestor chain OF ``parent_id``
+        (the same edges :func:`_planted_chains` walks); when the chain
+        reaches a visible record of ``archive_path`` itself, the mount
+        would make the archive an ancestor of its own root.  Returns the
+        NAME of the first other archive on that chain (the §5.11
+        ``{other}``), or ``None``.  Never raises; never writes.
+        """
+
+        try:
+            self.ensure_loaded()
+            from .coherence.operation_cache import current_operation_cache
+
+            snapshot = current_operation_cache(required=False)
+            live_view = snapshot.view if snapshot is not None else None
+            if live_view is None:
+                return None
+            with self._mutex:
+                parsed = self._classify(live_view)
+            live_nodes = live_view.nodes_by_id
+            archived_by_id: "dict[str, dict[str, Any]]" = {}
+            root_planting: "dict[str, str | None]" = {}
+            holder_of: "dict[str, tuple[str, str]]" = {}  # id -> (path, name)
+            for item in parsed:
+                if item["state"] in (FILE_STATE_ACTIVE, FILE_STATE_ORPHANED):
+                    for record in item.get("visible_records") or ():
+                        rid = str(record.get("id"))
+                        archived_by_id[rid] = record
+                        holder_of[rid] = (item["path"], item["name"])
+                    for rid in item["root_ids"]:
+                        root_planting[str(rid)] = item.get("planted_parent_id")
+            node: "str | None" = str(parent_id)
+            visited: "set[str]" = set()
+            first_other: "str | None" = None
+            hops = 0
+            while node and node not in visited and hops < 100000:
+                visited.add(node)
+                holder = holder_of.get(node)
+                if holder is not None:
+                    if holder[0] == archive_path:
+                        return first_other or holder[1]
+                    if first_other is None:
+                        first_other = holder[1]
+                live = live_nodes.get(node)
+                if isinstance(live, Mapping):
+                    parent = live.get("parent_id") or live.get("parentId")
+                elif node in root_planting:
+                    parent = root_planting[node]
+                else:
+                    record = archived_by_id.get(node)
+                    if record is None:
+                        break
+                    parent = record.get("parent_id") or record.get("parentId")
+                node = str(parent) if parent else None
+                hops += 1
+            return None
+        except Exception:  # noqa: BLE001 - the check never raises
             return None
 
     def write_mount_parent(self, archive: str, parent_id: "str | None") -> dict:

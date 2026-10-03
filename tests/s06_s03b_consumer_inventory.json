@@ -28,7 +28,7 @@
     },
     "load_nodes_by_id_from_cache(": {
       "src/workflowy_mcp/client/api_client_nexus.py": 8,
-      "src/workflowy_mcp/server.py": 3
+      "src/workflowy_mcp/server.py": 4
     }
   },
   "deleted_consumers_absent": {

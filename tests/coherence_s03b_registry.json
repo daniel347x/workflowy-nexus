@@ -586,6 +586,13 @@
       "first_side_effect": "handler invocation (job creation / governor acquisition / API send / config write / disk mutation)",
       "recheck": "async-mode jobs recheck inside the dispatched task (_start_background_job runner)"
     },
+    "mcp:system.archives.mount": {
+      "class": "refuse_under_hard_dirt",
+      "gate": "_mcp_mutation_admission (dispatch_operation hook)",
+      "owner": "MCP family front 'system' (dispatch_operation)",
+      "first_side_effect": "handler invocation (archive-file disk write via the format authority; parent resolved from the /nodes-export cache)",
+      "recheck": "none — synchronous, single archive-file write; a stale cache would plant the archive under the wrong parent, so hard dirt refuses"
+    },
     "mcp:system.cache.refresh": {
       "class": "proceed_exception",
       "gate": "no gate — §7.2 recovery/control exception: the recovery authority itself must proceed (hard-dirty recovery refreshes ignore the skip toggle unconditionally)",

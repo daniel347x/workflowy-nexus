@@ -100,6 +100,8 @@ from .carto_job_governance import (  # noqa: E402
 from .archive_texts import (  # noqa: E402
     ARCHIVE_AUTO_SENTENCE as _ARCHIVE_AUTO_SENTENCE,
     ARCHIVE_FAMILY_SENTENCE as _ARCHIVE_FAMILY_SENTENCE_SERVER,
+    ARCHIVES_LIST_SUMMARY,
+    ARCHIVES_MOUNT_SUMMARY,
     BEACON_FAMILY_SENTENCE as _BEACON_FAMILY_SENTENCE_SERVER,
     INCLUDE_ARCHIVES_PROPERTY as _INCLUDE_ARCHIVES_PROPERTY,
 )
@@ -15700,6 +15702,293 @@ async def _system_ping_impl() -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# Archive Reads U3 — the archive inventory and mount verbs (§U3.2 D4–D5)
+# ---------------------------------------------------------------------------
+
+
+def _archives_inventory_row_text(entry) -> str:
+    """One §5.12 compact inventory row (fields per §U3.2 D4)."""
+
+    root_id = entry.root_ids[0] if entry.root_ids else ""
+    root_display = root_id[:8] if root_id else "-"
+    if entry.root_ap_id:
+        root_display = f"{root_display} [ap:{entry.root_ap_id}]"
+    planted = "top level"
+    if entry.planted_parent_id:
+        planted = f"{entry.planted_parent_id[:8]} {entry.planted_under_name or ''}".strip()
+    source_parent = entry.source_parent_id[:8] if entry.source_parent_id else "-"
+    mount_parent = entry.mount_parent_id[:8] if entry.mount_parent_id else "-"
+    return (
+        f"{entry.name} · {entry.state} · {entry.reason or '-'}"
+        f" · name: {entry.archive_name or '-'}"
+        f" · exported {entry.exported_at or '-'}"
+        f" · scope {entry.scope or '-'}"
+        f" · root {root_display}"
+        f" · {entry.node_count} node(s), {entry.visible_count} visible"
+        f" · planted under {planted}"
+        f" · source parent {source_parent} · mount parent {mount_parent}"
+    )
+
+
+def _archives_inventory_row_dict(entry) -> dict:
+    """One full-detail inventory row: exactly the §U3.2 D4 fields."""
+
+    root_id = entry.root_ids[0] if entry.root_ids else None
+    root_display = root_id[:8] if root_id else None
+    if root_display and entry.root_ap_id:
+        root_display = f"{root_display} [ap:{entry.root_ap_id}]"
+    if entry.planted_parent_id:
+        planted_under = (
+            f"{entry.planted_parent_id[:8]} {entry.planted_under_name or ''}".strip()
+        )
+    else:
+        planted_under = "top level"
+    return {
+        "file": entry.name,
+        "state": entry.state,
+        "reason": entry.reason,
+        "archive_name": entry.archive_name,
+        "exported_at": entry.exported_at,
+        "scope": entry.scope,
+        "root": root_display,
+        "node_count": entry.node_count,
+        "visible_count": entry.visible_count,
+        "planted_under": planted_under,
+        "source_parent_id": entry.source_parent_id,
+        "mount_parent_id": entry.mount_parent_id,
+    }
+
+
+async def _archives_settings_pull_once() -> None:
+    """The zero-wait settings read (§U3.2 D4): when a tab is connected,
+    read the extension settings once (no grace wait) and remember the
+    reported archive folder; with no tab, or on any failure, fall back to
+    the remembered value silently.  Never raises, never waits."""
+
+    import os as _os
+
+    try:
+        client = get_client()
+        ws_conn, ws_queue = await get_ws_connection_with_grace_wait(max_wait_seconds=0.0)
+        if not (ws_conn and ws_queue):
+            return
+        reply = await client.get_extension_settings(
+            ws_connection=ws_conn,
+            ws_queue=ws_queue,
+            target_tab=None,
+            tab_optional=True,
+            timeout_s=float(_os.getenv("WORKFLOWY_GLIMPSE_WS_GRACE_S", "6.0")),
+        )
+        from .archive_store import remember_archive_folder_from_reply
+
+        remember_archive_folder_from_reply(reply)
+    except Exception:  # noqa: BLE001 - the pull is best-effort (E11)
+        return
+
+
+# @beacon[
+#   id=nexus-archives@system-archives-list,
+#   role=⚡ _system_archives_list_impl(detail),
+#   slice_labels=nexus--archives,nexus--mcp-api,
+#   kind=ast,
+#   comment=system.archives.list (§U3.2 D4, §5.12): EVERY *.json in the archive folder as one row with exactly one state and its reason — active / orphaned / dormant / superseded / skipped (whole vault) / unreadable — via the ONE store inventory (which classifies per live generation and lists everything even when nothing is visible, unlike the overlay). One zero-wait settings read when a tab is connected (remembering the reported folder), else the remembered value; it NEVER waits for a tab. detail=compact (default): §5.12's one header line + one line per file; detail=full: the folder/folder_source/learned_at/files dict. The summary is §5.7 — the canonical doctrine.,
+# ]
+async def _system_archives_list_impl(detail: str = "compact") -> Any:
+    """The archive inventory (``system.archives.list``)."""
+
+    from .archive_store import (
+        get_archive_store,
+        read_remembered_archive_folder,
+        remembered_archive_folder_learned_at,
+    )
+    from .archive_texts import archives_inventory_header
+
+    if detail not in ("compact", "full", None):
+        return make_error(
+            family="system",
+            operation="system.archives.list",
+            code="invalid_enum_value",
+            message="detail must be 'compact' or 'full'.",
+            operation_spec=SYSTEM_REGISTRY.resolve("archives.list"),
+        )
+    await _archives_settings_pull_once()
+    store = get_archive_store()
+    entries = store.inventory()
+    counts = {"total": len(entries)}
+    for entry in entries:
+        counts[entry.state] = counts.get(entry.state, 0) + 1
+    folder = read_remembered_archive_folder()
+    learned_at = remembered_archive_folder_learned_at()
+    if detail == "full":
+        return {
+            "success": True,
+            "folder": folder or None,
+            "folder_source": "remembered (the GLIMPSE extension's Archive folder option)",
+            "learned_at": learned_at,
+            "files": [_archives_inventory_row_dict(entry) for entry in entries],
+        }
+    lines = [archives_inventory_header(folder, learned_at, counts)]
+    for entry in entries:
+        lines.append(_archives_inventory_row_text(entry))
+    return "\n".join(lines)
+
+
+def _archives_mount_error(message: str) -> dict:
+    """§5.11's refusal envelope: code invalid_parameter_value, nothing
+    written."""
+
+    return make_error(
+        family="system",
+        operation="system.archives.mount",
+        code="invalid_parameter_value",
+        message=message,
+        operation_spec=SYSTEM_REGISTRY.resolve("archives.mount"),
+    )
+
+
+# @beacon[
+#   id=nexus-archives@system-archives-mount,
+#   role=⚡ _system_archives_mount_impl(archive, parent_handle),
+#   slice_labels=nexus--archives,nexus--mcp-api,
+#   kind=ast,
+#   comment=system.archives.mount (§U3.2 D5, §5.11): set or clear ONE archive's mount_parent_id — the parent its root is planted under when the parent it was exported from is gone. Resolves the parent LIVE first, else through the store's active overlay (an archived parent is allowed); refuses per §5.11 (no such file, unreadable, whole-vault, parent nowhere, parent inside the archive, mounting would close a cycle) with NOTHING written; otherwise the ONE sanctioned write — with_mount_parent (nodes and nodes_sha256 untouched) through the format authority, parse-back verified, written atomically, read back byte-identical or reported UNVERIFIED. Returns {success, archive, mount_parent_id, previous_mount_parent_id, verified: true}.,
+# ]
+async def _system_archives_mount_impl(
+    archive: str, parent_handle: "str | None" = None
+) -> dict:
+    """Set or clear one archive's mount point (``system.archives.mount``)."""
+
+    from .archive_context import _handle_lookup_kind, _snapshot_live_view
+    from .archive_store import (
+        get_archive_store,
+        read_remembered_archive_folder,
+    )
+    from .archive_texts import (
+        mount_cycle_text,
+        mount_no_such_archive_text,
+        mount_parent_inside_text,
+        mount_parent_nowhere_text,
+        mount_unreadable_text,
+        mount_unverified_text,
+        mount_vault_text,
+    )
+    from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
+
+    if not isinstance(archive, str) or not archive.strip():
+        return _archives_mount_error("archive must be a non-blank file name.")
+    archive = archive.strip()
+
+    store = get_archive_store()
+    folder = read_remembered_archive_folder()
+    target = store.mount_target(archive)
+    if target is None:
+        return _archives_mount_error(
+            mount_no_such_archive_text(archive, folder or "(none configured)")
+        )
+    if target["scope"] == "vault":
+        return _archives_mount_error(mount_vault_text(archive))
+    if target["document"] is None:
+        return _archives_mount_error(
+            mount_unreadable_text(archive, str(target.get("reason") or "unreadable"))
+        )
+
+    parent_id: "str | None" = None
+    if parent_handle is not None and str(parent_handle).strip():
+        supplied = str(parent_handle).strip()
+        # Live first (the ONE shared resolver over the operation's pinned
+        # map), else the store's active overlay (an archived parent is
+        # allowed) — in the Axiom-2 order: a live EXACT or clean-prefix
+        # match always wins; an EXACT archived id beats a SHAVED live
+        # match; only a total live miss falls through to the archive's
+        # unique-prefix leg.  (The fallback gate is inert here — this verb
+        # runs mode none — so the order is spelled out explicitly.)
+        try:
+            from .client.api_client_nexus import load_nodes_by_id_from_cache
+            from .coherence.operation_cache import current_operation_cache
+
+            live_nodes = load_nodes_by_id_from_cache(current_operation_cache())
+        except Exception:  # noqa: BLE001 - fall through to the overlay leg
+            live_nodes = {}
+        resolved = resolve_uuid_or_anchor_point_handle(supplied, live_nodes)
+        live_uuid = (
+            str(resolved["resolved_uuid"]) if resolved.get("resolved_uuid") else None
+        )
+        shaved = False
+        if live_uuid is not None:
+            # A shave adopted a SHORTER prefix than the caller supplied:
+            # the resolved id differs from the normalized supplied string.
+            shaved = (
+                live_uuid.replace("-", "").lower()
+                != supplied.replace("-", "").lower()
+            )
+        kind = _handle_lookup_kind(supplied)
+        if live_uuid is not None and not shaved:
+            parent_id = live_uuid
+        elif live_uuid is not None and shaved:
+            # Axiom 2: an exact archived id outranks the shave.
+            exact_hit, provenance = store.miss_lookup(
+                supplied, kind, live_view=_snapshot_live_view(), exact_only=True
+            )
+            if exact_hit and isinstance(provenance, dict):
+                parent_id = str(exact_hit)
+            else:
+                parent_id = live_uuid
+        elif resolved.get("candidates"):
+            return make_error(
+                family="system",
+                operation="system.archives.mount",
+                code="invalid_parameter_value",
+                message=(
+                    f"archives.mount: parent {supplied!r} is ambiguous: "
+                    f"{[row.get('uuid') for row in resolved['candidates']]!r}."
+                ),
+                operation_spec=SYSTEM_REGISTRY.resolve("archives.mount"),
+            )
+        else:
+            # Total live miss: the archive leg (exact or unique prefix).
+            uuid_hit, provenance = store.miss_lookup(
+                supplied, kind, live_view=_snapshot_live_view()
+            )
+            if uuid_hit and isinstance(provenance, dict):
+                parent_id = str(uuid_hit)
+            else:
+                return _archives_mount_error(
+                    mount_parent_nowhere_text(supplied)
+                )
+        if parent_id is not None:
+            holding = store.holding_archive_of(parent_id)
+            if holding is not None and holding[0] == target["path"]:
+                return _archives_mount_error(
+                    mount_parent_inside_text(supplied, archive)
+                )
+            # Cycle check (§5.11): the target parent's own ancestor chain,
+            # over live and archived planting edges, must never reach a
+            # record of THIS archive.
+            cycle_other = store.mount_cycle_check(target["path"], parent_id)
+            if cycle_other is not None:
+                return _archives_mount_error(
+                    mount_cycle_text(archive, supplied, cycle_other)
+                )
+
+    outcome = store.write_mount_parent(archive, parent_id)
+    if not outcome.get("verified"):
+        return make_error(
+            family="system",
+            operation="system.archives.mount",
+            code="operation_failed",
+            message=mount_unverified_text(archive),
+            operation_spec=SYSTEM_REGISTRY.resolve("archives.mount"),
+        )
+    return {
+        "success": True,
+        "archive": archive,
+        "mount_parent_id": parent_id,
+        "previous_mount_parent_id": outcome.get("previous_mount_parent_id"),
+        "verified": True,
+    }
+
+
 # Tool: BROKER STATUS (observability; answered by the broker itself)
 # @beacon[
 #   id=server@workflowy_broker_status,
@@ -15817,6 +16106,14 @@ def build_system_registry() -> OperationRegistry:
 
     async def _job_cancel(params: dict[str, Any]) -> dict:
         return await _system_job_cancel_impl(params["job_id"])
+
+    async def _archives_list(params: dict[str, Any]) -> Any:
+        return await _system_archives_list_impl(params.get("detail") or "compact")
+
+    async def _archives_mount(params: dict[str, Any]) -> dict:
+        return await _system_archives_mount_impl(
+            params.get("archive"), params.get("parent_handle")
+        )
 
     empty_schema = {
         "type": "object",
@@ -15963,6 +16260,97 @@ def build_system_registry() -> OperationRegistry:
             examples=({"call": {"verb": "job.cancel", "params": {"job_id": "JOB"}}, "note": "Best-effort cancellation."},),
             related=("system.job.status",),
             handler=_job_cancel,
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="system",
+            verb="archives.list",
+            cache_backed=True,
+            summary=ARCHIVES_LIST_SUMMARY,
+            side_effects=("pure_read",),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {
+                    "detail": {
+                        "type": ["string", "null"],
+                        "enum": ["compact", "full", None],
+                        "description": (
+                            "compact (default): §5.12's one header line plus one "
+                            "line per file; full: the structured {folder, "
+                            "folder_source, learned_at, files} dict with one row "
+                            "per file."
+                        ),
+                    }
+                },
+                "additionalProperties": False,
+            },
+            returns={
+                "description": (
+                    "Every *.json file in the archive folder as exactly one row: "
+                    "file, state (active · orphaned · dormant · superseded · "
+                    "skipped · unreadable), reason, archive_name, exported_at, "
+                    "scope, root (8-hex + AP-ID when the root name carries one), "
+                    "node_count, visible_count, planted_under (8-hex + name, or "
+                    "'top level'), source_parent_id, mount_parent_id. Works with "
+                    "no tab connected (the remembered folder value; one zero-wait "
+                    "settings read remembers a fresh value when a tab is up)."
+                )
+            },
+            examples=(
+                {"call": {"verb": "archives.list", "params": {}}},
+                {"call": {"verb": "archives.list", "params": {"detail": "full"}}},
+            ),
+            related=("system.archives.mount", "node.export"),
+            handler=_archives_list,
+            domain_error_codes=(),
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="system",
+            verb="archives.mount",
+            cache_backed=True,
+            summary=ARCHIVES_MOUNT_SUMMARY,
+            side_effects=("disk_mutation",),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {
+                    "archive": {
+                        "type": "string",
+                        "description": "The archive file name exactly as archives.list lists it.",
+                    },
+                    "parent_handle": {
+                        "type": ["string", "null"],
+                        "description": (
+                            "exact UUID | its 8-hex first segment | unique longer "
+                            "prefix | [ap:CORE] — resolved live first, else through "
+                            "the active archives (an archived parent is allowed); "
+                            "null clears the mount point."
+                        ),
+                    },
+                },
+                "required": ["archive"],
+                "additionalProperties": False,
+            },
+            returns={
+                "description": (
+                    "{success, archive, mount_parent_id, previous_mount_parent_id, "
+                    "verified: true} — the write touches only the archive block's "
+                    "mount_parent_id (nodes and their SHA-256 untouched), is "
+                    "parse-back verified before the write and read back "
+                    "byte-identical after; every refusal writes nothing."
+                )
+            },
+            examples=(
+                {"call": {"verb": "archives.mount", "params": {"archive": "a.json", "parent_handle": "[ap:K7M2QF]"}}},
+                {"call": {"verb": "archives.mount", "params": {"archive": "a.json", "parent_handle": None}}, "note": "Clear the mount point."},
+            ),
+            related=("system.archives.list",),
+            handler=_archives_mount,
+            domain_error_codes=("invalid_parameter_value",),
         )
     )
     return registry
@@ -26122,7 +26510,7 @@ async def glimpse(
 #   id=note-sessions@_resolve_note_session_config,
 #   slice_labels=nexus--config,nexus--anchors,
 #   kind=ast,
-#   comment=Server helper: acquire the live WS peer (grace wait) and fetch the target tab's extension settings, returning normalized (note_session_tags, global_tags, default_parent). Fails loudly if no tab is reachable. Shared by both note-session MCP tools.,
+#   comment=Server helper: acquire the live WS peer (grace wait) and fetch the target tab's extension settings, returning normalized (note_session_tags, global_tags, default_parent). Fails loudly if no tab is reachable. Shared by both note-session MCP tools. Archive Reads U3: the raw reply ALSO feeds remember_archive_folder_from_reply — the daemon's memory of the extension's archive_folder option, so archive reads never need a tab (the file write defers inside an augmented operation, Axiom 5/E36).,
 # ]
 async def _resolve_note_session_config(target_tab: str | None):
     """Resolve live note-session config from the target Workflowy tab.
@@ -26167,6 +26555,13 @@ async def _resolve_note_session_config(target_tab: str | None):
         # remains tab-specific.)
         tab_optional=True,
     )
+    # Archive Reads U3 (§4.10): learn the extension's archive folder from
+    # this reply — the daemon's memory, so archive reads never need a tab.
+    # Never raises; the file write is deferred inside an augmented
+    # operation (Axiom 5, E36).
+    from .archive_store import remember_archive_folder_from_reply
+
+    remember_archive_folder_from_reply(reply)
     note_session_tags = list(reply.get("note_session_tags") or [])
     global_tags = list(reply.get("global_tags") or [])
     default_parent = reply.get("default_note_sessions_parent") or None
