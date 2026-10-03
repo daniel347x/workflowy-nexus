@@ -21338,7 +21338,7 @@ async def _lightning_rod_from_cache(
 #   role=async _glimpse_slice_group_from_cache(slice_group, as_markdown, output_file, sort_by, sort_direction, target_tab),
 #   slice_labels=nexus--md-preview,slices,glimpse-render,
 #   kind=ast,
-#   comment=Cache-only GLIMPSE path for a slice group (no DOM/extract_dom): the content-return originator of a slice render. Reads the live slice-group config (tab-agnostic get_slice_group_config -- the ONLY WS touch, for OPTIONS not DOM), resolves the requested slice_group id-OR-name via the SHARED _resolve_slice_group_handle (exact id -> unique 'grp-' prefix -> case-insensitive name fallback -- the SAME resolver the push path uses, so the two can't drift), derives its root_uuid + active prefixes + effective sort, optionally resolves a root_uuid_override (the slice_override scope) or a stop-at-child-anchors boundary predicate, and builds ONE RenderProjectionSpec BEFORE projecting so STAGE-1 admission (exclude_completed/match_scope) is read off the spec. Runs STAGE 1 via the shared funnel build_stage1_base_tree (Phase 1 membership -> Phase 2 plan -> Phase 3 collapse/expand -> Phase 4 zombie prune), computes the curated pivot when since='curated', then hands the base tree + the SAME spec to the shared STAGE-2 tail render_stage2_filter_sort. active_prefixes / postfix words / global_never / cache_by_id are live-config OPERANDS, deliberately NOT spec fields. Output is structurally identical to a live-DOM GLIMPSE of the same expanded slice, so a session can be initialized with no human at the Workflowy GUI.,
+#   comment=Cache-only GLIMPSE path for a slice group (no DOM/extract_dom): the content-return originator of a slice render. Reads the live slice-group config (tab-agnostic get_slice_group_config -- the ONLY WS touch, for OPTIONS not DOM), resolves the requested slice_group id-OR-name via the SHARED _resolve_slice_group_handle (exact id -> unique 'grp-' prefix -> case-insensitive name fallback -- the SAME resolver the push path uses, so the two can't drift), derives its root_uuid + active prefixes + effective sort, optionally resolves a root_uuid_override (the slice_override scope) or a stop-at-child-anchors boundary predicate, and builds ONE RenderProjectionSpec BEFORE projecting so STAGE-1 admission (exclude_completed/match_scope) is read off the spec. Runs STAGE 1 via the shared funnel build_stage1_base_tree (Phase 1 membership -> Phase 2 plan -> Phase 3 collapse/expand -> Phase 4 zombie prune), computes the curated pivot when since='curated', then hands the base tree + the SAME spec to the shared STAGE-2 tail render_stage2_filter_sort. active_prefixes / postfix words / global_never / cache_by_id are live-config OPERANDS, deliberately NOT spec fields. Output is structurally identical to a live-DOM GLIMPSE of the same expanded slice, so a session can be initialized with no human at the Workflowy GUI. Chain-1 r2 (F5): a stored root absent from the cache that names a visible archived node raises the §5.3.2 archived_node_read_only refusal in a sink operation (before any render/file work); reads keep the ordinary cache-miss error (an include-mode map holds the archived records, so the projection answers there).,
 # ]
 async def _glimpse_slice_group_from_cache(
     *,
@@ -21644,6 +21644,25 @@ async def _glimpse_slice_group_from_cache(
             "group_name": chosen.get("name"),
         }
     if final_subtree is None:
+        # Chain-1 r2 (F5, R2-W1/WO common end state): an absent STORED root
+        # that names a visible archived node refuses the SINK with the exact
+        # §5.3.2 envelope BEFORE any render or file work — the estate's
+        # named-group entries and glimpse.run's group scope inherit this
+        # seam. Reads keep today's error (an include-mode re-run projects
+        # the archived subtree from the augmented map before this branch
+        # could ever fire; a fallback re-run answers the handle).
+        from .archive_context import (
+            ARCHIVE_REFUSAL_REASONS,
+            ArchivedNodeReadOnlyError,
+            archive_miss,
+            current_archive_context,
+        )
+
+        _sink_ctx = current_archive_context()
+        if _sink_ctx is not None and _sink_ctx.reason in ARCHIVE_REFUSAL_REASONS:
+            _miss_text, _prov = archive_miss(root_uuid)
+            if _miss_text is not None:
+                raise ArchivedNodeReadOnlyError(_miss_text, extra=_prov)
         return {
             "success": False,
             "error": (
@@ -21744,7 +21763,7 @@ async def _glimpse_slice_group_from_cache(
 #   id=slice-groups@_glimpse_push_slice_to_modal,
 #   slice_labels=nexus--md-preview,slices,
 #   kind=ast,
-#   comment=PUSH-TO-MODAL path for glimpse(push_to_modal=True): instead of RETURNING the rendered content to the agent, it COMMANDS the target Workflowy tab to render the requested SERVER-SIDE SCOPE into its docked Markdown modal -- the server-push twin of a human clicking APPLY. Chain-1 W4 (F5): the funnel's resolve-HERE-before-the-round-trip doctrine now covers the render_lens cell's atom roots too -- a root naming a visible archived node raises the §5.3.2 archived_node_read_only refusal (the docked modal never serves archives), so a push can never ack success and then fail tab-side. Handles the full (slice_group, root_uuid) truth table: slice_group only (resolve id-or-name -> canonical group_id via the SHARED Layer-1 _resolve_slice_group_handle -- the SAME id/prefix/case-insensitive-name resolver _glimpse_slice_group_from_cache uses), root_uuid only (resolve prefix-tolerantly via the SHARED resolve_uuid_like_node_handle -> a RAW-DUMP push, the zero-token 'show me this anchor' command), or BOTH (slice lens scoped to an override root). All resolution happens HERE (before the round-trip) so a bad group name / missing UUID fails loudly early. Sends a Direction-A 'apply_slice_in_dock' frame carrying whichever of {group_id, root_uuid} are present + the AGENT-SUPPLIED sort/since as an EXPLICIT override (never the tab's global dock sort) via the generic _ws_request_response rail; returns the tab's ack. The tab-side dispatch invokes the ONE shared applySliceGroupIntoDock (same fn the APPLY button uses), so the dock render + (for a slice) live-GUI-sync watcher are identical to a manual Apply; a raw-dump push installs NO watcher (no search/plan). The caller (glimpse) guards a bare live-DOM push (neither scope) as the only error.,
+#   comment=PUSH-TO-MODAL path for glimpse(push_to_modal=True): instead of RETURNING the rendered content to the agent, it COMMANDS the target Workflowy tab to render the requested SERVER-SIDE SCOPE into its docked Markdown modal -- the server-push twin of a human clicking APPLY. Chain-1 W4 (F5): the funnel's resolve-HERE-before-the-round-trip doctrine now covers the render_lens cell's atom roots too -- a root naming a visible archived node raises the §5.3.2 archived_node_read_only refusal (the docked modal never serves archives), so a push can never ack success and then fail tab-side. Chain-1 r2 (R2-W2): the resolve-HERE doctrine now covers every indirect selection as well -- a render_lens GROUP atom pre-flights its group's STORED root (an explicit root_handle override is the target and wins; a bare group atom rides the stored default, so a recursive merged lens cannot hide an archived effective root), the render_symbols cell resolves its roots and runs its items through the SHARED _resolve_lightning_rod_symbol_items_from_cache router (live legs first; an archived root or item refuses before any command; items still ride verbatim per D5), and the direct slice-group cell resolves the chosen group's STORED root when no override root is present. Handles the full (slice_group, root_uuid) truth table: slice_group only (resolve id-or-name -> canonical group_id via the SHARED Layer-1 _resolve_slice_group_handle -- the SAME id/prefix/case-insensitive-name resolver _glimpse_slice_group_from_cache uses), root_uuid only (resolve prefix-tolerantly via the SHARED resolve_uuid_like_node_handle -> a RAW-DUMP push, the zero-token 'show me this anchor' command), or BOTH (slice lens scoped to an override root). All resolution happens HERE (before the round-trip) so a bad group name / missing UUID fails loudly early. Sends a Direction-A 'apply_slice_in_dock' frame carrying whichever of {group_id, root_uuid} are present + the AGENT-SUPPLIED sort/since as an EXPLICIT override (never the tab's global dock sort) via the generic _ws_request_response rail; returns the tab's ack. The tab-side dispatch invokes the ONE shared applySliceGroupIntoDock (same fn the APPLY button uses), so the dock render + (for a slice) live-GUI-sync watcher are identical to a manual Apply; a raw-dump push installs NO watcher (no search/plan). The caller (glimpse) guards a bare live-DOM push (neither scope) as the only error.,
 # ]
 async def _glimpse_push_slice_to_modal(
     *,
@@ -21919,7 +21938,12 @@ async def _glimpse_push_slice_to_modal(
             # never a success ack whose tab render then fails.  A genuinely
             # unknown root keeps today's flow (the tab's own resolution
             # surfaces it); a resolved root is unchanged (the tab re-resolves
-            # it canonically).
+            # it canonically).  Chain-1 r2 (R2-W2): a GROUP atom's EFFECTIVE
+            # root is the stored root of its group — an explicit
+            # root_handle override is the target and is checked below, but a
+            # bare group atom (root_handle omitted) rides its group's stored
+            # default, so recursive merged lenses cannot hide an archived
+            # effective root inside a group atom.
             from .lens_spec import iter_lens_atoms
             from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
 
@@ -21931,10 +21955,32 @@ async def _glimpse_push_slice_to_modal(
                 }
             except Exception:  # noqa: BLE001 - no cache: the tab's own resolution reports it
                 _lens_cache = {}
+            _lens_groups: list | None = None
             for _atom_path, _atom in iter_lens_atoms(_llens):
                 _atom_root = str(getattr(_atom, "root_handle", "") or "").strip()
                 if not _atom_root:
-                    continue
+                    _group_handle = str(
+                        getattr(_atom, "group_handle", "") or ""
+                    ).strip()
+                    if not _group_handle:
+                        continue
+                    if _lens_groups is None:
+                        try:
+                            _lens_groups = (
+                                await _resolve_slice_group_config(target_tab)
+                            )[0]
+                        except Exception:  # noqa: BLE001 - no config: the tab's own resolution reports it
+                            _lens_groups = []
+                    _chosen_group, _group_err = _resolve_slice_group_handle(
+                        _lens_groups or [], _group_handle
+                    )
+                    if not isinstance(_chosen_group, dict):
+                        continue
+                    _atom_root = str(
+                        _chosen_group.get("root_uuid") or ""
+                    ).strip()
+                    if not _atom_root:
+                        continue
                 _atom_handle = resolve_uuid_or_anchor_point_handle(
                     _atom_root, _lens_cache
                 )
@@ -22000,6 +22046,58 @@ async def _glimpse_push_slice_to_modal(
                 }
             if _descend_policy != "all":
                 return {"success": False, "error": "descend_policy='stop_at_child_anchors' is not meaningful for Lightning Rod render_symbols: symbols resolve to an explicit node set scoped by root_uuids, not a descendant walk."}
+            # Chain-1 r2 (F5, R2-W2): the push resolves its roots and items
+            # through the SAME shared authorities the MCP-return path uses —
+            # never a shape-only validation that packs an archived selection
+            # and sends it. An ARCHIVED root refuses here; an ARCHIVED item
+            # (with any live scope root) refuses through the shared router,
+            # whose live legs run first — a genuine live exact/prefix/AP/
+            # symbol match keeps W2's precedence and is never refused merely
+            # because an archive shares a UUID-shaped spelling. Items still
+            # ride VERBATIM (D5): the tab-side render re-resolves them, so a
+            # genuinely unknown item keeps today's flow.
+            from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
+
+            try:
+                _lsyms_cache = {
+                    str(n["id"]): n
+                    for n in (client._get_nodes_export_cache_nodes() or [])
+                    if isinstance(n, dict) and n.get("id")
+                }
+            except Exception:  # noqa: BLE001 - no cache: the tab's own resolution reports it
+                _lsyms_cache = {}
+            _lsyms_roots_resolved: list[str] = []
+            for _lroot in _lroots:
+                _lroot_handle = resolve_uuid_or_anchor_point_handle(
+                    _lroot, _lsyms_cache
+                )
+                if _lroot_handle.get("resolved_uuid"):
+                    _lsyms_roots_resolved.append(str(_lroot_handle["resolved_uuid"]))
+                    continue
+                from .archive_context import (
+                    ARCHIVE_REFUSAL_REASONS,
+                    ArchivedNodeReadOnlyError,
+                    archive_miss,
+                    current_archive_context,
+                )
+
+                _sink_ctx = current_archive_context()
+                if (
+                    _sink_ctx is not None
+                    and _sink_ctx.reason in ARCHIVE_REFUSAL_REASONS
+                ):
+                    _miss_text, _prov = archive_miss(_lroot)
+                    if _miss_text is not None:
+                        raise ArchivedNodeReadOnlyError(_miss_text, extra=_prov)
+            if _lsyms_roots_resolved:
+                await _resolve_lightning_rod_symbol_items_from_cache(
+                    cache_by_id=_lsyms_cache,
+                    symbols=_lsyms,
+                    resolved_roots=_lsyms_roots_resolved,
+                    suppress_tags=[],
+                    favor=_lfavor,
+                    allow_anchor_points=True,
+                )
 
     # These get filled by whichever scope(s) are present, then packed into the
     # frame. group_id/chosen stay None for a bare root_uuid push.
@@ -22047,6 +22145,52 @@ async def _glimpse_push_slice_to_modal(
                     "push it to the modal. Call list_slice_groups."
                 ),
             }
+        # Chain-1 r2 (F5, R2-W2): the group's STORED root is the push's
+        # EFFECTIVE scope when no override root rides the call — resolve it
+        # through the SAME shared primitive the override cell uses, so an
+        # archived stored root refuses the SINK with the §5.3.2 envelope
+        # before any apply_slice_in_dock command. A live override root wins
+        # and the unused archived default is never classified as the target
+        # (the override cell below owns that root); a genuinely unknown
+        # stored root keeps today's flow (the tab-side render reports it);
+        # a cache-less daemon skips the check and the command behaves
+        # exactly as before.
+        if not _root_in:
+            _stored_root = str(chosen.get("root_uuid") or "").strip()
+            if _stored_root:
+                from .client.api_client_nexus import (
+                    resolve_uuid_or_anchor_point_handle,
+                )
+
+                try:
+                    _grp_cache = {
+                        str(n["id"]): n
+                        for n in (client._get_nodes_export_cache_nodes() or [])
+                        if isinstance(n, dict) and n.get("id")
+                    }
+                except Exception:  # noqa: BLE001 - no cache: the tab's own resolution reports it
+                    _grp_cache = {}
+                _stored_handle = resolve_uuid_or_anchor_point_handle(
+                    _stored_root, _grp_cache
+                )
+                if not _stored_handle.get("resolved_uuid"):
+                    from .archive_context import (
+                        ARCHIVE_REFUSAL_REASONS,
+                        ArchivedNodeReadOnlyError,
+                        archive_miss,
+                        current_archive_context,
+                    )
+
+                    _sink_ctx = current_archive_context()
+                    if (
+                        _sink_ctx is not None
+                        and _sink_ctx.reason in ARCHIVE_REFUSAL_REASONS
+                    ):
+                        _miss_text, _prov = archive_miss(_stored_root)
+                        if _miss_text is not None:
+                            raise ArchivedNodeReadOnlyError(
+                                _miss_text, extra=_prov
+                            )
 
     # 1b) ROOT_UUID scope (bare raw-dump root, OR override root for a slice):
     #     resolve it prefix-tolerantly against the cache via the SAME shared
@@ -25012,7 +25156,7 @@ def _resolve_simple_form_from_snapshot(form, nodes, groups, vocabulary, *, insid
 #   id=saved-tabs@estate-entry-render,
 #   slice_labels=nexus--mcp-api,nexus--md-preview,saved-tabs,glimpse-render,
 #   kind=ast,
-#   comment=ONE estate entry through the EXISTING server render funnel (no new render path): a named-group entry normalizes via normalize_from_glimpse_args(group_id=<handle>, match_scope='name') — a slice spec at the group's stored root with its saved default sort/policy, resolved by the SAME _resolve_slice_group_handle glimpse(group_handle=…) uses; a spec entry deserializes via RenderProjectionSpec.from_render_spec_blob (spec VERBATIM, focus included), rides the UUID prefix-grace, then the loud focus-intent-loss check (a saved selection that collapses to None aborts the entry rather than dumping the whole scope). Both go through the ONE override+guard seam (_apply_modal_view_overrides_and_guard → with_view_overrides) and _glimpse_dispatch_spec — which honors single-row AND mode='rows' covering-subtree focus via the shared Stage-2 tail, and NEVER runs the in-band Anchor-Dock raw-dump guard (every estate entry passes as allow_anchor_dock=true by construction). Returns a flat per-entry record; every failure shape (invalid entry, unresolvable group, root_not_in_cache, stale focus, guard rejection, funnel error, unexpected exception) is a LOUD record — the caller keeps rendering the others.,
+#   comment=ONE estate entry through the EXISTING server render funnel (no new render path): a named-group entry normalizes via normalize_from_glimpse_args(group_id=<handle>, match_scope='name') — a slice spec at the group's stored root with its saved default sort/policy, resolved by the SAME _resolve_slice_group_handle glimpse(group_handle=…) uses; a spec entry deserializes via RenderProjectionSpec.from_render_spec_blob (spec VERBATIM, focus included), rides the UUID prefix-grace, then the loud focus-intent-loss check (a saved selection that collapses to None aborts the entry rather than dumping the whole scope). Both go through the ONE override+guard seam (_apply_modal_view_overrides_and_guard → with_view_overrides) and _glimpse_dispatch_spec — which honors single-row AND mode='rows' covering-subtree focus via the shared Stage-2 tail, and NEVER runs the in-band Anchor-Dock raw-dump guard (every estate entry passes as allow_anchor_dock=true by construction). Returns a flat per-entry record; every failure shape (invalid entry, unresolvable group, root_not_in_cache, stale focus, guard rejection, funnel error, unexpected exception) is a LOUD record — the caller keeps rendering the others. Chain-1 r2 (F5/R2-W1): ArchivedNodeReadOnlyError is the one re-raised exception — an entry whose root names a visible archived node refuses the WHOLE sink call with the universal envelope, never an isolated failed row an assembly could write into a delivery-success file.,
 # ]
 async def _glimpse_estate_render_entry(
     entry: EstateEntry,
@@ -25027,7 +25171,15 @@ async def _glimpse_estate_render_entry(
     cache_by_id: dict[str, dict[str, Any]],
     disk_only_markdown: bool,
 ) -> dict:
-    """Funnel one estate entry; return its flat result record (never raises)."""
+    """Funnel one estate entry; return its flat result record.
+
+    Re-raises :class:`ArchivedNodeReadOnlyError` (Chain-1 r2, F5/R2-W1): the
+    archive read-only refusal is the universal envelope's answer, never an
+    isolated failed row the caller could assemble into a delivery-success
+    file — every other failure shape stays a loud per-entry record.
+    """
+    from .archive_context import ArchivedNodeReadOnlyError
+
     rec: dict[str, Any] = {
         "index": entry.index,
         "display": entry.display_name,
@@ -25169,6 +25321,14 @@ async def _glimpse_estate_render_entry(
         else:
             rec["document"] = str(shaped)
         return rec
+    except ArchivedNodeReadOnlyError:
+        # Chain-1 r2 (F5, R2-W1): the archive read-only refusal is the
+        # ANSWER to a sink aimed at a visible archived node — the universal
+        # archived_node_read_only envelope (exact §5.3.2 text + provenance),
+        # never a per-entry failed record inside a delivery-success file and
+        # never a family-level generic failure.  Ordinary per-entry isolation
+        # is unchanged for every other failure shape.
+        raise
     except Exception as exc:  # noqa: BLE001 — per-entry isolation is the contract
         rec["error"] = f"{type(exc).__name__}: {exc}"
         return rec
