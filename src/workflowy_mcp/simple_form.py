@@ -107,6 +107,12 @@ class SimpleFormResult:
     error_code: str = ""
     error_message: str = ""
     is_simple: bool = False
+    # Archive Reads Chain-1 (W4/F5): when the failure is the archive
+    # read-only refusal (error_code == "archived_node_read_only"), the
+    # matched record's provenance dict rides here so the consumer can raise
+    # ArchivedNodeReadOnlyError with error.extra = provenance.  None for
+    # every ordinary grammar/resolution failure.
+    archive: dict | None = None
 
 
 @dataclass(frozen=True)

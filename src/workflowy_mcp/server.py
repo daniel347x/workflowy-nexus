@@ -37,7 +37,7 @@ from types import MappingProxyType
 from typing import Literal, Any, Awaitable, Callable, Iterable, Mapping
 
 from fastmcp import FastMCP
-from pydantic import ConfigDict
+from pydantic import BaseModel, ConfigDict
 
 # TypedDict MUST come from typing_extensions, NOT typing: pydantic v2 rejects
 # typing.TypedDict on Python < 3.12 (PydanticUserError at TypeAdapter build),
@@ -5800,7 +5800,7 @@ def _compose_render_scope_from_spec(
 #   id=slice-groups@_cache_root_resolution_error,
 #   slice_labels=nexus--md-preview,
 #   kind=ast,
-#   comment=PURE formatter for the ambiguous/missing error ENVELOPE returned by the cache-projection root_uuid resolution sites (the bare-root RAW-DUMP GLIMPSE, the slice-group override root, the push scope root, and Lightning Rod). Given a resolve_uuid_like_node_handle result that did NOT resolve (candidates present => ambiguous; else => missing), returns the standard {success:False, error, [candidates/matched_prefix_len/truncated], **extra} dict -- so the several sites can't DRIFT on the field set. Deliberately NOT a resolver wrapper: each caller still calls resolve_uuid_like_node_handle inline and keeps its own control flow (plain return vs await _reply) and its own error WORDING (via display/label); this only unifies the payload SHAPE. Returns None when the handle actually resolved (caller should not call it then). Pure; no I/O.,
+#   comment=PURE formatter for the ambiguous/missing error ENVELOPE returned by the cache-projection root_uuid resolution sites (the bare-root RAW-DUMP GLIMPSE, the slice-group override root, the push scope root, and Lightning Rod). Given a resolve_uuid_like_node_handle result that did NOT resolve (candidates present => ambiguous; else => missing), returns the standard {success:False, error, [candidates/matched_prefix_len/truncated], **extra} dict -- so the several sites can't DRIFT on the field set. Deliberately NOT a resolver wrapper: each caller still calls resolve_uuid_like_node_handle inline and keeps its own control flow (plain return vs await _reply) and its own error WORDING (via display/label); this only unifies the payload SHAPE. Chain-1 W4 (F5): in the MISSING branch, a refusal-reason operation (a sink, a write, an export, a purge preview) whose root names a visible archived node RAISES ArchivedNodeReadOnlyError with the exact §5.2/§5.3 text and provenance — before any file/modal/preview work; reads (reason None/flag) and no-context callers keep today's hint-only text. Returns None when the handle actually resolved (caller should not call it then). Pure; no I/O.,
 # ]
 def _cache_root_resolution_error(
     handle: dict[str, Any],
@@ -5839,6 +5839,24 @@ def _cache_root_resolution_error(
             "(and no prefix match was found). It may be mistyped, or the cache "
             "may be stale -- call workflowy_refresh_nodes_export_cache and retry."
         )
+        # Chain-1 W4 (F5, §4.7.2): a refusal-reason operation (a sink, a
+        # write, an export, a purge preview) whose ROOT names a visible
+        # archived node refuses with the exact §5.2/§5.3 text BEFORE any
+        # file/modal/preview work — never an ordinary cache-miss hint, and
+        # never a delivery-success envelope.  Reads keep today's behavior
+        # (a fallback/include answer is served by the gate and the re-run
+        # before this branch is reached; the hint teaches when the store
+        # misses), and the WS handlers that share this composer carry no
+        # operation context, so they keep today's hint-only text.
+        from .archive_context import ARCHIVE_REFUSAL_REASONS, current_archive_context
+
+        _ctx = current_archive_context()
+        if _ctx is not None and _ctx.reason in ARCHIVE_REFUSAL_REASONS:
+            from .archive_context import ArchivedNodeReadOnlyError, archive_miss
+
+            _miss_text, _prov = archive_miss(display)
+            if _miss_text is not None:
+                raise ArchivedNodeReadOnlyError(_miss_text, extra=_prov)
         # Archive Reads U2 (§5.4): an AP-shaped root miss ends with the light
         # hint (states A/B/C); UUID-shaped misses are byte-identical. The
         # shared composer serves every cache-root front — the MCP render
@@ -15852,7 +15870,7 @@ def _archives_mount_error(message: str) -> dict:
 #   role=⚡ _system_archives_mount_impl(archive, parent_handle),
 #   slice_labels=nexus--archives,nexus--mcp-api,
 #   kind=ast,
-#   comment=system.archives.mount (§U3.2 D5, §5.11): set or clear ONE archive's mount_parent_id — the parent its root is planted under when the parent it was exported from is gone. Resolves the parent LIVE first, else through the store's active overlay (an archived parent is allowed); refuses per §5.11 (no such file, unreadable, whole-vault, parent nowhere, parent inside the archive, mounting would close a cycle) with NOTHING written; otherwise the ONE sanctioned write — with_mount_parent (nodes and nodes_sha256 untouched) through the format authority, parse-back verified, written atomically, read back byte-identical or reported UNVERIFIED. Returns {success, archive, mount_parent_id, previous_mount_parent_id, verified: true}.,
+#   comment=system.archives.mount (§U3.2 D5, §5.11): set or clear ONE archive's mount_parent_id — the parent its root is planted under when the parent it was exported from is gone. Resolves the parent LIVE first (the ONE shared resolver; a unique live AP-ID match and a live clean-prefix/exact UUID match always win — Chain-1 W3/F4: a shave is told from the resolution OUTCOME via uuid_resolution_was_shave, never from string inequality, so an AP-ID input is never misclassified), else through the store's active overlay (an archived parent is allowed); only an ACTUAL corrective UUID shave is eligible for the exact-archive exception (the store's exact_only lookup); refuses per §5.11 (no such file, unreadable, whole-vault, parent nowhere, parent inside the archive, mounting would close a cycle) with NOTHING written; otherwise the ONE sanctioned write — with_mount_parent (nodes and nodes_sha256 untouched) through the format authority, parse-back verified, written atomically, read back byte-identical or reported UNVERIFIED. Returns {success, archive, mount_parent_id, previous_mount_parent_id, verified: true}.,
 # ]
 async def _system_archives_mount_impl(
     archive: str, parent_handle: "str | None" = None
@@ -15916,12 +15934,14 @@ async def _system_archives_mount_impl(
         )
         shaved = False
         if live_uuid is not None:
-            # A shave adopted a SHORTER prefix than the caller supplied:
-            # the resolved id differs from the normalized supplied string.
-            shaved = (
-                live_uuid.replace("-", "").lower()
-                != supplied.replace("-", "").lower()
-            )
+            # Chain-1 W3 (F4): a shave is told from the RESOLUTION OUTCOME,
+            # never from inequality between the supplied string and the
+            # resolved UUID — an AP-ID match (a different domain) and a live
+            # clean-prefix match are never shaves, so a unique live AP-ID
+            # parent always wins over an archived duplicate (Axiom 1/G2).
+            from .client.api_client_nexus import uuid_resolution_was_shave
+
+            shaved = uuid_resolution_was_shave(supplied, resolved)
         kind = _handle_lookup_kind(supplied)
         if live_uuid is not None and not shaved:
             parent_id = live_uuid
@@ -17569,6 +17589,13 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
     it never performs a second resolver pass and never guesses an operation by
     UUID after the fact.
 
+    Chain-1 W4 (F5): in a SINK operation (reason sink), an item that misses the
+    whole live universe and names a visible archived node RAISES the §5.3.2
+    archived_node_read_only refusal — one archived item never silently turns a
+    sink request into an empty-success selection.  Non-sink renders keep
+    today's unresolved row; the beacon mutation modes run reason 'beacon'
+    (never a refusal reason) and no-context callers keep today's row.
+
     ANCHOR-POINT ITEMS (ap:APSYMB; render-only, GATED): when
     ``allow_anchor_points`` is True (passed ONLY by the render wrapper
     :func:`_project_render_symbols_from_cache`), an item in one of the two
@@ -17703,6 +17730,25 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
 
         raw_candidate_ids = list(dict.fromkeys(raw_candidate_ids))
         if not raw_candidate_ids:
+            # Chain-1 W4 (F5, §5.3.2): a SINK operation whose item names a
+            # visible archived node refuses with the exact §5.3.2 text —
+            # resolving one item must never silently turn an archived sink
+            # request into an empty-success selection.  Non-sink renders
+            # keep today's unresolved row (a fallback re-run serves archived
+            # items), the beacon mutation modes run reason 'beacon' (never a
+            # refusal reason, Axiom 12), and no context keeps today's row.
+            from .archive_context import (
+                ARCHIVE_REFUSAL_REASONS,
+                ArchivedNodeReadOnlyError,
+                archive_miss,
+                current_archive_context,
+            )
+
+            _sink_ctx = current_archive_context()
+            if _sink_ctx is not None and _sink_ctx.reason in ARCHIVE_REFUSAL_REASONS:
+                _miss_text, _prov = archive_miss(item)
+                if _miss_text is not None:
+                    raise ArchivedNodeReadOnlyError(_miss_text, extra=_prov)
             row = {"item": item, "status": "unresolved", "candidates": []}
             unresolved_items.append({"item": item, "candidates": []})
             records.append(row)
@@ -21698,7 +21744,7 @@ async def _glimpse_slice_group_from_cache(
 #   id=slice-groups@_glimpse_push_slice_to_modal,
 #   slice_labels=nexus--md-preview,slices,
 #   kind=ast,
-#   comment=PUSH-TO-MODAL path for glimpse(push_to_modal=True): instead of RETURNING the rendered content to the agent, it COMMANDS the target Workflowy tab to render the requested SERVER-SIDE SCOPE into its docked Markdown modal -- the server-push twin of a human clicking APPLY. Handles the full (slice_group, root_uuid) truth table: slice_group only (resolve id-or-name -> canonical group_id via the SHARED Layer-1 _resolve_slice_group_handle -- the SAME id/prefix/case-insensitive-name resolver _glimpse_slice_group_from_cache uses), root_uuid only (resolve prefix-tolerantly via the SHARED resolve_uuid_like_node_handle -> a RAW-DUMP push, the zero-token 'show me this anchor' command), or BOTH (slice lens scoped to an override root). All resolution happens HERE (before the round-trip) so a bad group name / missing UUID fails loudly early. Sends a Direction-A 'apply_slice_in_dock' frame carrying whichever of {group_id, root_uuid} are present + the AGENT-SUPPLIED sort/since as an EXPLICIT override (never the tab's global dock sort) via the generic _ws_request_response rail; returns the tab's ack. The tab-side dispatch invokes the ONE shared applySliceGroupIntoDock (same fn the APPLY button uses), so the dock render + (for a slice) live-GUI-sync watcher are identical to a manual Apply; a raw-dump push installs NO watcher (no search/plan). The caller (glimpse) guards a bare live-DOM push (neither scope) as the only error.,
+#   comment=PUSH-TO-MODAL path for glimpse(push_to_modal=True): instead of RETURNING the rendered content to the agent, it COMMANDS the target Workflowy tab to render the requested SERVER-SIDE SCOPE into its docked Markdown modal -- the server-push twin of a human clicking APPLY. Chain-1 W4 (F5): the funnel's resolve-HERE-before-the-round-trip doctrine now covers the render_lens cell's atom roots too -- a root naming a visible archived node raises the §5.3.2 archived_node_read_only refusal (the docked modal never serves archives), so a push can never ack success and then fail tab-side. Handles the full (slice_group, root_uuid) truth table: slice_group only (resolve id-or-name -> canonical group_id via the SHARED Layer-1 _resolve_slice_group_handle -- the SAME id/prefix/case-insensitive-name resolver _glimpse_slice_group_from_cache uses), root_uuid only (resolve prefix-tolerantly via the SHARED resolve_uuid_like_node_handle -> a RAW-DUMP push, the zero-token 'show me this anchor' command), or BOTH (slice lens scoped to an override root). All resolution happens HERE (before the round-trip) so a bad group name / missing UUID fails loudly early. Sends a Direction-A 'apply_slice_in_dock' frame carrying whichever of {group_id, root_uuid} are present + the AGENT-SUPPLIED sort/since as an EXPLICIT override (never the tab's global dock sort) via the generic _ws_request_response rail; returns the tab's ack. The tab-side dispatch invokes the ONE shared applySliceGroupIntoDock (same fn the APPLY button uses), so the dock render + (for a slice) live-GUI-sync watcher are identical to a manual Apply; a raw-dump push installs NO watcher (no search/plan). The caller (glimpse) guards a bare live-DOM push (neither scope) as the only error.,
 # ]
 async def _glimpse_push_slice_to_modal(
     *,
@@ -21865,6 +21911,50 @@ async def _glimpse_push_slice_to_modal(
                 )
             except LensSpecError as exc:
                 return _lens_error_result(exc, None)
+            # Chain-1 W4 (F5, §5.3.2): the funnel's doctrine is that every
+            # scope resolves HERE, before the round-trip, so failures are
+            # loud and early — the lens cell's atom roots pre-flight too.  A
+            # root that names a visible archived node refuses the SINK with
+            # the §5.3.2 envelope (the docked modal never serves archives),
+            # never a success ack whose tab render then fails.  A genuinely
+            # unknown root keeps today's flow (the tab's own resolution
+            # surfaces it); a resolved root is unchanged (the tab re-resolves
+            # it canonically).
+            from .lens_spec import iter_lens_atoms
+            from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
+
+            try:
+                _lens_cache = {
+                    str(n["id"]): n
+                    for n in (client._get_nodes_export_cache_nodes() or [])
+                    if isinstance(n, dict) and n.get("id")
+                }
+            except Exception:  # noqa: BLE001 - no cache: the tab's own resolution reports it
+                _lens_cache = {}
+            for _atom_path, _atom in iter_lens_atoms(_llens):
+                _atom_root = str(getattr(_atom, "root_handle", "") or "").strip()
+                if not _atom_root:
+                    continue
+                _atom_handle = resolve_uuid_or_anchor_point_handle(
+                    _atom_root, _lens_cache
+                )
+                if _atom_handle.get("resolved_uuid"):
+                    continue
+                from .archive_context import (
+                    ARCHIVE_REFUSAL_REASONS,
+                    ArchivedNodeReadOnlyError,
+                    archive_miss,
+                    current_archive_context,
+                )
+
+                _sink_ctx = current_archive_context()
+                if (
+                    _sink_ctx is not None
+                    and _sink_ctx.reason in ARCHIVE_REFUSAL_REASONS
+                ):
+                    _miss_text, _prov = archive_miss(_atom_root)
+                    if _miss_text is not None:
+                        raise ArchivedNodeReadOnlyError(_miss_text, extra=_prov)
         elif _lmode == "render_symbols":
             # The DYNAMIC TAG-FREE BEACON SLICE push. Validate the shape here
             # (loud + early); the full resolve/scope/suppress/bucket/LCA runs
@@ -24845,6 +24935,31 @@ def _resolve_simple_form_from_snapshot(form, nodes, groups, vocabulary, *, insid
     decision = resolve_bare_string_decision(text, node_hits=node_hits, group_hits=group_hits)
     if decision.error_code:
         if decision.error_code == "simple_form_unresolved":
+            # Chain-1 W4 (F5, §4.7.2): a refusal-reason operation (an
+            # output_file sink, a write, an export, a purge preview) whose
+            # operand names a visible archived node fails with the exact
+            # §5.2/§5.3 text and the record's provenance — the consumer
+            # raises ArchivedNodeReadOnlyError from it, so an archived sink
+            # request can never become an empty-success selection.  Reads
+            # keep today's hint (the gate/re-run serves archived roots), and
+            # no context (the WS drive) keeps today's text.
+            from .archive_context import (
+                ARCHIVE_REFUSAL_REASONS,
+                archive_miss_hit,
+                current_archive_context,
+            )
+
+            _ctx = current_archive_context()
+            if _ctx is not None and _ctx.reason in ARCHIVE_REFUSAL_REASONS:
+                _text, _prov, _uuid = archive_miss_hit(text)
+                if _text is not None:
+                    return replace(
+                        form,
+                        ok=False,
+                        error_code="archived_node_read_only",
+                        error_message=_text,
+                        archive=dict(_prov or {}),
+                    ), "error"
             # Archive Reads U2 (§5.4): an AP-shaped bare-handle miss ends
             # with the light hint.  The ONE sanctioned impurity in this pure
             # interpreter: a read-only store facts fetch (folder states),
@@ -25172,6 +25287,16 @@ async def _glimpse_estate_impl(
         except Exception as exc:
             return {"success": False, "error": str(exc)}
         if not form.ok:
+            # Chain-1 W4 (F5): the archived refusal must reach the caller as
+            # the archived_node_read_only envelope (the exception mapper's
+            # kernel code), never as a family failure dict with the refusal
+            # buried in the message — and always before any sink work.
+            if form.error_code == "archived_node_read_only":
+                from .archive_context import ArchivedNodeReadOnlyError
+
+                raise ArchivedNodeReadOnlyError(
+                    form.error_message, extra=dict(form.archive or {})
+                )
             return _simple_form_failure(form)
         if role != "read_note":
             parsed = [_estate_entry_from_simple_form(form, 1)]
@@ -25181,8 +25306,15 @@ async def _glimpse_estate_impl(
             return {"success": False, "code": "simple_form_unresolved", "error": f"{parse_err}; see describe"}
 
     # ── 1) LIVE note read through the ONE node-read core ────────────────
+    from .archive_context import ArchivedNodeReadOnlyError
+
     try:
         node = await _node_read_impl(handle, False) if parsed is None else None
+    except ArchivedNodeReadOnlyError:
+        # Chain-1 W4 (F5): the archive read-only refusal is the answer — the
+        # universal envelope (code + provenance), never a wrapped dict that
+        # reads like an ordinary read failure.
+        raise
     except Exception as exc:  # noqa: BLE001 — actionable resolve/read errors
         return {
             "success": False,
@@ -25245,7 +25377,18 @@ async def _glimpse_estate_impl(
                 ready, _role = _resolve_simple_form_from_snapshot(
                     pending, cache_by_id, groups or [], vocabulary, inside_note=True,
                 )
+                if not ready.ok and ready.error_code == "archived_node_read_only":
+                    # Chain-1 W4 (F5): an archived entry refuses the WHOLE
+                    # call with the §5.2/§5.3 envelope before any render tail
+                    # or sink work — never a per-entry failed record inside a
+                    # delivery-success envelope, and never a file written
+                    # without the archived entry.
+                    raise ArchivedNodeReadOnlyError(
+                        ready.error_message, extra=dict(ready.archive or {})
+                    )
                 entry = _estate_entry_from_simple_form(ready, entry.index, original=entry)
+            except ArchivedNodeReadOnlyError:
+                raise
             except Exception as exc:
                 entry = replace(entry, valid=False, invalid_reason=str(exc))
         rec = await _glimpse_estate_render_entry(
@@ -41038,6 +41181,30 @@ def build_lightning_rod_registry() -> OperationRegistry:
                         truncated=_h.get("truncated", 0),
                     )
                 else:
+                    # Chain-1 W4 (F5, §5.3.2): a SINK operation whose item
+                    # names a visible archived node refuses with the exact
+                    # §5.3.2 text before the render (and any modal push) —
+                    # never an ordinary cache-miss error that reads like a
+                    # refresh problem.  Reads keep today's behavior (the
+                    # fallback re-run serves archived items; the hint
+                    # teaches when the store misses).
+                    from .archive_context import (
+                        ARCHIVE_REFUSAL_REASONS,
+                        ArchivedNodeReadOnlyError,
+                        archive_miss,
+                        current_archive_context,
+                    )
+
+                    _sink_ctx = current_archive_context()
+                    if (
+                        _sink_ctx is not None
+                        and _sink_ctx.reason in ARCHIVE_REFUSAL_REASONS
+                    ):
+                        _miss_text, _prov = archive_miss(str(_handle))
+                        if _miss_text is not None:
+                            raise ArchivedNodeReadOnlyError(
+                                _miss_text, extra=_prov
+                            )
                     from .archive_context import ap_miss_hint
 
                     _hint = ap_miss_hint(str(_handle))
@@ -41446,7 +41613,9 @@ def _apply_archive_banner(result: Any) -> Any:
     at least one handle, in first-answered order).  A dict result gains
     ``archive_warning`` (the lines joined by ``\\n``) and ``archived`` (the
     answered handles, in first-answered order, each with ``handle, uuid,
-    archive_file, archive_name, exported_at, archive_root``).  No archive
+    archive_file, archive_name, exported_at, archive_root``).  A pydantic
+    MODEL result (Chain-1 W1: the archived structured ``node.read``) is
+    delivered as its own field mapping plus the same two keys.  No archive
     answered, no context, or any other result shape: byte-identical return.
     """
 
@@ -41484,6 +41653,29 @@ def _apply_archive_banner(result: Any) -> Any:
                 for entry in served
             ],
         }
+    # Chain-1 W1 (F1): an archive-answered STRUCTURED read (node.read with
+    # as_raw_node=false delivers a WorkFlowyNode model) must carry the
+    # warning and the provenance too — the emoji alone proves nothing (E30).
+    # The model is delivered as its own field mapping plus the same two keys
+    # a dict result gains, so the archived structured result keeps the
+    # node's shape and gains the §5.1 story; a LIVE structured read (nothing
+    # served, the common case) never reaches this branch and keeps the
+    # model object byte-identically.
+    if isinstance(result, BaseModel):
+        payload = result.model_dump(mode="json", by_alias=True)
+        payload["archive_warning"] = "\n".join(lines)
+        payload["archived"] = [
+            {
+                "handle": entry.handle,
+                "uuid": entry.uuid,
+                "archive_file": entry.archive_file,
+                "archive_name": entry.archive_name,
+                "exported_at": entry.exported_at,
+                "archive_root": entry.archive_root,
+            }
+            for entry in served
+        ]
+        return payload
     return result
 
 
@@ -41590,7 +41782,7 @@ def _apply_archive_footer(spec: Any, result: Any) -> Any:
 #   role=_mcp_operation_result_finalizer(spec, result),
 #   slice_labels=nexus--mcp-api,ra-coherence,
 #   kind=ast,
-#   comment=S04 §7.5 MCP result finalizer + Archive Reads U2 banner order + U3 footer: the coherence layers run first (handle-correction echo, then the ONE hard-barrier read advisory on cache-backed read-safe non-render results), then the archive steps — the §5.5 FOOTER first (fallback-mode success of one of the 16 flag verbs: \n + the line as the LAST string line, archives_left_out on dicts, counted from the overlay's precomputed planted chains), and the ARCHIVE BANNER drains LAST (§5.1), applied as the finalizer's final step so the ⚠️⚠️⚠️ ARCHIVED NODE line is the FIRST line of the result, above the advisory and above every resolved: correction line, on EVERY family (the two render families included: their internal seams advise, the banner still drains here). Strings gain the banner line(s) (one per archive file that answered, first-answered order) prefixed above the body; dicts gain archive_warning + archived; operations where no archive answered and nothing was left out are byte-identical.,
+#   comment=S04 §7.5 MCP result finalizer + Archive Reads U2 banner order + U3 footer: the coherence layers run first (handle-correction echo, then the ONE hard-barrier read advisory on cache-backed read-safe non-render results), then the archive steps — the §5.5 FOOTER first (fallback-mode success of one of the 16 flag verbs: \n + the line as the LAST string line, archives_left_out on dicts, counted from the overlay's precomputed planted chains), and the ARCHIVE BANNER drains LAST (§5.1), applied as the finalizer's final step so the ⚠️⚠️⚠️ ARCHIVED NODE line is the FIRST line of the result, above the advisory and above every resolved: correction line, on EVERY family (the two render families included: their internal seams advise, the banner still drains here). Strings gain the banner line(s) (one per archive file that answered, first-answered order) prefixed above the body; dicts gain archive_warning + archived; a PYDANTIC MODEL result (Chain-1 W1/F1: the archived structured node.read) is delivered as its own by-alias field mapping plus the same two keys, so an archive-answered structured read can never escape the warning; operations where no archive answered and nothing was left out are byte-identical.,
 # ]
 def _mcp_operation_result_finalizer(spec: Any, result: Any) -> Any:
     """S04 §7.5: the MCP read-advisory finalizer (post-handler, in-boundary).

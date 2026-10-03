@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Mapping
 
 # The one archive marker key.  Overlay records are shallow copies of parsed
 # archive records with this key ADDED; live records never carry it.  The
@@ -209,12 +209,77 @@ def note_archive_scope_vault() -> None:
     context.state.note_vault_scope()
 
 
+# The refusal reasons (§4.3.2 / §4.7.2): the mode-none reasons under which a
+# site that reports a handle as not found must first ask the archive-aware
+# miss and refuse an archived node.  Reads (reason None / "flag") and a
+# fallback/include context never refuse here — the gate and the re-run serve
+# archived handles instead.  One vocabulary, shared by every miss seam, so
+# no per-site reason list can drift.
+ARCHIVE_REFUSAL_REASONS = frozenset(
+    {"write", "export", "purge_preview", "sink"}
+)
+
+
+# @beacon[
+#   id=nexus-archives@is-exact-archived-id,
+#   role=is_exact_archived_id(supplied, nodes_by_id),
+#   slice_labels=nexus--archives,handle-resolution,
+#   kind=ast,
+#   comment=THE exact-archive test (E2 at every handle, rev 2 §4.4.3): is the supplied string — bracket-unwrapped and hyphen-normalized as the prefix kernel compares — EXACTLY the full id of a VISIBLE archived record? Asked by the Layer-1 UUID primitive whenever its live kernel outcome is SHAVED, in EVERY mode and with no operation context alike, so an exact archived full UUID never becomes a wrong-target shave (F2); a beacon operation never asks it (Axiom 12 — its shave stands, as before this program). Answered from the map's archive partition when the map carries one (the record marker is the authority), else through the store's ONE lookup with exact_only=True against the active overlay for the operation's live view (lazy load; no second match algorithm). Side-effect-free: never raises, never resolves, never records, never requests the re-run; with no folder configured the answer is always no (G1). Only an exact full UUID counts — a prefix that also matches an archived record never displaces a shave.
+# ]
+def is_exact_archived_id(supplied: str, nodes_by_id: Any = None) -> bool:
+    """Is ``supplied`` exactly the full id of a visible archived record?
+
+    The exact-archive test (rev 2 §4.4.3, E2): asked by the Layer-1 UUID
+    primitive whenever its live kernel outcome is a SHAVE, in every mode
+    and with no operation context alike — an exact archived full UUID
+    displaces the shave everywhere (the beacon family excepted, Axiom 12).
+    Side-effect-free: never raises, never resolves, never records anything,
+    never requests the re-run (the gate keeps that job, in the archive
+    phase only).  With no archive folder configured the answer is always
+    ``False`` (G1).
+    """
+    context = current_archive_context()
+    if context is not None and context.reason == "beacon":
+        # Axiom 12: the beacon family never consults archives — its handle
+        # resolves exactly as before this program, a shave included.
+        return False
+    from .client.api_client_nexus import unwrap_bracketed_uuid_handle
+
+    unwrapped = unwrap_bracketed_uuid_handle(
+        supplied if isinstance(supplied, str) else str(supplied or "")
+    )
+    needle = str(unwrapped).replace("-", "")
+    if len(needle) < 8:
+        return False
+    # The map's archive partition when the map carries one (an augmented
+    # operation): the record marker is the authority, so the answer holds
+    # without a visible operation context.
+    if isinstance(nodes_by_id, Mapping) and nodes_by_id:
+        for nid, node in nodes_by_id.items():
+            if is_archive_record(node) and str(nid).replace("-", "") == needle:
+                return True
+        # The map is live-only (no partition): fall through to the store.
+    try:
+        from .archive_store import get_archive_store
+
+        hit = get_archive_store().lookup(
+            str(unwrapped),
+            "uuid",
+            live_view=_snapshot_live_view(),
+            exact_only=True,
+        )
+    except Exception:  # noqa: BLE001 - the test never raises (§4.4.3)
+        return False
+    return bool(hit)
+
+
 # @beacon[
 #   id=nexus-archives@archive-fallback-gate,
 #   role=archive_fallback_gate,
 #   slice_labels=nexus--archives,handle-resolution,
 #   kind=ast,
-#   comment=THE fallback gate (§4.4.3): called by the two resolution primitives in their archive phase when the map carries no archive partition, and by the UUID primitive when its live kernel returns a SHAVED unique hit (E2 — exact_only: only an exact visible archived id beats a shave). Inert unless the current operation context's mode is 'fallback'; on a store hit it sets state.rerun_requested so the invoker re-runs the whole handler ONCE on the augmented view (§4.5) and the primitive returns unresolved. Never raises, never resolves, never returns an archived node itself: the gate is a decision, not a resolver.,
+#   comment=THE fallback gate (§4.4.3): called by the two resolution primitives ONLY in their archive phase, when the map carries no archive partition — the re-run request and nothing else (rev 2: the exact-archive case moved to the side-effect-free is_exact_archived_id, asked at the shave in every mode; the gate never fires from a live phase). Inert unless the current operation context's mode is 'fallback'; on a store hit it sets state.rerun_requested so the invoker re-runs the whole handler ONCE on the augmented view (§4.5) and the primitive returns unresolved. Never raises, never resolves, never returns an archived node itself: the gate is a decision, not a resolver.,
 # ]
 def archive_fallback_gate(
     supplied: str,
@@ -224,10 +289,12 @@ def archive_fallback_gate(
 ) -> bool:
     """Would an active archive answer this handle?  Side effect only.
 
-    Called by the two resolution primitives in their archive phase when the
-    map carries no archive partition, and by the UUID primitive when its
-    live kernel returns a SHAVED unique hit (E2).  Does nothing -- and
-    returns False -- unless the current context's mode is ``fallback``.
+    Called by the two resolution primitives in their ARCHIVE phase when the
+    map carries no archive partition — the re-run request and nothing else
+    (rev 2 §4.4.3: the exact-archive-vs-shave case is the side-effect-free
+    :func:`is_exact_archived_id`, asked at the shave in every mode; the gate
+    runs only in an archive phase, never from a live one).  Does nothing --
+    and returns False -- unless the current context's mode is ``fallback``.
     On a store hit it sets ``state.rerun_requested`` so the invoker re-runs
     the whole handler on the augmented view, and the primitive returns
     unresolved.  Never raises, never resolves, never returns an archived

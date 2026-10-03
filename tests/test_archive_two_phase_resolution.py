@@ -220,26 +220,57 @@ def test_universe_semantics(tmp_path):
     _, _, nodes = _augmented_by_id(
         tmp_path,
         [_rec(LIVE_UUID, name="live")],
-        [_rec(ARCHIVE_ONLY, name="archived only")],
+        [
+            _rec(ARCHIVE_ONLY, name="archived only"),
+            _rec(
+                ARCHIVED_UUID,
+                name="archived shared head",
+                parent_id=ARCHIVE_ONLY,
+            ),
+        ],
         ARCHIVE_ONLY,
     )
-    # EXACT hits apply in EVERY universe (Axiom 2): the archived full UUID
-    # resolves even under universe='live'
+    # Rev 2 §4.4.2 steps 2(a)/3: an archive record's key is NEVER a live
+    # exact hit -- universe='live' leaves it unresolved, even as an exact
+    # full UUID (it answers only in the archive phase).
     hit = resolve_uuid_like_node_handle(ARCHIVE_ONLY, nodes, universe="live")
-    assert hit["success"] and hit["resolved_uuid"] == ARCHIVE_ONLY
-    # a PREFIX that only the archive can answer is invisible to universe='live'
+    assert not hit["success"] and hit.get("candidates") is None
+    # ... and the exact archived UUID whose head is SHARED with a live node
+    # does not answer live either: the kernel's shave of it is discarded
+    # (E2, asked in every mode) -- no target, no correction echo.
+    hit = resolve_uuid_like_node_handle(ARCHIVED_UUID, nodes, universe="live")
+    assert not hit["success"]
+    assert drain_handle_corrections() == []
+    # a live exact and a live clean prefix still answer under universe='live'
+    hit = resolve_uuid_like_node_handle(LIVE_UUID, nodes, universe="live")
+    assert hit["success"] and hit["resolved_uuid"] == LIVE_UUID
+    hit = resolve_uuid_like_node_handle("aaaaaaaa", nodes, universe="live")
+    assert hit["success"] and hit["resolved_uuid"] == LIVE_UUID
+    # universe='live': a PREFIX that only the archive can answer is invisible
     prefix = ARCHIVE_ONLY[:16]  # no exact hit; only the archive record matches
     assert not resolve_uuid_like_node_handle(prefix, nodes, universe="live")[
         "success"
     ]
-    # universe='archive': the live handle is invisible to the kernel
-    assert not resolve_uuid_like_node_handle(LIVE_UUID[:16], nodes, universe="archive")[
+    # universe='archive': the archive phase sees the archive partition only
+    # -- a live-only handle is invisible (and the shared-head archived
+    # record answers the live head's prefix there, unique among the
+    # visible records)
+    assert not resolve_uuid_like_node_handle("eeeeeeee", nodes, universe="archive")[
         "success"
     ]
+    hit = resolve_uuid_like_node_handle(LIVE_UUID[:16], nodes, universe="archive")
+    assert hit["success"] and hit["resolved_uuid"] == ARCHIVED_UUID
+    # universe='archive': the exact archived id answers there
+    hit = resolve_uuid_like_node_handle(ARCHIVE_ONLY, nodes, universe="archive")
+    assert hit["success"] and hit["resolved_uuid"] == ARCHIVE_ONLY
     # auto (default) resolves the archived handle — exact and prefix
     assert resolve_uuid_like_node_handle(ARCHIVE_ONLY, nodes)["success"]
     hit = resolve_uuid_like_node_handle(prefix, nodes)
     assert hit["success"] and hit["resolved_uuid"] == ARCHIVE_ONLY
+    # auto: the shared-head archived exact answers AFTER the discarded shave
+    hit = resolve_uuid_like_node_handle(ARCHIVED_UUID, nodes)
+    assert hit["success"] and hit["resolved_uuid"] == ARCHIVED_UUID
+    assert drain_handle_corrections() == []
 
 
 def test_record_archive_served_only_for_archive_answers(tmp_path):
@@ -367,7 +398,17 @@ def test_gate_shaved_live_hit_discarded_exact_archived_wins(tmp_path):
     asyncio.run(_run())
 
 
-def test_gate_inert_in_mode_none(tmp_path):
+def test_exact_archive_beats_shave_in_mode_none_gate_stays_inert(tmp_path):
+    """F2 (Chain-1 W2): in mode none the exact archived UUID is never
+    corrected to the shaved live node.
+
+    The old test locked in the UNSAFE outcome (the shaved live hit standing
+    in a write context).  Rev 2 §4.4.3: the side-effect-free exact-archive
+    test is asked in EVERY mode, so the shave is discarded -- unresolved, no
+    correction echo -- and the site's archive-aware miss then refuses.  The
+    fallback GATE stays inert (it never fires outside fallback mode and
+    never from a live phase): no re-run is requested here.
+    """
     _, client = _fallback_env(
         tmp_path,
         [_rec(LIVE_UUID, name="live")],
@@ -383,14 +424,37 @@ def test_gate_inert_in_mode_none(tmp_path):
                 reason="write",
                 overlay=None,
                 state=ArchiveOperationState(),
-                operation="node.edit",
+                operation="node.delete",
             )
             with archive_operation_scope(context):
                 result = resolve_uuid_like_node_handle(ARCHIVED_UUID, live_map)
-                # the shaved live hit stands: the gate never fires
-                assert result["success"] and result["resolved_uuid"] == LIVE_UUID
+                # the shave of the exact archived id is DISCARDED: the live
+                # leg is unresolved, so the write site's archive-aware miss
+                # (not the resolver) produces the refusal.
+                assert not result["success"]
+                assert result.get("candidates") is None
+                # no correction echo for the discarded shave (E2)
+                assert drain_handle_corrections() == []
+                # the gate stays inert in mode none: no re-run request, and
+                # the refusal flows through the site's archive-aware miss
                 assert context.state.rerun_requested is False
-                assert len(drain_handle_corrections()) == 1
+
+            # the discarded shave is not a blanket rule: an altered tail that
+            # is NOT an exact archived id still shaves to the live node (the
+            # pre-existing correction behavior, W2.5).
+            async with cache_operation_boundary(client, "t"):
+                other = ARCHIVED_UUID[:-1] + "e"
+                result = resolve_uuid_like_node_handle(other, live_map)
+                assert result["success"] and result["resolved_uuid"] == LIVE_UUID
+                corrections = drain_handle_corrections()
+                assert len(corrections) == 1
+                assert corrections[0]["resolved_uuid"] == LIVE_UUID
+
+            # a clean 8-hex live prefix still identifies the live node (W2.5)
+            async with cache_operation_boundary(client, "t"):
+                result = resolve_uuid_like_node_handle("aaaaaaaa", live_map)
+                assert result["success"] and result["resolved_uuid"] == LIVE_UUID
+                assert drain_handle_corrections() == []
 
     asyncio.run(_run())
 
@@ -498,6 +562,46 @@ def test_layer3_live_symbol_beats_archived_uuid(tmp_path):
     )
     assert result["success"] and result["resolved_via"] == "symbol"
     assert result["resolved_uuid"] == LIVE_UUID
+
+    # F3 (Chain-1 W2): the FULL EXACT archived UUID whose head is SHARED
+    # with a live node -- the live UUID leg's shave of it is discarded, so
+    # the real live symbol domain still runs and wins; the archive phase
+    # never preempts it.
+    shared_env = _augmented_by_id(
+        tmp_path,
+        [_rec(LIVE_UUID, name="live"), _rec(OTHER_LIVE, name="S")],
+        [_rec(ARCHIVED_UUID, name="archived shared head")],
+        ARCHIVED_UUID,
+    )
+    shared_nodes = shared_env[2]
+    result = asyncio.run(
+        client.resolve_node_handle(
+            ARCHIVED_UUID,
+            shared_nodes,
+            allow_uuid=True,
+            allow_anchor_point=True,
+            allow_symbol=True,
+            prefer="uuid",
+            symbol_runner=_symbol_runner(OTHER_LIVE),
+        )
+    )
+    assert result["success"] and result["resolved_via"] == "symbol"
+    assert result["resolved_uuid"] == OTHER_LIVE
+    # ... and when the symbol leg also misses, the archive phase serves the
+    # exact archived id (the normal symbol-miss case, W2.5)
+    result = asyncio.run(
+        client.resolve_node_handle(
+            ARCHIVED_UUID,
+            shared_nodes,
+            allow_uuid=True,
+            allow_anchor_point=True,
+            allow_symbol=True,
+            prefer="uuid",
+            symbol_runner=_symbol_runner(None),
+        )
+    )
+    assert result["success"] and result["resolved_via"] == "uuid"
+    assert result["resolved_uuid"] == ARCHIVED_UUID
 
 
 def test_layer3_archive_uuid_after_symbol_miss(tmp_path):

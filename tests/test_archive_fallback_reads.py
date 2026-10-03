@@ -180,12 +180,39 @@ def test_node_read_archived_full_uuid_and_prefix(archive_env):
 
 
 def test_node_read_archived_structured_from_record(archive_env):
+    # Chain-1 W1 (F1): the delivered STRUCTURED result carries the exact
+    # §5.1 warning and the answered-handle/file/date/root provenance —
+    # a bare WorkFlowyNode model with only the 📦 name is not the proof
+    # (E30: a live title may begin with 📦).
     result = _node("read", {"node_id": ARCHIVED_UUID, "as_raw_node": False})
+    assert not isinstance(result, WorkFlowyNode)
+    assert isinstance(result, dict)
+    assert result["id"] == ARCHIVED_UUID
+    assert result["name"] == "[ap:ARC1] 📦 Archived root"  # the 📦 name remains
+    assert result["note"] == "archived root note"
+    assert result["parentId"] is None  # a planted root at the top level (by-alias dump)
+    warning = result["archive_warning"]
+    assert warning.startswith(BANNER_HEAD)
+    assert "(exported 2026-10-01T12:00:00Z)" in warning
+    assert "Tell the human." in warning
+    (archived,) = result["archived"]
+    assert archived["handle"] == ARCHIVED_UUID
+    assert archived["uuid"] == ARCHIVED_UUID
+    assert archived["archive_file"].endswith(".json")
+    assert archived["archive_name"]
+    assert archived["exported_at"] == "2026-10-01T12:00:00Z"
+    assert archived["archive_root"] == ARCHIVED_UUID
+
+
+def test_node_read_live_structured_keeps_model_contract(no_folder_env):
+    # W1 control: a LIVE structured read (and any no-archive result) keeps
+    # the established model contract byte-identically — the model object is
+    # delivered unchanged, with no archive keys anywhere.
+    result = _node("read", {"node_id": LIVE_UUID, "as_raw_node": False})
     assert isinstance(result, WorkFlowyNode)
-    assert result.id == ARCHIVED_UUID
-    assert result.name == "[ap:ARC1] 📦 Archived root"
-    assert result.note == "archived root note"
-    assert result.parent_id is None  # a planted root at the top level
+    assert result.id == LIVE_UUID
+    assert result.name == "live one"
+    assert result.note == "live note"
 
 
 def test_e2_exact_archived_uuid_beats_shaved_live_no_correction(archive_env):
