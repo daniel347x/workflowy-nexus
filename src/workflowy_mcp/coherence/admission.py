@@ -170,6 +170,15 @@ DISK_OPERATION_HARD_DIRT_POLICY: dict[str, dict[str, str]] = {
         "class": ADMISSION_CLASS_REFUSE_HARD_DIRT,
         "reason": "Workflowy mutation plus cache-derived footprint (F12 launch).",
     },
+    # Archive Reads U3 (§U3.2 D5): the archive mount write resolves its
+    # parent from the cache (live-first), so a stale cache could plant an
+    # archive under the wrong node — refuse under hard dirt, exactly like
+    # the beacon disk mutations.
+    "system.archives.mount": {
+        "class": ADMISSION_CLASS_REFUSE_HARD_DIRT,
+        "reason": "The parent handle resolves from the /nodes-export cache; "
+        "a stale cache could plant the archive under the wrong parent.",
+    },
 }
 
 #: §7.2 recovery/control exceptions — these proceed under hard dirt.

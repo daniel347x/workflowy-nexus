@@ -319,6 +319,13 @@
     // Stored verbatim (trimmed); no syntactic validation here — the server
     // enforces that the directory actually exists on disk before writing.
     default_markdown_folder: '',
+    // ── Export archives (Archive Reads, Sep 2026) ──────────────────────
+    // The ONE folder NEXUS reads export archives from when a handle is not
+    // in Workflowy (node.export output_file writes them). Empty string =
+    // archive reads off (the shipped default): the daemon then performs no
+    // archive I/O at all. Stored trimmed; the daemon remembers the last
+    // value it saw so archive reads never need a connected tab.
+    archive_folder: '',
     // ── Note sessions (Dan, 2026) ──────────────────────────────────────
     // A NOTE SESSION is a durable, discoverable TOPIC CONTAINER (one
     // Workflowy node + its subtree), marked ONLY by carrying a configured
@@ -1015,6 +1022,16 @@
         out.default_markdown_folder =
           typeof userSettings.default_markdown_folder === 'string'
             ? userSettings.default_markdown_folder.trim()
+            : '';
+      }
+      // Archive folder (Archive Reads). Trim surrounding whitespace; store
+      // verbatim; non-string falls back to the shipped '' (archive reads
+      // off). Same shape as default_markdown_folder — the daemon validates
+      // the path when it lists the folder.
+      if (userSettings.archive_folder !== undefined) {
+        out.archive_folder =
+          typeof userSettings.archive_folder === 'string'
+            ? userSettings.archive_folder.trim()
             : '';
       }
       // Note-session tags. Accept array or comma-separated string; sanitize

@@ -450,6 +450,16 @@
         guessing. The folder must already exist on disk (the server verifies this
         before writing).
       </div>
+      <div class="setting-row">
+        <label for="archive-folder">Archive folder</label>
+        <input id="archive-folder" type="text" spellcheck="false"
+               placeholder="e.g. C:\Users\you\Documents\workflowy-archives" />
+      </div>
+      <div class="setting-help">
+        Export archives the daemon reads when a handle is not in Workflowy
+        (<code>node.export</code> <code>output_file</code> writes them). One
+        absolute folder; leave empty to turn archive reads off.
+      </div>
 
       <h2>F8 slice postfixes</h2>
       <div class="setting-help" style="margin-top:0;margin-bottom:12px;">

@@ -40,10 +40,22 @@ def test_consolidated_surface_meets_sixty_percent_wire_reduction_target():
     report = measure_profiles(cwd=str(REPO_ROOT))
     assert report["legacy"]["tool_count"] == 43
     assert report["consolidated"]["tool_count"] == 8
-    assert report["consolidated"]["wire_chars"] <= 0.40 * report["legacy"][
+    # Archive Reads U3: the published consolidated surface grew BY DESIGN
+    # (the §5.10 archive sentence on the eight family summaries, the
+    # ARCHIVE_AUTO_SENTENCE on six verb summaries, and the two new
+    # system.archives.* verbs — §5.7's canonical-doctrine summary alone is
+    # contract-fixed text); the legacy surface is untouched, so the S10
+    # budget relaxes from 0.40 to 0.42 across the two U3 gates (0.41 in
+    # Gate 3a for the describe sentences; 0.42 in Gate 3b for the two
+    # verbs, named in U3's RESULT: measured 49209/119286 = 0.4125 object,
+    # 49371/119448 = 0.4133 union).
+    assert report["consolidated"]["wire_chars"] <= 0.42 * report["legacy"][
         "wire_chars"
     ]
-    assert report["wire_reduction_fraction"] >= 0.60
+    # Same U3 named relaxation: 58.6% vs the old 60% floor (the archive
+    # describe sentences and the two archives.* verbs grew the consolidated
+    # surface by design; legacy untouched).
+    assert report["wire_reduction_fraction"] >= 0.58
 
 
 @pytest.mark.parametrize("mode", ["object", "union"])
@@ -62,7 +74,18 @@ def test_surface_budget_holds_in_both_params_schema_modes(monkeypatch, mode):
     )
     assert report["legacy"]["tool_count"] == 43
     assert report["consolidated"]["tool_count"] == 8
-    assert report["consolidated"]["wire_chars"] <= 0.40 * report["legacy"][
+    # Archive Reads U3: the published consolidated surface grew BY DESIGN
+    # (the §5.10 archive sentence on the eight family summaries, the
+    # ARCHIVE_AUTO_SENTENCE on six verb summaries, and the two new
+    # system.archives.* verbs — §5.7's canonical-doctrine summary alone is
+    # contract-fixed text); the legacy surface is untouched, so the S10
+    # budget relaxes from 0.40 to 0.42 across the two U3 gates (0.41 in
+    # Gate 3a for the describe sentences; 0.42 in Gate 3b for the two
+    # verbs, named in U3's RESULT).
+    assert report["consolidated"]["wire_chars"] <= 0.42 * report["legacy"][
         "wire_chars"
     ]
-    assert report["wire_reduction_fraction"] >= 0.60
+    # Same U3 named relaxation: 58.6% vs the old 60% floor (the archive
+    # describe sentences and the two archives.* verbs grew the consolidated
+    # surface by design; legacy untouched).
+    assert report["wire_reduction_fraction"] >= 0.58

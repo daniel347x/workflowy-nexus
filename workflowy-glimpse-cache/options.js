@@ -60,6 +60,7 @@ const tabTitleAffixInput = document.getElementById('tab-title-affix');
 const tabTitleAffixPositionInput = document.getElementById('tab-title-affix-position');
 const tabTitleExampleEl = document.getElementById('tab-title-example');
 const defaultMarkdownFolderInput = document.getElementById('default-markdown-folder');
+const archiveFolderInput = document.getElementById('archive-folder');
 // ── Note sessions ──────────────────────────────────────────────────────────
 const noteSessionTagsInput = document.getElementById('note-session-tags');
 // LOCAL-ANCHOR postfix words (sits directly beneath the anchor-tag field in
@@ -197,6 +198,9 @@ function renderSettings() {
   }
   if (defaultMarkdownFolderInput) {
     defaultMarkdownFolderInput.value = currentSettings.default_markdown_folder || '';
+  }
+  if (archiveFolderInput) {
+    archiveFolderInput.value = currentSettings.archive_folder || '';
   }
   if (noteSessionTagsInput) {
     const tags = Array.isArray(currentSettings.note_session_tags)
@@ -604,6 +608,19 @@ if (defaultMarkdownFolderInput) {
   defaultMarkdownFolderInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       defaultMarkdownFolderInput.blur();
+    }
+  });
+}
+
+if (archiveFolderInput) {
+  // Archive folder (Archive Reads): same commit-trim-store shape as the
+  // default Markdown folder. Empty = archive reads off.
+  archiveFolderInput.addEventListener('change', () => {
+    persistSettings({ archive_folder: archiveFolderInput.value });
+  });
+  archiveFolderInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      archiveFolderInput.blur();
     }
   });
 }

@@ -130,6 +130,8 @@ def test_legacy_ping_delegate_matches_system_ping(monkeypatch):
 
 def test_real_system_registry_describe_and_examples_validate():
     registry = server.SYSTEM_REGISTRY
+    # Archive Reads U3: the two archive verbs join the system family
+    # (registered after job.cancel; describe stays last in the index).
     assert [spec.verb for spec in registry.operations()] == [
         "ping",
         "broker.status",
@@ -137,6 +139,8 @@ def test_real_system_registry_describe_and_examples_validate():
         "config.get",
         "job.status",
         "job.cancel",
+        "archives.list",
+        "archives.mount",
     ]
 
     index = registry.describe_index()
@@ -147,6 +151,8 @@ def test_real_system_registry_describe_and_examples_validate():
         "config.get",
         "job.status",
         "job.cancel",
+        "archives.list",
+        "archives.mount",
         "describe",
     ]
 
