@@ -428,6 +428,19 @@ def test_estate_named_estate_group_entry_served_under_banner(group_env, flag):
     assert "📦 Archived root #x" in result, result[:400]
 
 
+@pytest.mark.parametrize("flag", [None, True])
+def test_estate_formal_json_group_entry_served_under_banner(group_env, flag):
+    """The formal (direct-JSON) group estate entry carrier."""
+    params = {
+        "handle": json.dumps([{"alias": "ARCH", "group": "ARCH-GROUP"}])
+    }
+    if flag is not None:
+        params["include_archives"] = flag
+    result = _run(group_env, "glimpse.estate", params)
+    _assert_archive_answer(group_env, result, arch_path=group_env["arch_path"])
+    assert "📦 Archived root #x" in result, result[:400]
+
+
 def test_two_answering_archives_one_banner_line_per_file_in_order(group_env):
     """Two group roots in two different archive files, one merged lens: one
     banner line per answering file, in first-answered order, and both
