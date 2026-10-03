@@ -40838,13 +40838,17 @@ def _render_family_result_or_error(
     )
     legacy_error = result.get("error")
     declared = result.get("code")
-    # REPOSITORY VIEW (U1, §3.3): a KERNEL-OWNED declared code
-    # (invalid_parameter_combination) is honored here too -- make_error
-    # accepts kernel codes regardless of the operation's declaration, so
-    # the family envelope carries the exact code the boundary refused with.
+    # REPOSITORY VIEW (U1, §3.3): THE VIEW'S OWN refusal is honored with its
+    # exact kernel-owned code (make_error accepts kernel codes regardless of
+    # the operation's declaration). Marker-gated on purpose (A2): every
+    # other handler result -- including the pre-existing refusals that
+    # already declare this same string -- keeps today's envelope exactly.
     if isinstance(declared, str) and (
         (spec is not None and declared in spec.domain_error_codes)
-        or declared in CORE_ERROR_CODES
+        or (
+            declared == _REPOSITORY_VIEW_REFUSAL_ERROR
+            and result.get("repository_view_refusal") is True
+        )
     ):
         code = declared
     if isinstance(legacy_error, dict):
@@ -41303,6 +41307,7 @@ def build_glimpse_registry() -> OperationRegistry:
                     "success": False,
                     "code": _REPOSITORY_VIEW_REFUSAL_ERROR,
                     "error": _rv_msg,
+                    "repository_view_refusal": True,
                 },
             )
         result = await _glimpse_run_impl(
@@ -41487,6 +41492,7 @@ def build_glimpse_registry() -> OperationRegistry:
                     "success": False,
                     "code": _REPOSITORY_VIEW_REFUSAL_ERROR,
                     "error": _rv_msg,
+                    "repository_view_refusal": True,
                 },
             )
         result = await _glimpse_estate_impl(
@@ -41739,6 +41745,7 @@ def build_lightning_rod_registry() -> OperationRegistry:
                         "success": False,
                         "code": _REPOSITORY_VIEW_REFUSAL_ERROR,
                         "error": _rv_msg,
+                        "repository_view_refusal": True,
                     },
                 )
         # SELECTION-scope default per mode: the tag-search modes (gather,
