@@ -167,7 +167,7 @@ def _plan_warnings(plan: Mapping[str, Any] | None) -> tuple[str, ...]:
 #   role=ƒ evaluate_lens(node, ctx),
 #   slice_labels=nexus--mcp-api,slices,
 #   kind=ast,
-#   comment=Pure recursive LensSpec evaluator. Resolves every atom once against injected snapshots, delegates group/tags/subtree meaning to the canonical Stage-1 primitives, extracts effective leaves, performs union/intersection/ordered-difference algebra over leaf IDs only, and returns a canonicalized recipe plus exact per-atom diagnostics. A group/tags atom that OMITS its own match_scope takes ctx.default_match_scope (the surface threads 'name' for a recipe render, 'name' for sift tag atoms); an explicit per-atom match_scope always wins.,
+#   comment=Pure recursive LensSpec evaluator. Resolves every atom once against injected snapshots, delegates group/tags/subtree meaning to the canonical Stage-1 primitives, extracts effective leaves, performs union/intersection/ordered-difference algebra over leaf IDs only, and returns a canonicalized recipe plus exact per-atom diagnostics. A group/tags atom that OMITS its own match_scope takes ctx.default_match_scope (the surface threads 'name' for a recipe render, 'name' for sift tag atoms); an explicit per-atom match_scope always wins. Chain-1 r2 (F5): a sink (write/export/purge_preview) whose GROUP atom's STORED root names a visible archived node raises ArchivedNodeReadOnlyError with the universal §5.3.2 envelope — the same answer _resolve_root gives an override root — while every other resolution failure stays a path-bearing LensSpecError.,
 # ]
 def evaluate_lens(node: LensNode, ctx: LensEvalContext) -> LensEvaluation:
     """Evaluate a parsed LensSpec into its effective Stage-1 leaf set."""
@@ -240,6 +240,30 @@ def evaluate_lens(node: LensNode, ctx: LensEvalContext) -> LensEvaluation:
                     group.get("root_uuid") or group.get("root_handle") or ""
                 ).strip()
                 if not inherited_root or inherited_root not in cache:
+                    if inherited_root:
+                        # Chain-1 r2 (F5, WO common end state): a sink aimed
+                        # at a group atom whose STORED root names a visible
+                        # archived node refuses with the universal envelope
+                        # — the same answer _resolve_root gives an override
+                        # root. Everything else stays a path-bearing
+                        # LensSpecError exactly as before.
+                        from .archive_context import (
+                            ARCHIVE_REFUSAL_REASONS,
+                            ArchivedNodeReadOnlyError,
+                            archive_miss,
+                            current_archive_context,
+                        )
+
+                        _refusal_ctx = current_archive_context()
+                        if (
+                            _refusal_ctx is not None
+                            and _refusal_ctx.reason in ARCHIVE_REFUSAL_REASONS
+                        ):
+                            _miss_text, _prov = archive_miss(inherited_root)
+                            if _miss_text is not None:
+                                raise ArchivedNodeReadOnlyError(
+                                    _miss_text, extra=_prov
+                                )
                     raise _resolver_error(
                         "group_resolution_failed",
                         path,

@@ -164,6 +164,8 @@
     "src/workflowy_mcp/server.py::_classify_bulk_materialize_eligibility",
     "src/workflowy_mcp/server.py::_glimpse_push_slice_to_modal",
     "src/workflowy_mcp/server.py::_glimpse_push_slice_to_modal",
+    "src/workflowy_mcp/server.py::_glimpse_push_slice_to_modal",
+    "src/workflowy_mcp/server.py::_glimpse_push_slice_to_modal",
     "src/workflowy_mcp/server.py::_glimpse_read_modal",
     "src/workflowy_mcp/server.py::_glimpse_root_uuid_from_cache",
     "src/workflowy_mcp/server.py::_glimpse_run_impl",
