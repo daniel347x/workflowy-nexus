@@ -157,7 +157,7 @@ def _payload(result):
     return result
 
 
-def _assert_refusal(result, operation, handle, role_text=None):
+def _assert_refusal(result, operation, handle, role_text=None, file_suffix="arch.json"):
     assert result["success"] is False, (operation, result)
     error = result["error"]
     assert error["code"] == "archived_node_read_only", error
@@ -173,7 +173,7 @@ def _assert_refusal(result, operation, handle, role_text=None):
         assert "Archived nodes are never changed. No action was taken." in message
     assert "exported 2026-10-01T12:00:00Z)" in message
     extra = error.get("extra") or {}
-    assert extra.get("archive_file", "").endswith("arch.json")
+    assert extra.get("archive_file", "").endswith(file_suffix)
     assert extra.get("exported_at") == "2026-10-01T12:00:00Z"
 
 
@@ -503,3 +503,108 @@ def test_touch_archived_items_skip_batch_continues(archive_env, monkeypatch):
     assert rows[1]["status"] == "touched"
     assert rows[2]["status"] == "touched"
     assert archive_env["writes"] == []
+
+
+# ---------------------------------------------------------------------------
+# Chain-1 W2 (F2): the exact archived UUID whose head is SHARED with a live
+# node — the audit's reproduction ids. A corrective shave of it must never
+# become a write to the unrelated live node: the resolver discards the shave
+# in every mode and the site's archive-aware miss refuses/skips.
+# ---------------------------------------------------------------------------
+
+SHARED_LIVE_UUID = "aaaaaaaa-0000-0000-0000-000000000001"
+SHARED_ARCHIVED_UUID = "aaaaaaaa-0000-0000-0000-0000000000ff"
+
+
+@pytest.fixture()
+def shared_head_env(tmp_path, monkeypatch, archive_env):
+    """The audit's F2 fixture, layered on the standard env: a live node and
+    a visible archived record sharing the 8-hex head, so the live prefix
+    kernel's unique shave of the archived full UUID is reachable."""
+    document = build_archive_document(
+        [
+            _rec(
+                SHARED_ARCHIVED_UUID,
+                name="[ap:SHR1] Archived shared head",
+                note="archived shared note",
+            ),
+        ],
+        nest=_nest,
+        node_id=SHARED_ARCHIVED_UUID,
+        name="shared head archive",
+        description=None,
+        exported_at="2026-10-01T12:00:00Z",
+        source_cache=dict(SOURCE_CACHE),
+    )
+    (tmp_path / "shared.json").write_bytes(serialize_archive(document).encode("utf-8"))
+    store = ArchiveStore(folder_provider=lambda: str(tmp_path))
+    set_archive_store_for_tests(store)
+    yield {
+        "store": store,
+        "tmp_path": tmp_path,
+        "client": archive_env["client"],
+        "writes": archive_env["writes"],
+    }
+    set_archive_store_for_tests(None)
+
+
+def test_delete_exact_archived_shared_head_refuses_not_corrects(shared_head_env):
+    # node.delete(A) — A's exact full UUID — records ZERO transport calls and
+    # returns the archive refusal; the shaved live L is never the target.
+    result = _node("delete", {"node_handle": SHARED_ARCHIVED_UUID})
+    _assert_refusal(
+        result,
+        "node.delete",
+        SHARED_ARCHIVED_UUID,
+        file_suffix="shared.json",
+    )
+    assert shared_head_env["writes"] == []
+
+
+def test_etch_parent_exact_archived_shared_head_refuses(shared_head_env):
+    # The generic parent slot cannot use L either: §5.2.3, no write.
+    result = _node(
+        "etch",
+        {"parent_id": SHARED_ARCHIVED_UUID, "nodes": [{"name": "kid"}]},
+    )
+    _assert_refusal(
+        result,
+        "node.etch",
+        SHARED_ARCHIVED_UUID,
+        role_text="parent",
+        file_suffix="shared.json",
+    )
+    assert shared_head_env["writes"] == []
+
+
+def test_tag_batch_exact_archived_shared_head_skips_live_commits(
+    shared_head_env, monkeypatch
+):
+    committed = _batch_env(monkeypatch, shared_head_env)
+    result = _tag(
+        "batch",
+        {
+            "operations": [
+                {"handle": SHARED_ARCHIVED_UUID, "operation": "add", "tags": ["x"]},
+                {"handle": SHARED_LIVE_UUID, "operation": "add", "tags": ["x"]},
+            ]
+        },
+    )
+    payload = _payload(result)
+    assert payload["partial_success"] is True
+    rows = payload["results"]
+    assert rows[0]["status"] == "skipped"
+    assert rows[0]["reason"] == "archived_node"
+    assert SHARED_ARCHIVED_UUID in str(rows[0]["detail"])
+    assert rows[1]["status"] == "committed"
+    assert committed == [(SHARED_LIVE_UUID, ("x",))]
+
+
+def test_read_exact_archived_shared_head_serves_no_correction(shared_head_env):
+    # The read side of the same fixture: the raw archive read still serves A
+    # (banner first) with NO correction echo, and never reaches get_node.
+    result = _node("read", {"node_id": SHARED_ARCHIVED_UUID})
+    assert isinstance(result, str)
+    assert result.startswith("⚠️⚠️⚠️ ARCHIVED NODE")
+    assert "resolved:" not in result
+    assert "live one" not in result

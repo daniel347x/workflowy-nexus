@@ -3000,7 +3000,7 @@ def _record_shave_correction_if_shaved(
 #   role=resolve_uuid_like_node_handle(supplied_uuid: str, nodes_by_id),
 #   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,handle-resolution,
 #   kind=ast,
-#   comment=LAYER-1 UUID PRIMITIVE -- the single confluence point for ALL UUID-like node-handle resolution. Folds the EXACT-hit check and the shared prefix kernel (_resolve_uuid_with_prefix_fallback) into ONE pure function used by beacon_get_code_snippet / workflowy_scry / add_to_anchor / update_note_session / root_uuid GLIMPSE / the tag path. HYBRID CACHE LOAD (Commit 1.5, per Opus+GPT-5.5+Dan): nodes_by_id is OPTIONAL. If a caller already holds the cache map (because it needs it AFTER resolution -- ancestor walk, node classification, subtree projection), it PASSES the map and there is NO double read. If a caller only needs resolution (the tag path), it passes client= and nodes_by_id=None, and the primitive self-loads via the shared load_nodes_by_id_from_cache helper. EITHER WAY the primitive RETURNS the nodes_by_id it used, so a self-loading caller can reuse the exact same map downstream. Exactly one of {nodes_by_id, client} must be provided. Still does NOT render error strings (callers keep their own miss-policy: beacon SURFACES ambiguity as a loud did-you-mean carrying the candidates [ap:G5C9BX]; anchors SURFACE _anchor_uuid_cache_miss_error; scry SURFACES on ambiguous, FALLS THROUGH on no-match). Tri-state return + nodes_by_id: {success:True, resolved_uuid, input_kind:'exact_uuid'|'uuid_prefix', nodes_by_id} on hit; {success:False, candidates, matched_prefix_len, truncated, input_kind:None, nodes_by_id} on ambiguous; {success:False, input_kind:None, nodes_by_id} on unresolved. key_prefix passes to the kernel (slice-group 'grp-' parity); the slice-group resolver stays OUT of this wrapper by design (matches the config map, not the nodes cache). BRACKETED-UUID LENIENCY (Dan, 2026): the candidate passes through unwrap_bracketed_uuid_handle FIRST -- an AP-ID-style bracket wrapper around a pure-hex >=8-char body ('[a2e552e3]' / '[full-uuid]') is stripped ONCE here so EVERY funnel surface inherits the leniency with no per-site branching; '[ap:CORE]' and bracketed non-hex cores are never unwrapped and stay AP-leg territory. HANDLE-CORRECTION ECHO (23db916f): on a kernel UNIQUE hit the wrapper compares the kernel's matched_prefix_len against the normalized (key-prefix-stripped, hyphen-stripped, bracket-unwrapped) supplied length and records ONE correction via handle_corrections.record_handle_correction IFF the handle was SHAVED (matched_prefix_len < supplied length) -- an exact hit, an AP-ID and a clean prefix that matched at its own full length stay silent; _mcp_operation_result_finalizer drains the record into the one 'resolved: <short> <name> (corrected from <supplied>)' echo line / resolved_corrections key. The return SHAPE is unchanged (still pure tri-state + nodes_by_id); the echo state is side-band. ARCHIVE READS TWO-PHASE (universe param, U1): live first -- the kernel runs over the LIVE partition only -- and the archive phase (the kernel over the ARCHIVE partition, or the fallback gate when the map carries no partition) runs only after a TOTAL live miss; universe='live'/'archive' restrict to one phase. The EXACT hit over the whole map applies in EVERY universe (Axiom 2) and an exact archived full UUID beats a SHAVED live match (the gate discards the shave, no correction echo); callers tell an archive answer by is_archive_record(nodes_by_id[resolved]) -- the return shape is unchanged.,
+#   comment=LAYER-1 UUID PRIMITIVE -- the single confluence point for ALL UUID-like node-handle resolution. Folds the EXACT-hit check and the shared prefix kernel (_resolve_uuid_with_prefix_fallback) into ONE pure function used by beacon_get_code_snippet / workflowy_scry / add_to_anchor / update_note_session / root_uuid GLIMPSE / the tag path. HYBRID CACHE LOAD (Commit 1.5, per Opus+GPT-5.5+Dan): nodes_by_id is OPTIONAL. If a caller already holds the cache map (because it needs it AFTER resolution -- ancestor walk, node classification, subtree projection), it PASSES the map and there is NO double read. If a caller only needs resolution (the tag path), it passes client= and nodes_by_id=None, and the primitive self-loads via the shared load_nodes_by_id_from_cache helper. EITHER WAY the primitive RETURNS the nodes_by_id it used, so a self-loading caller can reuse the exact same map downstream. Exactly one of {nodes_by_id, client} must be provided. Still does NOT render error strings (callers keep their own miss-policy: beacon SURFACES ambiguity as a loud did-you-mean carrying the candidates [ap:G5C9BX]; anchors SURFACE _anchor_uuid_cache_miss_error; scry SURFACES on ambiguous, FALLS THROUGH on no-match). Tri-state return + nodes_by_id: {success:True, resolved_uuid, input_kind:'exact_uuid'|'uuid_prefix', nodes_by_id} on hit; {success:False, candidates, matched_prefix_len, truncated, input_kind:None, nodes_by_id} on ambiguous; {success:False, input_kind:None, nodes_by_id} on unresolved. key_prefix passes to the kernel (slice-group 'grp-' parity); the slice-group resolver stays OUT of this wrapper by design (matches the config map, not the nodes cache). BRACKETED-UUID LENIENCY (Dan, 2026): the candidate passes through unwrap_bracketed_uuid_handle FIRST -- an AP-ID-style bracket wrapper around a pure-hex >=8-char body ('[a2e552e3]' / '[full-uuid]') is stripped ONCE here so EVERY funnel surface inherits the leniency with no per-site branching; '[ap:CORE]' and bracketed non-hex cores are never unwrapped and stay AP-leg territory. HANDLE-CORRECTION ECHO (23db916f): on a kernel UNIQUE hit the wrapper compares the kernel's matched_prefix_len against the normalized (key-prefix-stripped, hyphen-stripped, bracket-unwrapped) supplied length and records ONE correction via handle_corrections.record_handle_correction IFF the handle was SHAVED (matched_prefix_len < supplied length) -- an exact hit, an AP-ID and a clean prefix that matched at its own full length stay silent; _mcp_operation_result_finalizer drains the record into the one 'resolved: <short> <name> (corrected from <supplied>)' echo line / resolved_corrections key. The return SHAPE is unchanged (still pure tri-state + nodes_by_id); the echo state is side-band. ARCHIVE READS TWO-PHASE (universe param, U1; rev 2 ruling [ap:WNV4ZW]): live first -- the EXACT hit runs over the LIVE partition only and the kernel over the LIVE partition -- and the archive phase (the kernel over the ARCHIVE partition, or the fallback gate when the map carries no partition) runs only after a TOTAL live miss; universe='live'/'archive' restrict to one phase, and an archive record's key is never a live exact hit. The EXACT archived full UUID beats a SHAVED live match in EVERY mode (E2/Axiom 2; the side-effect-free is_exact_archived_id is asked at the shave, the beacon family excepted — Axiom 12), so a read serves the archive and a write stays unresolved for its site's archive-aware refusal; the re-run request stays the gate's job, in the archive phase only. Callers tell an archive answer by is_archive_record(nodes_by_id[resolved]) -- the return shape is unchanged.,
 # ]
 def resolve_uuid_like_node_handle(
     supplied_uuid: str,
@@ -3083,11 +3083,25 @@ def resolve_uuid_like_node_handle(
     # falls through). Pure pass-through for every other input shape.
     supplied_uuid = unwrap_bracketed_uuid_handle(supplied_uuid)
 
-    # 2. EXACT hit over the WHOLE map -- position unchanged (before any
-    # prefix work), applying in EVERY universe (Axiom 2): an exact archived
-    # full UUID beats any shaved live match.  An archive record here is an
-    # ARCHIVE ANSWER, recorded side-band; a live exact hit is unchanged.
-    if supplied_uuid and nodes_by_id and supplied_uuid in nodes_by_id:
+    # The live/archive partition, computed ONCE per call from the record
+    # marker -- never from the operation context (E39).  Empty when the map
+    # is live-only (the common case), which keeps the kernel call
+    # byte-identical to before archives existed.
+    archive_keys = _archive_keys_of(nodes_by_id)
+
+    # 2. EXACT hit over the LIVE partition -- position unchanged (before any
+    # prefix work).  Rev 2 §4.4.2 steps 2(a)/3: an archive record's key is
+    # NEVER a live exact hit -- it answers only in the archive phase below
+    # (universe 'auto'), after every live leg of the caller missed.  A live
+    # exact hit is returned unchanged; _maybe_record_archive_served is a
+    # no-op for it (live records carry no provenance).
+    if (
+        universe != "archive"
+        and supplied_uuid
+        and nodes_by_id
+        and supplied_uuid in nodes_by_id
+        and supplied_uuid not in archive_keys
+    ):
         _maybe_record_archive_served(supplied_uuid, supplied_uuid, nodes_by_id.get(supplied_uuid))
         return {
             "success": True,
@@ -3095,12 +3109,6 @@ def resolve_uuid_like_node_handle(
             "input_kind": "exact_uuid",
             "nodes_by_id": nodes_by_id,
         }
-
-    # The live/archive partition, computed ONCE per call from the record
-    # marker -- never from the operation context (E39).  Empty when the map
-    # is live-only (the common case), which keeps the kernel call
-    # byte-identical to before archives existed.
-    archive_keys = _archive_keys_of(nodes_by_id)
 
     # 3. The LIVE phase (unless the caller asked for the archive universe):
     # the ONE kernel over the live partition only.
@@ -3131,31 +3139,37 @@ def resolve_uuid_like_node_handle(
                 and matched_prefix_len < len(normalized_supplied)
             )
             if shaved:
-                # E2 / Axiom 2 (§4.4.3): an exact visible archived full UUID
-                # beats a SHAVED live match -- discard the shaved hit, record
-                # NO correction, and leave the handle unresolved so the
-                # fallback re-run resolves it on the augmented view.
-                from ..archive_context import archive_fallback_gate
+                # E2 / Axiom 2 (rev 2 §4.4.3): an exact visible archived full
+                # UUID beats a SHAVED live match -- discard the shaved hit
+                # (no target, no correction echo, no did-you-mean) in EVERY
+                # mode: a read serves the archive after its total live miss,
+                # and a write/parent/export/sink/purge context stays
+                # unresolved so the site's archive-aware miss refuses it.
+                # The side-effect-free test answers from the map's archive
+                # partition when the map carries one, else from the store;
+                # the re-run request stays the GATE's job, in the archive
+                # phase only.  The discard leaves the live phase UNRESOLVED
+                # -- the primitive continues (universe 'auto' falls through
+                # to the archive phase below; universe 'live' returns
+                # unresolved there).
+                from ..archive_context import is_exact_archived_id
 
-                if archive_fallback_gate(supplied_uuid, "uuid", exact_only=True):
-                    return {
-                        "success": False,
-                        "input_kind": None,
-                        "nodes_by_id": nodes_by_id,
-                    }
-            _record_shave_correction_if_shaved(
-                supplied_uuid,
-                resolved,
-                matched_prefix_len,
-                key_prefix,
-                nodes_by_id,
-            )
-            return {
-                "success": True,
-                "resolved_uuid": resolved,
-                "input_kind": "uuid_prefix",
-                "nodes_by_id": nodes_by_id,
-            }
+                if is_exact_archived_id(supplied_uuid, nodes_by_id):
+                    resolved = None
+            if resolved:
+                _record_shave_correction_if_shaved(
+                    supplied_uuid,
+                    resolved,
+                    matched_prefix_len,
+                    key_prefix,
+                    nodes_by_id,
+                )
+                return {
+                    "success": True,
+                    "resolved_uuid": resolved,
+                    "input_kind": "uuid_prefix",
+                    "nodes_by_id": nodes_by_id,
+                }
         if fb.get("candidates"):
             return {
                 "success": False,
@@ -3216,6 +3230,37 @@ def resolve_uuid_like_node_handle(
         archive_fallback_gate(supplied_uuid, "uuid")
 
     return {"success": False, "input_kind": None, "nodes_by_id": nodes_by_id}
+
+
+def uuid_resolution_was_shave(supplied: str, outcome: Any) -> bool:
+    """True iff a resolution OUTCOME adopted a SHAVED (corrected) UUID match.
+
+    The ONE shared classification fact (Archive Reads Chain-1, W3/F4): a
+    shave is told from the resolution outcome, never from inequality between
+    the supplied string and the resolved UUID (an AP-ID match and a UUID
+    live in different domains, so the strings never compare equal).  A shave
+    exists only when the outcome is a UUID-via-``uuid_prefix`` hit whose
+    normalized supplied string is NOT a prefix of the resolved id — the
+    kernel shortened the input before it matched.  An exact hit
+    (``input_kind='exact_uuid'``), a CLEAN prefix (matched at its own full
+    length: the normalized supplied IS a prefix of the resolved id) and an
+    AP-ID match (``resolved_via='anchor_point'``) are never shaves.
+    Pure; no I/O.
+    """
+    if not isinstance(outcome, Mapping) or not outcome.get("resolved_uuid"):
+        return False
+    if outcome.get("input_kind") != "uuid_prefix":
+        return False
+    via = outcome.get("resolved_via")
+    if via is not None and via != "uuid":
+        return False
+    normalized = str(
+        unwrap_bracketed_uuid_handle(supplied if isinstance(supplied, str) else str(supplied or ""))
+    ).replace("-", "")
+    if not normalized:
+        return False
+    resolved = str(outcome["resolved_uuid"]).replace("-", "")
+    return not resolved.startswith(normalized)
 
 
 # @beacon[
@@ -13043,7 +13088,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ workflowy_scry(self, node_id: str, use_efficient_traversal: bool, depth, size_limit: int, output_file),
     #   slice_labels=node-ops,
     #   kind=ast,
-    #   comment=SCRY includes the requested root and its note. Size truncation explicitly reserves the root before retaining descendants (flat export order is not traversal order); file output delegates to the existing bulk exporter, which retains the root note alongside root identity. No second root fetch or cache path.,
+    #   comment=SCRY includes the requested root and its note. Size truncation explicitly reserves the root before retaining descendants (flat export order is not traversal order); file output delegates to the existing bulk exporter, which retains the root note alongside root identity. No second root fetch or cache path. Chain-1 W4 (F5): in a SINK operation (output_file) whose root names a visible archived node, the total-miss fall-through RAISES the §5.3.2 archived_node_read_only refusal before the exporter — never the historical zero-node file-mode success with no file; non-sink reads keep today's flow (the fallback re-run serves archived roots).,
     # ]
     async def workflowy_scry(
         self,
@@ -13104,8 +13149,30 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         node_id, _scry_handle, noun="node"
                     )
                 )
-            # else: no prefix match at all -> fall through (the regular path
-            # surfaces its own empty/not-found result; could be genuine staleness).
+            else:
+                # Chain-1 W4 (F5, §5.3.2): a SINK operation (output_file) whose
+                # root names a visible archived node refuses with the exact
+                # §5.3.2 text BEFORE the exporter runs — never the historical
+                # fall-through that reported a zero-node file-mode success
+                # with no file.  A non-sink scry keeps today's flow: a
+                # fallback read's gate has already requested the re-run (the
+                # re-run resolves the root from the overlay), and with no
+                # archive the miss text is None and the fall-through stands.
+                from ..archive_context import (
+                    ARCHIVE_REFUSAL_REASONS,
+                    ArchivedNodeReadOnlyError,
+                    archive_miss,
+                    current_archive_context,
+                )
+
+                _ctx = current_archive_context()
+                if _ctx is not None and _ctx.reason in ARCHIVE_REFUSAL_REASONS:
+                    _miss_text, _prov = archive_miss(node_id)
+                    if _miss_text is not None:
+                        raise ArchivedNodeReadOnlyError(_miss_text, extra=_prov)
+                # no prefix match at all -> fall through (the regular path
+                # surfaces its own empty/not-found result; could be genuine
+                # staleness).
 
         # Delegate to bulk_export if output_file requested
         if output_file is not None:

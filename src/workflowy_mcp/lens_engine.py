@@ -99,6 +99,15 @@ def _resolve_root(ctx: LensEvalContext, handle: str, path: str) -> str:
     try:
         resolved = ctx.resolve_root(handle)
     except Exception as exc:  # noqa: BLE001
+        # Chain-1 W4 (F5): the archive read-only refusal is the ANSWER to a
+        # sink / purge-preview / write aimed at an archived root — the
+        # universal archived_node_read_only envelope (code + provenance),
+        # never a lens resolution failure.  Everything else stays a
+        # path-bearing LensSpecError.
+        from .archive_context import ArchivedNodeReadOnlyError
+
+        if isinstance(exc, ArchivedNodeReadOnlyError):
+            raise
         raise _resolver_error("root_resolution_failed", path, repr(handle), exc) from exc
     root_uuid = str(resolved or "").strip()
     if not root_uuid or root_uuid not in ctx.cache_by_id:
