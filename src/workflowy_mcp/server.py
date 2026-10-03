@@ -21338,7 +21338,7 @@ async def _lightning_rod_from_cache(
 #   role=async _glimpse_slice_group_from_cache(slice_group, as_markdown, output_file, sort_by, sort_direction, target_tab),
 #   slice_labels=nexus--md-preview,slices,glimpse-render,
 #   kind=ast,
-#   comment=Cache-only GLIMPSE path for a slice group (no DOM/extract_dom): the content-return originator of a slice render. Reads the live slice-group config (tab-agnostic get_slice_group_config -- the ONLY WS touch, for OPTIONS not DOM), resolves the requested slice_group id-OR-name via the SHARED _resolve_slice_group_handle (exact id -> unique 'grp-' prefix -> case-insensitive name fallback -- the SAME resolver the push path uses, so the two can't drift), derives its root_uuid + active prefixes + effective sort, optionally resolves a root_uuid_override (the slice_override scope) or a stop-at-child-anchors boundary predicate, and builds ONE RenderProjectionSpec BEFORE projecting so STAGE-1 admission (exclude_completed/match_scope) is read off the spec. Runs STAGE 1 via the shared funnel build_stage1_base_tree (Phase 1 membership -> Phase 2 plan -> Phase 3 collapse/expand -> Phase 4 zombie prune), computes the curated pivot when since='curated', then hands the base tree + the SAME spec to the shared STAGE-2 tail render_stage2_filter_sort. active_prefixes / postfix words / global_never / cache_by_id are live-config OPERANDS, deliberately NOT spec fields. Output is structurally identical to a live-DOM GLIMPSE of the same expanded slice, so a session can be initialized with no human at the Workflowy GUI. Chain-1 r2 (F5): a stored root absent from the cache that names a visible archived node raises the §5.3.2 archived_node_read_only refusal in a sink operation (before any render/file work); reads keep the ordinary cache-miss error (an include-mode map holds the archived records, so the projection answers there).,
+#   comment=Cache-only GLIMPSE path for a slice group (no DOM/extract_dom): the content-return originator of a slice render. Reads the live slice-group config (tab-agnostic get_slice_group_config -- the ONLY WS touch, for OPTIONS not DOM), resolves the requested slice_group id-OR-name via the SHARED _resolve_slice_group_handle (exact id -> unique 'grp-' prefix -> case-insensitive name fallback -- the SAME resolver the push path uses, so the two can't drift), derives its root_uuid + active prefixes + effective sort, optionally resolves a root_uuid_override (the slice_override scope) or a stop-at-child-anchors boundary predicate, and builds ONE RenderProjectionSpec BEFORE projecting so STAGE-1 admission (exclude_completed/match_scope) is read off the spec. Runs STAGE 1 via the shared funnel build_stage1_base_tree (Phase 1 membership -> Phase 2 plan -> Phase 3 collapse/expand -> Phase 4 zombie prune), computes the curated pivot when since='curated', then hands the base tree + the SAME spec to the shared STAGE-2 tail render_stage2_filter_sort. active_prefixes / postfix words / global_never / cache_by_id are live-config OPERANDS, deliberately NOT spec fields. Output is structurally identical to a live-DOM GLIMPSE of the same expanded slice, so a session can be initialized with no human at the Workflowy GUI. Chain-1 r2 (F5): a sink aimed at a stored root that names a visible archived node raises the §5.3.2 archived_node_read_only refusal before any render/file work. Chain-2 r1 (F1): with NO override, the EFFECTIVE STORED root itself resolves through the SAME shared composite resolve_uuid_or_anchor_point_handle the override root gets (live legs first, then the archive legs — the fallback gate and record_archive_served ride inside it), so an exported-and-deleted stored root is served by the automatic fallback re-run (banner + provenance via the finalizer) and an include-mode run records the archive answer; a live stored root resolves to itself unchanged, and an unknown one stays unresolved for the Stage-1 absent-root branch (today's error, sink refusal intact). No second resolver and no per-carrier banner copy: the lens group atom's inherited root shares this exact seam via lens_engine._resolve_root.,
 # ]
 async def _glimpse_slice_group_from_cache(
     *,
@@ -21540,6 +21540,41 @@ async def _glimpse_slice_group_from_cache(
                     "group_name": chosen.get("name"),
                 },
             )
+    else:
+        # Chain-2 r1 (F1, WO W1): with NO override, the group's EFFECTIVE
+        # STORED root runs through the SAME shared two-phase resolution the
+        # override root just got — the ONE composite
+        # resolve_uuid_or_anchor_point_handle (live legs, then the archive
+        # legs; the fallback gate and archive-service recording ride inside
+        # it), so a stored root that was exported and deleted is served by
+        # the automatic fallback re-run (mode fallback: the gate requests
+        # it; the re-run's archive leg resolves the root, records the served
+        # root, and the finalizer prints the §5.1 banner) and, in include
+        # mode, records the archive answer the same way. A LIVE stored root
+        # resolves to itself unchanged (today's behavior); an unknown
+        # stored root stays unresolved and falls through to the Stage-1
+        # absent-root branch below, which keeps today's exact error and the
+        # sink refusal. No per-carrier gate/lookup/banner copy — the shared
+        # seam now governs both this path and the lens group atom's
+        # inherited root (lens_engine._resolve_root -> the SAME composite).
+        from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
+
+        _stored_handle = resolve_uuid_or_anchor_point_handle(
+            str(root_uuid), cache_by_id
+        )
+        if _stored_handle.get("resolved_uuid"):
+            _stored_resolved = str(_stored_handle["resolved_uuid"])
+            if _stored_resolved != root_uuid:
+                # A corrected (shaved) match is the effective scope root —
+                # the §5.5 footer notes it beside the stored root (the
+                # override path notes its resolved root the same way).
+                from .archive_context import note_archive_scope
+
+                note_archive_scope([_stored_resolved])
+            root_uuid = _stored_resolved
+        # Unresolved (a gate hit in fallback mode, or a genuinely unknown
+        # stored root): keep the RAW stored root for the Stage-1 absent-root
+        # branch below — it owns today's error text and the sink refusal.
 
     _descend_policy = str(descend_policy or "all").strip().lower()
     if _descend_policy not in ("all", "stop_at_child_anchors"):
