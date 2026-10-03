@@ -239,6 +239,7 @@ from .mcp_api_registry import (
     make_job_record,
     make_mutation_ack,
     stub_empty_text_result,
+    CORE_ERROR_CODES,
 )
 from .snippet_view import (
     DEFAULT_NOTE_MAX_LINES,
@@ -40837,7 +40838,14 @@ def _render_family_result_or_error(
     )
     legacy_error = result.get("error")
     declared = result.get("code")
-    if isinstance(declared, str) and spec is not None and declared in spec.domain_error_codes:
+    # REPOSITORY VIEW (U1, §3.3): a KERNEL-OWNED declared code
+    # (invalid_parameter_combination) is honored here too -- make_error
+    # accepts kernel codes regardless of the operation's declaration, so
+    # the family envelope carries the exact code the boundary refused with.
+    if isinstance(declared, str) and (
+        (spec is not None and declared in spec.domain_error_codes)
+        or declared in CORE_ERROR_CODES
+    ):
         code = declared
     if isinstance(legacy_error, dict):
         message = str(legacy_error.get("message") or legacy_error)

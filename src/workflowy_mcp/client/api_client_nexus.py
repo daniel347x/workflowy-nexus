@@ -6194,6 +6194,25 @@ def parse_cartographer_note_for_preview(note: str) -> list[tuple[str, Any]]:
     return items
 
 
+def _repository_view_span(text: str) -> str:
+    """span(t) (MasterSpec §4.3): t between backtick runs one longer than the
+    longest backtick run inside t, with one space of padding on both sides
+    when t starts or ends with a backtick. The ONE span composer of the
+    repository view (file headings and every entry title)."""
+    longest = 0
+    run = 0
+    for ch in text:
+        if ch == "`":
+            run += 1
+            if run > longest:
+                longest = run
+        else:
+            run = 0
+    fence = "`" * (longest + 1)
+    pad = " " if (text.startswith("`") or text.endswith("`")) else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
+
+
 class WorkFlowyClientNexus(WorkFlowyClientEtch):
     """NEXUS pipeline operations - extends Etch."""
 
@@ -7567,7 +7586,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 heading = f"section {title}"
             elif marker.startswith("BEACON ("):
                 title = " ".join(rest).strip() or "span-beacon"
-                heading = f"region {cls_rv_span(title)}"
+                heading = f"region {_repository_view_span(title)}"
             elif first == carto.EMOJI_CLASS:
                 if rest and rest[0] in ("class", "interface", "type", "enum"):
                     kind = rest[0]
@@ -7575,7 +7594,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 else:
                     kind = "class"
                     title = " ".join(rest).strip()
-                heading = f"{kind} {cls_rv_span(title)}"
+                heading = f"{kind} {_repository_view_span(title)}"
             elif first == carto.EMOJI_FUNC:
                 if rest and rest[0] in ("function", "method", "const", "let", "var"):
                     kind = rest[0]
@@ -7586,18 +7605,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 else:
                     kind = "function"
                     title = " ".join(rest).strip()
-                heading = f"{kind} {cls_rv_span(title)}"
+                heading = f"{kind} {_repository_view_span(title)}"
             elif first == carto.EMOJI_ASYNC:
                 if parent_entry_kind in ("class", "interface"):
                     kind = "async method"
                 else:
                     kind = "async function"
                 title = " ".join(rest).strip()
-                heading = f"{kind} {cls_rv_span(title)}"
+                heading = f"{kind} {_repository_view_span(title)}"
             elif first == carto.EMOJI_CONST:
-                heading = f"constant {cls_rv_span(' '.join(rest).strip())}"
+                heading = f"constant {_repository_view_span(' '.join(rest).strip())}"
             else:
-                heading = f"symbol {cls_rv_span(base)}"
+                heading = f"symbol {_repository_view_span(base)}"
 
             pieces: list[str] = []
             if labels:
@@ -7615,21 +7634,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # (a surviving --deprecated entry) key on the ORIGINAL id.
             _ = nid
             return heading, body
-
-        def cls_rv_span(text: str) -> str:
-            """span(t): backtick runs one longer than the longest run inside."""
-            longest = 0
-            run = 0
-            for ch in text:
-                if ch == "`":
-                    run += 1
-                    if run > longest:
-                        longest = run
-                else:
-                    run = 0
-            fence = "`" * (longest + 1)
-            pad = " " if (text.startswith("`") or text.endswith("`")) else ""
-            return f"{fence}{pad}{text}{pad}{fence}"
 
         def project_children(
             walk_node: dict[str, Any], parent_entry_kind: str | None
@@ -7673,7 +7677,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             projected.append(
                 {
                     "id": file_id,
-                    "name": cls_rv_span(rel_by_file[file_id]),
+                    "name": _repository_view_span(rel_by_file[file_id]),
                     "note": "",
                     "children": project_children(subtree, None),
                 }
