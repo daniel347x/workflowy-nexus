@@ -167,7 +167,7 @@ def _plan_warnings(plan: Mapping[str, Any] | None) -> tuple[str, ...]:
 #   role=ƒ evaluate_lens(node, ctx),
 #   slice_labels=nexus--mcp-api,slices,
 #   kind=ast,
-#   comment=Pure recursive LensSpec evaluator. Resolves every atom once against injected snapshots, delegates group/tags/subtree meaning to the canonical Stage-1 primitives, extracts effective leaves, performs union/intersection/ordered-difference algebra over leaf IDs only, and returns a canonicalized recipe plus exact per-atom diagnostics. A group/tags atom that OMITS its own match_scope takes ctx.default_match_scope (the surface threads 'name' for a recipe render, 'name' for sift tag atoms); an explicit per-atom match_scope always wins. Chain-1 r2 (F5): a sink (write/export/purge_preview) whose GROUP atom's STORED root names a visible archived node raises ArchivedNodeReadOnlyError with the universal §5.3.2 envelope — the same answer _resolve_root gives an override root — while every other resolution failure stays a path-bearing LensSpecError.,
+#   comment=Pure recursive LensSpec evaluator. Resolves every atom once against injected snapshots, delegates group/tags/subtree meaning to the canonical Stage-1 primitives, extracts effective leaves, performs union/intersection/ordered-difference algebra over leaf IDs only, and returns a canonicalized recipe plus exact per-atom diagnostics. A group/tags atom that OMITS its own match_scope takes ctx.default_match_scope (the surface threads 'name' for a recipe render, 'name' for sift tag atoms); an explicit per-atom match_scope always wins. Chain-1 r2 (F5): a sink (write/export/purge_preview) whose GROUP atom's STORED root names a visible archived node raises ArchivedNodeReadOnlyError with the universal §5.3.2 envelope — the same answer _resolve_root gives an override root — while every other resolution failure stays a path-bearing LensSpecError. Chain-2 r1 (F1): a group atom's INHERITED stored root resolves through the SAME _resolve_root/Stage-0 resolve_root seam an override root uses (the shared two-phase composite resolve_uuid_or_anchor_point_handle), so an exported-and-deleted stored root is served by the automatic fallback re-run and an include-mode run records the archive answer (banner + provenance); a live stored root resolves to itself, and every resolution failure falls through to the pre-existing refusal check + group_resolution_failed error unchanged.,
 # ]
 def evaluate_lens(node: LensNode, ctx: LensEvalContext) -> LensEvaluation:
     """Evaluate a parsed LensSpec into its effective Stage-1 leaf set."""
@@ -239,17 +239,53 @@ def evaluate_lens(node: LensNode, ctx: LensEvalContext) -> LensEvaluation:
                 inherited_root = str(
                     group.get("root_uuid") or group.get("root_handle") or ""
                 ).strip()
-                if not inherited_root or inherited_root not in cache:
+                # Chain-2 r1 (F1, WO W1): the group's EFFECTIVE STORED root
+                # runs through the SAME shared root resolution an override
+                # root gets — the ONE Stage-0 ``resolve_root`` callback (whose
+                # single seam is the shared two-phase composite
+                # resolve_uuid_or_anchor_point_handle: live legs first, then
+                # the archive legs; the fallback gate and archive-service
+                # recording ride inside it) — so a stored root that was
+                # exported and deleted is served by the automatic fallback
+                # re-run (mode fallback: the gate requests it; the re-run's
+                # archive leg resolves the root, records the served root, and
+                # the finalizer prints the §5.1 banner) and, in include mode,
+                # records the archive answer the same way. A LIVE stored root
+                # resolves to itself unchanged; resolution failure (a gate
+                # hit on the first fallback run, a genuinely unknown root,
+                # ambiguity) falls through to the pre-existing refusal check
+                # + group error below, byte-identical. No second resolver and
+                # no per-carrier gate/lookup/banner copy.
+                from .archive_context import ArchivedNodeReadOnlyError
+
+                _inherited_resolved: str | None = None
+                if inherited_root:
+                    try:
+                        _inherited_resolved = _resolve_root(
+                            ctx, inherited_root, path
+                        )
+                    except ArchivedNodeReadOnlyError:
+                        # The ANSWER for a sink / purge-preview context (the
+                        # universal archived_node_read_only envelope) — never
+                        # a lens resolution failure.
+                        raise
+                    except Exception:  # noqa: BLE001 - the fall-through below owns every miss
+                        _inherited_resolved = None
+                if _inherited_resolved is None:
                     if inherited_root:
                         # Chain-1 r2 (F5, WO common end state): a sink aimed
                         # at a group atom whose STORED root names a visible
                         # archived node refuses with the universal envelope
                         # — the same answer _resolve_root gives an override
                         # root. Everything else stays a path-bearing
-                        # LensSpecError exactly as before.
+                        # LensSpecError exactly as before. (Chain-2 r1: the
+                        # archived-root case now answers inside _resolve_root
+                        # above; this check remains as the fall-through's
+                        # guard for any context _resolve_root's own seam does
+                        # not cover.)
                         from .archive_context import (
                             ARCHIVE_REFUSAL_REASONS,
-                            ArchivedNodeReadOnlyError,
+                            ArchivedNodeReadOnlyError as _AROError,
                             archive_miss,
                             current_archive_context,
                         )
@@ -261,16 +297,14 @@ def evaluate_lens(node: LensNode, ctx: LensEvalContext) -> LensEvaluation:
                         ):
                             _miss_text, _prov = archive_miss(inherited_root)
                             if _miss_text is not None:
-                                raise ArchivedNodeReadOnlyError(
-                                    _miss_text, extra=_prov
-                                )
+                                raise _AROError(_miss_text, extra=_prov)
                     raise _resolver_error(
                         "group_resolution_failed",
                         path,
                         repr(current.group_handle),
                         "resolved group has no cache-present root UUID",
                     )
-                root_uuid = inherited_root
+                root_uuid = _inherited_resolved
                 # Preserve inheritance semantics: an omitted override must remain
                 # omitted so refreshing the canonical recipe follows group edits.
                 canonical_root_handle = None

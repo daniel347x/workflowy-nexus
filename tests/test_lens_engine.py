@@ -227,7 +227,11 @@ def test_nested_merge_reports_paths_and_resolves_each_atom_once(cache, groups):
         "inputs[0].inputs[1]",
         "inputs[1]",
     ]
-    assert counters == {"group": 2, "root": 1}
+    # Chain-2 r1 (F1): a group atom's INHERITED stored root now resolves
+    # through the same shared resolve_root seam an override root uses, so the
+    # two group atoms each add one root call beside TagsAtom's ("R" three
+    # times) — the shared seam governs every atom root.
+    assert counters == {"group": 2, "root": 3}
     assert result.per_atom_reports[0].resolved_root_uuid == "R"
     assert result.per_atom_reports[0].canonical_identity["group_id"] == "grp-arch"
     assert result.canonical_lens.inputs[0].inputs[0].group_handle == "grp-arch"
