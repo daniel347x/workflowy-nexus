@@ -30,7 +30,7 @@ _CORRECTIONS: "ContextVar[tuple[dict[str, str], ...] | None]" = ContextVar(
 #   role=ƒ record_handle_correction(supplied, resolved_uuid, name, short),
 #   slice_labels=handle-resolution,nexus--mcp-api,
 #   kind=ast,
-#   comment=THE per-operation handle-correction echo state (23db916f): Layer 1 (resolve_uuid_like_node_handle) records one entry here ONLY when the shared prefix kernel adopted a non-exact UUID (matched_prefix_len < the normalized supplied length -- a shave; an exact hit, an AP-ID and a clean 8-hex-or-longer prefix that matched at its own full length stay silent); _dispatch_operation_core resets the state before each handler invocation and _mcp_operation_result_finalizer drains it, prepending one 'resolved: <short> <name> (corrected from <supplied>)' line per entry to string results and attaching a top-level resolved_corrections list to dict results, always BELOW the coherence read advisory and ABOVE any render-tail header. Pure contextvars (an immutable tuple per record); imports nothing from the package; corrections recorded outside a registry dispatch are never drained and are cleared by the next operation's reset.,
+#   comment=THE per-operation handle-correction echo state (23db916f): Layer 1 (resolve_uuid_like_node_handle) records one entry here ONLY when the shared prefix kernel adopted a non-exact UUID (matched_prefix_len < the normalized supplied length -- a shave; an exact hit, an AP-ID and a clean 8-hex-or-longer prefix that matched at its own full length stay silent); _dispatch_operation_core resets the state before each handler invocation and _mcp_operation_result_finalizer drains it, prepending one 'resolved: <short> <name> (corrected from <supplied>)' line per entry to string results and attaching a top-level resolved_corrections list to dict results, always BELOW the coherence read advisory and ABOVE any render-tail header. Pure contextvars (an immutable tuple per record); imports nothing from the package; corrections recorded outside a registry dispatch are never drained and are cleared by the next operation's reset. Chain-2 r2 (R1): a caller that REJECTS a shaved inherited stored-root match discards the speculative echo surgically via discard_last_handle_correction (the ONE matching entry -- never a blanket reset, so a legitimate sibling correction in the same mixed operation survives).,
 # ]
 
 
@@ -63,6 +63,39 @@ def reset_handle_corrections() -> None:
 
     if _CORRECTIONS.get() is not None:
         _CORRECTIONS.set(())
+
+
+def discard_last_handle_correction(
+    *, supplied: str, resolved_uuid: str
+) -> bool:
+    """Remove the MOST RECENT correction matching (supplied, resolved_uuid).
+
+    Archive Reads Chain-2 r2 (R1): when a caller REJECTS a shaved corrective
+    match — an inherited stored group root must keep its stored identity, not
+    retarget to the unrelated live node the prefix kernel reached by shaving
+    the stored UUID — the speculative echo Layer 1 recorded for that very
+    resolution must never reach the delivered result nor displace a
+    legitimate sibling correction.  Surgical by design, never a blanket
+    reset: only the LAST matching entry is removed (the one this resolution
+    just recorded — a rejection happens immediately after its own resolve),
+    so an earlier identical entry adopted elsewhere in the same mixed
+    operation (an explicit corrective override) survives, and corrections
+    for other handles are untouched.  Pure contextvars; returns True when an
+    entry was removed.
+    """
+
+    current = _CORRECTIONS.get() or ()
+    target_supplied = str(supplied or "")
+    target_resolved = str(resolved_uuid or "")
+    for index in range(len(current) - 1, -1, -1):
+        entry = current[index]
+        if (
+            entry.get("supplied") == target_supplied
+            and entry.get("resolved_uuid") == target_resolved
+        ):
+            _CORRECTIONS.set(current[:index] + current[index + 1 :])
+            return True
+    return False
 
 
 def format_handle_correction_line(entry: dict[str, str]) -> str:
