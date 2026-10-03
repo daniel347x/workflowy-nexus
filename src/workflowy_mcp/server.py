@@ -21338,7 +21338,7 @@ async def _lightning_rod_from_cache(
 #   role=async _glimpse_slice_group_from_cache(slice_group, as_markdown, output_file, sort_by, sort_direction, target_tab),
 #   slice_labels=nexus--md-preview,slices,glimpse-render,
 #   kind=ast,
-#   comment=Cache-only GLIMPSE path for a slice group (no DOM/extract_dom): the content-return originator of a slice render. Reads the live slice-group config (tab-agnostic get_slice_group_config -- the ONLY WS touch, for OPTIONS not DOM), resolves the requested slice_group id-OR-name via the SHARED _resolve_slice_group_handle (exact id -> unique 'grp-' prefix -> case-insensitive name fallback -- the SAME resolver the push path uses, so the two can't drift), derives its root_uuid + active prefixes + effective sort, optionally resolves a root_uuid_override (the slice_override scope) or a stop-at-child-anchors boundary predicate, and builds ONE RenderProjectionSpec BEFORE projecting so STAGE-1 admission (exclude_completed/match_scope) is read off the spec. Runs STAGE 1 via the shared funnel build_stage1_base_tree (Phase 1 membership -> Phase 2 plan -> Phase 3 collapse/expand -> Phase 4 zombie prune), computes the curated pivot when since='curated', then hands the base tree + the SAME spec to the shared STAGE-2 tail render_stage2_filter_sort. active_prefixes / postfix words / global_never / cache_by_id are live-config OPERANDS, deliberately NOT spec fields. Output is structurally identical to a live-DOM GLIMPSE of the same expanded slice, so a session can be initialized with no human at the Workflowy GUI. Chain-1 r2 (F5): a sink aimed at a stored root that names a visible archived node raises the §5.3.2 archived_node_read_only refusal before any render/file work. Chain-2 r1 (F1): with NO override, the EFFECTIVE STORED root itself resolves through the SAME shared composite resolve_uuid_or_anchor_point_handle the override root gets (live legs first, then the archive legs — the fallback gate and record_archive_served ride inside it), so an exported-and-deleted stored root is served by the automatic fallback re-run (banner + provenance via the finalizer) and an include-mode run records the archive answer; a live stored root resolves to itself unchanged, and an unknown one stays unresolved for the Stage-1 absent-root branch (today's error, sink refusal intact). No second resolver and no per-carrier banner copy: the lens group atom's inherited root shares this exact seam via lens_engine._resolve_root.,
+#   comment=Cache-only GLIMPSE path for a slice group (no DOM/extract_dom): the content-return originator of a slice render. Reads the live slice-group config (tab-agnostic get_slice_group_config -- the ONLY WS touch, for OPTIONS not DOM), resolves the requested slice_group id-OR-name via the SHARED _resolve_slice_group_handle (exact id -> unique 'grp-' prefix -> case-insensitive name fallback -- the SAME resolver the push path uses, so the two can't drift), derives its root_uuid + active prefixes + effective sort, optionally resolves a root_uuid_override (the slice_override scope) or a stop-at-child-anchors boundary predicate, and builds ONE RenderProjectionSpec BEFORE projecting so STAGE-1 admission (exclude_completed/match_scope) is read off the spec. Runs STAGE 1 via the shared funnel build_stage1_base_tree (Phase 1 membership -> Phase 2 plan -> Phase 3 collapse/expand -> Phase 4 zombie prune), computes the curated pivot when since='curated', then hands the base tree + the SAME spec to the shared STAGE-2 tail render_stage2_filter_sort. active_prefixes / postfix words / global_never / cache_by_id are live-config OPERANDS, deliberately NOT spec fields. Output is structurally identical to a live-DOM GLIMPSE of the same expanded slice, so a session can be initialized with no human at the Workflowy GUI. Chain-1 r2 (F5): a sink aimed at a stored root that names a visible archived node raises the §5.3.2 archived_node_read_only refusal before any render/file work. Chain-2 r1 (F1): with NO override, the EFFECTIVE STORED root itself resolves through the SAME shared composite resolve_uuid_or_anchor_point_handle the override root gets (live legs first, then the archive legs — the fallback gate and record_archive_served ride inside it), so an exported-and-deleted stored root is served by the automatic fallback re-run (banner + provenance via the finalizer) and an include-mode run records the archive answer; a live stored root resolves to itself unchanged, and an unknown one stays unresolved for the Stage-1 absent-root branch (today's error, sink refusal intact). Chain-2 r2 (R1): a SHAVED corrective match of the stored root is REJECTED, never adopted — the stored identity and the pre-r1 miss policy are preserved (uuid_resolution_was_shave classifies the outcome; the speculative correction echo is surgically discarded; the raw root falls to the absent-root branch) — while an exact archived record still beats a shave upstream (E2) and keeps the archive repair. No second resolver and no per-carrier banner copy: the lens group atom's inherited root shares this exact seam via lens_engine._resolve_root.,
 # ]
 async def _glimpse_slice_group_from_cache(
     *,
@@ -21551,30 +21551,55 @@ async def _glimpse_slice_group_from_cache(
         # it; the re-run's archive leg resolves the root, records the served
         # root, and the finalizer prints the §5.1 banner) and, in include
         # mode, records the archive answer the same way. A LIVE stored root
-        # resolves to itself unchanged (today's behavior); an unknown
-        # stored root stays unresolved and falls through to the Stage-1
-        # absent-root branch below, which keeps today's exact error and the
-        # sink refusal. No per-carrier gate/lookup/banner copy — the shared
-        # seam now governs both this path and the lens group atom's
-        # inherited root (lens_engine._resolve_root -> the SAME composite).
-        from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
+        # resolves to itself unchanged (today's behavior). Chain-2 r2 (R1,
+        # WO R2-W1): a SHAVED corrective match is NOT the stored identity —
+        # the inherited stored root must never retarget to an unrelated live
+        # node the prefix kernel reached by shaving the stored UUID
+        # (forbidden even with NO archive folder: the frozen no-archive
+        # never-pass rule). The shave is told from the resolution OUTCOME by
+        # the ONE shared classification fact uuid_resolution_was_shave, and
+        # the speculative correction echo that resolution just recorded is
+        # surgically discarded — the raw stored root then falls through to
+        # the Stage-1 absent-root branch below, which keeps today's exact
+        # error and the sink refusal, byte-identical to pre-Chain-2-r1. An
+        # EXACT visible archived record beats a shave upstream (E2 inside
+        # the composite), so the working archive repair is untouched: an
+        # archive answer is never a shave and is adopted as before. No
+        # per-carrier gate/lookup/banner copy — the shared seam now governs
+        # both this path and the lens group atom's inherited root
+        # (lens_engine._resolve_root -> the SAME composite).
+        from .client.api_client_nexus import (
+            resolve_uuid_or_anchor_point_handle,
+            uuid_resolution_was_shave,
+        )
 
         _stored_handle = resolve_uuid_or_anchor_point_handle(
             str(root_uuid), cache_by_id
         )
-        if _stored_handle.get("resolved_uuid"):
+        if _stored_handle.get("resolved_uuid") and uuid_resolution_was_shave(
+            str(root_uuid), _stored_handle
+        ):
+            from .handle_corrections import discard_last_handle_correction
+
+            discard_last_handle_correction(
+                supplied=str(root_uuid),
+                resolved_uuid=str(_stored_handle["resolved_uuid"]),
+            )
+        elif _stored_handle.get("resolved_uuid"):
             _stored_resolved = str(_stored_handle["resolved_uuid"])
             if _stored_resolved != root_uuid:
-                # A corrected (shaved) match is the effective scope root —
-                # the §5.5 footer notes it beside the stored root (the
-                # override path notes its resolved root the same way).
+                # A corrected (clean-prefix / AP) match is the effective
+                # scope root — the §5.5 footer notes it beside the stored
+                # root (the override path notes its resolved root the same
+                # way). A shave never reaches here (rejected above).
                 from .archive_context import note_archive_scope
 
                 note_archive_scope([_stored_resolved])
             root_uuid = _stored_resolved
-        # Unresolved (a gate hit in fallback mode, or a genuinely unknown
-        # stored root): keep the RAW stored root for the Stage-1 absent-root
-        # branch below — it owns today's error text and the sink refusal.
+        # Unresolved (a gate hit in fallback mode), a genuinely unknown
+        # stored root, or a REJECTED shave: keep the RAW stored root for the
+        # Stage-1 absent-root branch below — it owns today's error text and
+        # the sink refusal.
 
     _descend_policy = str(descend_policy or "all").strip().lower()
     if _descend_policy not in ("all", "stop_at_child_anchors"):
@@ -37652,11 +37677,42 @@ def _build_lens_stage0_snapshot_from_config(
         detail = error.get("error") if isinstance(error, dict) else error
         raise ValueError(detail or f"Unknown slice-group handle {supplied!r}.")
 
-    def resolve_root(handle: str) -> str:
-        from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
+    def resolve_root(handle: str, *, inherited: bool = False) -> str:
+        from .client.api_client_nexus import (
+            resolve_uuid_or_anchor_point_handle,
+            uuid_resolution_was_shave,
+        )
 
         result = resolve_uuid_or_anchor_point_handle(str(handle), cache_snapshot)
-        if result.get("resolved_uuid"):
+        # Chain-2 r2 (R1, WO R2-W1): an INHERITED stored root resolves under
+        # the stored-identity policy — a SHAVED corrective match (the kernel
+        # shortened the stored UUID to reach an unrelated live node) is
+        # REJECTED, never adopted as the atom's effective scope, even with no
+        # archive folder (the frozen no-archive never-pass rule). The
+        # speculative correction echo that resolution just recorded is
+        # surgically discarded (the ONE matching entry — a legitimate
+        # explicit-handle correction elsewhere in the same mixed operation
+        # survives), and the miss branches below own the answer: the lens
+        # inherited branch converts it into today's group_resolution_failed,
+        # and the fall-through's archived-stored-root refusal check still
+        # fires for a sink. An EXACT visible archived record beats a shave
+        # upstream (E2 inside the composite), so the working archive repair
+        # is untouched: an archive answer is never a shave. An EXPLICIT
+        # override root (inherited=False) keeps today's forgiving correction,
+        # echo included.
+        _rejected_inherited_shave = bool(
+            inherited
+            and result.get("resolved_uuid")
+            and uuid_resolution_was_shave(str(handle), result)
+        )
+        if _rejected_inherited_shave:
+            from .handle_corrections import discard_last_handle_correction
+
+            discard_last_handle_correction(
+                supplied=str(handle),
+                resolved_uuid=str(result["resolved_uuid"]),
+            )
+        if result.get("resolved_uuid") and not _rejected_inherited_shave:
             _resolved_root = str(result["resolved_uuid"])
             # Archive Reads U3 (§U3.2 D3): every atom root of a lens is a
             # scope root of the §5.5 footer (slice_group render/sift/
@@ -37687,6 +37743,15 @@ def _build_lens_stage0_snapshot_from_config(
             + (f"\n{_hint}" if _hint else "")
         )
 
+    def resolve_inherited_root(handle: str) -> str:
+        # Chain-2 r2 (R1, WO R2-W1): the INHERITED stored-root skin of the
+        # ONE resolve_root closure above — the stored-identity policy
+        # (shaves rejected, speculative echo discarded) with no second
+        # resolution: this delegates to the same closure, which classifies
+        # its own single composite outcome. Explicit override roots keep
+        # today's forgiving behavior through resolve_root directly.
+        return resolve_root(handle, inherited=True)
+
     anchor_tags = list(raw_reply.get("note_session_tags") or [])
     anchor_boundary = build_anchor_boundary_predicate(
         anchor_tags,
@@ -37696,6 +37761,7 @@ def _build_lens_stage0_snapshot_from_config(
         cache_by_id=cache_snapshot,
         resolve_group=resolve_group,
         resolve_root=resolve_root,
+        resolve_inherited_root=resolve_inherited_root,
         auto_expand_postfix=postfixes["auto_expand"],
         suppress_postfix=postfixes["suppress"],
         deprecated_postfix=postfixes["deprecated"],

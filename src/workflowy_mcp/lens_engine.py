@@ -35,6 +35,15 @@ class LensEvalContext:
     cache_by_id: Mapping[str, dict[str, Any]]
     resolve_group: Callable[[str], Mapping[str, Any]]
     resolve_root: Callable[[str], str]
+    # Chain-2 r2 (R1, WO R2-W1): the OPTIONAL inherited-stored-root skin of
+    # resolve_root — the stored-identity policy (a SHAVED corrective match of
+    # a group atom's inherited stored root is rejected, never adopted, and
+    # the speculative correction echo is surgically discarded). Production
+    # contexts (the Stage-0 snapshot builder) always set it; it is OPTIONAL
+    # with a None default so test fakes and direct/internal constructors that
+    # provide only resolve_root keep today's forgiving behavior unchanged —
+    # _resolve_root falls back to resolve_root when this is None.
+    resolve_inherited_root: Callable[[str], str] | None = None
     auto_expand_postfix: str = DEFAULT_AUTO_EXPAND_POSTFIX
     suppress_postfix: str = DEFAULT_SUPPRESS_POSTFIX
     deprecated_postfix: str = DEFAULT_DEPRECATED_POSTFIX
@@ -95,9 +104,18 @@ def _resolver_error(code: str, path: str, subject: str, exc: Any) -> LensSpecErr
     return LensSpecError(code, f"Could not resolve {subject}: {detail}", path)
 
 
-def _resolve_root(ctx: LensEvalContext, handle: str, path: str) -> str:
+def _resolve_root(
+    ctx: LensEvalContext, handle: str, path: str, *, inherited: bool = False
+) -> str:
     try:
-        resolved = ctx.resolve_root(handle)
+        if inherited and ctx.resolve_inherited_root is not None:
+            # Chain-2 r2 (R1, WO R2-W1): the INHERITED stored root resolves
+            # under the stored-identity policy (shaves rejected) when the
+            # context provides the skin; without one (test fakes, internal
+            # constructors) today's forgiving resolve_root stands.
+            resolved = ctx.resolve_inherited_root(handle)
+        else:
+            resolved = ctx.resolve_root(handle)
     except Exception as exc:  # noqa: BLE001
         # Chain-1 W4 (F5): the archive read-only refusal is the ANSWER to a
         # sink / purge-preview / write aimed at an archived root — the
@@ -167,7 +185,7 @@ def _plan_warnings(plan: Mapping[str, Any] | None) -> tuple[str, ...]:
 #   role=ƒ evaluate_lens(node, ctx),
 #   slice_labels=nexus--mcp-api,slices,
 #   kind=ast,
-#   comment=Pure recursive LensSpec evaluator. Resolves every atom once against injected snapshots, delegates group/tags/subtree meaning to the canonical Stage-1 primitives, extracts effective leaves, performs union/intersection/ordered-difference algebra over leaf IDs only, and returns a canonicalized recipe plus exact per-atom diagnostics. A group/tags atom that OMITS its own match_scope takes ctx.default_match_scope (the surface threads 'name' for a recipe render, 'name' for sift tag atoms); an explicit per-atom match_scope always wins. Chain-1 r2 (F5): a sink (write/export/purge_preview) whose GROUP atom's STORED root names a visible archived node raises ArchivedNodeReadOnlyError with the universal §5.3.2 envelope — the same answer _resolve_root gives an override root — while every other resolution failure stays a path-bearing LensSpecError. Chain-2 r1 (F1): a group atom's INHERITED stored root resolves through the SAME _resolve_root/Stage-0 resolve_root seam an override root uses (the shared two-phase composite resolve_uuid_or_anchor_point_handle), so an exported-and-deleted stored root is served by the automatic fallback re-run and an include-mode run records the archive answer (banner + provenance); a live stored root resolves to itself, and every resolution failure falls through to the pre-existing refusal check + group_resolution_failed error unchanged.,
+#   comment=Pure recursive LensSpec evaluator. Resolves every atom once against injected snapshots, delegates group/tags/subtree meaning to the canonical Stage-1 primitives, extracts effective leaves, performs union/intersection/ordered-difference algebra over leaf IDs only, and returns a canonicalized recipe plus exact per-atom diagnostics. A group/tags atom that OMITS its own match_scope takes ctx.default_match_scope (the surface threads 'name' for a recipe render, 'name' for sift tag atoms); an explicit per-atom match_scope always wins. Chain-1 r2 (F5): a sink (write/export/purge_preview) whose GROUP atom's STORED root names a visible archived node raises ArchivedNodeReadOnlyError with the universal §5.3.2 envelope — the same answer _resolve_root gives an override root — while every other resolution failure stays a path-bearing LensSpecError. Chain-2 r1 (F1): a group atom's INHERITED stored root resolves through the SAME _resolve_root/Stage-0 resolve_root seam an override root uses (the shared two-phase composite resolve_uuid_or_anchor_point_handle), so an exported-and-deleted stored root is served by the automatic fallback re-run and an include-mode run records the archive answer (banner + provenance); a live stored root resolves to itself, and every resolution failure falls through to the pre-existing refusal check + group_resolution_failed error unchanged. Chain-2 r2 (R1): the inherited branch resolves under the STORED-IDENTITY policy — a SHAVED corrective match is REJECTED (never adopted as the atom's scope, even with no archive folder), the speculative correction echo is surgically discarded, and the rejection falls into the same miss path (group_resolution_failed / the archived-stored-root sink refusal); explicit override atoms keep today's forgiving correction, echo included, and an exact archived record still beats a shave upstream (E2).,
 # ]
 def evaluate_lens(node: LensNode, ctx: LensEvalContext) -> LensEvaluation:
     """Evaluate a parsed LensSpec into its effective Stage-1 leaf set."""
@@ -251,18 +269,32 @@ def evaluate_lens(node: LensNode, ctx: LensEvalContext) -> LensEvaluation:
                 # archive leg resolves the root, records the served root, and
                 # the finalizer prints the §5.1 banner) and, in include mode,
                 # records the archive answer the same way. A LIVE stored root
-                # resolves to itself unchanged; resolution failure (a gate
-                # hit on the first fallback run, a genuinely unknown root,
-                # ambiguity) falls through to the pre-existing refusal check
-                # + group error below, byte-identical. No second resolver and
-                # no per-carrier gate/lookup/banner copy.
+                # resolves to itself unchanged. Chain-2 r2 (R1, WO R2-W1):
+                # the inherited branch resolves under the STORED-IDENTITY
+                # policy (``inherited=True`` -> ctx.resolve_inherited_root,
+                # the stored-root skin of the ONE closure): a SHAVED
+                # corrective match is rejected, never adopted as this atom's
+                # effective scope — the kernel's shortened match to an
+                # unrelated live node is not the identity the group stored,
+                # even with no archive folder — and the speculative
+                # correction echo that resolution recorded is surgically
+                # discarded. The rejection lands in the same fall-through as
+                # every other miss (the archived-stored-root refusal check +
+                # group error below), so the miss policy is byte-identical to
+                # pre-Chain-2-r1; an exact archived record beats a shave
+                # upstream (E2) and still serves the archive repair.
+                # Resolution failure (a gate hit on the first fallback run, a
+                # genuinely unknown root, a rejected shave, ambiguity) falls
+                # through to the pre-existing refusal check + group error
+                # below. No second resolver and no per-carrier
+                # gate/lookup/banner copy.
                 from .archive_context import ArchivedNodeReadOnlyError
 
                 _inherited_resolved: str | None = None
                 if inherited_root:
                     try:
                         _inherited_resolved = _resolve_root(
-                            ctx, inherited_root, path
+                            ctx, inherited_root, path, inherited=True
                         )
                     except ArchivedNodeReadOnlyError:
                         # The ANSWER for a sink / purge-preview context (the
