@@ -6107,6 +6107,13 @@ def _render_anchor_tree_raw_text(
 # and body parts from the SAME parse, so there is exactly one
 # identity-block loop in the file.
 # ---------------------------------------------------------------------------
+# @beacon[
+#   id=agent-kit@parse_cartographer_note_for_preview,
+#   slice_labels=agent-kit-vendor,
+#   kind=ast,
+#   comment=THE ONE note parse: a mapped note as an ordered stream of body lines, generated beacon records and MD_PATH blocks (identity-shaped constructs after the body boundary tagged as source-authored body items); the one parse the legacy stripper, the repository-view projection and the agent-kit engine all read; an agent-kit build root,
+# ]
+
 def parse_cartographer_note_for_preview(note: str) -> list[tuple[str, Any]]:
     """Parse a cache note into its ordered body/beacon/md_path item stream.
 
@@ -6363,6 +6370,13 @@ def parse_cartographer_note_for_preview(note: str) -> list[tuple[str, Any]]:
     return items
 
 
+# @beacon[
+#   id=agent-kit@_repository_view_span,
+#   slice_labels=agent-kit-vendor,
+#   kind=ast,
+#   comment=span(t) for the repository view: t between backtick runs one longer than the longest backtick run inside t, with one space of padding when t starts or ends with a backtick; the one span composer for file headings and every entry title; an agent-kit build root,
+# ]
+
 def _repository_view_span(text: str) -> str:
     """span(t) (MasterSpec §4.3): t between backtick runs one longer than the
     longest backtick run inside t, with one space of padding on both sides
@@ -6380,6 +6394,224 @@ def _repository_view_span(text: str) -> str:
     fence = "`" * (longest + 1)
     pad = " " if (text.startswith("`") or text.endswith("`")) else ""
     return f"{fence}{pad}{text}{pad}{fence}"
+
+
+# ---------------------------------------------------------------------------
+# THE repository-view per-entry display (R2): hoisted out of
+# _repository_view_forest so the projection and the standalone agent-kit
+# engine share one implementation byte for byte (the engine passes an
+# identity strip_text). Kinds, titles, labels, comment and body parts all
+# come from the ONE note parse (parse_cartographer_note_for_preview).
+# ---------------------------------------------------------------------------
+
+REPOSITORY_VIEW_ENTRY_MARKERS = ("AST_QUALNAME:", "BEACON (", "MD_PATH:")
+
+
+# @beacon[
+#   id=agent-kit@repository_view_note_is_entry,
+#   slice_labels=agent-kit-vendor,
+#   kind=ast,
+#   comment=The §4.1 entry test: True when the note's first line starts with an entry marker (AST_QUALNAME: / BEACON ( / MD_PATH:); an agent-kit build root,
+# ]
+def repository_view_note_is_entry(note: str) -> bool:
+    if not note:
+        return False
+    return note.split("\n", 1)[0].strip().startswith(REPOSITORY_VIEW_ENTRY_MARKERS)
+
+
+def repository_view_section_title(
+    items: list[tuple[str, Any]], strip_text: Callable[[str], str]
+) -> str:
+    """§4.3: a Markdown section's title -- the last ``#``-line of its
+    MD_PATH block, ``#`` runs and one space stripped, AP tokens removed."""
+    for _kind, payload in items:
+        if _kind != "md_path":
+            continue
+        hash_lines = [
+            str(line).strip()
+            for line in payload
+            if str(line).strip().startswith("#")
+        ]
+        if hash_lines:
+            title = hash_lines[-1].lstrip("#")
+            if title.startswith(" "):
+                title = title[1:]
+            return strip_text(title).strip()
+    return ""
+
+
+def repository_view_body_parts(
+    items: list[tuple[str, Any]], strip_text: Callable[[str], str]
+) -> list[list[str]]:
+    """§4.5: body lines cut at SPAN TEXT: / CONTEXT COMMENTS (…) headers.
+
+    Chain 1 r1 (W3): source-authored identity-shaped body items from
+    the ONE parse (ast_qualname_body / md_path_body / beacon_body)
+    are body content -- their lines join the current part verbatim,
+    so a docstring example never erases itself or what follows it.
+    The generated blocks (no _body suffix) are absent from the body
+    by construction (§4.5: never printed).
+    Chain 1 r2 (WO [ap:4Q3LQV] W2): the part cut applies INSIDE body
+    items too -- a blind consumer (md_path_body scans to its '---'
+    terminator or end-of-note) may absorb later header lines, and
+    aggregation must not bypass the charter's existing cuts: the
+    header closes the part it ends and is never printed (§4.5).
+    """
+    parts: list[list[str]] = []
+    current: list[str] = []
+
+    def _feed(raw_line: str) -> None:
+        nonlocal current
+        stripped = raw_line.strip()
+        if stripped == "SPAN TEXT:" or re.fullmatch(
+            r"CONTEXT COMMENTS \(.*\):", stripped
+        ):
+            if current:
+                parts.append(current)
+                current = []
+            return
+        current.append(raw_line)
+
+    for kind, payload in items:
+        if kind == "line":
+            _feed(str(payload))
+        elif kind == "ast_qualname_body":
+            for _line in payload:
+                _feed(str(_line))
+        elif kind == "md_path_body":
+            for _line in payload:
+                _feed(str(_line))
+        elif kind == "beacon_body":
+            for _line in (payload.get("_raw_lines") or []):
+                _feed(str(_line))
+    if current:
+        parts.append(current)
+    trimmed: list[list[str]] = []
+    for part in parts:
+        while part and not part[0].strip():
+            part.pop(0)
+        while part and not part[-1].strip():
+            part.pop()
+        if part:
+            trimmed.append([strip_text(line) for line in part])
+    return trimmed
+
+
+# @beacon[
+#   id=agent-kit@repository_view_labels_and_comment,
+#   slice_labels=agent-kit-vendor,
+#   kind=ast,
+#   comment=Labels and comment for one repository-view entry, taken from the first GENERATED beacon record of the ONE note parse only (a source-authored beacon example in the body never replaces them); the one labels authority shared by the projection and the agent-kit engine's counts; an agent-kit build root,
+# ]
+def repository_view_labels_and_comment(
+    items: list[tuple[str, Any]], strip_text: Callable[[str], str]
+) -> tuple[list[str], str]:
+    """Labels/comment from the first GENERATED beacon record (W3, Chain 1 r1)."""
+    carto = _import_cartographer_module()
+    beacon_records = [payload for kind, payload in items if kind == "beacon"]
+    first_record = beacon_records[0] if beacon_records else {}
+    raw_labels = first_record.get("slice_labels") or ""
+    labels = (
+        [t[1:] for t in carto._slice_label_tags(raw_labels).split()]
+        if raw_labels
+        else []
+    )
+    comment_text = strip_text(first_record.get("comment") or "").strip()
+    return labels, comment_text
+
+
+# @beacon[
+#   id=agent-kit@repository_view_entry_display,
+#   slice_labels=agent-kit-vendor,glimpse-render,nexus--md-preview,
+#   kind=ast,
+#   comment=THE per-entry display of the repository view (§4.3/§4.4/§4.5): the kind + span(title) heading and the Labels/comment body with the full mode's fenced parts, read from the ONE note parse; hoisted out of _repository_view_forest (R2) so the agent-kit engine shares it byte for byte through strip_text,
+# ]
+def repository_view_entry_display(
+    name: str,
+    note: str,
+    parent_entry_kind: str | None,
+    *,
+    headings_only: bool,
+    strip_text: Callable[[str], str],
+) -> tuple[str, str]:
+    """The heading text and the §4.4/§4.5 note body for one entry."""
+    carto = _import_cartographer_module()
+    from ..snippet_view import _tier_fence_for
+
+    items = parse_cartographer_note_for_preview(note)
+    base, _tags = carto.split_name_and_tags(str(name or ""))
+    base = strip_text(base).strip()
+    tokens = base.split()
+    first = tokens[0] if tokens else ""
+    rest = tokens[1:]
+
+    labels, comment_text = repository_view_labels_and_comment(items, strip_text)
+
+    marker = note.split("\n", 1)[0].strip()
+    if marker.startswith("MD_PATH:"):
+        title = repository_view_section_title(items, strip_text) or base or "section"
+        heading = f"section {title}"
+    elif marker.startswith("BEACON ("):
+        title = " ".join(rest).strip() or "span-beacon"
+        heading = f"region {_repository_view_span(title)}"
+    elif first == carto.EMOJI_CLASS:
+        if rest and rest[0] in ("class", "interface", "type", "enum"):
+            kind = rest[0]
+            title = " ".join(rest[1:]).strip()
+        else:
+            kind = "class"
+            title = " ".join(rest).strip()
+        heading = f"{kind} {_repository_view_span(title)}"
+    elif first == carto.EMOJI_FUNC:
+        if rest and rest[0] in ("function", "method", "const", "let", "var"):
+            kind = rest[0]
+            title = " ".join(rest[1:]).strip()
+        elif parent_entry_kind in ("class", "interface"):
+            kind = "method"
+            title = " ".join(rest).strip()
+        else:
+            kind = "function"
+            title = " ".join(rest).strip()
+        heading = f"{kind} {_repository_view_span(title)}"
+    elif first == carto.EMOJI_ASYNC:
+        if parent_entry_kind in ("class", "interface"):
+            kind = "async method"
+        else:
+            kind = "async function"
+        title = " ".join(rest).strip()
+        heading = f"{kind} {_repository_view_span(title)}"
+    elif first == carto.EMOJI_CONST:
+        heading = f"constant {_repository_view_span(' '.join(rest).strip())}"
+    else:
+        heading = f"symbol {_repository_view_span(base)}"
+
+    pieces: list[str] = []
+    if labels:
+        pieces.append("Labels: " + ", ".join(labels))
+    if comment_text:
+        pieces.append(comment_text)
+    if not headings_only:
+        for part_lines in repository_view_body_parts(items, strip_text):
+            fence = _tier_fence_for(part_lines)
+            pieces.append(
+                fence + "text\n" + "\n".join(part_lines) + "\n" + fence
+            )
+    body = "\n\n".join(pieces)
+    return heading, body
+
+
+# @beacon[
+#   id=agent-kit@repository_view_heading_kind,
+#   slice_labels=agent-kit-vendor,
+#   kind=ast,
+#   comment=The kind word of a rendered repository-view heading (its first token); decides the enclosure kind its children inherit; an agent-kit build root,
+# ]
+def repository_view_heading_kind(heading: str) -> str | None:
+    word = heading.split(" ", 1)[0] if heading else ""
+    return word or None
+
+
+
 
 
 class WorkFlowyClientNexus(WorkFlowyClientEtch):
@@ -7515,9 +7747,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # @beacon[
     #   id=auto-beacon@_repository_view_forest-rv01,
     #   role=WorkFlowyClientNexus._repository_view_forest,
-    #   slice_labels=glimpse-render,nexus--md-preview,
+    #   slice_labels=glimpse-render,nexus--md-preview,agent-kit,
     #   kind=ast,
-    #   comment=THE repository-view projection (U1, MasterSpec §5.5, [ap:YGYP2O] §4): turns the Stage-2 forest into the clean commit document's forest BEFORE the one composer -- one top-level node per file (name = the spanned repository-relative path), each mapped entry (AST_QUALNAME/BEACON/MD_PATH first line under a file Path: header) as kind + span(title) with its labels, comment and (full mode) fenced SPAN TEXT/CONTEXT COMMENTS parts, virtual groups and folders spliced out, files sorted by path, non-source nodes left out and counted. Chain 1 r1 (W3): source-authored identity-shaped body text (a docstring example) is retained verbatim in the parts via the ONE parse's body items; generated identity blocks stay absent. Chain 1 r2 (WO [ap:4Q3LQV] W2): the body context also starts at the mapper's generated-prefix '---' terminator (so a FIRST source line survives), and the part cut applies inside body items too. Reads labels/comment/body/title from the ONE note parse; paths from the ONE relpath helper over the pinned cache; refuses a multi-root render. Returns (projected_forest, left_out, ap_ids_removed, error_or_None) -- a forest, never a document; builds shadow dicts and never mutates the cache or the input forest.,
+    #   comment=THE repository-view projection (U1, MasterSpec §5.5, [ap:YGYP2O] §4): turns the Stage-2 forest into the clean commit document's forest BEFORE the one composer -- one top-level node per file (name = the spanned repository-relative path), each mapped entry (AST_QUALNAME/BEACON/MD_PATH first line under a file Path: header) as kind + span(title) with its labels, comment and (full mode) fenced SPAN TEXT/CONTEXT COMMENTS parts, virtual groups and folders spliced out, files sorted by path, non-source nodes left out and counted. Chain 1 r1 (W3): source-authored identity-shaped body text (a docstring example) is retained verbatim in the parts via the ONE parse's body items; generated identity blocks stay absent. Chain 1 r2 (WO [ap:4Q3LQV] W2): the body context also starts at the mapper's generated-prefix '---' terminator (so a FIRST source line survives), and the part cut applies inside body items too. Reads labels/comment/body/title from the ONE note parse; paths from the ONE relpath helper over the pinned cache; refuses a multi-root render. Returns (projected_forest, left_out, ap_ids_removed, error_or_None) -- a forest, never a document; builds shadow dicts and never mutates the cache or the input forest. R2 (agent-kit): the per-entry display (the note-is-entry test, labels/comment, body parts, heading kind) lives in the module-level repository_view_* functions; this projection passes its counting AP stripper as strip_text.,
     # ]
     @classmethod
     def _repository_view_forest(
@@ -7541,9 +7773,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             return [], 0, 0, None
 
         from ..f8_slice_policy import build_selected_subtree_from_cache
-        from ..snippet_view import _tier_fence_for
-
-        carto = _import_cartographer_module()
 
         # ---- §4.6 Anchor Point removal (one counting implementation) ----
         _ap_token_re = re.compile(
@@ -7569,14 +7798,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 pos = e
             out.append(text[pos:])
             return "".join(out)
-
-        # ---- §4.1 entry detection --------------------------------------
-        _ENTRY_MARKERS = ("AST_QUALNAME:", "BEACON (", "MD_PATH:")
-
-        def first_line_has_entry_marker(note: str) -> bool:
-            if not note:
-                return False
-            return note.split("\n", 1)[0].strip().startswith(_ENTRY_MARKERS)
 
         def find_file_node(node_id: str) -> str | None:
             """The first Path:/Root: header up the cache walk; a file Path:."""
@@ -7610,7 +7831,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 if nid:
                     forest_ids.add(nid)
                 note = str(node.get("note") or "")
-                if nid and first_line_has_entry_marker(note) and nid not in entry_file_of:
+                if nid and repository_view_note_is_entry(note) and nid not in entry_file_of:
                     file_id = find_file_node(nid)
                     if file_id is not None:
                         entry_file_of[nid] = file_id
@@ -7651,7 +7872,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 node = cache_by_id.get(nid)
                 if node is None:
                     break
-                if first_line_has_entry_marker(str(node.get("note") or "")):
+                if repository_view_note_is_entry(str(node.get("note") or "")):
                     r_ids.add(nid)
                 nid = str(node.get("parent_id") or "") or None
 
@@ -7685,158 +7906,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         ordered_file_ids = sorted(file_ids, key=lambda fid: rel_by_file[fid])
 
-        # ---- §4.3/§4.4/§4.5 entry display ------------------------------
-        def section_title_from_md_path(items: list[tuple[str, Any]]) -> str:
-            for _kind, payload in items:
-                if _kind != "md_path":
-                    continue
-                hash_lines = [
-                    str(line).strip()
-                    for line in payload
-                    if str(line).strip().startswith("#")
-                ]
-                if hash_lines:
-                    title = hash_lines[-1].lstrip("#")
-                    if title.startswith(" "):
-                        title = title[1:]
-                    return strip_ap_tokens(title).strip()
-            return ""
-
-        def cut_body_parts(items: list[tuple[str, Any]]) -> list[list[str]]:
-            """§4.5: body lines cut at SPAN TEXT: / CONTEXT COMMENTS (…) headers.
-
-            Chain 1 r1 (W3): source-authored identity-shaped body items from
-            the ONE parse (ast_qualname_body / md_path_body / beacon_body)
-            are body content -- their lines join the current part verbatim,
-            so a docstring example never erases itself or what follows it.
-            The generated blocks (no _body suffix) are absent from the body
-            by construction (§4.5: never printed).
-            Chain 1 r2 (WO [ap:4Q3LQV] W2): the part cut applies INSIDE body
-            items too -- a blind consumer (md_path_body scans to its '---'
-            terminator or end-of-note) may absorb later header lines, and
-            aggregation must not bypass the charter's existing cuts: the
-            header closes the part it ends and is never printed (§4.5).
-            """
-            parts: list[list[str]] = []
-            current: list[str] = []
-
-            def _feed(raw_line: str) -> None:
-                nonlocal current
-                stripped = raw_line.strip()
-                if stripped == "SPAN TEXT:" or re.fullmatch(
-                    r"CONTEXT COMMENTS \(.*\):", stripped
-                ):
-                    if current:
-                        parts.append(current)
-                        current = []
-                    return
-                current.append(raw_line)
-
-            for kind, payload in items:
-                if kind == "line":
-                    _feed(str(payload))
-                elif kind == "ast_qualname_body":
-                    for _line in payload:
-                        _feed(str(_line))
-                elif kind == "md_path_body":
-                    for _line in payload:
-                        _feed(str(_line))
-                elif kind == "beacon_body":
-                    for _line in (payload.get("_raw_lines") or []):
-                        _feed(str(_line))
-            if current:
-                parts.append(current)
-            trimmed: list[list[str]] = []
-            for part in parts:
-                while part and not part[0].strip():
-                    part.pop(0)
-                while part and not part[-1].strip():
-                    part.pop()
-                if part:
-                    trimmed.append([strip_ap_tokens(line) for line in part])
-            return trimmed
-
-        def build_entry_display(
-            walk_node: dict[str, Any], parent_entry_kind: str | None
-        ) -> tuple[str, str]:
-            """The heading text and the §4.4/§4.5 note body for one entry."""
-            nid = str(walk_node.get("id") or "")
-            note = str(walk_node.get("note") or "")
-            items = parse_cartographer_note_for_preview(note)
-            base, _tags = carto.split_name_and_tags(str(walk_node.get("name") or ""))
-            base = strip_ap_tokens(base).strip()
-            tokens = base.split()
-            first = tokens[0] if tokens else ""
-            rest = tokens[1:]
-
-            # Labels/comment come from the first GENERATED beacon record
-            # only (W3, Chain 1 r1): a source-authored beacon example in the
-            # body is a beacon_body item and never replaces them.
-            beacon_records = [payload for kind, payload in items if kind == "beacon"]
-            first_record = beacon_records[0] if beacon_records else {}
-            raw_labels = first_record.get("slice_labels") or ""
-            labels = (
-                [t[1:] for t in carto._slice_label_tags(raw_labels).split()]
-                if raw_labels
-                else []
-            )
-            comment_text = strip_ap_tokens(first_record.get("comment") or "").strip()
-
-            marker = note.split("\n", 1)[0].strip()
-            if marker.startswith("MD_PATH:"):
-                title = section_title_from_md_path(items) or base or "section"
-                heading = f"section {title}"
-            elif marker.startswith("BEACON ("):
-                title = " ".join(rest).strip() or "span-beacon"
-                heading = f"region {_repository_view_span(title)}"
-            elif first == carto.EMOJI_CLASS:
-                if rest and rest[0] in ("class", "interface", "type", "enum"):
-                    kind = rest[0]
-                    title = " ".join(rest[1:]).strip()
-                else:
-                    kind = "class"
-                    title = " ".join(rest).strip()
-                heading = f"{kind} {_repository_view_span(title)}"
-            elif first == carto.EMOJI_FUNC:
-                if rest and rest[0] in ("function", "method", "const", "let", "var"):
-                    kind = rest[0]
-                    title = " ".join(rest[1:]).strip()
-                elif parent_entry_kind in ("class", "interface"):
-                    kind = "method"
-                    title = " ".join(rest).strip()
-                else:
-                    kind = "function"
-                    title = " ".join(rest).strip()
-                heading = f"{kind} {_repository_view_span(title)}"
-            elif first == carto.EMOJI_ASYNC:
-                if parent_entry_kind in ("class", "interface"):
-                    kind = "async method"
-                else:
-                    kind = "async function"
-                title = " ".join(rest).strip()
-                heading = f"{kind} {_repository_view_span(title)}"
-            elif first == carto.EMOJI_CONST:
-                heading = f"constant {_repository_view_span(' '.join(rest).strip())}"
-            else:
-                heading = f"symbol {_repository_view_span(base)}"
-
-            pieces: list[str] = []
-            if labels:
-                pieces.append("Labels: " + ", ".join(labels))
-            if comment_text:
-                pieces.append(comment_text)
-            if not headings_only:
-                for part_lines in cut_body_parts(items):
-                    fence = _tier_fence_for(part_lines)
-                    pieces.append(
-                        fence + "text\n" + "\n".join(part_lines) + "\n" + fence
-                    )
-            body = "\n\n".join(pieces)
-            # The uuid rides the projected node so body-suppression policies
-            # (a surviving --deprecated entry) key on the ORIGINAL id.
-            _ = nid
-            return heading, body
-
         def project_children(
             walk_node: dict[str, Any], parent_entry_kind: str | None
         ) -> list[dict[str, Any]]:
@@ -7846,13 +7915,19 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     continue
                 cid = str(child.get("id") or "")
                 if cid in r_ids:
-                    heading, body = build_entry_display(child, parent_entry_kind)
+                    heading, body = repository_view_entry_display(
+                        str(child.get("name") or ""),
+                        str(child.get("note") or ""),
+                        parent_entry_kind,
+                        headings_only=headings_only,
+                        strip_text=strip_ap_tokens,
+                    )
                     out.append(
                         {
                             "id": cid,
                             "name": heading,
                             "note": body,
-                            "children": project_children(child, _kind_of(heading)),
+                            "children": project_children(child, repository_view_heading_kind(heading)),
                         }
                     )
                 else:
@@ -7860,10 +7935,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     # containers take their children's place.
                     out.extend(project_children(child, parent_entry_kind))
             return out
-
-        def _kind_of(heading: str) -> str | None:
-            word = heading.split(" ", 1)[0] if heading else ""
-            return word or None
 
         # ---- assemble the projected forest ------------------------------
         projected: list[dict[str, Any]] = []
@@ -8194,7 +8265,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus._build_markdown_preview_from_tree-1m02,
     #   role=ƒ _build_markdown_preview_from_tree(cls, nodes),
-    #   slice_labels=nexus--md-preview,glimpse-render,
+    #   slice_labels=nexus--md-preview,glimpse-render,agent-kit,
     #   kind=ast,
     #   comment=Unified interleaved markdown-preview walk for GLIMPSE markdown mode + output_file write AND the docked Markdown modal (via compose_markdown_modal_view). REPOSITORY VIEW (U1): a policy carrying repository_view=True gates G1 (heading text = name verbatim -- no DOM strip, no [id], no metrics), G2 (every node classified structural -- no file branch/---, no MD-heading branch, no sentinel, no breadcrumb) and G3 (the body is the note verbatim -- no metadata strip, no hazard fence, no embedded-Markdown), honouring the above_leaf/body_suppressed gates; False (every other policy) is byte-identical. REPOSITORY VIEW (U1): a policy carrying repository_view=True gates G1 (heading text = name verbatim -- no DOM strip, no [id], no metrics), G2 (every node classified structural -- no file branch/---, no MD-heading branch, no sentinel, no breadcrumb) and G3 (the body is the note verbatim -- no metadata strip, no hazard fence, no embedded-Markdown), honouring the above_leaf/body_suppressed gates; False (every other policy) is byte-identical. Renders Markdown-mapped files (per-file H1 rebase) AND non-Markdown structural subtrees in one pass, with file-exit re-anchoring and MARKDOWN reset sentinel. The root_in_non_md_file seed (default False) lets a caller mark the render ROOT as living inside a non-Markdown source file when its FILE node is above the received tree (zoom-inside-.py fix) so source '#'-comment notes are not mis-promoted to headings; visible in-tree file boundaries still re-seed their own subtrees. SOLE renderer (the JS twin collectVisibleMarkdownTree was deleted July 2026). Headings-only [id] tokens print the node's SHORT resolver-compatible handle (8 hex, lengthened just enough when ambiguous across the policy's uuid_prefix_collisions index; the full_uuids opt-in rides RenderPolicy.full_uuid_headings) -- the ONE heading-id emission site ([ap:0M6VP8], CF-22/O3). The same headings-only emission point composes the END-OF-LINE METADATA ([ap:UH0UOU]) through the ONE emitter _headings_line_metadata_suffix: dock.peek's four-field vocabulary (▸children · desc:N · self: · tree:) from RenderPolicy.source_metrics, the legacy child-count-only suffix without an index, and NOTHING on a managed source line (Cartographer/beacon markers in the note's first line).,
     # ]

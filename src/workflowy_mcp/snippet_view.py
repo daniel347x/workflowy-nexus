@@ -126,7 +126,7 @@ def normalize_snippet_view_params(params: Mapping[str, Any]) -> SnippetViewOptio
 
 # @beacon[
 #   id=snippet-view@header-format,
-#   slice_labels=nexus--mcp-api,ra-read-text-snippet,glimpse-render,
+#   slice_labels=nexus--mcp-api,ra-read-text-snippet,glimpse-render,agent-kit-vendor,
 #   kind=ast,
 #   comment=THE one snippet size header — one format, never two: "[<prefix>lines S-E of N | L lines, B bytes, ~T tokens]" (bytes counted over the span, one newline per line; ~3 bytes/token; the " | relative 1 = line S" suffix when relative_start is given). Extracted verbatim out of render_guarded_lines so beacon.snippet and render_symbols' metadata tier (54e8356f(ii)) print the SAME line; the guard core delegates here and render_symbol_tier_note calls it directly. Pure, no I/O.
 # ]
@@ -337,7 +337,7 @@ def render_guarded_lines(
 
 # @beacon[
 #   id=snippet-view@clamp-span,
-#   slice_labels=nexus--mcp-api,ra-read-text-snippet,ra-snippet-range,node-ops,
+#   slice_labels=nexus--mcp-api,ra-read-text-snippet,ra-snippet-range,node-ops,agent-kit-vendor,
 #   kind=ast,
 #   comment=THE one head+tail clamp arithmetic behind every guarded view ([ap:4JSBO5]): the exact split render_guarded_lines has always applied (tail = max_lines // 4, head = the rest), extracted so the note-edit diff renderer can share it and no second clamp can exist. Returns the 1-based span split (head_end, tail_start, elided_start, elided_end, elided_count); each caller renders its OWN elision row (the read names the start_line/end_line readback, the diff names the omitted hunks and the +/- totals). Pure; total_lines = span_end - span_start + 1 <= max_lines is the caller's guard.
 # ]

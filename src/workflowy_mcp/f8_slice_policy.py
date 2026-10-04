@@ -311,7 +311,7 @@ def _recognized_postfix_words(
 
 # @beacon[
 #   id=f8policy@slice-tag-variant-match,
-#   slice_labels=slices,
+#   slice_labels=slices,agent-kit-vendor,
 #   kind=ast,
 #   comment=THE single shared middle-segment wildcard matcher: does '#'-stripped tag T match base prefix P as P [ '-<middle>' ] [ '--<postfix>' ]? Front is literal startsWith P; the middle (everything between P and any recognized trailing '--<postfix>') must be EMPTY or start with '-' (hyphen = required segment delimiter, Dan's ruling -- so comm-jim matches comm-jim / comm-jim-teams / comm-jim--deprecated but NOT comm-jimx). Recognized postfix is matched in the trailing '--<word>' region against the LIVE postfix set (POSTFIX_SEP + word). Returns {matched, matched_prefix, middle, postfix} -- postfix is '' for a bare/plain family variant. This is the ONE recognizer is_slice_member + classify_node_tags + the deprecated-exclusion all call, so F8 / Markdown modal / server-side slice GLIMPSE never drift. Accepts the right-boundary-at-whitespace divergence from Workflowy's boundaryless search as a documented, rare, accepted edge case.,
 # ]

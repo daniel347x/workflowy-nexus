@@ -3637,7 +3637,7 @@ def _strip_workflowy_tag_underline_markup(text: str) -> str:
 # @beacon[
 #   id=auto-beacon@_sanitize_slice_label_token,
 #   role=ƒ _sanitize_slice_label_token(part: str),
-#   slice_labels=ra-reconcile,carto-fwd-source,nexus--tags,
+#   slice_labels=ra-reconcile,carto-fwd-source,nexus--tags,agent-kit-vendor,
 #   kind=ast,
 #   comment=Per-token slice-label sanitizer. Converts STRUCTURAL separators/punctuation (whitespace, : . / \ , # |) to hyphens but PRESERVES Unicode letters and emoji, because Workflowy tags fully support emoji (e.g. #nexus--curation-🏷️). Also strips Workflowy's presentation-only <u> tag-underlining wrappers when they leak through /nodes-export. The previous ASCII-only allow-list [^A-Za-z0-9_-] silently ate every emoji/Unicode codepoint, which mangled or deleted emoji-bearing tags on F12+2/F12+3 write and the following F12+1 reconcile. Single source of truth shared by _canonicalize_slice_labels and _canonicalize_slice_labels_union.,
 # ]
@@ -3672,7 +3672,7 @@ def _sanitize_slice_label_token(part: str) -> str:
 # @beacon[
 #   id=auto-beacon@_canonicalize_slice_labels-zpcy,
 #   role=ƒ _canonicalize_slice_labels(slice_labels, role),
-#   slice_labels=ra-reconcile,carto-fwd-source,nexus--tags,
+#   slice_labels=ra-reconcile,carto-fwd-source,nexus--tags,agent-kit-vendor,
 #   kind=ast,
 # ]
 def _canonicalize_slice_labels(slice_labels: str | None, role: str | None) -> str:
@@ -3911,7 +3911,7 @@ def _strip_beacon_meta_blocks_from_context(context_lines: list[str]) -> list[str
 # @beacon[
 #   id=auto-beacon@parse_python_beacon_blocks-rqao,
 #   role=parse_python_beacon_blocks,
-#   slice_labels=carto-fwd-source,
+#   slice_labels=carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
 # ]
 def parse_python_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
@@ -5597,291 +5597,245 @@ def _dedupe_python_const_ast_qualnames(outline_nodes: list[dict[str, Any]]) -> N
                         node["note"] = "\n".join(lines)
                         break
 
-
 # @beacon[
-#   id=carto-js-ts@parse_file_outline,
-#   role=🔱 carto-js-ts,
-#   slice_labels=carto-js-ts,ra-snippet-range-ast-py,ra-reconcile,carto-fwd-source,
-#   kind=span,
-# ]
-# Phase 1 JS/TS: Python AST outline template.
-# Used as the reference shape for the new JS/TS Tree-sitter-based
-# outline builder (parse_js_ts_outline) so JS/TS nodes match the
-# same NEXUS schema (ast_type, ast_name, ast_qualname, file_path,
-# line ranges, priority, children).
-# @beacon[
-#   id=auto-beacon@parse_file_outline-tfh6,
-#   role=parse_file_outline,
-#   slice_labels=carto-fwd-source,
+#   id=agent-kit@parse_file_outline_core,
+#   slice_labels=agent-kit-vendor,
 #   kind=ast,
+#   comment=Ungrouped core of parse_file_outline (R1): reads the file, walks the AST into the outline tree and applies Python beacons, returning the outline and the source lines; no virtual grouping and no parse-error handling -- errors propagate to the wrapper,
 # ]
-def parse_file_outline(file_path: str) -> List[Dict[str, Any]]:
-    """Parse a single Python file into a NEXUS outline tree + beacon decorations.
-
-    Steps (V1 Beacon-aware):
-    1. Parse the file with `ast.parse` and build an AST-backed outline tree that
-       records `ast_type`, `ast_name`, `ast_qualname`, `file_path`, and
-       `orig_lineno_start_unused` / `orig_lineno_end_unused` for each node.
-    2. Scan the raw source lines for `@beacon[...]` comment blocks.
-    3. Attach AST beacons (kind=ast) to existing outline nodes (no new nodes).
-    4. Attach SPAN beacons (kind=span) as child nodes under the enclosing AST
-       node (or at file-level if no enclosing node is found).
-
-    PRIORITY HANDLING: Existing class/function/const nodes still receive
-    sequential priorities (100, 200, 300, ...) based on order in source code.
-    Span beacon nodes do not currently participate in the priority sequence.
+def parse_file_outline_core(file_path: str) -> tuple[List[Dict[str, Any]], List[str]]:
+    """Ungrouped core of parse_file_outline (R1): the file read, the AST
+    walk and Python beacon attachment, moved verbatim out of the wrapper's
+    try block with their nested helpers. Returns ``(outline_nodes,
+    lines)``; no virtual grouping and no parse-error handling -- errors
+    propagate to the caller (the wrapper adds grouping and the Parse
+    Error node).
     """
-    try:
-        with open(file_path, 'r', encoding='utf-8') as f:
-            content = f.read()
+    with open(file_path, 'r', encoding='utf-8') as f:
+        content = f.read()
 
-        tree = ast.parse(content, filename=file_path)
-        lines = content.splitlines()
-        decorator_ranges_by_definition = _python_decorator_ranges_by_definition(lines, tree=tree)
+    tree = ast.parse(content, filename=file_path)
+    lines = content.splitlines()
+    decorator_ranges_by_definition = _python_decorator_ranges_by_definition(lines, tree=tree)
 
-        # @beacon[
-        #   id=auto-beacon@parse_file_outline._extract_ast_comment_context-h4xx,
-        #   role=parse_file_outline._extract_ast_comment_context,
-        #   slice_labels=carto-fwd-source,
-        #   kind=ast,
-        # ]
-        def _extract_ast_comment_context(start_lineno: int, decor_start: Optional[int]) -> list[str]:
-            context: list[str] = []
-            # Above: skip decorator region between decor_start and the AST node.
-            j = start_lineno - 1
-            while j >= 1:
-                raw = lines[j - 1]
-                stripped = raw.lstrip()
-                if not stripped:
-                    j -= 1
-                    continue
-                if decor_start is not None and decor_start <= j < start_lineno:
-                    # Inside decorator region (including multiline decorators);
-                    # skip these lines entirely so we can reach comments that
-                    # truly lead the AST node.
-                    j -= 1
-                    continue
-                if stripped.startswith("#"):
-                    body = stripped.lstrip("#").lstrip()
-                    if body:
-                        context.insert(0, body)
-                    j -= 1
-                    continue
-                break
+    # @beacon[
+    #   id=auto-beacon@parse_file_outline._extract_ast_comment_context-h4xx,
+    #   role=parse_file_outline._extract_ast_comment_context,
+    #   slice_labels=carto-fwd-source,
+    #   kind=ast,
+    # ]
+    def _extract_ast_comment_context(start_lineno: int, decor_start: Optional[int]) -> list[str]:
+        context: list[str] = []
+        # Above: skip decorator region between decor_start and the AST node.
+        j = start_lineno - 1
+        while j >= 1:
+            raw = lines[j - 1]
+            stripped = raw.lstrip()
+            if not stripped:
+                j -= 1
+                continue
+            if decor_start is not None and decor_start <= j < start_lineno:
+                # Inside decorator region (including multiline decorators);
+                # skip these lines entirely so we can reach comments that
+                # truly lead the AST node.
+                j -= 1
+                continue
+            if stripped.startswith("#"):
+                body = stripped.lstrip("#").lstrip()
+                if body:
+                    context.insert(0, body)
+                j -= 1
+                continue
+            break
 
-            # Below: immediate top-of-body comments (before docstring or code)
-            j = start_lineno + 1
-            while j <= len(lines):
-                raw = lines[j - 1]
-                stripped = raw.lstrip()
-                if not stripped:
-                    j += 1
-                    continue
-                if stripped.startswith("#"):
-                    body = stripped.lstrip("#").lstrip()
-                    if body:
-                        context.append(body)
-                    j += 1
-                    continue
-                break
+        # Below: immediate top-of-body comments (before docstring or code)
+        j = start_lineno + 1
+        while j <= len(lines):
+            raw = lines[j - 1]
+            stripped = raw.lstrip()
+            if not stripped:
+                j += 1
+                continue
+            if stripped.startswith("#"):
+                body = stripped.lstrip("#").lstrip()
+                if body:
+                    context.append(body)
+                j += 1
+                continue
+            break
 
-            return _strip_beacon_meta_blocks_from_context(context)
+        return _strip_beacon_meta_blocks_from_context(context)
 
-        priority_counter = [100]  # Mutable list to share across recursion
+    priority_counter = [100]  # Mutable list to share across recursion
 
-        # @beacon[
-        #   id=carto-parser@should-map-python-assigned-name,
-        #   role=ƒ _should_map_python_assigned_name(name: str),
-        #   slice_labels=carto-js-ts,ra-reconcile,carto-fwd-source,
-        #   kind=ast,
-        #   comment=Select Python assigned names that should become Cartographer outline nodes, including module-level dunder globals like __version__ and __all__,
-        # ]
-        def _should_map_python_assigned_name(name: str, *, qual_prefix: Optional[str]) -> bool:
-            """Return True when an assigned Name should appear in the Python outline."""
-            if not isinstance(name, str) or not name:
-                return False
-            if name.isupper():
-                return True
-            # Map module-level dunder globals like __version__ / __all__ so
-            # package __init__.py and similar files remain structurally visible.
-            if qual_prefix is None and len(name) > 4 and name.startswith("__") and name.endswith("__"):
-                return True
+    # @beacon[
+    #   id=carto-parser@should-map-python-assigned-name,
+    #   role=ƒ _should_map_python_assigned_name(name: str),
+    #   slice_labels=carto-js-ts,ra-reconcile,carto-fwd-source,
+    #   kind=ast,
+    #   comment=Select Python assigned names that should become Cartographer outline nodes, including module-level dunder globals like __version__ and __all__,
+    # ]
+    def _should_map_python_assigned_name(name: str, *, qual_prefix: Optional[str]) -> bool:
+        """Return True when an assigned Name should appear in the Python outline."""
+        if not isinstance(name, str) or not name:
             return False
+        if name.isupper():
+            return True
+        # Map module-level dunder globals like __version__ / __all__ so
+        # package __init__.py and similar files remain structurally visible.
+        if qual_prefix is None and len(name) > 4 and name.startswith("__") and name.endswith("__"):
+            return True
+        return False
+
+    # @beacon[
+    #   id=carto-parser@assigned-name-note-label,
+    #   role=ƒ _assigned_name_note_label(name: str),
+    #   slice_labels=carto-js-ts,ra-reconcile,carto-fwd-source,
+    #   kind=ast,
+    #   comment=Choose the note label for mapped Python assigned names, distinguishing module-level dunder globals from regular constants,
+    # ]
+    def _assigned_name_note_label(name: str, *, qual_prefix: Optional[str]) -> str:
+        if qual_prefix is None and len(name) > 4 and name.startswith("__") and name.endswith("__"):
+            return "Module global"
+        return "Constant"
+
+    # @beacon[
+    #   id=carto-parser@iter-nested-statement-bodies-py,
+    #   role=ƒ _iter_nested_statement_bodies(stmt: AST),
+    #   slice_labels=carto-js-ts,ra-reconcile,carto-fwd-source,
+    #   kind=ast,
+    # ]
+    def _iter_nested_statement_bodies(stmt: ast.AST) -> List[List[ast.AST]]:
+        """Return nested statement lists for control-flow containers.
+
+        We intentionally do NOT create outline nodes for statements like
+        if/try/with/for/match, but we *do* need to descend into their
+        bodies so nested defs/classes become visible to Cartographer/F12.
+
+        The returned bodies are sorted by their first source line so nested
+        AST nodes appear in lexical order regardless of construct type.
+        """
+        candidates: List[tuple[int, int, List[ast.AST]]] = []
+        ordinal = 0
 
         # @beacon[
-        #   id=carto-parser@assigned-name-note-label,
-        #   role=ƒ _assigned_name_note_label(name: str),
-        #   slice_labels=carto-js-ts,ra-reconcile,carto-fwd-source,
-        #   kind=ast,
-        #   comment=Choose the note label for mapped Python assigned names, distinguishing module-level dunder globals from regular constants,
-        # ]
-        def _assigned_name_note_label(name: str, *, qual_prefix: Optional[str]) -> str:
-            if qual_prefix is None and len(name) > 4 and name.startswith("__") and name.endswith("__"):
-                return "Module global"
-            return "Constant"
-
-        # @beacon[
-        #   id=carto-parser@iter-nested-statement-bodies-py,
-        #   role=ƒ _iter_nested_statement_bodies(stmt: AST),
-        #   slice_labels=carto-js-ts,ra-reconcile,carto-fwd-source,
-        #   kind=ast,
-        # ]
-        def _iter_nested_statement_bodies(stmt: ast.AST) -> List[List[ast.AST]]:
-            """Return nested statement lists for control-flow containers.
-
-            We intentionally do NOT create outline nodes for statements like
-            if/try/with/for/match, but we *do* need to descend into their
-            bodies so nested defs/classes become visible to Cartographer/F12.
-
-            The returned bodies are sorted by their first source line so nested
-            AST nodes appear in lexical order regardless of construct type.
-            """
-            candidates: List[tuple[int, int, List[ast.AST]]] = []
-            ordinal = 0
-
-            # @beacon[
-            #   id=auto-beacon@parse_file_outline._iter_nested_statement_bodies._add-ym6p,
-            #   role=parse_file_outline._iter_nested_statement_bodies._add,
-            #   slice_labels=carto-fwd-source,
-            #   kind=ast,
-            # ]
-            def _add(body: Any) -> None:
-                nonlocal ordinal
-                if not isinstance(body, list) or not body:
-                    return
-                first_stmt = body[0]
-                first_lineno = getattr(first_stmt, "lineno", None)
-                if not isinstance(first_lineno, int):
-                    first_lineno = 10**9
-                candidates.append((first_lineno, ordinal, body))
-                ordinal += 1
-
-            for attr in ("body", "orelse", "finalbody"):
-                _add(getattr(stmt, attr, None))
-
-            handlers = getattr(stmt, "handlers", None)
-            if isinstance(handlers, list):
-                for handler in handlers:
-                    _add(getattr(handler, "body", None))
-
-            cases = getattr(stmt, "cases", None)
-            if isinstance(cases, list):
-                for case in cases:
-                    _add(getattr(case, "body", None))
-
-            candidates.sort(key=lambda item: (item[0], item[1]))
-            return [body for _, _, body in candidates]
-
-        # @beacon[
-        #   id=auto-beacon@parse_file_outline.walk_body-moke,
-        #   role=parse_file_outline.walk_body,
+        #   id=auto-beacon@parse_file_outline._iter_nested_statement_bodies._add-ym6p,
+        #   role=parse_file_outline._iter_nested_statement_bodies._add,
         #   slice_labels=carto-fwd-source,
         #   kind=ast,
         # ]
-        def walk_body(
-            body_items: List[ast.AST],
-            qual_prefix: Optional[str] = None,
-        ) -> List[Dict[str, Any]]:
-            results: List[Dict[str, Any]] = []
-            for item in body_items:
-                # ONE shared physical-start interpretation for classes and
-                # functions, also used by forward attachment and reverse writes.
-                decor_ranges = decorator_ranges_by_definition.get(getattr(item, "lineno", 0) - 1, [])
-                decor_start: Optional[int] = decor_ranges[0][0] + 1 if decor_ranges else None
-                if isinstance(item, ast.ClassDef):
-                    qual = item.name if not qual_prefix else f"{qual_prefix}.{item.name}"
-                    start = getattr(item, "lineno", None)
-                    end = getattr(item, "end_lineno", start)
-                    # Build note: AST_QUALNAME header, then optional separator and docstring.
-                    doc = get_docstring(item)
-                    note_lines: list[str] = [f"AST_QUALNAME: {qual}"]
-                    if doc:
-                        note_lines.append("---")
-                        note_lines.append(doc)
-                    context_lines = _extract_ast_comment_context(start, decor_start) if isinstance(start, int) else []
-                    if context_lines:
-                        note_lines.append("")
-                        note_lines.append("CONTEXT COMMENTS (PYTHON):")
-                        note_lines.extend(context_lines)
-                    note_text = "\n".join(note_lines)
+        def _add(body: Any) -> None:
+            nonlocal ordinal
+            if not isinstance(body, list) or not body:
+                return
+            first_stmt = body[0]
+            first_lineno = getattr(first_stmt, "lineno", None)
+            if not isinstance(first_lineno, int):
+                first_lineno = 10**9
+            candidates.append((first_lineno, ordinal, body))
+            ordinal += 1
 
-                    node = {
-                        "name": f"{EMOJI_CLASS} class {item.name}",
-                        "priority": priority_counter[0],
-                        "note": note_text,
-                        "children": walk_body(item.body, qual_prefix=qual),
-                        "ast_type": "class",
-                        "ast_name": item.name,
-                        "ast_qualname": qual,
-                        "file_path": file_path,
-                        "orig_lineno_start_unused": start,
-                        "orig_lineno_end_unused": end,
-                        "decor_start_lineno": decor_start,
-                    }
-                    priority_counter[0] += 100
-                    results.append(node)
-                elif isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    prefix = EMOJI_ASYNC if isinstance(item, ast.AsyncFunctionDef) else EMOJI_FUNC
-                    sig = get_function_signature(item)
-                    qual = item.name if not qual_prefix else f"{qual_prefix}.{item.name}"
-                    start = getattr(item, "lineno", None)
-                    end = getattr(item, "end_lineno", start)
+        for attr in ("body", "orelse", "finalbody"):
+            _add(getattr(stmt, attr, None))
 
-                    doc = get_docstring(item)
-                    note_lines: list[str] = [f"AST_QUALNAME: {qual}"]
-                    if doc:
-                        note_lines.append("---")
-                        note_lines.append(doc)
-                    context_lines = _extract_ast_comment_context(start, decor_start) if isinstance(start, int) else []
-                    if context_lines:
-                        note_lines.append("")
-                        note_lines.append("CONTEXT COMMENTS (PYTHON):")
-                        note_lines.extend(context_lines)
-                    note_text = "\n".join(note_lines)
+        handlers = getattr(stmt, "handlers", None)
+        if isinstance(handlers, list):
+            for handler in handlers:
+                _add(getattr(handler, "body", None))
 
-                    node = {
-                        "name": f"{prefix} {sig}",
-                        "priority": priority_counter[0],
-                        "note": note_text,
-                        "children": walk_body(item.body, qual_prefix=qual),
-                        "ast_type": "async_function" if isinstance(item, ast.AsyncFunctionDef) else "function",
-                        "ast_name": item.name,
-                        "ast_qualname": qual,
-                        "file_path": file_path,
-                        "orig_lineno_start_unused": start,
-                        "orig_lineno_end_unused": end,
-                        "decor_start_lineno": decor_start,
-                    }
-                    priority_counter[0] += 100
-                    results.append(node)
-                elif isinstance(item, ast.Assign):
-                    # Optional: Capture constants and selected module globals at this structural level.
-                    for target in item.targets:
-                        if isinstance(target, ast.Name) and _should_map_python_assigned_name(
-                            target.id,
-                            qual_prefix=qual_prefix,
-                        ):
-                            start = getattr(item, "lineno", None)
-                            end = getattr(item, "end_lineno", start)
-                            qual_const = target.id if not qual_prefix else f"{qual_prefix}.{target.id}"
-                            note_label = _assigned_name_note_label(target.id, qual_prefix=qual_prefix)
-                            note_text = f"AST_QUALNAME: {qual_const}\n---\n{note_label}"
-                            node = {
-                                "name": f"{EMOJI_CONST} {target.id}",
-                                "priority": priority_counter[0],
-                                "note": note_text,
-                                "children": [],
-                                "ast_type": "const",
-                                "ast_name": target.id,
-                                "ast_qualname": qual_const,
-                                "file_path": file_path,
-                                "orig_lineno_start_unused": start,
-                                "orig_lineno_end_unused": end,
-                            }
-                            priority_counter[0] += 100
-                            results.append(node)
-                elif isinstance(item, ast.AnnAssign):
-                    target = item.target
+        cases = getattr(stmt, "cases", None)
+        if isinstance(cases, list):
+            for case in cases:
+                _add(getattr(case, "body", None))
+
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        return [body for _, _, body in candidates]
+
+    # @beacon[
+    #   id=auto-beacon@parse_file_outline.walk_body-moke,
+    #   role=parse_file_outline.walk_body,
+    #   slice_labels=carto-fwd-source,
+    #   kind=ast,
+    # ]
+    def walk_body(
+        body_items: List[ast.AST],
+        qual_prefix: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        results: List[Dict[str, Any]] = []
+        for item in body_items:
+            # ONE shared physical-start interpretation for classes and
+            # functions, also used by forward attachment and reverse writes.
+            decor_ranges = decorator_ranges_by_definition.get(getattr(item, "lineno", 0) - 1, [])
+            decor_start: Optional[int] = decor_ranges[0][0] + 1 if decor_ranges else None
+            if isinstance(item, ast.ClassDef):
+                qual = item.name if not qual_prefix else f"{qual_prefix}.{item.name}"
+                start = getattr(item, "lineno", None)
+                end = getattr(item, "end_lineno", start)
+                # Build note: AST_QUALNAME header, then optional separator and docstring.
+                doc = get_docstring(item)
+                note_lines: list[str] = [f"AST_QUALNAME: {qual}"]
+                if doc:
+                    note_lines.append("---")
+                    note_lines.append(doc)
+                context_lines = _extract_ast_comment_context(start, decor_start) if isinstance(start, int) else []
+                if context_lines:
+                    note_lines.append("")
+                    note_lines.append("CONTEXT COMMENTS (PYTHON):")
+                    note_lines.extend(context_lines)
+                note_text = "\n".join(note_lines)
+
+                node = {
+                    "name": f"{EMOJI_CLASS} class {item.name}",
+                    "priority": priority_counter[0],
+                    "note": note_text,
+                    "children": walk_body(item.body, qual_prefix=qual),
+                    "ast_type": "class",
+                    "ast_name": item.name,
+                    "ast_qualname": qual,
+                    "file_path": file_path,
+                    "orig_lineno_start_unused": start,
+                    "orig_lineno_end_unused": end,
+                    "decor_start_lineno": decor_start,
+                }
+                priority_counter[0] += 100
+                results.append(node)
+            elif isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                prefix = EMOJI_ASYNC if isinstance(item, ast.AsyncFunctionDef) else EMOJI_FUNC
+                sig = get_function_signature(item)
+                qual = item.name if not qual_prefix else f"{qual_prefix}.{item.name}"
+                start = getattr(item, "lineno", None)
+                end = getattr(item, "end_lineno", start)
+
+                doc = get_docstring(item)
+                note_lines: list[str] = [f"AST_QUALNAME: {qual}"]
+                if doc:
+                    note_lines.append("---")
+                    note_lines.append(doc)
+                context_lines = _extract_ast_comment_context(start, decor_start) if isinstance(start, int) else []
+                if context_lines:
+                    note_lines.append("")
+                    note_lines.append("CONTEXT COMMENTS (PYTHON):")
+                    note_lines.extend(context_lines)
+                note_text = "\n".join(note_lines)
+
+                node = {
+                    "name": f"{prefix} {sig}",
+                    "priority": priority_counter[0],
+                    "note": note_text,
+                    "children": walk_body(item.body, qual_prefix=qual),
+                    "ast_type": "async_function" if isinstance(item, ast.AsyncFunctionDef) else "function",
+                    "ast_name": item.name,
+                    "ast_qualname": qual,
+                    "file_path": file_path,
+                    "orig_lineno_start_unused": start,
+                    "orig_lineno_end_unused": end,
+                    "decor_start_lineno": decor_start,
+                }
+                priority_counter[0] += 100
+                results.append(node)
+            elif isinstance(item, ast.Assign):
+                # Optional: Capture constants and selected module globals at this structural level.
+                for target in item.targets:
                     if isinstance(target, ast.Name) and _should_map_python_assigned_name(
                         target.id,
                         qual_prefix=qual_prefix,
@@ -5905,25 +5859,89 @@ def parse_file_outline(file_path: str) -> List[Dict[str, Any]]:
                         }
                         priority_counter[0] += 100
                         results.append(node)
-                else:
-                    for nested_body in _iter_nested_statement_bodies(item):
-                        results.extend(walk_body(nested_body, qual_prefix=qual_prefix))
-            return results
+            elif isinstance(item, ast.AnnAssign):
+                target = item.target
+                if isinstance(target, ast.Name) and _should_map_python_assigned_name(
+                    target.id,
+                    qual_prefix=qual_prefix,
+                ):
+                    start = getattr(item, "lineno", None)
+                    end = getattr(item, "end_lineno", start)
+                    qual_const = target.id if not qual_prefix else f"{qual_prefix}.{target.id}"
+                    note_label = _assigned_name_note_label(target.id, qual_prefix=qual_prefix)
+                    note_text = f"AST_QUALNAME: {qual_const}\n---\n{note_label}"
+                    node = {
+                        "name": f"{EMOJI_CONST} {target.id}",
+                        "priority": priority_counter[0],
+                        "note": note_text,
+                        "children": [],
+                        "ast_type": "const",
+                        "ast_name": target.id,
+                        "ast_qualname": qual_const,
+                        "file_path": file_path,
+                        "orig_lineno_start_unused": start,
+                        "orig_lineno_end_unused": end,
+                    }
+                    priority_counter[0] += 100
+                    results.append(node)
+            else:
+                for nested_body in _iter_nested_statement_bodies(item):
+                    results.extend(walk_body(nested_body, qual_prefix=qual_prefix))
+        return results
 
-        outline_nodes = walk_body(tree.body)
-        _dedupe_python_const_ast_qualnames(outline_nodes)
-        apply_python_beacons(
-            file_path, lines, outline_nodes,
-            decorator_ranges_by_definition=decorator_ranges_by_definition,
-        )
-        outline_nodes = group_outline_by_carto_markers(
+    outline_nodes = walk_body(tree.body)
+    _dedupe_python_const_ast_qualnames(outline_nodes)
+    apply_python_beacons(
+        file_path, lines, outline_nodes,
+        decorator_ranges_by_definition=decorator_ranges_by_definition,
+    )
+    return outline_nodes, lines
+
+
+
+
+# @beacon[
+#   id=carto-js-ts@parse_file_outline,
+#   role=🔱 carto-js-ts,
+#   slice_labels=carto-js-ts,ra-snippet-range-ast-py,ra-reconcile,carto-fwd-source,
+#   kind=span,
+# ]
+# Phase 1 JS/TS: Python AST outline template.
+# Used as the reference shape for the new JS/TS Tree-sitter-based
+# outline builder (parse_js_ts_outline) so JS/TS nodes match the
+# same NEXUS schema (ast_type, ast_name, ast_qualname, file_path,
+# line ranges, priority, children).
+# @beacon[
+#   id=auto-beacon@parse_file_outline-tfh6,
+#   role=parse_file_outline,
+#   slice_labels=carto-fwd-source,
+#   kind=ast,
+#   comment=Public wrapper (R1): runs the ungrouped core parse_file_outline_core and applies virtual-group grouping; a parse failure returns the same Parse Error warning node as before,
+# ]
+def parse_file_outline(file_path: str) -> List[Dict[str, Any]]:
+    """Parse a single Python file into a NEXUS outline tree + beacon decorations.
+
+    Steps (V1 Beacon-aware):
+    1. Parse the file with `ast.parse` and build an AST-backed outline tree that
+       records `ast_type`, `ast_name`, `ast_qualname`, `file_path`, and
+       `orig_lineno_start_unused` / `orig_lineno_end_unused` for each node.
+    2. Scan the raw source lines for `@beacon[...]` comment blocks.
+    3. Attach AST beacons (kind=ast) to existing outline nodes (no new nodes).
+    4. Attach SPAN beacons (kind=span) as child nodes under the enclosing AST
+       node (or at file-level if no enclosing node is found).
+
+    PRIORITY HANDLING: Existing class/function/const nodes still receive
+    sequential priorities (100, 200, 300, ...) based on order in source code.
+    Span beacon nodes do not currently participate in the priority sequence.
+    """
+    try:
+        outline_nodes, lines = parse_file_outline_core(file_path)
+        return group_outline_by_carto_markers(
             lines=lines,
             outline_nodes=outline_nodes,
             language="python",
             comment_style="python",
         )
-        return outline_nodes
-
     except Exception as e:
         return [{
             "name": _warn_name("⚠️ Parse Error"),
@@ -7242,12 +7260,44 @@ def _js_walk(
 
     return results
 
+# @beacon[
+#   id=agent-kit@parse_js_ts_outline_core,
+#   slice_labels=agent-kit-vendor,
+#   kind=ast,
+#   comment=Ungrouped core of parse_js_ts_outline (R1): maps the extension to a tree-sitter language name, parses the file and walks the outline, then parses and applies JS/TS beacons; assumes tree-sitter is importable and does no grouping and no parse-error handling -- errors propagate to the wrapper,
+# ]
+def parse_js_ts_outline_core(file_path: str) -> tuple[List[Dict[str, Any]], List[str]]:
+    """Ungrouped core of parse_js_ts_outline (R1): the extension-to-language
+    mapping, the tree-sitter parse via ``JsTsOutlineContext``, the outline
+    walk and JS/TS beacon attachment, moved verbatim out of the wrapper's
+    try block. Returns ``(outline_nodes, ctx.lines)``; assumes tree-sitter
+    is importable; no virtual grouping and no parse-error handling.
+    """
+    ext = os.path.splitext(file_path)[1].lower()
+    language_name = "javascript"
+    if ext == ".ts":
+        language_name = "typescript"
+    elif ext == ".tsx":
+        language_name = "tsx"
+    ctx = JsTsOutlineContext.from_file(file_path, language_name)
+
+    outline_nodes = _js_walk(ctx.root, ctx)
+
+    # Phase 2: JS/TS beacon parsing + attachment (unchanged from
+    # pre-Phase-D; uses the same ctx.lines list that the walker did).
+    js_beacons = parse_js_beacon_blocks(ctx.lines)
+    apply_js_beacons(file_path, ctx.lines, outline_nodes, js_beacons)
+    return outline_nodes, ctx.lines
+
+
+
 
 # @beacon[
 #   id=auto-beacon@parse_js_ts_outline-7s4t,
 #   role=parse_js_ts_outline,
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
+#   comment=Public wrapper (R1): checks the extension and tree-sitter availability, runs the ungrouped core parse_js_ts_outline_core and applies virtual-group grouping; a parse failure returns the same Parse Error (JS/TS) warning node,
 # ]
 def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
     """Parse a single JavaScript / TypeScript file into a NEXUS outline tree.
@@ -7284,30 +7334,13 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
         language_name = "tsx"
 
     try:
-        # Phase D (May 2026): all per-parse state (source bytes, lines,
-        # comment mask, priority counter) plus the Vue-vs-non-Vue
-        # configuration (line_offset0=0 / qual_prefix=None for whole-file)
-        # lives on JsTsOutlineContext. The walker is now the shared
-        # module-level _js_walk function. For whole-file JS/TS,
-        # ctx.abs_line and ctx.qualify are identity transforms, so the
-        # outline produced here is byte-identical to the pre-Phase-D
-        # closure-based implementation.
-        ctx = JsTsOutlineContext.from_file(file_path, language_name)
-
-        outline_nodes = _js_walk(ctx.root, ctx)
-
-        # Phase 2: JS/TS beacon parsing + attachment (unchanged from
-        # pre-Phase-D; uses the same ctx.lines list that the walker did).
-        js_beacons = parse_js_beacon_blocks(ctx.lines)
-        apply_js_beacons(file_path, ctx.lines, outline_nodes, js_beacons)
-        outline_nodes = group_outline_by_carto_markers(
-            lines=ctx.lines,
+        outline_nodes, lines = parse_js_ts_outline_core(file_path)
+        return group_outline_by_carto_markers(
+            lines=lines,
             outline_nodes=outline_nodes,
             language="js_ts",
             comment_style="js_ts",
         )
-        return outline_nodes
-
     except Exception as e:  # pragma: no cover - safety net
         return [{
             "name": _warn_name("⚠️ Parse Error (JS/TS)"),
@@ -7705,7 +7738,7 @@ def parse_vue_outline(file_path: str) -> List[Dict[str, Any]]:
 # @beacon[
 #   id=auto-beacon@map_codebase,
 #   role=ƒ map_codebase(root_path: str, include_exts: List[str], exclude_patterns: List[str]),
-#   slice_labels=carto-js-ts,nexus-path-resolution-logic,carto-fwd-source,
+#   slice_labels=carto-js-ts,nexus-path-resolution-logic,carto-fwd-source,agent-kit,
 #   kind=ast,
 # ]
 def map_codebase(
@@ -8087,7 +8120,7 @@ def map_codebase(
 # @beacon[
 #   id=auto-beacon@parse_sql_beacon_blocks-xpb1,
 #   role=parse_sql_beacon_blocks,
-#   slice_labels=ra-reconcile,
+#   slice_labels=ra-reconcile,agent-kit-vendor,
 #   kind=ast,
 # ]
 def parse_sql_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
@@ -8256,7 +8289,7 @@ def parse_sql_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
 # @beacon[
 #   id=auto-beacon@parse_js_beacon_blocks-czo0,
 #   role=parse_js_beacon_blocks,
-#   slice_labels=carto-fwd-source,
+#   slice_labels=carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
 # ]
 def parse_js_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
@@ -8454,7 +8487,7 @@ def parse_js_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
 # @beacon[
 #   id=auto-beacon@parse_sh_beacon_blocks-7qwa,
 #   role=parse_sh_beacon_blocks,
-#   slice_labels=carto-fwd-source,
+#   slice_labels=carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
 # ]
 def parse_sh_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
@@ -8614,7 +8647,7 @@ def parse_sh_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
 # @beacon[
 #   id=auto-beacon@parse_yaml_beacon_blocks-ku8p,
 #   role=parse_yaml_beacon_blocks,
-#   slice_labels=carto-fwd-source,
+#   slice_labels=carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
 # ]
 def parse_yaml_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
@@ -8939,7 +8972,7 @@ def _extract_sql_beacon_context(
 # @beacon[
 #   id=auto-beacon@apply_sql_beacons-0rsg,
 #   role=apply_sql_beacons,
-#   slice_labels=carto-fwd-source,
+#   slice_labels=carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
 # ]
 def apply_sql_beacons(
@@ -9230,7 +9263,7 @@ def _prepend_duplicate_beacon_id_warning_nodes(
 # @beacon[
 #   id=auto-beacon@apply_sh_beacons-chdk,
 #   role=apply_sh_beacons,
-#   slice_labels=carto-fwd-source,
+#   slice_labels=carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
 # ]
 def apply_sh_beacons(
@@ -9459,7 +9492,7 @@ def _extract_yaml_beacon_context(
 # @beacon[
 #   id=auto-beacon@apply_yaml_beacons-gi3p,
 #   role=apply_yaml_beacons,
-#   slice_labels=carto-fwd-source,
+#   slice_labels=carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
 # ]
 def apply_yaml_beacons(
@@ -9815,7 +9848,6 @@ def apply_js_beacons(
         start_snippet = beacon.get("start_snippet")
         comment_line = beacon.get("comment_line") or 0
         anchor_lineno = beacon.get("_anchor_lineno")
-        print(f"[CARTOGRAPHER] apply_js_beacons Pass1: id={b_id} start_snippet={start_snippet!r} _anchor_lineno={anchor_lineno}", file=sys.stderr)
 
         chosen: Optional[dict[str, Any]] = None
 
@@ -10080,6 +10112,13 @@ def _token_is_pure_decoration(token: str) -> bool:
         return False
     return not any(ch.isalnum() for ch in token)
 
+
+# @beacon[
+#   id=agent-kit@split_name_and_tags,
+#   slice_labels=agent-kit-vendor,
+#   kind=ast,
+#   comment=The one name splitter: peels the trailing tag region (and any leading decoration) off a mapped node name, shared by NEXUS's selection and the repository view's titles; an agent-kit build root,
+# ]
 
 def split_name_and_tags(raw_name: str) -> tuple[str, list[str]]:
     name = (raw_name or "").strip()
@@ -10405,7 +10444,7 @@ def normalize_beacon_comment_field_aliases_in_file(file_path: str) -> Dict[str, 
 # @beacon[
 #   id=auto-beacon@_indent_beacon_block-6lcl,
 #   role=_indent_beacon_block,
-#   slice_labels=carto-fwd-source,
+#   slice_labels=carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
 # ]
 def _indent_beacon_block(block_lines: list[str], source_lines: list[str], insert_idx: int) -> list[str]:
@@ -10508,7 +10547,7 @@ _BEACON_EXTENT_LINE_PREFIX = {
 # @beacon[
 #   id=auto-beacon@_beacon_block_extent_for_language-ext1,
 #   role=_beacon_block_extent_for_language(language, lines, beacon),
-#   slice_labels=beacon-writeback,
+#   slice_labels=beacon-writeback,agent-kit-vendor,
 #   kind=ast,
 #   comment=Compute the 0-based inclusive (start_idx, end_idx) extent of one parsed beacon block. Markdown/HTML: comment_line is the @beacon[ line; the block runs from the nearest preceding <!-- (blank-line tolerant) through the matching -->. Line-comment languages (python/js_ts/vue-script/sql/shell/yaml): the block runs from the @beacon[ line through the line whose prefix-stripped body is exactly ]. Shared by the plan seam's anchor reconciliation and the commit seam's verification.,
 # ]
@@ -10769,7 +10808,7 @@ def _assert_write_intent_plan_pair(write_intent, write_plan) -> None:
 # @beacon[
 #   id=auto-beacon@_build_beacon_block_for_language-bbfl,
 #   role=_build_beacon_block_for_language(language, bid, role, slice_labels, kind, show_span, comment_text, start_snippet, end_snippet, section),
-#   slice_labels=beacon-writeback,
+#   slice_labels=beacon-writeback,agent-kit-vendor,
 #   kind=ast,
 #   comment=Module-level beacon block renderer for the commit-seam plan branch (§6). Covers every language grammar: python/shell/yaml (#), js_ts/vue-script (//), sql (--), markdown/vue-template (<!-- -->), vue-style (/* */). Unlike the legacy per-writer closures it ALSO preserves start_snippet/end_snippet (a labels-only mutation can never drop a span beacon's anchors, §5 step 10) and it SKIPS the note-derived decoration strip / transport-entity decode (explicit plan-resolved values only, §3 fixpoint rules).,
 # ]
@@ -10839,7 +10878,7 @@ def _build_beacon_block_for_language(
 # @beacon[
 #   id=auto-beacon@_find_beacon_close_block_extent-fbce,
 #   role=_find_beacon_close_block_extent(language, lines, bid, search_from_idx),
-#   slice_labels=beacon-writeback,
+#   slice_labels=beacon-writeback,agent-kit-vendor,
 #   kind=ast,
 #   comment=Find the @beacon-close[ ... ] block whose id matches bid and return its 0-based (start, end) extent. §6 ALL-writers DELETE semantics: when deleting a kind=span beacon, a matching close block is deleted too (no orphaned closers).,
 # ]

@@ -1,0 +1,851 @@
+#!/usr/bin/env python3
+"""Build the agent-kit engine (scripts/_engine.py of the code-map skill) from
+the functions of this repository that carry the ``agent-kit-vendor`` beacon
+label.
+
+The engine is generated, never edited by hand: every symbol in it is
+extracted from this repository's own source, stripped of comments and
+docstrings, renamed and reworded by a fixed table, and checked so that it
+needs nothing beyond the standard library (plus the guarded tree-sitter
+import).  ``--check`` rebuilds in memory and reports whether the committed
+engine is current.
+
+Usage (from the repository root):
+    python scripts/build_agent_kit.py           write the engine
+    python scripts/build_agent_kit.py --check   exit 0 when it is current
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import builtins
+import io
+import re
+import subprocess
+import sys
+import tokenize
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+SOURCE_FILES = [
+    "beacon_mutation_contract.py",
+    "nexus_map_codebase.py",
+    "src/workflowy_mcp/snippet_view.py",
+    "src/workflowy_mcp/f8_slice_policy.py",
+    "src/workflowy_mcp/client/api_client_nexus.py",
+]
+ENGINE_REL = "agent-kit/.claude/skills/code-map/scripts/_engine.py"
+VENDOR_LABEL = "agent-kit-vendor"
+ENGINE_LINE1 = (
+    "# Generated file: do not edit by hand. "
+    "Regenerate it with the build script from the upstream source."
+)
+
+# The names bound by nexus_map_codebase.py's guarded tree-sitter import; they
+# are provided by the generated preamble, never emitted as symbols.
+TREE_SITTER_PREAMBLE_NAMES = {"Parser", "get_language", "get_parser", "_HAVE_TREE_SITTER"}
+
+DUnder = {"__name__", "__file__", "__doc__", "__qualname__", "__module__", "__class__"}
+
+# ---------------------------------------------------------------------------
+# The rewrite table (spec 9.6).  Every entry must fire exactly as often as its
+# "fires" states, or the build stops naming the entry.
+# ---------------------------------------------------------------------------
+
+RENAMES = [
+    # (old, new)  -- whole-word identifier renames; each must fire at least once.
+    ("parse_cartographer_note_for_preview", "parse_mapped_note"),
+    ("_strip_workflowy_tag_underline_markup", "_strip_tag_underline_markup"),
+]
+
+STRING_REWRITES = [
+    {
+        "id": "W1",
+        "symbol": "_strip_beacon_meta_blocks_from_context",
+        "old": (
+            '        if not in_meta and norm.startswith("@carto-group"):\n'
+            "            continue\n"
+        ),
+        "new": "",
+    },
+    {
+        "id": "W4a",
+        "symbol": "_prepend_duplicate_beacon_id_warning_nodes",
+        "old": '                    "- F12 refresh matches nodes by beacon id.\\n"\n',
+        "new": '                    "- Blocks are matched by their id.\\n"\n',
+    },
+    {
+        "id": "W4b",
+        "symbol": "_prepend_duplicate_beacon_id_warning_nodes",
+        "old": '                    "- Then press F12 again."\n',
+        "new": '                    "- Then run the check again."\n',
+    },
+    {
+        "id": "W5",
+        "symbol": "validate_beacon_comment_text",
+        "old": (
+            '            f"unsafe beacon comment {comment!r}: contains a Workflowy "\n'
+            '            "transport-entity pattern (would drift on the next F12 write cycle)"\n'
+        ),
+        "new": '            f"unsafe beacon comment {comment!r}: contains an HTML entity pattern"\n',
+    },
+]
+
+CARTO_ASSIGN = "carto = _import_cartographer_module()"
+
+# ---------------------------------------------------------------------------
+# The forbidden-word table (spec 9.8).  One constant; the A4 test reuses it.
+# ---------------------------------------------------------------------------
+
+WORD_MASKS = [r"\.claude", r"\bClaude Code\b"]
+
+AGENT_KIT_FORBIDDEN_CI = [
+    r"workflowy",
+    r"\bwfy\b",
+    r"nexus",
+    r"cartographer",
+    r"carto",
+    r"glimpse",
+    r"lightning[ _-]?rod",
+    r"\bf12\b",
+    r"program[ _-]?conductor",
+    r"conductor",
+    r"toolkit",
+    r"skyview",
+    r"master[ _-]?spec",
+    r"worker[ _-]?clause",
+    r"seat[ _-]?base",
+    r"lead[ _-]?seat",
+    r"anchor[ _-]?(point|dock)",
+    r"\bap-?ids?\b",
+    r"\[ap:[0-9a-z]+\]",
+    r"\bap:[0-9a-z]{3,}\b",
+    r"manager[ _-]?session",
+    r"session[ _-]?\d{2,3}",
+    r"\bms-?\d{3}\b",
+    r"anthropic",
+    r"claude",
+    r"openai",
+    r"chatgpt",
+    r"\bgpt-?\d",
+    r"gemini",
+    r"deepseek",
+    r"qwen",
+    r"kimi",
+    r"moonshot",
+    r"\bgrok",
+    r"\bopus\b",
+    r"sonnet",
+    r"\bfable\b",
+    r"\bastra\b",
+    r"\bsol-?\d",
+    r"\bglm\b",
+    r"zhipu",
+    r"minimax",
+    r"daniel347x",
+    r"\bdaniel\b",
+]
+AGENT_KIT_FORBIDDEN_CS = [r"\bDan\b", r"\bDan's\b"]
+
+
+class BuildError(Exception):
+    """Raised with every accumulated reason when the build cannot proceed."""
+
+    def __init__(self, reasons: list[str]):
+        self.reasons = reasons
+        super().__init__("; ".join(reasons))
+
+
+# ---------------------------------------------------------------------------
+# Free-name analysis (spec 9.4): scope-aware, over one symbol's text.
+# ---------------------------------------------------------------------------
+
+_SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+
+
+def _scope_bindings(node: ast.AST) -> set[str]:
+    """Names bound directly in one scope (not inside nested scopes)."""
+    bound: set[str] = set()
+    if isinstance(node, _SCOPE_NODES):
+        a = node.args
+        for arg in list(a.posonlyargs) + list(a.args) + list(a.kwonlyargs):
+            bound.add(arg.arg)
+        if getattr(a, "vararg", None):
+            bound.add(a.vararg.arg)
+        if getattr(a, "kwarg", None):
+            bound.add(a.kwarg.arg)
+
+    class V(ast.NodeVisitor):
+        def __init__(self):
+            self.depth = 0
+
+        def _nested(self, n):
+            self.depth += 1
+            for child in ast.iter_child_nodes(n):
+                self.visit(child)
+            self.depth -= 1
+
+        def visit_FunctionDef(self, n):
+            bound.add(n.name)
+            self._nested(n)
+
+        visit_AsyncFunctionDef = visit_FunctionDef
+
+        def visit_ClassDef(self, n):
+            bound.add(n.name)
+            self._nested(n)
+
+        def visit_Lambda(self, n):
+            self._nested(n)
+
+        def visit_Import(self, n):
+            for alias in n.names:
+                bound.add((alias.asname or alias.name).split(".")[0])
+
+        def visit_ImportFrom(self, n):
+            for alias in n.names:
+                if alias.name != "*":
+                    bound.add(alias.asname or alias.name)
+
+        def visit_Name(self, n):
+            if isinstance(n.ctx, (ast.Store, ast.Del)):
+                bound.add(n.id)
+
+        def visit_ExceptHandler(self, n):
+            if n.name:
+                bound.add(n.name)
+            for child in ast.iter_child_nodes(n):
+                self.visit(child)
+
+        def visit_MatchAs(self, n):
+            if n.name:
+                bound.add(n.name)
+            if n.pattern:
+                self.visit(n.pattern)
+
+        def visit_MatchStar(self, n):
+            if n.name:
+                bound.add(n.name)
+
+        def visit_MatchMapping(self, n):
+            if n.rest:
+                bound.add(n.rest)
+            for child in ast.iter_child_nodes(n):
+                self.visit(child)
+
+    V().visit(node)
+    return bound
+
+
+def free_names(text: str) -> set[str]:
+    """Every name the symbol's text reads but never binds, in any enclosing
+    scope of the read (builtins and interpreter dunders excluded).  A class
+    scope resolves only for loads directly in the class body."""
+    tree = ast.parse(text)
+
+    parent: dict[int, ast.AST] = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parent[id(child)] = node
+
+    bindings: dict[int, set[str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, _SCOPE_NODES + (ast.Module, ast.ClassDef)):
+            bindings[id(node)] = _scope_bindings(node)
+
+    def nearest_scope_chain(node: ast.AST) -> list[ast.AST]:
+        chain = []
+        cur = parent.get(id(node))
+        while cur is not None:
+            if isinstance(cur, _SCOPE_NODES + (ast.Module, ast.ClassDef)):
+                chain.append(cur)
+            cur = parent.get(id(cur))
+        return chain
+
+    free: set[str] = set()
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)):
+            continue
+        name = node.id
+        if name in dir(builtins) or name in DUnder:
+            continue
+        chain = nearest_scope_chain(node)
+        if not chain:
+            free.add(name)
+            continue
+        search: list[ast.AST] = []
+        if isinstance(chain[0], ast.ClassDef):
+            search.append(chain[0])  # a load directly in a class body sees it
+        for scope in chain:
+            if isinstance(scope, ast.ClassDef):
+                continue  # class scopes are invisible to nested functions
+            search.append(scope)
+        if not any(name in bindings[id(s)] for s in search):
+            free.add(name)
+    return free
+
+
+# ---------------------------------------------------------------------------
+# Stripping (spec 9.5): comments, then docstrings; token-level surgery.
+# ---------------------------------------------------------------------------
+
+def remove_comment_tokens(text: str) -> str:
+    src_lines = text.split("\n")
+    lines = list(src_lines)
+    for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+        if tok.type != tokenize.COMMENT:
+            continue
+        row, col = tok.start
+        line = lines[row - 1]
+        s = col
+        while s > 0 and line[s - 1] in " \t":
+            s -= 1
+        lines[row - 1] = line[:s]
+    out = []
+    for raw, new in zip(src_lines, lines):
+        if new.strip() == "" and raw.lstrip().startswith("#"):
+            continue  # a line that held only a comment is removed whole
+        out.append(new)
+    return "\n".join(out)
+
+
+def remove_docstrings(text: str) -> str:
+    lines = text.split("\n")
+    tree = ast.parse(text)
+    edits: list[tuple[int, int, str | None]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        body = node.body
+        if not body:
+            continue
+        first = body[0]
+        if not (
+            isinstance(first, ast.Expr)
+            and isinstance(first.value, ast.Constant)
+            and isinstance(first.value.value, str)
+        ):
+            continue
+        if len(body) == 1 and not isinstance(node, ast.Module):
+            edits.append((first.lineno - 1, first.end_lineno - 1, " " * first.col_offset + "pass"))
+        else:
+            edits.append((first.lineno - 1, first.end_lineno - 1, None))
+    for start, end, repl in sorted(edits, reverse=True):
+        if repl is None:
+            del lines[start:end + 1]
+        else:
+            lines[start:end + 1] = [repl]
+    return "\n".join(lines)
+
+
+def strip_symbol(text: str) -> str:
+    return remove_docstrings(remove_comment_tokens(text))
+
+
+# ---------------------------------------------------------------------------
+# Rewrites (spec 9.6).
+# ---------------------------------------------------------------------------
+
+def apply_renames(text: str) -> tuple[str, dict[str, int]]:
+    counts: dict[str, int] = {}
+    for old, new in RENAMES:
+        n = len(re.findall(r"\b%s\b" % re.escape(old), text))
+        counts[old] = n
+        if n:
+            text = re.sub(r"\b%s\b" % re.escape(old), new, text)
+    return text, counts
+
+
+def apply_string_rewrites(symbol_name: str, text: str, fire_counts: dict[str, int]) -> str:
+    for entry in STRING_REWRITES:
+        if entry["symbol"] != symbol_name:
+            continue
+        n = text.count(entry["old"])
+        fire_counts[entry["id"]] = fire_counts.get(entry["id"], 0) + n
+        text = text.replace(entry["old"], entry["new"])
+    return text
+
+
+def check_rewrite_fires(fire_counts: dict[str, int], rename_counts: dict[str, int]) -> list[str]:
+    """Every table entry must fire exactly as often as stated (spec 9.6)."""
+    reasons: list[str] = []
+    for entry in STRING_REWRITES:
+        got = fire_counts.get(entry["id"], 0)
+        if got != 1:
+            reasons.append(f"rewrite {entry['id']} fired {got} times, expected exactly 1")
+    for old, _new in RENAMES:
+        if rename_counts.get(old, 0) < 1:
+            reasons.append(f"rename {old!r} never fired")
+    return reasons
+
+
+def apply_binding_rewrites(text: str, extracted_names: set[str]) -> tuple[str, list[str]]:
+    """carto.X -> X; drop the carto assignment; drop function-local imports
+    whose every name is extracted; keep function-local stdlib imports."""
+    text = re.sub(r"\bcarto\.([A-Za-z_][A-Za-z0-9_]*)", r"\1", text)
+    lines = [l for l in text.split("\n") if l.strip() != CARTO_ASSIGN]
+    text = "\n".join(lines)
+    leftover = [l for l in lines if re.search(r"\bcarto\b", l)]
+    if leftover:
+        raise BuildError([f"unexpected use of 'carto' after the alias rewrite: {leftover[0].strip()!r}"])
+
+    tree = ast.parse(text)
+    drop: list[tuple[int, int]] = []
+    deleted: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if node.level > 0:
+                missing = [a.asname or a.name for a in node.names if (a.asname or a.name) not in extracted_names]
+                if missing:
+                    raise BuildError(
+                        [f"function-local relative import carries non-extracted name(s) {missing}"]
+                    )
+                drop.append((node.lineno - 1, node.end_lineno - 1))
+                deleted.extend(a.asname or a.name for a in node.names)
+                continue
+            if mod.split(".")[0] in sys.stdlib_module_names:
+                continue  # a function-local standard-library import is kept
+            raise BuildError([f"function-local import of non-stdlib module {mod!r} cannot be carried into the engine"])
+        elif isinstance(node, ast.Import):
+            top = node.names[0].name.split(".")[0]
+            if top in sys.stdlib_module_names:
+                continue
+            raise BuildError([f"function-local import of non-stdlib module {top!r} cannot be carried into the engine"])
+    for start, end in sorted(drop, reverse=True):
+        del lines[start:end + 1]
+    return "\n".join(lines), deleted
+
+
+# ---------------------------------------------------------------------------
+# The word check (spec 9.8).
+# ---------------------------------------------------------------------------
+
+def forbidden_word_hits(text: str) -> list[str]:
+    masked = text
+    for m in WORD_MASKS:
+        masked = re.sub(m, "", masked, flags=re.IGNORECASE)
+    hits = []
+    for pattern in AGENT_KIT_FORBIDDEN_CI:
+        m = re.search(pattern, masked, re.IGNORECASE)
+        if m:
+            hits.append(f"/{pattern}/ matched {m.group(0)!r}")
+    for pattern in AGENT_KIT_FORBIDDEN_CS:
+        m = re.search(pattern, masked)
+        if m:
+            hits.append(f"/{pattern}/ (case-sensitive) matched {m.group(0)!r}")
+    return hits
+
+
+# ---------------------------------------------------------------------------
+# Root discovery (spec 9.2) and extraction (spec 9.3).
+# ---------------------------------------------------------------------------
+
+def git_tracked_py_files(repo_root: Path) -> list[str]:
+    try:
+        out = subprocess.run(
+            ["git", "ls-files", "-z", "*.py"], cwd=str(repo_root),
+            capture_output=True, text=True, check=True,
+        )
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        # Not a git checkout (the test harness runs builds in a gitless clone
+        # of the working tree): walk the tree, skipping dot-directories and
+        # the same exclusions.  A tracked file under a dot-directory would be
+        # missed here; no such file carries the vendor label.
+        result = []
+        for path in sorted(repo_root.rglob("*.py")):
+            rel = path.relative_to(repo_root).as_posix()
+            parts = rel.split("/")
+            if any(part.startswith(".") or part == "__pycache__" for part in parts[:-1]):
+                continue
+            if parts[0] in ("tests", "agent-kit"):
+                continue
+            if rel == "scripts/build_agent_kit.py":
+                continue
+            result.append(rel)
+        return sorted(result)
+    files = [f for f in out.stdout.split("\0") if f]
+    result = []
+    for rel in files:
+        p = rel.replace("\\", "/")
+        if p.startswith("tests/") or p.startswith("agent-kit/") or p == "scripts/build_agent_kit.py":
+            continue
+        result.append(p)
+    return sorted(result)
+
+
+def import_nexus(repo_root: Path):
+    for p in (str(repo_root / "src"), str(repo_root)):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+    import nexus_map_codebase as nmc
+    from workflowy_mcp.client.api_client_nexus import parse_cartographer_note_for_preview
+    return nmc, parse_cartographer_note_for_preview
+
+
+def discover_roots(repo_root: Path, reasons: list[str]) -> dict[str, str]:
+    """qualname -> repository-relative source file, from the live labels."""
+    nmc, parse_mapped_note = import_nexus(repo_root)
+    slice_label_tags = nmc._slice_label_tags
+    roots: dict[str, str] = {}
+    for rel in git_tracked_py_files(repo_root):
+        text = (repo_root / rel).read_text(encoding="utf-8")
+        if VENDOR_LABEL not in text:
+            continue
+        outline = nmc.parse_file_outline(str(repo_root / rel))
+        ids_in_notes: set[str] = set()
+        found: list[tuple[str, dict]] = []
+
+        def walk(nodes):
+            for n in nodes or []:
+                note = str(n.get("note") or "")
+                items = parse_mapped_note(note)
+                records = [payload for kind, payload in items if kind == "beacon"]
+                for rec in records:
+                    ids_in_notes.add(str(rec.get("id") or ""))
+                    labels = [t[1:] for t in slice_label_tags(rec.get("slice_labels") or "").split()]
+                    if VENDOR_LABEL in labels:
+                        found.append((str(n.get("ast_qualname") or ""), rec))
+                walk(n.get("children") or [])
+
+        walk(outline)
+        for qualname, rec in found:
+            if rec.get("kind") == "span":
+                reasons.append(f"{rel}: span block {rec.get('id')!r} carries {VENDOR_LABEL}; span blocks never vendor")
+                continue
+            if not qualname or "." in qualname:
+                reasons.append(f"{rel}: root {qualname!r} is not module-level")
+                continue
+            if rec.get("id") not in ids_in_notes:
+                reasons.append(f"{rel}: block {rec.get('id')!r} carries {VENDOR_LABEL} but attaches to nothing")
+                continue
+            if rel not in SOURCE_FILES:
+                reasons.append(f"{rel}: root {qualname!r} is outside SOURCE_FILES")
+                continue
+            roots[qualname] = rel
+    return roots
+
+
+@dataclass
+class Symbol:
+    rel: str
+    name: str
+    lineno: int
+    text: str
+    prepared: str | None = None
+
+
+def extract_symbols(texts: dict[str, str]) -> dict[str, dict[str, Symbol]]:
+    """file rel -> {symbol name: Symbol}, in source order.  Module-level
+    functions, classes and simple-name assignments; the guarded tree-sitter
+    try binds preamble names only."""
+    result: dict[str, dict[str, Symbol]] = {}
+    for rel in SOURCE_FILES:
+        text = texts[rel]
+        lines = text.split("\n")
+        tree = ast.parse(text)
+        syms: dict[str, Symbol] = {}
+        order: list[str] = []
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                name = node.name
+                start = node.lineno
+                if node.decorator_list:
+                    start = min([d.lineno for d in node.decorator_list] + [start])
+            elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                name, start = node.targets[0].id, node.lineno
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                name, start = node.target.id, node.lineno
+            else:
+                continue
+            end = node.end_lineno or start
+            syms[name] = Symbol(rel, name, start, "\n".join(lines[start - 1:end]))
+            order.append(name)
+        result[rel] = {n: syms[n] for n in order}
+    return result
+
+
+def find_tree_sitter_guard(texts: dict[str, str]) -> str:
+    text = texts["nexus_map_codebase.py"]
+    lines = text.split("\n")
+    for node in ast.parse(text).body:
+        if not isinstance(node, ast.Try):
+            continue
+        src = "\n".join(lines[node.lineno - 1:node.end_lineno])
+        if "tree_sitter" in src and "_HAVE_TREE_SITTER" in src:
+            return strip_symbol(src)
+    raise BuildError(["the guarded tree-sitter import was not found in nexus_map_codebase.py"])
+
+
+# ---------------------------------------------------------------------------
+# The closure (spec 9.4).
+# ---------------------------------------------------------------------------
+
+def module_import_bindings(texts: dict[str, str]) -> dict[str, list[tuple[str, str | None, str]]]:
+    """binding name -> [(module, original name or None for `import M`, file)],
+    over every source file's module-level imports.  A name resolves through
+    the binding of the symbol's own file first; a name needed with two
+    different bindings and no own-file binding stops the build."""
+    bindings: dict[str, list[tuple[str, str | None, str]]] = {}
+
+    def record(name: str, mod: str, orig: str | None, rel: str) -> None:
+        entry = (mod, orig, rel)
+        if entry not in bindings.setdefault(name, []):
+            bindings[name].append(entry)
+
+    for rel in SOURCE_FILES:
+        tree = ast.parse(texts[rel])
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.asname:
+                        record(alias.asname, alias.name, alias.name, rel)
+                    else:
+                        top = alias.name.split(".")[0]
+                        record(top, top, None, rel)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level != 0 or not node.module:
+                    continue
+                if node.module.split(".")[0] not in sys.stdlib_module_names:
+                    continue  # cross-source imports resolve through the union table
+                for alias in node.names:
+                    record(alias.asname or alias.name, node.module, alias.name, rel)
+    return bindings
+
+
+def render_imports(plain: set[str], froms: dict[str, set[str]]) -> list[str]:
+    out = [f"import {m}" for m in sorted(plain)]
+    for m in sorted(froms):
+        out.append(f"from {m} import {', '.join(sorted(froms[m]))}")
+    return out
+
+
+def compute_closure(
+    roots: dict[str, str],
+    symbols_by_file: dict[str, dict[str, Symbol]],
+    stdlib_bindings: dict[str, tuple[str, str | None]],
+    reasons: list[str],
+) -> tuple[set[str], set[tuple[str, str | None]], set[str]]:
+    """Returns (needed symbol names, the concrete stdlib bindings used as
+    (module, original-name-or-None) pairs, and the tree-sitter preamble
+    names the closure reads)."""
+    union: dict[str, Symbol] = {}
+    for rel in SOURCE_FILES:
+        for name, sym in symbols_by_file[rel].items():
+            if name in union:
+                raise BuildError([f"symbol {name!r} is defined in two source files: {union[name].rel} and {sym.rel}"])
+            union[name] = sym
+
+    aliases = {new: old for old, new in RENAMES}
+
+    needed: set[str] = set()
+    stdlib_used: set[tuple[str, str | None]] = set()
+    ts_used: set[str] = set()
+    stdlib_bindings_by_file: dict[str, dict[str, tuple[str, str | None]]] = {}
+    for bname, entries in stdlib_bindings.items():
+        for mod, orig, brel in entries:
+            stdlib_bindings_by_file.setdefault(brel, {})[bname] = (mod, orig)
+    missing: dict[str, set[str]] = {}
+    union_lookup: dict[str, Symbol] = union
+    pending = deque(sorted((roots[q], q) for q in roots))
+    while pending:
+        rel, name = pending.popleft()
+        if name in needed:
+            continue
+        needed.add(name)
+        sym = union_lookup[name]
+        assert sym.rel == rel
+        own_stdlib = stdlib_bindings_by_file.get(rel, {})
+        for fname in sorted(free_names(sym.prepared or sym.text)):
+            if fname in TREE_SITTER_PREAMBLE_NAMES:
+                ts_used.add(fname)
+                continue
+            target = aliases.get(fname, fname)
+            if target in union:
+                if target not in needed:
+                    pending.append((union[target].rel, target))
+                continue
+            if fname in own_stdlib:
+                stdlib_used.add(own_stdlib[fname])
+                continue
+            if fname in stdlib_bindings:
+                entries = sorted({(m, o) for m, o, _r in stdlib_bindings[fname]})
+                if len(entries) == 1:
+                    stdlib_used.add(entries[0])
+                    continue
+                reasons.append(
+                    f"name {fname!r} is bound to different things in the source files "
+                    f"and {name!r} has no own-file binding: {entries}"
+                )
+                continue
+            if fname in DUnder:
+                continue
+            missing.setdefault(fname, set()).add(name)
+    if missing:
+        for fname in sorted(missing):
+            users = ", ".join(sorted(missing[fname]))
+            reasons.append(f"unresolved name {fname!r} (used by: {users})")
+    return needed, stdlib_used, ts_used
+
+
+# ---------------------------------------------------------------------------
+# The build (spec 9.1).
+# ---------------------------------------------------------------------------
+
+@dataclass
+class BuildResult:
+    text: str
+    n_symbols: int = field(default=0)
+    n_roots: int = field(default=0)
+
+
+def build_engine(repo_root: Path) -> BuildResult:
+    reasons: list[str] = []
+
+    texts = {rel: (repo_root / rel).read_text(encoding="utf-8") for rel in SOURCE_FILES}
+    symbols_by_file = extract_symbols(texts)
+    extracted_names = {name for rel in SOURCE_FILES for name in symbols_by_file[rel]}
+
+    roots = discover_roots(repo_root, reasons)
+    if not roots and not reasons:
+        reasons.append(f"no {VENDOR_LABEL} roots discovered")
+
+    # strip, rename, rewrite, drop bindings -- per symbol.  A binding error
+    # (a function-local import the engine could not carry) is DEFERRED until
+    # the closure decides whether the symbol reaches the engine at all.
+    fire_counts: dict[str, int] = {}
+    rename_counts: dict[str, int] = {old: 0 for old, _n in RENAMES}
+    deferred: dict[tuple[str, str], list[str]] = {}
+    for rel in SOURCE_FILES:
+        for name, sym in symbols_by_file[rel].items():
+            text = strip_symbol(sym.text)
+            text, counts = apply_renames(text)
+            for old, n in counts.items():
+                rename_counts[old] += n
+            text = apply_string_rewrites(name, text, fire_counts)
+            try:
+                text, _deleted = apply_binding_rewrites(text, extracted_names)
+            except BuildError as e:
+                deferred[(rel, name)] = e.reasons
+            try:
+                ast.parse(text, feature_version=(3, 10))
+            except SyntaxError as e:
+                reasons.append(f"{rel}:{name}: does not parse after stripping/rewrites: {e}")
+            sym.prepared = text
+
+    reasons.extend(check_rewrite_fires(fire_counts, rename_counts))
+    if reasons:
+        raise BuildError(reasons)
+
+    stdlib_bindings = module_import_bindings(texts)
+    needed, stdlib_used, ts_used = compute_closure(roots, symbols_by_file, stdlib_bindings, reasons)
+    for (rel, name), errs in sorted(deferred.items()):
+        if name in needed:
+            reasons.extend(f"{rel}:{name}: {e}" for e in errs)
+    if reasons:
+        raise BuildError(reasons)
+
+    plain: set[str] = set()
+    froms: dict[str, set[str]] = {}
+    for mod, orig in sorted(stdlib_used):
+        if orig is None:
+            plain.add(mod)
+        else:
+            froms.setdefault(mod, set()).add(orig)
+
+    ts_guard = ""
+    if ts_used:
+        ts_guard = find_tree_sitter_guard(texts)
+
+    body: list[str] = []
+    for rel in SOURCE_FILES:
+        for name, sym in symbols_by_file[rel].items():
+            if name in needed:
+                body.append(sym.prepared or "")
+
+    pieces: list[str] = [ENGINE_LINE1]
+    imports_block = "\n".join(render_imports(plain, froms))
+    if imports_block:
+        pieces.append(imports_block)
+    if ts_guard:
+        pieces.append(ts_guard)
+    pieces.append("\n\n\n".join(body))
+    text = "\n\n".join(pieces) + "\n"
+
+    hits = forbidden_word_hits(text)
+    if hits:
+        raise BuildError([f"forbidden word in engine: {h}" for h in hits])
+    try:
+        ast.parse(text, feature_version=(3, 10))
+    except SyntaxError as e:
+        raise BuildError([f"the generated engine does not parse: {e}"])
+    return BuildResult(text=text, n_symbols=len(body), n_roots=len(roots))
+
+
+def engine_path(repo_root: Path) -> Path:
+    return repo_root / ENGINE_REL
+
+
+def run_import_check(repo_root: Path) -> list[str]:
+    proc = subprocess.run(
+        [sys.executable, "-c", "import _engine"],
+        cwd=str(engine_path(repo_root).parent),
+        capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        return [f"the engine does not import in a fresh interpreter: {proc.stderr.strip()}"]
+    return []
+
+
+def build_or_fail(repo_root: Path) -> BuildResult:
+    try:
+        return build_engine(repo_root)
+    except BuildError as e:
+        for reason in e.reasons:
+            print(reason, file=sys.stderr)
+        raise SystemExit(1)
+
+
+# @beacon[
+#   id=agent-kit@build_entry,
+#   slice_labels=agent-kit,
+#   kind=ast,
+#   comment=The build's entry point: regenerates the code-map skill's generated engine from the agent-kit-vendor-labelled sources of this repository (--check reports whether the committed engine is current),
+# ]
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Build the code-map skill's generated engine from the labelled sources.")
+    parser.add_argument("--check", action="store_true", help="compare the committed engine with a fresh build")
+    args = parser.parse_args(argv)
+
+    result = build_or_fail(REPO_ROOT)
+
+    if args.check:
+        committed = engine_path(REPO_ROOT)
+        current = committed.read_text(encoding="utf-8") if committed.exists() else ""
+        if current == result.text:
+            print("engine is current")
+            return 0
+        print("engine is stale: run python scripts/build_agent_kit.py")
+        return 1
+
+    target = engine_path(REPO_ROOT)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(result.text, encoding="utf-8", newline="\n")
+    failures = run_import_check(REPO_ROOT)
+    if failures:
+        target.unlink(missing_ok=True)
+        for reason in failures:
+            print(reason, file=sys.stderr)
+        return 1
+    print(
+        f"engine: {result.n_symbols} symbols from {result.n_roots} roots, "
+        f"{len(result.text.splitlines())} lines"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
