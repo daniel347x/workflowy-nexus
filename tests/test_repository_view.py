@@ -16,6 +16,7 @@ import pytest
 from coherence_harness import make_boundary_capable
 from workflowy_mcp import server
 from workflowy_mcp.cache_render_spec import RenderPolicy, RenderProjectionSpec
+from workflowy_mcp.coherence.read_advisory import COHERENCE_READ_ADVISORY_LINE
 from workflowy_mcp.client.api_client_nexus import (
     WorkFlowyClientNexus,
     parse_cartographer_note_for_preview,
@@ -460,9 +461,19 @@ def test_t2_full_mode_has_no_workflowy_trace(monkeypatch):
 
 
 def _strip_reply(text: str) -> str:
+    """Drop the reply framing above the document: the `> Repository view:`
+    sentence line and (Chain 1 r2, W1) the canonical coherence advisory line
+    with its blank separator, when the reply was delivered under a captured
+    hard-dirty boundary. Clean replies carry neither, so existing callers
+    are unaffected."""
+    from workflowy_mcp.coherence.read_advisory import COHERENCE_READ_ADVISORY_LINE
+
     lines = text.split("\n")
     if lines and lines[0].startswith("> Repository view:"):
-        return text.split("\n", 1)[1]
+        text = text.split("\n", 1)[1]
+        lines = text.split("\n")
+    if lines and lines[0] == COHERENCE_READ_ADVISORY_LINE:
+        text = text.split("\n", 2)[2] if text.count("\n") >= 2 else ""
     return text
 
 
@@ -949,3 +960,572 @@ def test_t7_projection_is_read_only_and_counts_left_out():
     assert error is None
     assert left_out == 1 and ap_removed == 1
     assert rv_forest() == before
+
+
+# ---------------------------------------------------------------------------
+# Chain 1 r1 (WorkOrder [ap:0IRD7R]) — W1 refusals on the non-tail forms and
+# W2's empty-selection document/reply split. Each repaired-path test here
+# FAILS on the 953f09e baseline (verified, see the RESULT's
+# mutation-sensitivity section).
+# ---------------------------------------------------------------------------
+
+
+def _error_code(result) -> str:
+    return result.get("code") or (result.get("error") or {}).get("code")
+
+
+# W1 · the modal sentinel in every spelling the ingress recognizes.
+
+
+def test_c1_modal_sentinel_refused_in_every_spelling(monkeypatch):
+    setup(monkeypatch)
+    mock = AsyncMock(return_value={"success": True, "preview_markdown": "m"})
+    monkeypatch.setattr(server, "_glimpse_read_modal", mock)
+    for spelling in ("modal", "MODAL", " MODAL ", "MoDaL"):
+        result = run(dispatch("glimpse", "run", {
+            "render_spec": spelling, "repository_view": True,
+        }))
+        assert result.get("success") is False, (spelling, result)
+        assert _error_code(result) == "invalid_parameter_combination", spelling
+        assert mock.await_count == 0, spelling
+
+
+def test_c1_modal_spelling_off_reaches_the_reader_unchanged(monkeypatch):
+    # A2: with the flag absent the case-insensitive sentinel behavior is
+    # today's -- the modal reader is called exactly once.
+    setup(monkeypatch)
+    mock = AsyncMock(return_value={"success": True, "preview_markdown": "m"})
+    monkeypatch.setattr(server, "_glimpse_read_modal", mock)
+    result = run(dispatch("glimpse", "run", {"render_spec": "MODAL"}))
+    assert mock.await_count == 1
+    assert isinstance(result, str) and result == "m"
+
+
+# W1 · the formal gather lowering (run call refusal; estate entry failure).
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_c1_formal_gather_refused_on_run(monkeypatch, as_json):
+    setup(monkeypatch)
+    spec = {"root_uuid": ROOT, "lightning": {"mode": "gather"}}
+    result = run(dispatch("glimpse", "run", {
+        "render_spec": json.dumps(spec) if as_json else spec,
+        "repository_view": True,
+    }))
+    assert result.get("success") is False, result
+    assert _error_code(result) == "invalid_parameter_combination", result
+    # No #tag vocabulary anywhere in the refusal.
+    assert "#demo" not in json.dumps(result)
+
+
+def test_c1_gather_off_renders_today(monkeypatch):
+    # A2: the same formal gather spec without the flag is today's outline.
+    setup(monkeypatch)
+    result = run(dispatch("glimpse", "run", {
+        "render_spec": {"root_uuid": ROOT, "lightning": {"mode": "gather"}},
+    }))
+    assert isinstance(result, str)
+    assert "#demo" in result
+
+
+def test_c1_gather_estate_entry_fails_good_entry_renders(monkeypatch, tmp_path):
+    gather = json.dumps({"root_uuid": ROOT, "lightning": {"mode": "gather"}})
+    good = json.dumps({"tags": ["demo"], "root": ROOT})
+    _estate_read_mock(monkeypatch, gather + "\n" + good)
+    result = run(dispatch("glimpse", "estate", {
+        "handle": ESTATE_AP, "headings_only": True, "repository_view": True,
+    }))
+    lines = result.split("\n")
+    assert any(
+        line.startswith("> Estate entry [1] failed:") and "gather" in line
+        for line in lines
+    ), lines[:3]
+    # The valid entry still renders its exact D; the reply carries no tag
+    # vocabulary document.
+    doc = "\n".join(l for l in lines if not l.startswith("> "))
+    assert doc == HEADINGS_GOLDEN
+    # Plain-file form: exactly the good entry's document bytes on disk.
+    out = tmp_path / "estate.md"
+    ack = run(dispatch("glimpse", "estate", {
+        "handle": ESTATE_AP, "headings_only": True, "repository_view": True,
+        "output_file": str(out),
+    }))
+    assert ack["success"] is True
+    assert out.read_text(encoding="utf-8") == HEADINGS_GOLDEN
+
+
+def test_c1_normalizer_refuses_gather_backstop(monkeypatch):
+    # §3.4 backstop: the gather combination raises from the ONE normalizer,
+    # directly and through the tri-state override seam (the estate-entry
+    # route -- its per-entry isolation turns the raise into a failed entry).
+    with pytest.raises(ValueError):
+        RenderProjectionSpec.normalize_from_glimpse_args(
+            root_uuid=ROOT, lightning={"mode": "gather"}, repository_view=True,
+        )
+    spec = RenderProjectionSpec.from_render_spec_blob(
+        {"root_uuid": ROOT, "lightning": {"mode": "gather"}}
+    )
+    with pytest.raises(ValueError):
+        spec.with_view_overrides(repository_view=True)
+    # Off: the same spec normalizes fine.
+    ok = RenderProjectionSpec.normalize_from_glimpse_args(
+        root_uuid=ROOT, lightning={"mode": "gather"},
+    )
+    assert ok.lightning["mode"] == "gather"
+
+
+# W1 · the {node} run parcel (a bare plain-node handle is already refused on
+# run by the pre-existing read_note guard, flag-independent).
+
+
+def test_c1_node_parcels_refused_on_run(monkeypatch):
+    setup(monkeypatch)
+    for node in (GET, PLAIN):
+        result = run(dispatch("glimpse", "run", {
+            "render_spec": {"node": node}, "repository_view": True,
+        }))
+        assert result.get("success") is False, (node, result)
+        assert _error_code(result) == "invalid_parameter_combination", node
+
+
+def test_c1_node_parcel_off_renders_today(monkeypatch):
+    # A2: without the flag the {node} parcel still renders (the node-alone
+    # read), byte-identical to baseline.
+    setup(monkeypatch)
+    result = run(dispatch("glimpse", "run", {"render_spec": {"node": GET}}))
+    assert isinstance(result, str)
+    assert result.startswith("# ")
+
+
+# W2 · the empty-selection document/reply split, through the shared producer.
+
+
+def _hard_boundary():
+    from coherence_harness import s04_boundary_status
+
+    return s04_boundary_status(
+        hard_dirty=True,
+        hard_generation=7,
+        hard_reason_code="verified_effect_unpublishable",
+        hard_transaction_id="tx-advisory",
+    )
+
+
+EMPTY_SEARCH = {
+    "root_handle": ROOT,
+    "query": "zzz-no-such-symbol",
+    "match_scope": "name",
+    "headings_only": True,
+}
+
+
+def test_c1_empty_search_file_zero_bytes_and_ack_counts(monkeypatch, tmp_path):
+    setup(monkeypatch)
+    out = tmp_path / "empty.md"
+    ack = run(dispatch("lightning_rod", "render_search", {
+        **EMPTY_SEARCH, "repository_view": True, "output_file": str(out),
+    }))
+    assert ack["success"] is True
+    assert ack["repository_view"] == {"left_out": 0, "ap_ids_removed": 0}
+    assert ack["document"] == ""
+    assert ack["bytes_written"] == 0
+    assert out.read_bytes() == b""
+    assert "(empty)" not in out.read_text(encoding="utf-8")
+
+
+def test_c1_empty_search_hard_dirty_advisory_never_in_file(monkeypatch, tmp_path):
+    client = setup(monkeypatch)
+    client._coherence_boundary_status = lambda: _hard_boundary()
+    out = tmp_path / "empty.md"
+    ack = run(dispatch("lightning_rod", "render_search", {
+        **EMPTY_SEARCH, "repository_view": True, "output_file": str(out),
+    }))
+    assert out.read_bytes() == b""
+    assert ack["repository_view"] == {"left_out": 0, "ap_ids_removed": 0}
+    # The structured advisory stays on the acknowledgement (the reply).
+    assert ack["coherence_advisory"]["status"] == "hard_dirty"
+    assert ack["coherence_advisory"]["dirty_generation"] == 7
+    # The screen reply keeps the canonical warning line (framing, not D).
+    screen = run(dispatch("lightning_rod", "render_search", {**EMPTY_SEARCH, "repository_view": True}))
+    assert "COHERENCE FAILURE" in screen
+    assert "(empty)" in screen
+
+
+def test_c1_empty_producer_internal_payload(monkeypatch):
+    # The in-memory internal result carries BOTH the clean document ("") and
+    # the view counts, beside the advised "(empty)" screen framing.
+    setup(monkeypatch)
+
+    async def _inside():
+        async with server._mcp_operation_boundary("test.c1-empty"):
+            return server._render_lens_empty_result(
+                spec=RenderProjectionSpec(
+                    root_uuid=ROOT, as_markdown=True, repository_view=True,
+                ),
+                output_file=None,
+                source_meta={"_source": "test"},
+            )
+
+    payload = run(_inside())
+    assert payload["document"] == ""
+    assert payload["repository_view"] == {"left_out": 0, "ap_ids_removed": 0}
+    assert payload["preview_markdown"] == "(empty)"
+    assert payload["empty_selection"] is True
+
+
+@pytest.mark.parametrize("family,verb,params", [
+    ("slice_group", "render", {
+        "lens": {"kind": "tags", "root_handle": ROOT, "tags": ["zzz-none"], "match_scope": "name"},
+        "headings_only": True,
+    }),
+    ("slice_group", "merge.render", {
+        "lens": {"kind": "merge", "operation": "union", "inputs": [
+            {"kind": "tags", "root_handle": ROOT, "tags": ["zzz-none"], "match_scope": "name"},
+            {"kind": "tags", "root_handle": ROOT, "tags": ["zzz-none"], "match_scope": "name"},
+        ]},
+        "headings_only": True,
+    }),
+    ("slice_group", "sift", {
+        "lens": {"kind": "tags", "root_handle": ROOT, "tags": ["demo"], "match_scope": "name"},
+        "query": "zzz-no-such-symbol", "match_scope": "name", "tier": "headings",
+        "headings_only": True,
+    }),
+    ("glimpse", "run", {
+        "render_spec": {"root_uuid": ROOT, "lightning": {
+            "mode": "render_search", "query": "zzz-no-such-symbol",
+            "query_mode": "smart", "match_scope": "name",
+        }},
+        "headings_only": True,
+    }),
+])
+def test_c1_empty_lens_and_search_producers_share_the_contract(
+    monkeypatch, tmp_path, family, verb, params,
+):
+    # Clean state: D == "" and the file receives exactly zero document bytes.
+    setup(monkeypatch)
+    out = tmp_path / "empty.md"
+    ack = run(dispatch(family, verb, {**params, "repository_view": True, "output_file": str(out)}))
+    assert ack["success"] is True, ack
+    assert ack["document"] == ""
+    assert ack["repository_view"] == {"left_out": 0, "ap_ids_removed": 0}
+    assert ack["bytes_written"] == 0
+    assert out.read_bytes() == b""
+    # Hard-dirty state: the file is still exactly zero bytes; the warning
+    # rides the reply only.
+    client = setup(monkeypatch)
+    client._coherence_boundary_status = lambda: _hard_boundary()
+    out2 = tmp_path / "empty-hard.md"
+    ack2 = run(dispatch(family, verb, {**params, "repository_view": True, "output_file": str(out2)}))
+    assert out2.read_bytes() == b""
+    assert ack2["coherence_advisory"]["status"] == "hard_dirty"
+    assert "COHERENCE FAILURE" not in out2.read_text(encoding="utf-8")
+
+
+def test_c1_estate_empty_entry_zero_counts_and_files(monkeypatch, tmp_path):
+    empty_search = json.dumps({
+        "root_uuid": ROOT, "lightning": {
+            "mode": "render_search", "query": "zzz-no-such-symbol",
+            "query_mode": "smart", "match_scope": "name",
+        },
+    })
+    good = json.dumps({"tags": ["demo"], "root": ROOT})
+    note = empty_search + "\n" + good
+    client = setup(monkeypatch)
+    client._coherence_boundary_status = lambda: _hard_boundary()
+    from workflowy_mcp.models.node import WorkFlowyNode
+
+    async def fake_read(handle, as_raw):
+        return WorkFlowyNode(
+            id="eeeeeeee-0000-4000-8000-00000000eeee", name="estate", note=note
+        )
+
+    monkeypatch.setattr(server, "_node_read_impl", fake_read)
+    # Directory form: the empty entry's file is empty; the good entry's file
+    # is its exact document; the rollup includes the successful empty entry.
+    outdir = tmp_path / "entries"
+    outdir.mkdir()
+    ack = run(dispatch("glimpse", "estate", {
+        "handle": ESTATE_AP, "headings_only": True, "repository_view": True,
+        "output_file": str(outdir) + "/",
+    }))
+    assert ack["success"] is True
+    assert ack["repository_view"]["entries"] == [
+        {"index": 1, "left_out": 0, "ap_ids_removed": 0, "unresolved_items": 0},
+        {"index": 2, "left_out": 1, "ap_ids_removed": 1, "unresolved_items": 0},
+    ]
+    by_index = {w["index"]: w for w in ack["output_files"]}
+    assert by_index[1]["bytes_written"] == 0
+    assert by_index[1]["path"].endswith(".md")
+    assert open(by_index[1]["path"], "rb").read() == b""
+    assert open(by_index[2]["path"], "rb").read().decode("utf-8") == HEADINGS_GOLDEN
+    # Plain-file form: the assembly joins only nonempty entry documents.
+    plain = tmp_path / "estate.md"
+    ack2 = run(dispatch("glimpse", "estate", {
+        "handle": ESTATE_AP, "headings_only": True, "repository_view": True,
+        "output_file": str(plain),
+    }))
+    assert plain.read_text(encoding="utf-8") == HEADINGS_GOLDEN
+    assert "COHERENCE FAILURE" not in plain.read_text(encoding="utf-8")
+    assert ack2["repository_view"]["entries"][0]["index"] == 1
+    # Chain 1 r2 (W1): the successful file acknowledgement carries the
+    # structured advisory from the operation's captured status.
+    assert ack2["coherence_advisory"]["status"] == "hard_dirty"
+    assert ack2["coherence_advisory"]["dirty_generation"] == 7
+    # Screen: the summed sentence + the document; the empty entry injects
+    # neither (empty) nor an advisory into the assembly. Chain 1 r2 (W1):
+    # under this hard-dirty boundary the canonical warning IS part of the
+    # screen reply (below the `> ` line, above the document) and the file
+    # acks carry the structured advisory -- the r1 assertion that the reply
+    # framed only the view sentence was the F2 gap, now asserted positively.
+    screen = run(dispatch("glimpse", "estate", {
+        "handle": ESTATE_AP, "headings_only": True, "repository_view": True,
+    }))
+    assert screen.startswith("> Repository view: 1 node(s) that are not mapped source code left out; 1 Anchor Point reference(s) removed.\n")
+    assert COHERENCE_READ_ADVISORY_LINE in screen
+    assert _strip_reply(screen) == HEADINGS_GOLDEN
+
+
+def test_c1_empty_off_is_today(monkeypatch, tmp_path):
+    # A2: with the flag absent (or false) the empty path keeps today's
+    # placeholder and advisory-file behavior byte for byte.
+    client = setup(monkeypatch)
+    out = tmp_path / "off.md"
+    absent = run(dispatch("lightning_rod", "render_search", {
+        **EMPTY_SEARCH, "output_file": str(out),
+    }))
+    assert absent["success"] is True
+    assert "repository_view" not in absent and "document" not in absent
+    assert out.read_bytes() == b"(empty)"
+    forced = run(dispatch("lightning_rod", "render_search", {
+        **EMPTY_SEARCH, "repository_view": False, "output_file": str(tmp_path / "off2.md"),
+    }))
+    _echo = ("output_file", "path_record")
+    strip_echo = lambda d: {k: v for k, v in d.items() if k not in _echo}
+    assert strip_echo(forced) == strip_echo(absent)
+    # Hard-dirty + OFF: the advisory lands in the file, exactly as today.
+    client._coherence_boundary_status = lambda: _hard_boundary()
+    out3 = tmp_path / "off-hard.md"
+    run(dispatch("lightning_rod", "render_search", {
+        **EMPTY_SEARCH, "output_file": str(out3),
+    }))
+    data = out3.read_bytes()
+    assert data.startswith(
+        b"\xe2\x9a\xa0\xef\xb8\x8f COHERENCE FAILURE"
+    ) and data.endswith(b"(empty)")
+
+
+# ---------------------------------------------------------------------------
+# Chain 1 r2 (WorkOrder [ap:4Q3LQV]) — W1: the estate delivers the ONE
+# coherence advisory authority's warning on its REPLY (screen line, structured
+# ack key) while every repository-view file byte and assembled D stays clean,
+# for direct and named estates, all-empty and mixed. Fresh assertions FAIL on
+# 67304d0 (the estate screen carried no warning and the ack no advisory).
+# ---------------------------------------------------------------------------
+
+R2_EMPTY_SPEC = {
+    "root_uuid": ROOT,
+    "lightning": {
+        "mode": "render_search", "query": "zzz-no-such-symbol",
+        "query_mode": "smart", "match_scope": "name",
+    },
+}
+
+
+def _fake_estate_node(monkeypatch, note: str) -> None:
+    from workflowy_mcp.models.node import WorkFlowyNode
+
+    async def fake_read(handle, as_raw):
+        return WorkFlowyNode(id=ESTATE_AP, name="estate", note=note)
+
+    monkeypatch.setattr(server, "_node_read_impl", fake_read)
+
+
+def test_c1r2_direct_empty_entry_screen_warns_file_clean_ack_advises(monkeypatch, tmp_path):
+    """Direct formal zero-hit search parcel: the screen reply carries the
+    exact canonical warning; the file is exactly zero bytes; the ack carries
+    the structured advisory with the captured generation."""
+    client = setup(monkeypatch)
+    client._coherence_boundary_status = lambda: _hard_boundary()
+    handle = json.dumps(R2_EMPTY_SPEC)
+    out = tmp_path / "direct.md"
+    ack = run(dispatch("glimpse", "estate", {
+        "handle": handle, "headings_only": True, "repository_view": True,
+        "output_file": str(out),
+    }))
+    assert ack["success"] is True, ack
+    assert out.read_bytes() == b""
+    assert ack["output_files"][0]["bytes_written"] == 0
+    assert ack["coherence_advisory"]["status"] == "hard_dirty"
+    assert ack["coherence_advisory"]["dirty_generation"] == 7
+    assert ack["coherence_advisory"]["reason_code"] == "verified_effect_unpublishable"
+    assert ack["repository_view"]["entries"] == [
+        {"index": 1, "left_out": 0, "ap_ids_removed": 0, "unresolved_items": 0},
+    ]
+    # Screen twin: the reply IS the canonical warning (nothing else renders),
+    # framing only -- and the file above proves it never reached the disk.
+    screen = run(dispatch("glimpse", "estate", {
+        "handle": handle, "headings_only": True, "repository_view": True,
+    }))
+    assert screen == COHERENCE_READ_ADVISORY_LINE + "\n\n"
+    assert "(empty)" not in screen
+
+
+def test_c1r2_named_estate_all_empty_hard_dirty(monkeypatch, tmp_path):
+    """A named estate whose EVERY entry is an empty supported search: the
+    warning rides the screen and the ack; both per-entry files are empty."""
+    client = setup(monkeypatch)
+    client._coherence_boundary_status = lambda: _hard_boundary()
+    _fake_estate_node(monkeypatch, json.dumps(R2_EMPTY_SPEC) + "\n" + json.dumps(R2_EMPTY_SPEC))
+    outdir = tmp_path / "entries"
+    outdir.mkdir()
+    ack = run(dispatch("glimpse", "estate", {
+        "handle": ESTATE_AP, "headings_only": True, "repository_view": True,
+        "output_file": str(outdir) + "/",
+    }))
+    assert ack["success"] is True, ack
+    assert [w["bytes_written"] for w in ack["output_files"]] == [0, 0]
+    for w in ack["output_files"]:
+        assert open(w["path"], "rb").read() == b""
+    assert ack["coherence_advisory"]["status"] == "hard_dirty"
+    screen = run(dispatch("glimpse", "estate", {
+        "handle": ESTATE_AP, "headings_only": True, "repository_view": True,
+    }))
+    assert screen == COHERENCE_READ_ADVISORY_LINE + "\n\n"
+
+
+def test_c1r2_named_estate_mixed_hard_dirty_all_sinks(monkeypatch, tmp_path):
+    """Mixed empty+good named estate across directory, {index} pattern and
+    plain-file sinks: warning on screen + ack; zero warning or (empty) bytes
+    in ANY file; the good entry's golden unchanged; rollup rows complete."""
+    client = setup(monkeypatch)
+    client._coherence_boundary_status = lambda: _hard_boundary()
+    note = json.dumps(R2_EMPTY_SPEC) + "\n" + json.dumps({"tags": ["demo"], "root": ROOT})
+    _fake_estate_node(monkeypatch, note)
+    # Directory sink.
+    outdir = tmp_path / "d1"
+    outdir.mkdir()
+    ack = run(dispatch("glimpse", "estate", {
+        "handle": ESTATE_AP, "headings_only": True, "repository_view": True,
+        "output_file": str(outdir) + "/",
+    }))
+    assert ack["success"] is True, ack
+    assert ack["coherence_advisory"]["status"] == "hard_dirty"
+    assert ack["repository_view"]["entries"] == [
+        {"index": 1, "left_out": 0, "ap_ids_removed": 0, "unresolved_items": 0},
+        {"index": 2, "left_out": 1, "ap_ids_removed": 1, "unresolved_items": 0},
+    ]
+    assert open(ack["output_files"][0]["path"], "rb").read() == b""
+    assert open(ack["output_files"][1]["path"], "rb").read().decode("utf-8") == HEADINGS_GOLDEN
+    # {index} pattern sink.
+    pattern = str(tmp_path / "entry-{index}.md")
+    ack2 = run(dispatch("glimpse", "estate", {
+        "handle": ESTATE_AP, "headings_only": True, "repository_view": True,
+        "output_file": pattern,
+    }))
+    assert ack2["success"] is True, ack2
+    assert ack2["coherence_advisory"]["dirty_generation"] == 7
+    by_index = {w["index"]: w for w in ack2["output_files"]}
+    assert by_index[1]["bytes_written"] == 0
+    assert open(by_index[2]["path"], "rb").read().decode("utf-8") == HEADINGS_GOLDEN
+    # Plain-file sink: the assembled document holds the good entry only.
+    plain = tmp_path / "estate.md"
+    ack3 = run(dispatch("glimpse", "estate", {
+        "handle": ESTATE_AP, "headings_only": True, "repository_view": True,
+        "output_file": str(plain),
+    }))
+    assert plain.read_text(encoding="utf-8") == HEADINGS_GOLDEN
+    assert ack3["coherence_advisory"]["status"] == "hard_dirty"
+    # Screen: the summed sentence, then the canonical warning, then the doc.
+    screen = run(dispatch("glimpse", "estate", {
+        "handle": ESTATE_AP, "headings_only": True, "repository_view": True,
+    }))
+    assert screen.startswith(
+        "> Repository view: 1 node(s) that are not mapped source code left out; "
+        "1 Anchor Point reference(s) removed.\n"
+    )
+    body = screen.split("\n", 1)[1]
+    assert body.startswith(COHERENCE_READ_ADVISORY_LINE + "\n\n")
+    assert _strip_reply(screen) == HEADINGS_GOLDEN
+
+
+def test_c1r2_estate_clean_status_twin_no_invented_warning(monkeypatch, tmp_path):
+    """Clean-status twin: no warning anywhere, no advisory key, and every
+    reply byte-identical to the r1 shape."""
+    setup(monkeypatch)
+    handle = json.dumps(R2_EMPTY_SPEC)
+    screen = run(dispatch("glimpse", "estate", {
+        "handle": handle, "headings_only": True, "repository_view": True,
+    }))
+    # The empty assembled D shapes to the dispatcher's ONE empty-output stub
+    # reply — framing only, and no warning is invented under a clean status.
+    assert screen == "(empty)"
+    assert "COHERENCE" not in screen
+    out = tmp_path / "clean.md"
+    ack = run(dispatch("glimpse", "estate", {
+        "handle": handle, "headings_only": True, "repository_view": True,
+        "output_file": str(out),
+    }))
+    assert out.read_bytes() == b""
+    assert "coherence_advisory" not in ack
+    # Mixed named estate, clean: exactly the r1 reply shape (sentence + doc).
+    _fake_estate_node(monkeypatch, json.dumps(R2_EMPTY_SPEC) + "\n" + json.dumps({"tags": ["demo"], "root": ROOT}))
+    screen2 = run(dispatch("glimpse", "estate", {
+        "handle": ESTATE_AP, "headings_only": True, "repository_view": True,
+    }))
+    assert screen2 == (
+        "> Repository view: 1 node(s) that are not mapped source code left out; "
+        "1 Anchor Point reference(s) removed.\n" + HEADINGS_GOLDEN
+    )
+    assert "COHERENCE" not in screen2
+
+
+def test_c1r2_estate_off_mode_hard_dirty_unchanged(monkeypatch, tmp_path):
+    """A2 collateral guard: with the flag off, the estate's hard-dirty framing
+    is today's exactly -- the advisory rides INSIDE the advised entry documents
+    (file included) and the ack gains no coherence_advisory key."""
+    client = setup(monkeypatch)
+    client._coherence_boundary_status = lambda: _hard_boundary()
+    _fake_estate_node(monkeypatch, json.dumps({"tags": ["demo"], "root": ROOT}))
+    plain = tmp_path / "off.md"
+    ack = run(dispatch("glimpse", "estate", {
+        "handle": ESTATE_AP, "headings_only": True, "output_file": str(plain),
+    }))
+    assert ack["success"] is True, ack
+    assert "coherence_advisory" not in ack
+    data = plain.read_text(encoding="utf-8")
+    # Today's off-mode framing: the estate header leads, and the advisory
+    # rides INSIDE the advised entry document (never a top-level ack key).
+    # (The entry renders today's ordinary view here — ids and metrics — not
+    # the repository golden; off-vs-today byte equality is pinned by T5.)
+    assert data.startswith("# 🏛️ ESTATE")
+    assert "⚠️ COHERENCE FAILURE" in data
+
+
+def test_c1r2_estate_warning_rides_the_one_authority(monkeypatch, tmp_path):
+    """Provenance: the estate's warning comes from the ONE advisory authority
+    (a wrapper marker shows up on the screen, never in a file) -- no copied
+    literal, no private formatter."""
+    client = setup(monkeypatch)
+    client._coherence_boundary_status = lambda: _hard_boundary()
+    import workflowy_mcp.coherence.read_advisory as ra
+
+    original = ra.apply_coherence_advisory_to_text
+
+    def advising(text):
+        return "🧪 R2-AUTHORITY\n" + original(text)
+
+    monkeypatch.setattr(ra, "apply_coherence_advisory_to_text", advising)
+    _fake_estate_node(monkeypatch, json.dumps(R2_EMPTY_SPEC) + "\n" + json.dumps({"tags": ["demo"], "root": ROOT}))
+    outdir = tmp_path / "d2"
+    outdir.mkdir()
+    ack = run(dispatch("glimpse", "estate", {
+        "handle": ESTATE_AP, "headings_only": True, "repository_view": True,
+        "output_file": str(outdir) + "/",
+    }))
+    assert ack["success"] is True, ack
+    for w in ack["output_files"]:
+        assert "R2-AUTHORITY" not in open(w["path"], "rb").read().decode("utf-8")
+    screen = run(dispatch("glimpse", "estate", {
+        "handle": ESTATE_AP, "headings_only": True, "repository_view": True,
+    }))
+    assert screen.startswith("> Repository view: 1 node(s) that are not mapped source code left out; 1 Anchor Point reference(s) removed.\n🧪 R2-AUTHORITY\n")
