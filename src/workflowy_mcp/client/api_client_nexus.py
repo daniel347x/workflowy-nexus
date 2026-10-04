@@ -6094,7 +6094,15 @@ def _render_anchor_tree_raw_text(
 # is the developer's source text, tagged as ("ast_qualname_body", lines) /
 # ("md_path_body", lines) / ("beacon_body", record with _raw_lines) so the
 # repository projection retains it verbatim while the legacy stripper keeps
-# today's baseline output for it. The stripper is a formatter over this
+# today's baseline output for it. Chain 1 r2 (WO [ap:4Q3LQV] W2): the body
+# context no longer depends on a preceding ordinary line -- the mapper's
+# own generated-prefix TERMINATOR (the ``---`` separator it writes between
+# its identity blocks and the slurped body) starts the body too, so an
+# identity-shaped FIRST source line is retained as well. The one exception
+# is encoded in the mapper's construction: a beaconed Markdown heading's
+# real ``BEACON (MD AST)`` block is inserted directly AFTER the MD_PATH
+# separator, so a beacon-shaped line there stays generated (that block's
+# own ``---`` starts the body). The stripper is a formatter over this
 # stream; the repository-view projection (§4) reads labels, comment, title
 # and body parts from the SAME parse, so there is exactly one
 # identity-block loop in the file.
@@ -6106,17 +6114,25 @@ def parse_cartographer_note_for_preview(note: str) -> list[tuple[str, Any]]:
     Body lines keep their raw text (no strip, no trim); blank-line and
     trimming policy belong to the formatter, not the parse.
 
-    Generated vs source-authored (Chain 1 r1, W3): Cartographer writes its
-    identity blocks at the TOP of the note, before the first NON-BLANK body
-    line. An identity-shaped construct that appears after such a body line is
-    the developer's own text (a docstring example), not generated metadata:
-    it is tagged as a body item -- ("ast_qualname_body", raw_lines),
-    ("md_path_body", lines) and ("beacon_body", record-with-_raw_lines) -- so
-    the repository projection can retain the source text verbatim while the
-    legacy stripper keeps today's baseline output for it (it drops
-    md_path/ast items and emits the beacon comment for a generated AND a
-    body record alike). Blank lines never start the body (a note may open
-    with blank padding before its generated header).
+    Generated vs source-authored (Chain 1 r1 + r2, W3): Cartographer writes
+    its identity blocks at the TOP of the note and terminates the generated
+    prefix with a ``---`` separator before the slurped body. The body
+    context therefore starts at the mapper's OWN generated-prefix
+    termination -- the consumed ``---`` -- and, as in Chain 1 r1, at the
+    first NON-BLANK body line for prefixes without one. An identity-shaped
+    construct after either boundary is the developer's own text (a
+    docstring example), not generated metadata: it is tagged as a body
+    item -- ("ast_qualname_body", raw_lines), ("md_path_body", lines) and
+    ("beacon_body", record-with-_raw_lines) -- so the repository projection
+    can retain the source text verbatim while the legacy stripper keeps
+    today's baseline output for it (it drops md_path/ast items and emits
+    the beacon comment for a generated AND a body record alike). The ONE
+    exception is the mapper's own construction for a beaconed Markdown
+    heading: its real ``BEACON (MD AST)`` block is inserted directly after
+    the MD_PATH separator, so a beacon-shaped line there stays generated
+    and that block's own ``---`` starts the body. Blank lines never start
+    the body (a note may open with blank padding before its generated
+    header).
     """
     if not isinstance(note, str) or not note:
         return []
@@ -6125,6 +6141,15 @@ def parse_cartographer_note_for_preview(note: str) -> list[tuple[str, Any]]:
     body_started = False
     i = 0
     n = len(lines)
+    _block_keys = ("id", "role", "slice_labels", "kind", "show_span",
+                   "comment", "comments")
+
+    def _is_block_key(text: str) -> bool:
+        # Both block forms: 'key: value' (BEACON (...)) and 'key=value'
+        # (@beacon[...]); a trailing comma is prose style, not structure.
+        head = re.split(r"[:=]", text, 1)[0].strip()
+        return head in _block_keys
+
     while i < n:
         s = lines[i].strip()
 
@@ -6146,6 +6171,27 @@ def parse_cartographer_note_for_preview(note: str) -> list[tuple[str, Any]]:
             else:
                 block_end = (i - 1) if found_sep_md else i
                 items.append(("md_path", lines[open_line + 1:block_end]))
+                if found_sep_md:
+                    # Chain 1 r2 (W3): the mapper's separator terminates the
+                    # generated prefix -- everything after it is the
+                    # section's source body -- UNLESS a generated beacon
+                    # block follows: the mapper inserts a beaconed heading's
+                    # real BEACON (MD AST) block directly after this
+                    # separator, so a beacon-shaped next line stays
+                    # generated and that block's own '---' starts the body.
+                    # Blanks are NOT consumed here (the formatter's output
+                    # keeps today's bytes; the look-ahead is read-only).
+                    _j = i
+                    while _j < n and not lines[_j].strip():
+                        _j += 1
+                    if not (
+                        _j < n
+                        and (
+                            lines[_j].strip().startswith("BEACON (")
+                            or lines[_j].strip().startswith("@beacon[")
+                        )
+                    ):
+                        body_started = True
             continue
 
         # Python/JS/TS AST identity line.
@@ -6160,7 +6206,69 @@ def parse_cartographer_note_for_preview(note: str) -> list[tuple[str, Any]]:
                 continue
             i += 1
             if i < n and lines[i].strip() == "---":
+                # The mapper's docstring separator: everything after it is
+                # the slurped body (Chain 1 r2, W3 -- an identity-shaped
+                # FIRST docstring line is source, not generated metadata).
+                # ONE pinned exception: a beacon block opening the body
+                # region stays generated when the mapper itself could have
+                # written it -- the characterization corpus pins
+                # ``AST_QUALNAME + --- + BEACON (…) + --- + body`` with a
+                # GENERATED beacon record. The scan below keeps that shape
+                # generated (a separator line follows the block, directly or
+                # after its closing paren) while a bare example -- a block
+                # followed by ordinary prose -- is the developer's source
+                # text and flips the body on. The real mapper never emits
+                # this prefix at all (its beacon sits BEFORE the separator),
+                # so the scan can never misclassify a mapper note.
+                _j = i + 1  # past the consumed '---' separator
+                _beacon_flip = True
+                while _j < n and not lines[_j].strip():
+                    _j += 1
+                if _j < n and (
+                    lines[_j].strip().startswith("BEACON (")
+                    or lines[_j].strip().startswith("@beacon[")
+                ):
+                    _k = _j + 1
+                    _closer = -1
+                    while _k < n:
+                        _t = lines[_k].strip()
+                        if _t == "---":
+                            _closer = _k
+                            break
+                        if _t and not _is_block_key(_t):
+                            _closer = _k
+                            break
+                        _k += 1
+                    if _closer < 0:
+                        # Keys/blanks run to EOF: r1 kept such a block
+                        # generated (the no-terminator beacon shape).
+                        _beacon_flip = False
+                    else:
+                        _closer_text = lines[_closer].strip()
+                        if _closer_text == "---":
+                            # The separator terminates the block: generated.
+                            _beacon_flip = False
+                        elif _closer_text in (")", "]"):
+                            _after = _closer + 1
+                            if _after < n and lines[_after].strip() == "---":
+                                # Closing paren/bracket then the separator:
+                                # the pinned generated block shape.
+                                _beacon_flip = False
+                            elif _after >= n:
+                                # Closer at EOF: keep r1's generated reading.
+                                _beacon_flip = False
+                            # else: closer then ordinary prose -- a bare
+                            # source example; leave the flip on.
+                        else:
+                            # Any other non-key line directly after the keys
+                            # is the no-separator generated shape (r1 read it
+                            # as generated): keep the block generated.
+                            _beacon_flip = False
+                # The separator line is consumed either way (today's bytes);
+                # only the body flip is conditional on the scan.
                 i += 1
+                if _beacon_flip:
+                    body_started = True
             continue
 
         # BEACON metadata block rendered into Workflowy notes.
@@ -6221,6 +6329,17 @@ def parse_cartographer_note_for_preview(note: str) -> list[tuple[str, Any]]:
                 items.append(("beacon_body", record))
             else:
                 items.append(("beacon", record))
+                if found_sep:
+                    # Chain 1 r2 (W3): THIS block's '---' is the mapper's
+                    # generated-prefix terminator -- the slurped body follows
+                    # it (an AST node's docstring, a Markdown section's raw
+                    # body). The flip lands AFTER the classification above,
+                    # so the block that owns the terminator stays generated
+                    # and everything AFTER it is source, however
+                    # identity-shaped it opens (the leading_beacon case: a
+                    # real beacon, the separator, then a source-authored
+                    # beacon example).
+                    body_started = True
             continue
 
         # SPAN TEXT is intentionally treated as content, not metadata.
@@ -6233,9 +6352,12 @@ def parse_cartographer_note_for_preview(note: str) -> list[tuple[str, Any]]:
 
         items.append(("line", lines[i]))
         if lines[i].strip():
-            # The body begins at the first NON-BLANK line that is not a
-            # generated identity block; everything identity-shaped after it
-            # is source text (blank lines never start the body).
+            # The body ALSO begins at the first NON-BLANK line that is not a
+            # generated identity block -- the r1 boundary, kept for prefixes
+            # without a '---' terminator (span notes: the body opens at the
+            # CONTEXT COMMENTS / SPAN TEXT headers). Everything
+            # identity-shaped after it is source text (blank lines never
+            # start the body).
             body_started = True
         i += 1
     return items
@@ -6304,7 +6426,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=_strip_cartographer_metadata_from_note_for_preview(note: str),
     #   slice_labels=nexus--md-preview,
     #   kind=ast,
-    #   comment=Formatter over the ONE note parse (parse_cartographer_note_for_preview, U1 §5.3): strips MD_PATH/AST_QUALNAME/BEACON blocks and re-emits the block's comment as a 'comment: X' line, byte-identical to the pre-split loop (pinned by tests/test_repository_view_stripper_characterization.py); the repository view reads labels/comment/body parts from the same parse. Chain 1 r1 (W3): source-authored identity-shaped body items (ast_qualname_body/md_path_body/beacon_body) keep today's baseline output too -- dropped, or their comment re-emitted -- so the off-mode render of a docstring example is unchanged; only the repository projection retains them.,
+    #   comment=Formatter over the ONE note parse (parse_cartographer_note_for_preview, U1 §5.3): strips MD_PATH/AST_QUALNAME/BEACON blocks and re-emits the block's comment as a 'comment: X' line, byte-identical to the pre-split loop (pinned by tests/test_repository_view_stripper_characterization.py); the repository view reads labels/comment/body parts from the same parse. Chain 1 r1 (W3): source-authored identity-shaped body items (ast_qualname_body/md_path_body/beacon_body) keep today's baseline output too -- dropped, or their comment re-emitted -- so the off-mode render of a docstring example is unchanged; only the repository projection retains them. Chain 1 r2 (WO [ap:4Q3LQV] W2): the parse's body boundary moved earlier (the generated prefix's '---' terminator), which flips no consumed line -- this formatter's output is byte-identical for every input, both settings.,
     # ]
     @staticmethod
     def _strip_cartographer_metadata_from_note_for_preview(
@@ -7395,7 +7517,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=WorkFlowyClientNexus._repository_view_forest,
     #   slice_labels=glimpse-render,nexus--md-preview,
     #   kind=ast,
-    #   comment=THE repository-view projection (U1, MasterSpec §5.5, [ap:YGYP2O] §4): turns the Stage-2 forest into the clean commit document's forest BEFORE the one composer -- one top-level node per file (name = the spanned repository-relative path), each mapped entry (AST_QUALNAME/BEACON/MD_PATH first line under a file Path: header) as kind + span(title) with its labels, comment and (full mode) fenced SPAN TEXT/CONTEXT COMMENTS parts, virtual groups and folders spliced out, files sorted by path, non-source nodes left out and counted. Chain 1 r1 (W3): source-authored identity-shaped body text (a docstring example) is retained verbatim in the parts via the ONE parse's body items; generated identity blocks stay absent. Reads labels/comment/body/title from the ONE note parse; paths from the ONE relpath helper over the pinned cache; refuses a multi-root render. Returns (projected_forest, left_out, ap_ids_removed, error_or_None) -- a forest, never a document; builds shadow dicts and never mutates the cache or the input forest.,
+    #   comment=THE repository-view projection (U1, MasterSpec §5.5, [ap:YGYP2O] §4): turns the Stage-2 forest into the clean commit document's forest BEFORE the one composer -- one top-level node per file (name = the spanned repository-relative path), each mapped entry (AST_QUALNAME/BEACON/MD_PATH first line under a file Path: header) as kind + span(title) with its labels, comment and (full mode) fenced SPAN TEXT/CONTEXT COMMENTS parts, virtual groups and folders spliced out, files sorted by path, non-source nodes left out and counted. Chain 1 r1 (W3): source-authored identity-shaped body text (a docstring example) is retained verbatim in the parts via the ONE parse's body items; generated identity blocks stay absent. Chain 1 r2 (WO [ap:4Q3LQV] W2): the body context also starts at the mapper's generated-prefix '---' terminator (so a FIRST source line survives), and the part cut applies inside body items too. Reads labels/comment/body/title from the ONE note parse; paths from the ONE relpath helper over the pinned cache; refuses a multi-root render. Returns (projected_forest, left_out, ap_ids_removed, error_or_None) -- a forest, never a document; builds shadow dicts and never mutates the cache or the input forest.,
     # ]
     @classmethod
     def _repository_view_forest(
@@ -7589,28 +7711,39 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             so a docstring example never erases itself or what follows it.
             The generated blocks (no _body suffix) are absent from the body
             by construction (§4.5: never printed).
+            Chain 1 r2 (WO [ap:4Q3LQV] W2): the part cut applies INSIDE body
+            items too -- a blind consumer (md_path_body scans to its '---'
+            terminator or end-of-note) may absorb later header lines, and
+            aggregation must not bypass the charter's existing cuts: the
+            header closes the part it ends and is never printed (§4.5).
             """
             parts: list[list[str]] = []
             current: list[str] = []
+
+            def _feed(raw_line: str) -> None:
+                nonlocal current
+                stripped = raw_line.strip()
+                if stripped == "SPAN TEXT:" or re.fullmatch(
+                    r"CONTEXT COMMENTS \(.*\):", stripped
+                ):
+                    if current:
+                        parts.append(current)
+                        current = []
+                    return
+                current.append(raw_line)
+
             for kind, payload in items:
                 if kind == "line":
-                    stripped = str(payload).strip()
-                    if stripped == "SPAN TEXT:" or re.fullmatch(
-                        r"CONTEXT COMMENTS \(.*\):", stripped
-                    ):
-                        if current:
-                            parts.append(current)
-                            current = []
-                        continue
-                    current.append(str(payload))
+                    _feed(str(payload))
                 elif kind == "ast_qualname_body":
-                    current.extend(str(line) for line in payload)
+                    for _line in payload:
+                        _feed(str(_line))
                 elif kind == "md_path_body":
-                    current.extend(str(line) for line in payload)
+                    for _line in payload:
+                        _feed(str(_line))
                 elif kind == "beacon_body":
-                    current.extend(
-                        str(line) for line in (payload.get("_raw_lines") or [])
-                    )
+                    for _line in (payload.get("_raw_lines") or []):
+                        _feed(str(_line))
             if current:
                 parts.append(current)
             trimmed: list[list[str]] = []

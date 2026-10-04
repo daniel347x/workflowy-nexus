@@ -25613,7 +25613,7 @@ async def _glimpse_estate_render_entry(
 #   id=saved-tabs@estate-verb,
 #   slice_labels=nexus--mcp-api,nexus--md-preview,saved-tabs,glimpse-render,
 #   kind=ast,
-#   comment=Estate OUTPUT origin: simple forms/full JSON directly or a Dock/estate handle, interpreted by the pure grammar and injected-snapshot resolver. Dock first (no note read), else ONE live _node_read_impl; entries never nest. Lowered entries use the same TWO-branch _glimpse_estate_render_entry and _glimpse_dispatch_spec. Existing alias/title headings, scope echoes, per-entry isolation, view overrides, output_file and reserved tabs semantics remain; no renderer, wire, cache writer or transport fork.,
+#   comment=Estate OUTPUT origin: simple forms/full JSON directly or a Dock/estate handle, interpreted by the pure grammar and injected-snapshot resolver. Dock first (no note read), else ONE live _node_read_impl; entries never nest. Lowered entries use the same TWO-branch _glimpse_estate_render_entry and _glimpse_dispatch_spec. Existing alias/title headings, scope echoes, per-entry isolation, view overrides, output_file and reserved tabs semantics remain; no renderer, wire, cache writer or transport fork. Chain 1 r2 (WO [ap:4Q3LQV] W1): under repository_view the estate delivers the ONE coherence advisory authority's warning on its own reply -- the canonical line on the screen (text adapter on the document part, below the composed '> ' lines) and the structured key on the successful file acknowledgement -- while every file byte and assembled D stays clean; applicability rides the operation's captured status and is byte-identical when clean or with the flag off.,
 # ]
 async def _glimpse_estate_impl(
     *,
@@ -26015,7 +26015,14 @@ async def _glimpse_estate_impl(
                     "estate": estate_meta,
                     "failed_entries": failed_entries,
                 }
-        return {
+        # REPOSITORY VIEW (Chain 1 r2, WO [ap:4Q3LQV] W1): under the view the
+        # successful file acknowledgement carries the ONE advisory
+        # authority's structured coherence_advisory when the operation's
+        # captured status is hard-dirty -- the warning stays out of every
+        # file byte (above) but must stay visible on the reply. The authority
+        # decides applicability; clean runs are byte-identical (no key), and
+        # with the flag off the ack is untouched (today's framing).
+        _estate_ack: dict[str, Any] = {
             "success": True,
             "mode": _mode,
             "estate": estate_meta,
@@ -26028,6 +26035,11 @@ async def _glimpse_estate_impl(
             # per-entry paths ride output_files[].path in resolved form (P3).
             "path_record": _estate_path_res.as_dict(),
         }
+        if _rv_on:
+            from .coherence.read_advisory import apply_coherence_read_advisory
+
+            return apply_coherence_read_advisory(_estate_ack)
+        return _estate_ack
 
     # ── 9) in-memory result: ONE string when every rendered entry is
     # Markdown; a structured per-entry dict when any entry rendered in
@@ -26036,6 +26048,15 @@ async def _glimpse_estate_impl(
         # §6.5 in-memory: the document, with the summed `> Repository view:`
         # line and one `> Estate entry [N] failed: <error>` line per failed
         # entry above it -- the reply, never the document (A6).
+        #
+        # Chain 1 r2 (WO [ap:4Q3LQV] W1): under a captured hard-dirty
+        # boundary the canonical coherence warning stays visible in the
+        # screen reply -- through the ONE advisory authority's text adapter
+        # on the document part (the same shape as the direct render tail:
+        # the shaper's `> ` lines above the advised preview), never inside
+        # any entry document or assembled D. Clean runs are byte-identical.
+        from .coherence.read_advisory import apply_coherence_advisory_to_text
+
         _screen_lines: list[str] = []
         _rv_sentence = _repository_view_sentence({"repository_view": _rv_sum})
         if _rv_sentence:
@@ -26046,8 +26067,8 @@ async def _glimpse_estate_impl(
                     f"> Estate entry [{r['index']}] failed: {r['error']}"
                 )
         if _screen_lines:
-            return "\n".join(_screen_lines) + "\n" + assembled
-        return assembled
+            return "\n".join(_screen_lines) + "\n" + apply_coherence_advisory_to_text(assembled)
+        return apply_coherence_advisory_to_text(assembled)
     structured_needed = any(
         r["ok"] and r.get("document") is None for r in records
     )
