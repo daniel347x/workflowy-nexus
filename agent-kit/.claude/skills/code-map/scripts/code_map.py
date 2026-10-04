@@ -5,6 +5,8 @@ Commands:
   labels   every label in use, with its count and its catalog description
   slice    print one or more labels' slices, gathered fresh from the source
   read     print one function, class, method, or a marked region, by name
+  tag      add labels to a symbol's beacon block, creating it when missing
+  untag    remove labels from a symbol's beacon block
   check    report problems in the blocks, the catalog and the slice files
   init     first-time setup of the code-map/ folder
 
@@ -23,8 +25,10 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import _engine
@@ -63,6 +67,9 @@ MAX_READ_LINES = 64
 NOT_IN_CATALOG = "(not in catalog)"
 UNPORTABLE_NAME_CHARS = set('<>:"/\\|?*')
 BEACON_MARKER = "@beacon["
+# block-format.md's label grammar: lowercase letters, digits and hyphens
+# (a run of hyphens is allowed, so the doubled form is a legal label).
+LABEL_GRAMMAR = re.compile(r"^[a-z0-9]+(-+[a-z0-9]+)*$")
 
 
 def _identity(text: str) -> str:
@@ -924,6 +931,443 @@ def _print_span(repo: Repository, rel: str, start: int, end: int, args) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Tagging and untagging
+# ---------------------------------------------------------------------------
+
+
+def _note_beacon_records(node: dict) -> list[dict]:
+    """The beacon records the engine attached to the node's note."""
+    note = str(node.get("note") or "")
+    return [payload for kind, payload in _engine.parse_mapped_note(note) if kind == "beacon"]
+
+
+def _canonical_label_list(raw) -> list[str]:
+    """A labels string as the canonical label list (empty parts dropped)."""
+    text = raw if isinstance(raw, str) else ""
+    return [t for t in _engine._canonicalize_slice_labels(text, None).split(",") if t]
+
+
+def _label_grammar_problem(labels: list[str]) -> str | None:
+    for label in labels:
+        if not LABEL_GRAMMAR.match(label):
+            return label
+    return None
+
+
+def _resolve_edit_target(
+    repo: Repository, root: str, name: str, file_filter: str | None
+) -> tuple[str, dict] | int:
+    """Resolve a tag/untag NAME the way read does, over Python and JS/TS
+    symbols only.  Returns (file, node) or an exit code."""
+    last_part = name.rsplit(".", 1)[-1]
+    word_re = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(last_part) + r"(?![A-Za-z0-9_])")
+    skip_js_ts = not parser_ready()
+    skipped_js_ts = 0
+    candidate_rels: list[str] = []
+    for rel in repo.files:
+        ext = os.path.splitext(rel)[1].lower()
+        if ext != ".py" and ext not in JS_TS_EXTENSIONS:
+            continue
+        text = repo.text(rel)
+        if text is None:
+            continue
+        if skip_js_ts and ext in JS_TS_EXTENSIONS:
+            if word_re.search(text) or (name != last_part and name in text):
+                skipped_js_ts += 1
+            continue
+        if word_re.search(text) or (name != last_part and name in text):
+            candidate_rels.append(rel)
+    report_unreadable(repo)
+    if skipped_js_ts:
+        print(parser_gate_line(skipped_js_ts), file=sys.stderr)
+    if file_filter:
+        wanted_file = _normalize_file_filter(root, file_filter)
+        if wanted_file not in repo.files:
+            print(f"error: {file_filter} is not a file of this repository", file=sys.stderr)
+            return 1
+        candidate_rels = [rel for rel in candidate_rels if rel == wanted_file]
+
+    block_matches: list[tuple[str, dict]] = []
+    ast_matches: list[tuple[str, dict]] = []
+    for rel in candidate_rels:
+        children = repo.children(rel)
+        if children is None:
+            continue
+        for block in repo.blocks(rel):
+            if str(block.get("id") or "") == name:
+                block_matches.append((rel, block))
+        for node in _iter_ast_nodes(children):
+            qualname = str(node.get("ast_qualname") or "")
+            if qualname == name or qualname.endswith("." + name):
+                ast_matches.append((rel, node))
+
+    if block_matches:
+        if len(block_matches) > 1:
+            _print_candidates(
+                [
+                    (rel, (block.get("comment_line") or 0), str(block.get("id") or ""))
+                    for rel, block in block_matches
+                ]
+            )
+            return 1
+        rel, block = block_matches[0]
+        if str(block.get("kind") or "") == "span":
+            print(
+                f"error: {name} is a span block; span blocks are edited by hand",
+                file=sys.stderr,
+            )
+            return 1
+        children = repo.children(rel)
+        if children is None:
+            print(f"error: cannot map {rel}", file=sys.stderr)
+            return 1
+        symbols = _find_symbol_for_block_id(children, name)
+        if not symbols:
+            print(f"error: block {name} attaches to no definition", file=sys.stderr)
+            return 1
+        if len(symbols) > 1:
+            print(f"error: block {name} attaches to more than one definition", file=sys.stderr)
+            return 1
+        return rel, symbols[0]
+    if not ast_matches:
+        if skipped_js_ts:
+            # The name may live in a file this run could not read; the gate
+            # line above is the refusal.
+            return 1
+        print(f"error: no symbol or block named {name}", file=sys.stderr)
+        return 1
+    if len(ast_matches) > 1:
+        _print_candidates(
+            [
+                (
+                    rel,
+                    (_node_span(node, os.path.splitext(rel)[1].lower()) or (0, 0))[0],
+                    str(node.get("ast_qualname") or ""),
+                )
+                for rel, node in ast_matches
+            ]
+        )
+        return 1
+    return ast_matches[0]
+
+
+def _edit_target_or_fail(repo: Repository, root: str, args) -> tuple[str, dict, str, str] | int:
+    """The resolved (file, node, qualname, language) for tag/untag, or an
+    exit code."""
+    resolved = _resolve_edit_target(repo, root, args.name, args.file)
+    if isinstance(resolved, int):
+        return resolved
+    rel, node = resolved
+    ext = os.path.splitext(rel)[1].lower()
+    qualname = str(node.get("ast_qualname") or "")
+    return rel, node, qualname, LANGUAGE_BY_EXT[ext]
+
+
+def _attached_block(
+    repo: Repository, rel: str, language: str, lines: list[str], node: dict, qualname: str
+) -> tuple | int:
+    """The one block the engine attached to the symbol, with its extent and
+    the note's records: (block, extent, records).  An empty list when the
+    symbol carries no block; an int exit code on a failure.  A span id never
+    reaches here (resolution refuses it); two or more attached blocks are
+    check's report 4."""
+    records = _note_beacon_records(node)
+    if not records:
+        return []
+    if len(records) > 1:
+        ids = ", ".join(str(record.get("id") or "") for record in records)
+        print(
+            f"error: two beacon blocks attach to {qualname} in {rel} ({ids})",
+            file=sys.stderr,
+        )
+        return 1
+    bid = str(records[0].get("id") or "")
+    attached = [b for b in repo.blocks(rel) if str(b.get("id") or "") == bid]
+    if len(attached) != 1:
+        print(
+            f"error: expected exactly one block with id {bid} in {rel}, "
+            f"found {len(attached)}",
+            file=sys.stderr,
+        )
+        return 1
+    extent = _engine._beacon_block_extent_for_language(language, lines, attached[0])
+    if extent is None:
+        print(f"error: block {bid} has no readable extent in {rel}", file=sys.stderr)
+        return 1
+    return attached[0], extent, records
+
+
+def _atomic_replace(path: Path, data: bytes) -> None:
+    """One atomic replacement: temp file in the same directory, the
+    original's mode bits, then the rename."""
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        shutil.copymode(str(path), str(tmp_path))
+        os.replace(str(tmp_path), str(path))
+    except BaseException:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _write_source_lines(
+    root: str, rel: str, text: str, new_lines: list[str]
+) -> bytes:
+    """Replace the file's lines, keeping the file's newline style; returns
+    the original bytes so a failed verification can restore them."""
+    path = Path(root) / rel
+    original_bytes = path.read_bytes()
+    newline = "\r\n" if text.split("\n", 1)[0].endswith("\r") else "\n"
+    trailing = newline if text.endswith("\n") else ""
+    _atomic_replace(path, (newline.join(new_lines) + trailing).encode("utf-8"))
+    return original_bytes
+
+
+def _verify_written_block(
+    root: str, rel: str, qualname: str, expected: tuple[str, list[str]] | None
+) -> bool:
+    """Re-map the file: the symbol's note must show exactly the expected
+    block (its id and labels), or no block at all when expected is None."""
+    ext = os.path.splitext(rel)[1].lower()
+    abs_path = str(Path(root) / rel)
+    try:
+        if ext == ".py":
+            nodes = _engine.parse_file_outline_core(abs_path)[0]
+        else:
+            nodes = _engine.parse_js_ts_outline_core(abs_path)[0]
+    except Exception:
+        return False
+    for node in _iter_ast_nodes(nodes):
+        if str(node.get("ast_qualname") or "") != qualname:
+            continue
+        records = _note_beacon_records(node)
+        if expected is None:
+            return not records
+        bid, labels = expected
+        if len(records) != 1:
+            return False
+        record = records[0]
+        if str(record.get("id") or "") != bid:
+            return False
+        return _canonical_label_list(record.get("slice_labels")) == labels
+    return False
+
+
+def _comment_intent(args):
+    """The intent for tag's --comment / --replace-comment; ValueError (a
+    rejected text, or an empty one) is the caller's exit 2."""
+    if args.replace_comment:
+        return _engine.BeaconCommentIntent.replace(args.comment)
+    if args.comment is not None:
+        return _engine.BeaconCommentIntent.fill_if_empty(args.comment)
+    return _engine.BeaconCommentIntent.preserve()
+
+
+def cmd_tag(args) -> int:
+    problem = _label_grammar_problem(args.labels)
+    if problem:
+        print(
+            f"error: not a valid label: {problem} (labels are lowercase "
+            "letters, digits and hyphens)",
+            file=sys.stderr,
+        )
+        return 2
+    if args.replace_comment and args.comment is None:
+        print("error: --replace-comment needs --comment", file=sys.stderr)
+        return 2
+    if args.comment is not None:
+        try:
+            _comment_intent(args)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+    opened = _open_repository()
+    if isinstance(opened, int):
+        return opened
+    root, repo = opened
+    target = _edit_target_or_fail(repo, root, args)
+    if isinstance(target, int):
+        return target
+    rel, node, qualname, language = target
+    text = repo.text(rel)
+    if text is None:
+        print(f"error: cannot read {rel}", file=sys.stderr)
+        return 1
+    lines = text.splitlines()
+    state = _attached_block(repo, rel, language, lines, node, qualname)
+    if isinstance(state, int):
+        return state
+    try:
+        intent = _comment_intent(args)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if state:
+        block, extent, _records = state
+        existing_labels = _canonical_label_list(block.get("slice_labels"))
+        new_labels = existing_labels + [
+            label for label in args.labels if label not in existing_labels
+        ]
+        resolution = _engine.resolve_beacon_comment(
+            intent=intent,
+            note_comment=None,
+            disk_comment=block.get("comment"),
+            beacon_exists_on_disk=True,
+        )
+        if resolution.warning:
+            print(resolution.warning, file=sys.stderr)
+        bid = str(block.get("id") or "")
+        rebuilt = _engine._build_beacon_block_for_language(
+            language,
+            bid=bid,
+            role=block.get("role"),
+            slice_labels=",".join(new_labels),
+            kind="ast",
+            show_span=block.get("show_span") if block.get("show_span_explicit") else None,
+            comment_text=resolution.resolved,
+            start_snippet=block.get("start_snippet"),
+            end_snippet=block.get("end_snippet"),
+        )
+        indented = _engine._indent_beacon_block(rebuilt, lines, extent[0])
+        if lines[extent[0] : extent[1] + 1] == indented:
+            print(f"unchanged {rel} {qualname}: {', '.join(new_labels)} (block {bid})")
+            return 0
+        new_lines = lines[: extent[0]] + indented + lines[extent[1] + 1 :]
+        expected = (bid, new_labels)
+    else:
+        new_labels = list(args.labels)
+        taken = {str(b.get("id") or "") for b in repo.blocks(rel)}
+        first_label = new_labels[0]
+        bid = f"{first_label}@{qualname}"
+        suffix = 2
+        while bid in taken:
+            bid = f"{first_label}@{qualname}-{suffix}"
+            suffix += 1
+        resolution = _engine.resolve_beacon_comment(
+            intent=intent, note_comment=None, disk_comment=None, beacon_exists_on_disk=False
+        )
+        rebuilt = _engine._build_beacon_block_for_language(
+            language,
+            bid=bid,
+            role=None,
+            slice_labels=",".join(new_labels),
+            kind="ast",
+            show_span=None,
+            comment_text=resolution.resolved,
+        )
+        if language == "python":
+            start_line = node.get("decor_start_lineno")
+            if not isinstance(start_line, int) or start_line <= 0:
+                start_line = node.get("orig_lineno_start_unused")
+        else:
+            start_line = node.get("orig_lineno_start_unused")
+        if not isinstance(start_line, int) or start_line < 1 or start_line > len(lines):
+            print(f"error: no source line recorded for {qualname}", file=sys.stderr)
+            return 1
+        insert_idx = start_line - 1
+        indented = _engine._indent_beacon_block(rebuilt, lines, insert_idx)
+        new_lines = lines[:insert_idx] + indented + lines[insert_idx:]
+        expected = (bid, new_labels)
+    original_bytes = _write_source_lines(root, rel, text, new_lines)
+    if not _verify_written_block(root, rel, qualname, expected):
+        _atomic_replace(Path(root) / rel, original_bytes)
+        print(
+            f"error: the written block did not attach to {qualname} on the "
+            "re-read; the original file was restored",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"tagged {rel} {qualname}: {', '.join(new_labels)} (block {bid})")
+    return 0
+
+
+def cmd_untag(args) -> int:
+    problem = _label_grammar_problem(args.labels)
+    if problem:
+        print(
+            f"error: not a valid label: {problem} (labels are lowercase "
+            "letters, digits and hyphens)",
+            file=sys.stderr,
+        )
+        return 2
+    opened = _open_repository()
+    if isinstance(opened, int):
+        return opened
+    root, repo = opened
+    target = _edit_target_or_fail(repo, root, args)
+    if isinstance(target, int):
+        return target
+    rel, node, qualname, language = target
+    text = repo.text(rel)
+    if text is None:
+        print(f"error: cannot read {rel}", file=sys.stderr)
+        return 1
+    lines = text.splitlines()
+    state = _attached_block(repo, rel, language, lines, node, qualname)
+    if isinstance(state, int):
+        return state
+    if not state:
+        print(f"error: {qualname} in {rel} has no beacon block", file=sys.stderr)
+        return 1
+    block, extent, _records = state
+    bid = str(block.get("id") or "")
+    existing_labels = _canonical_label_list(block.get("slice_labels"))
+    wanted = {_engine._sanitize_slice_label_token(label) for label in args.labels}
+    kept = [label for label in existing_labels if label not in wanted]
+    if len(kept) == len(existing_labels):
+        print(
+            f"unchanged {rel} {qualname}: no such label(s): "
+            f"{', '.join(args.labels)} (block {bid})"
+        )
+        return 0
+    if kept:
+        resolution = _engine.resolve_beacon_comment(
+            intent=_engine.BeaconCommentIntent.preserve(),
+            note_comment=None,
+            disk_comment=block.get("comment"),
+            beacon_exists_on_disk=True,
+        )
+        rebuilt = _engine._build_beacon_block_for_language(
+            language,
+            bid=bid,
+            role=block.get("role"),
+            slice_labels=",".join(kept),
+            kind="ast",
+            show_span=block.get("show_span") if block.get("show_span_explicit") else None,
+            comment_text=resolution.resolved,
+            start_snippet=block.get("start_snippet"),
+            end_snippet=block.get("end_snippet"),
+        )
+        indented = _engine._indent_beacon_block(rebuilt, lines, extent[0])
+        if lines[extent[0] : extent[1] + 1] == indented:
+            print(f"unchanged {rel} {qualname}: {', '.join(kept)} (block {bid})")
+            return 0
+        new_lines = lines[: extent[0]] + indented + lines[extent[1] + 1 :]
+        expected = (bid, kept)
+        message = f"untagged {rel} {qualname}: {', '.join(kept)} (block {bid})"
+    else:
+        new_lines = lines[: extent[0]] + lines[extent[1] + 1 :]
+        expected = None
+        message = f"untagged {rel} {qualname}: removed block {bid}"
+    original_bytes = _write_source_lines(root, rel, text, new_lines)
+    if not _verify_written_block(root, rel, qualname, expected):
+        _atomic_replace(Path(root) / rel, original_bytes)
+        print(
+            f"error: the written change did not attach to {qualname} on the "
+            "re-read; the original file was restored",
+            file=sys.stderr,
+        )
+        return 1
+    print(message)
+    return 0
+
+
 def cmd_check(args) -> int:
     opened = _open_repository()
     if isinstance(opened, int):
@@ -1136,6 +1580,32 @@ def build_parser() -> argparse.ArgumentParser:
     read_parser.add_argument("--end", type=int, help="last line of the window")
     read_parser.add_argument("--size", action="store_true", help="the header line only")
     read_parser.set_defaults(func=cmd_read)
+
+    tag_parser = sub.add_parser(
+        "tag", help="add labels to a symbol's beacon block, creating it when missing"
+    )
+    tag_parser.add_argument("name", help="a symbol name, Class.method, or an ast block id")
+    tag_parser.add_argument(
+        "labels", nargs="+", help="the labels to add: lowercase letters, digits, hyphens"
+    )
+    tag_parser.add_argument("--file", help="restrict to one file when the name occurs in several")
+    tag_parser.add_argument(
+        "--comment",
+        help="the block's comment; a different existing one is kept unless --replace-comment",
+    )
+    tag_parser.add_argument(
+        "--replace-comment",
+        action="store_true",
+        dest="replace_comment",
+        help="overwrite the block's existing comment with --comment",
+    )
+    tag_parser.set_defaults(func=cmd_tag)
+
+    untag_parser = sub.add_parser("untag", help="remove labels from a symbol's beacon block")
+    untag_parser.add_argument("name", help="a symbol name, Class.method, or an ast block id")
+    untag_parser.add_argument("labels", nargs="+", help="the labels to remove")
+    untag_parser.add_argument("--file", help="restrict to one file when the name occurs in several")
+    untag_parser.set_defaults(func=cmd_untag)
 
     check_parser = sub.add_parser("check", help="report problems in blocks, catalog and slices")
     check_parser.set_defaults(func=cmd_check)
