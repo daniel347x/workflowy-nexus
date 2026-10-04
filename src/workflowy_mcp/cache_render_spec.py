@@ -1181,6 +1181,27 @@ class RenderProjectionSpec:
                     "'curated', an item count) cannot combine with it. Drop "
                     "recent."
                 )
+            if (
+                isinstance(lightning, dict)
+                and str((lightning.get("mode") or "")).strip().lower()
+                == "gather"
+            ):
+                # Chain 1 r1 (W1/F1): a formal gather spec can never produce
+                # the clean document -- the gather outline is the Workflowy
+                # #tag vocabulary, and the tag outline formatter runs before
+                # the Stage-2 tail the view projects. Refuse the combination
+                # here so every blob-sourced route (an estate entry, a pasted
+                # spec) fails loudly instead of returning the outline as the
+                # view's document. Refusal of an incompatible call, never an
+                # addition of the view to gather.
+                raise ValueError(
+                    "repository_view=true renders a beacon slice's clean "
+                    "Markdown commit document; a Lightning gather selection "
+                    "is the Workflowy #tag vocabulary outline, which carries "
+                    "exactly the tag syntax the view removes. Drop "
+                    "repository_view for the gather, or select a tags/"
+                    "symbols slice for the commit file."
+                )
 
         # Sort is kind-aware. Python None / JSON null is meaningful only for
         # slice-associated request specs, where it means "inherit the group's

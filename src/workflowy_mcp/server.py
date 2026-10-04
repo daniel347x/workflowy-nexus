@@ -26618,6 +26618,30 @@ async def _glimpse_run_impl(
                     decision = decide_node_role(is_anchor=False, note_parses_as_estate=bool(entries) and err is None, inside_note=False)
                     return {"success": False, "code": decision.error_code or "simple_form_wrong_surface",
                             "error": decision.error_message or "render_spec is one view; use glimpse estate for an estate Anchor Point, never its first entry; see describe"}
+                # REPOSITORY VIEW (Chain 1 r1, W1/F1, MasterSpec §3.3): a
+                # {node} parcel (the node-alone read, lowered to the
+                # render_symbols single-node scope) is REFUSED under the view
+                # -- a plain-node read is not a beacon slice, so there is no
+                # repository document to clean -- even when the named node
+                # is a mapped entry the projection could render. A bare
+                # plain-node handle never reaches a render on run (the
+                # read_note refusal above speaks first), so the parcel form
+                # is the one lowered shape to dispose here. Marker-gated so
+                # the family wrapper honors the kernel code (A2).
+                if repository_view and form.form == "node":
+                    return {
+                        "success": False,
+                        "code": _REPOSITORY_VIEW_REFUSAL_ERROR,
+                        "repository_view_refusal": True,
+                        "error": (
+                            "repository_view=true cannot render the {node} "
+                            "parcel (the node-alone read): a plain-node read "
+                            "is not a beacon slice, so there is no "
+                            "repository document to clean. Use a tags, "
+                            "symbols or subtree parcel for the commit file, "
+                            "or drop repository_view."
+                        ),
+                    }
             except Exception as exc:
                 return {"success": False, "error": str(exc)}
         _blob = form.spec or {}
@@ -38238,12 +38262,52 @@ def _render_lens_empty_result(
     # selection render, and the two verbs' describe texts say so in the same
     # words.
     placeholder = EMPTY_RESULT_STUB
+    # REPOSITORY VIEW (Chain 1 r1, W2): a zero-hit selection is a successful
+    # empty repository render too. The clean document D is "" (§4.9) and the
+    # view counts are zeros; (empty), any notice and the coherence warning
+    # are reply framing only -- the screen payload keeps today's framing,
+    # the file receives zero document bytes, and the structured advisory
+    # stays on the acknowledgement. One shared producer, extended -- never a
+    # per-verb copy.
+    _rv_on = bool(getattr(spec, "repository_view", False))
     if output_file is not None:
         if not spec.as_markdown:
             return {
                 "success": False,
                 "error": "Full/UUID cache renders cannot be written via output_file; use Markdown mode.",
             }
+        if _rv_on:
+            # D = "": exactly zero document bytes, correct byte accounting
+            # and path echo (§6.3); the advisory is NEVER prefixed into the
+            # file under the view -- the structured advisory below keeps the
+            # warning visible in the reply.
+            _rv_document = ""
+            try:
+                _path_res, _bytes_written = write_tool_text_file(
+                    output_file, _rv_document,
+                    param="output_file", context="render",
+                )
+            except ToolPathError as e:
+                return {"success": False, "error": f"Failed to write output_file: {e}"}
+            payload = {
+                "success": True,
+                "node_count": 0,
+                "depth": 0,
+                "empty_selection": True,
+                # P3 argument echo: REQUESTED byte-identical; RESOLVED rides
+                # the path_record.
+                "output_file": output_file,
+                "bytes_written": _bytes_written,
+                "path_record": _path_res.as_dict(),
+                # §6.1: the view counts ride the file acknowledgement, and
+                # the clean (empty) document rides beside the screen framing.
+                "repository_view": {"left_out": 0, "ap_ids_removed": 0},
+                "document": _rv_document,
+            }
+            payload.update(source_meta)
+            from .coherence.read_advisory import apply_coherence_read_advisory
+
+            return apply_coherence_read_advisory(payload)
         from .coherence.read_advisory import apply_coherence_advisory_to_text
 
         # S04 §7.5 + Remediation Chain 4 (work-order item 3): build the FINAL
@@ -38290,6 +38354,14 @@ def _render_lens_empty_result(
         "rows": [],
     }
     payload.update(source_meta)
+    if _rv_on:
+        # §6.1: the in-memory result carries BOTH the clean document ("") and
+        # the view counts, beside the advised "(empty)" screen framing the
+        # shaper shows -- the reply, never the document (A6). Estate consumes
+        # the clean D, so an empty entry contributes no bytes to an assembly
+        # and its file is empty.
+        payload["repository_view"] = {"left_out": 0, "ap_ids_removed": 0}
+        payload["document"] = ""
     if spec.as_markdown:
         payload["preview_markdown"] = placeholder
     else:
@@ -41077,12 +41149,47 @@ def _repository_view_refusal_message(
             )
         if isinstance(params.get("render_spec"), str) and params.get(
             "render_spec"
-        ).strip() == "modal":
+        ).strip().lower() == "modal":
             return (
                 "repository_view=true cannot re-project the docked modal "
                 "readback (render_spec='modal'): the modal shows whatever "
                 "view the human has applied, not a repository-view slice. "
                 "Pass an explicit scope instead."
+            )
+        # Chain 1 r1 (W1/F1): the ingress recognizes the modal sentinel
+        # case-insensitively, so the refusal must compare the same way --
+        # and a formal spec lowered to a Lightning GATHER selection would
+        # return the Workflowy #tag vocabulary outline (the gather formatter
+        # runs before the Stage-2 tail the view projects), which carries
+        # exactly the tag syntax the view removes. Refuse the combination at
+        # the same boundary; the gather operation itself is unchanged.
+        _rs = params.get("render_spec")
+        _rs_obj: Any = _rs
+        if isinstance(_rs, str):
+            _rs_stripped = _rs.strip()
+            if not _rs_stripped or _rs_stripped.lower() == "modal":
+                _rs_obj = None
+            else:
+                try:
+                    _rs_obj = json.loads(_rs_stripped)
+                except Exception:
+                    _rs_obj = None
+        if (
+            isinstance(_rs_obj, dict)
+            and isinstance(_rs_obj.get("lightning"), dict)
+            and str(_rs_obj["lightning"].get("mode") or "")
+            .strip()
+            .lower()
+            == "gather"
+        ):
+            return (
+                "repository_view=true renders a beacon slice's clean "
+                "Markdown commit document; a Lightning gather selection "
+                "(render_spec lightning mode 'gather') is the Workflowy "
+                "#tag vocabulary outline, which carries exactly the tag "
+                "syntax the view removes. Run the gather without "
+                "repository_view, or select a tags/symbols slice for the "
+                "commit file."
             )
     if verb in ("render_symbols", "render_nodes"):
         tier = params.get("tier")

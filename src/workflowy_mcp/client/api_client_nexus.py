@@ -6089,10 +6089,15 @@ def _render_anchor_tree_raw_text(
 # ("beacon", record) for every BEACON ( / @beacon[ block (the record its
 # key->value map: id / role / slice_labels / kind / show_span / comment --
 # the last-seen ``comment:``/``comments:`` value), and ("md_path", lines)
-# for every MD_PATH block (its heading lines, ``#`` runs included). The
-# stripper is a formatter over this stream; the repository-view projection
-# (§4) reads labels, comment, title and body parts from the SAME parse, so
-# there is exactly one identity-block loop in the file.
+# for every MD_PATH block (its heading lines, ``#`` runs included). Chain 1
+# r1 (W3): an identity-shaped construct AFTER the first non-blank body line
+# is the developer's source text, tagged as ("ast_qualname_body", lines) /
+# ("md_path_body", lines) / ("beacon_body", record with _raw_lines) so the
+# repository projection retains it verbatim while the legacy stripper keeps
+# today's baseline output for it. The stripper is a formatter over this
+# stream; the repository-view projection (§4) reads labels, comment, title
+# and body parts from the SAME parse, so there is exactly one
+# identity-block loop in the file.
 # ---------------------------------------------------------------------------
 def parse_cartographer_note_for_preview(note: str) -> list[tuple[str, Any]]:
     """Parse a cache note into its ordered body/beacon/md_path item stream.
@@ -6100,11 +6105,24 @@ def parse_cartographer_note_for_preview(note: str) -> list[tuple[str, Any]]:
     Pure; no I/O. ``note`` that is not a non-empty string yields ``[]``.
     Body lines keep their raw text (no strip, no trim); blank-line and
     trimming policy belong to the formatter, not the parse.
+
+    Generated vs source-authored (Chain 1 r1, W3): Cartographer writes its
+    identity blocks at the TOP of the note, before the first NON-BLANK body
+    line. An identity-shaped construct that appears after such a body line is
+    the developer's own text (a docstring example), not generated metadata:
+    it is tagged as a body item -- ("ast_qualname_body", raw_lines),
+    ("md_path_body", lines) and ("beacon_body", record-with-_raw_lines) -- so
+    the repository projection can retain the source text verbatim while the
+    legacy stripper keeps today's baseline output for it (it drops
+    md_path/ast items and emits the beacon comment for a generated AND a
+    body record alike). Blank lines never start the body (a note may open
+    with blank padding before its generated header).
     """
     if not isinstance(note, str) or not note:
         return []
     lines = note.splitlines()
     items: list[tuple[str, Any]] = []
+    body_started = False
     i = 0
     n = len(lines)
     while i < n:
@@ -6112,7 +6130,7 @@ def parse_cartographer_note_for_preview(note: str) -> list[tuple[str, Any]]:
 
         # Markdown heading identity block at note top.
         if s == "MD_PATH:" or s.startswith("MD_PATH:"):
-            block_start = i + 1
+            open_line = i
             i += 1
             found_sep_md = False
             while i < n:
@@ -6121,12 +6139,25 @@ def parse_cartographer_note_for_preview(note: str) -> list[tuple[str, Any]]:
                     found_sep_md = True
                     break
                 i += 1
-            block_end = (i - 1) if found_sep_md else i
-            items.append(("md_path", lines[block_start:block_end]))
+            if body_started:
+                # Source-authored example: retain EVERY consumed line (the
+                # example body and its '---' terminator when present).
+                items.append(("md_path_body", lines[open_line:i]))
+            else:
+                block_end = (i - 1) if found_sep_md else i
+                items.append(("md_path", lines[open_line + 1:block_end]))
             continue
 
         # Python/JS/TS AST identity line.
         if s.startswith("AST_QUALNAME:"):
+            if body_started:
+                raw = [lines[i]]
+                i += 1
+                if i < n and lines[i].strip() == "---":
+                    raw.append(lines[i])
+                    i += 1
+                items.append(("ast_qualname_body", raw))
+                continue
             i += 1
             if i < n and lines[i].strip() == "---":
                 i += 1
@@ -6134,6 +6165,7 @@ def parse_cartographer_note_for_preview(note: str) -> list[tuple[str, Any]]:
 
         # BEACON metadata block rendered into Workflowy notes.
         if s.startswith("BEACON (") or s.startswith("@beacon["):
+            open_line = i
             i += 1
             # Common form ends with an explicit --- separator.
             found_sep = False
@@ -6178,7 +6210,17 @@ def parse_cartographer_note_for_preview(note: str) -> list[tuple[str, Any]]:
                 # Drop at most one blank line after generated metadata.
                 if i < n and not lines[i].strip():
                     i += 1
-            items.append(("beacon", record))
+            if body_started:
+                # Source-authored example (Chain 1 r1, W3): keep the block's
+                # raw lines so the repository projection can reproduce the
+                # developer's text verbatim; the record still carries the
+                # parsed comment so the legacy formatter's output (a
+                # 'comment: X' line under preserve_beacon_comment) is exactly
+                # today's.
+                record["_raw_lines"] = lines[open_line:i]
+                items.append(("beacon_body", record))
+            else:
+                items.append(("beacon", record))
             continue
 
         # SPAN TEXT is intentionally treated as content, not metadata.
@@ -6190,6 +6232,11 @@ def parse_cartographer_note_for_preview(note: str) -> list[tuple[str, Any]]:
         # GLIMPSE slice.
 
         items.append(("line", lines[i]))
+        if lines[i].strip():
+            # The body begins at the first NON-BLANK line that is not a
+            # generated identity block; everything identity-shaped after it
+            # is source text (blank lines never start the body).
+            body_started = True
         i += 1
     return items
 
@@ -6257,7 +6304,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=_strip_cartographer_metadata_from_note_for_preview(note: str),
     #   slice_labels=nexus--md-preview,
     #   kind=ast,
-    #   comment=Formatter over the ONE note parse (parse_cartographer_note_for_preview, U1 §5.3): strips MD_PATH/AST_QUALNAME/BEACON blocks and re-emits the block's comment as a 'comment: X' line, byte-identical to the pre-split loop (pinned by tests/test_repository_view_stripper_characterization.py); the repository view reads labels/comment/body parts from the same parse.,
+    #   comment=Formatter over the ONE note parse (parse_cartographer_note_for_preview, U1 §5.3): strips MD_PATH/AST_QUALNAME/BEACON blocks and re-emits the block's comment as a 'comment: X' line, byte-identical to the pre-split loop (pinned by tests/test_repository_view_stripper_characterization.py); the repository view reads labels/comment/body parts from the same parse. Chain 1 r1 (W3): source-authored identity-shaped body items (ast_qualname_body/md_path_body/beacon_body) keep today's baseline output too -- dropped, or their comment re-emitted -- so the off-mode render of a docstring example is unchanged; only the repository projection retains them.,
     # ]
     @staticmethod
     def _strip_cartographer_metadata_from_note_for_preview(
@@ -6301,18 +6348,22 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         parse instead of a second one.
         """
         items = parse_cartographer_note_for_preview(note)
+
         out: list[str] = []
         for kind, payload in items:
             if kind == "line":
                 out.append(payload)
-            elif kind == "md_path":
+            elif kind in ("md_path", "md_path_body", "ast_qualname_body"):
+                # Generated blocks and source-authored body examples alike:
+                # the legacy preview never prints them (Chain 1 r1, W3 keeps
+                # this output byte-identical; the repository projection, not
+                # this formatter, retains the body-example text).
                 continue
-            else:  # beacon record
+            else:  # beacon record (generated, or a source-authored example)
                 if preserve_beacon_comment:
                     value = payload.get("comment")
                     if value:
                         out.append(f"comment: {value}")
-
         # Trim only outer blank lines created by stripping metadata.
         while out and not out[0].strip():
             out.pop(0)
@@ -7344,7 +7395,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=WorkFlowyClientNexus._repository_view_forest,
     #   slice_labels=glimpse-render,nexus--md-preview,
     #   kind=ast,
-    #   comment=THE repository-view projection (U1, MasterSpec §5.5, [ap:YGYP2O] §4): turns the Stage-2 forest into the clean commit document's forest BEFORE the one composer -- one top-level node per file (name = the spanned repository-relative path), each mapped entry (AST_QUALNAME/BEACON/MD_PATH first line under a file Path: header) as kind + span(title) with its labels, comment and (full mode) fenced SPAN TEXT/CONTEXT COMMENTS parts, virtual groups and folders spliced out, files sorted by path, non-source nodes left out and counted. Reads labels/comment/body/title from the ONE note parse; paths from the ONE relpath helper over the pinned cache; refuses a multi-root render. Returns (projected_forest, left_out, ap_ids_removed, error_or_None) -- a forest, never a document; builds shadow dicts and never mutates the cache or the input forest.,
+    #   comment=THE repository-view projection (U1, MasterSpec §5.5, [ap:YGYP2O] §4): turns the Stage-2 forest into the clean commit document's forest BEFORE the one composer -- one top-level node per file (name = the spanned repository-relative path), each mapped entry (AST_QUALNAME/BEACON/MD_PATH first line under a file Path: header) as kind + span(title) with its labels, comment and (full mode) fenced SPAN TEXT/CONTEXT COMMENTS parts, virtual groups and folders spliced out, files sorted by path, non-source nodes left out and counted. Chain 1 r1 (W3): source-authored identity-shaped body text (a docstring example) is retained verbatim in the parts via the ONE parse's body items; generated identity blocks stay absent. Reads labels/comment/body/title from the ONE note parse; paths from the ONE relpath helper over the pinned cache; refuses a multi-root render. Returns (projected_forest, left_out, ap_ids_removed, error_or_None) -- a forest, never a document; builds shadow dicts and never mutates the cache or the input forest.,
     # ]
     @classmethod
     def _repository_view_forest(
@@ -7530,21 +7581,36 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             return ""
 
         def cut_body_parts(items: list[tuple[str, Any]]) -> list[list[str]]:
-            """§4.5: body lines cut at SPAN TEXT: / CONTEXT COMMENTS (…) headers."""
+            """§4.5: body lines cut at SPAN TEXT: / CONTEXT COMMENTS (…) headers.
+
+            Chain 1 r1 (W3): source-authored identity-shaped body items from
+            the ONE parse (ast_qualname_body / md_path_body / beacon_body)
+            are body content -- their lines join the current part verbatim,
+            so a docstring example never erases itself or what follows it.
+            The generated blocks (no _body suffix) are absent from the body
+            by construction (§4.5: never printed).
+            """
             parts: list[list[str]] = []
             current: list[str] = []
             for kind, payload in items:
-                if kind != "line":
-                    continue
-                stripped = str(payload).strip()
-                if stripped == "SPAN TEXT:" or re.fullmatch(
-                    r"CONTEXT COMMENTS \(.*\):", stripped
-                ):
-                    if current:
-                        parts.append(current)
-                        current = []
-                    continue
-                current.append(str(payload))
+                if kind == "line":
+                    stripped = str(payload).strip()
+                    if stripped == "SPAN TEXT:" or re.fullmatch(
+                        r"CONTEXT COMMENTS \(.*\):", stripped
+                    ):
+                        if current:
+                            parts.append(current)
+                            current = []
+                        continue
+                    current.append(str(payload))
+                elif kind == "ast_qualname_body":
+                    current.extend(str(line) for line in payload)
+                elif kind == "md_path_body":
+                    current.extend(str(line) for line in payload)
+                elif kind == "beacon_body":
+                    current.extend(
+                        str(line) for line in (payload.get("_raw_lines") or [])
+                    )
             if current:
                 parts.append(current)
             trimmed: list[list[str]] = []
@@ -7570,6 +7636,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             first = tokens[0] if tokens else ""
             rest = tokens[1:]
 
+            # Labels/comment come from the first GENERATED beacon record
+            # only (W3, Chain 1 r1): a source-authored beacon example in the
+            # body is a beacon_body item and never replaces them.
             beacon_records = [payload for kind, payload in items if kind == "beacon"]
             first_record = beacon_records[0] if beacon_records else {}
             raw_labels = first_record.get("slice_labels") or ""
