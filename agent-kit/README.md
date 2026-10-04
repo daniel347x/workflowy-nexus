@@ -17,10 +17,15 @@ agent-kit/
     ├── assets/
     │   └── CATALOG.template.md        the catalog `init` writes into code-map/
     └── scripts/
-        └── code_map.py                the script (not written yet)
+        ├── code_map.py                the script (the part maintained by hand)
+        └── _engine.py                 the generated engine (never edited by hand)
 ```
 
 A target repository gets two folders: the skill at `.claude/skills/code-map/` (generic, replaced whole on upgrade) and its own `code-map/` (the catalog and the slices, specific to it and committed). See `references/code-map-folder.md`.
+
+### About `_engine.py` (for maintainers)
+
+`scripts/_engine.py` is **generated**: a build script kept with the upstream source regenerates it from that source, and nothing in it is edited by hand — a change wanted in the engine is made upstream and the engine is regenerated. Only `code_map.py` is maintained by hand here; it imports the engine and adds the command line on top.
 
 ## Installing
 
@@ -41,4 +46,4 @@ The frontmatter uses only fields of the open Agent Skills specification (`name`,
 
 ## Status
 
-First pass of the skill's text. `scripts/code_map.py` is not written yet; `references/commands.md` describes the interface it will have.
+First pass of the skill's text. `scripts/_engine.py` is generated and committed; `scripts/code_map.py` is not written yet; `references/commands.md` describes the interface it will have.

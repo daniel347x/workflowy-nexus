@@ -1,0 +1,560 @@
+"""U1 build tests (spec 12.2, B1-B8): the generated engine and the build
+script that produces it, on the committed tree and on synthetic input.
+
+F1 is the fixture repository of spec 14 (its five files, written exactly);
+its goldens live with the parity tests (U2).  Nothing here touches a
+Workflowy account: NEXUS is imported from the working tree and driven at its
+pure parse functions.
+"""
+from __future__ import annotations
+
+import ast
+import importlib.util
+import io
+import subprocess
+import sys
+import tokenize
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+for _p in (str(REPO_ROOT / "src"), str(REPO_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+sys.path.insert(0, str(REPO_ROOT / "agent-kit" / ".claude" / "skills" / "code-map" / "scripts"))
+
+import build_agent_kit as bak  # noqa: E402
+
+ENGINE_PATH = REPO_ROOT / "agent-kit" / ".claude" / "skills" / "code-map" / "scripts" / "_engine.py"
+
+import _engine  # noqa: E402
+import nexus_map_codebase as nmc  # noqa: E402
+from workflowy_mcp.client.api_client_nexus import (  # noqa: E402
+    repository_view_entry_display,
+)
+
+# ---------------------------------------------------------------------------
+# Fixture F1 (spec 14): five files, each exactly this text, LF, one final \n.
+# ---------------------------------------------------------------------------
+
+F1_CORE_PY = '''"""Core of the demo package."""
+
+
+# @beacon[
+#   id=demo@LIMIT,
+#   slice_labels=demo,
+#   kind=ast,
+#   comment=Largest batch, in items,
+# ]
+LIMIT = 50
+
+
+class Registry:
+    """Keeps every registered handler.
+
+    Template <T> holds.
+        Path: x
+    """
+
+    # @beacon[
+    #   id=demo@Registry.register,
+    #   slice_labels=demo,demo-cli,
+    #   kind=ast,
+    #   comment=Add one handler,
+    # ]
+    def register(self, name: str, handler=None):
+        """Store the handler under its name."""
+        return name
+
+
+# Reads are cheap; writes take the lock.
+# @beacon[
+#   id=demo@Store,
+#   slice_labels=demo,
+#   kind=ast,
+#   comment=The one store,
+# ]
+class Store:
+    """In-memory store."""
+
+    # @beacon[
+    #   id=demolition@Store.drop,
+    #   slice_labels=demolition,
+    #   kind=ast,
+    #   comment=Not in the demo family,
+    # ]
+    def drop(self):
+        """Drop everything."""
+
+    def get(self, key: str):
+        """Untagged; never shown."""
+        return key
+
+
+# @beacon[
+#   id=demo@serve,
+#   slice_labels=demo--x,
+#   kind=ast,
+#   comment=Serve requests,
+# ]
+@decorator
+def serve(port: int = 8080) -> None:
+    """Start serving."""
+
+    # @beacon[
+    #   id=demo@serve.handle,
+    #   slice_labels=demo,
+    #   kind=ast,
+    #   comment=Handle one request,
+    # ]
+    def handle(request):
+        """Nested handler."""
+        return request
+
+    return handle
+
+
+# @beacon[
+#   id=demo@fetch,
+#   slice_labels=demo,
+#   kind=ast,
+#   comment=Fetch one page,
+# ]
+async def fetch(url: str):
+    """Fetch it."""
+    return url
+
+
+# @beacon[
+#   id=demo@limits,
+#   role=limits,
+#   slice_labels=demo,
+#   kind=span,
+#   show_span=true,
+#   comment=Size limits,
+# ]
+# Tunable caps.
+MAX_A = 10
+MAX_B = 20
+# @beacon-close[
+#   id=demo@limits,
+# ]
+
+
+# @beacon[
+#   id=demo@quiet,
+#   role=quiet,
+#   slice_labels=demo,
+#   kind=span,
+#   show_span=false,
+#   comment=Hidden region,
+# ]
+QUIET = 1
+# @beacon-close[
+#   id=demo@quiet,
+# ]
+
+
+class L1:
+    class L2:
+        class L3:
+            class L4:
+                class L5:
+                    # @beacon[
+                    #   id=demo@deep,
+                    #   slice_labels=demo,
+                    #   kind=ast,
+                    #   comment=Six levels down,
+                    # ]
+                    def deep(self):
+                        """Deepest."""
+'''
+
+F1_APP_TS = '''/**
+ * Greets people.
+ */
+// @beacon[
+//   id=web@Greeter,
+//   slice_labels=web,
+//   kind=ast,
+//   comment=The greeter,
+// ]
+export class Greeter {
+  // @beacon[
+  //   id=web@Greeter.greet,
+  //   slice_labels=web,
+  //   kind=ast,
+  //   comment=Say hello,
+  // ]
+  greet(name: string = `world`): string {
+    return `hello ${name}`;
+  }
+}
+
+// @beacon[
+//   id=web@loadAll,
+//   slice_labels=web,
+//   kind=ast,
+//   comment=Load everything,
+// ]
+export const loadAll = async (limit: number) => {
+  return limit;
+};
+
+// @beacon[
+//   id=web@Shape,
+//   slice_labels=web,
+//   kind=ast,
+//   comment=A shape,
+// ]
+export interface Shape {
+  sides: number;
+}
+'''
+
+F1_SCHEMA_SQL = '''-- Customer records.
+-- @beacon[
+--   id=demo@customers,
+--   role=customers,
+--   slice_labels=demo,
+--   kind=span,
+--   show_span=true,
+--   comment=Customer table,
+-- ]
+CREATE TABLE customers (
+  id INTEGER PRIMARY KEY
+);
+-- @beacon-close[
+--   id=demo@customers,
+-- ]
+'''
+
+F1_BUILD_SH = '''#!/bin/sh
+# Build everything.
+# @beacon[
+#   id=demo@build,
+#   role=build,
+#   slice_labels=demo,
+#   kind=span,
+#   show_span=true,
+#   comment=Build script,
+# ]
+make all
+# @beacon-close[
+#   id=demo@build,
+# ]
+'''
+
+F1_CONFIG_YAML = '''# Service settings.
+# @beacon[
+#   id=demo@service,
+#   role=service,
+#   slice_labels=demo,
+#   kind=span,
+#   show_span=true,
+#   comment=Service block,
+# ]
+service:
+  port: 8080
+# @beacon-close[
+#   id=demo@service,
+# ]
+'''
+
+F1_FILES = {
+    "pkg/core.py": F1_CORE_PY,
+    "web/app.ts": F1_APP_TS,
+    "db/schema.sql": F1_SCHEMA_SQL,
+    "ops/build.sh": F1_BUILD_SH,
+    "config.yaml": F1_CONFIG_YAML,
+}
+
+
+@pytest.fixture()
+def f1_root(tmp_path: Path) -> Path:
+    for rel, text in F1_FILES.items():
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(text.encode("utf-8"))
+    return tmp_path
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+def names_notes(nodes):
+    out = []
+    for n in nodes:
+        out.append((n.get("name"), n.get("note")))
+        out.extend(names_notes(n.get("children") or []))
+    return out
+
+
+def grouped_like_wrapper(core_nodes, lines, language, comment_style):
+    nodes = nmc.group_outline_by_carto_markers(
+        lines=lines,
+        outline_nodes=core_nodes,
+        language=language,
+        comment_style=comment_style,
+    )
+    return nodes
+
+
+def span_children(engine_parse, engine_apply, nexus_parse, nexus_apply, lines):
+    be = engine_parse(list(lines))
+    ch_eng = []
+    engine_apply(list(lines), ch_eng, be)
+    bn = nexus_parse(list(lines))
+    ch_nex = []
+    nexus_apply(list(lines), ch_nex, bn)
+    return names_notes(ch_eng), names_notes(ch_nex)
+
+
+def iter_entries(nodes):
+    for n in nodes:
+        note = str(n.get("note") or "")
+        if _engine.repository_view_note_is_entry(note):
+            yield n
+        yield from iter_entries(n.get("children") or [])
+
+
+# ---------------------------------------------------------------------------
+# B1 --check exits 0 on the committed tree (the drift alarm)
+# ---------------------------------------------------------------------------
+
+def test_b1_check_exits_zero_on_committed_tree():
+    proc = subprocess.run(
+        [sys.executable, "scripts/build_agent_kit.py", "--check"],
+        cwd=str(REPO_ROOT), capture_output=True, text=True,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+# ---------------------------------------------------------------------------
+# B2 two in-memory builds are identical
+# ---------------------------------------------------------------------------
+
+def test_b2_two_builds_identical():
+    first = bak.build_engine(REPO_ROOT).text
+    second = bak.build_engine(REPO_ROOT).text
+    assert first == second
+
+
+# ---------------------------------------------------------------------------
+# B3 the committed engine: parses at 3.10, imports fresh, no docstring,
+# exactly one comment token on line 1
+# ---------------------------------------------------------------------------
+
+def test_b3_engine_shape():
+    text = ENGINE_PATH.read_text(encoding="utf-8")
+    ast.parse(text, feature_version=(3, 10))  # raises on failure
+    tree = ast.parse(text)
+    with_docs = [
+        n for n in ast.walk(tree)
+        if isinstance(n, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        and ast.get_docstring(n) is not None
+    ]
+    assert with_docs == []
+    comments = [t for t in tokenize.generate_tokens(io.StringIO(text).readline) if t.type == tokenize.COMMENT]
+    assert len(comments) == 1
+    assert comments[0].start[0] == 1
+    proc = subprocess.run(
+        [sys.executable, "-c", "import _engine"],
+        cwd=str(ENGINE_PATH.parent), capture_output=True, text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# B4 a synthetic root referencing an unbound name stops the closure check,
+# naming the name and the root
+# ---------------------------------------------------------------------------
+
+def test_b4_unresolved_name_stops_closure():
+    texts = {rel: (REPO_ROOT / rel).read_text(encoding="utf-8") for rel in bak.SOURCE_FILES}
+    symbols = bak.extract_symbols(texts)
+    rel = "nexus_map_codebase.py"
+    synthetic = bak.Symbol(rel, "zz_synth_root", 1, "def zz_synth_root():\n    return zz_no_such_helper_zzz()\n")
+    synthetic.prepared = synthetic.text
+    symbols = {k: dict(v) for k, v in symbols.items()}
+    symbols[rel]["zz_synth_root"] = synthetic
+    stdlib_bindings = bak.module_import_bindings(texts)
+    reasons: list[str] = []
+    bak.compute_closure({"zz_synth_root": rel}, symbols, stdlib_bindings, reasons)
+    assert reasons, "the closure check passed a root referencing an unbound name"
+    joined = "\n".join(reasons)
+    assert "zz_no_such_helper_zzz" in joined
+    assert "zz_synth_root" in joined
+
+
+# ---------------------------------------------------------------------------
+# B5 a rewrite entry that does not fire stops the build, naming the entry
+# ---------------------------------------------------------------------------
+
+def test_b5_rewrite_entry_that_does_not_fire_names_the_entry():
+    reasons = bak.check_rewrite_fires({}, {})
+    joined = "\n".join(reasons)
+    for entry in ("W1", "W4a", "W4b", "W5"):
+        assert entry in joined
+    for old, _new in bak.RENAMES:
+        assert old in joined
+    # and the real build's counts satisfy the check
+    assert bak.check_rewrite_fires(
+        {e["id"]: 1 for e in bak.STRING_REWRITES},
+        {old: 1 for old, _n in bak.RENAMES},
+    ) == []
+
+
+# ---------------------------------------------------------------------------
+# B6 a forbidden word planted in a synthetic symbol stops the build; the A4
+# word check over every file under agent-kit/
+# ---------------------------------------------------------------------------
+
+def test_b6_forbidden_word_planted_in_synthetic_symbol_is_caught():
+    hits = bak.forbidden_word_hits("def zz_synth():\n    note = 'built for workflowy users'\n")
+    assert hits, "the word check missed a planted forbidden word"
+    assert any("workflowy" in h for h in hits)
+
+
+def test_b6_agent_kit_files_match_nothing_forbidden():
+    kit = REPO_ROOT / "agent-kit"
+    assert kit.is_dir()
+    checked = 0
+    for path in sorted(kit.rglob("*")):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        if any(part == "__pycache__" for part in path.parts):
+            continue  # bytecode artifacts, not the kit's files
+        assert bak.forbidden_word_hits(rel) == [], f"forbidden word in file name: {rel}"
+        if path.is_file():
+            try:
+                text = path.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                continue  # a binary artifact, not a kit source file
+            hits = bak.forbidden_word_hits(text)
+            assert hits == [], f"forbidden word in {rel}: {hits}"
+            checked += 1
+    assert checked > 5
+
+
+# ---------------------------------------------------------------------------
+# B7 engine equivalence on F1
+# ---------------------------------------------------------------------------
+
+def test_b7_python_core_equals_nexus_wrapper(f1_root: Path):
+    path = f1_root / "pkg/core.py"
+    lines = path.read_text(encoding="utf-8").splitlines()
+    eng_nodes, eng_lines = _engine.parse_file_outline_core(str(path))
+    assert eng_lines == lines
+    grouped = grouped_like_wrapper(eng_nodes, eng_lines, "python", "python")
+    nexus_nodes = nmc.parse_file_outline(str(path))
+    assert names_notes(grouped) == names_notes(nexus_nodes)
+
+
+def test_b7_js_core_equals_nexus_wrapper(f1_root: Path):
+    pytest.importorskip("tree_sitter_language_pack")
+    path = f1_root / "web/app.ts"
+    lines = path.read_text(encoding="utf-8").splitlines()
+    eng_nodes, eng_lines = _engine.parse_js_ts_outline_core(str(path))
+    assert eng_lines == lines
+    grouped = grouped_like_wrapper(eng_nodes, eng_lines, "js_ts", "js_ts")
+    nexus_nodes = nmc.parse_js_ts_outline(str(path))
+    assert names_notes(grouped) == names_notes(nexus_nodes)
+
+
+def test_b7_span_parsers_equal_nexus(f1_root: Path):
+    cases = [
+        ("db/schema.sql", _engine.parse_sql_beacon_blocks, _engine.apply_sql_beacons,
+         nmc.parse_sql_beacon_blocks, nmc.apply_sql_beacons),
+        ("ops/build.sh", _engine.parse_sh_beacon_blocks, _engine.apply_sh_beacons,
+         nmc.parse_sh_beacon_blocks, nmc.apply_sh_beacons),
+        ("config.yaml", _engine.parse_yaml_beacon_blocks, _engine.apply_yaml_beacons,
+         nmc.parse_yaml_beacon_blocks, nmc.apply_yaml_beacons),
+    ]
+    for rel, eng_parse, eng_apply, nex_parse, nex_apply in cases:
+        lines = (f1_root / rel).read_text(encoding="utf-8").splitlines()
+        eng, nex = span_children(eng_parse, eng_apply, nex_parse, nex_apply, lines)
+        assert eng == nex, rel
+
+
+def test_b7_entry_display_parity_on_every_f1_entry(f1_root: Path):
+    paths = [
+        f1_root / "pkg/core.py",
+        f1_root / "db/schema.sql",
+        f1_root / "ops/build.sh",
+        f1_root / "config.yaml",
+    ]
+    if importlib.util.find_spec("tree_sitter_language_pack"):
+        paths.append(f1_root / "web/app.ts")
+    identity = lambda s: s  # noqa: E731
+    checked = 0
+    for path in paths:
+        if path.suffix == ".py":
+            nodes, _lines = _engine.parse_file_outline_core(str(path))
+        elif path.suffix in (".js", ".jsx", ".ts", ".tsx"):
+            nodes, _lines = _engine.parse_js_ts_outline_core(str(path))
+        elif path.suffix == ".sql":
+            nodes = []
+            be = _engine.parse_sql_beacon_blocks(path.read_text(encoding="utf-8").splitlines())
+            _engine.apply_sql_beacons(path.read_text(encoding="utf-8").splitlines(), nodes, be)
+        elif path.suffix == ".sh":
+            nodes = []
+            be = _engine.parse_sh_beacon_blocks(path.read_text(encoding="utf-8").splitlines())
+            _engine.apply_sh_beacons(path.read_text(encoding="utf-8").splitlines(), nodes, be)
+        elif path.suffix in (".yml", ".yaml"):
+            nodes = []
+            be = _engine.parse_yaml_beacon_blocks(path.read_text(encoding="utf-8").splitlines())
+            _engine.apply_yaml_beacons(path.read_text(encoding="utf-8").splitlines(), nodes, be)
+        else:
+            continue
+
+        def walk(nodes, parent_kind):
+            nonlocal checked
+            for n in nodes:
+                name = str(n.get("name") or "")
+                note = str(n.get("note") or "")
+                if _engine.repository_view_note_is_entry(note):
+                    for headings_only in (False, True):
+                        eng = _engine.repository_view_entry_display(
+                            name, note, parent_kind,
+                            headings_only=headings_only, strip_text=identity,
+                        )
+                        nex = repository_view_entry_display(
+                            name, note, parent_kind,
+                            headings_only=headings_only, strip_text=identity,
+                        )
+                        checked += 1
+                        assert eng == nex, (path, name, headings_only)
+                    walk(n.get("children") or [], _engine.repository_view_heading_kind(
+                        _engine.repository_view_entry_display(
+                            name, note, parent_kind, headings_only=True, strip_text=identity,
+                        )[0]
+                    ))
+                else:
+                    walk(n.get("children") or [], parent_kind)
+
+        walk(nodes, None)
+    assert checked > 20
+
+
+# ---------------------------------------------------------------------------
+# B8 the engine imports nothing but stdlib modules and the guarded
+# tree-sitter names
+# ---------------------------------------------------------------------------
+
+def test_b8_engine_imports_are_stdlib_or_tree_sitter():
+    text = ENGINE_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(text)
+    allowed = set(sys.stdlib_module_names) | {"tree_sitter", "tree_sitter_language_pack"}
+    seen = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            seen.extend(a.name.split(".")[0] for a in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0 and node.module:
+                seen.append(node.module.split(".")[0])
+    assert seen, "the engine imports nothing at all"
+    bad = sorted({m for m in seen if m not in allowed})
+    assert bad == []
