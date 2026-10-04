@@ -46,4 +46,4 @@ The frontmatter uses only fields of the open Agent Skills specification (`name`,
 
 ## Status
 
-First pass of the skill's text. `scripts/_engine.py` is generated and committed; `scripts/code_map.py` is not written yet; `references/commands.md` describes the interface it will have.
+The skill's text is complete for the read commands. `scripts/_engine.py` is generated and committed, and `scripts/code_map.py` is written: `labels`, `slice`, `read`, `check` and `init` work as `references/commands.md` describes. `tag` and `untag` are not written yet; the text that describes them lands with them.

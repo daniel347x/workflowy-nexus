@@ -12,7 +12,7 @@ description: >-
   Use it at the start of any coding task, whenever you add, change or remove
   code (the blocks, slices and catalog must stay true), whenever you meet an
   `@beacon[` block, and to set up the code map in a repository.
-compatibility: Requires Python 3.9+ and git. Looking up JavaScript or TypeScript symbols also needs the tree-sitter parser; the script prints the install command when it is missing.
+compatibility: Requires Python 3.10+ and git. Looking up JavaScript or TypeScript symbols also needs the tree-sitter parser; the script prints the install command when it is missing.
 ---
 
 # Code map
@@ -82,11 +82,11 @@ python .claude/skills/code-map/scripts/code_map.py check
 | Command | What it does |
 |---|---|
 | `labels` | Every label in use, with its count and its catalog description. `--write` updates the counts in `CATALOG.md` and adds rows for labels it does not list yet. |
-| `slice LABEL...` | Prints the slice of one or more labels, from the source. `--write` (no labels means all) regenerates `code-map/slices/` and removes files for labels no longer in use. `--headings` leaves out docstrings and comments. |
+| `slice LABEL...` | Prints the slice of one or more labels, from the source; a label selects its family (`demo` also takes `demo-cli`, never `demolition`). `--write` (no labels means all) regenerates `code-map/slices/` and removes files for labels no longer in use. `--headings` leaves out docstrings and comments. |
 | `read NAME` | One function, class or method (`Class.method`) with line numbers. `--file PATH` when the name is ambiguous; `--start`/`--end` for a window; `--size` for the size only. |
 | `tag NAME LABEL... [--comment TEXT]` | Adds labels to a symbol's block, creating the block if there is none. |
 | `untag NAME LABEL...` | Removes labels from a symbol's block; removing the last one deletes the block. |
-| `check` | Reports blocks attached to nothing, unmatched span ids, labels missing from the catalog or listed there but unused, stale counts and stale slice files. Exits non-zero when anything is wrong. |
+| `check` | Reports blocks attached to nothing, unmatched span ids, two blocks on one symbol, labels missing from the catalog or listed there but unused, empty catalog descriptions, stale counts and stale slice files. Exits non-zero when anything is wrong. |
 | `init` | First-time setup: creates `code-map/` with a catalog template and fills in any labels already in use. |
 
 Full reference: [references/commands.md](references/commands.md).

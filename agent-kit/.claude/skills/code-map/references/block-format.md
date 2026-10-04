@@ -48,10 +48,10 @@ Write each field on its own comment line, end each with a comma, and close the b
 
 ## Languages
 
-The block is the same everywhere; only the comment marker changes.
+The block is the same everywhere; only the comment marker changes. The script reads Python, JavaScript/TypeScript, SQL, shell and YAML files; it does not read Markdown or Vue files.
 
 - **Python, YAML, shell:** `#` (as in the examples above). Shell and YAML use `kind=span`.
-- **JavaScript and TypeScript:** `//` line comments, not `/* */`. Works above functions, classes, `const` declarations, `export default` and arrow functions assigned to a `const`. In a Vue single-file component, blocks go inside the `<script>` section only.
+- **JavaScript and TypeScript:** `//` line comments, not `/* */`. Works above functions, classes, `const` declarations, `export default` and arrow functions assigned to a `const`. A block above a TypeScript `interface`, `type` or `enum` attaches to nothing (those are not mapped): `check` reports it.
 
   ```typescript
   // @beacon[
@@ -80,7 +80,7 @@ The block is the same everywhere; only the comment marker changes.
 
 ## What a slice shows for each block
 
-For each tagged symbol or region, a slice shows its file (as a path relative to the repository root), its kind (`function`, `class`, `const`, `region` ...), its signature, its labels, the block's `comment`, and then, in the full form, the documentation found beside it:
+For each tagged symbol or region, a slice shows its file (as a path relative to the repository root), its kind (`function`, `method`, `class`, `constant`, `const`, `region` ...), its signature, its labels, the block's `comment`, and then, in the full form, the documentation found beside it:
 
 - the docstring of a Python function or class;
 - a JSDoc/TSDoc block;
@@ -92,10 +92,10 @@ Function bodies are never included. So **the docstring and the comments next to 
 ## Common mistakes
 
 1. A span's closing `id` differs from its opening `id` by a character: the span silently breaks. `check` reports it.
-2. A span with no closing block runs to the end of the file. That is occasionally what you want (it puts a whole file into a slice), usually not.
+2. A span with no closing block marks no region: the slice shows its labels and comment but no source text. `check` reports it.
 3. `kind=ast` with no definition directly below it attaches to nothing. Use `kind=span`, or move the block. `check` reports it.
 4. Two blocks with the same `id` in one file.
 5. Code between a block and its symbol.
-6. An empty `slice_labels`: the symbol appears in no slice.
+6. An empty or missing `slice_labels`: the label falls back to the part of the `id` before `@`, or the symbol appears in no slice; always write the labels.
 7. A vague `comment` (`comment=helper`). Say what it does and when someone would look for it.
 8. No docstring on a tagged function: the cheapest documentation there is, left out.
