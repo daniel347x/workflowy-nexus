@@ -8,11 +8,17 @@ python .claude/skills/code-map/scripts/code_map.py <command> [options]
 
 The script needs only Python and git. It reads the files git sees (tracked files, plus untracked files that are not ignored), keeps no cache, and parses only what a command needs, so it is fast on large repositories. Python symbols use the standard library. JavaScript and TypeScript symbols need the tree-sitter parser; when it is missing, the script prints the one install command. Beacon blocks themselves are read in every supported language without it.
 
-Exit status: `0` success; `1` a problem was found (`check`) or a name did not resolve; `2` a usage error.
+Exit status: `0` success; `1` a problem was found (`check`), a name or label that did not resolve, or a refusal stated below; `2` a usage error.
 
 ## `labels`
 
-Lists every label in use, with the number of tagged symbols and regions carrying it and its description from `code-map/CATALOG.md` (or `(not in catalog)`).
+Lists every label in use, with the number of tagged symbols and regions carrying it and its description from `code-map/CATALOG.md` (or `(not in catalog)`), one line per label in label order:
+
+```
+demo	11	The demo family: constants, the store, its handlers.
+```
+
+Counts are exact: an entry carrying the label counts once towards it, whatever else it carries, and a label matches nothing but itself.
 
 - `--write`: updates the **Symbols** count of every catalog row, and appends a row for every label in use that the catalog does not list to its `## New labels` section. Never deletes a row; never changes a description.
 
@@ -20,18 +26,26 @@ Lists every label in use, with the number of tagged symbols and regions carrying
 
 Prints the slice of one or more labels, generated from the source: every tagged symbol and region carrying any of the labels, grouped by file, in the format described in [code-map-folder.md](code-map-folder.md).
 
+A label selects its family: `x` also takes `x-…` and `x--…` (so `demo` takes `demo-cli`), but never a name that merely starts with the same letters (`demo` does not take `demolition`). The comparison is case-sensitive. A selection that matches nothing prints nothing and exits `1`.
+
 - `--headings`: the compact form, without docstrings, comments or span source.
-- `--write`: writes `code-map/slices/<label>.md` for each label given; with no labels, regenerates the file of every label in use and deletes files for labels no longer in use. Always the full form.
+- `--write`: writes `code-map/slices/<label>.md` for each label given; with no labels, regenerates the file of every label in use and deletes files for labels no longer in use. Always the full form. Every label written must be a portable file name (no `<>:"/\|?*`, no control characters, and no two labels in use differing only in case); otherwise nothing is written.
 
 ## `read NAME`
 
-Prints one function, class or method from the source, with file line numbers, whether or not it is tagged. `NAME` is a symbol name, `Class.method`, or a block `id`.
+Prints one function, class or method from the source, with file line numbers, whether or not it is tagged. `NAME` is a symbol name, `Class.method`, or a block `id`. A symbol's lines run from its first decorator (Python) to its last line.
+
+A block `id` of a `kind=span` block reads the marked region: from the opening block's first line through the closing block's last line, blocks included. A `kind=ast` block's `id` reads the symbol it sits above.
 
 - `--file PATH`: restrict to one file when the name occurs in several (the error lists the candidates).
 - `--start N`, `--end N`: a window of file lines.
 - `--size`: the file, the line range and the size only.
 
-A symbol longer than 64 lines comes back as its first and last lines, with one row naming the omitted range; read it with `--start`/`--end`.
+A symbol longer than 64 lines comes back as its first and last lines, with one row naming the omitted range; read it with `--start`/`--end`:
+
+```
+... | ... 14 lines not shown (52-65); read them with --start 52 --end 65
+```
 
 ## `tag NAME LABEL... [--comment TEXT]`
 
@@ -47,13 +61,19 @@ Removes the labels from the symbol's block. Removing its last label deletes the 
 
 Reports, and exits `1` if it finds any:
 
-- a `kind=ast` block with no definition directly below it;
-- a span whose closing block is missing or whose `id` does not match;
+- a `kind=ast` block that attaches to nothing (a block above a TypeScript `interface`, `type` or `enum` is one; `kind=ast` in a SQL, shell or YAML file is one too, since those files support spans only);
+- a `kind=span` block whose closing block is missing or whose `id` does not match;
 - two blocks with the same `id` in one file;
-- a label in use that the catalog does not list, or a catalog row whose label is not in use;
+- two blocks on one symbol;
+- a label in use that the catalog does not list, a catalog row whose label is not in use, or a label listed in two rows;
 - a catalog count that differs from the real count;
-- a slice file that differs from what `slice --write` would write, a missing slice file, or one for a label no longer in use.
+- a catalog row with an empty description;
+- a slice file that differs from what `slice --write` would write, a missing slice file, or one for a label no longer in use;
+- a file that cannot be read or mapped;
+- JavaScript or TypeScript files holding blocks while the parser is missing.
+
+Without `code-map/CATALOG.md`, `check` says to run `init` and exits `1`.
 
 ## `init`
 
-First-time setup. Creates `code-map/CATALOG.md` from `assets/CATALOG.template.md` and an empty `code-map/slices/`, then runs `labels --write` so that any labels already in use get catalog rows. Refuses to overwrite an existing `code-map/CATALOG.md`.
+First-time setup. Creates `code-map/CATALOG.md` from `assets/CATALOG.template.md` and an empty `code-map/slices/`, then runs `labels --write` so that any labels already in use get catalog rows. Refuses to overwrite an existing `code-map/CATALOG.md`, and refuses when the JavaScript/TypeScript parser is needed (some file holds a block) but missing.

@@ -67,11 +67,11 @@ Labels: billing
 ````
 
 - One `#` heading per file, as a path relative to the repository root; files sorted by path.
-- One `##` heading per tagged symbol or region, in source order: its kind and its signature. Something tagged inside another tagged symbol (a method in a class, a region in a function) sits one heading level deeper, under it.
+- One `##` heading per tagged symbol or region, in source order: its kind and its signature. Something tagged inside another tagged symbol (a method in a class, a region in a function) sits one heading level deeper, under it. A tagged symbol's enclosing classes and functions appear above it as headings even when they carry no label of their own; in the full form they print their own docstring.
 - A `Labels:` line, then the block's `comment`, then the documentation found beside the block, in `text` fences: docstrings, JSDoc/TSDoc, comments directly above or below the block, and the source of spans marked `show_span=true`.
 - No line numbers, dates or absolute paths, so a slice file changes only when a tagged symbol's signature, labels, comment or documentation changes, and its diff in a commit shows exactly that.
 
-`slice LABEL --headings` prints the compact form (no documentation fences); the committed files are always the full form.
+`slice LABEL --headings` prints the compact form (no documentation fences; `Labels:` and the comment are kept); the committed files are always the full form.
 
 ## When the files are regenerated
 
