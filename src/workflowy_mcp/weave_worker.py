@@ -214,7 +214,7 @@ def _start_carto_heartbeat_after_adoption(
 #   role=ƒ _resolve_carto_file_relpath_for_progress(client, file_uuid),
 #   slice_labels=ra-carto-jobs,nexus-path-resolution-logic,
 #   kind=ast,
-#   comment=Server-side (worker) computation of the REPO-ROOT-RELATIVE path for a CARTO progress file_uuid, written into progress.current_file_relpath so the UUID widget status line can show a human path instead of a raw UUID (the browser DOM walk only works when that file node happens to be rendered; the worker always knows the path). Reuses resolve_cartographer_path_from_node (abs path + root_abs) + _portable_relpath; falls back to the basename for legacy absolute-Path file nodes with no Root: ancestor. Memoized per uuid; fully best-effort (never raises, never affects reconcile).,
+#   comment=Server-side (worker) computation of the REPO-ROOT-RELATIVE path for a CARTO progress file_uuid, written into progress.current_file_relpath so the UUID widget status line can show a human path instead of a raw UUID (the browser DOM walk only works when that file node happens to be rendered; the worker always knows the path). Delegates the composition (resolve_cartographer_path_from_node + _portable_relpath + basename fallback) to the ONE shared helper resolve_cartographer_file_relpath in api_client_nexus (U1, MasterSpec §5.4); keeps its memo. Fully best-effort (never raises, never affects reconcile).,
 # ]
 def _resolve_carto_file_relpath_for_progress(client, file_uuid: str) -> str | None:
     """Return a repo-root-relative display path for a CARTO progress file UUID.
@@ -242,36 +242,22 @@ def _resolve_carto_file_relpath_for_progress(client, file_uuid: str) -> str | No
 
     result: str | None = None
     try:
-        # Reuse the canonical path-segment-walking resolver (abs path +
-        # repo Root:) and the portable-relpath helper. Imported lazily so a
-        # resolution failure can never break worker import/startup.
+        # The composition itself lives in the ONE shared helper (U1, MasterSpec
+        # §5.4): resolver + portable relpath + basename fallback. Imported
+        # lazily so a resolution failure can never break worker import/startup.
         from workflowy_mcp.client.api_client_nexus import (
-            resolve_cartographer_path_from_node,
+            resolve_cartographer_file_relpath,
         )
-        import nexus_map_codebase as _carto
 
         all_nodes = client._get_nodes_export_cache_nodes() or []
         nodes_by_id = {
             str(n.get("id")): n for n in all_nodes if isinstance(n, dict) and n.get("id")
         }
-        resolved = resolve_cartographer_path_from_node(
-            node_id=str(file_uuid),
+        rel, _root_abs = resolve_cartographer_file_relpath(
+            file_node_id=str(file_uuid),
             nodes_by_id=nodes_by_id,
         )
-        abs_path = str(resolved.get("abs_path") or "")
-        root_abs = resolved.get("root_abs")
-        if abs_path:
-            rel = None
-            if root_abs:
-                rel = _carto._portable_relpath(abs_path, str(root_abs))
-            if rel:
-                # Normal repo-mapped case: repo-relative path, Root: omitted.
-                result = rel
-            else:
-                # No Root: ancestor (legacy absolute-Path: file node) OR the
-                # file is not under the repo root: show just the basename.
-                base = os.path.basename(abs_path.replace("\\", "/").rstrip("/"))
-                result = base or None
+        result = rel
     except Exception as e:  # noqa: BLE001 - cosmetic status only; never fail the run
         log_worker(
             f"_resolve_carto_file_relpath_for_progress: could not resolve relpath for "

@@ -5210,6 +5210,51 @@ def resolve_cartographer_path_from_node(
 
 
 # @beacon[
+#   id=auto-beacon@resolve_cartographer_file_relpath-t3wk,
+#   role=resolve_cartographer_file_relpath,
+#   slice_labels=nexus-path-resolution-logic,
+#   kind=ast,
+#   comment=THE ONE repository-relative path composition (U1, MasterSpec §5.4): the body of weave_worker._resolve_carto_file_relpath_for_progress moved here (beside resolve_cartographer_path_from_node), so the repository view and the CARTO progress worker share ONE composition -- the resolver over a passed nodes_by_id + _portable_relpath, with the basename fallback for legacy absolute-Path file nodes with no Root: ancestor. Returns (relative_path_or_basename_or_None, root_abs); the weave worker keeps its memo and delegates. Pure read over the cache dict; the only _portable_relpath call site in src/.,
+# ]
+def resolve_cartographer_file_relpath(
+    *,
+    file_node_id: str,
+    nodes_by_id: dict[str, dict[str, Any]],
+) -> tuple[str | None, str | None]:
+    """Compose a FILE node's repository-relative path over a passed cache map.
+
+    The ONE shared composition (U1, MasterSpec §5.4): Cartographer's
+    portability resolver (absolute ``Root:`` + relative ``Path:`` chain) plus
+    the portable forward-slash relpath, with the basename fallback for a
+    legacy absolute-``Path:`` file node that has no ``Root:`` ancestor to be
+    relative to. Returns ``(relative_path_or_basename_or_None, root_abs)`` --
+    the second element is the resolved repository root (``None`` for a
+    root-less legacy file), which the repository view needs for its
+    one-repository check (§4.8). Best-effort: unresolvable inputs return
+    ``(None, root_abs_or_None)`` and never raise for shape problems; a
+    resolver exception propagates (callers frame their own policy).
+    """
+    resolved = resolve_cartographer_path_from_node(
+        node_id=str(file_node_id),
+        nodes_by_id=nodes_by_id,
+    )
+    abs_path = str(resolved.get("abs_path") or "")
+    root_abs = resolved.get("root_abs")
+    root_abs_str = str(root_abs) if root_abs else None
+    if not abs_path:
+        return None, root_abs_str
+    rel = None
+    if root_abs_str:
+        rel = _import_cartographer_module()._portable_relpath(abs_path, root_abs_str)
+    if rel:
+        return rel, root_abs_str
+    # No Root: ancestor (legacy absolute-Path: file node) OR the file is not
+    # under the repo root: fall back to the bare basename.
+    base = os.path.basename(abs_path.replace("\\", "/").rstrip("/"))
+    return (base or None), root_abs_str
+
+
+# @beacon[
 #   id=carto-rev-mat@resolve_new_markdown_dir_from_ancestors,
 #   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,
 #   kind=ast,
@@ -6036,6 +6081,138 @@ def _render_anchor_tree_raw_text(
 # design, not a misplacement. A future cleanup would extract the stateless
 # render/preview helpers into a free-function module to dissolve the smell.
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# THE ONE note parse (U1, MasterSpec §5.3): the identity-block loop of
+# WorkFlowyClientNexus._strip_cartographer_metadata_from_note_for_preview,
+# split (moved, not copied) into this pure parse function. It returns the
+# note as an ordered stream of items -- ("line", text) for every body line,
+# ("beacon", record) for every BEACON ( / @beacon[ block (the record its
+# key->value map: id / role / slice_labels / kind / show_span / comment --
+# the last-seen ``comment:``/``comments:`` value), and ("md_path", lines)
+# for every MD_PATH block (its heading lines, ``#`` runs included). The
+# stripper is a formatter over this stream; the repository-view projection
+# (§4) reads labels, comment, title and body parts from the SAME parse, so
+# there is exactly one identity-block loop in the file.
+# ---------------------------------------------------------------------------
+def parse_cartographer_note_for_preview(note: str) -> list[tuple[str, Any]]:
+    """Parse a cache note into its ordered body/beacon/md_path item stream.
+
+    Pure; no I/O. ``note`` that is not a non-empty string yields ``[]``.
+    Body lines keep their raw text (no strip, no trim); blank-line and
+    trimming policy belong to the formatter, not the parse.
+    """
+    if not isinstance(note, str) or not note:
+        return []
+    lines = note.splitlines()
+    items: list[tuple[str, Any]] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        s = lines[i].strip()
+
+        # Markdown heading identity block at note top.
+        if s == "MD_PATH:" or s.startswith("MD_PATH:"):
+            block_start = i + 1
+            i += 1
+            found_sep_md = False
+            while i < n:
+                if lines[i].strip() == "---":
+                    i += 1
+                    found_sep_md = True
+                    break
+                i += 1
+            block_end = (i - 1) if found_sep_md else i
+            items.append(("md_path", lines[block_start:block_end]))
+            continue
+
+        # Python/JS/TS AST identity line.
+        if s.startswith("AST_QUALNAME:"):
+            i += 1
+            if i < n and lines[i].strip() == "---":
+                i += 1
+            continue
+
+        # BEACON metadata block rendered into Workflowy notes.
+        if s.startswith("BEACON (") or s.startswith("@beacon["):
+            i += 1
+            # Common form ends with an explicit --- separator.
+            found_sep = False
+            record: dict[str, str] = {}
+            while i < n:
+                t = lines[i].strip()
+                if t == "---":
+                    i += 1
+                    found_sep = True
+                    break
+                if t.startswith("comment:"):
+                    record["comment"] = t.split(":", 1)[1].strip()
+                elif t.startswith("comments:"):
+                    record["comment"] = t.split(":", 1)[1].strip()
+                # Fallback for code AST notes with no explicit separator:
+                # consume canonical beacon key lines and blank padding, then stop.
+                if t and not any(
+                    t.startswith(prefix)
+                    for prefix in (
+                        "id:",
+                        "role:",
+                        "slice_labels:",
+                        "kind:",
+                        "show_span:",
+                        "comment:",
+                        "comments:",
+                    )
+                ):
+                    break
+                if t.startswith("id:"):
+                    record["id"] = t.split(":", 1)[1].strip()
+                elif t.startswith("role:"):
+                    record["role"] = t.split(":", 1)[1].strip()
+                elif t.startswith("slice_labels:"):
+                    record["slice_labels"] = t.split(":", 1)[1].strip()
+                elif t.startswith("kind:"):
+                    record["kind"] = t.split(":", 1)[1].strip()
+                elif t.startswith("show_span:"):
+                    record["show_span"] = t.split(":", 1)[1].strip()
+                i += 1
+            if found_sep:
+                # Drop at most one blank line after generated metadata.
+                if i < n and not lines[i].strip():
+                    i += 1
+            items.append(("beacon", record))
+            continue
+
+        # SPAN TEXT is intentionally treated as content, not metadata.
+        # See the module docstring above; the previous early-break here
+        # was based on a theoretical claim, not empirical evidence, and
+        # actively broke the source-code Markdown-preview use case Dan
+        # was iterating on. Do not re-add an early break here without an
+        # explicit opt-in flag and an empirical justification on a real
+        # GLIMPSE slice.
+
+        items.append(("line", lines[i]))
+        i += 1
+    return items
+
+
+def _repository_view_span(text: str) -> str:
+    """span(t) (MasterSpec §4.3): t between backtick runs one longer than the
+    longest backtick run inside t, with one space of padding on both sides
+    when t starts or ends with a backtick. The ONE span composer of the
+    repository view (file headings and every entry title)."""
+    longest = 0
+    run = 0
+    for ch in text:
+        if ch == "`":
+            run += 1
+            if run > longest:
+                longest = run
+        else:
+            run = 0
+    fence = "`" * (longest + 1)
+    pad = " " if (text.startswith("`") or text.endswith("`")) else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
+
+
 class WorkFlowyClientNexus(WorkFlowyClientEtch):
     """NEXUS pipeline operations - extends Etch."""
 
@@ -6080,7 +6257,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=_strip_cartographer_metadata_from_note_for_preview(note: str),
     #   slice_labels=nexus--md-preview,
     #   kind=ast,
-    #   comment=Ignite,
+    #   comment=Formatter over the ONE note parse (parse_cartographer_note_for_preview, U1 §5.3): strips MD_PATH/AST_QUALNAME/BEACON blocks and re-emits the block's comment as a 'comment: X' line, byte-identical to the pre-split loop (pinned by tests/test_repository_view_stripper_characterization.py); the repository view reads labels/comment/body parts from the same parse.,
     # ]
     @staticmethod
     def _strip_cartographer_metadata_from_note_for_preview(
@@ -6110,87 +6287,31 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         check on a Markdown / 99-file Historic Arc slice showed zero size
         delta from removing SPAN TEXT. On a source-code span-heavy slice the
         delta was substantial, but Dan's actual desired use of the Markdown
-        preview path (including source-code beacon slices) DOES want SPAN
-        TEXT visible. Stripping it broke the very thing Dan was iterating on.
+        preview path (including source-code beacon slices) DOES want SPAN TEXT
+        visible. Stripping it broke the very thing Dan was iterating on.
         Decision: SPAN TEXT is treated as content, not metadata. It is
         preserved by this helper.
+
+        U1 (MasterSpec §5.3): the identity-block loop itself was SPLIT (moved,
+        not copied) into the module-level :func:`parse_cartographer_note_for_preview`;
+        this method is now a FORMATTER over that one parse. Output is
+        byte-identical to the previous in-line loop for every input (pinned by
+        tests/test_repository_view_stripper_characterization.py), and the
+        repository view reads its labels / comment / body parts from the same
+        parse instead of a second one.
         """
-        if not isinstance(note, str) or not note:
-            return ""
-        lines = note.splitlines()
+        items = parse_cartographer_note_for_preview(note)
         out: list[str] = []
-        i = 0
-        n = len(lines)
-        while i < n:
-            s = lines[i].strip()
-
-            # Markdown heading identity block at note top.
-            if s == "MD_PATH:" or s.startswith("MD_PATH:"):
-                i += 1
-                while i < n:
-                    if lines[i].strip() == "---":
-                        i += 1
-                        break
-                    i += 1
+        for kind, payload in items:
+            if kind == "line":
+                out.append(payload)
+            elif kind == "md_path":
                 continue
-
-            # Python/JS/TS AST identity line.
-            if s.startswith("AST_QUALNAME:"):
-                i += 1
-                if i < n and lines[i].strip() == "---":
-                    i += 1
-                continue
-
-            # BEACON metadata block rendered into Workflowy notes.
-            if s.startswith("BEACON (") or s.startswith("@beacon["):
-                i += 1
-                # Common form ends with an explicit --- separator.
-                found_sep = False
-                _beacon_comment: str | None = None
-                while i < n:
-                    t = lines[i].strip()
-                    if t == "---":
-                        i += 1
-                        found_sep = True
-                        break
-                    if t.startswith("comment:"):
-                        _beacon_comment = t.split(":", 1)[1].strip()
-                    elif t.startswith("comments:"):
-                        _beacon_comment = t.split(":", 1)[1].strip()
-                    # Fallback for code AST notes with no explicit separator:
-                    # consume canonical beacon key lines and blank padding, then stop.
-                    if t and not any(
-                        t.startswith(prefix)
-                        for prefix in (
-                            "id:",
-                            "role:",
-                            "slice_labels:",
-                            "kind:",
-                            "show_span:",
-                            "comment:",
-                            "comments:",
-                        )
-                    ):
-                        break
-                    i += 1
-                if found_sep:
-                    # Drop at most one blank line after generated metadata.
-                    if i < n and not lines[i].strip():
-                        i += 1
-                if preserve_beacon_comment and _beacon_comment:
-                    out.append(f"comment: {_beacon_comment}")
-                continue
-
-            # SPAN TEXT is intentionally treated as content, not metadata.
-            # See the module docstring above; the previous early-break here
-            # was based on a theoretical claim, not empirical evidence, and
-            # actively broke the source-code Markdown-preview use case Dan
-            # was iterating on. Do not re-add an early break here without an
-            # explicit opt-in flag and an empirical justification on a real
-            # GLIMPSE slice.
-
-            out.append(lines[i])
-            i += 1
+            else:  # beacon record
+                if preserve_beacon_comment:
+                    value = payload.get("comment")
+                    if value:
+                        out.append(f"comment: {value}")
 
         # Trim only outer blank lines created by stripping metadata.
         while out and not out[0].strip():
@@ -6739,7 +6860,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=carto-rev-md-preview@materialize-from-document-forest,
     #   slice_labels=nexus--md-preview,glimpse-render,
     #   kind=ast,
-    #   comment=Phase 0.5 Step 5 (ap:EXECLDG) the SHARED MATERIALIZER CORE: build a MaterializedRenderDocument from a concrete document_forest + a (canonical or None) focus. This is the ONE place row construction, focus resolution (exact-or-error), render_forest construction, and render-forest-keyed policy live -- the producers (render_stage2_filter_sort, _render_slice_row_view, compose_markdown_modal_view, the DOM-capture dispatch, and -- Unit C, ap:W53A69 -- the bare live-DOM GLIMPSE compose in workflowy_glimpse, BOTH its in-memory and output_file-fallback sites) differ ONLY in how they obtain document_forest and converge here. OWNS: (1) document_rows via _iter_markdown_focus_rows over the UNPRUNED document_forest (focus never shrinks the top-half list); (2) focus resolution via _resolve_focus_index_path + _node_uuid_at_index_path round-trip -- a canonical focus that fails to resolve raises FocusResolutionError (exact-or-error §5-Correction#3/§9; NO whole-document / first-occurrence / uuid-set degrade), a root-row focus (top-level node, empty ancestor_path) is treated as the whole rooted document, and None renders the whole document; (3) render_forest via a NOTE-PRESERVING option-Y builder (_focused_render_forest_with_origin) that keeps every retained note INTACT (v3.1 hazard-a) and records each render node's ORIGIN document index_path so policy can be re-keyed exactly; (4) policy_by_occurrence: rebase VALUES computed from the UNPRUNED document_forest (hazard-b immune) then RE-KEYED to render-forest coords via the origin map (v3.3 #2) -- NOT recomputed over the pruned tree (which would lose an off-path sibling's shallower depth) -- PLUS the cause-labeled body-suppression sets: breadcrumb (focus spine, occurrence-keyed), deprecated (uuid-keyed), and, when the producer passes chronological=True, the U6 CHRONOLOGICAL-ANCESTOR cause (ap:E03BN3, Dan's ruling 'any chronological sort of any form never displays ancestor notes'): the occurrence/index-path-keyed STRICT PREFIXES of collect_leaf_branches(render_forest) -- every non-leaf of the FINAL forest (root included when non-leaf) renders heading-only, leaf notes print, computed ONLY here (never uuid-keyed, never producer-side; the ancestor_notes teaching opt-out is folded into the boolean by the producer) -- and, when the producer passes lens_scaffold_ids ([ap:I506WY], unit 5g), the LENS-SCAFFOLD-ANCESTOR cause: the NON-LEAF occurrences of those ids (the connective scaffolding above a lens's input roots, computed once by lens_engine.lens_scaffold_ancestor_ids) render heading-only EVEN IN DOCUMENT order, input roots and their subtrees unaffected; occurrence/index-path keyed exactly like the chronological cause, computed ONLY here; the ancestor_notes opt-out is folded producer-side so an overridden lens render passes nothing and stays byte-identical; (5) focused node_count/depth over render_forest. Pure: builds shadow dicts; the input document_forest is never mutated. WIRED since Phase 0.5 Steps 6-12b (ap:S12BREMAIN / ap:S12BSURG): every production render path materializes through it, and the composer (_build_markdown_preview_from_tree) is focus-agnostic, consuming render_forest + policy_by_occurrence. The policy also carries the producer-built source-graph facts (direct_child_counts / uuid_prefix_collisions / full_uuid_headings and -- [ap:UH0UOU] -- source_metrics, the four-field headings-vocabulary index each producer builds once from its pinned cache map and forwards through the source_metrics param).,
+    #   comment=Phase 0.5 Step 5 (ap:EXECLDG) the SHARED MATERIALIZER CORE: build a MaterializedRenderDocument from a concrete document_forest + a (canonical or None) focus. repository_view=True (U1) sets the composer's G1-G3 policy flag on the policy this method builds (the other two RenderPolicy constructions are untouched). repository_view=True (U1) sets the composer's G1-G3 policy flag on the policy this method builds (the other two RenderPolicy constructions are untouched). This is the ONE place row construction, focus resolution (exact-or-error), render_forest construction, and render-forest-keyed policy live -- the producers (render_stage2_filter_sort, _render_slice_row_view, compose_markdown_modal_view, the DOM-capture dispatch, and -- Unit C, ap:W53A69 -- the bare live-DOM GLIMPSE compose in workflowy_glimpse, BOTH its in-memory and output_file-fallback sites) differ ONLY in how they obtain document_forest and converge here. OWNS: (1) document_rows via _iter_markdown_focus_rows over the UNPRUNED document_forest (focus never shrinks the top-half list); (2) focus resolution via _resolve_focus_index_path + _node_uuid_at_index_path round-trip -- a canonical focus that fails to resolve raises FocusResolutionError (exact-or-error §5-Correction#3/§9; NO whole-document / first-occurrence / uuid-set degrade), a root-row focus (top-level node, empty ancestor_path) is treated as the whole rooted document, and None renders the whole document; (3) render_forest via a NOTE-PRESERVING option-Y builder (_focused_render_forest_with_origin) that keeps every retained note INTACT (v3.1 hazard-a) and records each render node's ORIGIN document index_path so policy can be re-keyed exactly; (4) policy_by_occurrence: rebase VALUES computed from the UNPRUNED document_forest (hazard-b immune) then RE-KEYED to render-forest coords via the origin map (v3.3 #2) -- NOT recomputed over the pruned tree (which would lose an off-path sibling's shallower depth) -- PLUS the cause-labeled body-suppression sets: breadcrumb (focus spine, occurrence-keyed), deprecated (uuid-keyed), and, when the producer passes chronological=True, the U6 CHRONOLOGICAL-ANCESTOR cause (ap:E03BN3, Dan's ruling 'any chronological sort of any form never displays ancestor notes'): the occurrence/index-path-keyed STRICT PREFIXES of collect_leaf_branches(render_forest) -- every non-leaf of the FINAL forest (root included when non-leaf) renders heading-only, leaf notes print, computed ONLY here (never uuid-keyed, never producer-side; the ancestor_notes teaching opt-out is folded into the boolean by the producer) -- and, when the producer passes lens_scaffold_ids ([ap:I506WY], unit 5g), the LENS-SCAFFOLD-ANCESTOR cause: the NON-LEAF occurrences of those ids (the connective scaffolding above a lens's input roots, computed once by lens_engine.lens_scaffold_ancestor_ids) render heading-only EVEN IN DOCUMENT order, input roots and their subtrees unaffected; occurrence/index-path keyed exactly like the chronological cause, computed ONLY here; the ancestor_notes opt-out is folded producer-side so an overridden lens render passes nothing and stays byte-identical; (5) focused node_count/depth over render_forest. Pure: builds shadow dicts; the input document_forest is never mutated. WIRED since Phase 0.5 Steps 6-12b (ap:S12BREMAIN / ap:S12BSURG): every production render path materializes through it, and the composer (_build_markdown_preview_from_tree) is focus-agnostic, consuming render_forest + policy_by_occurrence. The policy also carries the producer-built source-graph facts (direct_child_counts / uuid_prefix_collisions / full_uuid_headings and -- [ap:UH0UOU] -- source_metrics, the four-field headings-vocabulary index each producer builds once from its pinned cache map and forwards through the source_metrics param).,
     # ]
     def materialize_from_document_forest(
         cls,
@@ -6753,6 +6874,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         chronological: bool = False,
         lens_scaffold_ids: "set[str] | frozenset[str] | None" = None,
         source_metrics: "dict[str, dict[str, dict[str, int]]] | None" = None,
+        # REPOSITORY VIEW (U1, MasterSpec §5.7): the result-side policy flag.
+        # Set ONLY here on the policy this method builds; the other two
+        # RenderPolicy constructions are untouched and keep the default
+        # False, so their renders stay byte-identical.
+        repository_view: bool = False,
     ) -> Any:
         """Build a ``MaterializedRenderDocument`` from a document forest + focus.
 
@@ -7188,6 +7314,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # the pinned cache; the composer's ONE heading-metadata emitter
             # consumes it, exempting managed source lines).
             source_metrics=source_metrics,
+            # REPOSITORY VIEW (U1, §5.7): the composer's G1–G3 gates read
+            # this flag off the policy; False (every other construction)
+            # is today's bytes exactly.
+            repository_view=bool(repository_view),
         )
 
         # (5) FOCUSED STATS over render_forest.
@@ -7208,6 +7338,351 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             node_count=node_count,
             depth=depth,
         )
+
+    # @beacon[
+    #   id=auto-beacon@_repository_view_forest-rv01,
+    #   role=WorkFlowyClientNexus._repository_view_forest,
+    #   slice_labels=glimpse-render,nexus--md-preview,
+    #   kind=ast,
+    #   comment=THE repository-view projection (U1, MasterSpec §5.5, [ap:YGYP2O] §4): turns the Stage-2 forest into the clean commit document's forest BEFORE the one composer -- one top-level node per file (name = the spanned repository-relative path), each mapped entry (AST_QUALNAME/BEACON/MD_PATH first line under a file Path: header) as kind + span(title) with its labels, comment and (full mode) fenced SPAN TEXT/CONTEXT COMMENTS parts, virtual groups and folders spliced out, files sorted by path, non-source nodes left out and counted. Reads labels/comment/body/title from the ONE note parse; paths from the ONE relpath helper over the pinned cache; refuses a multi-root render. Returns (projected_forest, left_out, ap_ids_removed, error_or_None) -- a forest, never a document; builds shadow dicts and never mutates the cache or the input forest.,
+    # ]
+    @classmethod
+    def _repository_view_forest(
+        cls,
+        forest: list[dict[str, Any]] | None,
+        *,
+        cache_by_id: dict[str, dict[str, Any]],
+        headings_only: bool,
+    ) -> tuple[list[dict[str, Any]], int, int, str | None]:
+        """Project a Stage-2 forest into the repository-view forest (§4).
+
+        The ONE projection in front of the composer (A1): it changes the
+        forest the composer is handed and nothing else. Returns
+        ``(projected_forest, left_out, ap_ids_removed, error)`` where
+        ``error`` is the §4.8 multi-root teaching refusal (forest ``[]``).
+
+        Pure: shadow dicts only; the input forest and ``cache_by_id`` are
+        never mutated. A forest, never a document (N1).
+        """
+        if not forest:
+            return [], 0, 0, None
+
+        from ..f8_slice_policy import build_selected_subtree_from_cache
+        from ..snippet_view import _tier_fence_for
+
+        carto = _import_cartographer_module()
+
+        # ---- §4.6 Anchor Point removal (one counting implementation) ----
+        _ap_token_re = re.compile(
+            r"\[ap:[0-9A-Za-z]+\]|"
+            r"(?<![0-9A-Za-z_])ap:(?=[0-9A-Z]*[A-Z])[0-9A-Z]{3,}(?![0-9A-Za-z_])"
+        )
+        ap_removed_total = 0
+
+        def strip_ap_tokens(text: str) -> str:
+            """Remove each AP token plus ONE immediately preceding space/tab."""
+            nonlocal ap_removed_total
+            if not isinstance(text, str) or not text or "ap:" not in text:
+                return text
+            out: list[str] = []
+            pos = 0
+            for m in _ap_token_re.finditer(text):
+                s, e = m.span()
+                piece = text[pos:s]
+                if s > pos and text[s - 1] in (" ", "\t"):
+                    piece = piece[:-1]
+                out.append(piece)
+                ap_removed_total += 1
+                pos = e
+            out.append(text[pos:])
+            return "".join(out)
+
+        # ---- §4.1 entry detection --------------------------------------
+        _ENTRY_MARKERS = ("AST_QUALNAME:", "BEACON (", "MD_PATH:")
+
+        def first_line_has_entry_marker(note: str) -> bool:
+            if not note:
+                return False
+            return note.split("\n", 1)[0].strip().startswith(_ENTRY_MARKERS)
+
+        def find_file_node(node_id: str) -> str | None:
+            """The first Path:/Root: header up the cache walk; a file Path:."""
+            nid: str | None = node_id
+            seen: set[str] = set()
+            while nid:
+                if nid in seen:
+                    return None
+                seen.add(nid)
+                node = cache_by_id.get(nid)
+                if node is None:
+                    return None
+                header = _extract_path_header_from_note(str(node.get("note") or ""))
+                if header is not None:
+                    kind, value = header
+                    if kind == "Path" and _path_value_looks_like_any_file(value):
+                        return nid
+                    return None
+                nid = str(node.get("parent_id") or "") or None
+            return None
+
+        # E: the forest's entries (§4.7). Enclosing entries (§4.2) join R.
+        entry_file_of: dict[str, str] = {}
+        forest_ids: set[str] = set()
+
+        def collect_forest(nodes: list[dict[str, Any]] | None) -> None:
+            for node in nodes or []:
+                if not isinstance(node, dict):
+                    continue
+                nid = str(node.get("id") or node.get("uuid") or "")
+                if nid:
+                    forest_ids.add(nid)
+                note = str(node.get("note") or "")
+                if nid and first_line_has_entry_marker(note) and nid not in entry_file_of:
+                    file_id = find_file_node(nid)
+                    if file_id is not None:
+                        entry_file_of[nid] = file_id
+                collect_forest(node.get("children") or [])
+
+        collect_forest(forest)
+
+        # ---- §4.7 left-out count (L) -----------------------------------
+        left_out = 0
+
+        def count_left_out(nodes: list[dict[str, Any]] | None) -> bool:
+            nonlocal left_out
+            has_entry_below = False
+            for node in nodes or []:
+                if not isinstance(node, dict):
+                    continue
+                child_has = count_left_out(node.get("children") or [])
+                nid = str(node.get("id") or node.get("uuid") or "")
+                is_entry = nid in entry_file_of
+                if is_entry or child_has:
+                    has_entry_below = True
+                else:
+                    left_out += 1
+            return has_entry_below
+
+        count_left_out(forest)
+
+        # ---- §4.2 R: the forest's entries plus their enclosing entries --
+        r_ids: set[str] = set(entry_file_of.keys())
+
+        def collect_enclosing(entry_id: str, file_id: str) -> None:
+            nid = str(cache_by_id.get(entry_id, {}).get("parent_id") or "") or None
+            seen: set[str] = set()
+            while nid and nid != file_id:
+                if nid in seen:
+                    break
+                seen.add(nid)
+                node = cache_by_id.get(nid)
+                if node is None:
+                    break
+                if first_line_has_entry_marker(str(node.get("note") or "")):
+                    r_ids.add(nid)
+                nid = str(node.get("parent_id") or "") or None
+
+        for entry_id, file_id in entry_file_of.items():
+            collect_enclosing(entry_id, file_id)
+
+        # ---- per-file paths, the §4.8 one-repository check, and sorting --
+        file_ids = sorted({fid for fid in entry_file_of.values()})
+        rel_by_file: dict[str, str] = {}
+        root_by_file: dict[str, str | None] = {}
+        for file_id in file_ids:
+            rel, root_abs = resolve_cartographer_file_relpath(
+                file_node_id=file_id,
+                nodes_by_id=cache_by_id,
+            )
+            rel_by_file[file_id] = rel or ""
+            root_by_file[file_id] = root_abs
+        distinct_roots = sorted(
+            {root_by_file[fid] for fid in file_ids},
+            key=lambda r: (r is None, r or ""),
+        )
+        if len(distinct_roots) > 1:
+            names = ", ".join(r if r else "(no Root: ancestor)" for r in distinct_roots)
+            return [], left_out, ap_removed_total, (
+                "repository_view renders one repository at a time: the "
+                f"selected files resolve under {len(distinct_roots)} different "
+                f"map roots ({names}). Two maps can collide on relative "
+                "paths, so rerun with a narrower root_handle whose subtree "
+                "belongs to a single repository."
+            )
+
+        ordered_file_ids = sorted(file_ids, key=lambda fid: rel_by_file[fid])
+
+        # ---- §4.3/§4.4/§4.5 entry display ------------------------------
+        def section_title_from_md_path(items: list[tuple[str, Any]]) -> str:
+            for _kind, payload in items:
+                if _kind != "md_path":
+                    continue
+                hash_lines = [
+                    str(line).strip()
+                    for line in payload
+                    if str(line).strip().startswith("#")
+                ]
+                if hash_lines:
+                    title = hash_lines[-1].lstrip("#")
+                    if title.startswith(" "):
+                        title = title[1:]
+                    return strip_ap_tokens(title).strip()
+            return ""
+
+        def cut_body_parts(items: list[tuple[str, Any]]) -> list[list[str]]:
+            """§4.5: body lines cut at SPAN TEXT: / CONTEXT COMMENTS (…) headers."""
+            parts: list[list[str]] = []
+            current: list[str] = []
+            for kind, payload in items:
+                if kind != "line":
+                    continue
+                stripped = str(payload).strip()
+                if stripped == "SPAN TEXT:" or re.fullmatch(
+                    r"CONTEXT COMMENTS \(.*\):", stripped
+                ):
+                    if current:
+                        parts.append(current)
+                        current = []
+                    continue
+                current.append(str(payload))
+            if current:
+                parts.append(current)
+            trimmed: list[list[str]] = []
+            for part in parts:
+                while part and not part[0].strip():
+                    part.pop(0)
+                while part and not part[-1].strip():
+                    part.pop()
+                if part:
+                    trimmed.append([strip_ap_tokens(line) for line in part])
+            return trimmed
+
+        def build_entry_display(
+            walk_node: dict[str, Any], parent_entry_kind: str | None
+        ) -> tuple[str, str]:
+            """The heading text and the §4.4/§4.5 note body for one entry."""
+            nid = str(walk_node.get("id") or "")
+            note = str(walk_node.get("note") or "")
+            items = parse_cartographer_note_for_preview(note)
+            base, _tags = carto.split_name_and_tags(str(walk_node.get("name") or ""))
+            base = strip_ap_tokens(base).strip()
+            tokens = base.split()
+            first = tokens[0] if tokens else ""
+            rest = tokens[1:]
+
+            beacon_records = [payload for kind, payload in items if kind == "beacon"]
+            first_record = beacon_records[0] if beacon_records else {}
+            raw_labels = first_record.get("slice_labels") or ""
+            labels = (
+                [t[1:] for t in carto._slice_label_tags(raw_labels).split()]
+                if raw_labels
+                else []
+            )
+            comment_text = strip_ap_tokens(first_record.get("comment") or "").strip()
+
+            marker = note.split("\n", 1)[0].strip()
+            if marker.startswith("MD_PATH:"):
+                title = section_title_from_md_path(items) or base or "section"
+                heading = f"section {title}"
+            elif marker.startswith("BEACON ("):
+                title = " ".join(rest).strip() or "span-beacon"
+                heading = f"region {_repository_view_span(title)}"
+            elif first == carto.EMOJI_CLASS:
+                if rest and rest[0] in ("class", "interface", "type", "enum"):
+                    kind = rest[0]
+                    title = " ".join(rest[1:]).strip()
+                else:
+                    kind = "class"
+                    title = " ".join(rest).strip()
+                heading = f"{kind} {_repository_view_span(title)}"
+            elif first == carto.EMOJI_FUNC:
+                if rest and rest[0] in ("function", "method", "const", "let", "var"):
+                    kind = rest[0]
+                    title = " ".join(rest[1:]).strip()
+                elif parent_entry_kind in ("class", "interface"):
+                    kind = "method"
+                    title = " ".join(rest).strip()
+                else:
+                    kind = "function"
+                    title = " ".join(rest).strip()
+                heading = f"{kind} {_repository_view_span(title)}"
+            elif first == carto.EMOJI_ASYNC:
+                if parent_entry_kind in ("class", "interface"):
+                    kind = "async method"
+                else:
+                    kind = "async function"
+                title = " ".join(rest).strip()
+                heading = f"{kind} {_repository_view_span(title)}"
+            elif first == carto.EMOJI_CONST:
+                heading = f"constant {_repository_view_span(' '.join(rest).strip())}"
+            else:
+                heading = f"symbol {_repository_view_span(base)}"
+
+            pieces: list[str] = []
+            if labels:
+                pieces.append("Labels: " + ", ".join(labels))
+            if comment_text:
+                pieces.append(comment_text)
+            if not headings_only:
+                for part_lines in cut_body_parts(items):
+                    fence = _tier_fence_for(part_lines)
+                    pieces.append(
+                        fence + "text\n" + "\n".join(part_lines) + "\n" + fence
+                    )
+            body = "\n\n".join(pieces)
+            # The uuid rides the projected node so body-suppression policies
+            # (a surviving --deprecated entry) key on the ORIGINAL id.
+            _ = nid
+            return heading, body
+
+        def project_children(
+            walk_node: dict[str, Any], parent_entry_kind: str | None
+        ) -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            for child in walk_node.get("children") or []:
+                if not isinstance(child, dict):
+                    continue
+                cid = str(child.get("id") or "")
+                if cid in r_ids:
+                    heading, body = build_entry_display(child, parent_entry_kind)
+                    out.append(
+                        {
+                            "id": cid,
+                            "name": heading,
+                            "note": body,
+                            "children": project_children(child, _kind_of(heading)),
+                        }
+                    )
+                else:
+                    # §4.2 splice: virtual groups / Vue sections / plain
+                    # containers take their children's place.
+                    out.extend(project_children(child, parent_entry_kind))
+            return out
+
+        def _kind_of(heading: str) -> str | None:
+            word = heading.split(" ", 1)[0] if heading else ""
+            return word or None
+
+        # ---- assemble the projected forest ------------------------------
+        projected: list[dict[str, Any]] = []
+        for file_id in ordered_file_ids:
+            subtree = build_selected_subtree_from_cache(
+                cache_by_id,
+                file_id,
+                lambda node: str(node.get("id") or "") in r_ids,
+                exclude_completed=False,
+            )
+            if subtree is None:
+                continue
+            projected.append(
+                {
+                    "id": file_id,
+                    "name": _repository_view_span(rel_by_file[file_id]),
+                    "note": "",
+                    "children": project_children(subtree, None),
+                }
+            )
+        return projected, left_out, ap_removed_total, None
 
     @staticmethod
     # @beacon[
@@ -7519,7 +7994,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=ƒ _build_markdown_preview_from_tree(cls, nodes),
     #   slice_labels=nexus--md-preview,glimpse-render,
     #   kind=ast,
-    #   comment=Unified interleaved markdown-preview walk for GLIMPSE markdown mode + output_file write AND the docked Markdown modal (via compose_markdown_modal_view). Renders Markdown-mapped files (per-file H1 rebase) AND non-Markdown structural subtrees in one pass, with file-exit re-anchoring and MARKDOWN reset sentinel. The root_in_non_md_file seed (default False) lets a caller mark the render ROOT as living inside a non-Markdown source file when its FILE node is above the received tree (zoom-inside-.py fix) so source '#'-comment notes are not mis-promoted to headings; visible in-tree file boundaries still re-seed their own subtrees. SOLE renderer (the JS twin collectVisibleMarkdownTree was deleted July 2026). Headings-only [id] tokens print the node's SHORT resolver-compatible handle (8 hex, lengthened just enough when ambiguous across the policy's uuid_prefix_collisions index; the full_uuids opt-in rides RenderPolicy.full_uuid_headings) -- the ONE heading-id emission site ([ap:0M6VP8], CF-22/O3). The same headings-only emission point composes the END-OF-LINE METADATA ([ap:UH0UOU]) through the ONE emitter _headings_line_metadata_suffix: dock.peek's four-field vocabulary (▸children · desc:N · self: · tree:) from RenderPolicy.source_metrics, the legacy child-count-only suffix without an index, and NOTHING on a managed source line (Cartographer/beacon markers in the note's first line).,
+    #   comment=Unified interleaved markdown-preview walk for GLIMPSE markdown mode + output_file write AND the docked Markdown modal (via compose_markdown_modal_view). REPOSITORY VIEW (U1): a policy carrying repository_view=True gates G1 (heading text = name verbatim -- no DOM strip, no [id], no metrics), G2 (every node classified structural -- no file branch/---, no MD-heading branch, no sentinel, no breadcrumb) and G3 (the body is the note verbatim -- no metadata strip, no hazard fence, no embedded-Markdown), honouring the above_leaf/body_suppressed gates; False (every other policy) is byte-identical. REPOSITORY VIEW (U1): a policy carrying repository_view=True gates G1 (heading text = name verbatim -- no DOM strip, no [id], no metrics), G2 (every node classified structural -- no file branch/---, no MD-heading branch, no sentinel, no breadcrumb) and G3 (the body is the note verbatim -- no metadata strip, no hazard fence, no embedded-Markdown), honouring the above_leaf/body_suppressed gates; False (every other policy) is byte-identical. Renders Markdown-mapped files (per-file H1 rebase) AND non-Markdown structural subtrees in one pass, with file-exit re-anchoring and MARKDOWN reset sentinel. The root_in_non_md_file seed (default False) lets a caller mark the render ROOT as living inside a non-Markdown source file when its FILE node is above the received tree (zoom-inside-.py fix) so source '#'-comment notes are not mis-promoted to headings; visible in-tree file boundaries still re-seed their own subtrees. SOLE renderer (the JS twin collectVisibleMarkdownTree was deleted July 2026). Headings-only [id] tokens print the node's SHORT resolver-compatible handle (8 hex, lengthened just enough when ambiguous across the policy's uuid_prefix_collisions index; the full_uuids opt-in rides RenderPolicy.full_uuid_headings) -- the ONE heading-id emission site ([ap:0M6VP8], CF-22/O3). The same headings-only emission point composes the END-OF-LINE METADATA ([ap:UH0UOU]) through the ONE emitter _headings_line_metadata_suffix: dock.peek's four-field vocabulary (▸children · desc:N · self: · tree:) from RenderPolicy.source_metrics, the legacy child-count-only suffix without an index, and NOTHING on a managed source line (Cartographer/beacon markers in the note's first line).,
     # ]
     @classmethod
     def _build_markdown_preview_from_tree(
@@ -7720,6 +8195,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         _body_suppressed_ids: set[str] = (
             set(body_suppressed_ids) if body_suppressed_ids else set()
         )
+
+        # REPOSITORY VIEW (U1, MasterSpec §5.7): the three gates G1–G3 below
+        # read the policy flag ONCE. False (every policy the materializer
+        # builds without the flag, and every render_policy=None caller) is
+        # today's walk byte-for-byte; the projection has already cleaned the
+        # names and notes the gates then render verbatim.
+        _repository_mode = bool(getattr(render_policy, "repository_view", False))
 
         # ── MD_MODAL_PERF composer timing (temporary, behavior-neutral) ──────
         # Splits the composer into its two passes -- the collect_md PRE-PASS
@@ -8301,7 +8783,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     return
                 _perf_counts["visit"] += 1
                 raw_name = str(node.get("name") or "Untitled").strip() or "Untitled"
-                name = cls._strip_workflowy_dom_markup_for_preview(raw_name)
+                # G1 (REPOSITORY VIEW, §5.7): the heading text is the node's
+                # name VERBATIM -- no DOM-markup strip (lossy on source text
+                # like <T>), no [id] prefix, no metrics suffix; the
+                # projection already composed the clean heading text.
+                name = (
+                    raw_name
+                    if _repository_mode
+                    else cls._strip_workflowy_dom_markup_for_preview(raw_name)
+                )
                 # CLASSIFICATION-NAME SNAPSHOT (headings-only sentinel fix):
                 # name-based CLASSIFICATION predicates (the MARKDOWN reset
                 # sentinel) must see the SEMANTIC name. The headings-only UUID
@@ -8319,8 +8809,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # ancestor chain pick it up automatically. `name` is
                 # EMISSION-ONLY below this point -- classification predicates
                 # must use classification_name. Non-headings-only renders are
-                # unaffected.
-                if headings_only:
+                # unaffected. G1 (repository view): the view removes every
+                # node handle and metric, so the whole prefix block is off.
+                if headings_only and not _repository_mode:
                     _ho_uuid = str(node.get("id") or node.get("uuid") or "")
                     if _ho_uuid:
 
@@ -8421,6 +8912,17 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 is_file_node = bool(parse_path_or_root_from_note(raw_note))
                 md_depth = cls._md_depth_from_note_for_preview(raw_note)
                 is_md_heading = isinstance(md_depth, int) and md_depth > 0
+                # G2 (REPOSITORY VIEW, §5.7): every node is classified
+                # STRUCTURAL -- no file branch (no bold abs-path leader, no
+                # '---' rules), no MD-heading branch, no MARKDOWN sentinel,
+                # no breadcrumb delimiter. Levels follow the structural
+                # formula (file H1, entries by depth); the projected forest
+                # carries nothing the branches would misfire on, but the
+                # gate is deterministic regardless of note content.
+                if _repository_mode:
+                    is_file_node = False
+                    md_depth = None
+                    is_md_heading = False
 
                 child_file_base = file_base
                 child_file_min_depth = file_min_depth
@@ -8622,7 +9124,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     )
                     child_file_base = base
                     child_file_min_depth = min_d
-                elif cls._is_markdown_heading_reset_sentinel(classification_name):
+                elif (not _repository_mode) and cls._is_markdown_heading_reset_sentinel(
+                    classification_name
+                ):
                     # MARKDOWN RESET SENTINEL: render at H1 and PUSH a
                     # child-depth anchor so descendants restart at H1 (popped
                     # on post-order exit). handoff sec.3: on EXIT the next
@@ -8684,66 +9188,77 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     anchor = structural_anchor_stack[-1]
                     level = _clamp_level((depth - anchor) + 1)
                     lines.append(f"{_render_hashes(level)} {name}")
-                    _perf_eval_note_heading = (
-                        not headings_only
-                        and not in_non_md_file
-                        and not above_leaf
-                        # DEPRECATED-BODY SUPPRESSION (ap:DEPBOD): a surviving
-                        # --deprecated node emits NO body, so it also takes NO
-                        # markdown-in-markdown embedding branch. Folding
-                        # _body_suppressed into this precondition disables BOTH
-                        # the (expensive) _note_body_has_heading probe AND the
-                        # _md_content_body embed for such a node -- the CRITICAL
-                        # second body-emit site the spec calls out (it bypasses
-                        # _emit_node_note, so gating _emit_node_note alone would
-                        # leak the embedded-Markdown body).
-                        and not _body_suppressed
-                    )
-                    if _perf_eval_note_heading:
-                        _perf_counts["note_has_heading"] += 1
-                    _md_content_body = (
-                        _perf_eval_note_heading
-                        and _note_body_has_heading_fn(
-                            cls._strip_cartographer_metadata_from_note_for_preview(
-                                raw_note
-                            )
-                        )
-                    )
-                    if _md_content_body:
-                        # (a) Embed the Markdown-in-Markdown body one level
-                        # beneath this node. Strip Cartographer metadata (when
-                        # suppress_metadata) and Workflowy DOM markup exactly as
-                        # _emit_node_note does, then rewrite heading levels to
-                        # container_level + 1. No hazard-fencing (the headings
-                        # are intentional content here).
-                        _body = (
-                            cls._strip_cartographer_metadata_from_note_for_preview(
-                                raw_note
-                            )
-                            if suppress_metadata
-                            else raw_note
-                        )
-                        _body = cls._strip_workflowy_dom_markup_for_preview(_body)
-                        _body = _rewrite_embedded_markdown_heading_levels(
-                            _body, level
-                        )
-                        if _body.strip():
+                    if _repository_mode:
+                        # G3 (REPOSITORY VIEW, §5.7): the body is the note
+                        # VERBATIM in both modes -- no metadata strip, no DOM
+                        # strip, no hazard fence, no embedded-Markdown branch
+                        # -- still honouring the above_leaf /
+                        # body_suppressed gates (the projection assembled the
+                        # body pieces, fenced where needed).
+                        if not above_leaf and not _body_suppressed and raw_note.strip():
                             lines.append("")
-                            lines.append(_body.strip())
+                            lines.append(raw_note.strip())
                     else:
-                        # (b) Ordinary structural body -- hazard-fenced. Also
-                        # gated by _body_suppressed (belt-and-suspenders: when
-                        # _body_suppressed is True the _md_content_body branch
-                        # above is already False, so control reaches here, and
-                        # the helper's own body_suppressed gate withholds the
-                        # body -- so a surviving --deprecated node with a plain
-                        # (non-embedded-Markdown) body is suppressed too).
-                        _emit_node_note(
-                            raw_note,
-                            fence_hazards=True,
-                            above_leaf=above_leaf,
-                            body_suppressed=_body_suppressed,
+                        _perf_eval_note_heading = (
+                            not headings_only
+                            and not in_non_md_file
+                            and not above_leaf
+                            # DEPRECATED-BODY SUPPRESSION (ap:DEPBOD): a surviving
+                            # --deprecated node emits NO body, so it also takes NO
+                            # markdown-in-markdown embedding branch. Folding
+                            # _body_suppressed into this precondition disables BOTH
+                            # the (expensive) _note_body_has_heading probe AND the
+                            # _md_content_body embed for such a node -- the CRITICAL
+                            # second body-emit site the spec calls out (it bypasses
+                            # _emit_node_note, so gating _emit_node_note alone would
+                            # leak the embedded-Markdown body).
+                            and not _body_suppressed
                         )
+                        if _perf_eval_note_heading:
+                            _perf_counts["note_has_heading"] += 1
+                        _md_content_body = (
+                            _perf_eval_note_heading
+                            and _note_body_has_heading_fn(
+                                cls._strip_cartographer_metadata_from_note_for_preview(
+                                    raw_note
+                                )
+                            )
+                        )
+                        if _md_content_body:
+                            # (a) Embed the Markdown-in-Markdown body one level
+                            # beneath this node. Strip Cartographer metadata (when
+                            # suppress_metadata) and Workflowy DOM markup exactly as
+                            # _emit_node_note does, then rewrite heading levels to
+                            # container_level + 1. No hazard-fencing (the headings
+                            # are intentional content here).
+                            _body = (
+                                cls._strip_cartographer_metadata_from_note_for_preview(
+                                    raw_note
+                                )
+                                if suppress_metadata
+                                else raw_note
+                            )
+                            _body = cls._strip_workflowy_dom_markup_for_preview(_body)
+                            _body = _rewrite_embedded_markdown_heading_levels(
+                                _body, level
+                            )
+                            if _body.strip():
+                                lines.append("")
+                                lines.append(_body.strip())
+                        else:
+                            # (b) Ordinary structural body -- hazard-fenced. Also
+                            # gated by _body_suppressed (belt-and-suspenders: when
+                            # _body_suppressed is True the _md_content_body branch
+                            # above is already False, so control reaches here, and
+                            # the helper's own body_suppressed gate withholds the
+                            # body -- so a surviving --deprecated node with a plain
+                            # (non-embedded-Markdown) body is suppressed too).
+                            _emit_node_note(
+                                raw_note,
+                                fence_hazards=True,
+                                above_leaf=above_leaf,
+                                body_suppressed=_body_suppressed,
+                            )
                     child_file_base = None
                     child_file_min_depth = None
 

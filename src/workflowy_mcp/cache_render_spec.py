@@ -414,6 +414,16 @@ class RenderPolicy:
     # of the spec's full_uuids VIEW knob (like ancestor_notes: the producer
     # folds the request flag into the policy the renderers consume).
     full_uuid_headings: bool = False
+    # REPOSITORY VIEW (U1, MasterSpec §5.7): the result-side copy of the
+    # repository_view request flag, set ONLY by materialize_from_document_
+    # forest (repository_view=True) on the policy it builds. The composer's
+    # three gates (G1 heading text verbatim -- no DOM strip, no [id], no
+    # metrics; G2 every node classified structural -- no file branch, no
+    # MD-heading branch, no sentinel, no breadcrumb delimiter; G3 the body
+    # is the note verbatim -- no metadata strip, no hazard fence, no
+    # embedded-Markdown branch) read it via getattr(..., False), so every
+    # policy built without the flag keeps today's bytes exactly.
+    repository_view: bool = False
     # END-OF-LINE METADATA ([ap:UH0UOU]): the UUID-keyed source-metrics index
     # (build_render_source_metrics over the SAME pinned cache map the other
     # source-graph facts came from) behind the four-field headings vocabulary
@@ -688,6 +698,18 @@ class RenderProjectionSpec:
     # round-trip it; deliberately NOT in to_render_scope_fields, mirroring
     # ancestor_notes, so the render_scope echo stays byte-identical).
     full_uuids: bool = False
+    # REPOSITORY VIEW (U1, MasterSpec §5.1): the clean-Markdown commit view
+    # for beacon-slice renders (MasterSpec [ap:YGYP2O]). False (the default)
+    # is today's render byte-for-byte. True projects the Stage-2 forest in
+    # front of the ONE composer (§4's format: repository-relative paths,
+    # kind + signature headings, labels + comments, no Workflowy trace) and
+    # gates a few emission sites inside it. A VIEW knob: never request
+    # identity -- deliberately NOT emitted by to_render_spec_blob, NOT read
+    # by from_render_spec_blob, NOT in to_render_scope_fields (§3.6), so
+    # every blob and every render_scope echo stays byte-identical. Set ONLY
+    # by the one normalizer (explicit args, or the tri-state
+    # with_view_overrides channel), which also owns the §3.4 backstop guard.
+    repository_view: bool = False
     # U6 (ap:E03BN3) TEACHING FLAG — default False = the rule ships: on a
     # CHRONOLOGICAL render (render_is_chronological: a resolved created/modified
     # sort in either direction, or ANY since — a window/curated on the
@@ -783,6 +805,7 @@ class RenderProjectionSpec:
         sort_direction: str | None = None,
         since: SinceSpec | None = None,
         recent_by: str | None = None,
+        repository_view: bool | None = None,
     ) -> "RenderProjectionSpec":
         """Overlay agent-supplied VIEW knobs onto this spec, RE-NORMALIZED.
 
@@ -848,9 +871,19 @@ class RenderProjectionSpec:
             # tree_mode) so a blob-sourced opt-out survives view overrides and
             # an override never silently re-decides the teaching flag.
             ancestor_notes=self.ancestor_notes,
-            # [ap:0M6VP8] full_uuids is likewise CARRIED THROUGH unchanged:
+    # [ap:0M6VP8] full_uuids is likewise CARRIED THROUGH unchanged:
             # an override never silently flips the heading-id form.
             full_uuids=self.full_uuids,
+            # REPOSITORY VIEW (U1, MasterSpec §3.4/§5.2): a tri-state override
+            # beside headings_only -- None = INHERIT this spec's current value;
+            # True/False is an EXPLICIT call-level override. Re-normalization
+            # runs the ONE normalizer, whose repository_view backstop guard
+            # (§3.4) re-checks the MERGED spec -- exactly the catch for
+            # blob-sourced specs (formal JSON, estate entries) the boundary
+            # helper cannot see.
+            repository_view=(
+                self.repository_view if repository_view is None else bool(repository_view)
+            ),
             as_markdown=(
                 self.as_markdown if as_markdown is None else bool(as_markdown)
             ),
@@ -998,6 +1031,7 @@ class RenderProjectionSpec:
         headings_only: bool = False,
         ancestor_notes: bool = False,
         full_uuids: bool = False,
+        repository_view: bool = False,
         as_markdown: bool = True,
         content_format: str = "markdown",
         tree_mode: str = "render_tree",
@@ -1096,6 +1130,58 @@ class RenderProjectionSpec:
                 "pass true) for that scope."
             )
 
+        # REPOSITORY VIEW (U1, MasterSpec §3.4) — the backstop guard. Every
+        # ingress (MCP args, pasted blobs, modal frames) routes through this
+        # ONE normalizer, so a repository_view request that the boundary
+        # helper cannot see (a formal render-spec JSON, an estate entry,
+        # with_view_overrides onto a saved spec) is still refused LOUDLY here
+        # rather than silently rendering a wrong or unstable document. The
+        # view is a stable, clean, commit-ready document: a bracketed output
+        # format, a row focus, full-UUID heading ids, a chronological sort
+        # and a `since` prune would each reorder, decorate or trim it. The
+        # established raising mechanism (the recursive=False guard above);
+        # "loud, never silent" (A7).
+        _repository_view = bool(repository_view)
+        if _repository_view:
+            if not bool(as_markdown):
+                raise ValueError(
+                    "repository_view=true renders the clean Markdown commit "
+                    "document only: as_markdown=false (the bracketed full/UUID "
+                    "format) carries exactly the Workflowy trace the view "
+                    "exists to remove. Drop as_markdown=false (the Markdown "
+                    "format is the default)."
+                )
+            if focus is not None:
+                raise ValueError(
+                    "repository_view=true cannot combine with a saved focus "
+                    "(a row/rows focus renders one occurrence's breadcrumb "
+                    "view, which is neither the whole slice nor a stable "
+                    "document). Clear the focus and rerun."
+                )
+            if bool(full_uuids):
+                raise ValueError(
+                    "repository_view=true removes every node handle from the "
+                    "document, so full_uuids=true (full UUID [id] tokens) has "
+                    "nothing to decorate. Drop full_uuids."
+                )
+            if isinstance(sort_by, str) and sort_by.strip().lower() in (
+                "created",
+                "modified",
+            ):
+                raise ValueError(
+                    "repository_view=true fixes the document order (file "
+                    "paths, then source position), so sort_by='created'|"
+                    "'modified' would break the stable order a committed "
+                    "slice needs. Drop sort_by (document order is forced)."
+                )
+            if since is not None:
+                raise ValueError(
+                    "repository_view=true renders the whole selection (a "
+                    "stable document), so a since/recent trim (window, "
+                    "'curated', an item count) cannot combine with it. Drop "
+                    "recent."
+                )
+
         # Sort is kind-aware. Python None / JSON null is meaningful only for
         # slice-associated request specs, where it means "inherit the group's
         # saved default sort" at the slice resolve-point. The string 'none' is
@@ -1156,6 +1242,9 @@ class RenderProjectionSpec:
             # [ap:0M6VP8]: the full_uuids opt-in rides the one normalizer
             # (the blob deserializer forwards its key here).
             full_uuids=bool(full_uuids),
+            # REPOSITORY VIEW (U1): set ONLY here (§3.6 — never on the blob
+            # or the scope echo); the §3.4 guard above already ran.
+            repository_view=_repository_view,
             as_markdown=bool(as_markdown),
             content_format=cf,
             tree_mode=tm,

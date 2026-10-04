@@ -239,6 +239,7 @@ from .mcp_api_registry import (
     make_job_record,
     make_mutation_ack,
     stub_empty_text_result,
+    CORE_ERROR_CODES,
 )
 from .snippet_view import (
     DEFAULT_NOTE_MAX_LINES,
@@ -16768,7 +16769,7 @@ def prepare_stage2_render_forest(
 #   role=render_stage2_filter_sort(spec, final_subtree, cache_by_id, output_file, source_meta, since_pivot_ts, since_form, body_suppressed_ids, max_nodes, member_predicate),
 #   slice_labels=nexus--md-preview,glimpse-render,
 #   kind=ast,
-#   comment=STAGE 2 (filter+sort+render): the shared render/sort/write tail for every cache-sourced GLIMPSE (slice-group, bare root_uuid, and Lightning Rod). Runs OVER an already-built STAGE-1 base tree and does PRESENTATION only -- it never re-decides membership. Delegates the sort/since/empty-window/count prep to prepare_stage2_render_forest, then renders through the same composer the live-DOM GLIMPSE uses (_build_markdown_preview_from_tree in markdown mode, _annotate_preview_ids_and_build_tree in full/UUID mode), optionally resolving a row focus to render one node's option-Y view. headings_only renders also carry dock.peek's four-field end-of-line vocabulary ([ap:UH0UOU]): the source_metrics index is built once here (build_render_source_metrics over this render's top-level root) and rides the policy; managed source lines (Cartographer/beacon markers) stay bare. Optionally writes a single compact .md (full-mode disk export is caller-guarded, not here). Merges the caller's source_meta into the payload. NODE LIMIT ([ap:O3MDOY] half 2): the optional max_nodes/member_predicate pair -- passed ONLY by the search surfaces (slice_group.sift / lightning_rod.render_search headings tiers) -- caps the final forest to the first N MATCHING nodes AFTER the sort and the since prune via cap_forest_to_first_node_count, recomputes node_count/depth over what actually renders, and echoes node_limit_applied (the shaper's node-limit line composes from it); every other caller passes neither and stays byte-identical. LENS SCAFFOLD ([ap:I506WY], unit 5g): the optional lens_scaffold_ids set -- passed ONLY by the lens render tails (the caller folds the ancestor_notes opt-out) -- forwards the lens's connective scaffolding above the input roots to BOTH materialize calls' lens-scaffold-ancestor cause, so that ancestor path renders headings-only in Markdown AND full/UUID mode, document order included; every other caller passes nothing and stays byte-identical. Knows NOTHING about slice-group or root_uuid resolution.,
+#   comment=STAGE 2 (filter+sort+render): the shared render/sort/write tail for every cache-sourced GLIMPSE (slice-group, bare root_uuid, and Lightning Rod). Runs OVER an already-built STAGE-1 base tree and does PRESENTATION only -- it never re-decides membership. Delegates the sort/since/empty-window/count prep to prepare_stage2_render_forest, then renders through the same composer the live-DOM GLIMPSE uses (_build_markdown_preview_from_tree in markdown mode, _annotate_preview_ids_and_build_tree in full/UUID mode), optionally resolving a row focus to render one node's option-Y view. headings_only renders also carry dock.peek's four-field end-of-line vocabulary ([ap:UH0UOU]): the source_metrics index is built once here (build_render_source_metrics over this render's top-level root) and rides the policy; managed source lines (Cartographer/beacon markers) stay bare. Optionally writes a single compact .md (full-mode disk export is caller-guarded, not here). Merges the caller's source_meta into the payload. NODE LIMIT ([ap:O3MDOY] half 2): the optional max_nodes/member_predicate pair -- passed ONLY by the search surfaces (slice_group.sift / lightning_rod.render_search headings tiers) -- caps the final forest to the first N MATCHING nodes AFTER the sort and the since prune via cap_forest_to_first_node_count, recomputes node_count/depth over what actually renders, and echoes node_limit_applied (the shaper's node-limit line composes from it); every other caller passes neither and stays byte-identical. LENS SCAFFOLD ([ap:I506WY], unit 5g): the optional lens_scaffold_ids set -- passed ONLY by the lens render tails (the caller folds the ancestor_notes opt-out) -- forwards the lens's connective scaffolding above the input roots to BOTH materialize calls' lens-scaffold-ancestor cause, so that ancestor path renders headings-only in Markdown AND full/UUID mode, document order included; every other caller passes nothing and stays byte-identical. Knows NOTHING about slice-group or root_uuid resolution. REPOSITORY VIEW (U1): with spec.repository_view the projection (_repository_view_forest) runs after the prepare/cap steps (a multi-root render refuses), the projected forest materializes with document order / no focus / no chronological suppression, D = composed + one final newline, the payload and the output_file ack carry the repository_view counts (+ document on the in-memory payload), and the file write delivers D exactly -- never the coherence advisory (§6.3).,
 # ]
 def render_stage2_filter_sort(
     *,
@@ -16991,6 +16992,28 @@ def render_stage2_filter_sort(
 
         return apply_coherence_read_advisory(empty_payload)
 
+    # REPOSITORY VIEW (U1, MasterSpec §5.6): the projection in front of the
+    # ONE composer. After the existing prepare/cap steps, the projected
+    # forest replaces `_sorted_nodes` as the materializer's input; the view
+    # fixes order (A4: a function of the mapped source, never Workflowy
+    # state) and refuses a multi-root render loudly. Off: not one line of
+    # the flow changes.
+    _rv_forest: list[dict[str, Any]] | None = None
+    _rv_left_out = 0
+    _rv_ap_removed = 0
+    if getattr(spec, "repository_view", False):
+        _rv_forest, _rv_left_out, _rv_ap_removed, _rv_error = (
+            client._repository_view_forest(
+                _sorted_nodes,
+                cache_by_id=cache_by_id,
+                headings_only=headings_only,
+            )
+        )
+        if _rv_error is not None:
+            err_payload_rv: dict[str, Any] = {"success": False, "error": _rv_error}
+            err_payload_rv.update(source_meta)
+            return err_payload_rv
+
     # Render through the same composer / preview-tree renderer the live-DOM
     # GLIMPSE uses. headings_only is honored in both modes (drops note bodies
     # in markdown, the inline [note] suffix in full).
@@ -17145,9 +17168,43 @@ def render_stage2_filter_sort(
         except (TypeError, ValueError, NameError):
             _mat_focus["occurrence"] = 0
 
+    _rv_document: str | None = None
     preview_tree = None
     preview_markdown = None
-    if as_markdown:
+    if as_markdown and _rv_forest is not None:
+        # REPOSITORY VIEW (U1, MasterSpec §5.6): the projected forest
+        # materializes with the view's own view knobs -- document order, no
+        # focus, no chronological suppression; a surviving --deprecated
+        # entry keeps the header-only policy via deprecated_ids; a
+        # lens-scaffold occurrence likewise via lens_scaffold_ids -- and the
+        # composer's G1-G3 gates ride the policy flag. D = composed + one
+        # final '\n' (§4.9); "" when nothing renders.
+        _mrd = client.materialize_from_document_forest(
+            _rv_forest,
+            direct_child_counts=direct_child_counts,
+            uuid_prefix_collisions=_uuid_prefix_collisions,
+            source_metrics=source_metrics,
+            full_uuid_headings=_full_uuid_headings,
+            focus=None,
+            deprecated_ids=(
+                set(body_suppressed_ids) if body_suppressed_ids else None
+            ),
+            chronological=False,
+            lens_scaffold_ids=lens_scaffold_ids,
+            repository_view=True,
+        )
+        _composed_rv = client._build_markdown_preview_from_tree(
+            _mrd.render_forest,
+            suppress_metadata=suppress_metadata,
+            root_in_non_md_file=False,
+            headings_only=headings_only,
+            render_policy=_mrd.policy_by_occurrence,
+        )
+        preview_markdown = (_composed_rv + "\n") if _composed_rv else ""
+        # §6.3: D (never advised) is what the output_file write delivers;
+        # the screen payload's preview_markdown is advised exactly as today.
+        _rv_document = preview_markdown
+    elif as_markdown:
         # Root regime seed (zoom-proof); the root is fully resolvable in cache.
         _root_seed = False
         try:
@@ -17268,8 +17325,15 @@ def render_stage2_filter_sort(
             # bytes anywhere (P4). One composer string, three surfaces: the
             # exact bytes returned to the agent and painted in the modal — no
             # file-only newline that would break byte identity.
+            # REPOSITORY VIEW (§6.3): under the view the file gets D exactly
+            # (never the coherence advisory; the structured advisory on the
+            # ack below keeps the warning visible), so a committed slice is
+            # trace-free on disk.
+            _write_text = (
+                _rv_document if _rv_document is not None else preview_markdown
+            )
             _path_res, _bytes_written = write_tool_text_file(
-                output_file, preview_markdown,
+                output_file, _write_text,
                 param="output_file", context="render",
             )
         except Exception as e:  # noqa: BLE001
@@ -17284,6 +17348,12 @@ def render_stage2_filter_sort(
             "bytes_written": _bytes_written,
             "path_record": _path_res.as_dict(),
         }
+        if _rv_forest is not None:
+            # §6.1: the output_file acknowledgement carries the view counts.
+            written["repository_view"] = {
+                "left_out": _rv_left_out,
+                "ap_ids_removed": _rv_ap_removed,
+            }
         written.update(source_meta)
         if _since_applied is not None:
             written["since_applied"] = _since_applied
@@ -17297,6 +17367,16 @@ def render_stage2_filter_sort(
         "node_count": node_count,
         "depth": depth,
     }
+    if _rv_forest is not None:
+        # §6.1: under the view the in-memory payload carries the view counts
+        # (render_symbols/render_nodes add "unresolved_items" to this dict)
+        # and the DOCUMENT itself -- D, never advised (§6.3), beside the
+        # advised preview_markdown the screen shapes above it.
+        payload["repository_view"] = {
+            "left_out": _rv_left_out,
+            "ap_ids_removed": _rv_ap_removed,
+        }
+        payload["document"] = _rv_document if _rv_document is not None else ""
     payload.update(source_meta)
     if _since_applied is not None:
         payload["since_applied"] = _since_applied
@@ -17361,6 +17441,9 @@ async def _glimpse_root_uuid_from_cache(
     # [ap:0M6VP8] part a: the heading-id form (short resolver-compatible
     # handle by default; full_uuids=True prints full UUIDs).
     full_uuids: bool = False,
+    # REPOSITORY VIEW (U1, MasterSpec §5.2): the clean commit view rides the
+    # full_uuids route -- a spec VIEW field read once by the Stage-2 tail.
+    repository_view: bool = False,
 ) -> dict:
     """RAW-DUMP GLIMPSE of an entire cache subtree by bare ``root_uuid``.
 
@@ -17491,6 +17574,8 @@ async def _glimpse_root_uuid_from_cache(
         ancestor_notes=ancestor_notes,
         # [ap:0M6VP8]: the heading-id form (short by default).
         full_uuids=full_uuids,
+        # REPOSITORY VIEW (U1, §5.2): rides the hoisted spec to the tail.
+        repository_view=repository_view,
         as_markdown=as_markdown,
     ).with_overrides(root_uuid=resolved)
 
@@ -18245,6 +18330,10 @@ async def _lightning_rod_render_symbols(
     focus: dict[str, Any] | None = None,
     # [ap:0M6VP8] part a: the heading-id form (short handle by default).
     full_uuids: bool = False,
+    # REPOSITORY VIEW (U1, MasterSpec §6.4): under the view the report is
+    # NEVER appended to the document -- the file/report split rides the ONE
+    # tail write instead, and the problem count reports as unresolved_items.
+    repository_view: bool = False,
     # 54e8356f(ii): body-disclosure tier, MCP-return only ('slice' default is
     # today's behavior byte-for-byte; 'metadata'/'context' swap each rendered
     # member's note for a fenced measure-before-read body).
@@ -18443,6 +18532,14 @@ async def _lightning_rod_render_symbols(
     resolution_report = proj["resolution_report"]
     _report_md = proj["report_markdown"]
     warning = proj["warning"]
+    # §6.1: K -- the report rows that did not resolve cleanly (the four
+    # problem buckets), reported under the view as unresolved_items.
+    _rv_problem_count = (
+        len(resolution_report.get("ambiguous") or [])
+        + len(resolution_report.get("unresolved") or [])
+        + len(resolution_report.get("out_of_scope") or [])
+        + len(resolution_report.get("all_suppressed") or [])
+    )
 
     # ONE spec, built at this originating surface (lightning_rod cell -- the
     # opaque `lightning` selection carries the render_symbols request verbatim),
@@ -18468,6 +18565,8 @@ async def _lightning_rod_render_symbols(
         headings_only=headings_only,
         # [ap:0M6VP8]: the heading-id form (short handle by default).
         full_uuids=full_uuids,
+        # REPOSITORY VIEW (U1): rides the spec to the tail.
+        repository_view=repository_view,
         as_markdown=as_markdown,
         # FOCUS (ap:GLMPMODAL): the render_spec="modal" LIGHTNING read may carry
         # the docked modal's selected row(s). Folded into the ONE spec so the
@@ -18499,7 +18598,16 @@ async def _lightning_rod_render_symbols(
             "empty_selection": True,
         }
         payload.update(source_meta)
-        if as_markdown:
+        if repository_view:
+            # §6.4: under the view the report NEVER lands in the document --
+            # preview_markdown is "" and the problem count rides the reply.
+            payload["preview_markdown"] = ""
+            payload["repository_view"] = {
+                "left_out": 0,
+                "ap_ids_removed": 0,
+                "unresolved_items": _rv_problem_count,
+            }
+        elif as_markdown:
             payload["preview_markdown"] = _report_md or ""
         else:
             payload["preview_tree"] = []
@@ -18558,21 +18666,39 @@ async def _lightning_rod_render_symbols(
     # carries every render-request knob. output_file is passed None here on
     # PURPOSE -- the in-band ambiguity report must be appended to the Markdown
     # BEFORE the file is written, so this caller owns its own disk write below
-    # (output_file is an I/O sink, not a spec field).
+    # (output_file is an I/O sink, not a spec field). REPOSITORY VIEW (§6.4):
+    # under the view the report is never appended, so the tail's ONE write
+    # site delivers the document and this caller's own write is skipped.
     result = render_stage2_filter_sort(
         spec=_symbols_spec,
         final_subtree=final_subtree,
         cache_by_id=cache_by_id,
-        output_file=None,  # disk write handled below so the report is included
+        output_file=(output_file if repository_view else None),
         source_meta=source_meta,
     )
+    if repository_view and isinstance(result, dict) and isinstance(
+        result.get("repository_view"), dict
+    ):
+        # §6.1: the K clause rides the tail's repository_view echo (the ack
+        # and the in-memory payload alike).
+        result["repository_view"]["unresolved_items"] = _rv_problem_count
 
     # ---- Append the in-band report to the Markdown (Markdown-only mode) ---
-    if _report_md and isinstance(result, dict) and isinstance(result.get("preview_markdown"), str):
+    if (
+        _report_md
+        and not repository_view
+        and isinstance(result, dict)
+        and isinstance(result.get("preview_markdown"), str)
+    ):
         result["preview_markdown"] = result["preview_markdown"].rstrip("\n") + "\n\n" + _report_md
 
     # ---- 54e8356f(ii): report tier read failures in-band (non-fatal) ------
-    if _tier_failures and isinstance(result, dict) and isinstance(result.get("preview_markdown"), str):
+    if (
+        _tier_failures
+        and not repository_view
+        and isinstance(result, dict)
+        and isinstance(result.get("preview_markdown"), str)
+    ):
         result["preview_markdown"] = (
             result["preview_markdown"].rstrip("\n")
             + "\n\n"
@@ -18594,8 +18720,13 @@ async def _lightning_rod_render_symbols(
     # file-write summary mirroring render_stage2_filter_sort's own `written`
     # shape (success + node_count/depth + output_file/bytes_written + source_meta
     # + since_applied), carrying NONE of the bulky content twins.
-    if output_file is not None and as_markdown and isinstance(result, dict) \
-            and isinstance(result.get("preview_markdown"), str):
+    if (
+        output_file is not None
+        and not repository_view
+        and as_markdown
+        and isinstance(result, dict)
+        and isinstance(result.get("preview_markdown"), str)
+    ):
         _md_out = result["preview_markdown"]
         try:
             # S04 Remediation Chain 5 (work-order item 4): build the final
@@ -20704,6 +20835,11 @@ async def _lightning_rod_from_cache(
     # [ap:0M6VP8] part a: the heading-id form (short resolver-compatible
     # handle by default; full_uuids=True prints full UUIDs).
     full_uuids: bool = False,
+    # REPOSITORY VIEW (U1, MasterSpec §5.2): the clean commit view; rides
+    # the spec the render modes build (and the render_symbols early
+    # dispatch -- the seam the full_uuids route left open stays closed for
+    # the NEW flag only).
+    repository_view: bool = False,
     # 54e8356f(ii): render_symbols body-disclosure tier, MCP-return only.
     tier: str = "slice",
     context_lines: int = 5,
@@ -20846,6 +20982,9 @@ async def _lightning_rod_from_cache(
             since=since,
             recent_by=recent_by,
             focus=focus,
+            # REPOSITORY VIEW (U1, §5.2): the new flag's own route is closed
+            # through this early dispatch (full_uuids stays dropped -- A2).
+            repository_view=repository_view,
             # 54e8356f(ii): the tier rides only this MCP-return dispatch; the
             # spec-blob / modal call sites below never pass it, so the docked
             # modal and push paths stay tier-free by construction.
@@ -21199,6 +21338,8 @@ async def _lightning_rod_from_cache(
         headings_only=headings_only,
         # [ap:0M6VP8]: the heading-id form (short handle by default).
         full_uuids=full_uuids,
+        # REPOSITORY VIEW (U1, §5.2): rides the spec to the tail.
+        repository_view=repository_view,
         as_markdown=as_markdown,
         # FOCUS: the render_spec="modal" LIGHTNING read may carry the docked
         # modal's selected row(s). Folded into the ONE spec so the shared
@@ -21362,6 +21503,9 @@ async def _glimpse_slice_group_from_cache(
     ancestor_notes: bool = False,
     # [ap:0M6VP8] part a: the heading-id form (short handle by default).
     full_uuids: bool = False,
+    # REPOSITORY VIEW (U1, MasterSpec §5.2/§3.5): rides the hoisted spec; the
+    # effective sort below is pinned to document order under the view.
+    repository_view: bool = False,
 ) -> dict:
     """GLIMPSE a slice group straight from the /nodes-export cache (no DOM).
 
@@ -21485,11 +21629,18 @@ async def _glimpse_slice_group_from_cache(
             ),
         }
 
-    _sort_by_wire, _sort_dir = _resolve_slice_group_effective_sort(
-        _sort_by_request,
-        sort_direction,
-        chosen,
-    )
+    if repository_view:
+        # REPOSITORY VIEW (§3.5): the effective sort is 'none'/'asc' -- a
+        # group's saved chronological default never reaches the normalizer
+        # (explicit timestamp sorts are refused there) and never reorders
+        # anything; the view's order is the mapped source's (A4).
+        _sort_by_wire, _sort_dir = "none", "asc"
+    else:
+        _sort_by_wire, _sort_dir = _resolve_slice_group_effective_sort(
+            _sort_by_request,
+            sort_direction,
+            chosen,
+        )
 
     # 3) Build the cache map the Phase-1 subtree builder consumes (flat node
     #    list keyed by id; each node carries parent_id/priority).
@@ -21661,6 +21812,8 @@ async def _glimpse_slice_group_from_cache(
         ancestor_notes=ancestor_notes,
         # [ap:0M6VP8]: the heading-id form (short handle by default).
         full_uuids=full_uuids,
+        # REPOSITORY VIEW (U1, §5.2): rides the hoisted slice spec.
+        repository_view=repository_view,
         as_markdown=as_markdown,
     ).with_overrides(
         kind=(
@@ -22613,6 +22766,8 @@ async def _glimpse_dispatch_spec(
             ancestor_notes=bool(spec.ancestor_notes),
             # [ap:0M6VP8]: same for the heading-id form (short by default).
             full_uuids=bool(spec.full_uuids),
+            # REPOSITORY VIEW (U1, §5.2): forwarded to every originator.
+            repository_view=bool(getattr(spec, "repository_view", False)),
         )
 
     if spec.kind == "raw_root":
@@ -22660,6 +22815,8 @@ async def _glimpse_dispatch_spec(
             ancestor_notes=bool(spec.ancestor_notes),
             # [ap:0M6VP8]: the heading-id form rides the spec blob too.
             full_uuids=bool(spec.full_uuids),
+            # REPOSITORY VIEW (U1, §5.2).
+            repository_view=bool(getattr(spec, "repository_view", False)),
         )
 
     if spec.kind == "lightning_rod":
@@ -22754,6 +22911,8 @@ async def _glimpse_dispatch_spec(
                 focus=_lr_focus,
                 # [ap:0M6VP8]: the heading-id form rides the spec blob.
                 full_uuids=bool(spec.full_uuids),
+                # REPOSITORY VIEW (U1, §5.2).
+                repository_view=bool(getattr(spec, "repository_view", False)),
             )
         if _lr_mode == "render_symbols":
             # render_symbols roots via its OWN selection.root_uuids (LCA), is
@@ -22779,6 +22938,8 @@ async def _glimpse_dispatch_spec(
                 focus=_lr_focus,
                 # [ap:0M6VP8]: the heading-id form rides the spec blob.
                 full_uuids=bool(spec.full_uuids),
+                # REPOSITORY VIEW (U1, §5.2): render_symbols is in scope.
+                repository_view=bool(getattr(spec, "repository_view", False)),
             )
         return {
             "success": False,
@@ -22815,6 +22976,7 @@ def _apply_modal_view_overrides_and_guard(
     sort_direction: str | None,
     since: Any = None,
     recent_by: str | None = None,
+    repository_view: bool | None = None,
 ) -> tuple[RenderProjectionSpec, dict | None]:
     """Merge agent view overrides onto a resolved render_spec, then guard.
 
@@ -22885,6 +23047,11 @@ def _apply_modal_view_overrides_and_guard(
         since=since,
         # [ap:TVIIBN] 4d(a): the recency basis rides the same tri-state seam.
         recent_by=recent_by,
+        # REPOSITORY VIEW (U1, §5.2): tri-state like headings_only -- the
+        # re-normalization re-runs the §3.4 backstop guard on the MERGED
+        # spec, catching blob-sourced combinations the boundary helper
+        # cannot see.
+        repository_view=repository_view,
     )
 
     # Standard `since` preconditions, enforced on the FINAL merged spec.
@@ -24708,6 +24875,37 @@ def _node_limit_sentence(result: dict[str, Any]) -> str | None:
     )
 
 
+def _repository_view_sentence(result: dict[str, Any]) -> str | None:
+    """One plain sentence naming what the repository view left out, or None.
+
+    U1 (MasterSpec §6.2): reads only the raw result's ``repository_view``
+    echo (set by ``render_stage2_filter_sort``; render_symbols/render_nodes
+    add ``unresolved_items`` to it). Composed AFTER the recency and
+    node-limit sentences in the shaper's ``> `` line block, above the
+    document -- the reply, never the document (A6). No line when all counts
+    are zero.
+    """
+    applied = result.get("repository_view")
+    if not isinstance(applied, dict):
+        return None
+    left_out = applied.get("left_out")
+    ap_removed = applied.get("ap_ids_removed")
+    unresolved = applied.get("unresolved_items")
+    clauses: list[str] = []
+    if isinstance(left_out, int) and left_out > 0:
+        clauses.append(f"{left_out} node(s) that are not mapped source code left out")
+    if isinstance(ap_removed, int) and ap_removed > 0:
+        clauses.append(f"{ap_removed} Anchor Point reference(s) removed")
+    if isinstance(unresolved, int) and unresolved > 0:
+        clauses.append(
+            f"{unresolved} symbol item(s) not rendered (unresolved, ambiguous "
+            "or out of scope; rerun without repository_view for the report)"
+        )
+    if not clauses:
+        return None
+    return "Repository view: " + "; ".join(clauses) + "."
+
+
 def _shape_glimpse_family_return(result, *, output_file, headings_only: bool = False):
     """Shape a GLIMPSE-family internal result into the agent-facing return.
 
@@ -24751,8 +24949,11 @@ def _shape_glimpse_family_return(result, *, output_file, headings_only: bool = F
         # node-limit line -> body).
         _header = _recency_header_sentence(result)
         _node_limit = _node_limit_sentence(result)
+        _repository_view_line = _repository_view_sentence(result)
         _lines = [
-            f"> {line}" for line in (_header, _node_limit) if line is not None
+            f"> {line}"
+            for line in (_header, _node_limit, _repository_view_line)
+            if line is not None
         ]
         if _lines:
             return "\n".join(_lines) + "\n" + stub_empty_text_result(_md)
@@ -25227,6 +25428,7 @@ async def _glimpse_estate_render_entry(
     ov_sort_direction: str | None,
     ov_since: Any,
     ov_recent_by: str | None = None,
+    ov_repository_view: bool | None = None,
     target_tab: str | None,
     cache_by_id: dict[str, dict[str, Any]],
     disk_only_markdown: bool,
@@ -25316,6 +25518,12 @@ async def _glimpse_estate_render_entry(
             sort_direction=ov_sort_direction,
             since=ov_since,
             recent_by=ov_recent_by,
+            # REPOSITORY VIEW (U1, §6.5): tri-state like headings_only; the
+            # §3.4 backstop in the normalizer re-checks the merged spec, so
+            # an entry whose saved blob carries a focus/full_uuids/timestamp
+            # sort FAILS as a loud per-entry record (a ValueError here is
+            # caught by this function's per-entry isolation handler).
+            repository_view=ov_repository_view,
         )
         if ov_err is not None:
             rec["error"] = _estate_error_message(ov_err)
@@ -25374,7 +25582,14 @@ async def _glimpse_estate_render_entry(
         rec["render_scope"] = _scope if isinstance(_scope, dict) else None
         rec["node_count"] = res.get("node_count")
         rec["depth"] = res.get("depth")
-        if isinstance(shaped, str):
+        # REPOSITORY VIEW (§6.5): the record's document is the entry's CLEAN
+        # document (the tail's D, §6.1) -- never the shaper's `> `-prefixed
+        # screen string -- and the entry's counts ride the record for the
+        # acknowledgement's rollup.
+        if isinstance(res, dict) and isinstance(res.get("repository_view"), dict):
+            rec["repository_view"] = dict(res.get("repository_view") or {})
+            rec["document"] = str(res.get("document") or "")
+        elif isinstance(shaped, str):
             rec["document"] = shaped
         elif isinstance(shaped, dict):
             rec["result"] = shaped
@@ -25412,6 +25627,7 @@ async def _glimpse_estate_impl(
     sort_direction: str | None = None,
     since: str | None = None,
     recent_by: str | None = None,
+    repository_view: bool | None = None,
     target_tab: str | None = None,
 ) -> Any:
     """Render an estate note, Dock handle, simple form or direct full JSON.
@@ -25611,6 +25827,27 @@ async def _glimpse_estate_impl(
                 raise
             except Exception as exc:
                 entry = replace(entry, valid=False, invalid_reason=str(exc))
+            # REPOSITORY VIEW (§3.3/§6.5): a {node} parcel (or a bare handle
+            # that lowered to the plain-node read) cannot render the commit
+            # view -- a plain node is not mapped source -- so that entry
+            # FAILS loudly while the others still render.
+            if (
+                repository_view
+                and entry.valid
+                and getattr(ready, "form", None) == "node"
+            ):
+                entry = replace(
+                    entry,
+                    valid=False,
+                    invalid_reason=(
+                        "repository_view=true cannot render a {node} parcel "
+                        "(the node-alone read): a plain node is not mapped "
+                        "source code, so there is no beacon-slice document "
+                        "to clean. Use a slice, tag or symbols parcel for "
+                        "this entry, or drop repository_view."
+                    ),
+                    error_code=_REPOSITORY_VIEW_REFUSAL_ERROR,
+                )
         rec = await _glimpse_estate_render_entry(
             entry,
             ov_as_markdown=as_markdown,
@@ -25619,6 +25856,7 @@ async def _glimpse_estate_impl(
             ov_sort_direction=_ov_sort_direction,
             ov_since=_since_obj,
             ov_recent_by=_ov_recent_by,
+            ov_repository_view=repository_view,
             target_tab=target_tab,
             cache_by_id=cache_by_id,
             disk_only_markdown=out_form is not None,
@@ -25636,6 +25874,30 @@ async def _glimpse_estate_impl(
         "rendered": n_ok,
         "failed": n_failed,
     }
+
+    # REPOSITORY VIEW (§6.5): the summed counts + per-entry rows for the
+    # acknowledgement, and the summed screen sentence's input.
+    _rv_on = bool(repository_view)
+    _rv_sum = {"left_out": 0, "ap_ids_removed": 0, "unresolved_items": 0}
+    _rv_ack: dict[str, Any] | None = None
+    if _rv_on:
+        _rv_entry_rows: list[dict[str, Any]] = []
+        for r in records:
+            if r["ok"] and isinstance(r.get("repository_view"), dict):
+                _rvd = r["repository_view"]
+                _rv_sum["left_out"] += int(_rvd.get("left_out") or 0)
+                _rv_sum["ap_ids_removed"] += int(_rvd.get("ap_ids_removed") or 0)
+                _rv_sum["unresolved_items"] += int(_rvd.get("unresolved_items") or 0)
+                _rv_entry_rows.append(
+                    {
+                        "index": r["index"],
+                        "left_out": int(_rvd.get("left_out") or 0),
+                        "ap_ids_removed": int(_rvd.get("ap_ids_removed") or 0),
+                        "unresolved_items": int(_rvd.get("unresolved_items") or 0),
+                    }
+                )
+        _rv_ack = dict(_rv_sum)
+        _rv_ack["entries"] = _rv_entry_rows
 
     # ── 6) zero renders = the only top-level failure ────────────────────
     if n_ok == 0:
@@ -25657,20 +25919,28 @@ async def _glimpse_estate_impl(
         }
 
     # ── 7) assemble ──────────────────────────────────────────────────────
-    header_bits = [
-        "# 🏛️ ESTATE",
-        node_name or "(untitled)",
-        f"handle {handle}",
-        (
-            f"{len(records)} of {len(parsed)} entries"
-            if len(records) != len(parsed)
-            else f"{len(records)} entr{'y' if len(records) == 1 else 'ies'}"
-        ),
-        f"{n_ok} rendered" + (f" · {n_failed} FAILED" if n_failed else ""),
-    ]
-    header = " · ".join(header_bits)
-    sections = [_glimpse_estate_entry_section(r) for r in records]
-    assembled = header + "\n\n" + "\n\n---\n\n".join(sections) + "\n"
+    if _rv_on:
+        # §6.5 assembly under the view: NO estate header, NO per-entry
+        # sections, NO render_scope lines -- the non-empty entry documents
+        # in payload order joined by '\n---\n\n'.
+        _rv_docs = [str(r.get("document") or "") for r in records if r["ok"]]
+        _rv_docs = [d for d in _rv_docs if d]
+        assembled = "\n---\n\n".join(_rv_docs)
+    else:
+        header_bits = [
+            "# 🏛️ ESTATE",
+            node_name or "(untitled)",
+            f"handle {handle}",
+            (
+                f"{len(records)} of {len(parsed)} entries"
+                if len(records) != len(parsed)
+                else f"{len(records)} entr{'y' if len(records) == 1 else 'ies'}"
+            ),
+            f"{n_ok} rendered" + (f" · {n_failed} FAILED" if n_failed else ""),
+        ]
+        header = " · ".join(header_bits)
+        sections = [_glimpse_estate_entry_section(r) for r in records]
+        assembled = header + "\n\n" + "\n\n---\n\n".join(sections) + "\n"
 
     # ── 8) output_file: disk is the deliverable, ack is compact ─────────
     if out_form is not None:
@@ -25708,7 +25978,13 @@ async def _glimpse_estate_impl(
                 # Per-entry paths derive from the RESOLVED argument (one
                 # translation, at the argument — never per entry).
                 path = _glimpse_estate_entry_path(out_form, _estate_path_res.resolved, r)
-                content = _glimpse_estate_entry_section(r) + "\n"
+                # §6.5: under the view a per-entry file holds EXACTLY that
+                # entry's clean document (empty file when empty) -- never the
+                # framed section.
+                if _rv_on:
+                    content = str(r.get("document") or "")
+                else:
+                    content = _glimpse_estate_entry_section(r) + "\n"
                 try:
                     nbytes = _write_resolved_text_file(path, content)
                 except Exception as exc:  # noqa: BLE001 — per-entry isolation
@@ -25745,6 +26021,9 @@ async def _glimpse_estate_impl(
             "estate": estate_meta,
             "output_files": written,
             "failed_entries": failed_entries,
+            # §6.1/§6.5: the estate ack carries the summed view counts and
+            # the per-entry rows under the view.
+            **({"repository_view": _rv_ack} if _rv_ack is not None else {}),
             # §6.6: ONE path_record for the consumed argument; the derived
             # per-entry paths ride output_files[].path in resolved form (P3).
             "path_record": _estate_path_res.as_dict(),
@@ -25753,6 +26032,22 @@ async def _glimpse_estate_impl(
     # ── 9) in-memory result: ONE string when every rendered entry is
     # Markdown; a structured per-entry dict when any entry rendered in
     # full/UUID mode (a preview_tree cannot ride an assembled string). ──
+    if _rv_on:
+        # §6.5 in-memory: the document, with the summed `> Repository view:`
+        # line and one `> Estate entry [N] failed: <error>` line per failed
+        # entry above it -- the reply, never the document (A6).
+        _screen_lines: list[str] = []
+        _rv_sentence = _repository_view_sentence({"repository_view": _rv_sum})
+        if _rv_sentence:
+            _screen_lines.append(f"> {_rv_sentence}")
+        for r in records:
+            if not r["ok"]:
+                _screen_lines.append(
+                    f"> Estate entry [{r['index']}] failed: {r['error']}"
+                )
+        if _screen_lines:
+            return "\n".join(_screen_lines) + "\n" + assembled
+        return assembled
     structured_needed = any(
         r["ok"] and r.get("document") is None for r in records
     )
@@ -25819,6 +26114,12 @@ async def _glimpse_run_impl(
     allow_anchor_dock: bool = False,
     ancestor_notes: bool = False,
     full_uuids: bool = False,
+    # REPOSITORY VIEW (U1, MasterSpec §5.2): the registry passes the RAW
+    # param (True / False / absent-None). The explicit group/root paths
+    # forward bool(); the render_spec paths apply it through the ONE
+    # override seam (tri-state None = inherit the blob's own value, which
+    # is always False by §3.6).
+    repository_view: bool | None = None,
 ) -> Any:
     """Load the currently-visible Workflowy subtree into agent context.
 
@@ -26348,6 +26649,11 @@ async def _glimpse_run_impl(
             sort_direction=(sort_direction if _sort_direction_explicit else None),
             since=_since_obj_for_guard,
             recent_by=recent_by,
+            # REPOSITORY VIEW (U1, §5.2): the run-level flag applies to
+            # render_spec specs through the ONE override seam (tri-state
+            # None = inherit the blob's own value; its §3.4 backstop guard
+            # re-checks the MERGED spec).
+            repository_view=repository_view,
         )
         if _paste_ov_err is not None:
             return _paste_ov_err
@@ -26663,6 +26969,8 @@ async def _glimpse_run_impl(
             ancestor_notes=ancestor_notes,
             # [ap:0M6VP8]: the heading-id form (short by default).
             full_uuids=full_uuids,
+            # REPOSITORY VIEW (U1, §5.2): the explicit slice path forwards.
+            repository_view=bool(repository_view),
         )
         return _shape_glimpse_family_return(_sr, output_file=output_file, headings_only=headings_only)
 
@@ -26758,6 +27066,8 @@ async def _glimpse_run_impl(
             ancestor_notes=ancestor_notes,
             # [ap:0M6VP8]: the heading-id form (short by default).
             full_uuids=full_uuids,
+            # REPOSITORY VIEW (U1, §5.2): the explicit root path forwards.
+            repository_view=bool(repository_view),
         )
         return _shape_glimpse_family_return(_rr, output_file=output_file, headings_only=headings_only)
 
@@ -28377,6 +28687,9 @@ async def _lightning_rod_legacy_impl(
     # [ap:0M6VP8] part a: the heading-id form (short resolver-compatible
     # handle by default; full_uuids=True prints full UUIDs).
     full_uuids: bool = False,
+    # REPOSITORY VIEW (U1, MasterSpec §5.2): the registry passes the RAW
+    # param (tri-state None); the render modes forward it.
+    repository_view: bool | None = None,
     # 54e8356f(ii): render_symbols body-disclosure tier, MCP-return only.
     tier: str = "slice",
     context_lines: int = 5,
@@ -28948,6 +29261,8 @@ async def _lightning_rod_legacy_impl(
             comment=comment,
             # [ap:0M6VP8]: the heading-id form (short handle by default).
             full_uuids=full_uuids,
+            # REPOSITORY VIEW (U1, §5.2): the render paths forward it.
+            repository_view=bool(repository_view),
             # 54e8356f(ii): render_symbols body-disclosure tier (MCP-return
             # only; the push branch above refuses a non-slice tier).
             tier=tier,
@@ -38721,6 +39036,19 @@ def build_slice_group_registry() -> OperationRegistry:
                 message=_sd_msg,
                 operation_spec=operation_spec,
             )
+        # REPOSITORY VIEW (U1, §3.3): the boundary refusal, first. sift
+        # without an explicit tier='headings' refuses here (the 'context'
+        # default is the grep report, not a document); blob-sourced lens
+        # specs hit the §3.4 normalizer backstop.
+        _rv_msg = _repository_view_refusal_message(params, resolved_verb)
+        if _rv_msg:
+            return make_error(
+                family="slice_group",
+                operation=operation_spec.canonical_name,
+                code=_REPOSITORY_VIEW_REFUSAL_ERROR,
+                message=_rv_msg,
+                operation_spec=operation_spec,
+            )
         # This is the existing render-only origin, not the mutation ingress.
         # Acquisition remains here; grammar and snapshot interpretation are
         # pure shared functions, never a second per-surface parser.
@@ -38779,6 +39107,9 @@ def build_slice_group_registry() -> OperationRegistry:
             ancestor_notes=bool(params.get("ancestor_notes") or False),
             # [ap:0M6VP8]: the heading-id form (short handle by default).
             full_uuids=bool(params.get("full_uuids") or False),
+            # REPOSITORY VIEW (U1, §5.2): rides the lens render's spec (the
+            # §3.4 backstop re-checks it when an override re-normalizes).
+            repository_view=bool(params.get("repository_view") or False),
         )
         if params.get("push_to_modal"):
             if params.get("max_nodes") is not None:
@@ -39045,6 +39376,13 @@ def build_slice_group_registry() -> OperationRegistry:
         "recent_by": {"type":["string","null"], "enum":["created","modified",None], "description": _RECENT_BY_DESCRIPTION},
         "headings_only": {"type":"boolean", "description": _HEADINGS_ONLY_DESCRIPTION},
         "full_uuids": {"type":"boolean", "description": _FULL_UUIDS_DESCRIPTION},
+        # REPOSITORY VIEW (U1, §3.2): one property entry beside full_uuids;
+        # reaches slice_group.render / sift / merge.render through this
+        # shared fragment.
+        "repository_view": {
+            "type": "boolean",
+            "description": _REPOSITORY_VIEW_DESCRIPTION,
+        },
         "match_scope": {
             "type": "string",
             "enum": ["name", "name_and_note"],
@@ -40500,7 +40838,18 @@ def _render_family_result_or_error(
     )
     legacy_error = result.get("error")
     declared = result.get("code")
-    if isinstance(declared, str) and spec is not None and declared in spec.domain_error_codes:
+    # REPOSITORY VIEW (U1, §3.3): THE VIEW'S OWN refusal is honored with its
+    # exact kernel-owned code (make_error accepts kernel codes regardless of
+    # the operation's declaration). Marker-gated on purpose (A2): every
+    # other handler result -- including the pre-existing refusals that
+    # already declare this same string -- keeps today's envelope exactly.
+    if isinstance(declared, str) and (
+        (spec is not None and declared in spec.domain_error_codes)
+        or (
+            declared == _REPOSITORY_VIEW_REFUSAL_ERROR
+            and result.get("repository_view_refusal") is True
+        )
+    ):
         code = declared
     if isinstance(legacy_error, dict):
         message = str(legacy_error.get("message") or legacy_error)
@@ -40534,6 +40883,33 @@ _FULL_UUIDS_DESCRIPTION = (
     "8-hex handles (the default: short, lengthened just enough to be unique "
     "when the 8-hex prefix is ambiguous in the cache). JSON/structured outputs "
     "always carry full UUIDs regardless."
+)
+
+# REPOSITORY VIEW (U1, MasterSpec §3.2): the ONE public description, beside
+# _FULL_UUIDS_DESCRIPTION. Says what the view removes and keeps, both modes,
+# the ordering rule, the refusals, and that the reply reports what was left
+# out. Reaches glimpse.run / glimpse.estate and the lightning render verbs
+# through _render_view_properties, and slice_group render/sift/merge.render
+# through common_view_properties.
+_REPOSITORY_VIEW_DESCRIPTION = (
+    "Clean Markdown commit view for a beacon slice: the render becomes exactly "
+    "what you could commit to a source repository, with every Workflowy trace "
+    "removed. Files render as paths relative to their repository, sorted by "
+    "path; each tagged function, class, region or Markdown section renders in "
+    "source order as 'kind `signature`' with its labels and its beacon comment "
+    "(headings_only mode) or, in the full mode, plus the slurped docstring and "
+    "comments as fenced blocks. No node handle, no absolute path, no metric, "
+    "no emoji marker, no #tag syntax, no Anchor Point reference, and no plain "
+    "Workflowy node that the tag family happened to reach (the count is "
+    "reported in the reply as a '> Repository view:' line above the document, "
+    "or the repository_view key with output_file -- never inside the "
+    "document). Screen and output_file carry the same bytes. The document "
+    "order is fixed (file paths, then source position), so a committed slice "
+    "changes only when a tagged function's signature, comment or labels "
+    "change; sort_by created/modified and recent are refused rather than "
+    "ignored, as are as_markdown: false, full_uuids, push_to_modal, "
+    "include_archives, a live-DOM or modal glimpse.run, and non-slice search "
+    "tiers."
 )
 
 # COORGU: the ONE public description of the recency token (formerly `tail`;
@@ -40622,6 +40998,121 @@ def _render_sort_direction_message(params: dict[str, Any]) -> str | None:
 
 _SORT_DIRECTION_WITHOUT_SORT_BY_ERROR = "sort_direction_without_sort_by"
 
+# REPOSITORY VIEW (U1, MasterSpec §3.3): the ONE public-boundary guard. A
+# repository_view call the view cannot honour (an unstable order, a
+# Workflowy-trace format, a live-DOM scope, a grep tier) is REFUSED with a
+# teaching message -- "loud, never silent" (A7) -- shaped by each in-scope
+# handler into its family error with code invalid_parameter_combination (the
+# code slice_group already returns). The spec normalizer's backstop (§3.4)
+# catches blob-sourced specs this params inspection cannot see. Pure param
+# inspection; the include_archives combination refuses earlier, in
+# _archive_flag_refusal_text (the invoker consumes that flag before handlers
+# run).
+def _repository_view_refusal_message(
+    params: dict[str, Any], verb: str
+) -> str | None:
+    """Teaching message for a repository_view combination the view refuses.
+
+    Returns None when the call is fine (repository_view not requested, or
+    the combination renders). ``verb`` is the in-scope operation's short
+    name ('run', 'estate', 'render_tags', 'render_search', 'render_symbols',
+    'render_nodes', 'render', 'sift', 'merge.render').
+    """
+    if not params.get("repository_view"):
+        return None
+    if params.get("push_to_modal"):
+        return (
+            "repository_view=true cannot push_to_modal: the docked modal "
+            "renders the interactive Workflowy document, not a clean commit "
+            "file. Render to the reply or an output_file instead."
+        )
+    if params.get("as_markdown") is False:
+        return (
+            "repository_view=true renders the clean Markdown commit document "
+            "only: as_markdown=false (the bracketed full/UUID format) carries "
+            "exactly the Workflowy trace the view exists to remove. Drop "
+            "as_markdown=false (Markdown is the default)."
+        )
+    if params.get("full_uuids"):
+        return (
+            "repository_view=true removes every node handle from the "
+            "document, so full_uuids=true has nothing to decorate. Drop "
+            "full_uuids."
+        )
+    sort_by = params.get("sort_by")
+    if isinstance(sort_by, str) and sort_by.strip().lower() in (
+        "created",
+        "modified",
+    ):
+        return (
+            "repository_view=true fixes the document order (file paths, then "
+            "source position), so sort_by='created'|'modified' would break "
+            "the stable order a committed slice needs. Drop sort_by (the "
+            "view forces document order)."
+        )
+    for _recent_key in ("recent", "since", "tail"):
+        _recent_value = params.get(_recent_key)
+        if _recent_value is None:
+            continue
+        if isinstance(_recent_value, str) and not _recent_value.strip():
+            continue
+        return (
+            "repository_view=true renders the whole selection (a stable "
+            "document), so a recent/since trim (a window, 'curated', an "
+            "item count) cannot combine with it. Drop recent."
+        )
+    if verb == "run":
+        # glimpse.run: a live-DOM call (no scope) and the modal readback
+        # have no cache projection the view can clean.
+        if not (
+            params.get("group_handle")
+            or params.get("root_handle")
+            or params.get("render_spec")
+        ):
+            return (
+                "repository_view=true needs a server-side scope "
+                "(group_handle, root_handle or render_spec): a live-DOM "
+                "GLIMPSE reads the browser's current view, which is not a "
+                "beacon slice the view can clean. Name a scope and rerun."
+            )
+        if isinstance(params.get("render_spec"), str) and params.get(
+            "render_spec"
+        ).strip() == "modal":
+            return (
+                "repository_view=true cannot re-project the docked modal "
+                "readback (render_spec='modal'): the modal shows whatever "
+                "view the human has applied, not a repository-view slice. "
+                "Pass an explicit scope instead."
+            )
+    if verb in ("render_symbols", "render_nodes"):
+        tier = params.get("tier")
+        if tier is not None and tier != "slice":
+            return (
+                "repository_view=true renders the slice tier only (the "
+                f"beacon-slice render); tier='{tier}' swaps in snippet/metadata "
+                "bodies that carry absolute paths and line numbers. Drop tier."
+            )
+    if verb == "render_search":
+        if params.get("tier") == "context":
+            return (
+                "repository_view=true renders the headings tier only: "
+                "tier='context' is the grep report, not a document. Drop "
+                "tier (headings is the default)."
+            )
+    if verb == "sift":
+        if params.get("tier") != "headings":
+            return (
+                "repository_view=true renders the headings tier only: sift "
+                "defaults to the 'context' grep report, which is not a "
+                "document. Pass tier='headings' explicitly."
+            )
+    return None
+
+
+# The §3.3 family error code the in-scope handlers shape the refusal into
+# (the code slice_group already returns for an invalid combination).
+_REPOSITORY_VIEW_REFUSAL_ERROR = "invalid_parameter_combination"
+
 # U6 (ap:E03BN3, Dan's ruling): the ONE public description of the
 # ancestor-notes teaching flag. The chronological-render semantics are stated
 # ONCE here and shared by the exposing surfaces' schemas (glimpse.run,
@@ -40657,6 +41148,12 @@ def _render_view_properties() -> dict[str, Any]:
         "as_markdown": {"type": "boolean"},
         "headings_only": {"type": "boolean", "description": _HEADINGS_ONLY_DESCRIPTION},
         "full_uuids": {"type": "boolean", "description": _FULL_UUIDS_DESCRIPTION},
+        # REPOSITORY VIEW (U1, §3.2): one property entry beside full_uuids;
+        # reaches glimpse.run, glimpse.estate and the lightning render verbs.
+        "repository_view": {
+            "type": "boolean",
+            "description": _REPOSITORY_VIEW_DESCRIPTION,
+        },
         "sort_by": {
             "type": "string",
             "enum": ["none", "created", "modified"],
@@ -40798,6 +41295,21 @@ def build_glimpse_registry() -> OperationRegistry:
                     "error": _sd_msg,
                 },
             )
+        # REPOSITORY VIEW (U1, §3.3): the boundary refusal, first (the same
+        # slot the sort-direction rule occupies). Blob-sourced specs the
+        # params inspection cannot see hit the §3.4 normalizer backstop.
+        _rv_msg = _repository_view_refusal_message(params, "run")
+        if _rv_msg:
+            return _render_family_result_or_error(
+                registry,
+                "run",
+                {
+                    "success": False,
+                    "code": _REPOSITORY_VIEW_REFUSAL_ERROR,
+                    "error": _rv_msg,
+                    "repository_view_refusal": True,
+                },
+            )
         result = await _glimpse_run_impl(
             output_file=params.get("output_file"),
             as_markdown=params.get("as_markdown"),
@@ -40829,6 +41341,14 @@ def build_glimpse_registry() -> OperationRegistry:
             allow_anchor_dock=params.get("allow_anchor_dock", False),
             ancestor_notes=bool(params.get("ancestor_notes", False)),
             full_uuids=bool(params.get("full_uuids", False)),
+            # REPOSITORY VIEW (U1, §5.2): forwarded ONLY when the caller
+            # passed it (A2: the absent-flag call forwards exactly today's
+            # kwargs; None is the impl's own default).
+            **(
+                {"repository_view": params.get("repository_view")}
+                if params.get("repository_view") is not None
+                else {}
+            ),
         )
         return _render_family_result_or_error(registry, "run", result)
 
@@ -40960,6 +41480,21 @@ def build_glimpse_registry() -> OperationRegistry:
                     "error": _sd_msg,
                 },
             )
+        # REPOSITORY VIEW (U1, §3.3): the boundary refusal on the estate's
+        # call-level overrides (the per-entry {node} refusal lives in the
+        # impl; blob-sourced specs hit the §3.4 normalizer backstop).
+        _rv_msg = _repository_view_refusal_message(params, "estate")
+        if _rv_msg:
+            return _render_family_result_or_error(
+                registry,
+                "estate",
+                {
+                    "success": False,
+                    "code": _REPOSITORY_VIEW_REFUSAL_ERROR,
+                    "error": _rv_msg,
+                    "repository_view_refusal": True,
+                },
+            )
         result = await _glimpse_estate_impl(
             handle=params.get("handle"),
             mode=params.get("mode"),
@@ -40971,6 +41506,13 @@ def build_glimpse_registry() -> OperationRegistry:
             sort_direction=params.get("sort_direction"),
             since=params.get("recent"),
             recent_by=params.get("recent_by"),
+            # REPOSITORY VIEW (U1, §5.2): forwarded ONLY when the caller
+            # passed it (A2: the absent-flag call forwards today's kwargs).
+            **(
+                {"repository_view": params.get("repository_view")}
+                if params.get("repository_view") is not None
+                else {}
+            ),
             target_tab=params.get("target_tab"),
         )
         return _render_family_result_or_error(registry, "estate", result)
@@ -41188,6 +41730,24 @@ def build_lightning_rod_registry() -> OperationRegistry:
                     "error": _sd_msg,
                 },
             )
+        # REPOSITORY VIEW (U1, §3.3): the boundary refusal, first, on the
+        # render verbs (gather has no render and no repository_view schema
+        # property). Blob-sourced specs hit the §3.4 normalizer backstop.
+        if mode != "gather":
+            _rv_msg = _repository_view_refusal_message(
+                params, operation_verb or mode
+            )
+            if _rv_msg:
+                return _render_family_result_or_error(
+                    registry,
+                    operation_verb or mode,
+                    {
+                        "success": False,
+                        "code": _REPOSITORY_VIEW_REFUSAL_ERROR,
+                        "error": _rv_msg,
+                        "repository_view_refusal": True,
+                    },
+                )
         # SELECTION-scope default per mode: the tag-search modes (gather,
         # render_tags) default to 'name' (trailing-region tag search); the
         # FREE-TEXT mode (render_search) keeps 'name_and_note' (its match_scope
@@ -41342,6 +41902,13 @@ def build_lightning_rod_registry() -> OperationRegistry:
                 output_file=params.get("output_file"),
                 # [ap:0M6VP8]: the heading-id form (short handle by default).
                 full_uuids=params.get("full_uuids", False),
+                # REPOSITORY VIEW (U1, §5.2): forwarded ONLY when the caller
+                # passed it (A2: the absent-flag call forwards today's kwargs).
+                **(
+                    {"repository_view": params.get("repository_view")}
+                    if params.get("repository_view") is not None
+                    else {}
+                ),
             )
         result = await _lightning_rod_legacy_impl(**kwargs)
         # operation_verb ([ap:OSQHRG]): render_nodes delegates to the
@@ -42233,6 +42800,15 @@ def _archive_flag_refusal_text(
         return flag_output_file_refusal_text()
     if params.get("push_to_modal") is True:
         return flag_push_to_modal_refusal_text()
+    # REPOSITORY VIEW (U1, MasterSpec §3.3): the one §3.3 refusal that must
+    # fire BEFORE the archive invoker consumes ``include_archives`` (handlers
+    # never see the flag), shaped into the same universal envelope here.
+    if params.get("repository_view") and params.get("include_archives") is True:
+        return (
+            "repository_view=true renders a stable document from live mapped "
+            "source, so include_archives=true (planting archived subtrees "
+            "into the render) cannot combine with it. Drop include_archives."
+        )
     if canonical == "glimpse.run" and not (
         params.get("root_handle")
         or params.get("group_handle")
