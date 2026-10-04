@@ -46,4 +46,4 @@ The frontmatter uses only fields of the open Agent Skills specification (`name`,
 
 ## Status
 
-The skill's text is complete for the read commands. `scripts/_engine.py` is generated and committed, and `scripts/code_map.py` is written: `labels`, `slice`, `read`, `check` and `init` work as `references/commands.md` describes. `tag` and `untag` are not written yet; the text that describes them lands with them.
+Complete. `scripts/_engine.py` is generated and committed, and `scripts/code_map.py` is hand-written on top of it: `labels`, `slice`, `read`, `tag`, `untag`, `check` and `init` all work as `references/commands.md` describes, and the skill's text matches the script as built.

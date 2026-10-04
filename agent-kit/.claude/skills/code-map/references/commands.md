@@ -47,15 +47,21 @@ A symbol longer than 64 lines comes back as its first and last lines, with one r
 ... | ... 14 lines not shown (52-65); read them with --start 52 --end 65
 ```
 
-## `tag NAME LABEL... [--comment TEXT]`
+## `tag NAME LABEL... [--comment TEXT] [--replace-comment]`
 
-Adds the labels to the symbol's beacon block. If the symbol has no block, creates one directly above it (above its decorators), with a unique `id`, `kind=ast` and the given `--comment`. If the block has a different comment, it is kept unless `--replace-comment` is given.
+Adds the labels to the symbol's beacon block. `NAME` is a symbol name, `Class.method`, or a `kind=ast` block's `id`; a span block's `id` is refused (spans are edited by hand).
+
+Each label is lowercase letters, digits and hyphens (`demo`, `demo-cli`, `demo--x`); anything else is a usage error. When the symbol has no block, one is created directly above it (above its decorators), with `kind=ast` and the id `<first label>@<qualname>` — `-2`, `-3`, … are appended until the id is unused in the file. When the block exists, its labels come first and the new ones are appended, and the block is rewritten in place; every byte outside the block is unchanged.
+
+The block's comment is kept. `--comment TEXT` fills it only when the block has none; a different existing comment is kept, and a warning naming both texts is printed (the labels are still added). `--replace-comment`, which needs `--comment`, overwrites it. When nothing would change, the file is not written and the command says `unchanged`.
 
 - `--file PATH`: as for `read`.
 
-## `untag NAME LABEL...`
+## `untag NAME LABEL... [--file PATH]`
 
-Removes the labels from the symbol's block. Removing its last label deletes the block. Only the labels named are removed; a label is never matched by prefix.
+Removes the labels from the symbol's block. Only the labels named are removed, compared exactly and never by prefix (`untag NAME demo` leaves `demo-cli`). Removing the block's last label deletes the block, and nothing else. A symbol with no block is an error; none of the labels present says `unchanged`.
+
+- `--file PATH`: as for `read`.
 
 ## `check`
 
