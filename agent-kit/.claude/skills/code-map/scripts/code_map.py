@@ -318,10 +318,12 @@ def collect_entries(repo: Repository) -> list:
 
 
 def label_counts(entries) -> dict[str, int]:
-    """How many entries carry each label exactly."""
+    """How many entries carry each label: one entry carrying a label counts
+    once, however many times the label repeats in its block."""
     counts: dict[str, int] = {}
     for _rel, node in entries:
-        for label in entry_labels(str(node.get("note") or "")):
+        labels = entry_labels(str(node.get("note") or ""))
+        for label in dict.fromkeys(labels):
             counts[label] = counts.get(label, 0) + 1
     return counts
 
@@ -722,12 +724,13 @@ def _node_span(node: dict, ext: str) -> tuple[int, int] | None:
 
 
 def _find_symbol_for_block_id(nodes, block_id: str):
-    """The AST node whose mapped note carries the block id."""
-    wanted = f"id: {block_id}"
+    """The AST node whose mapped note carries the block id in a generated
+    beacon record.  Prose that merely quotes ``id: <id>`` (a docstring or
+    comment line) is never an identity."""
     matches = []
     for node in _iter_ast_nodes(nodes):
-        note = str(node.get("note") or "")
-        if any(line.strip() == wanted for line in note.splitlines()):
+        records = _note_beacon_records(node)
+        if any(str(record.get("id") or "") == block_id for record in records):
             matches.append(node)
     return matches
 
@@ -1116,17 +1119,78 @@ def _atomic_replace(path: Path, data: bytes) -> None:
         raise
 
 
-def _write_source_lines(
-    root: str, rel: str, text: str, new_lines: list[str]
-) -> bytes:
-    """Replace the file's lines, keeping the file's newline style; returns
-    the original bytes so a failed verification can restore them."""
+def _write_source_text(root: str, rel: str, new_text: str) -> bytes:
+    """Atomically replace the file with `new_text`; returns the original
+    bytes so a failed verification can restore them."""
     path = Path(root) / rel
     original_bytes = path.read_bytes()
-    newline = "\r\n" if text.split("\n", 1)[0].endswith("\r") else "\n"
-    trailing = newline if text.endswith("\n") else ""
-    _atomic_replace(path, (newline.join(new_lines) + trailing).encode("utf-8"))
+    _atomic_replace(path, new_text.encode("utf-8"))
     return original_bytes
+
+
+# The characters str.splitlines() treats as line boundaries; a line's
+# content never contains one, so they are exactly the separator bytes.
+_BREAK_CHARS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+
+
+def _line_starts(text: str) -> list[int]:
+    """The start offset of every str.splitlines() line, with one final
+    sentinel at len(text).  The engine's parser coordinates are
+    splitlines() coordinates, so a block's extent maps to original byte
+    boundaries through these starts -- and every byte outside the replaced
+    range is the original byte."""
+    starts: list[int] = []
+    position = 0
+    for part in text.splitlines(keepends=True):
+        starts.append(position)
+        position += len(part)
+    starts.append(position)
+    return starts
+
+
+def _detected_newline(text: str) -> str:
+    """The spec's newline style for NEW block lines: \\r\\n when the file's
+    first line ends so, else \\n.  It is never applied to existing lines."""
+    return "\r\n" if text.split("\n", 1)[0].endswith("\r") else "\n"
+
+
+def _block_text(block_lines: list[str], newline: str, final_newline: bool) -> str:
+    text = newline.join(block_lines)
+    if final_newline:
+        text += newline
+    return text
+
+
+def _replace_lines_new_text(
+    text: str, start_idx: int, end_idx: int, block_lines: list[str], newline: str
+) -> str:
+    """The file with lines start_idx..end_idx (inclusive) replaced by
+    block_lines; every byte outside that range is the original byte."""
+    starts = _line_starts(text)
+    begin = starts[start_idx]
+    finish = starts[end_idx + 1]
+    final_newline = finish > begin and text[finish - 1] in _BREAK_CHARS
+    return text[:begin] + _block_text(block_lines, newline, final_newline) + text[finish:]
+
+
+def _insert_lines_new_text(
+    text: str, insert_idx: int, block_lines: list[str], newline: str
+) -> str:
+    """The file with block_lines inserted above line insert_idx; each
+    inserted line ends with the detected newline, and every original byte
+    (separators included) stays exactly as it was."""
+    starts = _line_starts(text)
+    begin = starts[insert_idx]
+    return text[:begin] + _block_text(block_lines, newline, True) + text[begin:]
+
+
+def _delete_lines_new_text(text: str, start_idx: int, end_idx: int) -> str:
+    """The file with lines start_idx..end_idx (inclusive) deleted; every
+    remaining byte is the original byte."""
+    starts = _line_starts(text)
+    begin = starts[start_idx]
+    finish = starts[end_idx + 1]
+    return text[:begin] + text[finish:]
 
 
 def _verify_written_block(
@@ -1238,7 +1302,9 @@ def cmd_tag(args) -> int:
         if lines[extent[0] : extent[1] + 1] == indented:
             print(f"unchanged {rel} {qualname}: {', '.join(new_labels)} (block {bid})")
             return 0
-        new_lines = lines[: extent[0]] + indented + lines[extent[1] + 1 :]
+        new_text = _replace_lines_new_text(
+            text, extent[0], extent[1], indented, _detected_newline(text)
+        )
         expected = (bid, new_labels)
     else:
         new_labels = list(args.labels)
@@ -1272,9 +1338,9 @@ def cmd_tag(args) -> int:
             return 1
         insert_idx = start_line - 1
         indented = _engine._indent_beacon_block(rebuilt, lines, insert_idx)
-        new_lines = lines[:insert_idx] + indented + lines[insert_idx:]
+        new_text = _insert_lines_new_text(text, insert_idx, indented, _detected_newline(text))
         expected = (bid, new_labels)
-    original_bytes = _write_source_lines(root, rel, text, new_lines)
+    original_bytes = _write_source_text(root, rel, new_text)
     if not _verify_written_block(root, rel, qualname, expected):
         _atomic_replace(Path(root) / rel, original_bytes)
         print(
@@ -1348,14 +1414,16 @@ def cmd_untag(args) -> int:
         if lines[extent[0] : extent[1] + 1] == indented:
             print(f"unchanged {rel} {qualname}: {', '.join(kept)} (block {bid})")
             return 0
-        new_lines = lines[: extent[0]] + indented + lines[extent[1] + 1 :]
+        new_text = _replace_lines_new_text(
+            text, extent[0], extent[1], indented, _detected_newline(text)
+        )
         expected = (bid, kept)
         message = f"untagged {rel} {qualname}: {', '.join(kept)} (block {bid})"
     else:
-        new_lines = lines[: extent[0]] + lines[extent[1] + 1 :]
+        new_text = _delete_lines_new_text(text, extent[0], extent[1])
         expected = None
         message = f"untagged {rel} {qualname}: removed block {bid}"
-    original_bytes = _write_source_lines(root, rel, text, new_lines)
+    original_bytes = _write_source_text(root, rel, new_text)
     if not _verify_written_block(root, rel, qualname, expected):
         _atomic_replace(Path(root) / rel, original_bytes)
         print(
@@ -1404,14 +1472,13 @@ def cmd_check(args) -> int:
         by_id: dict[str, list[dict]] = {}
         for block in blocks:
             by_id.setdefault(str(block.get("id") or ""), []).append(block)
-        note_id_lines: set[str] = set()
         entries = iter_entries(children)
+        # The ids the engine attached, from the notes' generated beacon
+        # records.  A raw ``id:`` line in prose is never an identity.
+        attached_ids: set[str] = set()
         for node in entries:
-            note = str(node.get("note") or "")
-            for line in note.splitlines():
-                stripped = line.strip()
-                if stripped.startswith("id:"):
-                    note_id_lines.add(stripped)
+            for record in _note_beacon_records(node):
+                attached_ids.add(str(record.get("id") or ""))
         for block_id, group in by_id.items():
             if len(group) > 1:
                 for extra in group[1:]:
@@ -1422,7 +1489,7 @@ def cmd_check(args) -> int:
             block_id = str(block.get("id") or "")
             line_no = block.get("comment_line") or 0
             if str(block.get("kind") or "") == "ast":
-                if f"id: {block_id}" not in note_id_lines:
+                if block_id not in attached_ids:
                     problems.append(
                         f"{rel}:{line_no}: kind=ast block {block_id} attaches to nothing"
                     )

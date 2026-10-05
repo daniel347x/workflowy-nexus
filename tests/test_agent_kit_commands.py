@@ -698,3 +698,122 @@ def test_parser_gate_read_skips_js_ts(no_parser, capsysbinary):
     captured = capsysbinary.readouterr()
     assert rc == 1
     assert b"parser not installed" in captured.err
+
+
+# ---------------------------------------------------------------------------
+# W2: block identity comes only from the engine's generated beacon records.
+# A raw ``id:`` line inside ordinary prose (a docstring) is never an
+# identity: it cannot mask an orphan report, redirect a read, or make a
+# real attached id falsely ambiguous.
+# ---------------------------------------------------------------------------
+
+DECOY_PY = (
+    block("Orphan.", bid="o@1", labels="o") + "\nx = 1\n\n\n"
+    + 'def g():\n    """Documentation quoting another block:\n\n    id: o@1\n\n    """\n    pass\n'
+)
+
+ATTACHED_DECOY_PY = (
+    block("The real one.", bid="d@g", labels="d") + "\n"
+    + 'def g():\n    """The real carrier; the id is quoted again below.\n\n    id: d@g\n\n    """\n    pass\n\n\n'
+    + 'def h():\n    """Only prose:\n\n    id: d@g\n\n    """\n    pass\n'
+)
+
+
+@pytest.fixture()
+def decoy_repo(tmp_path: Path) -> Path:
+    # The orphan attaches to nothing, so its label is not in use: an empty
+    # catalog and no slice files keep every other report quiet.
+    return make_repo(tmp_path, {"z.py": DECOY_PY}, catalog=catalog_text([]))
+
+
+def test_check_orphan_reported_despite_decoy_id_line(decoy_repo: Path):
+    proc = run_kit(decoy_repo, "check")
+    problems = proc.stdout.decode("utf-8").splitlines()
+    assert proc.returncode == 1, problems
+    assert problems == ["z.py:1: kind=ast block o@1 attaches to nothing"], problems
+
+
+def test_read_by_orphan_id_refused_despite_decoy_id_line(decoy_repo: Path):
+    proc = run_kit(decoy_repo, "read", "o@1")
+    assert proc.returncode == 1
+    assert b"attaches to no definition" in proc.stderr
+    assert proc.stdout == b""
+
+
+@pytest.fixture()
+def attached_decoy_repo(tmp_path: Path) -> Path:
+    repo = make_repo(
+        tmp_path, {"z.py": ATTACHED_DECOY_PY},
+        catalog=catalog_text([("d", 1, "The label.")]),
+    )
+    assert run_kit(repo, "slice", "--write").returncode == 0
+    return repo
+
+
+def test_check_clean_when_an_attached_id_is_quoted_in_prose(attached_decoy_repo: Path):
+    proc = run_kit(attached_decoy_repo, "check")
+    assert proc.returncode == 0, proc.stdout
+    assert proc.stdout == b""
+
+
+def test_read_by_attached_id_reads_its_symbol_despite_decoy(attached_decoy_repo: Path):
+    proc = run_kit(attached_decoy_repo, "read", "d@g")
+    assert proc.returncode == 0, proc.stderr
+    out = proc.stdout.decode("utf-8")
+    assert "def g()" in out
+    assert "def h()" not in out
+
+
+# ---------------------------------------------------------------------------
+# W3: a label a block repeats counts once for that entry.
+# ---------------------------------------------------------------------------
+
+DUP_ONCE_PY = (
+    block("Twice.", bid="t@1", labels="demo,demo") + "\ndef f():\n    pass\n"
+)
+
+
+def test_w3_duplicate_label_counts_once(tmp_path: Path):
+    repo = make_repo(
+        tmp_path, {"z.py": DUP_ONCE_PY},
+        catalog=catalog_text([("demo", 1, "The demo family.")]),
+    )
+    assert run_kit(repo, "slice", "--write").returncode == 0
+    proc = run_kit(repo, "labels")
+    assert proc.returncode == 0
+    assert proc.stdout.decode("utf-8").splitlines() == ["demo\t1\tThe demo family."]
+    # a catalog row already saying 1 is accepted, and --write keeps 1
+    check = run_kit(repo, "check")
+    assert check.returncode == 0, check.stdout
+    write = run_kit(repo, "labels", "--write")
+    assert write.returncode == 0
+    catalog = (repo / "code-map" / "CATALOG.md").read_text(encoding="utf-8")
+    assert "| `demo` | 1 | The demo family. |" in catalog
+
+
+def test_w3_tag_with_repeated_label_counts_once(tmp_path: Path):
+    files = (
+        block("Solo.", bid="s@1", labels="demo") + "\ndef f():\n    pass\n\n\ndef g():\n    pass\n"
+    )
+    repo = make_repo(
+        tmp_path, {"z.py": files},
+        catalog=catalog_text([("demo", 1, "The demo family.")]),
+    )
+    assert run_kit(repo, "slice", "--write").returncode == 0
+    tagged = run_kit(repo, "tag", "g", "demo", "demo")
+    assert tagged.returncode == 0, tagged.stderr
+    proc = run_kit(repo, "labels")
+    assert proc.returncode == 0
+    # two entries carry demo, one each: the duplicate is not counted twice
+    assert proc.stdout.decode("utf-8").splitlines() == ["demo\t2\tThe demo family."]
+    assert run_kit(repo, "labels", "--write").returncode == 0
+    catalog = (repo / "code-map" / "CATALOG.md").read_text(encoding="utf-8")
+    assert "| `demo` | 2 | The demo family. |" in catalog
+    # the slice file is regenerated for the new labels, then check agrees
+    assert run_kit(repo, "slice", "--write").returncode == 0
+    check = run_kit(repo, "check")
+    assert check.returncode == 0, check.stdout
+    shown = run_kit(repo, "slice", "demo")
+    assert shown.returncode == 0
+    text = shown.stdout.decode("utf-8")
+    assert "## function `f()`" in text and "## function `g()`" in text

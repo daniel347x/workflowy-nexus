@@ -163,127 +163,205 @@ class BuildError(Exception):
 # Free-name analysis (spec 9.4): scope-aware, over one symbol's text.
 # ---------------------------------------------------------------------------
 
-_SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+_FUNCTION_SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+_COMPREHENSION_NODES = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 
 
-def _scope_bindings(node: ast.AST) -> set[str]:
-    """Names bound directly in one scope (not inside nested scopes)."""
-    bound: set[str] = set()
-    if isinstance(node, _SCOPE_NODES):
-        a = node.args
-        for arg in list(a.posonlyargs) + list(a.args) + list(a.kwonlyargs):
-            bound.add(arg.arg)
-        if getattr(a, "vararg", None):
-            bound.add(a.vararg.arg)
-        if getattr(a, "kwarg", None):
-            bound.add(a.kwarg.arg)
+class _Scope:
+    """One lexical scope: what it binds, and what it declares global/nonlocal.
 
-    class V(ast.NodeVisitor):
-        def __init__(self):
-            self.depth = 0
+    A binding is recorded in exactly the scope Python binds it in: a
+    comprehension target in the comprehension, a nested function's local in
+    the nested function, a class-body assignment in the class body.  A store
+    whose name the same scope declares ``global`` or ``nonlocal`` writes
+    through to the module or an enclosing function at run time and binds
+    nothing here, so it can never mask a read in any scope."""
 
-        def _nested(self, n):
-            self.depth += 1
-            for child in ast.iter_child_nodes(n):
-                self.visit(child)
-            self.depth -= 1
+    __slots__ = ("kind", "parent", "bound", "global_decl", "nonlocal_decl")
 
-        def visit_FunctionDef(self, n):
-            bound.add(n.name)
-            self._nested(n)
+    def __init__(self, kind: str, parent: "_Scope | None"):
+        self.kind = kind  # module | function | class | comprehension
+        self.parent = parent
+        self.bound: set[str] = set()
+        self.global_decl: set[str] = set()
+        self.nonlocal_decl: set[str] = set()
 
-        visit_AsyncFunctionDef = visit_FunctionDef
 
-        def visit_ClassDef(self, n):
-            bound.add(n.name)
-            self._nested(n)
+def _bind_params(scope: _Scope, args: ast.arguments) -> None:
+    for arg in list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs):
+        scope.bound.add(arg.arg)
+    if args.vararg:
+        scope.bound.add(args.vararg.arg)
+    if args.kwarg:
+        scope.bound.add(args.kwarg.arg)
 
-        def visit_Lambda(self, n):
-            self._nested(n)
 
-        def visit_Import(self, n):
-            for alias in n.names:
-                bound.add((alias.asname or alias.name).split(".")[0])
+def _bind_name(name: str, scope: _Scope) -> None:
+    if scope.kind != "module" and (
+        name in scope.global_decl or name in scope.nonlocal_decl
+    ):
+        return
+    scope.bound.add(name)
 
-        def visit_ImportFrom(self, n):
-            for alias in n.names:
-                if alias.name != "*":
-                    bound.add(alias.asname or alias.name)
 
-        def visit_Name(self, n):
-            if isinstance(n.ctx, (ast.Store, ast.Del)):
-                bound.add(n.id)
+def _walrus_scope(scope: _Scope) -> _Scope:
+    """A walrus target binds in the comprehension's containing scope, never
+    in the comprehension itself."""
+    while scope.kind == "comprehension" and scope.parent is not None:
+        scope = scope.parent
+    return scope
 
-        def visit_ExceptHandler(self, n):
-            if n.name:
-                bound.add(n.name)
-            for child in ast.iter_child_nodes(n):
-                self.visit(child)
 
-        def visit_MatchAs(self, n):
-            if n.name:
-                bound.add(n.name)
-            if n.pattern:
-                self.visit(n.pattern)
+def _walk_scopes(node: ast.AST, scope: _Scope, loads: list) -> None:
+    """Bind every name in the scope Python binds it in, and record every
+    load with the scope it resolves from.  Decorators, defaults and
+    annotations evaluate where the def does, so they are visited in the
+    enclosing scope; a comprehension's outermost iterable evaluates in the
+    comprehension's containing scope, the rest of it in the comprehension."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        for dec in node.decorator_list:
+            _walk_scopes(dec, scope, loads)
+        args = node.args
+        for default in list(args.defaults) + [d for d in args.kw_defaults if d is not None]:
+            _walk_scopes(default, scope, loads)
+        params = list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs)
+        if args.vararg:
+            params.append(args.vararg)
+        if args.kwarg:
+            params.append(args.kwarg)
+        for arg in params:
+            if arg.annotation:
+                _walk_scopes(arg.annotation, scope, loads)
+        if node.returns:
+            _walk_scopes(node.returns, scope, loads)
+        child = _Scope("function", scope)
+        _bind_params(child, args)
+        _bind_name(node.name, scope)
+        for stmt in node.body:
+            _walk_scopes(stmt, child, loads)
+    elif isinstance(node, ast.Lambda):
+        args = node.args
+        for default in list(args.defaults) + [d for d in args.kw_defaults if d is not None]:
+            _walk_scopes(default, scope, loads)
+        child = _Scope("function", scope)
+        _bind_params(child, args)
+        _walk_scopes(node.body, child, loads)
+    elif isinstance(node, ast.ClassDef):
+        for dec in node.decorator_list:
+            _walk_scopes(dec, scope, loads)
+        for base in node.bases:
+            _walk_scopes(base, scope, loads)
+        for keyword in node.keywords:
+            _walk_scopes(keyword.value, scope, loads)
+        _bind_name(node.name, scope)
+        child = _Scope("class", scope)
+        for stmt in node.body:
+            _walk_scopes(stmt, child, loads)
+    elif isinstance(node, _COMPREHENSION_NODES):
+        _walk_scopes(node.generators[0].iter, scope, loads)
+        child = _Scope("comprehension", scope)
+        for index, gen in enumerate(node.generators):
+            if index:
+                _walk_scopes(gen.iter, child, loads)
+            _walk_scopes(gen.target, child, loads)
+            for cond in gen.ifs:
+                _walk_scopes(cond, child, loads)
+        if isinstance(node, ast.DictComp):
+            _walk_scopes(node.key, child, loads)
+            _walk_scopes(node.value, child, loads)
+        else:
+            _walk_scopes(node.elt, child, loads)
+    elif isinstance(node, ast.NamedExpr):
+        _walk_scopes(node.value, scope, loads)
+        _bind_name(node.target.id, _walrus_scope(scope))
+    elif isinstance(node, ast.Global):
+        scope.global_decl.update(node.names)
+    elif isinstance(node, ast.Nonlocal):
+        scope.nonlocal_decl.update(node.names)
+    elif isinstance(node, ast.Name):
+        if isinstance(node.ctx, (ast.Store, ast.Del)):
+            _bind_name(node.id, scope)
+        else:
+            loads.append((node, scope))
+    elif isinstance(node, ast.Import):
+        for alias in node.names:
+            _bind_name((alias.asname or alias.name).split(".")[0], scope)
+    elif isinstance(node, ast.ImportFrom):
+        for alias in node.names:
+            if alias.name != "*":
+                _bind_name(alias.asname or alias.name, scope)
+    elif isinstance(node, ast.ExceptHandler):
+        if node.name:
+            _bind_name(node.name, scope)
+        if node.type:
+            _walk_scopes(node.type, scope, loads)
+        for stmt in node.body:
+            _walk_scopes(stmt, scope, loads)
+    elif isinstance(node, ast.MatchAs):
+        if node.name:
+            _bind_name(node.name, scope)
+        if node.pattern:
+            _walk_scopes(node.pattern, scope, loads)
+    elif isinstance(node, ast.MatchStar):
+        if node.name:
+            _bind_name(node.name, scope)
+    elif isinstance(node, ast.MatchMapping):
+        if node.rest:
+            _bind_name(node.rest, scope)
+        for key in node.keys:
+            if key is not None:
+                _walk_scopes(key, scope, loads)
+        for pattern in node.patterns:
+            _walk_scopes(pattern, scope, loads)
+    else:
+        for child_node in ast.iter_child_nodes(node):
+            _walk_scopes(child_node, scope, loads)
 
-        def visit_MatchStar(self, n):
-            if n.name:
-                bound.add(n.name)
 
-        def visit_MatchMapping(self, n):
-            if n.rest:
-                bound.add(n.rest)
-            for child in ast.iter_child_nodes(n):
-                self.visit(child)
-
-    V().visit(node)
-    return bound
+def _name_resolves_locally(name: str, scope: _Scope) -> bool:
+    """True when the load resolves inside the scopes it can see: its own
+    bindings, enclosing function scopes (closure), or the class namespaces
+    above it while no function boundary has been crossed.  A name declared
+    nonlocal resolves only through a binding in an enclosing function; a
+    name declared global is always a module-level read."""
+    if name in scope.nonlocal_decl:
+        enclosing = scope.parent
+        while enclosing is not None:
+            if enclosing.kind == "function" and name in enclosing.bound:
+                return True
+            enclosing = enclosing.parent
+        return False
+    if name in scope.global_decl:
+        return False
+    crossed_function = scope.kind in ("function", "comprehension")
+    current: _Scope | None = scope
+    while current is not None:
+        if not (crossed_function and current.kind == "class") and name in current.bound:
+            return True
+        if current.kind in ("function", "comprehension"):
+            crossed_function = True
+        current = current.parent
+    return False
 
 
 def free_names(text: str) -> set[str]:
-    """Every name the symbol's text reads but never binds, in any enclosing
-    scope of the read (builtins and interpreter dunders excluded).  A class
-    scope resolves only for loads directly in the class body."""
+    """Every name the text reads that resolves at module level: not bound in
+    its own scope, any enclosing function scope, or the class namespaces a
+    class-body load can see, and not global-declared (a global read is a
+    module-level read too).  Builtins and interpreter dunders excluded.  A
+    comprehension target, a nested function's local, a class-body assignment
+    or a global/nonlocal declaration therefore never masks an external read."""
     tree = ast.parse(text)
-
-    parent: dict[int, ast.AST] = {}
-    for node in ast.walk(tree):
-        for child in ast.iter_child_nodes(node):
-            parent[id(child)] = node
-
-    bindings: dict[int, set[str]] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, _SCOPE_NODES + (ast.Module, ast.ClassDef)):
-            bindings[id(node)] = _scope_bindings(node)
-
-    def nearest_scope_chain(node: ast.AST) -> list[ast.AST]:
-        chain = []
-        cur = parent.get(id(node))
-        while cur is not None:
-            if isinstance(cur, _SCOPE_NODES + (ast.Module, ast.ClassDef)):
-                chain.append(cur)
-            cur = parent.get(id(cur))
-        return chain
-
+    module_scope = _Scope("module", None)
+    loads: list = []
+    for stmt in tree.body:
+        _walk_scopes(stmt, module_scope, loads)
     free: set[str] = set()
-    for node in ast.walk(tree):
-        if not (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)):
-            continue
+    for node, scope in loads:
         name = node.id
         if name in dir(builtins) or name in DUnder:
             continue
-        chain = nearest_scope_chain(node)
-        if not chain:
-            free.add(name)
-            continue
-        search: list[ast.AST] = []
-        if isinstance(chain[0], ast.ClassDef):
-            search.append(chain[0])  # a load directly in a class body sees it
-        for scope in chain:
-            if isinstance(scope, ast.ClassDef):
-                continue  # class scopes are invisible to nested functions
-            search.append(scope)
-        if not any(name in bindings[id(s)] for s in search):
+        if not _name_resolves_locally(name, scope):
             free.add(name)
     return free
 
@@ -382,10 +460,21 @@ def check_rewrite_fires(fire_counts: dict[str, int], rename_counts: dict[str, in
     return reasons
 
 
-def apply_binding_rewrites(text: str, extracted_names: set[str]) -> tuple[str, list[str]]:
-    """carto.X -> X; drop the carto assignment; drop function-local imports
-    whose every name is extracted; keep function-local stdlib imports."""
-    text = re.sub(r"\bcarto\.([A-Za-z_][A-Za-z0-9_]*)", r"\1", text)
+def apply_binding_rewrites(
+    text: str, extracted_names: set[str]
+) -> tuple[str, list[str], list[str]]:
+    """carto.X -> X (recording every X: the carto alias is a legitimate
+    binding to nexus_map_codebase's symbol); drop the carto assignment; drop
+    function-local imports whose every name is extracted (recording the
+    deleted names: their import was a real binding); keep function-local
+    stdlib imports."""
+    carto_names: list[str] = []
+
+    def _strip_alias(match: re.Match) -> str:
+        carto_names.append(match.group(1))
+        return match.group(1)
+
+    text = re.sub(r"\bcarto\.([A-Za-z_][A-Za-z0-9_]*)", _strip_alias, text)
     lines = [l for l in text.split("\n") if l.strip() != CARTO_ASSIGN]
     text = "\n".join(lines)
     leftover = [l for l in lines if re.search(r"\bcarto\b", l)]
@@ -417,7 +506,7 @@ def apply_binding_rewrites(text: str, extracted_names: set[str]) -> tuple[str, l
             raise BuildError([f"function-local import of non-stdlib module {top!r} cannot be carried into the engine"])
     for start, end in sorted(drop, reverse=True):
         del lines[start:end + 1]
-    return "\n".join(lines), deleted
+    return "\n".join(lines), deleted, carto_names
 
 
 # ---------------------------------------------------------------------------
@@ -586,9 +675,9 @@ def find_tree_sitter_guard(texts: dict[str, str]) -> str:
 
 def module_import_bindings(texts: dict[str, str]) -> dict[str, list[tuple[str, str | None, str]]]:
     """binding name -> [(module, original name or None for `import M`, file)],
-    over every source file's module-level imports.  A name resolves through
-    the binding of the symbol's own file first; a name needed with two
-    different bindings and no own-file binding stops the build."""
+    over every source file's module-level standard-library imports.  A name
+    resolves through the binding of the symbol's own file first; a name
+    needed with two different bindings and no own-file binding stops the build."""
     bindings: dict[str, list[tuple[str, str | None, str]]] = {}
 
     def record(name: str, mod: str, orig: str | None, rel: str) -> None:
@@ -610,9 +699,75 @@ def module_import_bindings(texts: dict[str, str]) -> dict[str, list[tuple[str, s
                 if node.level != 0 or not node.module:
                     continue
                 if node.module.split(".")[0] not in sys.stdlib_module_names:
-                    continue  # cross-source imports resolve through the union table
+                    continue  # cross-source imports are recorded separately
                 for alias in node.names:
                     record(alias.asname or alias.name, node.module, alias.name, rel)
+    return bindings
+
+
+# The dotted module each SOURCE_FILES file provides, for resolving imports.
+SOURCE_MODULE_BY_NAME = {
+    "beacon_mutation_contract": "beacon_mutation_contract.py",
+    "nexus_map_codebase": "nexus_map_codebase.py",
+    "workflowy_mcp.snippet_view": "src/workflowy_mcp/snippet_view.py",
+    "workflowy_mcp.f8_slice_policy": "src/workflowy_mcp/f8_slice_policy.py",
+    "workflowy_mcp.client.api_client_nexus": "src/workflowy_mcp/client/api_client_nexus.py",
+}
+
+
+def _dotted_package(rel: str) -> str:
+    """The dotted package a SOURCE_FILES file lives in ('' at the root)."""
+    package = rel.rsplit("/", 1)[0] if "/" in rel else ""
+    parts = []
+    for part in package.split("/"):
+        if part == "src":
+            continue
+        parts.append(part)
+    return ".".join(parts)
+
+
+def _absolute_module(node: ast.ImportFrom, package: str) -> str | None:
+    if node.level == 0:
+        return node.module
+    parts = package.split(".") if package else []
+    if node.level - 1 > len(parts):
+        return None
+    base = parts[: len(parts) - (node.level - 1)]
+    if node.module:
+        base = base + node.module.split(".")
+    return ".".join(base) if base else None
+
+
+def source_import_bindings(texts: dict[str, str]) -> dict[str, dict[str, str]]:
+    """file -> {imported name: the SOURCE_FILES file it is imported from},
+    over module-level imports of one source file from another (absolute or
+    relative).  A cross-file free name is supplied only through such a real
+    import, or through the build's own binding rewrites (the carto alias and
+    the deleted function-local relative imports) -- never merely because the
+    name exists in the flattened union."""
+    bindings: dict[str, dict[str, str]] = {}
+    for rel in SOURCE_FILES:
+        package = _dotted_package(rel)
+        tree = ast.parse(texts[rel])
+        for node in tree.body:
+            candidates: list[tuple[str, str | None]] = []
+            if isinstance(node, ast.ImportFrom):
+                target = _absolute_module(node, package)
+                if target is None:
+                    continue
+                for alias in node.names:
+                    if alias.name != "*":
+                        candidates.append((alias.asname or alias.name, target))
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    candidates.append((alias.asname or alias.name, alias.name))
+            for bound_name, target in candidates:
+                target_rel = SOURCE_MODULE_BY_NAME.get(target)
+                if target_rel is None or target_rel == rel:
+                    continue
+                # Python semantics: a later import of the same name shadows
+                # an earlier one in the same file.
+                bindings.setdefault(rel, {})[bound_name] = target_rel
     return bindings
 
 
@@ -627,11 +782,21 @@ def compute_closure(
     roots: dict[str, str],
     symbols_by_file: dict[str, dict[str, Symbol]],
     stdlib_bindings: dict[str, tuple[str, str | None]],
+    source_bindings: dict[str, dict[str, str]],
+    rewrites: dict[tuple[str, str], dict[str, set[str]]],
     reasons: list[str],
 ) -> tuple[set[str], set[tuple[str, str | None]], set[str]]:
     """Returns (needed symbol names, the concrete stdlib bindings used as
     (module, original-name-or-None) pairs, and the tree-sitter preamble
-    names the closure reads)."""
+    names the closure reads).
+
+    A free name of the symbol's own file resolves, in order: the file's own
+    module-level symbol; a real import (a module-level import from another
+    SOURCE_FILES file, the build's carto alias, or a function-local import
+    the rewrite deleted); the file's own standard-library import; one
+    unambiguous standard-library binding across the source files; a builtin.
+    A name defined in another source file is NOT supplied merely because it
+    exists in the flattened union."""
     union: dict[str, Symbol] = {}
     for rel in SOURCE_FILES:
         for name, sym in symbols_by_file[rel].items():
@@ -649,24 +814,37 @@ def compute_closure(
         for mod, orig, brel in entries:
             stdlib_bindings_by_file.setdefault(brel, {})[bname] = (mod, orig)
     missing: dict[str, set[str]] = {}
-    union_lookup: dict[str, Symbol] = union
+    unimported: dict[str, set[str]] = {}
     pending = deque(sorted((roots[q], q) for q in roots))
     while pending:
         rel, name = pending.popleft()
         if name in needed:
             continue
         needed.add(name)
-        sym = union_lookup[name]
+        sym = union[name]
         assert sym.rel == rel
+        own_symbols = symbols_by_file[rel]
+        own_source_imports = source_bindings.get(rel, {})
         own_stdlib = stdlib_bindings_by_file.get(rel, {})
+        per_symbol = rewrites.get((rel, name), {})
+        carto_names = per_symbol.get("carto", set())
+        deleted_imports = per_symbol.get("deleted_imports", set())
         for fname in sorted(free_names(sym.prepared or sym.text)):
             if fname in TREE_SITTER_PREAMBLE_NAMES:
                 ts_used.add(fname)
                 continue
             target = aliases.get(fname, fname)
-            if target in union:
+            supplied: Symbol | None = None
+            if target in own_symbols:
+                supplied = own_symbols[target]
+            elif fname in own_source_imports or fname in carto_names or fname in deleted_imports:
+                supplied = union.get(target)
+                if supplied is None:
+                    missing.setdefault(fname, set()).add(f"{rel}:{name}")
+                    continue
+            if supplied is not None:
                 if target not in needed:
-                    pending.append((union[target].rel, target))
+                    pending.append((supplied.rel, target))
                 continue
             if fname in own_stdlib:
                 stdlib_used.add(own_stdlib[fname])
@@ -683,7 +861,17 @@ def compute_closure(
                 continue
             if fname in DUnder:
                 continue
-            missing.setdefault(fname, set()).add(name)
+            if target in union:
+                unimported.setdefault(fname, set()).add(f"{rel}:{name}")
+            else:
+                missing.setdefault(fname, set()).add(f"{rel}:{name}")
+    if unimported:
+        for fname in sorted(unimported):
+            users = ", ".join(sorted(unimported[fname]))
+            reasons.append(
+                f"name {fname!r} (used by: {users}) is defined in another source file "
+                f"that its own file does not import"
+            )
     if missing:
         for fname in sorted(missing):
             users = ", ".join(sorted(missing[fname]))
@@ -719,6 +907,8 @@ def build_engine(repo_root: Path) -> BuildResult:
     fire_counts: dict[str, int] = {}
     rename_counts: dict[str, int] = {old: 0 for old, _n in RENAMES}
     deferred: dict[tuple[str, str], list[str]] = {}
+    carto_names: dict[tuple[str, str], set[str]] = {}
+    deleted_imports: dict[tuple[str, str], set[str]] = {}
     for rel in SOURCE_FILES:
         for name, sym in symbols_by_file[rel].items():
             text = strip_symbol(sym.text)
@@ -727,7 +917,9 @@ def build_engine(repo_root: Path) -> BuildResult:
                 rename_counts[old] += n
             text = apply_string_rewrites(name, text, fire_counts)
             try:
-                text, _deleted = apply_binding_rewrites(text, extracted_names)
+                text, deleted, carto = apply_binding_rewrites(text, extracted_names)
+                deleted_imports[(rel, name)] = set(deleted)
+                carto_names[(rel, name)] = set(carto)
             except BuildError as e:
                 deferred[(rel, name)] = e.reasons
             try:
@@ -741,7 +933,17 @@ def build_engine(repo_root: Path) -> BuildResult:
         raise BuildError(reasons)
 
     stdlib_bindings = module_import_bindings(texts)
-    needed, stdlib_used, ts_used = compute_closure(roots, symbols_by_file, stdlib_bindings, reasons)
+    source_bindings = source_import_bindings(texts)
+    rewrites = {
+        key: {
+            "carto": carto_names.get(key, set()),
+            "deleted_imports": deleted_imports.get(key, set()),
+        }
+        for key in set(carto_names) | set(deleted_imports)
+    }
+    needed, stdlib_used, ts_used = compute_closure(
+        roots, symbols_by_file, stdlib_bindings, source_bindings, rewrites, reasons
+    )
     for (rel, name), errs in sorted(deferred.items()):
         if name in needed:
             reasons.extend(f"{rel}:{name}: {e}" for e in errs)
