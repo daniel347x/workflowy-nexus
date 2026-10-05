@@ -175,16 +175,33 @@ class _Scope:
     the nested function, a class-body assignment in the class body.  A store
     whose name the same scope declares ``global`` or ``nonlocal`` writes
     through to the module or an enclosing function at run time and binds
-    nothing here, so it can never mask a read in any scope."""
+    nothing here, so it can never mask a read in any scope.  A class scope
+    also records WHEN each name was bound (the walk's global load/bind
+    sequence): a class body executes in order, and a load that runs before
+    the class dictionary carries the name falls back to the module
+    namespace, so a later class assignment must never mask it."""
 
-    __slots__ = ("kind", "parent", "bound", "global_decl", "nonlocal_decl")
+    __slots__ = ("kind", "parent", "bound", "bound_at", "global_decl", "nonlocal_decl")
 
     def __init__(self, kind: str, parent: "_Scope | None"):
         self.kind = kind  # module | function | class | comprehension
         self.parent = parent
         self.bound: set[str] = set()
+        self.bound_at: dict[str, int] = {}
         self.global_decl: set[str] = set()
         self.nonlocal_decl: set[str] = set()
+
+
+class _WalkState:
+    """The shared walk sequence: every binding and every load takes the next
+    position, so a class scope can tell a load that ran before a binding
+    from one that ran after it."""
+
+    __slots__ = ("loads", "pos")
+
+    def __init__(self) -> None:
+        self.loads: list = []
+        self.pos = 0
 
 
 def _bind_params(scope: _Scope, args: ast.arguments) -> None:
@@ -196,12 +213,15 @@ def _bind_params(scope: _Scope, args: ast.arguments) -> None:
         scope.bound.add(args.kwarg.arg)
 
 
-def _bind_name(name: str, scope: _Scope) -> None:
+def _bind_name(name: str, scope: _Scope, state: _WalkState) -> None:
+    state.pos += 1
     if scope.kind != "module" and (
         name in scope.global_decl or name in scope.nonlocal_decl
     ):
         return
     scope.bound.add(name)
+    if scope.kind == "class":
+        scope.bound_at[name] = state.pos
 
 
 def _walrus_scope(scope: _Scope) -> _Scope:
@@ -212,18 +232,19 @@ def _walrus_scope(scope: _Scope) -> _Scope:
     return scope
 
 
-def _walk_scopes(node: ast.AST, scope: _Scope, loads: list) -> None:
+def _walk_scopes(node: ast.AST, scope: _Scope, state: _WalkState) -> None:
     """Bind every name in the scope Python binds it in, and record every
-    load with the scope it resolves from.  Decorators, defaults and
-    annotations evaluate where the def does, so they are visited in the
-    enclosing scope; a comprehension's outermost iterable evaluates in the
-    comprehension's containing scope, the rest of it in the comprehension."""
+    load with the scope it resolves from and its position in the walk's
+    bind/load sequence.  Decorators, defaults and annotations evaluate where
+    the def does, so they are visited in the enclosing scope; a
+    comprehension's outermost iterable evaluates in the comprehension's
+    containing scope, the rest of it in the comprehension."""
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         for dec in node.decorator_list:
-            _walk_scopes(dec, scope, loads)
+            _walk_scopes(dec, scope, state)
         args = node.args
         for default in list(args.defaults) + [d for d in args.kw_defaults if d is not None]:
-            _walk_scopes(default, scope, loads)
+            _walk_scopes(default, scope, state)
         params = list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs)
         if args.vararg:
             params.append(args.vararg)
@@ -231,99 +252,142 @@ def _walk_scopes(node: ast.AST, scope: _Scope, loads: list) -> None:
             params.append(args.kwarg)
         for arg in params:
             if arg.annotation:
-                _walk_scopes(arg.annotation, scope, loads)
+                _walk_scopes(arg.annotation, scope, state)
         if node.returns:
-            _walk_scopes(node.returns, scope, loads)
+            _walk_scopes(node.returns, scope, state)
         child = _Scope("function", scope)
         _bind_params(child, args)
-        _bind_name(node.name, scope)
+        _bind_name(node.name, scope, state)
         for stmt in node.body:
-            _walk_scopes(stmt, child, loads)
+            _walk_scopes(stmt, child, state)
     elif isinstance(node, ast.Lambda):
         args = node.args
         for default in list(args.defaults) + [d for d in args.kw_defaults if d is not None]:
-            _walk_scopes(default, scope, loads)
+            _walk_scopes(default, scope, state)
         child = _Scope("function", scope)
         _bind_params(child, args)
-        _walk_scopes(node.body, child, loads)
+        _walk_scopes(node.body, child, state)
     elif isinstance(node, ast.ClassDef):
         for dec in node.decorator_list:
-            _walk_scopes(dec, scope, loads)
+            _walk_scopes(dec, scope, state)
         for base in node.bases:
-            _walk_scopes(base, scope, loads)
+            _walk_scopes(base, scope, state)
         for keyword in node.keywords:
-            _walk_scopes(keyword.value, scope, loads)
-        _bind_name(node.name, scope)
+            _walk_scopes(keyword.value, scope, state)
+        _bind_name(node.name, scope, state)
         child = _Scope("class", scope)
         for stmt in node.body:
-            _walk_scopes(stmt, child, loads)
+            _walk_scopes(stmt, child, state)
     elif isinstance(node, _COMPREHENSION_NODES):
-        _walk_scopes(node.generators[0].iter, scope, loads)
+        _walk_scopes(node.generators[0].iter, scope, state)
         child = _Scope("comprehension", scope)
         for index, gen in enumerate(node.generators):
             if index:
-                _walk_scopes(gen.iter, child, loads)
-            _walk_scopes(gen.target, child, loads)
+                _walk_scopes(gen.iter, child, state)
+            _walk_scopes(gen.target, child, state)
             for cond in gen.ifs:
-                _walk_scopes(cond, child, loads)
+                _walk_scopes(cond, child, state)
         if isinstance(node, ast.DictComp):
-            _walk_scopes(node.key, child, loads)
-            _walk_scopes(node.value, child, loads)
+            _walk_scopes(node.key, child, state)
+            _walk_scopes(node.value, child, state)
         else:
-            _walk_scopes(node.elt, child, loads)
+            _walk_scopes(node.elt, child, state)
+    elif isinstance(node, ast.Assign):
+        # Python evaluates the value first, then binds the targets in
+        # order; ast's child order is targets-then-value.
+        _walk_scopes(node.value, scope, state)
+        for target in node.targets:
+            _walk_scopes(target, scope, state)
+    elif isinstance(node, ast.AnnAssign):
+        if node.annotation:
+            _walk_scopes(node.annotation, scope, state)
+        if node.value is not None:
+            _walk_scopes(node.value, scope, state)
+        if node.target is not None:
+            _walk_scopes(node.target, scope, state)
+    elif isinstance(node, ast.AugAssign):
+        # x += v loads x (the class dictionary may not hold it yet: that
+        # load can fall back to the module namespace), then stores it.
+        if node.value is not None:
+            _walk_scopes(node.value, scope, state)
+        if isinstance(node.target, ast.Name):
+            state.pos += 1
+            state.loads.append((ast.copy_location(ast.Name(id=node.target.id, ctx=ast.Load()), node.target), scope, state.pos))
+            _bind_name(node.target.id, scope, state)
+        else:
+            _walk_scopes(node.target, scope, state)
+    elif isinstance(node, (ast.For, ast.AsyncFor)):
+        _walk_scopes(node.iter, scope, state)
+        _walk_scopes(node.target, scope, state)
+        for stmt in node.body:
+            _walk_scopes(stmt, scope, state)
+        for stmt in node.orelse:
+            _walk_scopes(stmt, scope, state)
+    elif isinstance(node, (ast.With, ast.AsyncWith)):
+        for item in node.items:
+            _walk_scopes(item.context_expr, scope, state)
+            if item.optional_vars is not None:
+                _walk_scopes(item.optional_vars, scope, state)
+        for stmt in node.body:
+            _walk_scopes(stmt, scope, state)
     elif isinstance(node, ast.NamedExpr):
-        _walk_scopes(node.value, scope, loads)
-        _bind_name(node.target.id, _walrus_scope(scope))
+        _walk_scopes(node.value, scope, state)
+        _bind_name(node.target.id, _walrus_scope(scope), state)
     elif isinstance(node, ast.Global):
         scope.global_decl.update(node.names)
     elif isinstance(node, ast.Nonlocal):
         scope.nonlocal_decl.update(node.names)
     elif isinstance(node, ast.Name):
         if isinstance(node.ctx, (ast.Store, ast.Del)):
-            _bind_name(node.id, scope)
+            _bind_name(node.id, scope, state)
         else:
-            loads.append((node, scope))
+            state.pos += 1
+            state.loads.append((node, scope, state.pos))
     elif isinstance(node, ast.Import):
         for alias in node.names:
-            _bind_name((alias.asname or alias.name).split(".")[0], scope)
+            _bind_name((alias.asname or alias.name).split(".")[0], scope, state)
     elif isinstance(node, ast.ImportFrom):
         for alias in node.names:
             if alias.name != "*":
-                _bind_name(alias.asname or alias.name, scope)
+                _bind_name(alias.asname or alias.name, scope, state)
     elif isinstance(node, ast.ExceptHandler):
         if node.name:
-            _bind_name(node.name, scope)
+            _bind_name(node.name, scope, state)
         if node.type:
-            _walk_scopes(node.type, scope, loads)
+            _walk_scopes(node.type, scope, state)
         for stmt in node.body:
-            _walk_scopes(stmt, scope, loads)
+            _walk_scopes(stmt, scope, state)
     elif isinstance(node, ast.MatchAs):
         if node.name:
-            _bind_name(node.name, scope)
+            _bind_name(node.name, scope, state)
         if node.pattern:
-            _walk_scopes(node.pattern, scope, loads)
+            _walk_scopes(node.pattern, scope, state)
     elif isinstance(node, ast.MatchStar):
         if node.name:
-            _bind_name(node.name, scope)
+            _bind_name(node.name, scope, state)
     elif isinstance(node, ast.MatchMapping):
         if node.rest:
             _bind_name(node.rest, scope)
         for key in node.keys:
             if key is not None:
-                _walk_scopes(key, scope, loads)
+                _walk_scopes(key, scope, state)
         for pattern in node.patterns:
-            _walk_scopes(pattern, scope, loads)
+            _walk_scopes(pattern, scope, state)
     else:
         for child_node in ast.iter_child_nodes(node):
-            _walk_scopes(child_node, scope, loads)
+            _walk_scopes(child_node, scope, state)
 
 
-def _name_resolves_locally(name: str, scope: _Scope) -> bool:
+def _name_resolves_locally(name: str, scope: _Scope, pos: int) -> bool:
     """True when the load resolves inside the scopes it can see: its own
     bindings, enclosing function scopes (closure), or the class namespaces
     above it while no function boundary has been crossed.  A name declared
     nonlocal resolves only through a binding in an enclosing function; a
-    name declared global is always a module-level read."""
+    name declared global is always a module-level read.  A class scope
+    resolves a load only when its binding ran BEFORE the load in the class
+    body's execution order: a class-body load of a name the class dictionary
+    does not hold yet falls back to the module namespace, so a later
+    class-body assignment must not mask it."""
     if name in scope.nonlocal_decl:
         enclosing = scope.parent
         while enclosing is not None:
@@ -336,8 +400,16 @@ def _name_resolves_locally(name: str, scope: _Scope) -> bool:
     crossed_function = scope.kind in ("function", "comprehension")
     current: _Scope | None = scope
     while current is not None:
-        if not (crossed_function and current.kind == "class") and name in current.bound:
-            return True
+        if (
+            not (crossed_function and current.kind == "class")
+            and name in current.bound
+        ):
+            if current.kind == "class" and current.bound_at.get(name, 0) >= pos:
+                pass  # bound later in the class body: the load reads the
+                # class dictionary before the name exists in it, and Python
+                # resolves it in the module namespace instead.
+            else:
+                return True
         if current.kind in ("function", "comprehension"):
             crossed_function = True
         current = current.parent
@@ -346,22 +418,23 @@ def _name_resolves_locally(name: str, scope: _Scope) -> bool:
 
 def free_names(text: str) -> set[str]:
     """Every name the text reads that resolves at module level: not bound in
-    its own scope, any enclosing function scope, or the class namespaces a
-    class-body load can see, and not global-declared (a global read is a
+    its own scope, any enclosing function scope, or a class namespace before
+    the class body bound it, and not global-declared (a global read is a
     module-level read too).  Builtins and interpreter dunders excluded.  A
     comprehension target, a nested function's local, a class-body assignment
-    or a global/nonlocal declaration therefore never masks an external read."""
+    or a global/nonlocal declaration therefore never masks an external read.
+    """
     tree = ast.parse(text)
     module_scope = _Scope("module", None)
-    loads: list = []
+    state = _WalkState()
     for stmt in tree.body:
-        _walk_scopes(stmt, module_scope, loads)
+        _walk_scopes(stmt, module_scope, state)
     free: set[str] = set()
-    for node, scope in loads:
+    for node, scope, pos in state.loads:
         name = node.id
         if name in dir(builtins) or name in DUnder:
             continue
-        if not _name_resolves_locally(name, scope):
+        if not _name_resolves_locally(name, scope, pos):
             free.add(name)
     return free
 
@@ -771,32 +844,45 @@ def source_import_bindings(texts: dict[str, str]) -> dict[str, dict[str, str]]:
     return bindings
 
 
-def render_imports(plain: set[str], froms: dict[str, set[str]]) -> list[str]:
-    out = [f"import {m}" for m in sorted(plain)]
-    for m in sorted(froms):
-        out.append(f"from {m} import {', '.join(sorted(froms[m]))}")
+def render_imports(plain: set[tuple[str, str]], froms: dict[str, set[tuple[str, str]]]) -> list[str]:
+    """`import X` lines sorted by module, then `from M import a, b` lines
+    sorted by module with the names sorted (spec 9.7.2).  An aliased binding
+    renders WITH its bound name -- `from collections import OrderedDict as
+    zz_od`, `import json as zz_json` -- so the engine binds what the source
+    bound; an unaliased binding renders exactly as before."""
+    out = []
+    for mod, bound in sorted(plain):
+        out.append(f"import {mod}" if bound == mod else f"import {mod} as {bound}")
+    for mod in sorted(froms):
+        parts = [
+            orig if bound == orig else f"{orig} as {bound}"
+            for orig, bound in sorted(froms[mod])
+        ]
+        out.append(f"from {mod} import {', '.join(parts)}")
     return out
 
 
 def compute_closure(
     roots: dict[str, str],
     symbols_by_file: dict[str, dict[str, Symbol]],
-    stdlib_bindings: dict[str, tuple[str, str | None]],
+    stdlib_bindings: dict[str, list[tuple[str, str | None, str]]],
     source_bindings: dict[str, dict[str, str]],
     rewrites: dict[tuple[str, str], dict[str, set[str]]],
     reasons: list[str],
-) -> tuple[set[str], set[tuple[str, str | None]], set[str]]:
+) -> tuple[set[str], set[tuple[str, str | None, str]], set[str]]:
     """Returns (needed symbol names, the concrete stdlib bindings used as
-    (module, original-name-or-None) pairs, and the tree-sitter preamble
-    names the closure reads).
+    (module, original-name-or-None, bound-name) triples, and the tree-sitter
+    preamble names the closure reads).
 
     A free name of the symbol's own file resolves, in order: the file's own
     module-level symbol; a real import (a module-level import from another
-    SOURCE_FILES file, the build's carto alias, or a function-local import
-    the rewrite deleted); the file's own standard-library import; one
-    unambiguous standard-library binding across the source files; a builtin.
-    A name defined in another source file is NOT supplied merely because it
-    exists in the flattened union."""
+    SOURCE_FILES file, resolved through its recorded source file, the
+    build's carto alias, or a function-local import the rewrite deleted);
+    the file's own standard-library import; a builtin.  A name defined in
+    another source file is NOT supplied merely because it exists in the
+    flattened union, and neither is a standard-library binding that only
+    another source file holds: both stop the build naming the name and its
+    users."""
     union: dict[str, Symbol] = {}
     for rel in SOURCE_FILES:
         for name, sym in symbols_by_file[rel].items():
@@ -807,7 +893,7 @@ def compute_closure(
     aliases = {new: old for old, new in RENAMES}
 
     needed: set[str] = set()
-    stdlib_used: set[tuple[str, str | None]] = set()
+    stdlib_used: set[tuple[str, str | None, str]] = set()
     ts_used: set[str] = set()
     stdlib_bindings_by_file: dict[str, dict[str, tuple[str, str | None]]] = {}
     for bname, entries in stdlib_bindings.items():
@@ -837,9 +923,18 @@ def compute_closure(
             supplied: Symbol | None = None
             if target in own_symbols:
                 supplied = own_symbols[target]
-            elif fname in own_source_imports or fname in carto_names or fname in deleted_imports:
+            elif target in own_source_imports or fname in carto_names or fname in deleted_imports:
+                # A build-renamed name resolves through the import record of
+                # its original name (the records hold what the source
+                # imports); the explicit rewrites are their own provenance.
                 supplied = union.get(target)
                 if supplied is None:
+                    missing.setdefault(fname, set()).add(f"{rel}:{name}")
+                    continue
+                recorded = own_source_imports.get(target)
+                if recorded is not None and supplied.rel != recorded:
+                    # the import names a file that does not define the
+                    # symbol: not a legitimate binding
                     missing.setdefault(fname, set()).add(f"{rel}:{name}")
                     continue
             if supplied is not None:
@@ -847,17 +942,7 @@ def compute_closure(
                     pending.append((supplied.rel, target))
                 continue
             if fname in own_stdlib:
-                stdlib_used.add(own_stdlib[fname])
-                continue
-            if fname in stdlib_bindings:
-                entries = sorted({(m, o) for m, o, _r in stdlib_bindings[fname]})
-                if len(entries) == 1:
-                    stdlib_used.add(entries[0])
-                    continue
-                reasons.append(
-                    f"name {fname!r} is bound to different things in the source files "
-                    f"and {name!r} has no own-file binding: {entries}"
-                )
+                stdlib_used.add(own_stdlib[fname] + (fname,))
                 continue
             if fname in DUnder:
                 continue
@@ -876,6 +961,17 @@ def compute_closure(
         for fname in sorted(missing):
             users = ", ".join(sorted(missing[fname]))
             reasons.append(f"unresolved name {fname!r} (used by: {users})")
+    # One flat engine module: a bound name two files bind to different
+    # things could only be honoured for one of them (spec 9.7.2).
+    bindings_by_bound: dict[str, set[tuple[str, str | None]]] = {}
+    for mod, orig, bound in stdlib_used:
+        bindings_by_bound.setdefault(bound, set()).add((mod, orig))
+    for bound, entries in sorted(bindings_by_bound.items()):
+        if len(entries) > 1:
+            reasons.append(
+                f"name {bound!r} is bound to different things in the source "
+                f"files: {sorted(entries)}"
+            )
     return needed, stdlib_used, ts_used
 
 
@@ -950,13 +1046,14 @@ def build_engine(repo_root: Path) -> BuildResult:
     if reasons:
         raise BuildError(reasons)
 
-    plain: set[str] = set()
-    froms: dict[str, set[str]] = {}
-    for mod, orig in sorted(stdlib_used):
-        if orig is None:
-            plain.add(mod)
+    plain: set[tuple[str, str]] = set()
+    froms: dict[str, set[tuple[str, str]]] = {}
+    for mod, orig, bound in sorted(stdlib_used):
+        if orig is None or orig == mod:
+            # `import M` or `import M as B`
+            plain.add((mod, bound))
         else:
-            froms.setdefault(mod, set()).add(orig)
+            froms.setdefault(mod, set()).add((orig, bound))
 
     ts_guard = ""
     if ts_used:
