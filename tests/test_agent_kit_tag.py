@@ -474,3 +474,170 @@ def test_tag_js_ts_method(f1_repo: Path):
     document = slice_text(f1_repo, "web2")
     assert "### method ``greet(name: string = `world`)``" in document
     assert "Labels: web, web2" in document
+
+
+# ---------------------------------------------------------------------------
+# W2: a block id quoted in prose can neither redirect a write nor make the
+# real attached id falsely ambiguous.
+# ---------------------------------------------------------------------------
+
+DECOY_PY = (
+    "# @beacon[\n#   id=o@1,\n#   slice_labels=o,\n#   kind=ast,\n#   comment=Orphan,\n# ]\n"
+    "x = 1\n\n\n"
+    'def g():\n    """Documentation quoting another block:\n\n    id: o@1\n\n    """\n    pass\n'
+)
+
+ATTACHED_DECOY_PY = (
+    "# @beacon[\n#   id=d@g,\n#   slice_labels=d,\n#   kind=ast,\n#   comment=The real one,\n# ]\n"
+    'def g():\n    """The real carrier; the id is quoted again below.\n\n    id: d@g\n\n    """\n    pass\n\n\n'
+    'def h():\n    """Only prose:\n\n    id: d@g\n\n    """\n    pass\n'
+)
+
+
+def test_w2_tag_or_untag_by_orphan_id_refused_and_write_nothing(tmp_path: Path):
+    repo = make_repo(tmp_path, {"z.py": DECOY_PY})
+    before = read_bytes(repo, "z.py")
+    tagged = run_kit(repo, "tag", "o@1", "demo")
+    assert tagged.returncode == 1, tagged.stdout
+    assert b"attaches to no definition" in tagged.stderr
+    assert read_bytes(repo, "z.py") == before
+    untagged = run_kit(repo, "untag", "o@1", "demo")
+    assert untagged.returncode == 1, untagged.stdout
+    assert read_bytes(repo, "z.py") == before
+
+
+def test_w2_tag_by_attached_id_edits_its_own_symbol_despite_decoy(tmp_path: Path):
+    repo = make_repo(tmp_path, {"z.py": ATTACHED_DECOY_PY})
+    before = read_lines(repo, "z.py")
+    tagged = run_kit(repo, "tag", "d@g", "demo")
+    assert tagged.returncode == 0, tagged.stderr
+    after = read_lines(repo, "z.py")
+    # the block's own labels line is the only line that changed
+    changed = [i for i, (b, a) in enumerate(zip(before, after)) if b != a]
+    assert changed == [2], (changed, after[2])
+    assert after[2] == "#   slice_labels=d,demo,"
+    # the prose in h is untouched
+    assert "id: d@g" in "\n".join(after)
+    shown = slice_text(repo, "demo")
+    assert "## function `g()`" in shown
+    assert "Labels: d, demo" in shown
+    assert "def h" not in shown
+
+
+# ---------------------------------------------------------------------------
+# W4: creation, replacement and deletion change only the selected block's
+# byte range; every byte outside it is exactly the original byte, including
+# mixed LF/CRLF/CR terminators, final-newline presence and form-feed /
+# U+2028 inside valid strings.
+# ---------------------------------------------------------------------------
+
+GREET = 'def greet(name):\n    """Doc."""\n    return name\n'
+
+
+def _docstrings(data: bytes) -> dict:
+    import ast
+
+    tree = ast.parse(data.decode("utf-8"))
+    return {
+        node.name: ast.get_docstring(node)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef)
+    }
+
+
+def _assert_insertion_byte_exact(after: bytes, before: bytes) -> None:
+    """after == before[:k] + inserted + before[k:] for one contiguous
+    inserted range; every byte outside it is the original byte."""
+    p = 0
+    while p < len(before) and p < len(after) and before[p] == after[p]:
+        p += 1
+    s = 0
+    while (
+        s < len(before) - p
+        and s < len(after) - p
+        and before[len(before) - 1 - s] == after[len(after) - 1 - s]
+    ):
+        s += 1
+    assert after[:p] + after[len(after) - s:] == before, (
+        "bytes outside the inserted block changed:\n"
+        f"before={before!r}\nafter={after!r}"
+    )
+
+
+def _w4_repo(tmp_path: Path, source: bytes) -> Path:
+    repo = tmp_path / "repo"
+    build_fixture_repo(repo, {"pkg/doc.py": source.decode("utf-8")})
+    return repo
+
+
+def _w4_roundtrip(tmp_path: Path, source: bytes) -> None:
+    repo = _w4_repo(tmp_path, source)
+    before = read_bytes(repo, "pkg/doc.py")
+    before_docs = _docstrings(before)
+
+    tagged = run_kit(repo, "tag", "greet", "demo")
+    assert tagged.returncode == 0, tagged.stderr
+    after_tag = read_bytes(repo, "pkg/doc.py")
+    _assert_insertion_byte_exact(after_tag, before)
+    assert _docstrings(after_tag) == before_docs
+    shown = run_kit(repo, "slice", "demo")
+    assert shown.returncode == 0, shown.stderr
+    assert "## function `greet(name)`" in shown.stdout.decode("utf-8")
+
+    second = run_kit(repo, "tag", "greet", "demo2")
+    assert second.returncode == 0, second.stderr
+    after_second = read_bytes(repo, "pkg/doc.py")
+    # the replacement changes exactly the block's labels segment
+    assert after_second == after_tag.replace(
+        b"slice_labels=demo,", b"slice_labels=demo,demo2,", 1
+    )
+
+    removed = run_kit(repo, "untag", "greet", "demo2")
+    assert removed.returncode == 0, removed.stderr
+    after_untag_label = read_bytes(repo, "pkg/doc.py")
+    assert after_untag_label == after_tag
+
+    deleted = run_kit(repo, "untag", "greet", "demo")
+    assert deleted.returncode == 0, deleted.stderr
+    assert read_bytes(repo, "pkg/doc.py") == before
+
+
+def test_w4_byte_fidelity_matrix(tmp_path: Path):
+    crlf = GREET.replace("\n", "\r\n")
+    cases = {
+        "lf_final": GREET.encode("utf-8"),
+        "lf_no_final": GREET.encode("utf-8").rstrip(b"\n"),
+        "crlf_final": crlf.encode("utf-8"),
+        "crlf_no_final": crlf.encode("utf-8").rstrip(b"\r\n"),
+        "mixed_lf_and_crlf": (
+            'def greet(name):\n    """Doc."""\r\n    return name\n'
+        ).encode("utf-8"),
+        "cr_only_no_final": (
+            'def greet(name):\r    """Doc."""\r    return name'
+        ).encode("utf-8"),
+        "cr_only_final": (
+            'def greet(name):\r    """Doc."""\r    return name\r'
+        ).encode("utf-8"),
+        "form_feed_inside_docstring": (
+            'def greet(name):\n    """First line\x0cSecond line."""\n    return name\n'
+        ).encode("utf-8"),
+        "u2028_inside_docstring": (
+            'def greet(name):\n    """First line\u2028Second line."""\n    return name\n'
+        ).encode("utf-8"),
+    }
+    for name, source in cases.items():
+        sub = tmp_path / name
+        sub.mkdir()
+        _w4_roundtrip(sub, source)
+
+
+def test_w4_forced_verify_failure_restores_original_bytes(tmp_path: Path, monkeypatch):
+    import code_map as cm  # noqa: E402
+
+    repo = _w4_repo(tmp_path, GREET.encode("utf-8"))
+    before = read_bytes(repo, "pkg/doc.py")
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(cm, "_verify_written_block", lambda *a, **k: False)
+    rc = cm.main(["tag", "greet", "demo"])
+    assert rc == 1
+    assert read_bytes(repo, "pkg/doc.py") == before

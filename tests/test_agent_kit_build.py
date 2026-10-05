@@ -382,8 +382,11 @@ def test_b4_unresolved_name_stops_closure():
     symbols = {k: dict(v) for k, v in symbols.items()}
     symbols[rel]["zz_synth_root"] = synthetic
     stdlib_bindings = bak.module_import_bindings(texts)
+    source_bindings = bak.source_import_bindings(texts)
     reasons: list[str] = []
-    bak.compute_closure({"zz_synth_root": rel}, symbols, stdlib_bindings, reasons)
+    bak.compute_closure(
+        {"zz_synth_root": rel}, symbols, stdlib_bindings, source_bindings, {}, reasons
+    )
     assert reasons, "the closure check passed a root referencing an unbound name"
     joined = "\n".join(reasons)
     assert "zz_no_such_helper_zzz" in joined
@@ -558,3 +561,268 @@ def test_b8_engine_imports_are_stdlib_or_tree_sitter():
     assert seen, "the engine imports nothing at all"
     bad = sorted({m for m in seen if m not in allowed})
     assert bad == []
+
+
+# ---------------------------------------------------------------------------
+# W1: the closure is complete and source-bound.  Each synthetic case runs
+# the real full build path (all checks, the fresh-interpreter import and
+# --check) inside a scratch repository holding the real five SOURCE_FILES,
+# the build script and the src/ tree, with one vendor-labelled synthetic
+# root appended.  The negative cases must fail the build itself: an engine
+# that merely imports is not evidence.
+# ---------------------------------------------------------------------------
+
+import shutil  # noqa: E402
+
+VENDOR_BLOCK = (
+    "\n\n# @beacon[\n#   id=agent-kit@zz_synth_root,\n"
+    "#   slice_labels=agent-kit-vendor,\n#   kind=ast,\n"
+    "#   comment=Synthetic closure probe root,\n# ]\n"
+)
+
+
+def _w1_scratch(tmp_path: Path) -> Path:
+    """A scratch repository holding the real five SOURCE_FILES, the build
+    script and the src/ tree, so `import_nexus` and the build run entirely
+    inside it."""
+    scratch = tmp_path / "repo"
+    for rel in bak.SOURCE_FILES:
+        target = scratch / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(REPO_ROOT / rel, target)
+    (scratch / "scripts").mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(REPO_ROOT / "scripts" / "build_agent_kit.py", scratch / "scripts" / "build_agent_kit.py")
+    shutil.copytree(
+        REPO_ROOT / "src" / "workflowy_mcp",
+        scratch / "src" / "workflowy_mcp",
+        ignore=shutil.ignore_patterns("__pycache__"),
+        dirs_exist_ok=True,
+    )
+    return scratch
+
+
+def _append(scratch: Path, rel: str, text: str) -> None:
+    path = scratch / rel
+    path.write_text(path.read_text(encoding="utf-8") + text, encoding="utf-8")
+
+
+def _run_build(scratch: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, str(scratch / "scripts" / "build_agent_kit.py")],
+        cwd=str(scratch), capture_output=True, text=True, timeout=600,
+    )
+
+
+def _call_engine(scratch: Path, expression: str) -> subprocess.CompletedProcess:
+    scripts = scratch / "agent-kit" / ".claude" / "skills" / "code-map" / "scripts"
+    return subprocess.run(
+        [sys.executable, "-c", "import _engine; " + expression],
+        cwd=str(scripts), capture_output=True, text=True, timeout=300,
+    )
+
+
+def _engine_text(scratch: Path) -> str:
+    return (
+        scratch / "agent-kit" / ".claude" / "skills" / "code-map" / "scripts" / "_engine.py"
+    ).read_text(encoding="utf-8")
+
+
+def _engine_module_names(scratch: Path) -> set[str]:
+    tree = ast.parse(_engine_text(scratch))
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+    return names
+
+
+def test_w1_comprehension_masked_global_is_extracted_and_runs(tmp_path: Path):
+    scratch = _w1_scratch(tmp_path)
+    _append(
+        scratch, "nexus_map_codebase.py",
+        "\n\nzz_global = 3\n" + VENDOR_BLOCK
+        + "def zz_synth_root():\n"
+          "    return [zz_global for zz_global in []] + [zz_global]\n",
+    )
+    proc = _run_build(scratch)
+    assert proc.returncode == 0, proc.stderr
+    assert "\nzz_global = 3\n" in _engine_text(scratch)
+    called = _call_engine(scratch, "print(_engine.zz_synth_root())")
+    assert called.returncode == 0, called.stderr
+    assert called.stdout.strip() == "[3]"
+    check = subprocess.run(
+        [sys.executable, str(scratch / "scripts" / "build_agent_kit.py"), "--check"],
+        cwd=str(scratch), capture_output=True, text=True, timeout=600,
+    )
+    assert check.returncode == 0, check.stderr
+
+
+def test_w1_nested_local_store_does_not_mask(tmp_path: Path):
+    scratch = _w1_scratch(tmp_path)
+    _append(
+        scratch, "nexus_map_codebase.py",
+        "\n\nzz_global = 3\n" + VENDOR_BLOCK
+        + "def zz_synth_root():\n"
+          "    def zz_inner():\n"
+          "        zz_global = 1\n"
+          "        return zz_global\n"
+          "    return zz_global\n",
+    )
+    proc = _run_build(scratch)
+    assert proc.returncode == 0, proc.stderr
+    assert "\nzz_global = 3\n" in _engine_text(scratch)
+    called = _call_engine(scratch, "print(_engine.zz_synth_root())")
+    assert called.returncode == 0, called.stderr
+    assert called.stdout.strip() == "3"
+
+
+def test_w1_global_read_before_store_is_extracted(tmp_path: Path):
+    scratch = _w1_scratch(tmp_path)
+    _append(
+        scratch, "nexus_map_codebase.py",
+        "\n\nzz_global = 3\n" + VENDOR_BLOCK
+        + "def zz_synth_root():\n"
+          "    global zz_global\n"
+          "    first = zz_global\n"
+          "    zz_global = 1\n"
+          "    return first\n",
+    )
+    proc = _run_build(scratch)
+    assert proc.returncode == 0, proc.stderr
+    assert "\nzz_global = 3\n" in _engine_text(scratch)
+    called = _call_engine(scratch, "print(_engine.zz_synth_root())")
+    assert called.returncode == 0, called.stderr
+    assert called.stdout.strip() == "3"
+
+
+def test_w1_missing_same_file_global_stops_the_build(tmp_path: Path):
+    scratch = _w1_scratch(tmp_path)
+    _append(
+        scratch, "nexus_map_codebase.py",
+        VENDOR_BLOCK
+        + "def zz_synth_root():\n"
+          "    return [zz_global for zz_global in []] + [zz_global]\n",
+    )
+    proc = _run_build(scratch)
+    assert proc.returncode == 1, f"the build passed an incomplete closure: {proc.stdout}"
+    assert "zz_global" in proc.stderr
+    assert "zz_synth_root" in proc.stderr
+
+
+def test_w1_cross_file_name_without_import_is_rejected(tmp_path: Path):
+    scratch = _w1_scratch(tmp_path)
+    _append(scratch, "beacon_mutation_contract.py", "\n\nzz_from_other_zzz = 41\n")
+    _append(
+        scratch, "nexus_map_codebase.py",
+        VENDOR_BLOCK + "def zz_synth_root():\n    return zz_from_other_zzz\n",
+    )
+    proc = _run_build(scratch)
+    assert proc.returncode == 1, f"the union supplied a name the file never imported: {proc.stdout}"
+    assert "zz_from_other_zzz" in proc.stderr
+    assert "zz_synth_root" in proc.stderr
+
+
+def test_w1_cross_file_import_resolves_and_carto_supply_holds(tmp_path: Path):
+    scratch = _w1_scratch(tmp_path)
+    _append(scratch, "beacon_mutation_contract.py", "\n\nzz_shared_value_zzz = 7\n")
+    _append(
+        scratch, "nexus_map_codebase.py",
+        "\n\nfrom beacon_mutation_contract import zz_shared_value_zzz\n" + VENDOR_BLOCK
+        + "def zz_synth_root():\n    return zz_shared_value_zzz\n",
+    )
+    proc = _run_build(scratch)
+    assert proc.returncode == 0, proc.stderr
+    engine = _engine_text(scratch)
+    assert "\nzz_shared_value_zzz = 7\n" in engine
+    # the carto alias's supply still holds: a real engine user of the
+    # rewritten names resolves, and the symbol is present
+    assert "\ndef split_name_and_tags(" in engine
+    called = _call_engine(scratch, "print(_engine.zz_synth_root())")
+    assert called.returncode == 0, called.stderr
+    assert called.stdout.strip() == "7"
+
+
+def test_w1_no_spurious_symbols_from_comprehensions_nonlocal_and_params(
+    tmp_path: Path
+):
+    scratch = _w1_scratch(tmp_path)
+    _append(
+        scratch, "nexus_map_codebase.py",
+        VENDOR_BLOCK
+        + "def zz_synth_root():\n"
+          "    count = 0\n"
+          "    def zz_inc():\n"
+          "        nonlocal count\n"
+          "        count += 1\n"
+          "    zz_inc()\n"
+          "    return [q * 2 for q in range(3)] + [count]\n",
+    )
+    proc = _run_build(scratch)
+    assert proc.returncode == 0, proc.stderr
+    names = _engine_module_names(scratch)
+    for spurious in ("zz_inc", "count", "q"):
+        assert spurious not in names, spurious
+    assert "zz_synth_root" in names
+    called = _call_engine(scratch, "print(_engine.zz_synth_root())")
+    assert called.returncode == 0, called.stderr
+    assert called.stdout.strip() == "[0, 2, 4, 1]"
+
+
+def test_w1_class_body_assignment_does_not_mask(tmp_path: Path):
+    scratch = _w1_scratch(tmp_path)
+    _append(
+        scratch, "nexus_map_codebase.py",
+        "\n\nzz_cls_value = 'module'\n" + VENDOR_BLOCK
+        + "def zz_synth_root():\n"
+          "    class ZzHolder:\n"
+          "        zz_cls_value = 'class'\n"
+          "        def get(self):\n"
+          "            return zz_cls_value\n"
+          "    return ZzHolder().get()\n",
+    )
+    proc = _run_build(scratch)
+    assert proc.returncode == 0, proc.stderr
+    assert "\nzz_cls_value = 'module'\n" in _engine_text(scratch)
+    called = _call_engine(scratch, "print(_engine.zz_synth_root())")
+    assert called.returncode == 0, called.stderr
+    assert called.stdout.strip() == "module"
+
+
+def test_w1_own_file_binding_wins_over_the_stdlib_binding():
+    """A free name that the file both imports from the standard library and
+    defines as its own module symbol resolves to the own symbol, and the
+    stdlib binding stays out of the preamble."""
+    texts = {rel: (REPO_ROOT / rel).read_text(encoding="utf-8") for rel in bak.SOURCE_FILES}
+    symbols = bak.extract_symbols(texts)
+    rel = "nexus_map_codebase.py"
+    synthetic = bak.Symbol(rel, "zz_json_user", 1, "def zz_json_user():\n    return json\n")
+    synthetic.prepared = synthetic.text
+    own = bak.Symbol(rel, "json", 1, "def json():\n    return 'own'\n")
+    own.prepared = own.text
+    symbols = {k: dict(v) for k, v in symbols.items()}
+    symbols[rel]["zz_json_user"] = synthetic
+    symbols[rel]["json"] = own
+    stdlib_bindings = bak.module_import_bindings(texts)
+    source_bindings = bak.source_import_bindings(texts)
+    reasons: list[str] = []
+    needed, stdlib_used, _ts = bak.compute_closure(
+        {"zz_json_user": rel}, symbols, stdlib_bindings, source_bindings, {}, reasons
+    )
+    assert reasons == [], reasons
+    assert "json" in needed
+    assert ("json", None) not in stdlib_used
+    # the control, without the own symbol: the import's binding is used
+    symbols2 = {k: dict(v) for k, v in symbols.items()}
+    symbols2[rel].pop("json")
+    reasons2: list[str] = []
+    _needed2, stdlib_used2, _ts2 = bak.compute_closure(
+        {"zz_json_user": rel}, symbols2, stdlib_bindings, source_bindings, {}, reasons2
+    )
+    assert reasons2 == [], reasons2
+    assert ("json", None) in stdlib_used2
