@@ -1233,6 +1233,44 @@ def _comment_intent(args):
     return _engine.BeaconCommentIntent.preserve()
 
 
+def _ast_physical_row(text: str, physical_line: int) -> int:
+    """The first str.splitlines() row that belongs to the AST physical line
+    `physical_line` (1-based).  Python's ast coordinates count lines
+    separated by \\n only; the engine's line lists and block extents are
+    str.splitlines() rows, which are more numerous when a valid string
+    carries a form feed, U+2028 or one of the other boundary characters
+    above the coordinate.  Translating keeps an insertion on the physical
+    line the coordinate names, whatever sits above it."""
+    if physical_line <= 1:
+        return 0
+    seen = 0
+    for index, part in enumerate(text.splitlines(keepends=True)):
+        seen += part.count("\n")
+        if seen >= physical_line - 1:
+            return index + 1
+    rows = text.splitlines()
+    return max(len(rows) - 1, 0)
+
+
+def _python_insert_row(text: str, lines: list[str], node: dict) -> int | None:
+    """The str.splitlines() row a new Python block is inserted above: the
+    symbol's first decorator when it has one, else its definition line.
+    The definition's AST physical line is translated to its first row; the
+    decorators come from the engine's own decorator-range authority run on
+    the same rows (its per-definition index is keyed by row there, so it is
+    exact even when earlier strings carry boundary characters)."""
+    def_line = node.get("orig_lineno_start_unused")
+    if not isinstance(def_line, int) or def_line < 1:
+        return None
+    def_row = _ast_physical_row(text, def_line)
+    if def_row >= len(lines):
+        return None
+    ranges = _engine._python_decorator_ranges_by_definition(lines).get(def_row, [])
+    if ranges:
+        return ranges[0][0]
+    return def_row
+
+
 def cmd_tag(args) -> int:
     problem = _label_grammar_problem(args.labels)
     if problem:
@@ -1328,15 +1366,13 @@ def cmd_tag(args) -> int:
             comment_text=resolution.resolved,
         )
         if language == "python":
-            start_line = node.get("decor_start_lineno")
-            if not isinstance(start_line, int) or start_line <= 0:
-                start_line = node.get("orig_lineno_start_unused")
+            insert_idx = _python_insert_row(text, lines, node)
         else:
             start_line = node.get("orig_lineno_start_unused")
-        if not isinstance(start_line, int) or start_line < 1 or start_line > len(lines):
-            print(f"error: no source line recorded for {qualname}", file=sys.stderr)
-            return 1
-        insert_idx = start_line - 1
+            if not isinstance(start_line, int) or start_line < 1 or start_line > len(lines):
+                print(f"error: no source line recorded for {qualname}", file=sys.stderr)
+                return 1
+            insert_idx = start_line - 1
         indented = _engine._indent_beacon_block(rebuilt, lines, insert_idx)
         new_text = _insert_lines_new_text(text, insert_idx, indented, _detected_newline(text))
         expected = (bid, new_labels)

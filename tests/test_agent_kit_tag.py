@@ -641,3 +641,120 @@ def test_w4_forced_verify_failure_restores_original_bytes(tmp_path: Path, monkey
     rc = cm.main(["tag", "greet", "demo"])
     assert rc == 1
     assert read_bytes(repo, "pkg/doc.py") == before
+
+
+# ---------------------------------------------------------------------------
+# r2 W2: insertion coordinates are translated to the original source's
+# boundaries (WorkOrder [ap:J7STY1] W2).  The engine's own decorator-range
+# authority decides the row; the tests assert the exact insertion position,
+# not merely that a block attached.
+# ---------------------------------------------------------------------------
+
+WO_EXOTIC_FILES = {
+    "pkg/exotic.py": (
+        "def first(x):\n"
+        "    \"\"\"Before\x0cAnd after\u2028still one string.\"\"\"\n"
+        "    return x\n"
+        "\n"
+        "class Holder:\n"
+        "    @decorator(\n"
+        "        \"arg\",\n"
+        "    )\n"
+        "    def meth(self):\n"
+        "        \"\"\"M.\"\"\"\n"
+        "        return 1\n"
+        "\n"
+        "class Plain:\n"
+        "    def bare(self):\n"
+        "        return 0\n"
+    ),
+}
+
+MULTILINE_DECORATOR_FILES = {
+    "pkg/multi.py": (
+        "class Holder:\n"
+        "    @decorator(\n"
+        "        \"arg\",\n"
+        "    )\n"
+        "    def meth(self):\n"
+        "        \"\"\"M.\"\"\"\n"
+        "        return 1\n"
+        "\n"
+        "class Plain:\n"
+        "    def bare(self):\n"
+        "        return 0\n"
+    ),
+}
+
+
+def test_w2_exotic_separators_above_decorated_target_refuse_instead_of_misplacing(tmp_path: Path):
+    """The WorkOrder's exact fixture: a form feed and U+2028 inside an
+    earlier docstring, then a multiline-decorated method.  The translated
+    coordinates aim the insertion at the decorator's opener -- and since the
+    generated engine's re-map cannot attach a block there, the command
+    refuses loudly and writes nothing, instead of the r1 behaviour of
+    writing the block between the decorator opener and its argument."""
+    import code_map  # noqa: F401  (KIT_SCRIPTS is on sys.path)
+
+    repo = make_repo(tmp_path, WO_EXOTIC_FILES)
+    before = read_bytes(repo, "pkg/exotic.py")
+    proc = run_kit(repo, "tag", "Holder.meth", "demo")
+    assert proc.returncode == 1, (
+        f"expected a loud refusal, got rc {proc.returncode}: {proc.stdout!r}"
+    )
+    assert read_bytes(repo, "pkg/exotic.py") == before, "a refused tag must write nothing"
+    assert "restored" in proc.stderr.decode("utf-8")
+    # the translation itself aims exactly at the opener row the WorkOrder
+    # names: one contiguous insertion before `    @decorator(`.
+    text = before.decode("utf-8")
+    lines = text.splitlines()
+    physical = text.split("\n").index("    def meth(self):") + 1
+    assert code_map._python_insert_row(text, lines, {"orig_lineno_start_unused": physical}) == (
+        lines.index("    @decorator(")
+    )
+
+
+def test_w2_multiline_decorator_places_block_above_opener(tmp_path: Path):
+    """Ordinary multiline decorator, no boundary characters above: the block
+    lands directly above `    @decorator(`, with the definition's
+    indentation, and the change is shown through `slice`."""
+    repo = make_repo(tmp_path, MULTILINE_DECORATOR_FILES)
+    before = read_lines(repo, "pkg/multi.py")
+    index = before.index("    @decorator(")
+    proc = run_kit(repo, "tag", "Holder.meth", "demo", "--comment", "Tagged.")
+    assert proc.returncode == 0, proc.stderr
+    after = read_lines(repo, "pkg/multi.py")
+    inserted_exactly(
+        before,
+        after,
+        index,
+        py_block("demo@Holder.meth", "demo", "Tagged.", indent="    "),
+    )
+    document = slice_text(repo, "demo")
+    assert "## method `meth(self)`" in document
+    assert "Labels: demo" in document
+    removed = run_kit(repo, "untag", "Holder.meth", "demo")
+    assert removed.returncode == 0, removed.stderr
+    assert read_lines(repo, "pkg/multi.py") == before
+
+
+def test_w2_undecorated_target_places_block_above_definition(tmp_path: Path):
+    """The undecorated control: the block lands directly above the
+    definition, exactly, and the round trip restores the original bytes."""
+    repo = make_repo(tmp_path, MULTILINE_DECORATOR_FILES)
+    before = read_lines(repo, "pkg/multi.py")
+    index = before.index("    def bare(self):")
+    proc = run_kit(repo, "tag", "Plain.bare", "solo", "--comment", "Bare.")
+    assert proc.returncode == 0, proc.stderr
+    after = read_lines(repo, "pkg/multi.py")
+    inserted_exactly(
+        before,
+        after,
+        index,
+        py_block("solo@Plain.bare", "solo", "Bare.", indent="    "),
+    )
+    document = slice_text(repo, "solo")
+    assert "## method `bare(self)`" in document
+    removed = run_kit(repo, "untag", "Plain.bare", "solo")
+    assert removed.returncode == 0, removed.stderr
+    assert read_lines(repo, "pkg/multi.py") == before
