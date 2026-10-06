@@ -2797,11 +2797,18 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 else:
                     raise
 
-            except httpx.TimeoutException as err:
+            # httpx.TransportError covers timeouts (a subclass) AND dropped
+            # connections (RemoteProtocolError "Server disconnected without
+            # sending a response", ConnectError, ReadError, WriteError).  Before
+            # Manager-Session-129 only timeouts were retried, so a single dropped
+            # connection killed whole Cartographer refresh jobs.  MCI S07/S12
+            # (Axiom 6) later replaces this blind retry with classified outcomes.
+            except httpx.TransportError as err:
                 retry_count += 1
 
                 logger.warning(
-                    f"Timeout error: {err}. Retry {retry_count}/{max_retries}"
+                    f"Transport error ({type(err).__name__}): {err}. "
+                    f"Retry {retry_count}/{max_retries}"
                 )
 
                 if retry_count < max_retries:
@@ -2810,7 +2817,9 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                         "Workflowy API retry",
                     )
                 else:
-                    raise TimeoutError("create_node") from err
+                    if isinstance(err, httpx.TimeoutException):
+                        raise TimeoutError("create_node") from err
+                    raise
 
         raise NetworkError("create_node failed after maximum retries")
 
@@ -2928,11 +2937,18 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 else:
                     raise
 
-            except httpx.TimeoutException as err:
+            # httpx.TransportError covers timeouts (a subclass) AND dropped
+            # connections (RemoteProtocolError "Server disconnected without
+            # sending a response", ConnectError, ReadError, WriteError).  Before
+            # Manager-Session-129 only timeouts were retried, so a single dropped
+            # connection killed whole Cartographer refresh jobs.  MCI S07/S12
+            # (Axiom 6) later replaces this blind retry with classified outcomes.
+            except httpx.TransportError as err:
                 retry_count += 1
 
                 logger.warning(
-                    f"Timeout error: {err}. Retry {retry_count}/{max_retries}"
+                    f"Transport error ({type(err).__name__}): {err}. "
+                    f"Retry {retry_count}/{max_retries}"
                 )
 
                 if retry_count < max_retries:
@@ -2941,7 +2957,9 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                         "Workflowy API retry",
                     )
                 else:
-                    raise TimeoutError("update_node") from err
+                    if isinstance(err, httpx.TimeoutException):
+                        raise TimeoutError("update_node") from err
+                    raise
 
         raise NetworkError("update_node failed after maximum retries")
 
@@ -3522,11 +3540,18 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 else:
                     raise
 
-            except httpx.TimeoutException as err:
+            # httpx.TransportError covers timeouts (a subclass) AND dropped
+            # connections (RemoteProtocolError "Server disconnected without
+            # sending a response", ConnectError, ReadError, WriteError).  Before
+            # Manager-Session-129 only timeouts were retried, so a single dropped
+            # connection killed whole Cartographer refresh jobs.  MCI S07/S12
+            # (Axiom 6) later replaces this blind retry with classified outcomes.
+            except httpx.TransportError as err:
                 retry_count += 1
 
                 logger.warning(
-                    f"Timeout error: {err}. Retry {retry_count}/{max_retries}"
+                    f"Transport error ({type(err).__name__}): {err}. "
+                    f"Retry {retry_count}/{max_retries}"
                 )
 
                 if retry_count < max_retries:
@@ -3535,7 +3560,9 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                         "Workflowy API retry",
                     )
                 else:
-                    raise TimeoutError("get_node") from err
+                    if isinstance(err, httpx.TimeoutException):
+                        raise TimeoutError("get_node") from err
+                    raise
 
         raise NetworkError("get_node failed after maximum retries")
 
@@ -3613,11 +3640,18 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 else:
                     raise
 
-            except httpx.TimeoutException as err:
+            # httpx.TransportError covers timeouts (a subclass) AND dropped
+            # connections (RemoteProtocolError "Server disconnected without
+            # sending a response", ConnectError, ReadError, WriteError).  Before
+            # Manager-Session-129 only timeouts were retried, so a single dropped
+            # connection killed whole Cartographer refresh jobs.  MCI S07/S12
+            # (Axiom 6) later replaces this blind retry with classified outcomes.
+            except httpx.TransportError as err:
                 retry_count += 1
 
                 logger.warning(
-                    f"Timeout error: {err}. Retry {retry_count}/{max_retries}"
+                    f"Transport error ({type(err).__name__}): {err}. "
+                    f"Retry {retry_count}/{max_retries}"
                 )
 
                 if retry_count < max_retries:
@@ -3626,7 +3660,9 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                         "Workflowy API retry",
                     )
                 else:
-                    raise TimeoutError("list_nodes") from err
+                    if isinstance(err, httpx.TimeoutException):
+                        raise TimeoutError("list_nodes") from err
+                    raise
 
         raise NetworkError("list_nodes failed after maximum retries")
 
@@ -3748,11 +3784,18 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 else:
                     raise
 
-            except httpx.TimeoutException as err:
+            # httpx.TransportError covers timeouts (a subclass) AND dropped
+            # connections (RemoteProtocolError "Server disconnected without
+            # sending a response", ConnectError, ReadError, WriteError).  Before
+            # Manager-Session-129 only timeouts were retried, so a single dropped
+            # connection killed whole Cartographer refresh jobs.  MCI S07/S12
+            # (Axiom 6) later replaces this blind retry with classified outcomes.
+            except httpx.TransportError as err:
                 retry_count += 1
 
                 logger.warning(
-                    f"Timeout error: {err}. Retry {retry_count}/{max_retries}"
+                    f"Transport error ({type(err).__name__}): {err}. "
+                    f"Retry {retry_count}/{max_retries}"
                 )
 
                 if retry_count < max_retries:
@@ -3761,7 +3804,9 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                         "Workflowy API retry",
                     )
                 else:
-                    raise TimeoutError("delete_node") from err
+                    if isinstance(err, httpx.TimeoutException):
+                        raise TimeoutError("delete_node") from err
+                    raise
 
         raise NetworkError("delete_node failed after maximum retries")
 
@@ -3843,11 +3888,18 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 else:
                     raise
 
-            except httpx.TimeoutException as err:
+            # httpx.TransportError covers timeouts (a subclass) AND dropped
+            # connections (RemoteProtocolError "Server disconnected without
+            # sending a response", ConnectError, ReadError, WriteError).  Before
+            # Manager-Session-129 only timeouts were retried, so a single dropped
+            # connection killed whole Cartographer refresh jobs.  MCI S07/S12
+            # (Axiom 6) later replaces this blind retry with classified outcomes.
+            except httpx.TransportError as err:
                 retry_count += 1
 
                 logger.warning(
-                    f"Timeout error: {err}. Retry {retry_count}/{max_retries}"
+                    f"Transport error ({type(err).__name__}): {err}. "
+                    f"Retry {retry_count}/{max_retries}"
                 )
 
                 if retry_count < max_retries:
@@ -3856,7 +3908,9 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                         "Workflowy API retry",
                     )
                 else:
-                    raise TimeoutError("complete_node") from err
+                    if isinstance(err, httpx.TimeoutException):
+                        raise TimeoutError("complete_node") from err
+                    raise
 
         raise NetworkError("complete_node failed after maximum retries")
 
@@ -3938,11 +3992,18 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 else:
                     raise
 
-            except httpx.TimeoutException as err:
+            # httpx.TransportError covers timeouts (a subclass) AND dropped
+            # connections (RemoteProtocolError "Server disconnected without
+            # sending a response", ConnectError, ReadError, WriteError).  Before
+            # Manager-Session-129 only timeouts were retried, so a single dropped
+            # connection killed whole Cartographer refresh jobs.  MCI S07/S12
+            # (Axiom 6) later replaces this blind retry with classified outcomes.
+            except httpx.TransportError as err:
                 retry_count += 1
 
                 logger.warning(
-                    f"Timeout error: {err}. Retry {retry_count}/{max_retries}"
+                    f"Transport error ({type(err).__name__}): {err}. "
+                    f"Retry {retry_count}/{max_retries}"
                 )
 
                 if retry_count < max_retries:
@@ -3951,7 +4012,9 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                         "Workflowy API retry",
                     )
                 else:
-                    raise TimeoutError("uncomplete_node") from err
+                    if isinstance(err, httpx.TimeoutException):
+                        raise TimeoutError("uncomplete_node") from err
+                    raise
 
         raise NetworkError("uncomplete_node failed after maximum retries")
 
@@ -4057,11 +4120,18 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 else:
                     raise
 
-            except httpx.TimeoutException as err:
+            # httpx.TransportError covers timeouts (a subclass) AND dropped
+            # connections (RemoteProtocolError "Server disconnected without
+            # sending a response", ConnectError, ReadError, WriteError).  Before
+            # Manager-Session-129 only timeouts were retried, so a single dropped
+            # connection killed whole Cartographer refresh jobs.  MCI S07/S12
+            # (Axiom 6) later replaces this blind retry with classified outcomes.
+            except httpx.TransportError as err:
                 retry_count += 1
 
                 logger.warning(
-                    f"Timeout error: {err}. Retry {retry_count}/{max_retries}"
+                    f"Transport error ({type(err).__name__}): {err}. "
+                    f"Retry {retry_count}/{max_retries}"
                 )
 
                 if retry_count < max_retries:
@@ -4070,6 +4140,8 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                         "Workflowy API retry",
                     )
                 else:
-                    raise TimeoutError("move_node") from err
+                    if isinstance(err, httpx.TimeoutException):
+                        raise TimeoutError("move_node") from err
+                    raise
 
         raise NetworkError("move_node failed after maximum retries")
