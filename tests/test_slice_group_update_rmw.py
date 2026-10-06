@@ -116,6 +116,24 @@ class FakeConfigChannel:
             self.mirror_active,
         )
 
+    # --- the /nodes-export cache the create core now resolves against -----
+    #
+    # root_handle resolution (slice_group.create root_handle) runs the real
+    # shared UUID/prefix/AP-ID boundary over the live nodes cache before any
+    # config write, so the fake must expose the real ROOT this suite stores
+    # (a full UUID) or create would now fail its mandatory root validation.
+
+    def _get_nodes_export_cache_nodes(self):
+        return [
+            {
+                "id": ROOT,
+                "name": "RMW Root",
+                "note": "",
+                "parent_id": None,
+                "priority": 0,
+            }
+        ]
+
     # --- fake WorkFlowyClientNexus Direction-A transports -----------------
 
     async def get_slice_group_config(self, *, ws_connection, ws_queue,

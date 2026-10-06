@@ -140,6 +140,7 @@ def _server_snapshot(groups=()):
         cache_by_id=cache,
         resolve_group=lambda handle: next(group for group in groups if group["id"] == handle),
         resolve_root=lambda handle: handle if handle in cache else (_ for _ in ()).throw(ValueError(handle)),
+        resolve_inherited_root=lambda handle: handle if handle in cache else (_ for _ in ()).throw(ValueError(handle)),
         auto_expand_postfix="expand",
         suppress_postfix="suppress",
         deprecated_postfix="deprecated",

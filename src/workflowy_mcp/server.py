@@ -4976,6 +4976,12 @@ async def _handle_compile_slice_search(data: dict[str, Any], websocket) -> None:
         except Exception:
             _cache_by_id = {}
 
+        # Stored config accepts short roots too; use the same stored-identity
+        # seam as MCP renders before the exact variant-completeness guard.
+        _root_handle = _resolve_stored_slice_group_root(root_uuid, _cache_by_id)
+        if _root_handle.get("resolved_uuid"):
+            root_uuid = str(_root_handle["resolved_uuid"])
+
         # VARIANT-COMPLETENESS GUARD (Dan + GPT-5.5, July 2026). To enumerate
         # every middle-segment deprecated variant we MUST be able to scan the
         # group's subtree. If the group has NO root_uuid, or the root is absent
@@ -4986,8 +4992,8 @@ async def _handle_compile_slice_search(data: dict[str, Any], websocket) -> None:
         # that, we refuse with a clear, actionable message. NOTE: unlike the
         # Apply-slice render, the copy button does NOT already require a
         # root_uuid, so this guard is where that requirement is enforced for
-        # the search string. (Enhancing root_uuid handling for slice groups is
-        # a tracked TODO; until then, refusing beats a silently-wrong paste.)
+        # the search string. Stored roots have already passed through the
+        # shared resolver; a genuinely missing root still refuses here.
         _root_in_cache = bool(root_uuid) and root_uuid in _cache_by_id
         if not _root_in_cache:
             await _reply({
@@ -5798,10 +5804,47 @@ def _compose_render_scope_from_spec(
 
 
 # @beacon[
+#   id=slice-groups@resolve-stored-root,
+#   slice_labels=slices,handle-resolution,
+#   kind=ast,
+#   comment=The ONE inherited slice-group root policy seam shared by MCP/lens renders and every stored-root consumer (APPLY, copy-search, named merge, scoped reprojection, push and group purge). Delegates resolution to resolve_uuid_or_anchor_point_handle with the caller's pinned map; exact UUIDs, clean prefixes including 8 hex, and AP-IDs are adopted with existing archive semantics. Corrective UUID shaves are rejected and only their speculative correction echo is discarded. Transport, scope notes and miss envelopes stay per-origin; explicit input roots keep the standard forgiving boundary.,
+# ]
+def _resolve_stored_slice_group_root(
+    candidate: str, cache_by_id: Mapping[str, dict[str, Any]]
+) -> dict[str, Any]:
+    """Resolve an inherited group root without correcting its stored identity.
+
+    This is the MCP/lens stored-root policy, shared by all config consumers:
+    exact UUIDs, clean prefixes and AP-IDs use the standard composite resolver
+    (including its archive semantics); a corrective UUID shave is rejected.
+    Callers retain their own miss envelopes, scope notes and transport.
+    """
+    from .client.api_client_nexus import (
+        resolve_uuid_or_anchor_point_handle,
+        uuid_resolution_was_shave,
+    )
+
+    outcome = resolve_uuid_or_anchor_point_handle(candidate, cache_by_id)
+    if outcome.get("resolved_uuid") and uuid_resolution_was_shave(candidate, outcome):
+        from .handle_corrections import discard_last_handle_correction
+
+        discard_last_handle_correction(
+            supplied=candidate, resolved_uuid=str(outcome["resolved_uuid"])
+        )
+        return {
+            "success": False,
+            "input_kind": None,
+            "resolved_via": None,
+            "nodes_by_id": outcome.get("nodes_by_id", cache_by_id),
+        }
+    return outcome
+
+
+# @beacon[
 #   id=slice-groups@_cache_root_resolution_error,
 #   slice_labels=nexus--md-preview,
 #   kind=ast,
-#   comment=PURE formatter for the ambiguous/missing error ENVELOPE returned by the cache-projection root_uuid resolution sites (the bare-root RAW-DUMP GLIMPSE, the slice-group override root, the push scope root, and Lightning Rod). Given a resolve_uuid_like_node_handle result that did NOT resolve (candidates present => ambiguous; else => missing), returns the standard {success:False, error, [candidates/matched_prefix_len/truncated], **extra} dict -- so the several sites can't DRIFT on the field set. Deliberately NOT a resolver wrapper: each caller still calls resolve_uuid_like_node_handle inline and keeps its own control flow (plain return vs await _reply) and its own error WORDING (via display/label); this only unifies the payload SHAPE. Chain-1 W4 (F5): in the MISSING branch, a refusal-reason operation (a sink, a write, an export, a purge preview) whose root names a visible archived node RAISES ArchivedNodeReadOnlyError with the exact §5.2/§5.3 text and provenance — before any file/modal/preview work; reads (reason None/flag) and no-context callers keep today's hint-only text. Returns None when the handle actually resolved (caller should not call it then). Pure; no I/O.,
+#   comment=PURE formatter for the ambiguous/missing error ENVELOPE returned by the cache-projection root_uuid resolution sites (the bare-root RAW-DUMP GLIMPSE, the slice-group override root, the push scope root, and Lightning Rod). Given a resolve_uuid_like_node_handle result that did NOT resolve (candidates present => ambiguous; else => missing), returns the standard {success:False, error, [candidates/matched_prefix_len/truncated], **extra} dict -- so the several sites can't DRIFT on the field set. Deliberately NOT a resolver wrapper: each caller keeps its own resolution and control flow (plain return vs await _reply) and its own error WORDING (via display/label); this only unifies the payload SHAPE. Chain-1 W4 (F5): in the MISSING branch, a refusal-reason operation (a sink, a write, an export, a purge preview) whose root names a visible archived node RAISES ArchivedNodeReadOnlyError with the exact §5.2/§5.3 text and provenance — before any file/modal/preview work; reads (reason None/flag) and no-context callers keep today's hint-only text. Returns None when the handle actually resolved (caller should not call it then). Pure; no I/O.,
 # ]
 def _cache_root_resolution_error(
     handle: dict[str, Any],
@@ -6650,6 +6693,14 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     ),
                 })
                 return
+
+        elif chosen is not None:
+            # The APPLY button sends only group_id. Resolve the inherited
+            # stored root through the same seam as MCP/lens renders; a frame
+            # override above wins and keeps its explicit-handle policy.
+            _rh = _resolve_stored_slice_group_root(root_uuid, cache_by_id)
+            if _rh.get("resolved_uuid"):
+                root_uuid = str(_rh["resolved_uuid"])
 
         # -- DESCEND_POLICY boundary predicate -------------------------------
         if _descend_policy == "stop_at_child_anchors":
@@ -19931,6 +19982,9 @@ async def _merge_slice_groups(
                         f"Slice group {chosen.get('name')!r} has no root_uuid."
                     ),
                 }
+            _stored_handle = _resolve_stored_slice_group_root(root_uuid, cache_by_id)
+            if _stored_handle.get("resolved_uuid"):
+                root_uuid = str(_stored_handle["resolved_uuid"])
             prefixes = [
                 str(p).lstrip("#").strip()
                 for p in (chosen.get("prefixes") or [])
@@ -21692,51 +21746,11 @@ async def _glimpse_slice_group_from_cache(
                 },
             )
     else:
-        # Chain-2 r1 (F1, WO W1): with NO override, the group's EFFECTIVE
-        # STORED root runs through the SAME shared two-phase resolution the
-        # override root just got — the ONE composite
-        # resolve_uuid_or_anchor_point_handle (live legs, then the archive
-        # legs; the fallback gate and archive-service recording ride inside
-        # it), so a stored root that was exported and deleted is served by
-        # the automatic fallback re-run (mode fallback: the gate requests
-        # it; the re-run's archive leg resolves the root, records the served
-        # root, and the finalizer prints the §5.1 banner) and, in include
-        # mode, records the archive answer the same way. A LIVE stored root
-        # resolves to itself unchanged (today's behavior). Chain-2 r2 (R1,
-        # WO R2-W1): a SHAVED corrective match is NOT the stored identity —
-        # the inherited stored root must never retarget to an unrelated live
-        # node the prefix kernel reached by shaving the stored UUID
-        # (forbidden even with NO archive folder: the frozen no-archive
-        # never-pass rule). The shave is told from the resolution OUTCOME by
-        # the ONE shared classification fact uuid_resolution_was_shave, and
-        # the speculative correction echo that resolution just recorded is
-        # surgically discarded — the raw stored root then falls through to
-        # the Stage-1 absent-root branch below, which keeps today's exact
-        # error and the sink refusal, byte-identical to pre-Chain-2-r1. An
-        # EXACT visible archived record beats a shave upstream (E2 inside
-        # the composite), so the working archive repair is untouched: an
-        # archive answer is never a shave and is adopted as before. No
-        # per-carrier gate/lookup/banner copy — the shared seam now governs
-        # both this path and the lens group atom's inherited root
-        # (lens_engine._resolve_root -> the SAME composite).
-        from .client.api_client_nexus import (
-            resolve_uuid_or_anchor_point_handle,
-            uuid_resolution_was_shave,
-        )
-
-        _stored_handle = resolve_uuid_or_anchor_point_handle(
-            str(root_uuid), cache_by_id
-        )
-        if _stored_handle.get("resolved_uuid") and uuid_resolution_was_shave(
-            str(root_uuid), _stored_handle
-        ):
-            from .handle_corrections import discard_last_handle_correction
-
-            discard_last_handle_correction(
-                supplied=str(root_uuid),
-                resolved_uuid=str(_stored_handle["resolved_uuid"]),
-            )
-        elif _stored_handle.get("resolved_uuid"):
+        # The shared stored-identity policy preserves the two-phase archive
+        # resolver, rejects corrective shaves and discards only their echo.
+        # Keep this origin's scope notes and absent-root/sink envelope here.
+        _stored_handle = _resolve_stored_slice_group_root(str(root_uuid), cache_by_id)
+        if _stored_handle.get("resolved_uuid"):
             _stored_resolved = str(_stored_handle["resolved_uuid"])
             if _stored_resolved != root_uuid:
                 # A corrected (clean-prefix / AP) match is the effective
@@ -22171,6 +22185,7 @@ async def _glimpse_push_slice_to_modal(
             _lens_groups: list | None = None
             for _atom_path, _atom in iter_lens_atoms(_llens):
                 _atom_root = str(getattr(_atom, "root_handle", "") or "").strip()
+                _inherited_root = not bool(_atom_root)
                 if not _atom_root:
                     _group_handle = str(
                         getattr(_atom, "group_handle", "") or ""
@@ -22194,8 +22209,10 @@ async def _glimpse_push_slice_to_modal(
                     ).strip()
                     if not _atom_root:
                         continue
-                _atom_handle = resolve_uuid_or_anchor_point_handle(
-                    _atom_root, _lens_cache
+                _atom_handle = (
+                    _resolve_stored_slice_group_root(_atom_root, _lens_cache)
+                    if _inherited_root
+                    else resolve_uuid_or_anchor_point_handle(_atom_root, _lens_cache)
                 )
                 if _atom_handle.get("resolved_uuid"):
                     continue
@@ -22371,10 +22388,6 @@ async def _glimpse_push_slice_to_modal(
         if not _root_in:
             _stored_root = str(chosen.get("root_uuid") or "").strip()
             if _stored_root:
-                from .client.api_client_nexus import (
-                    resolve_uuid_or_anchor_point_handle,
-                )
-
                 try:
                     _grp_cache = {
                         str(n["id"]): n
@@ -22383,7 +22396,7 @@ async def _glimpse_push_slice_to_modal(
                     }
                 except Exception:  # noqa: BLE001 - no cache: the tab's own resolution reports it
                     _grp_cache = {}
-                _stored_handle = resolve_uuid_or_anchor_point_handle(
+                _stored_handle = _resolve_stored_slice_group_root(
                     _stored_root, _grp_cache
                 )
                 if not _stored_handle.get("resolved_uuid"):
@@ -23317,6 +23330,15 @@ async def _project_slice_base_tree_for_scoped_lightning(
         cache_by_id = {
             str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
         }
+        from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
+
+        _root_handle = (
+            resolve_uuid_or_anchor_point_handle(root_uuid, cache_by_id)
+            if override_root
+            else _resolve_stored_slice_group_root(root_uuid, cache_by_id)
+        )
+        if _root_handle.get("resolved_uuid"):
+            root_uuid = str(_root_handle["resolved_uuid"])
         final_subtree, _plan, _prune_meta = build_stage1_base_tree(
             cache_by_id,
             root_uuid,
@@ -32373,7 +32395,12 @@ async def _purge_preview_impl(
     except ValueError as exc:
         raise _S07OperationError("purge_family_invalid", str(exc)) from exc
     try:
-        root_uuid = snapshot.context.resolve_root(str(root_handle or ""))
+        resolve_root = (
+            snapshot.context.resolve_inherited_root
+            if selected_group is not None
+            else snapshot.context.resolve_root
+        )
+        root_uuid = resolve_root(str(root_handle or ""))
     except Exception as exc:  # noqa: BLE001
         raise _S07OperationError("root_resolution_failed", str(exc)) from exc
 
@@ -38038,41 +38065,14 @@ def _build_lens_stage0_snapshot_from_config(
         raise ValueError(detail or f"Unknown slice-group handle {supplied!r}.")
 
     def resolve_root(handle: str, *, inherited: bool = False) -> str:
-        from .client.api_client_nexus import (
-            resolve_uuid_or_anchor_point_handle,
-            uuid_resolution_was_shave,
-        )
+        from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
 
-        result = resolve_uuid_or_anchor_point_handle(str(handle), cache_snapshot)
-        # Chain-2 r2 (R1, WO R2-W1): an INHERITED stored root resolves under
-        # the stored-identity policy — a SHAVED corrective match (the kernel
-        # shortened the stored UUID to reach an unrelated live node) is
-        # REJECTED, never adopted as the atom's effective scope, even with no
-        # archive folder (the frozen no-archive never-pass rule). The
-        # speculative correction echo that resolution just recorded is
-        # surgically discarded (the ONE matching entry — a legitimate
-        # explicit-handle correction elsewhere in the same mixed operation
-        # survives), and the miss branches below own the answer: the lens
-        # inherited branch converts it into today's group_resolution_failed,
-        # and the fall-through's archived-stored-root refusal check still
-        # fires for a sink. An EXACT visible archived record beats a shave
-        # upstream (E2 inside the composite), so the working archive repair
-        # is untouched: an archive answer is never a shave. An EXPLICIT
-        # override root (inherited=False) keeps today's forgiving correction,
-        # echo included.
-        _rejected_inherited_shave = bool(
-            inherited
-            and result.get("resolved_uuid")
-            and uuid_resolution_was_shave(str(handle), result)
+        result = (
+            _resolve_stored_slice_group_root(str(handle), cache_snapshot)
+            if inherited
+            else resolve_uuid_or_anchor_point_handle(str(handle), cache_snapshot)
         )
-        if _rejected_inherited_shave:
-            from .handle_corrections import discard_last_handle_correction
-
-            discard_last_handle_correction(
-                supplied=str(handle),
-                resolved_uuid=str(result["resolved_uuid"]),
-            )
-        if result.get("resolved_uuid") and not _rejected_inherited_shave:
+        if result.get("resolved_uuid"):
             _resolved_root = str(result["resolved_uuid"])
             # Archive Reads U3 (§U3.2 D3): every atom root of a lens is a
             # scope root of the §5.5 footer (slice_group render/sift/
@@ -39359,6 +39359,14 @@ def build_slice_group_registry() -> OperationRegistry:
         "type": "string",
         "description": "exact Workflowy UUID | its 8-hex first segment | unique longer prefix | [ap:CORE]",
     }
+    stored_root_handle = {
+        **root_handle,
+        "description": (
+            root_handle["description"]
+            + "; resolved through the standard node-handle resolver and stored as the full UUID; "
+            "an unresolvable or ambiguous root fails before any config write"
+        ),
+    }
     tags = {"type": ["string", "array"], "items": {"type": "string"}}
     sort_by = {"type": ["string", "null"], "enum": ["none", "created", "modified", None]}
     sort_direction = {"type": ["string", "null"], "enum": ["asc", "desc", None]}
@@ -39401,9 +39409,9 @@ def build_slice_group_registry() -> OperationRegistry:
         OperationSpec(
             family="slice_group", verb="create",
             cache_backed=False,
-            summary="Create one persisted slice group with normalized base tag prefixes.",
+            summary="Create one persisted slice group with normalized base tag prefixes and a resolved full-UUID root.",
             side_effects=("config_mutation",), async_mode="never",
-            params_schema={"type":"object","properties":{"name":{"type":"string"},"root_handle":root_handle,"tags":tags,"description":{"type":"string"},"default_sort_by":sort_by,"default_sort_direction":sort_direction,"make_active":{"type":"boolean"},"target_tab":string_null},"required":["name","root_handle","tags"],"additionalProperties":False},
+            params_schema={"type":"object","properties":{"name":{"type":"string"},"root_handle":stored_root_handle,"tags":tags,"description":{"type":"string"},"default_sort_by":sort_by,"default_sort_direction":sort_direction,"make_active":{"type":"boolean"},"target_tab":string_null},"required":["name","root_handle","tags"],"additionalProperties":False},
             returns={"description":"Standardized mutation acknowledgement preserving normalization reports."},
             examples=({"call":{"verb":"create","params":{"name":"Architecture","root_handle":"[ap:ROOT01]","tags":["nexus--architecture"]}}},),
             related=("slice_group.update",), handler=_create,
@@ -39420,10 +39428,11 @@ def build_slice_group_registry() -> OperationRegistry:
                 "config (chrome.storage.local, read through the extension's service worker - "
                 "never a tab's in-memory mirror) under the server's one slice-group config "
                 "lock, so sequential single-field updates never revert each other; a rename "
-                "that omits the stored [n] order index preserves it."
+                "that omits the stored [n] order index preserves it. A supplied root_handle "
+                "is resolved through the standard node-handle resolver and stored as the full UUID."
             ),
             side_effects=("config_mutation",), async_mode="never",
-            params_schema={"type":"object","properties":{"group_handle":group_handle,"name":string_null,"description":string_null,"tags":{"type":["string","array","null"],"items":{"type":"string"}},"root_handle":string_null,"default_sort_by":sort_by,"default_sort_direction":sort_direction,"make_active":{"type":"boolean"},"target_tab":string_null},"required":["group_handle"],"additionalProperties":False},
+            params_schema={"type":"object","properties":{"group_handle":group_handle,"name":string_null,"description":string_null,"tags":{"type":["string","array","null"],"items":{"type":"string"}},"root_handle":{**stored_root_handle,"type":["string","null"]},"default_sort_by":sort_by,"default_sort_direction":sort_direction,"make_active":{"type":"boolean"},"target_tab":string_null},"required":["group_handle"],"additionalProperties":False},
             returns={"description":"Standardized mutation acknowledgement preserving normalization reports."},
             examples=({"call":{"verb":"update","params":{"group_handle":"grp-abc","name":"New name"}}},),
             related=("slice_group.get","slice_group.delete"), handler=_update,
@@ -44401,7 +44410,10 @@ async def get_slice_group(
         "Create a NEW F8 slice group. REQUIRED: name (non-empty), tags (the "
         "slice-tag prefixes - a comma-separated string OR a list; with or "
         "without a leading '#'), and root_uuid (the Workflowy node that scopes "
-        "the server-side slice projection). OPTIONAL: description (free text; "
+        "the server-side slice projection: exact UUID, its 8-hex first segment, "
+        "a unique longer prefix, or [ap:CORE]). The standard resolver stores "
+        "the full UUID; an unresolvable or ambiguous root fails before persistence. "
+        "OPTIONAL: description (free text; "
         "may be empty); default_sort_by ('none'|'created'|'modified') + "
         "default_sort_direction ('asc'|'desc') - the group's SAVED DEFAULT "
         "render sort that a slice GLIMPSE/Apply inherits when sort_by is "
@@ -44428,7 +44440,7 @@ async def get_slice_group(
 #   id=slice-groups@tool_create_slice_group,
 #   slice_labels=nexus--config,slices,
 #   kind=ast,
-#   comment=MCP tool: mint a new slice group (uuid4 id), normalize tags to base prefixes via the LIVE postfixes, canonicalize the stored default_sort_by/default_sort_direction, append to the array, optionally make active, persist via set_slice_groups, return the created record + collapsed/dropped report.,
+#   comment=MCP tool: resolve the supplied root handle (UUID/clean prefix/AP-ID) through the standard generic-node boundary and store the full UUID (unresolvable/ambiguous refuses before persistence); mint a new slice group (uuid4 id), normalize tags to base prefixes via the LIVE postfixes, canonicalize the stored default_sort_by/default_sort_direction, append to the array, optionally make active, persist via set_slice_groups, return the created record + collapsed/dropped report.,
 # ]
 async def _slice_group_create_core(
     name: str,
@@ -44448,6 +44460,9 @@ async def _slice_group_create_core(
             return {"success": False, "error": "name is required (non-empty)."}
         if not (isinstance(root_uuid, str) and root_uuid.strip()):
             return {"success": False, "error": "root_uuid is required (non-empty)."}
+        canonical_root = await _resolve_generic_node_handle(
+            root_uuid, label="slice_group.create root_handle"
+        )
         # U7 ([ap:256S33]): RMW site 2/4 — serialized by
         # _SLICE_GROUP_CONFIG_LOCK from the config read until the write ack
         # (see the lock's definition), so parallel writers append to the
@@ -44472,7 +44487,7 @@ async def _slice_group_create_core(
                 "id": _uuid.uuid4().hex,
                 "name": name.strip(),
                 "prefixes": norm["bases"],
-                "root_uuid": root_uuid.strip(),
+                "root_uuid": canonical_root,
                 "description": (description or "").strip(),
                 "default_sort_by": _default_sort_by,
                 "default_sort_direction": _default_sort_direction,
@@ -44596,7 +44611,9 @@ def _reattach_stored_order_index(stored_name: str, new_name: str) -> str:
         "Updatable fields: name; description (free text, may be set to empty); "
         "tags (REPLACES the whole tag list - comma-separated string OR list, "
         "'#'-optional, normalized + postfix-variants collapsed to base exactly "
-        "like create_slice_group); root_uuid; default_sort_by "
+        "like create_slice_group); root_uuid (exact UUID, its 8-hex first segment, "
+        "a unique longer prefix, or [ap:CORE], resolved by the standard resolver "
+        "and stored as the full UUID; unresolvable/ambiguous refuses before persistence); default_sort_by "
         "('none'|'created'|'modified') and/or default_sort_direction "
         "('asc'|'desc') - the group's SAVED DEFAULT render sort (only the "
         "supplied field changes; the other keeps its stored value). Also "
@@ -44611,7 +44628,7 @@ def _reattach_stored_order_index(stored_name: str, new_name: str) -> str:
 #   id=slice-groups@tool_update_slice_group,
 #   slice_labels=nexus--config,slices,
 #   kind=ast,
-#   comment=MCP tool: resolve a group by id/name, apply ONLY the supplied fields (name/description/tags[replace, normalized]/root_uuid/default sort/make_active), persist the whole array via set_slice_groups, return the updated record. Omitted fields unchanged.,
+#   comment=MCP tool: resolve a group by id/name, apply ONLY the supplied fields (name/description/tags[replace, normalized]/root_uuid/default sort/make_active), resolve a supplied root handle through the standard generic-node boundary and store the full UUID (unresolvable/ambiguous refuses before persistence), persist the whole array via set_slice_groups, return the updated record. Omitted fields unchanged.,
 # ]
 async def _slice_group_update_core(
     group_id: str | None = None,
@@ -44669,7 +44686,9 @@ async def _slice_group_update_core(
             if description is not None:
                 target["description"] = str(description).strip()
             if root_handle is not None:
-                target["root_uuid"] = str(root_handle).strip()
+                target["root_uuid"] = await _resolve_generic_node_handle(
+                    str(root_handle), label="slice_group.update root_handle"
+                )
             if default_sort_by is not None or default_sort_direction is not None:
                 existing_sort_by, existing_sort_direction = _slice_group_default_sort_fields(target)
                 next_sort_by, next_sort_direction = _slice_group_default_sort_fields(
