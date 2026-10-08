@@ -130,7 +130,7 @@ def _is_read_safe_verb(verb: str) -> bool:
 #   role=📦 OperationSpec,
 #   slice_labels=nexus--mcp-api,
 #   kind=ast,
-#   comment=Frozen single-source contract for one public family operation: canonical identity, aliases, harmless-ignored params, real params JSON Schema, effects, async metadata, describe mini-skill metadata, declared domain error vocabulary, and async handler. Registration metadata is deep-frozen so executable behavior cannot drift through caller mutation.,
+#   comment=Frozen single-source contract for one public family operation: canonical identity, aliases, harmless-ignored params, real params JSON Schema, effects, async metadata, describe mini-skill metadata, declared domain error vocabulary, and async handler. describe_suffix is one line shown ONLY by describe (appended to the summary there), never in the always-on tool description: detail an agent rarely needs leaves the description without leaving describe. Registration metadata is deep-frozen so executable behavior cannot drift through caller mutation.,
 # ]
 @dataclass(frozen=True)
 class OperationSpec:
@@ -157,6 +157,10 @@ class OperationSpec:
     param_harmless_ignored: tuple[str, ...] = ()
     aliases: tuple[str, ...] = ()
     domain_error_codes: tuple[str, ...] = ()
+    # One line appended to the summary in describe output ONLY (describe_full);
+    # the tool description's index line and describe index show the summary
+    # alone. For detail an agent rarely needs on every request.
+    describe_suffix: str = ""
 
     def __post_init__(self) -> None:
         family = self.family.strip() if isinstance(self.family, str) else ""
@@ -172,6 +176,10 @@ class OperationSpec:
             )
         if verb in {"describe", f"{family}.describe"}:
             raise OperationSpecError("'describe' is reserved by the registry")
+        if not isinstance(self.describe_suffix, str):
+            raise OperationSpecError("describe_suffix must be a string")
+        if "\n" in self.describe_suffix or "\r" in self.describe_suffix:
+            raise OperationSpecError("describe_suffix must be exactly one line")
         if not callable(self.handler):
             raise OperationSpecError("handler must be callable")
         # S03 §7.2: the cache-backed classification is REQUIRED and explicit
@@ -467,9 +475,12 @@ class OperationRegistry:
             *self.operations(),
             self._describe_spec,
         )
+        # async is printed only when it is not the default "never".
         return [
             f"{spec.verb} — {spec.summary} "
-            f"[effects: {', '.join(spec.side_effects)}; async: {spec.async_mode}]"
+            f"[effects: {', '.join(spec.side_effects)}"
+            + ("" if spec.async_mode == "never" else f"; async: {spec.async_mode}")
+            + "]"
             for spec in specs
         ]
 
@@ -507,7 +518,7 @@ class OperationRegistry:
         domain_codes = getattr(spec, "domain_error_codes", ())
         return {
             "operation": spec.canonical_name,
-            "summary": spec.summary,
+            "summary": spec.summary + getattr(spec, "describe_suffix", ""),
             "side_effects": list(spec.side_effects),
             "async": spec.async_mode,
             "params_schema": _deep_thaw(spec.params_schema),

@@ -241,8 +241,13 @@ def test_list_rejects_a_bad_detail(inv_env):
 
 
 def test_list_summary_is_the_registry_summary():
+    """Manager-Session-147: the always-on index line is the short summary;
+    describe shows it followed by the canonical rules."""
     spec = server.SYSTEM_REGISTRY.resolve("archives.list")
-    assert spec.summary.startswith("Export archives, the rules:")
+    assert spec.summary.startswith("List the export archives")
+    assert spec.describe_suffix.lstrip().startswith("Export archives, the rules:")
+    document = server.SYSTEM_REGISTRY.describe_full("archives.list")
+    assert "Export archives, the rules:" in document["summary"]
 
 
 # ---------------------------------------------------------------------------

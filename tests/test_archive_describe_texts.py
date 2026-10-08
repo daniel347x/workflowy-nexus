@@ -95,20 +95,43 @@ def test_include_archives_property_on_exactly_the_sixteen():
 
 
 def test_auto_sentence_on_exactly_the_six_summaries():
+    """Manager-Session-147: the sentence rides the six verbs' describe_suffix
+    (shown by describe) and never the summary (the always-on tool
+    description, where the node / anchor family sentence already says it)."""
     for spec in _all_specs():
         key = (spec.family, spec.canonical_name.split(".", 1)[-1])
-        has = ARCHIVE_AUTO_SENTENCE in (spec.summary or "")
+        assert ARCHIVE_AUTO_SENTENCE not in (spec.summary or ""), spec.canonical_name
+        has = ARCHIVE_AUTO_SENTENCE in (spec.describe_suffix or "")
         if key in AUTO_SENTENCE_VERBS:
             assert has, spec.canonical_name
+            registry = getattr(server, f"{spec.family.upper()}_REGISTRY")
+            document = registry.describe_full(key[1])
+            assert ARCHIVE_AUTO_SENTENCE in document["summary"], spec.canonical_name
         else:
             assert not has, f"unexpected ARCHIVE_AUTO_SENTENCE on {spec.canonical_name}"
 
 
 def test_family_sentences_on_all_eight_summaries():
+    """Manager-Session-147 layout: the full sentence on node, anchor and
+    system; the short one on the render families; none on tag (writes only,
+    refused with a reason on an archived node); beacon's own sentence."""
+    from workflowy_mcp.archive_texts import (
+        ARCHIVE_FAMILY_SENTENCE,
+        ARCHIVE_FAMILY_SHORT_SENTENCE,
+    )
+
+    for registry in (server.NODE_REGISTRY, server.ANCHOR_REGISTRY, server.SYSTEM_REGISTRY):
+        assert ARCHIVE_FAMILY_SENTENCE in registry.family_summary, registry.family
+    for registry in (
+        server.SLICE_GROUP_REGISTRY,
+        server.GLIMPSE_REGISTRY,
+        server.LIGHTNING_ROD_REGISTRY,
+    ):
+        assert ARCHIVE_FAMILY_SHORT_SENTENCE in registry.family_summary, registry.family
+        assert ARCHIVE_FAMILY_SENTENCE not in registry.family_summary, registry.family
     for registry in (
         server.NODE_REGISTRY,
         server.ANCHOR_REGISTRY,
-        server.TAG_REGISTRY,
         server.SLICE_GROUP_REGISTRY,
         server.GLIMPSE_REGISTRY,
         server.LIGHTNING_ROD_REGISTRY,
@@ -116,8 +139,21 @@ def test_family_sentences_on_all_eight_summaries():
     ):
         assert "📦 Export archives:" in registry.family_summary, registry.family
         assert "system describe of archives.list" in registry.family_summary
+    assert "📦" not in server.TAG_REGISTRY.family_summary
     assert "Beacon never reads export archives" in server.BEACON_REGISTRY.family_summary
     assert "📦 Export archives:" not in server.BEACON_REGISTRY.family_summary
+
+
+def test_archives_list_rules_live_in_describe():
+    """Manager-Session-147: the always-on index line is the short summary;
+    describe carries the full rules every family points to."""
+    from workflowy_mcp.archive_texts import ARCHIVES_LIST_INDEX_SUMMARY
+
+    spec = server.SYSTEM_REGISTRY.resolve("archives.list")
+    assert spec.summary == ARCHIVES_LIST_INDEX_SUMMARY
+    assert ARCHIVES_LIST_SUMMARY not in server._SYSTEM_TOOL_DESCRIPTION
+    document = server.SYSTEM_REGISTRY.describe_full("archives.list")
+    assert ARCHIVES_LIST_SUMMARY in document["summary"]
 
 
 def test_the_property_description_is_defined_exactly_once():

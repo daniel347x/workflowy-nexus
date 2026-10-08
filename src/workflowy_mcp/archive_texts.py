@@ -283,6 +283,19 @@ def flag_needs_scope_refusal_text() -> str:
     )
 
 
+# Manager-Session-147: the one-line summary archives.list shows in the
+# always-on system tool description. describe shows it followed by
+# ARCHIVES_LIST_SUMMARY (registered as the verb's describe_suffix), so the
+# rules every family points to ("rules: system describe of archives.list")
+# are exactly where those pointers say.
+ARCHIVES_LIST_INDEX_SUMMARY = (
+    "List the export archives, one row each with its state (active · "
+    "orphaned · dormant · superseded · skipped · unreadable) and why; "
+    "describe this verb for the archive rules (how archived nodes are read, "
+    "the parent rule, mounting)."
+)
+
+
 # ---------------------------------------------------------------------------
 # §5.10 — the top-level tool descriptions (one sentence each), appended to
 # the family summaries.
@@ -299,6 +312,15 @@ ARCHIVE_FAMILY_SENTENCE = (
 BEACON_FAMILY_SENTENCE = (
     " Beacon never reads export archives: symbols, snippets and resolves "
     "see live Workflowy only."
+)
+
+# Manager-Session-147 (token pass, Dan's low-risk set): the render families
+# (glimpse, lightning_rod, slice_group) carry this short form; node, anchor
+# and system keep ARCHIVE_FAMILY_SENTENCE; tag (writes only, refused with a
+# reason on an archived node) carries none.
+ARCHIVE_FAMILY_SHORT_SENTENCE = (
+    " 📦 Export archives: include_archives=true adds archived subtrees, "
+    "read-only (rules: system describe of archives.list)."
 )
 
 # §U3.2 deliverable 7: the ONE shared sentence appended to the summaries of

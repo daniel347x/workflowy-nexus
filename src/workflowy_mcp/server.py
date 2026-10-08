@@ -100,6 +100,8 @@ from .carto_job_governance import (  # noqa: E402
 from .archive_texts import (  # noqa: E402
     ARCHIVE_AUTO_SENTENCE as _ARCHIVE_AUTO_SENTENCE,
     ARCHIVE_FAMILY_SENTENCE as _ARCHIVE_FAMILY_SENTENCE_SERVER,
+    ARCHIVE_FAMILY_SHORT_SENTENCE as _ARCHIVE_FAMILY_SHORT_SENTENCE,
+    ARCHIVES_LIST_INDEX_SUMMARY,
     ARCHIVES_LIST_SUMMARY,
     ARCHIVES_MOUNT_SUMMARY,
     BEACON_FAMILY_SENTENCE as _BEACON_FAMILY_SENTENCE_SERVER,
@@ -16339,7 +16341,8 @@ def build_system_registry() -> OperationRegistry:
             family="system",
             verb="archives.list",
             cache_backed=True,
-            summary=ARCHIVES_LIST_SUMMARY,
+            summary=ARCHIVES_LIST_INDEX_SUMMARY,
+            describe_suffix=" " + ARCHIVES_LIST_SUMMARY,
             side_effects=("pure_read",),
             async_mode="never",
             params_schema={
@@ -30740,8 +30743,8 @@ def build_node_registry() -> OperationRegistry:
                 "header alone), offset/limit or start_line/end_line windows, "
                 "with_line_numbers/numbering, or exact note-only UTF-8 output_file "
                 "(never guarded; no line options with file output)."
-                + _ARCHIVE_AUTO_SENTENCE
             ),
+            describe_suffix=_ARCHIVE_AUTO_SENTENCE,
             side_effects=("pure_read", "artifact_write"),
             async_mode="never",
             params_schema={
@@ -31541,8 +31544,8 @@ def build_node_registry() -> OperationRegistry:
                 "an anchor point or other node is mapped: call this verb — a 🗺️/📄 "
                 "marker on an ancestor line is the authority; an unmapped node needs "
                 "only node.read. uuids: 'leaf' (F3) | 'every-level' (F2) | 'none' (F4)."
-                + _ARCHIVE_AUTO_SENTENCE
             ),
+            describe_suffix=_ARCHIVE_AUTO_SENTENCE,
             side_effects=("pure_read",),
             async_mode="never",
             params_schema={
@@ -31633,8 +31636,8 @@ def build_node_registry() -> OperationRegistry:
                 "when the node carries none). Pass the handle directly to "
                 "whichever verb you are calling instead: a resolve is for "
                 "citations and identifier records, never a prerequisite."
-                + _ARCHIVE_AUTO_SENTENCE
             ),
+            describe_suffix=_ARCHIVE_AUTO_SENTENCE,
             side_effects=("pure_read",),
             async_mode="never",
             params_schema={
@@ -32548,8 +32551,7 @@ def build_tag_registry() -> OperationRegistry:
 
     registry = OperationRegistry(
         "tag",
-        "Workflowy-side tag mutation and batch curation operations."
-        + _ARCHIVE_FAMILY_SENTENCE_SERVER,
+        "Workflowy-side tag mutation and batch curation operations.",
         handle_grammar=(
             "node_handle = exact UUID | its 8-hex first segment | unique "
             "longer prefix | [ap:CORE]; source "
@@ -37355,8 +37357,8 @@ def build_anchor_registry() -> OperationRegistry:
                 "non-Dock is refused with a pointer to anchor.point.read. "
                 "Needs a connected Workflowy tab (the Dock check reads the "
                 "configured Dock vocabulary)."
-                + _ARCHIVE_AUTO_SENTENCE
             ),
+            describe_suffix=_ARCHIVE_AUTO_SENTENCE,
             side_effects=("pure_read",), async_mode="never",
             params_schema={"type":"object","properties":{"dock_handle":handle,"target_tab":string_null},"required":["dock_handle"],"additionalProperties":False},
             returns={"description":"One Markdown document: line 1 the Dock's full name with dock.peek's markers and four source metrics (▸N children · desc:N · self: · tree:), line 2 'child docks: N' (its DIRECT children that are themselves Docks), then created/modified (int epoch seconds, '-' when absent) and the 8-hex handle, the F3-style ancestor path, and the FULL description (the live note, unguarded and untruncated -- fetching the description is the point). Metadata is snapshot facts and can lag a just-made edit; the note body never does."},
@@ -37577,8 +37579,8 @@ def build_anchor_registry() -> OperationRegistry:
                 "node carries the AP-ID. Never needed before an ordinary "
                 "call — every handle parameter accepts an AP-ID directly; "
                 "resolve is for the candidate record and citations."
-                + _ARCHIVE_AUTO_SENTENCE
             ),
+            describe_suffix=_ARCHIVE_AUTO_SENTENCE,
             side_effects=("pure_read",), async_mode="never",
             params_schema={"type":"object","properties":{"ap_id":{"type":"string","description":"[ap:CORE] (brackets/ap: optional, any case) | exact UUID | its 8-hex first segment"}},"required":["ap_id"],"additionalProperties":False},
             returns={"description":"The unified non-raising 0/1/N identity record, identical in shape to node.resolve and beacon.resolve (only the fallback order differs: this verb is AP-ID-first). Unique match: {success: true, match_count: 1, resolved_uuid, resolved_via: 'anchor_point'|'uuid', input_kind, name, candidates: [{uuid, name, short, ap_id}], truncated, short, uuid, ap_id, resolved_ap_id} — the full identifier vocabulary at the top level, ap_id the literal 'no anchor point available' when the node carries none, resolved_ap_id the normalized AP core when the AP leg produced the match. Duplicated AP-ID: match_count N with every candidate row carrying its vocabulary — never a silent pick. No match: match_count 0 with empty candidates, still success."},
@@ -37597,8 +37599,8 @@ def build_anchor_registry() -> OperationRegistry:
                 "(max_lines default 400; 0 = whole note; size_only = header plus the "
                 "size line). Numbered rows by default. Reads with NO Workflowy tab: "
                 "the ⚓/⭐/Ⓛ Dock markers degrade visibly instead of refusing."
-                + _ARCHIVE_AUTO_SENTENCE
             ),
+            describe_suffix=_ARCHIVE_AUTO_SENTENCE,
             side_effects=("pure_read",), async_mode="never",
             params_schema={
                 "type": "object",
@@ -38915,7 +38917,7 @@ def build_slice_group_registry() -> OperationRegistry:
             "Persisted slice-group configuration and high-level lens "
             "operations: render_search searches every node under a root; sift "
             "is the same search inside a slice group or lens."
-            + _ARCHIVE_FAMILY_SENTENCE_SERVER
+            + _ARCHIVE_FAMILY_SHORT_SENTENCE
         ),
         handle_grammar=(
             _SLICE_GROUP_HANDLE_GRAMMAR + "; "
@@ -39424,12 +39426,15 @@ def build_slice_group_registry() -> OperationRegistry:
             cache_backed=False,
             summary=(
                 "Update one persisted slice group resolved separately from its new name. "
-                "Durable read-modify-write: every update merges onto the CURRENT persisted "
-                "config (chrome.storage.local, read through the extension's service worker - "
-                "never a tab's in-memory mirror) under the server's one slice-group config "
-                "lock, so sequential single-field updates never revert each other; a rename "
-                "that omits the stored [n] order index preserves it. A supplied root_handle "
-                "is resolved through the standard node-handle resolver and stored as the full UUID."
+                "Every update merges onto the CURRENT persisted config, so sequential "
+                "single-field updates never revert each other; a rename that omits the "
+                "stored [n] order index preserves it. A supplied root_handle is resolved "
+                "through the standard node-handle resolver and stored as the full UUID."
+            ),
+            describe_suffix=(
+                " (Durable read-modify-write: the config is read from chrome.storage.local "
+                "through the extension's service worker, never a tab's in-memory mirror, "
+                "under the server's one slice-group config lock.)"
             ),
             side_effects=("config_mutation",), async_mode="never",
             params_schema={"type":"object","properties":{"group_handle":group_handle,"name":string_null,"description":string_null,"tags":{"type":["string","array","null"],"items":{"type":"string"}},"root_handle":{**stored_root_handle,"type":["string","null"]},"default_sort_by":sort_by,"default_sort_direction":sort_direction,"make_active":{"type":"boolean"},"target_tab":string_null},"required":["group_handle"],"additionalProperties":False},
@@ -40980,6 +40985,17 @@ _HEADINGS_ONLY_DESCRIPTION = (
     "for full UUIDs."
 )
 
+# Manager-Session-147 (token pass): the full paragraph above is said once, in
+# the glimpse tool description; anchor, slice_group and lightning_rod point to
+# it with this line (the safety clause kept in every family). The headings_only
+# property descriptions in the per-verb schemas keep the full paragraph.
+_HEADINGS_ONLY_POINTER = (
+    "the four end-of-line size metrics (▸N · desc · self · tree; ▸0 = known "
+    "leaf, ▸? = unknown) and the short [id] handle, explained in the glimpse "
+    "tool's description; counts are snapshot metadata, never permission to "
+    "complete or delete a subtree."
+)
+
 _FULL_UUIDS_DESCRIPTION = (
     "Print FULL 36-char UUIDs in headings-only [id] tokens instead of the short "
     "8-hex handles (the default: short, lengthened just enough to be unique "
@@ -41410,7 +41426,7 @@ def build_glimpse_registry() -> OperationRegistry:
         "The NEXUS render entry point -- human and agent share one Workflowy "
         "tree, with source code mapped live from disk. Low-level renderer for "
         "a live view, the docked modal, a known root, or a slice-group scope."
-        + _ARCHIVE_FAMILY_SENTENCE_SERVER,
+        + _ARCHIVE_FAMILY_SHORT_SENTENCE,
         handle_grammar=(
             "root_handle = exact UUID | its 8-hex first segment | unique "
             "longer prefix | [ap:CORE]; "
@@ -41840,7 +41856,7 @@ def build_lightning_rod_registry() -> OperationRegistry:
             "demand: render_search searches every node under a root; sift is "
             "the same search inside a slice group or lens. Permanent mutation "
             "lives in tag.batch and beacon.tags.ensure/remove."
-            + _ARCHIVE_FAMILY_SENTENCE_SERVER
+            + _ARCHIVE_FAMILY_SHORT_SENTENCE
         ),
         handle_grammar=(
             "root_handle/root_handles = exact UUID | its 8-hex first segment | "
@@ -42506,7 +42522,7 @@ _GLIMPSE_TOOL_DESCRIPTION = (
 )
 _LIGHTNING_ROD_TOOL_DESCRIPTION = (
     LIGHTNING_ROD_REGISTRY.family_summary
-    + "\nheadings_only node renders: " + _HEADINGS_ONLY_DESCRIPTION
+    + "\nheadings_only node renders: " + _HEADINGS_ONLY_POINTER
     + "\n"
     + "\n".join(LIGHTNING_ROD_REGISTRY.index_lines())
     + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'."
@@ -43240,7 +43256,7 @@ SLICE_GROUP_REGISTRY = build_slice_group_registry()
 BEACON_REGISTRY = build_beacon_registry()
 _ANCHOR_TOOL_DESCRIPTION = (
     ANCHOR_REGISTRY.family_summary
-    + "\nheadings_only renders: " + _HEADINGS_ONLY_DESCRIPTION
+    + "\nheadings_only renders: " + _HEADINGS_ONLY_POINTER
     + "\n"
     + "\n".join(ANCHOR_REGISTRY.index_lines())
     + _FAMILY_DESCRIBE_HINT_LINE
@@ -43248,7 +43264,7 @@ _ANCHOR_TOOL_DESCRIPTION = (
 )
 _SLICE_GROUP_TOOL_DESCRIPTION = (
     SLICE_GROUP_REGISTRY.family_summary
-    + "\nheadings_only renders: " + _HEADINGS_ONLY_DESCRIPTION
+    + "\nheadings_only renders: " + _HEADINGS_ONLY_POINTER
     + "\n"
     + "\n".join(SLICE_GROUP_REGISTRY.index_lines())
     + _FAMILY_DESCRIBE_HINT_LINE
