@@ -302,11 +302,14 @@ def test_closed_socket_on_send_releases_the_single_flight(monkeypatch):
 def test_job_tracker_scans_in_a_worker_thread(monkeypatch):
     threads: list[int] = []
 
-    def _scan(base_dir_str=None):
+    def _scan(base_dir_str=None, *, include_inventory=False):
         threads.append(threading.get_ident())
-        return []
+        assert include_inventory
+        return {"rows": [], "observations": [], "uncertain": [], "complete": True}
 
     monkeypatch.setattr(srv, "_scan_carto_job_files", _scan)
+    monkeypatch.setattr(srv, "_observe_carto_final_obligations", lambda _: {
+        "records": [], "uncertain": [], "complete": True})
 
     async def exercise():
         loop_thread = threading.get_ident()

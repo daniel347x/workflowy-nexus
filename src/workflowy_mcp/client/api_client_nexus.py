@@ -16517,13 +16517,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "nodes_deleted": 0,
             }
             _carto_ops = 0
+            _carto_retry_counts: dict[str, tuple[int, int]] = {}
 
             # @beacon[
             #   id=carto-progress@refresh_file_node_beacons._carto_flush_progress,
             #   role=refresh_file_node_beacons _carto_flush_progress,
             #   slice_labels=ra-carto-jobs,ra-reconcile,
             #   kind=ast,
-            #   comment=Flush apply-phase node counters + phase into CARTO job JSON (best-effort),
+            #   comment=Atomically merge apply-phase progress through the config status authority; retain buffered counters until acknowledged (best-effort).,
             # ]
             def _carto_flush_progress(*, force: bool = False, phase: str | None = None) -> None:
                 nonlocal _carto_ops
@@ -16558,20 +16559,29 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     if phase:
                         progress_local["current_phase"] = phase
 
+                    acknowledged = {}
                     for k, v in list(_carto_pending.items()):
                         if not v:
                             continue
                         try:
-                            progress_local[k] = int(progress_local.get(k) or 0) + int(v)
+                            current = int(progress_local.get(k) or 0)
+                            retry = _carto_retry_counts.get(k)
+                            target = current + int(v) if retry is None else retry[1] + int(v) - retry[0]
+                            progress_local[k] = max(current, target)
+                            _carto_retry_counts[k] = (int(v), target)
                         except Exception:
                             # Fail-open: ignore malformed counters
                             continue
-                        _carto_pending[k] = 0
+                        acknowledged[k] = v
 
                     job_local["updated_at"] = datetime.datetime.utcnow().isoformat()
 
-                    with open(carto_job_file, "w", encoding="utf-8") as jf:
-                        json_module.dump(job_local, jf, indent=2)
+                    from ..config import merge_write_carto_job_status
+
+                    if merge_write_carto_job_status(carto_job_file, job_local):
+                        for k, v in acknowledged.items():
+                            _carto_pending[k] -= v
+                            _carto_retry_counts.pop(k, None)
                 except Exception:
                     # Never let progress writing affect refresh behavior.
                     return
@@ -18578,13 +18588,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 carto_job_file = os.getenv("CARTO_JOB_FILE")
                 _carto_pending_nodes_created = 0
                 _carto_bump_counter = 0
+                _carto_retry_created: tuple[int, int] | None = None
 
                 # @beacon[
                 #   id=carto-progress@refresh_folder_cartographer_sync._carto_bump,
                 #   role=refresh_folder_cartographer_sync _carto_bump,
                 #   slice_labels=ra-carto-jobs,
                 #   kind=ast,
-                #   comment=Bump disk-create phase progress (nodes_created + current_phase) into CARTO job JSON (throttled),
+                #   comment=Throttled atomic disk-create progress merge; acknowledge buffered increments only after config's guarded write succeeds.,
                 # ]
                 def _carto_bump(*, nodes_created: int = 0, phase: str | None = None, force: bool = False) -> None:
                     """Best-effort update of CARTO job JSON progress.
@@ -18592,7 +18603,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     Kept intentionally lightweight + throttled, since disk-create can
                     generate thousands of nodes.
                     """
-                    nonlocal _carto_pending_nodes_created, _carto_bump_counter
+                    nonlocal _carto_pending_nodes_created, _carto_bump_counter, _carto_retry_created
                     if not carto_job_file:
                         return
 
@@ -18623,14 +18634,19 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             progress_local["current_phase"] = phase
 
                         if _carto_pending_nodes_created:
-                            progress_local["nodes_created"] = int(progress_local.get("nodes_created") or 0) + int(
-                                _carto_pending_nodes_created
-                            )
-                            _carto_pending_nodes_created = 0
+                            current = int(progress_local.get("nodes_created") or 0)
+                            retry = _carto_retry_created
+                            target = (current + _carto_pending_nodes_created if retry is None else
+                                      retry[1] + _carto_pending_nodes_created - retry[0])
+                            progress_local["nodes_created"] = max(current, target)
+                            _carto_retry_created = (_carto_pending_nodes_created, target)
 
                         job_local["updated_at"] = _datetime.datetime.utcnow().isoformat()
-                        with open(carto_job_file, "w", encoding="utf-8") as jf:
-                            json_module.dump(job_local, jf, indent=2)
+                        from ..config import merge_write_carto_job_status
+
+                        if merge_write_carto_job_status(carto_job_file, job_local):
+                            _carto_pending_nodes_created = 0
+                            _carto_retry_created = None
                     except Exception:
                         return
 

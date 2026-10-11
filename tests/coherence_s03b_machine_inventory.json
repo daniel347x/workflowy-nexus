@@ -91,6 +91,9 @@
     "weave_worker.main": "migrated (Gate c + audit A3: claim adoption -> job-basis lineage validation -> pin_worker_operation_cache, the SINGLE manifest-head adoption authority, before mutation work)"
   },
   "task_spawns": {
+    "src/workflowy_mcp/server.py::_nodes_export_refresh_task_done": "new_operation_fresh_context (cache_free: cancellation-before-start final-obligation handoff)",
+    "src/workflowy_mcp/server.py::_refresh_carto_job_tracker_once": "same_operation_inherit (cache_free: shielded off-loop final reservation; no cache consumption)",
+    "src/workflowy_mcp/server.py::_finish_carto_final_batch": "same_operation_inherit (cache_free: shielded off-loop receipt transition; no cache consumption)",
     "src/workflowy_mcp/server.py::_request_nodes_export_cache_refresh_async(refresh worker spawn)": "new_operation_fresh_context (cache_free: the S02 refresh authority worker)",
     "src/workflowy_mcp/server.py::lifespan(connect_to_broker spawn)": "new_operation_fresh_context (the WS pump itself)",
     "src/workflowy_mcp/server.py::lifespan(_carto_jobs_watcher_loop spawn)": "new_operation_fresh_context (job-file watcher; cache_free)",
@@ -195,7 +198,11 @@
     "src/workflowy_mcp/client/api_client_core.py::WorkFlowyClientCore.create_node [create_task]",
     "src/workflowy_mcp/coherence/checkpoint.py::request_checkpoint_if_due [create_isolated_context_task]",
     "src/workflowy_mcp/server.py::_carto_list_jobs_poll [create_isolated_context_task]",
+    "src/workflowy_mcp/server.py::_finish_carto_final_batch [create_task]",
     "src/workflowy_mcp/server.py::_maybe_start_carto_job_gc [create_isolated_context_task]",
+    "src/workflowy_mcp/server.py::_nodes_export_refresh_task_done [create_isolated_context_task]",
+    "src/workflowy_mcp/server.py::_refresh_carto_job_tracker_once [create_task]",
+    "src/workflowy_mcp/server.py::_refresh_carto_job_tracker_once [create_task]",
     "src/workflowy_mcp/server.py::_request_nodes_export_cache_refresh_async [create_isolated_context_task]",
     "src/workflowy_mcp/server.py::_start_background_job [create_isolated_context_task]",
     "src/workflowy_mcp/server.py::_start_carto_bulk_visible_apply_job [create_isolated_context_task]",

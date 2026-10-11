@@ -70,6 +70,9 @@
     }
   },
   "task_spawns": {
+    "src/workflowy_mcp/server.py::_nodes_export_refresh_task_done": "new_operation_fresh_context (cache_free: cancellation-before-start final-obligation handoff)",
+    "src/workflowy_mcp/server.py::_refresh_carto_job_tracker_once": "same_operation_inherit (cache_free: shielded off-loop final reservation; no cache consumption)",
+    "src/workflowy_mcp/server.py::_finish_carto_final_batch": "same_operation_inherit (cache_free: shielded off-loop receipt transition; no cache consumption)",
     "src/workflowy_mcp/server.py::_request_nodes_export_cache_refresh_async(refresh worker spawn)": "new_operation_fresh_context (cache_free: the S02 refresh authority worker)",
     "src/workflowy_mcp/server.py::lifespan(connect_to_broker spawn)": "new_operation_fresh_context (the WS pump itself)",
     "src/workflowy_mcp/server.py::lifespan(_carto_jobs_watcher_loop spawn)": "new_operation_fresh_context (job-file watcher; cache_free)",

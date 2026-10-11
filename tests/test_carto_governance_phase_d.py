@@ -710,35 +710,23 @@ def test_postpoll_incarnation_mismatch_refuses_kill(tmp_path):
     assert not process.terminated
 
 
-def test_completed_with_warnings_transition_triggers_terminal_cache_refresh(monkeypatch):
-    running = {
-        "job_id": "warned",
-        "kind": "CARTO_REFRESH",
-        "status": "running",
-        "cache_refresh_required": True,
-    }
-    warned = {**running, "status": "completed_with_warnings"}
-    scans = iter([[running], [warned]])
-    requested = []
-    monkeypatch.setattr(server, "_scan_carto_job_files", lambda: next(scans))
-    monkeypatch.setattr(
-        server,
-        "_claim_carto_terminal_refresh_jobs",
-        lambda job_ids: list(job_ids),
-    )
+from test_carto_final_cache_publication import final_env, write_job, record
 
-    async def request(**kwargs):
-        requested.append(kwargs)
-        return {"success": True}
 
-    monkeypatch.setattr(server, "_request_nodes_export_cache_refresh_async", request)
-    server._carto_jobs_tracker_initialized = False
-    server._carto_job_states = {}
-    server._carto_active_cache_jobs = set()
-    server._carto_pending_terminal_cache_jobs = set()
-    asyncio.run(server._refresh_carto_job_tracker_once())
-    asyncio.run(server._refresh_carto_job_tracker_once())
-    assert requested and "warned" in requested[0]["reason"]
+def test_completed_with_warnings_transition_triggers_terminal_cache_refresh(final_env):
+    jobs, requested = final_env
+    path, payload = write_job(jobs, "warned")
+    async def exercise():
+        await server._refresh_carto_job_tracker_once()
+        assert not requested
+        assert gov.merge_write_carto_job_status(path, {
+            **payload, "status": "completed_with_warnings", "warnings": [{"message": "phase warning"}]})
+        await server._refresh_carto_job_tracker_once()
+        assert requested and "warned" in requested[0]["reason"]
+        assert requested[0]["require_new_fetch"] is True
+        assert record(jobs, "warned")["state"] == "reserved"
+        assert server._scan_carto_job_files(str(jobs))[0]["warnings"] == [{"message": "phase warning"}]
+    asyncio.run(exercise())
 
 
 def test_cooperative_release_and_verified_death(tmp_path):

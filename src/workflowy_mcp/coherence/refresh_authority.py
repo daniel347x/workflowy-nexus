@@ -405,6 +405,7 @@ async def _acquire_or_join(
     max_wait_seconds: float,
     cancel_check: Callable[[], Any] | None,
     fs_ops: DurableFileOps | None,
+    require_new_fetch: bool = False,
 ) -> _Acquisition:
     """The claim acquisition / join / successor-serialization loop (§7.1).
 
@@ -496,9 +497,10 @@ async def _acquire_or_join(
                 successor = True
                 continue
 
-            if refresh_kind == COMPAT_PATCH_KIND or claim.refresh_kind == COMPAT_PATCH_KIND:
-                # compat_patch publications never dedupe; wait for the active
-                # publisher, then acquire a fresh token.
+            if (require_new_fetch or refresh_kind == COMPAT_PATCH_KIND
+                    or claim.refresh_kind == COMPAT_PATCH_KIND):
+                # A final-completion request never joins an older publisher,
+                # whatever its cut covers. Wait outside locks, then own fetch.
                 pass
             elif _cut_covers(claim.cut_token, req_hard, req_external, req_lease_ids):
                 return _Acquisition("joined", claim, req_hard, req_external, successor)
@@ -516,7 +518,7 @@ async def _acquire_or_join(
 #   id=coherence@refresh-authority,
 #   slice_labels=ra-workflowy-cache,carto-governance,mci-epoch-authority,
 #   kind=ast,
-#   comment=S02 full-refresh orchestration: machine-wide claim dedupe/successor serialization, cut-before-settle ordering, private fetch, materialization through one captured contiguous journal head, single-authority epoch publication, exact-generation clearing, real local adoption payload.,
+#   comment=Single full-refresh authority: ordinary covered joins; final require_new_fetch requests serialize behind any publisher then own a fresh fetch, materialize and publish through the existing epoch path.,
 # ]
 async def run_full_refresh(
     *,
@@ -530,6 +532,7 @@ async def run_full_refresh(
     max_wait_seconds: float = DEFAULT_MAX_WAIT_SECONDS,
     cancel_check: Callable[[], Any] | None = None,
     fs_ops: DurableFileOps | None = None,
+    require_new_fetch: bool = False,
 ) -> RefreshOutcome:
     """Run (or join) the machine-wide authoritative full refresh."""
 
@@ -544,6 +547,7 @@ async def run_full_refresh(
         max_wait_seconds=max_wait_seconds,
         cancel_check=cancel_check,
         fs_ops=fs_ops,
+        require_new_fetch=require_new_fetch,
     )
     if acquisition.decision == "joined":
         return await _join_refresh(

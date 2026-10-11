@@ -508,3 +508,59 @@ async def test_exact_token_guard_rejects_foreign_phase_write(tmp_path):
             claim_with_updates(claim, status="settling"),
             expected_claim_id="not-the-claim",
         )
+
+
+@async_test
+async def test_final_new_fetch_waits_older_download_and_owns_successor(tmp_path, monkeypatch):
+    """The real second caller lands AFTER old download, BEFORE old publication."""
+    import workflowy_mcp.coherence.refresh_authority as authority
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    downloaded, release = asyncio.Event(), asyncio.Event()
+    events = []
+    real_publish = authority.publish_epoch
+
+    async def paused_publish(**kwargs):
+        if not downloaded.is_set():
+            downloaded.set()
+            await release.wait()
+        events.append("publish")
+        return await real_publish(**kwargs)
+    monkeypatch.setattr(authority, "publish_epoch", paused_publish)
+    async def old_fetch():
+        events.append("old_fetch")
+        return s02_make_export([s02_node("old")])
+    async def final_fetch():
+        events.append("final_fetch")
+        return s02_make_export([s02_node("last")])
+    old = asyncio.create_task(run_full_refresh(paths=paths, fetch=old_fetch,
+        settle_seconds=0, snapshot_dir=_snapshot_dir(tmp_path), poll_seconds=0.001))
+    await downloaded.wait()
+    events.append("positive_stop")
+    final = asyncio.create_task(run_full_refresh(paths=paths, fetch=final_fetch,
+        require_new_fetch=True, settle_seconds=0, snapshot_dir=_snapshot_dir(tmp_path), poll_seconds=0.001))
+    await asyncio.sleep(0.02)
+    assert "final_fetch" not in events
+    release.set()
+    previous, outcome = await asyncio.gather(old, final)
+    assert outcome.status == "published" and not outcome.deduplicated
+    assert outcome.claim_id != previous.claim_id
+    assert events == ["old_fetch", "positive_stop", "publish", "final_fetch", "publish"]
+    assert set(n["id"] for n in outcome.nodes_export["nodes"]) == {"last"}
+
+
+@async_test
+async def test_final_demand_still_obeys_wait_bound_and_cancel(tmp_path):
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    _fake_claim(paths)
+    calls = []
+    with pytest.raises(RefreshClaimError):
+        await run_full_refresh(paths=paths, fetch=s02_fetch(s02_make_export([]), calls),
+            require_new_fetch=True, settle_seconds=0, snapshot_dir=_snapshot_dir(tmp_path),
+            poll_seconds=0.001, max_wait_seconds=0.01)
+    def cancelled():
+        raise asyncio.CancelledError()
+    with pytest.raises(asyncio.CancelledError):
+        await run_full_refresh(paths=paths, fetch=s02_fetch(s02_make_export([]), calls),
+            require_new_fetch=True, settle_seconds=0, snapshot_dir=_snapshot_dir(tmp_path),
+            cancel_check=cancelled)
+    assert calls == []

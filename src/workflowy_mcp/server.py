@@ -480,6 +480,8 @@ _nodes_export_refresh_pending_reasons: list[str] = []
 # S02: refresh-kind tags ride alongside pending reasons so the worker can
 # classify the coalesced refresh (widget/manual/system/carto_preflight).
 _nodes_export_refresh_pending_kinds: list[str] = []
+_nodes_export_refresh_pending_new_fetch: bool = False
+_nodes_export_refresh_pending_final_batches: dict[str, list[dict[str, Any]]] = {}
 _nodes_export_refresh_idle_event.set()
 
 # Detached CARTO job watcher / quiescence tracking.
@@ -493,6 +495,8 @@ _carto_jobs_tracker_initialized: bool = False
 _carto_job_states: dict[str, str] = {}
 _carto_active_cache_jobs: set[str] = set()
 _carto_pending_terminal_cache_jobs: set[str] = set()
+_carto_final_live_attempts: set[str] = set()
+_carto_final_observed_records: dict[str, dict[str, Any]] = {}
 _carto_jobs_quiescent_event: asyncio.Event = asyncio.Event()
 _carto_jobs_quiescent_event.set()
 
@@ -893,14 +897,20 @@ async def _nodes_export_cache_refresh_worker() -> None:
     global _nodes_export_refresh_state
     global _nodes_export_refresh_rerun_requested
     global _nodes_export_refresh_pending_reasons
+    global _nodes_export_refresh_pending_new_fetch
+    batches = {}
 
     try:
         while True:
             async with _nodes_export_refresh_lock:
                 reasons = list(_nodes_export_refresh_pending_reasons) or ["unspecified"]
                 kinds = list(_nodes_export_refresh_pending_kinds)
+                require_new_fetch = _nodes_export_refresh_pending_new_fetch
+                batches = dict(_nodes_export_refresh_pending_final_batches)
                 _nodes_export_refresh_pending_reasons.clear()
                 _nodes_export_refresh_pending_kinds.clear()
+                _nodes_export_refresh_pending_new_fetch = False
+                _nodes_export_refresh_pending_final_batches.clear()
                 _nodes_export_refresh_rerun_requested = False
                 _nodes_export_refresh_state = "running"
 
@@ -922,13 +932,20 @@ async def _nodes_export_cache_refresh_worker() -> None:
 
             try:
                 client = get_client()
-                result = await client.refresh_nodes_export_cache(refresh_kind=refresh_kind)
+                demand = {"require_new_fetch": True} if require_new_fetch else {}
+                result = await client.refresh_nodes_export_cache(refresh_kind=refresh_kind, **demand)
             except Exception as e:  # noqa: BLE001
                 log_event(
                     f"/nodes-export cache refresh failed: {e}",
                     "CACHE_SYNC",
                 )
                 result = {"success": False, "error": str(e)}
+
+            for token, obligations in batches.items():
+                await _finish_carto_final_batch(
+                    obligations, token, receipt=result.get("final_publication_receipt"),
+                    error=None if result.get("success") else result.get("error", "refresh failed"))
+            batches = {}
 
             payload: dict[str, Any] = {
                 "action": "refresh_nodes_export_cache_result",
@@ -965,11 +982,20 @@ async def _nodes_export_cache_refresh_worker() -> None:
                 continue
 
             break
-    except Exception as e:  # noqa: BLE001
+    except BaseException as e:
         async with _nodes_export_refresh_lock:
+            abandoned = {**batches, **_nodes_export_refresh_pending_final_batches}
+            _nodes_export_refresh_pending_final_batches.clear()
+            _nodes_export_refresh_pending_reasons.clear()
+            _nodes_export_refresh_pending_kinds.clear()
+            _nodes_export_refresh_pending_new_fetch = False
             _nodes_export_refresh_state = "idle"
             _nodes_export_refresh_task = None
             _nodes_export_refresh_idle_event.set()
+        for token, obligations in abandoned.items():
+            await _finish_carto_final_batch(obligations, token, error=str(e) or type(e).__name__)
+        if isinstance(e, asyncio.CancelledError):
+            raise
         log_event(
             f"Unhandled cache refresh coordinator failure: {e}",
             "CACHE_SYNC",
@@ -984,11 +1010,44 @@ async def _nodes_export_cache_refresh_worker() -> None:
         )
 
 
+def _nodes_export_refresh_task_done(task):
+    # Covers cancellation before the worker's first instruction (its own
+    # BaseException handoff cannot run in that case).
+    if _nodes_export_refresh_task is task:
+        from .coherence.operation_cache import create_isolated_context_task
+        create_isolated_context_task(_recover_nodes_export_refresh_task(task))
+
+
+# @beacon[
+#   id=cache-refresh@recover-coordinator-task,
+#   slice_labels=ra-workflowy-cache,ra-carto-jobs,
+#   kind=ast,
+#   comment=Recover queued final responsibilities when a coordinator task ends before entering its worker; token-guarded receipts remain pending.,
+# ]
+async def _recover_nodes_export_refresh_task(task):
+    global _nodes_export_refresh_task, _nodes_export_refresh_state
+    global _nodes_export_refresh_pending_new_fetch
+    async with _nodes_export_refresh_lock:
+        if _nodes_export_refresh_task is not task:
+            return
+        abandoned = dict(_nodes_export_refresh_pending_final_batches)
+        _nodes_export_refresh_pending_final_batches.clear()
+        _nodes_export_refresh_pending_reasons.clear()
+        _nodes_export_refresh_pending_kinds.clear()
+        _nodes_export_refresh_pending_new_fetch = False
+        _nodes_export_refresh_task = None
+        _nodes_export_refresh_state = "idle"
+        _nodes_export_refresh_idle_event.set()
+    for token, obligations in abandoned.items():
+        await _finish_carto_final_batch(obligations, token, error="coordinator ended before execution")
+
+
 # @beacon[
 #   id=cache-refresh@_request_nodes_export_cache_refresh_async,
 #   role=⚡ _request_nodes_export_cache_refresh_async(reason: str),
 #   slice_labels=ra-workflowy-cache,
 #   kind=ast,
+#   comment=Coalesce reasons, fresh-fetch demand and fixed final obligations at one iteration cutoff; return scheduling/skip acknowledgment, never publication success.,
 # ]
 async def _request_nodes_export_cache_refresh_async(
     reason: str,
@@ -996,6 +1055,9 @@ async def _request_nodes_export_cache_refresh_async(
     source: str,
     refresh_kind: str = "system",
     toggle_eligible: bool = False,
+    require_new_fetch: bool = False,
+    final_obligations: list[dict[str, Any]] | None = None,
+    attempt_token: str | None = None,
 ) -> dict[str, Any]:
     """Queue a coalesced async /nodes-export cache refresh.
 
@@ -1015,6 +1077,7 @@ async def _request_nodes_export_cache_refresh_async(
     global _nodes_export_refresh_rerun_requested
     global _nodes_export_refresh_pending_reasons
     global _nodes_export_refresh_pending_kinds
+    global _nodes_export_refresh_pending_new_fetch
 
     clean_reason = (reason or source or "unspecified").strip()
 
@@ -1049,6 +1112,13 @@ async def _request_nodes_export_cache_refresh_async(
         return skipped_result
 
     async with _nodes_export_refresh_lock:
+        if final_obligations:
+            if not attempt_token or not require_new_fetch:
+                raise ValueError("final obligations require exact attempt token and new fetch")
+            pending = _nodes_export_refresh_pending_final_batches.setdefault(attempt_token, [])
+            existing = {(o["job_id"], o["incarnation"]) for o in pending}
+            pending.extend(o for o in final_obligations if (o["job_id"], o["incarnation"]) not in existing)
+        _nodes_export_refresh_pending_new_fetch |= require_new_fetch
         if clean_reason and clean_reason not in _nodes_export_refresh_pending_reasons:
             _nodes_export_refresh_pending_reasons.append(clean_reason)
         if refresh_kind not in _nodes_export_refresh_pending_kinds:
@@ -1077,9 +1147,19 @@ async def _request_nodes_export_cache_refresh_async(
         _nodes_export_refresh_idle_event.clear()
         from .coherence.operation_cache import create_isolated_context_task
 
-        _nodes_export_refresh_task = create_isolated_context_task(
-            _nodes_export_cache_refresh_worker()
-        )
+        coroutine = _nodes_export_cache_refresh_worker()
+        try:
+            _nodes_export_refresh_task = create_isolated_context_task(coroutine)
+        except BaseException:
+            coroutine.close()
+            _nodes_export_refresh_pending_final_batches.clear()
+            _nodes_export_refresh_pending_new_fetch = False
+            _nodes_export_refresh_pending_reasons.clear()
+            _nodes_export_refresh_pending_kinds.clear()
+            _nodes_export_refresh_state = "idle"
+            _nodes_export_refresh_idle_event.set()
+            raise
+        _nodes_export_refresh_task.add_done_callback(_nodes_export_refresh_task_done)
 
     log_event(
         f"Scheduled /nodes-export cache refresh (reason={clean_reason}, source={source})",
@@ -1254,8 +1334,22 @@ def _read_carto_heartbeat_diagnostic(
 #   role=ƒ _scan_carto_job_files(base_dir_str),
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,
 #   kind=ast,
+#   comment=One admission-mutex serialized inventory; public readable rows remain a list, internal observations retain uncertainty and incarnation provenance.,
 # ]
-def _scan_carto_job_files(base_dir_str: str | None = None) -> list[dict[str, Any]]:
+def _scan_carto_job_files(base_dir_str: str | None = None, *, include_inventory: bool = False):
+    """Read one conservative inventory off-loop; no status/publication writes."""
+    base_dir = Path(base_dir_str or _get_carto_jobs_base_dir())
+    paths = governance_paths(base_dir)
+    try:
+        timeout = get_server_config().governance.mutex_wait_seconds
+    except Exception:
+        timeout = 10
+    with os_lock(paths.admission_mutex, timeout_seconds=timeout):
+        inventory = _scan_carto_job_inventory_locked(base_dir)
+    return inventory if include_inventory else inventory["rows"]
+
+
+def _scan_carto_job_inventory_locked(base_dir):
     """Scan detached CARTO job JSON files for status/progress snapshots.
 
     The JSON files are the machine-readable contract for detached CARTO jobs.
@@ -1266,20 +1360,41 @@ def _scan_carto_job_files(base_dir_str: str | None = None) -> list[dict[str, Any
     from pathlib import Path
     import json as json_module  # type: ignore[redefined-builtin]
 
-    base_dir = Path(base_dir_str or _get_carto_jobs_base_dir())
+    base_dir = Path(base_dir)
     results: list[dict[str, Any]] = []
-    if not base_dir.exists():
-        return results
+    inventory = {"rows": results, "observations": [], "uncertain": [], "complete": True}
+    uncertain = inventory["uncertain"]
+    try:
+        job_paths = [p for p in base_dir.iterdir() if p.name.endswith(".json")]
+    except Exception as exc:
+        inventory["complete"] = False
+        uncertain.append(f"job inventory: {exc}")
+        job_paths = []
 
-    for job_path in base_dir.glob("*.json"):
+    for job_path in job_paths:
         try:
             with job_path.open("r", encoding="utf-8") as jf:
                 job = json_module.load(jf)
-        except Exception:
+            if not isinstance(job, dict):
+                raise ValueError("job record is not an object")
+        except Exception as exc:
+            uncertain.append(f"{job_path}: {exc}")
             continue
 
-        job_type = str(job.get("type") or "")
+        job_type = job.get("type")
+        if not isinstance(job_type, str) or not job_type:
+            uncertain.append(f"{job_path}: unclassifiable job type")
+            continue
         if not job_type.startswith("CARTO_"):
+            continue
+        jid = job.get("id") or job_path.stem
+        if (not isinstance(jid, str) or not jid.strip() or Path(jid).name != jid
+                or "/" in jid or "\\" in jid):
+            uncertain.append(f"{job_path}: unclassifiable job identity")
+            continue
+        flag = job.get("cache_refresh_required", job_type == "CARTO_REFRESH")
+        if type(flag) is not bool:
+            uncertain.append(f"{job_path}: malformed cache relevance")
             continue
 
         try:
@@ -1289,19 +1404,45 @@ def _scan_carto_job_files(base_dir_str: str | None = None) -> list[dict[str, Any
         except Exception:
             start_grace = 30.0
             spawn_grace = 60.0
-        liveness_view = inspect_carto_job_liveness(
-            job,
-            job_path,
-            jobs_root=base_dir,
-            start_grace_seconds=start_grace,
-            spawn_grace_seconds=spawn_grace,
-        )
+        try:
+            liveness_view = inspect_carto_job_liveness(
+                job, job_path, jobs_root=base_dir,
+                start_grace_seconds=start_grace, spawn_grace_seconds=spawn_grace,
+            )
+        except Exception as exc:
+            uncertain.append(f"{job_path}: liveness classification failed: {exc}")
+            continue
         status = liveness_view["status"]
         error = liveness_view.get("error")
         pid = liveness_view.get("owner_pid")
         detached_flag = bool(job.get("detached", True))
         if liveness_view.get("diagnostic"):
             log_event(str(liveness_view["diagnostic"]), "CARTO")
+            uncertain.append(f"{job_path}: {liveness_view['diagnostic']}")
+
+        proof = None
+        normalized_status = str(status or "").strip().lower()
+        if is_carto_job_terminal(normalized_status) and not liveness_view.get("diagnostic"):
+            proof = {
+                "status": normalized_status,
+                "kind": ("persisted_terminal" if is_carto_job_terminal(job.get("status"))
+                         else "governance_recovery"),
+            }
+        try:
+            incarnation_job = dict(job)
+            if not incarnation_job.get("claim_id") and liveness_view.get("claim"):
+                incarnation_job["claim_id"] = liveness_view["claim"]["claim_id"]
+            incarnation = _carto_job_incarnation(incarnation_job, job_path)
+        except Exception as exc:
+            uncertain.append(f"{job_path}: {exc}")
+            continue
+        observation = {
+            "job_id": jid, "path": str(job_path), "relevant": flag,
+            "incarnation": incarnation,
+            "account_scope_id": job.get("account_scope_id"),
+            "status": normalized_status, "terminal_proof": proof,
+        }
+        inventory["observations"].append(observation)
 
         # Forward the structured warnings list + count so the GLIMPSE widget
         # can show the actual warning MESSAGES (e.g. on hover) without a log
@@ -1349,7 +1490,7 @@ def _scan_carto_job_files(base_dir_str: str | None = None) -> list[dict[str, Any
             "result_summary": job.get("result_summary"),
             "error": error,
             "pid": pid,
-            "cache_refresh_required": job.get("cache_refresh_required"),
+            "cache_refresh_required": flag,
             "warnings": warnings_list,
             "warning_count": warning_count,
             "heartbeat": heartbeat,
@@ -1371,7 +1512,45 @@ def _scan_carto_job_files(base_dir_str: str | None = None) -> list[dict[str, Any
             row["error_extra"] = error_extra
         results.append(row)
 
-    return results
+    # Claim gaps (including preparation/spawn) are uncertainty, not an empty
+    # cohort. Reuse governance's claim reader and existing liveness authority;
+    # do not sweep/reap from this read-oriented scan.
+    from . import carto_job_governance as gov
+    paths = governance_paths(base_dir)
+    try:
+        # iterdir reports enumeration errors rather than glob's silent empty
+        # result on inaccessible directories. The governance reader still
+        # owns artifact validation and identity/liveness classification.
+        claims = ([p for p in paths.claims_dir.iterdir() if p.name.endswith(".lock.json")]
+                  if paths.claims_dir.exists() else [])
+        by_id = {}
+        for observation in inventory["observations"]:
+            by_id.setdefault(observation["job_id"], []).append(observation)
+        for claim_path in claims:
+            try:
+                claim = gov.read_claim(claim_path)
+                matches = by_id.get(claim["job_id"], [])
+                if len(matches) != 1 or matches[0]["incarnation"] != "claim:" + claim["claim_id"]:
+                    uncertain.append(f"{claim_path}: missing/ambiguous matching job incarnation")
+            except Exception as exc:
+                uncertain.append(f"{claim_path}: unclassifiable claim: {exc}")
+        for jid, observations in by_id.items():
+            if len(observations) != 1:
+                uncertain.append(f"{jid}: duplicate job identity")
+    except Exception as exc:
+        inventory["complete"] = False
+        uncertain.append(f"claim inventory: {exc}")
+    return inventory
+
+
+def _carto_job_incarnation(job, job_path):
+    """Stable launch identity, never progress/update timestamps."""
+    claim_id = job.get("claim_id")
+    if claim_id:
+        if not isinstance(claim_id, str):
+            raise ValueError("malformed claim id")
+        return "claim:" + claim_id
+    return json.dumps([str(job_path), job.get("id") or job_path.stem, job.get("created_at")])
 
 
 # @beacon[
@@ -1383,7 +1562,8 @@ def _scan_carto_job_files(base_dir_str: str | None = None) -> list[dict[str, Any
 def _carto_job_requires_cache_refresh(job: dict[str, Any]) -> bool:
     """Return True when a detached CARTO job should trigger final cache sync."""
     if "cache_refresh_required" in job:
-        return bool(job.get("cache_refresh_required"))
+        # An invalid flag cannot opt a formerly relevant job out of inventory.
+        return job.get("cache_refresh_required") is not False
     return str(job.get("kind") or job.get("type") or "").upper() == "CARTO_REFRESH"
 
 
@@ -1409,6 +1589,17 @@ def _delete_carto_job_json_if_unclaimed_locked(
     job_id = str(job.get("id") or job_path.stem)
     if paths.claims_dir.exists() and list(paths.claims_dir.glob(f"*.{job_id}.lock.json")):
         return False
+    # Re-read inside the predicate/delete mutex. The caller's earlier terminal
+    # row cannot authorize deletion after a new status/obligation transition.
+    try:
+        from . import carto_job_governance as gov
+        current_job = gov._read_json(job_path)
+        if not is_carto_job_terminal(current_job.get("status")):
+            return False
+        if not _carto_final_cleanup_permitted_locked(paths.jobs_root, job_path, current_job):
+            return False
+    except Exception:
+        return False
     cleanup_carto_auxiliary_artifacts_locked(
         paths.jobs_root,
         orphan_grace_seconds=config.admission.orphan_grace_seconds,
@@ -1420,6 +1611,55 @@ def _delete_carto_job_json_if_unclaimed_locked(
         diagnostic(f"Failed to delete terminal job JSON '{job_path}': {exc}")
         return False
     return True
+
+
+def _carto_final_cleanup_permitted_locked(base, job_path, job):
+    from . import carto_job_governance as gov
+    jid = job.get("id") or job_path.stem
+    record_path = _carto_final_record_path(base, jid)
+    try:
+        record = gov._read_json(record_path) if record_path.exists() else None
+    except Exception:
+        return False
+    if record is None:
+        return not _carto_job_requires_cache_refresh(job)
+    return (_carto_final_disposition_valid(record)
+            and record.get("job_id") == jid and record.get("path") == str(job_path)
+            and record.get("incarnation") == _carto_job_incarnation(job, job_path))
+
+
+# @beacon[
+#   id=carto-jobs@final-marker-retention,
+#   slice_labels=ra-carto-jobs,ra-workflowy-cache,
+#   kind=ast,
+#   comment=Admission-mutex cleanup of discharged orphan final-obligation records only; unfinished and retained-row receipts stay pinned for recovery/deduplication.,
+# ]
+def _delete_carto_final_marker_if_discharged(base, marker):
+    """Conditional marker cleanup under the SAME admission mutex as receipts."""
+    from . import carto_job_governance as gov
+    config = get_server_config()
+    paths = governance_paths(base)
+    with os_lock(paths.admission_mutex, timeout_seconds=config.governance.mutex_wait_seconds):
+        record = gov._read_json(marker)
+        if not _carto_final_disposition_valid(record):
+            return False
+        sweep = sweep_region_governance_locked(
+            paths.jobs_root, cooldown_seconds=config.admission.cooldown_seconds,
+            start_grace_seconds=config.admission.start_grace_seconds,
+            spawn_grace_seconds=config.admission.spawn_grace_seconds)
+        if sweep.unclassifiable_artifacts or any(c["job_id"] == record["job_id"] for c in sweep.live_claims):
+            return False
+        job_path = Path(record["path"])
+        if job_path.exists():
+            job = gov._read_json(job_path)
+            if not is_carto_job_terminal(job.get("status")) or not _carto_final_cleanup_permitted_locked(base, job_path, job):
+                return False
+            # Keep the receipt while its history row survives, including
+            # warning/failed age-GC exemptions. Otherwise the next startup
+            # would recreate debt for the very incarnation just discharged.
+            return False
+        marker.unlink(missing_ok=True)
+        return True
 
 
 def _delete_carto_job_json_if_unclaimed(
@@ -1540,7 +1780,7 @@ def _delete_carto_job_artifacts(base_path, job_path, job: dict[str, Any]) -> dic
 #   role=clear terminal CARTO job history including failed/warning jobs,
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=Manual widget-triggered cleanup. Deletes CARTO job JSON/log/folder artifacts for every TERMINAL job (completed / completed_with_warnings / failed / cancelled) while preserving every NON-terminal job. DENY-BY-DEFAULT: it consults config.is_carto_job_terminal() -- the SAME shared predicate _gc_carto_jobs uses -- so a job in ANY in-flight OR unrecognized/blank/future status is preserved (never deleted), which is what protects a >1h first-map run that briefly presents a novel status. ALSO sweeps orphaned per-job terminal-refresh claim files under .refresh_claims/ (<job_id>.claim.json), skipping only claims that belong to a still-non-terminal job — closing the same blind spot the age-based _gc_carto_jobs Phase 3 covers, so a manual 'Clear job history' click does not leave claim files piling up.,
+#   comment=Manual known-terminal history cleanup, additionally pinned by unfinished final-publication responsibility and live region claims. Only valid published/skipped exact-incarnation records permit removal; marker deletion uses the same admission mutex.,
 # ]
 async def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str, Any]:
     """Delete every TERMINAL CARTO job's artifacts, preserving all others.
@@ -1571,12 +1811,10 @@ async def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str,
     which a claim file (in a subdirectory, with no ``type`` key) never
     matches — so claim files accumulated without bound between the ~hourly GC
     sweeps and were never touched by the widget's "Clear job history" button.
-    We now delete every claim file whose owning job is NOT still non-terminal
-    (including orphaned claims whose job JSON is already gone), preserving
-    only claims for jobs we deliberately keep. A claim's sole purpose
-    (deduping the one completion-triggered /nodes-export refresh) is fully
-    discharged within seconds of creation, so deleting a terminal/orphaned
-    job's claim is unconditionally safe.
+    Final-obligation records now retain observing/pending/reserved work and
+    publication/skip receipts. Only a valid completed disposition can be
+    removed, under admission.mutex, after its history row is removed too.
+    Legacy, missing and malformed records never authorize deletion.
     """
     from pathlib import Path
     import json as json_module  # type: ignore[redefined-builtin]
@@ -1631,9 +1869,8 @@ async def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str,
     # Mirror the path resolution used by _carto_refresh_claims_dir (a subdir
     # of base_path) WITHOUT creating it, so a manual clear never conjures the
     # directory just to scan it. Delete any <job_id>.claim.json whose job is
-    # not currently active; a claim's idempotency purpose is discharged within
-    # seconds of creation, so this is safe for every non-active (or orphaned)
-    # job.
+    # not currently active AND its exact responsibility is discharged. An
+    # orphaned reservation remains recovery evidence, not garbage.
     try:
         claims_dir = base_path / ".refresh_claims"
         if claims_dir.exists():
@@ -1646,7 +1883,8 @@ async def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str,
                     claim_job_id = claim_path.name[: -len(".claim.json")].strip()
                     if claim_job_id and claim_job_id in preserved_job_ids:
                         continue
-                    claim_path.unlink(missing_ok=True)
+                    if not await asyncio.to_thread(_delete_carto_final_marker_if_discharged, base_path, claim_path):
+                        continue
                     result["deleted_claims"] += 1
                     result["deleted_artifacts"] += 1
                 except Exception as e:  # noqa: BLE001
@@ -1700,57 +1938,166 @@ def _carto_refresh_claims_dir() -> str:
 #   id=cache-refresh@_claim_carto_terminal_refresh_jobs,
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,
 #   kind=ast,
-#   comment=Cross-process idempotency for the completion-triggered /nodes-export refresh. For each terminal CARTO job id, atomically create <job_id>.claim.json (O_CREAT|O_EXCL); the winner returns it as 'claimed' and owns the single refresh request. Losers (another MCP server already claimed) get nothing back and skip — eliminating the duplicate compounding rate-limited refreshes across N servers. NO lease/timeout by design: the only vulnerable window is the few ms between claim and scheduling the refresh, and the sole consequence of a crash there is a stale cache (dangerous paths force-refresh fail-closed). Never raises.,
+#   comment=Reserve positively terminal exact incarnations in versioned final-obligation records under admission.mutex. Reservation is recoverable responsibility, never publication success.,
 # ]
-def _claim_carto_terminal_refresh_jobs(job_ids: list[str]) -> list[str]:
-    """Atomically claim the final-refresh responsibility for terminal CARTO jobs.
+def _claim_carto_terminal_refresh_jobs(obligations, *, attempt_token):
+    """Reserve exact pending incarnations; an existing file is NOT success."""
+    from . import carto_job_governance as gov
+    base = Path(_get_carto_jobs_base_dir())
+    paths = governance_paths(base)
+    config = get_server_config()
+    reserved = []
+    identity = gov.current_process_identity()
+    owner = {"pid": identity.pid, "pid_create_time": identity.create_time,
+             "pid_start_ticks": identity.start_ticks, "pid_boot_id": identity.boot_id}
+    with os_lock(paths.admission_mutex, timeout_seconds=config.governance.mutex_wait_seconds):
+        for obligation in obligations:
+            path = _carto_final_record_path(base, obligation["job_id"])
+            current = gov._read_json(path)
+            if (current.get("state") != "pending" or
+                    current.get("incarnation") != obligation["incarnation"] or
+                    not _carto_final_proof_valid(current)):
+                continue
+            current = {**current, "state": "reserved", "attempt_token": attempt_token,
+                       "owner": owner}
+            gov.atomic_write_json(path, current)
+            reserved.append(current)
+    return reserved
 
-    For each job id, attempt to create a per-job claim file exclusively
-    (``O_CREAT | O_EXCL``). Returns the subset of ``job_ids`` THIS process newly
-    claimed (i.e. it created the file). Job ids whose claim file already exists
-    were claimed by another MCP server and are NOT returned, so only one server
-    issues the rate-limited /nodes-export refresh for a given terminal job.
 
-    Idempotency key is ``(job_id, terminal-refresh)`` — NOT wall-clock recency —
-    so this never uses "a refresh happened recently" as a correctness substitute.
-    Best-effort: any filesystem error on a given id fails OPEN (treat as claimed
-    by us) so a transient FS hiccup degrades to the old duplicate-refresh
-    behavior rather than silently dropping a needed refresh.
-    """
-    import os as _os
-    import json as _json
-    from datetime import datetime as _dt
+def _carto_final_record_path(base, job_id):
+    if not isinstance(job_id, str) or not job_id or "/" in job_id or "\\" in job_id:
+        raise ValueError("invalid final obligation job id")
+    return Path(base) / ".refresh_claims" / f"{job_id}.claim.json"
 
-    claimed: list[str] = []
-    claims_dir = _carto_refresh_claims_dir()
-    for jid in job_ids:
-        safe = str(jid).strip()
-        if not safe:
-            continue
-        claim_path = _os.path.join(claims_dir, f"{safe}.claim.json")
-        try:
-            # Exclusive create: exactly one process across the machine wins.
-            fd = _os.open(claim_path, _os.O_CREAT | _os.O_EXCL | _os.O_WRONLY, 0o600)
+
+def _carto_final_proof_valid(record):
+    proof = record.get("terminal_proof")
+    return (record.get("schema_version") == 2 and record.get("relevant") is True
+            and isinstance(record.get("incarnation"), str) and bool(record["incarnation"])
+            and isinstance(record.get("path"), str) and bool(record["path"])
+            and isinstance(proof, dict) and is_carto_job_terminal(proof.get("status"))
+            and proof.get("kind") in {"persisted_terminal", "governance_recovery"})
+
+
+def _carto_final_disposition_valid(record):
+    if not _carto_final_proof_valid(record) or not record.get("attempt_token"):
+        return False
+    if record.get("state") == "skipped_policy":
+        return record.get("skip_reason") == "cache_refresh_skip_toggle_active"
+    receipt = record.get("receipt")
+    return (record.get("state") == "published" and isinstance(receipt, dict)
+            and _carto_final_receipt_valid(receipt)
+            and receipt["account_scope_id"] == record.get("account_scope_id"))
+
+
+def _carto_final_receipt_valid(receipt):
+    return (isinstance(receipt, dict) and receipt.get("publication_kind") == "full_refresh"
+            and receipt.get("status") == "published" and receipt.get("new_fetch") is True
+            and receipt.get("adopted") is True
+            and all(isinstance(receipt.get(k), str) and receipt[k] for k in
+                    ("claim_id", "account_scope_id", "epoch_id", "base_snapshot_path"))
+            and type(receipt.get("epoch_number")) is int and receipt["epoch_number"] > 0
+            and type(receipt.get("adopted_sequence")) is int and receipt["adopted_sequence"] >= 0)
+
+
+# @beacon[
+#   id=cache-refresh@observe-final-obligations,
+#   slice_labels=ra-workflowy-cache,ra-carto-jobs,
+#   kind=ast,
+#   comment=Persist latched relevance and positive terminal evidence; reconcile restart reservations via existing identity authority, never omission or age.,
+# ]
+def _observe_carto_final_obligations(inventory):
+    from . import carto_job_governance as gov
+    base = Path(_get_carto_jobs_base_dir())
+    paths = governance_paths(base)
+    config = get_server_config()
+    uncertain = list(inventory["uncertain"])
+    observations = inventory["observations"]
+    # The same obligation view retains known identities if both directory
+    # inventories transiently omit their artifacts. Disk remains the durable
+    # record authority; a restart loads it, not this process-local view.
+    records = {jid: dict(record) for jid, record in _carto_final_observed_records.items()}
+    with os_lock(paths.admission_mutex, timeout_seconds=config.governance.mutex_wait_seconds):
+        directory = base / ".refresh_claims"
+        record_paths = ([p for p in directory.iterdir() if p.name.endswith(".claim.json")]
+                        if directory.exists() else [])
+        for path in record_paths:
+            jid = path.name[:-len(".claim.json")]
             try:
-                payload = _json.dumps(
-                    {
-                        "job_id": safe,
-                        "claimed_by_pid": _os.getpid(),
-                        "claimed_at": _dt.utcnow().isoformat(),
-                    }
-                )
-                _os.write(fd, payload.encode("utf-8"))
-            finally:
-                _os.close(fd)
-            claimed.append(safe)
-        except FileExistsError:
-            # Another MCP server already owns this job's final refresh. Skip.
-            continue
-        except Exception:  # noqa: BLE001
-            # FS hiccup: fail OPEN so we don't drop a needed refresh. Worst
-            # case is the pre-existing duplicate-refresh behavior for this id.
-            claimed.append(safe)
-    return claimed
+                record = gov._read_json(path)
+                if record.get("schema_version") == 2 and record.get("job_id") == jid:
+                    records[jid] = record
+                elif not any(o["job_id"] == jid for o in observations):
+                    uncertain.append(f"{path}: unproven legacy/malformed obligation")
+            except Exception as exc:
+                if not any(o["job_id"] == jid for o in observations):
+                    uncertain.append(f"{path}: {exc}")
+        for observation in observations:
+            jid = observation["job_id"]
+            if sum(o["job_id"] == jid for o in observations) != 1:
+                continue
+            if any(r.get("path") == observation["path"] and r.get("job_id") != jid
+                   for r in records.values()):
+                # Identity drift in a known file is corrupt observation, not
+                # admission of a second job incarnation at that same path.
+                continue
+            if observation["relevant"] and jid not in records:
+                records[jid] = {"schema_version": 2, "job_id": jid,
+                                "incarnation": observation["incarnation"],
+                                "path": observation["path"], "relevant": True,
+                                "account_scope_id": observation["account_scope_id"],
+                                "state": "observing", "terminal_proof": None}
+        for jid, record in records.items():
+            before = dict(record)
+            matches = [o for o in observations if o["job_id"] == jid or o["path"] == record.get("path")]
+            if len(matches) == 1:
+                observation = matches[0]
+                if (observation["job_id"] != jid or not observation["relevant"] or
+                        observation["incarnation"] != record.get("incarnation")):
+                    record.update(state="uncertain", terminal_proof=None,
+                                  diagnostic="latched identity/relevance changed")
+                elif observation["terminal_proof"] is None:
+                    record.update(state="observing", terminal_proof=None)
+                    record.pop("receipt", None)
+                else:
+                    record["terminal_proof"] = observation["terminal_proof"]
+                    record.pop("diagnostic", None)
+                    if not _carto_final_disposition_valid(record) and record.get("state") != "reserved":
+                        record["state"] = "pending"
+            elif matches:
+                record.update(state="uncertain", terminal_proof=None,
+                              diagnostic="ambiguous job identity")
+            elif not _carto_final_proof_valid(record):
+                record.update(state="uncertain", diagnostic="job omitted without terminal proof")
+
+            if (_carto_final_proof_valid(record) and record.get("state") != "reserved"
+                    and not _carto_final_disposition_valid(record)):
+                record["state"] = "pending"
+
+            if record.get("state") == "reserved":
+                token = record.get("attempt_token")
+                owner = record.get("owner") or {}
+                own = gov.StoredOwnerIdentity.from_claim_dict(owner)
+                current = gov.current_process_identity()
+                same_owner = (own.pid == current.pid and own.start_ticks == current.start_ticks
+                              and own.boot_id == current.boot_id)
+                if (same_owner and token not in _carto_final_live_attempts) or gov.classify_owner_liveness(own) == "dead":
+                    record.update(state="pending", diagnostic="interrupted final attempt recovered")
+                elif token not in _carto_final_live_attempts:
+                    uncertain.append(f"{jid}: live/unknown foreign final reservation")
+            if record.get("state") in {"observing", "uncertain"}:
+                uncertain.append(f"{jid}: {record.get('diagnostic', 'mutation work not terminal')}")
+            path = _carto_final_record_path(base, jid)
+            # Discovery and meaningful changes only, not a full mirror per poll.
+            try:
+                stored = gov._read_json(path)
+            except Exception:
+                stored = None
+            if before != record or stored != record:
+                gov.atomic_write_json(path, record)
+    return {"records": list(records.values()), "uncertain": uncertain,
+            "complete": inventory["complete"]}
 
 
 # @beacon[
@@ -1758,125 +2105,150 @@ def _claim_carto_terminal_refresh_jobs(job_ids: list[str]) -> list[str]:
 #   role=⚡ _refresh_carto_job_tracker_once(),
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,
 #   kind=ast,
+#   comment=Serialize before off-loop scan through conservative durable observation and exact final-batch extraction; only positive stop proofs reserve work, execution receipts discharge it.,
 # ]
 async def _refresh_carto_job_tracker_once() -> None:
-    """Refresh detached CARTO job state and request one final cache sync.
+    """Ordered conservative observation, fixed-batch reservation, then scheduling.
 
-    Parallel detached CARTO jobs are allowed. We only trigger the final async
-    /nodes-export cache refresh after the set of cache-relevant detached jobs
-    has drained to zero.
+    Neither omission nor a scheduling acknowledgment discharges responsibility.
+    The tracker lock starts BEFORE the off-loop scan and ends after extraction;
+    no publication/network wait holds it.
     """
     global _carto_jobs_tracker_initialized
     global _carto_job_states
     global _carto_active_cache_jobs
     global _carto_pending_terminal_cache_jobs
+    global _carto_final_observed_records
 
-    # Off the event loop (APPLY-Timeout fix, [ap:7125X0]): the scan reads and
-    # liveness-classifies every job JSON (~0.25 s with a long history) and this
-    # runs once a second.
-    jobs = await asyncio.to_thread(_scan_carto_job_files)
-    current_states: dict[str, str] = {}
-    current_active: set[str] = set()
-
-    for job in jobs:
-        if not _carto_job_requires_cache_refresh(job):
-            continue
-        jid = str(job.get("job_id") or "").strip()
-        if not jid:
-            continue
-        status = str(job.get("status") or "unknown").lower()
-        current_states[jid] = status
-        if is_carto_job_active(status):
-            current_active.add(jid)
-
-    batch_to_refresh: list[str] = []
-
+    import uuid
+    reserved = []
+    token = None
+    task = _nodes_export_refresh_task
+    if task is not None and task.done():
+        # Reconcile even if the task's done callback could not be scheduled.
+        await _recover_nodes_export_refresh_task(task)
     async with _carto_jobs_lock:
-        previous_states = dict(_carto_job_states)
-        _carto_job_states = current_states
-        _carto_active_cache_jobs = current_active
-
-        if current_active:
+        try:
+            inventory = await asyncio.to_thread(_scan_carto_job_files, include_inventory=True)
+            observed = await asyncio.to_thread(_observe_carto_final_obligations, inventory)
+        except Exception as exc:
             _carto_jobs_quiescent_event.clear()
-        else:
-            _carto_jobs_quiescent_event.set()
-
-        if not _carto_jobs_tracker_initialized:
-            _carto_jobs_tracker_initialized = True
+            log_event(f"CARTO final inventory uncertain: {exc}", "CARTO")
             return
-
-        pending = set(_carto_pending_terminal_cache_jobs)
-
-        for jid, status in current_states.items():
-            prev = previous_states.get(jid)
-            if is_carto_job_terminal(status) and (prev is None or is_carto_job_active(prev)):
-                pending.add(jid)
-
-        for jid, prev in previous_states.items():
-            if is_carto_job_active(prev) and jid not in current_states:
-                pending.add(jid)
-
-        _carto_pending_terminal_cache_jobs = pending
-
-        if not current_active and pending:
-            batch_to_refresh = sorted(pending)
-
-    if not batch_to_refresh:
+        records = observed["records"]
+        _carto_final_observed_records = {r["job_id"]: dict(r) for r in records}
+        _carto_jobs_tracker_initialized = True
+        _carto_job_states = {r["job_id"]: r["state"] for r in records}
+        _carto_active_cache_jobs = {r["job_id"] for r in records if r["state"] in {"observing", "uncertain"}}
+        _carto_pending_terminal_cache_jobs = {r["job_id"] for r in records if r["state"] in {"pending", "reserved"}}
+        if observed["uncertain"] or not observed["complete"]:
+            _carto_jobs_quiescent_event.clear()
+            log_event("CARTO final inventory uncertain: " + "; ".join(observed["uncertain"]), "CARTO")
+            return
+        _carto_jobs_quiescent_event.set()
+        if _carto_final_live_attempts or any(r["state"] == "reserved" for r in records):
+            return
+        pending = [r for r in records if r["state"] == "pending"]
+        if not pending:
+            return
+        token = uuid.uuid4().hex
+        _carto_final_live_attempts.add(token)
+        try:
+            # Shield the handoff: cancellation must not outlive an unobserved
+            # thread that is still writing reservations.
+            reserve_task = asyncio.create_task(asyncio.to_thread(
+                _claim_carto_terminal_refresh_jobs, pending, attempt_token=token))
+            try:
+                reserved = await asyncio.shield(reserve_task)
+            except asyncio.CancelledError:
+                reserved = await reserve_task
+                await _finish_carto_final_batch(reserved, token, error="reservation cancelled")
+                raise
+        except BaseException:
+            # A partial reservation write is recoverable on the next scan;
+            # no live work exists once this token leaves the set.
+            _carto_final_live_attempts.discard(token)
+            raise
+    if not reserved:
+        _carto_final_live_attempts.discard(token)
         return
-
-    # Cross-process idempotency: claim the final-refresh responsibility for these
-    # terminal jobs so that when MULTIPLE MCP servers each observe the same
-    # CARTO job drain, only ONE of them issues the rate-limited /nodes-export
-    # refresh. Without this, N servers each fire a refresh for the same
-    # completed job, and the ~1/min /nodes-export rate limit (plus exponential
-    # backoff) serializes them into multi-minute dead time in the Workflowy GUI.
-    # The idempotency key is the job id, never wall-clock recency.
-    claimed = _claim_carto_terminal_refresh_jobs(batch_to_refresh)
-    if not claimed:
-        # Another MCP server already owns the refresh for every job in this
-        # batch. Drop our local pending entries (the transition has been
-        # handled elsewhere) and do NOT call the rate-limited endpoint.
-        async with _carto_jobs_lock:
-            for jid in batch_to_refresh:
-                _carto_pending_terminal_cache_jobs.discard(jid)
-        log_event(
-            "Detached CARTO jobs drained, but another MCP server already claimed "
-            "the final /nodes-export refresh for: " + ", ".join(batch_to_refresh),
-            "CARTO",
-        )
-        return
-
-    log_event(
-        "Detached CARTO jobs drained; requesting final async /nodes-export cache refresh for "
-        + ", ".join(claimed),
-        "CARTO",
-    )
-
+    handed_off = False
     try:
-        # S02 §8: the legacy terminal-drain healer remains toggle-eligible
-        # through transition mode (its behavior is preserved unchanged).
-        request_result = await _request_nodes_export_cache_refresh_async(
-            reason="Detached CARTO jobs completed: " + ", ".join(claimed),
+        request_task = asyncio.create_task(_request_nodes_export_cache_refresh_async(
+            reason="Detached CARTO jobs completed: " + ", ".join(r["job_id"] for r in reserved),
             source="carto:detached-drain",
-            refresh_kind="system",
-            toggle_eligible=True,
-        )
+            refresh_kind="system", toggle_eligible=True, require_new_fetch=True,
+            final_obligations=reserved, attempt_token=token,
+        ))
+        cancelled = False
+        try:
+            request_result = await asyncio.shield(request_task)
+        except asyncio.CancelledError:
+            cancelled = True
+            request_result = await request_task
         if not isinstance(request_result, dict) or not request_result.get("success"):
             raise RuntimeError(str(request_result))
-    except Exception as e:  # noqa: BLE001
-        log_event(
-            f"Failed to request completion-triggered cache refresh for detached CARTO jobs: {e}",
-            "CARTO",
-        )
-        return
+        if request_result.get("skipped"):
+            await _finish_carto_final_batch(reserved, token, skipped=request_result["skip_reason"])
+        else:
+            handed_off = True
+        if cancelled:
+            raise asyncio.CancelledError()
+    except BaseException as exc:
+        if not handed_off:
+            await _finish_carto_final_batch(reserved, token, error=str(exc) or type(exc).__name__)
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        log_event(f"Final CARTO cache scheduling failed: {exc}", "CARTO")
 
-    # Clear local pending for the WHOLE batch we considered: the jobs we claimed
-    # are now being refreshed by us, and any jobs in the batch we did NOT claim
-    # are owned by another server, so either way they are no longer ours to
-    # track. (claimed is a subset of batch_to_refresh.)
-    async with _carto_jobs_lock:
-        for jid in batch_to_refresh:
-            _carto_pending_terminal_cache_jobs.discard(jid)
+
+# @beacon[
+#   id=cache-refresh@final-batch-receipt,
+#   slice_labels=ra-workflowy-cache,ra-carto-jobs,
+#   kind=ast,
+#   comment=Exact token/incarnation final obligation transition under admission.mutex; published requires full new-fetch authority receipt and actual daemon adoption; failures retain debt.,
+# ]
+def _finish_carto_final_batch_locked(obligations, token, *, receipt=None, skipped=None, error=None):
+    from . import carto_job_governance as gov
+    base = Path(_get_carto_jobs_base_dir())
+    paths = governance_paths(base)
+    config = get_server_config()
+    with os_lock(paths.admission_mutex, timeout_seconds=config.governance.mutex_wait_seconds):
+        for obligation in obligations:
+            try:
+                path = _carto_final_record_path(base, obligation["job_id"])
+                record = gov._read_json(path)
+                if (record.get("state") != "reserved" or record.get("attempt_token") != token
+                        or record.get("incarnation") != obligation["incarnation"]):
+                    continue
+                qualifies = (_carto_final_proof_valid(record) and _carto_final_receipt_valid(receipt)
+                             and record.get("account_scope_id") in (None, receipt["account_scope_id"]))
+                if qualifies and not error:
+                    record.update(state="published", receipt=receipt,
+                                  account_scope_id=receipt["account_scope_id"])
+                    record.pop("diagnostic", None)
+                elif skipped == "cache_refresh_skip_toggle_active" and _carto_final_proof_valid(record):
+                    record.update(state="skipped_policy", skip_reason=skipped)
+                else:
+                    record.update(state="pending", diagnostic=error or "nonqualifying final execution")
+                gov.atomic_write_json(path, record)
+            except Exception as exc:
+                # Durable reserved proof remains pending responsibility. A
+                # normal observation recovers the now non-live exact attempt.
+                log_event(f"Final CARTO receipt persistence failed: {exc}", "CARTO")
+
+
+async def _finish_carto_final_batch(obligations, token, **outcome):
+    try:
+        task = asyncio.create_task(asyncio.to_thread(
+            _finish_carto_final_batch_locked, obligations, token, **outcome))
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await task
+            raise
+    finally:
+        _carto_final_live_attempts.discard(token)
 
 
 # @beacon[
@@ -9543,6 +9915,8 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
         _carto_job_states = {}
         _carto_active_cache_jobs = set()
         _carto_pending_terminal_cache_jobs = set()
+        _carto_final_live_attempts.clear()
+        _carto_final_observed_records.clear()
         _carto_jobs_quiescent_event.set()
 
     # Load configuration
@@ -9607,6 +9981,19 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
         except asyncio.CancelledError:
             pass
         log_event("Detached CARTO job watcher stopped", "LIFESPAN")
+
+    # Final execution belongs to the daemon, not to the watcher task. Stop and
+    # reconcile it BEFORE closing the client or starting another lifespan in
+    # this process; reservations must not survive as a second live attempt.
+    refresh_task = _nodes_export_refresh_task
+    if refresh_task is not None:
+        if not refresh_task.done():
+            refresh_task.cancel()
+        try:
+            await refresh_task
+        except asyncio.CancelledError:
+            pass
+        await _recover_nodes_export_refresh_task(refresh_task)
 
     # Cancel WebSocket server
     if _ws_server_task:
@@ -10132,19 +10519,11 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600) -> None:
     Refresh-claim GC:
         Additionally removes orphaned per-job terminal-refresh claim files
         under ``<carto_jobs_base>/.refresh_claims/`` (``<job_id>.claim.json``).
-        These tiny idempotency markers are created by
-        ``_claim_carto_terminal_refresh_jobs`` and were NEVER reaped before:
-        the main job-JSON sweep above uses a NON-recursive ``*.json`` glob and
-        a ``type``-starts-with-``CARTO_`` filter, neither of which matches a
-        claim file (it lives in a subdirectory and has no ``type`` key). This
-        age-based sweep is the background backstop; the manual
-        ``_clear_carto_job_history`` path now ALSO sweeps them on demand
-        (deleting every claim whose owning job is not currently active), so
-        claim files no longer accumulate without bound. They are pruned here
-        purely by mtime once older than ``max_age_seconds`` — safe because a claim's
-        only purpose (deduping the single completion-triggered /nodes-export
-        refresh) is fully discharged within seconds of its creation, so an
-        hour-old claim is unconditionally finished.
+        These are versioned final-obligation records, not attempt-only
+        idempotency markers. Age permits a cleanup check, never proves success.
+        Observing/pending/reserved/legacy/unclassifiable responsibility pins
+        evidence. A valid published/skipped receipt remains while its history
+        row survives (including warning/failed age exemptions).
 
     Failures during GC are silently ignored; this helper is best-effort and
     must never raise. Corrupt or unreadable job files are left in place for
@@ -10281,10 +10660,8 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600) -> None:
         # filters on a ``CARTO_*`` ``type`` field, while claim files live in
         # the ``.refresh_claims`` subdirectory and carry no ``type`` key. The
         # manual _clear_carto_job_history path shares the same blind spot. So
-        # without this phase they accumulate forever. A claim's sole job
-        # (deduping the one completion-triggered /nodes-export refresh) is done
-        # within seconds of creation, so age-based pruning is unconditionally
-        # safe. We mirror the .refresh_claims path resolution used by
+        # without this phase completed orphan records accumulate. Age alone
+        # never discharges unfinished responsibility. We mirror the path used by
         # _carto_refresh_claims_dir (a subdir of carto_jobs_base) WITHOUT
         # creating it, so GC never makes the directory just to scan it.
         try:
@@ -10297,7 +10674,8 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600) -> None:
                         mtime = datetime.utcfromtimestamp(claim_path.stat().st_mtime)
                         if mtime > cutoff:
                             continue
-                        claim_path.unlink(missing_ok=True)
+                        if not _delete_carto_final_marker_if_discharged(base_path, claim_path):
+                            continue
                     except Exception:  # noqa: BLE001
                         continue
         except Exception:  # noqa: BLE001

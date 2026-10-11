@@ -144,12 +144,29 @@ OLD = timedelta(days=3)
 RECENT = timedelta(minutes=5)
 
 
+def _mark_discharged(artifacts, *, state="skipped_policy"):
+    """Fixture evidence, not a real policy/publication claim."""
+    path = artifacts["json"]
+    job = json.loads(path.read_text())
+    record = {"schema_version": 2, "job_id": job["id"],
+              "incarnation": srv._carto_job_incarnation(job, path), "path": str(path),
+              "relevant": True, "account_scope_id": job["account_scope_id"],
+              "terminal_proof": {"status": job["status"], "kind": "persisted_terminal"},
+              "state": state, "attempt_token": "fixture-attempt",
+              "skip_reason": "cache_refresh_skip_toggle_active"}
+    marker = path.parent / ".refresh_claims" / f"{job['id']}.claim.json"
+    gov.atomic_write_json(marker, record)
+    return marker
+
+
 def test_old_terminal_clean_exits_are_collected_with_log_and_folder(tmp_path):
     jobs = tmp_path / "jobs"
     completed = _write_real_shaped_job(jobs, job_id="carto-refresh-folder-aaaa0001", status="completed", age=OLD)
     cancelled = _write_real_shaped_job(
         jobs, job_id="carto-refresh-folder-aaaa0002", status="cancelled", age=OLD, aware_updated_at=True
     )
+    _mark_discharged(completed)
+    _mark_discharged(cancelled)
     srv._gc_carto_jobs(str(jobs))
     for artifacts in (completed, cancelled):
         assert not artifacts["json"].exists()
@@ -173,6 +190,9 @@ def test_deny_by_default_everything_else_is_kept(tmp_path):
             ]
         )
     ]
+    for artifacts in kept:
+        if json.loads(artifacts["json"].read_text())["status"] in {"failed", "completed_with_warnings", "completed"}:
+            _mark_discharged(artifacts)
     srv._gc_carto_jobs(str(jobs))
     for artifacts in kept:
         assert artifacts["json"].exists()
@@ -189,6 +209,8 @@ def test_an_aware_timestamp_no_longer_ends_the_pass(tmp_path):
         jobs, job_id="a-carto-refresh-folder-cancel", status="cancelled", age=OLD, aware_updated_at=True
     )
     second = _write_real_shaped_job(jobs, job_id="b-carto-refresh-folder-done", status="completed", age=OLD)
+    _mark_discharged(first)
+    _mark_discharged(second)
     srv._gc_carto_jobs(str(jobs))
     assert not first["json"].exists()
     assert not second["json"].exists()
@@ -266,3 +288,42 @@ def test_watcher_loop_wires_the_gc_trigger():
     import inspect
 
     assert "_maybe_start_carto_job_gc()" in inspect.getsource(srv._carto_jobs_watcher_loop)
+
+
+@pytest.mark.parametrize("state", ["missing", "legacy", "observing", "uncertain", "pending", "reserved", "malformed", "published", "skipped_policy"])
+@pytest.mark.parametrize("manual", [False, True])
+def test_final_responsibility_pins_job_and_aged_marker_until_disposition(tmp_path, state, manual):
+    jobs = tmp_path / "jobs"
+    artifacts = _write_real_shaped_job(jobs, job_id="pin", status="completed", age=OLD)
+    marker = jobs / ".refresh_claims" / "pin.claim.json"
+    if state != "missing":
+        _mark_discharged(artifacts, state=state)
+        record = json.loads(marker.read_text())
+        if state == "legacy":
+            record = {"job_id": "pin", "claimed_by_pid": os.getpid(), "claimed_at": "2020-01-01"}
+        elif state == "published":
+            from test_carto_final_cache_publication import good_receipt
+            record["receipt"] = good_receipt(account_scope_id=ACCOUNT)
+        gov.atomic_write_json(marker, record)
+        if state == "malformed":
+            marker.write_text("{bad")
+        os.utime(marker, (1, 1))
+    if manual:
+        asyncio.run(srv._clear_carto_job_history(str(jobs)))
+    else:
+        srv._gc_carto_jobs(str(jobs))
+    complete = state in {"published", "skipped_policy"}
+    assert artifacts["json"].exists() is not complete
+    if state != "missing":
+        assert marker.exists() is not complete
+
+
+def test_orphaned_unfinished_marker_is_not_age_or_manual_cleaned(tmp_path):
+    jobs = tmp_path / "jobs"
+    artifacts = _write_real_shaped_job(jobs, job_id="orphan", status="completed", age=OLD)
+    marker = _mark_discharged(artifacts, state="pending")
+    artifacts["json"].unlink()
+    os.utime(marker, (1, 1))
+    srv._gc_carto_jobs(str(jobs))
+    asyncio.run(srv._clear_carto_job_history(str(jobs)))
+    assert marker.exists()

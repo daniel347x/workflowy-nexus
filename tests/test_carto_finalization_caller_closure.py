@@ -244,10 +244,10 @@ DELETION_CALLSITE_REGISTRY = {
         "job_dir",
     ): ("terminal_job_directory", 1),
     (
-        "workflowy_mcp.server:_clear_carto_job_history",
+        "workflowy_mcp.server:_delete_carto_final_marker_if_discharged",
         "attribute.unlink",
-        "claim_path",
-    ): ("terminal_refresh_idempotency_marker", 1),
+        "marker",
+    ): ("terminal_refresh_obligation_disposition", 1),
     (
         "workflowy_mcp.server:_gc_carto_jobs",
         "attribute.unlink",
@@ -263,11 +263,6 @@ DELETION_CALLSITE_REGISTRY = {
         "attribute.unlink",
         "path",
     ): ("expired_f12_auxiliary", 1),
-    (
-        "workflowy_mcp.server:_gc_carto_jobs",
-        "attribute.unlink",
-        "claim_path",
-    ): ("terminal_refresh_idempotency_marker", 1),
     (
         "workflowy_mcp.weave_worker:main",
         "os.remove",

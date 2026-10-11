@@ -2445,6 +2445,7 @@ class WorkFlowyClientCore:
         *,
         refresh_kind: str = "system",
         settle_seconds: float | None = None,
+        require_new_fetch: bool = False,
     ) -> dict[str, Any]:
         """Force a fresh /nodes-export call and update the in-memory cache.
 
@@ -2465,10 +2466,11 @@ class WorkFlowyClientCore:
             refresh_kind=refresh_kind,
             settle_seconds=self._refresh_settle_seconds(settle_seconds),
             snapshot_dir=self._get_nodes_export_snapshot_dir(),
+            require_new_fetch=require_new_fetch,
         )
         # H3(f): REAL local adoption from the fully materialized result
         # (S03: published through the one lineage-view adapter).
-        self._publish_lineage_view(
+        adopted_view = self._publish_lineage_view(
             outcome.nodes_export,
             epoch_number=outcome.epoch_number,
             epoch_id=outcome.epoch_id,
@@ -2487,6 +2489,24 @@ class WorkFlowyClientCore:
             self._log_debug(f"_gc_nodes_export_snapshots failed: {exc}")
 
         result = outcome.to_result_dict()
+        if require_new_fetch:
+            if outcome.status != "published" or outcome.deduplicated:
+                raise RuntimeError("final cache request did not own a new full publication")
+            if (adopted_view.epoch_id != outcome.epoch_id or
+                    adopted_view.epoch_number != outcome.epoch_number or
+                    adopted_view.adopted_sequence < outcome.adopted_sequence):
+                raise RuntimeError("final publication was not adopted by this daemon")
+            # Construct only AFTER _publish_lineage_view returned. This is
+            # execution evidence, never a request/scheduling acknowledgment.
+            result["final_publication_receipt"] = {
+                "claim_id": outcome.claim_id,
+                "account_scope_id": self._safe_account_scope_id(),
+                "status": outcome.status, "publication_kind": "full_refresh",
+                "new_fetch": True, "adopted": True,
+                "epoch_id": outcome.epoch_id, "epoch_number": outcome.epoch_number,
+                "base_snapshot_path": outcome.base_snapshot_path,
+                "adopted_sequence": outcome.adopted_sequence,
+            }
         # Console visibility for a completed refresh (Dan, Manager-Session-036): the
         # warm-start path logs 'Loaded ... from manifest base ... (epoch N)', but a
         # refresh adopts its new epoch in memory and used to log nothing, so the
