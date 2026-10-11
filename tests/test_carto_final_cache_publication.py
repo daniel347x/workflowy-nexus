@@ -18,6 +18,8 @@ REAL_REQUEST = srv._request_nodes_export_cache_refresh_async
 
 @pytest.fixture
 def final_env(tmp_path, monkeypatch):
+    from pathlib import Path
+    assert Path(srv.__file__).resolve() == Path(__file__).resolve().parents[1] / "src/workflowy_mcp/server.py"
     jobs = tmp_path / "jobs"
     jobs.mkdir()
     monkeypatch.setattr(srv, "_get_carto_jobs_base_dir", lambda: str(jobs))
@@ -642,4 +644,228 @@ def test_later_job_cannot_inherit_inflight_batch_receipt_and_gc_cannot_erase_it(
         assert record(jobs, "A")["receipt"]["epoch_number"] == 2
         assert record(jobs, "B")["receipt"]["epoch_number"] == 1
         assert len(calls) == 2
+    asyncio.run(exercise())
+
+
+def test_cancel_during_reservation_write_awaits_thread_before_releasing_attempt(coordinator_env, monkeypatch):
+    jobs, _ = coordinator_env
+    started, release = threading.Event(), threading.Event()
+    writes, fetches = [], []
+    original_write = gov.atomic_write_json
+
+    def paused_write(path, payload, **kwargs):
+        if payload.get("state") == "reserved" and not started.is_set():
+            started.set()
+            assert release.wait(5), "reservation thread was not released"
+        result = original_write(path, payload, **kwargs)
+        if payload.get("schema_version") == 2:
+            writes.append((payload["state"], payload.get("attempt_token"), threading.get_ident()))
+        return result
+
+    monkeypatch.setattr(gov, "atomic_write_json", paused_write)
+
+    async def exercise():
+        loop_thread = threading.get_ident()
+        entered, finish = asyncio.Event(), asyncio.Event()
+
+        async def refresh(**kwargs):
+            fetches.append(kwargs)
+            entered.set()
+            await finish.wait()
+            return {"success": True, "final_publication_receipt": good_receipt()}
+
+        monkeypatch.setattr(srv, "get_client", lambda: SimpleNamespace(refresh_nodes_export_cache=refresh))
+        write_job(jobs, status="completed")
+        first = asyncio.create_task(srv._refresh_carto_job_tracker_once())
+        second = None
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            cancelled_token, = srv._carto_final_live_attempts
+            assert record(jobs)["state"] == "pending"  # actual replacement is still paused
+            first.cancel()
+            await asyncio.sleep(0)  # deliver cancellation inside the shielded thread handoff
+            assert not first.done(), "tracker escaped while its reservation thread could still write"
+            assert cancelled_token in srv._carto_final_live_attempts
+            assert srv._carto_jobs_lock.locked()
+            second = asyncio.create_task(srv._refresh_carto_job_tracker_once())
+            await asyncio.sleep(0)
+            assert not second.done() and fetches == []
+        finally:
+            release.set()
+        outcome, = await asyncio.gather(first, return_exceptions=True)
+        assert isinstance(outcome, asyncio.CancelledError)
+        await second
+        await asyncio.wait_for(entered.wait(), 5)
+        cancelled_writes = [state for state, token, _ in writes if token == cancelled_token]
+        assert cancelled_writes[0] == "reserved" and cancelled_writes[1:]
+        assert all(state == "pending" for state in cancelled_writes[1:]), "late thread resurrected cancelled reservation"
+        assert all(thread != loop_thread for _, _, thread in writes)
+        assert cancelled_token not in srv._carto_final_live_attempts
+        replacement = record(jobs)
+        assert replacement["state"] == "reserved" and replacement["attempt_token"] != cancelled_token
+        assert fetches == [{"refresh_kind": "system", "require_new_fetch": True}]
+        worker = srv._nodes_export_refresh_task
+        finish.set()
+        await worker
+        assert record(jobs)["state"] == "published"
+        assert record(jobs)["attempt_token"] == replacement["attempt_token"]
+        await srv._refresh_carto_job_tracker_once()
+        assert len(fetches) == 1 and not srv._carto_final_live_attempts
+
+    asyncio.run(exercise())
+
+
+def test_current_token_wrong_incarnation_cannot_release_or_discharge_attempt(final_env):
+    jobs, calls = final_env
+
+    async def exercise():
+        write_job(jobs, status="completed", account_scope_id="test-account")
+        await srv._refresh_carto_job_tracker_once()
+        request = calls[0]
+        token = request["attempt_token"]
+        obligations = request["final_obligations"]
+        before = record(jobs)
+        wrong = [{**obligations[0], "incarnation": "different-incarnation"}]
+        await srv._finish_carto_final_batch(wrong, token, receipt=good_receipt())
+        assert record(jobs) == before, "same-token mismatched incarnation altered durable responsibility"
+        assert token in srv._carto_final_live_attempts, "foreign acknowledgment released a live attempt"
+        await srv._refresh_carto_job_tracker_once()
+        assert len(calls) == 1 and record(jobs) == before
+        await srv._finish_carto_final_batch(obligations, token, receipt=good_receipt())
+        assert record(jobs)["state"] == "published"
+        assert token not in srv._carto_final_live_attempts
+        await srv._refresh_carto_job_tracker_once()
+        assert len(calls) == 1
+
+    asyncio.run(exercise())
+
+
+def test_lost_done_callback_before_worker_entry_recovers_on_explicit_tracker_poll(coordinator_env, monkeypatch):
+    import workflowy_mcp.coherence.operation_cache as opc
+    jobs, _ = coordinator_env
+    original_factory = opc.create_isolated_context_task
+    original_recover = srv._recover_nodes_export_refresh_task
+    callbacks, recoveries, fetches = [], [], []
+
+    async def exercise():
+        wrapper_entered, fetch_entered, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        def gated_factory(coro, *args, **kwargs):
+            async def before_worker_entry():
+                try:
+                    wrapper_entered.set()
+                    await asyncio.Event().wait()
+                    return await coro
+                finally:
+                    coro.close()
+            return original_factory(before_worker_entry(), *args, **kwargs)
+
+        def lost_callback(task):
+            callbacks.append(task)  # deliberately lose the recovery dispatch, not the worker state
+
+        async def recover(task):
+            await original_recover(task)
+            recoveries.append(task)
+            assert record(jobs)["state"] == "pending"
+            assert not srv._carto_final_live_attempts
+
+        async def refresh(**kwargs):
+            fetches.append(kwargs)
+            fetch_entered.set()
+            await finish.wait()
+            return {"success": True, "final_publication_receipt": good_receipt()}
+
+        monkeypatch.setattr(opc, "create_isolated_context_task", gated_factory)
+        monkeypatch.setattr(srv, "_nodes_export_refresh_task_done", lost_callback)
+        monkeypatch.setattr(srv, "_recover_nodes_export_refresh_task", recover)
+        monkeypatch.setattr(srv, "get_client", lambda: SimpleNamespace(refresh_nodes_export_cache=refresh))
+        write_job(jobs, status="completed")
+        await srv._refresh_carto_job_tracker_once()
+        await asyncio.wait_for(wrapper_entered.wait(), 5)
+        task = srv._nodes_export_refresh_task
+        old_token = record(jobs)["attempt_token"]
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        assert callbacks == [task] and recoveries == []
+        assert srv._nodes_export_refresh_task is task and task.done()
+        assert record(jobs)["state"] == "reserved" and old_token in srv._carto_final_live_attempts
+        assert fetches == []
+        monkeypatch.setattr(opc, "create_isolated_context_task", original_factory)
+        await srv._refresh_carto_job_tracker_once()  # actual done-task fallback, before its next scan
+        assert recoveries == [task]
+        await asyncio.wait_for(fetch_entered.wait(), 5)
+        assert record(jobs)["state"] == "reserved" and record(jobs)["attempt_token"] != old_token
+        for _ in range(3):
+            await srv._refresh_carto_job_tracker_once()
+        assert len(fetches) == 1
+        worker = srv._nodes_export_refresh_task
+        finish.set()
+        await worker
+        assert record(jobs)["state"] == "published" and not srv._carto_final_live_attempts
+        await srv._refresh_carto_job_tracker_once()
+        assert len(fetches) == 1
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("bad_receipt", ["missing", "nonobject", "empty", "missing_epoch", "not_new", "not_adopted", "foreign_account"])
+@pytest.mark.parametrize("omit_rows", [False, True])
+def test_restart_invalid_v2_receipts_catch_up_once_without_fabricated_success(final_env, bad_receipt, omit_rows):
+    jobs, calls = final_env
+
+    def restart():
+        srv._carto_final_live_attempts.clear()
+        srv._carto_final_observed_records.clear()
+        srv._carto_job_states.clear()
+        srv._carto_active_cache_jobs.clear()
+        srv._carto_pending_terminal_cache_jobs.clear()
+        srv._carto_jobs_tracker_initialized = False
+
+    async def exercise():
+        for jid in ("A", "B", "valid_published", "valid_skipped"):
+            write_job(jobs, jid, "completed", account_scope_id="test-account")
+        await srv._refresh_carto_job_tracker_once()
+        first = calls[0]
+        published = [o for o in first["final_obligations"] if o["job_id"] != "valid_skipped"]
+        skipped = [o for o in first["final_obligations"] if o["job_id"] == "valid_skipped"]
+        # Establish genuine production-format records before modelling a crash's damaged receipt.
+        await asyncio.to_thread(srv._finish_carto_final_batch_locked, published, first["attempt_token"], receipt=good_receipt())
+        await asyncio.to_thread(srv._finish_carto_final_batch_locked, skipped, first["attempt_token"], skipped="cache_refresh_skip_toggle_active")
+        valid_published, valid_skipped = record(jobs, "valid_published"), record(jobs, "valid_skipped")
+        for jid in ("A", "B"):
+            damaged = record(jobs, jid)
+            if bad_receipt == "missing":
+                damaged.pop("receipt")
+            else:
+                receipt = {"nonobject": [], "empty": {},
+                           "missing_epoch": {k: v for k, v in good_receipt().items() if k != "epoch_id"},
+                           "not_new": good_receipt(new_fetch=False),
+                           "not_adopted": good_receipt(adopted=False),
+                           "foreign_account": good_receipt(account_scope_id="other-account")}[bad_receipt]
+                damaged["receipt"] = receipt
+            assert not srv._carto_final_disposition_valid(damaged)
+            gov.atomic_write_json(jobs / ".refresh_claims" / f"{jid}.claim.json", damaged)
+            if omit_rows:
+                (jobs / f"{jid}.json").unlink()
+        restart()
+        calls.clear()
+        await srv._refresh_carto_job_tracker_once()
+        assert len(calls) == 1
+        recovered = calls[0]
+        assert {o["job_id"] for o in recovered["final_obligations"]} == {"A", "B"}
+        assert recovered["attempt_token"] != first["attempt_token"] and recovered["require_new_fetch"] is True
+        for jid in ("A", "B"):
+            current = record(jobs, jid)
+            assert current["state"] == "reserved" and not srv._carto_final_disposition_valid(current)
+            assert current["terminal_proof"]["status"] == "completed"
+        assert record(jobs, "valid_published") == valid_published
+        assert record(jobs, "valid_skipped") == valid_skipped and "receipt" not in valid_skipped
+        await srv._refresh_carto_job_tracker_once()
+        assert len(calls) == 1
+        await srv._finish_carto_final_batch(recovered["final_obligations"], recovered["attempt_token"], receipt=good_receipt(epoch_number=2))
+        restart()
+        await srv._refresh_carto_job_tracker_once()
+        assert len(calls) == 1, "valid exact published/skipped records created repeat catch-up debt"
+        assert all(srv._carto_final_disposition_valid(record(jobs, jid)) for jid in ("A", "B", "valid_published", "valid_skipped"))
+
     asyncio.run(exercise())

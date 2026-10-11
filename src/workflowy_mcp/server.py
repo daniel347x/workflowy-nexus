@@ -2206,13 +2206,14 @@ async def _refresh_carto_job_tracker_once() -> None:
 #   id=cache-refresh@final-batch-receipt,
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,
 #   kind=ast,
-#   comment=Exact token/incarnation final obligation transition under admission.mutex; published requires full new-fetch authority receipt and actual daemon adoption; failures retain debt.,
+#   comment=Exact token/incarnation final obligation transition under admission.mutex; unmatched callbacks release neither durable responsibility nor the live attempt; publication requires new-fetch receipt and adoption.,
 # ]
 def _finish_carto_final_batch_locked(obligations, token, *, receipt=None, skipped=None, error=None):
     from . import carto_job_governance as gov
     base = Path(_get_carto_jobs_base_dir())
     paths = governance_paths(base)
     config = get_server_config()
+    release_attempt = False
     with os_lock(paths.admission_mutex, timeout_seconds=config.governance.mutex_wait_seconds):
         for obligation in obligations:
             try:
@@ -2221,6 +2222,7 @@ def _finish_carto_final_batch_locked(obligations, token, *, receipt=None, skippe
                 if (record.get("state") != "reserved" or record.get("attempt_token") != token
                         or record.get("incarnation") != obligation["incarnation"]):
                     continue
+                release_attempt = True
                 qualifies = (_carto_final_proof_valid(record) and _carto_final_receipt_valid(receipt)
                              and record.get("account_scope_id") in (None, receipt["account_scope_id"]))
                 if qualifies and not error:
@@ -2233,22 +2235,26 @@ def _finish_carto_final_batch_locked(obligations, token, *, receipt=None, skippe
                     record.update(state="pending", diagnostic=error or "nonqualifying final execution")
                 gov.atomic_write_json(path, record)
             except Exception as exc:
+                release_attempt = True
                 # Durable reserved proof remains pending responsibility. A
                 # normal observation recovers the now non-live exact attempt.
                 log_event(f"Final CARTO receipt persistence failed: {exc}", "CARTO")
+    return release_attempt
 
 
 async def _finish_carto_final_batch(obligations, token, **outcome):
+    release_attempt = True  # storage failure must remain recoverable by normal observation
     try:
         task = asyncio.create_task(asyncio.to_thread(
             _finish_carto_final_batch_locked, obligations, token, **outcome))
         try:
-            await asyncio.shield(task)
+            release_attempt = await asyncio.shield(task)
         except asyncio.CancelledError:
-            await task
+            release_attempt = await task
             raise
     finally:
-        _carto_final_live_attempts.discard(token)
+        if release_attempt:
+            _carto_final_live_attempts.discard(token)
 
 
 # @beacon[
