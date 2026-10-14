@@ -73,6 +73,26 @@ per-node live GET, source-node mutation, cache publication, persistent metrics
 cache, governor/claim change, or browser transport change. Headings-only and
 Dock rendering are intentionally untouched.
 
+## Claude Code large tool results
+
+Every published tool in both registration profiles declares
+`_meta["anthropic/maxResultSizeChars"] = 500000` in `tools/list`, preserving
+other metadata. This asks Claude Code to deliver large successful results
+inline rather than its default file preview. It does not change tool schemas,
+execution, results, or the server's existing read guards. Claude Code's native
+500,000-character inline ceiling and 16 MiB transport limit still apply;
+larger reads need explicit windows or artifacts.
+
+Deployment requires the pushed daemon code and a fresh client tool catalog.
+At an idle boundary, stop the connector/shim before the daemon and broker,
+clear the Windows uv cache, and restart the connector. Because `tools/list`
+changes, refresh/restart catalog-caching clients (including OpenCode when idle)
+and use a new Claude process. Verify every listed tool's serialized `_meta`,
+then test a real 200–350 KB `node.read` with `max_lines: 0`: inspect the actual
+model-facing `tool_result` for the entire body, not just a host diagnostic
+payload or an offload-file preview. The declaration alone is not live-delivery
+proof.
+
 ## Failed family calls include the full operation documentation
 
 An immediate family response with explicit top-level `success: false` now

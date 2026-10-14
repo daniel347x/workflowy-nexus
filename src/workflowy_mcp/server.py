@@ -10084,11 +10084,27 @@ _FAMILY_DESCRIBE_HINT_LINE = (
 
 
 # @beacon[
+#   id=mcp-api@workflowy-tool-registration,
+#   role=_workflowy_tool,
+#   slice_labels=nexus--mcp-api,
+#   kind=ast,
+#   comment=Shared FastMCP registration seam for every published tool in both profiles: merge the Claude Code 500000-character result declaration without changing unrelated metadata or execution,
+# ]
+def _workflowy_tool(*args, **kwargs):  # type: ignore[no-untyped-def]
+    """Register a tool with the catalog-only Claude Code large-result hint."""
+    kwargs["meta"] = {
+        **(kwargs.get("meta") or {}),
+        "anthropic/maxResultSizeChars": 500000,
+    }
+    return mcp.tool(*args, **kwargs)
+
+
+# @beacon[
 #   id=mcp-api@profile-tool-gate,
 #   role=_profile_tool,
 #   slice_labels=nexus--mcp-api,
 #   kind=ast,
-#   comment=Import-time FastMCP registration gate: active profiles receive the real mcp.tool decorator while inactive profiles receive a type-compatible identity decorator,
+#   comment=Import-time FastMCP registration gate: active profiles register through _workflowy_tool (including the shared large-result catalog metadata) while inactive profiles receive a type-compatible identity decorator,
 # ]
 def _profile_tool(*profiles: str):  # type: ignore[no-untyped-def]
     """Build a profile-gated ``mcp.tool`` decorator factory."""
@@ -10096,7 +10112,7 @@ def _profile_tool(*profiles: str):  # type: ignore[no-untyped-def]
 
     def gated_tool(*args, **kwargs):  # type: ignore[no-untyped-def]
         if active:
-            return mcp.tool(*args, **kwargs)
+            return _workflowy_tool(*args, **kwargs)
 
         def identity(func):  # type: ignore[no-untyped-def]
             return func
@@ -10325,7 +10341,7 @@ def _legacy_tool(*args, **kwargs):  # type: ignore[no-untyped-def]
     """Legacy-profile ``mcp.tool`` gate + S03-CR-03 boundary migration.
 
     Profile-inactive: the identity decorator (unchanged contract).
-    Profile-active: registers through ``mcp.tool`` exactly as before, and
+    Profile-active: registers through ``_workflowy_tool`` for catalog metadata, and
     wraps every cache-backed handler in ONE journal-adoption operation
     boundary (S03 §7.1) so the selectable legacy surface is a first-class
     migrated surface — never a boundaryless loud failure, never a
@@ -10335,7 +10351,7 @@ def _legacy_tool(*args, **kwargs):  # type: ignore[no-untyped-def]
     """
 
     if REGISTRATION_PROFILE == "legacy":
-        deco = mcp.tool(*args, **kwargs)
+        deco = _workflowy_tool(*args, **kwargs)
 
         def _register(func):  # type: ignore[no-untyped-def]
             tool_name = str(
@@ -16864,7 +16880,7 @@ async def mcp_cancel_job(job_id: str) -> dict:
     return await _system_job_cancel_impl(job_id)
 
 
-@mcp.tool(name="system", description=_SYSTEM_TOOL_DESCRIPTION)
+@_workflowy_tool(name="system", description=_SYSTEM_TOOL_DESCRIPTION)
 async def system(verb: str, params: dict | str | None = None):  # type: ignore[no-untyped-def]
     """Dispatch one progressively-disclosed public system operation."""
 
@@ -43677,7 +43693,7 @@ _BEACON_TOOL_DESCRIPTION = (
 )
 
 
-@mcp.tool(name="slice_group", description=_SLICE_GROUP_TOOL_DESCRIPTION)
+@_workflowy_tool(name="slice_group", description=_SLICE_GROUP_TOOL_DESCRIPTION)
 # @beacon[
 #   id=auto-beacon@slice_group-30tr,
 #   role=slice_group,
@@ -43700,7 +43716,7 @@ async def slice_group(verb: str, params: dict | str | None = None):  # type: ign
     )
 
 
-@mcp.tool(name="node", description=_NODE_TOOL_DESCRIPTION)
+@_workflowy_tool(name="node", description=_NODE_TOOL_DESCRIPTION)
 # @beacon[
 #   id=auto-beacon@node-rct1,
 #   role=node,
@@ -43723,7 +43739,7 @@ async def node(verb: str, params: dict | str | None = None):  # type: ignore[no-
     )
 
 
-@mcp.tool(name="tag", description=_TAG_TOOL_DESCRIPTION)
+@_workflowy_tool(name="tag", description=_TAG_TOOL_DESCRIPTION)
 async def tag(verb: str, params: dict | str | None = None):  # type: ignore[no-untyped-def]
     """Dispatch one progressively-disclosed public tag operation."""
 
@@ -43740,7 +43756,7 @@ async def tag(verb: str, params: dict | str | None = None):  # type: ignore[no-u
     )
 
 
-@mcp.tool(name="anchor", description=_ANCHOR_TOOL_DESCRIPTION)
+@_workflowy_tool(name="anchor", description=_ANCHOR_TOOL_DESCRIPTION)
 # @beacon[
 #   id=auto-beacon@anchor-291z,
 #   role=anchor,
@@ -43763,7 +43779,7 @@ async def anchor(verb: str, params: dict | str | None = None):  # type: ignore[n
     )
 
 
-@mcp.tool(name="beacon", description=_BEACON_TOOL_DESCRIPTION)
+@_workflowy_tool(name="beacon", description=_BEACON_TOOL_DESCRIPTION)
 async def beacon(verb: str, params: dict | str | None = None):  # type: ignore[no-untyped-def]
     """Dispatch one progressively-disclosed public Cartographer Beacon operation."""
 
