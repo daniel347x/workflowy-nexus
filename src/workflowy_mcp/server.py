@@ -1643,7 +1643,7 @@ def _delete_carto_final_marker_if_discharged(base, marker):
         record = gov._read_json(marker)
         if not _carto_final_disposition_valid(record):
             return False
-        sweep_region_governance_locked(
+        sweep = sweep_region_governance_locked(
             paths.jobs_root, cooldown_seconds=config.admission.cooldown_seconds,
             start_grace_seconds=config.admission.start_grace_seconds,
             spawn_grace_seconds=config.admission.spawn_grace_seconds)
@@ -2276,7 +2276,7 @@ async def _sweep_carto_governance(trigger: str) -> None:
         paths.admission_mutex,
         timeout_seconds=config.governance.mutex_wait_seconds,
     ):
-        sweep = sweep_region_governance_locked(
+        sweep_region_governance_locked(
             paths.jobs_root,
             cooldown_seconds=config.admission.cooldown_seconds,
             start_grace_seconds=config.admission.start_grace_seconds,
