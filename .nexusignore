@@ -24,3 +24,5 @@ katex
 .ruff_cache
 .venv-wsl
 .runs.codenomad
+.codenomad
+.oc_shared
