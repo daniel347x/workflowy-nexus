@@ -294,20 +294,31 @@ def test_retired_structural_surface_n1_n7():
 
 
 def test_create_node_invokes_coverage_warning_itself():
-    source = (SRC / "workflowy_mcp/client/api_client_core.py").read_text(encoding="utf-8")
-    for n in ast.walk(ast.parse(source)):
-        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == "create_node":
-            segment = ast.get_source_segment(source, n)
-            assert "warn_create_governance_coverage" in segment
+    """H5c: WorkFlowyClientCore.create_node ITSELF invokes the coverage
+    warning authority (a warning installed only in outer wrappers does not
+    satisfy S05)."""
+    source = (SRC / "workflowy_mcp" / "client" / "api_client_core.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "create_node":
+            segment = ast.get_source_segment(source, node)
+            assert segment is not None
+            assert "warn_create_governance_coverage" in segment, (
+                "create_node no longer invokes warn_create_governance_coverage"
+            )
             assert "_governance_coverage_hint" in segment
             return
     raise AssertionError("create_node not found in api_client_core.py")
 
 
 def test_no_second_hard_stop_predicate():
-    definitions = []
-    for rel, text in _source_pairs():
-        for n in ast.walk(ast.parse(text)):
-            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == "hard_stop_state":
+    """H2b: the S04 sole-predicate rule is intact — no NEW module-level
+    `hard_stop_state` definition exists anywhere in production."""
+    definitions: list[str] = []
+    for path in _production_files():
+        rel = path.relative_to(SRC).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "hard_stop_state":
                 definitions.append(rel)
     assert definitions == ["workflowy_mcp/coherence/barrier.py"]
