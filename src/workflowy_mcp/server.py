@@ -123,6 +123,7 @@ from .config import (
     get_windsurf_exe_candidates,
     setup_logging,
 )
+from . import server_bootstrap
 from .models import (
     NetworkError,
     NodeCreateRequest,
@@ -9879,12 +9880,17 @@ async def connect_to_broker():
 #   role=⚡ lifespan(_app: FastMCP),
 #   slice_labels=ra-carto-jobs,ra-workflowy-cache,
 #   kind=ast,
+#   comment=Refuses WSL and takes the lifetime account writer guard before tracker/client/recovery/broker startup; retains ownership through teardown until process death.,
 # ]
 async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
-    """Manage server lifecycle."""
+    """Guard the full server before startup; never unlock on lifespan teardown."""
     global _client, _rate_limiter, _ws_server_task, _carto_jobs_watch_task
     global _carto_jobs_tracker_initialized, _carto_job_states
     global _carto_active_cache_jobs, _carto_pending_terminal_cache_jobs
+
+    server_bootstrap.refuse_wsl_server("full server")
+    config = get_server_config(reload=True)
+    server_bootstrap.acquire_single_writer_guard(config)
 
     # Setup
     log_event("Starting WorkFlowy MCP server", "LIFESPAN")
@@ -9911,8 +9917,7 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
         _carto_final_observed_records.clear()
         _carto_jobs_quiescent_event.set()
 
-    # Load configuration
-    config = get_server_config(reload=True)
+    # Use the configuration already resolved before acquiring the guard.
     configured_profile = normalize_mcp_registration_profile(config.mcp_profile)
     if configured_profile != REGISTRATION_PROFILE:
         raise RuntimeError(
@@ -45224,6 +45229,7 @@ async def update_slice_group(
 #   id=svcv1@file-boundary,
 # ]
 if __name__ == "__main__":
+    server_bootstrap.refuse_wsl_server("full server")
     # ☢️ NUCLEAR LOGGING OPTION ☢️
     # Redirect EVERYTHING to sys.stderr so it appears in MCP console
     import sys

@@ -36,7 +36,7 @@ All optional. If a field is omitted, the server falls back to portable per-user 
 | Field | Type | Notes |
 |---|---|---|
 | `nexusRunsBase` | string | Base directory for NEXUS run artifacts (terrain JSON, gem JSON, journals). |
-| `cartographerJobsDir` | string | Directory for detached CARTO_REFRESH job JSON files (status, progress, cancellation flags). |
+| `cartographerJobsDir` | string | Directory for detached CARTO_REFRESH job JSON files and the whole account coherence artifact set, including `.coherence/<account>/writer.lock`. All full entries for that account use the same configured root; relocation is an offline move of the whole set, not a second writer domain. |
 | `cartographerFileRefreshDir` | string | Directory for per-file Cartographer F12 refresh artifacts. |
 | `windsurfExeCandidates` | list of strings | Ordered list of candidate paths to `Windsurf.exe` for F9 "open node in editor". The server tries each in order, then falls back to standard install locations. Omit if you don't use F9. |
 
@@ -93,6 +93,7 @@ A handful of fields can be overridden via environment variables at server startu
 | `WORKFLOWY_WS_PORT` | `websocket.port` |
 | `WORKFLOWY_WS_RECONNECT_DELAY_MS` | `timing.websocketReconnectDelayMs` |
 | `WORKFLOWY_CARTO_JOBS_POLL_INTERVAL_MS` | `timing.cartoJobsPollIntervalMs` |
+| `WORKFLOWY_MCP_TEST_ALLOW_WSL_SERVER=1` | Test suite only: exact value `1` skips only the WSL full-server/broker refusal, never the writer guard or WSL classification. Not a deployment flag. |
 
 ## Validation
 

@@ -73,6 +73,32 @@ per-node live GET, source-node mutation, cache publication, persistent metrics
 cache, governor/claim change, or browser transport change. Headings-only and
 Dock rendering are intentionally untouched.
 
+## One full server per account
+
+Every full HTTP or stdio server takes one nonblocking OS writer lock before
+client, recovery, broker connection or service work and keeps it until process
+death. Its sole path is `<jobs_root>/.coherence/<32-hex account>/writer.lock`;
+the scope uses the existing normalized API URL/key hash, never the HTTP port.
+Use the same configured jobs root for all full entries of an account. Moving
+that root is an offline relocation of the whole artifact set. A regenerated
+API key produces a different scope; there is no cross-key account discovery.
+The file may remain after exit: ownership is the OS lock, not file existence.
+Do not delete it or run a second full server on another port.
+
+```text
+FATAL: another Workflowy full server already holds '{lock_path}'. This process will not serve. Use workflowy-mcp-shim or connect to the existing daemon.
+FATAL: cannot acquire the Workflowy writer guard at '{lock_path}' ({exception_type}). This process will not serve. Check access to this configured jobs directory; do not delete writer.lock.
+```
+
+Those entry failures exit 75 (busy) and 74 (unavailable), respectively.
+Full servers and the GLIMPSE broker refuse WSL with exit 2: run them on
+Windows and use `workflowy-mcp-shim` or an HTTP client from WSL. Native Linux,
+macOS and Windows remain supported, including Windows executables launched
+from a WSL shell. The test-only override is not a deployment flag and never
+skips the writer guard. `workflowy-mcp` still defaults to full stdio; the shim
+remains the separate client entry. No upgrade handshake is delivered by this
+guard/platform change.
+
 ## Claude Code large tool results
 
 Every published tool in both registration profiles declares

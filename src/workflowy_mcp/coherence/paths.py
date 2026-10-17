@@ -8,6 +8,7 @@ Canonical layout::
 
     <jobs_root>/.coherence/<account_scope_id>/
         coherence.mutex
+        writer.lock
         manifest.json
         external_dirt.json
         journal/
@@ -40,17 +41,18 @@ _MUTEX_NAME = "coherence.mutex"
 _JOURNAL_DIRNAME = "journal"
 _QUARANTINE_DIRNAME = "quarantine"
 _REFRESH_PUBLICATION_NAME = "refresh_publication.json"
+_WRITER_LOCK_NAME = "writer.lock"
 
 
 # @beacon[
 #   id=coherence@paths,
 #   slice_labels=carto-governance,mci-epoch-paths,
 #   kind=ast,
-#   comment=S01 account-scoped coherence path authority: validated 32-hex account scope, containment-checked layout beneath <jobs_root>/.coherence/<account>/, zero directory creation in pure path computation.,
+#   comment=Account-scoped coherence and lifetime writer-lock paths: validated 32-hex scope, physically containment-checked layout beneath <jobs_root>/.coherence/<account>/, zero directory creation in pure computation.,
 # ]
 @dataclass(frozen=True)
 class CoherencePaths:
-    """Resolved coherence artifact paths for one account scope."""
+    """Resolved coherence artifacts and lifetime writer-lock path for one account."""
 
     account_root: Path
     manifest_path: Path
@@ -62,6 +64,7 @@ class CoherencePaths:
     # One active claim at one canonical path; a terminal claim is replaced
     # only under the coherence mutex by the next acquisition.
     refresh_publication_path: Path
+    writer_lock_path: Path
 
 
 def validate_account_scope_id(account_scope_id: object) -> str:
@@ -123,7 +126,9 @@ def coherence_paths(
     Reuses :func:`carto_job_governance.get_jobs_root` so the coherence
     subtree always lives beside the audited governance artifacts.  Every
     returned path remains beneath the PHYSICALLY resolved account root
-    after normalization (junction/symlink escapes fail closed).
+    after normalization (junction/symlink escapes fail closed). The writer
+    file itself is physically resolved too, so an existing file symlink
+    cannot redirect the lifetime lock outside that account root.
     """
 
     scope = validate_account_scope_id(account_scope_id)
@@ -146,6 +151,7 @@ def coherence_paths(
         quarantine_dir=account_root / _QUARANTINE_DIRNAME,
         coherence_mutex=account_root / _MUTEX_NAME,
         refresh_publication_path=account_root / _REFRESH_PUBLICATION_NAME,
+        writer_lock_path=_resolve_physical_normalized(account_root / _WRITER_LOCK_NAME),
     )
     for path in (
         paths.manifest_path,
@@ -154,6 +160,7 @@ def coherence_paths(
         paths.quarantine_dir,
         paths.coherence_mutex,
         paths.refresh_publication_path,
+        paths.writer_lock_path,
     ):
         normalized = Path(os.path.normpath(str(path)))
         if normalized != path and normalized.parent != path.parent:
@@ -167,6 +174,13 @@ def coherence_paths(
                 "coherence path escapes account root", path=path, account_scope_id=scope
             ) from exc
     return paths
+
+
+def writer_lock_path(
+    account_scope_id: str, jobs_root: str | os.PathLike[str] | None = None
+) -> Path:
+    """Return the sole containment-checked writer path without creating anything."""
+    return coherence_paths(account_scope_id, jobs_root).writer_lock_path
 
 
 def ensure_coherence_directories(paths: CoherencePaths) -> None:

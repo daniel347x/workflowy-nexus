@@ -128,6 +128,12 @@ def test_consolidated_wrappers_delegate_verbatim(monkeypatch):
 
 
 def test_lifespan_rejects_profile_drift_before_startup(monkeypatch):
+    guard_calls = []
+
+    def record_guard(config):
+        guard_calls.append(config)
+
+    monkeypatch.setattr(server.server_bootstrap, "acquire_single_writer_guard", record_guard)
     monkeypatch.setattr(
         server,
         "get_server_config",
@@ -140,3 +146,4 @@ def test_lifespan_rejects_profile_drift_before_startup(monkeypatch):
                 pass
 
     asyncio.run(exercise())
+    assert len(guard_calls) == 1
