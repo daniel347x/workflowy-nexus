@@ -10730,6 +10730,8 @@ def _select_manifest_linked_snapshot(client, *, freshness_disposition: str) -> d
     a file basis for the worker, a manifest-linked ``job_basis`` snapshot is
     materialized (never a manifest base; never advances epoch/floor/head).
     Newest-timestamp selection is never consulted.
+    Local adoption consumes the materialized payload; the returned worker
+    map uses the independent selected-file read, never published aliases.
     """
     from .coherence.schema import read_manifest
     from .coherence.snapshot_store import (
@@ -10769,15 +10771,16 @@ def _select_manifest_linked_snapshot(client, *, freshness_disposition: str) -> d
         snapshot_timestamp=view.snapshot_timestamp,
         account_scope_id=manifest.account_scope_id,
         clear_dirty=True,
+        ownership="transferred",
     )
+    usable = load_usable_nodes_export_snapshot(snapshot_path)
     cache_by_id = {
         str(node["id"]): node
-        for node in view.payload.get("nodes", [])
+        for node in usable["nodes"]
         if isinstance(node, dict) and node.get("id")
     }
     if not cache_by_id:
         raise RuntimeError("The manifest base snapshot contains no usable nodes.")
-    usable = load_usable_nodes_export_snapshot(snapshot_path)
     return {
         **usable,
         "cache_by_id": cache_by_id,

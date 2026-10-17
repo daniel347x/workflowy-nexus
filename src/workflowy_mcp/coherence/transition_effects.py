@@ -73,12 +73,13 @@ else.
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal
 
-from .cache_view import CacheView
+from .cache_view import CacheView, prepare_cow_payload
 from .canonical_node import IngestionProfile, canonicalize_cache_node
 
 # ---------------------------------------------------------------------------
@@ -318,6 +319,7 @@ def _subtree_ids_present(nodes: Any, roots: Iterable[str]) -> set[str]:
 #   role=derive_transition_effects,
 #   slice_labels=mci-cache-cow,
 #   kind=ast,
+#   comment=Derive sparse owned-field effects with the unchanged identity shortcut and canonical authority; detach newly captured create records and field values from caller/publication aliases.,
 # ]
 def derive_transition_effects(
     before_nodes: Any, after_nodes: Any
@@ -327,7 +329,9 @@ def derive_transition_effects(
     ``before_nodes``/``after_nodes`` are the pre- and post-transform
     container lists (NOT views): transforms clone node dicts before
     mutating, so a node object that is not identity-equal to its
-    predecessor was touched; an id absent from the final list is a local
+    predecessor was touched; create records and changed field values are
+    captured as detached fragments, never aliases into the candidate.
+    An id absent from the final list is a local
     deletion; an id present only after is a local creation.  Both sides are
     canonicalized under JOURNAL_SEMANTIC (zero additional decoding — the
     eager patchers already normalize into semantic space), and the diff is
@@ -351,7 +355,7 @@ def derive_transition_effects(
         if before is node:
             continue  # identity — untouched by this attempt
         if before is None:
-            effects[node_id] = TransitionEffect(kind="create", record=_canonical(node))
+            effects[node_id] = TransitionEffect(kind="create", record=copy.deepcopy(_canonical(node)))
             continue
         before_c = _canonical(before)
         after_c = _canonical(node)
@@ -360,7 +364,7 @@ def derive_transition_effects(
             prior = _comparable(key, before_c.get(key))
             verified = _comparable(key, after_c.get(key))
             if prior != verified:
-                fields[key] = FieldWrite(prior=prior, verified=verified)
+                fields[key] = FieldWrite(prior=copy.deepcopy(prior), verified=copy.deepcopy(verified))
         if fields:
             effects[node_id] = TransitionEffect(
                 kind="fields", fields=MappingProxyType(fields)
@@ -430,7 +434,7 @@ class TransitionMerge:
 #   id=coherence@merge-transition-effects,
 #   slice_labels=ra-coherence,ra-workflowy-cache,mci-cache-cow,
 #   kind=ast,
-#   comment=S03 transition sparse-merge authority, including WO-S03-CLOSURE-F5-1 publication-kind evidence: an absent CREATE carries across non-authoritative offers and the first full refresh, then retires dirty on the second successive full-refresh absence; every new local write resets that evidence. Existing field authority and root-scoped DELETE semantics remain unchanged.,
+#   comment=Sparse transition merge: canonicalize compared effect targets only, prepare changed fragments and transfer the successor while sharing untouched nodes. Root-scoped DELETE and per-field causal authority are unchanged; CREATE absence carries until two full-refresh observations, with non-authoritative offers not advancing evidence.,
 # ]
 def merge_offer_with_transition_effects(
     offer: CacheView,
@@ -439,6 +443,10 @@ def merge_offer_with_transition_effects(
     publication_kind: str | None = None,
 ) -> TransitionMerge:
     """Rebase one strict-newer lineage offer through transition effects.
+
+    Canonicalize only compared effect targets. A changed result detaches its
+    changed fragments and transfers its private containers; other nodes are
+    shared read-only. A no-change merge returns the identical offer.
 
     Create/existence authority and post-create sparse writes are evaluated
     separately: offered presence reflects creation, while every later field
@@ -458,14 +466,8 @@ def merge_offer_with_transition_effects(
     resets the counter during composition.
     """
 
-    offered_raw_by_id: dict[str, dict[str, Any]] = {}
-    offered_canonical_by_id: dict[str, dict[str, Any]] = {}
+    offered_raw_by_id = offer.nodes_by_id
     offered_nodes = offer.nodes_export["nodes"]
-    for node in offered_nodes:
-        if isinstance(node, dict) and node.get("id") is not None:
-            node_id = str(node["id"])
-            offered_raw_by_id[node_id] = node
-            offered_canonical_by_id[node_id] = _canonical(node)
 
     surviving: dict[str, TransitionEffect] = {}
     dirty: set[str] = set()
@@ -475,7 +477,6 @@ def merge_offer_with_transition_effects(
 
     for node_id, effect in effects.items():
         offered_raw = offered_raw_by_id.get(node_id)
-        offered_c = offered_canonical_by_id.get(node_id)
         if effect.kind == "delete":
             if not _is_root_tombstone(node_id, effect):
                 # Descendant marker — compositional only (it retired the
@@ -493,6 +494,8 @@ def merge_offer_with_transition_effects(
             dirty.update(scoped_ids)
             continue
 
+        # Canonicalize only present non-delete effect targets, not the account.
+        offered_c = _canonical(offered_raw) if offered_raw is not None else None
         if effect.kind == "create" and offered_c is None:
             dirty.add(node_id)
             if publication_kind == "full_refresh":
@@ -564,12 +567,14 @@ def merge_offer_with_transition_effects(
     new_nodes.extend(appends)
     payload = dict(offer.nodes_export)
     payload["nodes"] = new_nodes
+    payload = prepare_cow_payload(offer, payload)
     rebased = CacheView.build(
         epoch_number=offer.epoch_number,
         epoch_id=offer.epoch_id,
         adopted_sequence=offer.adopted_sequence,
         nodes_export=payload,
         account_scope_id=offer.account_scope_id,
+        ownership="transferred",
     )
     return TransitionMerge(rebased, MappingProxyType(surviving), frozenset(dirty))
 

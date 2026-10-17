@@ -36,7 +36,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from .adoption import is_unpopulated_view
-from .cache_view import CacheView, CacheViewPublisher
+from .cache_view import CacheView, CacheViewPublisher, prepare_cow_payload
 from .errors import CacheViewError, CoherenceStateMissingError
 from .transition_effects import (
     TransitionEffect,
@@ -428,7 +428,7 @@ async def pin_worker_operation_cache(
 #   id=coherence@publish-local-cache-view,
 #   slice_labels=ra-coherence,ra-workflowy-cache,mci-cache-boundary,
 #   kind=ast,
-#   comment=S03 transition COW bridge (§6.2): legacy eager patchers run against a private clone (bridge copies containers, transforms clone nodes before mutation), publish atomically with unchanged adopted markers + atomic dirty-ID commit, bounded CAS rebase on race (§12.4), and the §6.3 task-scoped read-your-writes snapshot overlay on success. S03-B audit amendments: A1 — the post-commit dirty sample is captured INSIDE the publisher critical section (commit wrapper -> attempt-local buffer, reset per CAS retry); A2 — the task-snapshot advance requires the publishing authority to match the snapshot owner (B1.2), never borrowing a foreign publisher's equal-marker COW chain. S03-CR-02 (sparse repair, supersedes the 4fb06a1 ID-only overlay + forward advance): the winning attempt's SPARSE transition effects (before/after field mask, canonical create record, tombstones) are derived per attempt and passed to the effect-aware commit INSIDE the critical section (the client's TransitionEffectPolicy accumulator); the task-snapshot advance now applies ONLY the operation's own sparse effect onto its PINNED view — markers NEVER move (Contracts A/B), never importing an unrelated newer generation. Archive Reads U1 (§4.7.1): WRITE GUARD #2 — the bridge is one of the three write chokepoints; archive_write_guard refuses loudly (ArchiveReadOnlyViolation, never caught) when the running operation is augmented — it can only fire on a bug, since no write operation ever carries an overlay.,
+#   comment=Transition COW bridge: archive guard first, private outer containers plus detached changed fragments, explicit transferred build sharing unchanged nodes on every CAS attempt. The winning sparse effects and dirty sample commit under the publisher mutex; retries discard losing bookkeeping. Same-authority task overlays preserve pinned markers and apply only own sparse effects across generations.,
 # ]
 def publish_local_cache_view(
     publisher: CacheViewPublisher,
@@ -450,6 +450,8 @@ def publish_local_cache_view(
       dict and nodes LIST; ``transform`` must clone any NODE dict before
       mutating it and may replace ``working["nodes"]`` wholesale);
     - run the legacy transform privately (semantics unchanged — H4);
+    - detach changed fragments against current and explicitly transfer the
+      candidate; share untouched immutable nodes without copying them;
     - build the successor with epoch and adopted sequence UNCHANGED;
     - CAS-publish, running ``commit`` (legacy dirty-ID bookkeeping) under
       the same publisher mutex so content and bookkeeping never appear
@@ -524,10 +526,11 @@ def publish_local_cache_view(
         result = transform(working)
         if isinstance(result, Mapping):
             working = dict(result)
+        working = prepare_cow_payload(current, working)
         # S03-CR-02: this attempt's SPARSE transition effects (the
         # canonical before/after field mask per touched node + created
         # records + tombstones — the transition-mode field authority).
-        # Computed BEFORE CacheView.build deep-owns the payload; consumed
+        # Computed from detached fragments BEFORE ownership transfer; consumed
         # only by the WINNING attempt's commit inside the critical section
         # and by the task-local read-your-writes overlay.
         effects = derive_transition_effects(
@@ -539,6 +542,7 @@ def publish_local_cache_view(
             adopted_sequence=current.adopted_sequence,
             nodes_export=working,
             account_scope_id=current.account_scope_id,
+            ownership="transferred",
         )
         # A1: attempt-local dirty-capture buffer — re-created per attempt,
         # so a CAS-losing attempt's buffer is discarded with the iteration
@@ -628,7 +632,9 @@ def _advance_task_snapshot(
     publication from any other authority never advances this snapshot.
 
     Sibling tasks remain pinned (W1 task-scoping): the advance rewrites
-    only THIS task's ContextVar.  On the cross-generation path, non-owned
+    only THIS task's ContextVar. The sparse overlay is prepared against the
+    PINNED view and transferred, sharing its unchanged nodes read-only.
+    On the cross-generation path, non-owned
     fields (timestamps, ``data``, unknown metadata) are deliberately NOT
     overlaid — the sparse effect vocabulary is the owned-field vocabulary;
     the pinned view's other fields stay at their pinned-generation values
@@ -662,12 +668,14 @@ def _advance_task_snapshot(
         )
         payload = dict(snapshot.view.nodes_export)
         payload["nodes"] = overlaid_nodes
+        payload = prepare_cow_payload(snapshot.view, payload)
         overlaid = CacheView.build(
             epoch_number=snapshot.view.epoch_number,
             epoch_id=snapshot.view.epoch_id,
             adopted_sequence=snapshot.view.adopted_sequence,
             nodes_export=payload,
             account_scope_id=snapshot.view.account_scope_id,
+            ownership="transferred",
         )
     else:
         overlaid = snapshot.view

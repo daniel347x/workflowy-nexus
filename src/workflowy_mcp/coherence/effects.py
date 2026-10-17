@@ -31,9 +31,9 @@ Application modes:
 from __future__ import annotations
 
 import copy
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from .errors import (
     CoherenceAccountMismatchError,
@@ -107,7 +107,7 @@ def _unique_id_list(value: Any, what: str) -> list[str]:
 #   id=coherence@semantic-effects,
 #   slice_labels=carto-governance,mci-journal-effects,
 #   kind=ast,
-#   comment=S01 closed semantic-effect union with per-effect field authority (Axiom 7), strict envelope validation, and pure all-or-none reducers in publication_strict / replay_authoritative modes.,
+#   comment=Closed semantic-effect union with strict envelope validation and isolated effect fragments; one all-or-none engine preserves per-effect authority in both application modes, with pure COW input or explicitly private working-copy mutation.,
 # ]
 class SemanticEffect:
     """One immutable semantic effect (``effect_type`` + validated payload).
@@ -426,6 +426,7 @@ def _transaction_authority(
 #   role=validate_transaction_effects,
 #   slice_labels=mci-journal-effects,
 #   kind=ast,
+#   comment=Public mapping-scan accessor over the one whole-transaction validation body; indexed workspaces supply the same ordered pre-transaction membership without scanning unrelated nodes.,
 # ]
 def validate_transaction_effects(
     effects: Sequence[SemanticEffect],
@@ -441,6 +442,22 @@ def validate_transaction_effects(
     diagnostics.
     """
 
+    return _validate_transaction_effects(
+        effects, cache_by_id, mode=mode,
+        children_for_parent=lambda parent: (
+            node for node in cache_by_id.values() if node.get("parent_id") == parent
+        ) if cache_by_id is not None else (),
+    )
+
+
+def _validate_transaction_effects(
+    effects: Sequence[SemanticEffect],
+    cache_by_id: Mapping[str, Mapping[str, Any]] | None,
+    *,
+    mode: ApplicationMode,
+    children_for_parent: Callable[[str], Iterable[Mapping[str, Any]]],
+) -> tuple[SemanticEffect, ...]:
+    """The single validation body; accessors select scan or indexed membership."""
     if not isinstance(mode, ApplicationMode):
         raise EffectValidationError("application mode must be an explicit ApplicationMode")
     if not effects:
@@ -624,9 +641,8 @@ def validate_transaction_effects(
                 )
             unexplained = [
                 node["id"]
-                for node in cache_by_id.values()
-                if node.get("parent_id") == parent_uuid
-                and node["id"] not in listed
+                for node in children_for_parent(parent_uuid)
+                if node["id"] not in listed
                 and node["id"] not in tombstoned
                 and node["id"] not in reparented
             ]
@@ -680,48 +696,306 @@ def _diagnostic(
         diagnostics.append({"kind": kind, "detail": detail, **context})
 
 
+class _EffectState:
+    """One ordered slot table, last-ID lookup and canonical-parent index.
+
+    Deleted slots remain holes until finish; record commits update only the
+    affected ID groups and parent buckets. Slots retain raw/duplicate IDs.
+    """
+
+    def __init__(self, payload: dict[str, Any]):
+        self.payload = payload
+        self.slots = list(payload["nodes"])
+        # Only duplicate IDs need a group allocation. Canonical accounts
+        # have one slot per ID; rebuilding singleton sets on S1's default
+        # COW calls would add a large, unnecessary shallow allocation tax.
+        self.groups: dict[str, set[int]] = {}
+        self.lookup: dict[str, int] = {}
+        self.parents: dict[str, set[int]] = {}
+        self.consumed = False
+        for slot, node in enumerate(self.slots):
+            if not isinstance(node, dict):
+                node = dict(node)
+                self.slots[slot] = node
+            node_id = node.get("id")
+            if node_id is not None:
+                key = str(node_id)
+                prior = self.lookup.get(key)
+                if prior is not None:
+                    self.groups.setdefault(key, {prior}).add(slot)
+                self.lookup[key] = slot
+            parent = node.get("parent_id")
+            if isinstance(parent, str):
+                bucket = self.parents.get(parent)
+                if bucket is None:
+                    self.parents[parent] = {slot}
+                else:
+                    bucket.add(slot)
+
+    def active(self):
+        if self.consumed:
+            raise EffectApplicationError("EffectWorkingCopy has already been finished")
+
+    def _add(self, slot, node, *, ids=True, parents=True):
+        node_id = node.get("id")
+        if ids and node_id is not None:
+            key = str(node_id)
+            prior = self.lookup.get(key)
+            if prior is None:
+                self.lookup[key] = slot
+            else:
+                self.groups.setdefault(key, {prior}).add(slot)
+                self.lookup[key] = max(self.groups[key])
+        parent = node.get("parent_id")
+        if parents and isinstance(parent, str):
+            self.parents.setdefault(parent, set()).add(slot)
+
+    def _remove(self, slot, node, *, ids=True, parents=True):
+        node_id = node.get("id")
+        if ids and node_id is not None:
+            key = str(node_id)
+            group = self.groups.get(key)
+            if group is None:
+                del self.lookup[key]
+            else:
+                group.remove(slot)
+                self.lookup[key] = max(group)
+                if len(group) == 1:
+                    del self.groups[key]
+        parent = node.get("parent_id")
+        if parents and isinstance(parent, str):
+            bucket = self.parents[parent]
+            bucket.remove(slot)
+            if not bucket:
+                del self.parents[parent]
+
+    def positions(self, key):
+        group = self.groups.get(key)
+        if group is not None:
+            return group
+        slot = self.lookup.get(key)
+        return () if slot is None else (slot,)
+
+    def first_position(self, key):
+        group = self.groups.get(key)
+        return self.lookup[key] if group is None else min(group)
+
+    def validation_children(self, parent):
+        selected = []
+        for slot in self.parents.get(parent, ()):
+            node = self.slots[slot]
+            node_id = node.get("id")
+            if node_id is not None:
+                key = str(node_id)
+                if self.lookup.get(key) == slot:
+                    selected.append((self.first_position(key), node))
+        return [node for _, node in sorted(selected, key=lambda pair: pair[0])]
+
+    def finish(self):
+        self.active()
+        self.payload["nodes"] = [node for node in self.slots if node is not None]
+        self.consumed = True
+        return self.payload
+
+
+class _EffectLookup(Mapping):
+    def __init__(self, state):
+        self.state = state
+
+    def __getitem__(self, key):
+        return self.state.slots[self.state.lookup[key]]
+
+    def __len__(self):
+        return len(self.state.lookup)
+
+    def __iter__(self):
+        return iter(sorted(self.state.lookup, key=self.state.first_position))
+
+
+class _EffectTransaction:
+    """Sparse rollback boundary: no copies of the account's index or slots."""
+
+    def __init__(self, state):
+        self.state = state
+        self.replacements = {}
+        self.removals = set()
+        self.overrides = {}
+        self.next_slot = len(state.slots)
+
+    def node(self, slot):
+        if slot in self.replacements:
+            return self.replacements[slot]
+        return self.state.slots[slot]
+
+    def slot_for(self, key):
+        return self.overrides.get(key, self.state.lookup.get(key))
+
+    def get(self, key):
+        slot = self.slot_for(key)
+        return None if slot is None else self.node(slot)
+
+    def mutable_slot(self, slot):
+        if slot not in self.replacements:
+            self.replacements[slot] = copy.deepcopy(dict(self.node(slot)))
+        return self.replacements[slot]
+
+    def mutable(self, key):
+        return self.mutable_slot(self.slot_for(key))
+
+    def install(self, node):
+        key = node["id"]
+        slot = self.slot_for(key)
+        if slot is None:
+            slot = self.next_slot
+            self.next_slot += 1
+        self.replacements[slot] = copy.deepcopy(node)
+        self.overrides[key] = slot
+
+    def remove(self, key):
+        target = self.get(key)
+        if target is None:
+            return False
+        # list.remove removes the FIRST equal entry, not necessarily the
+        # last-ID lookup entry. Canonical string IDs bound equality to one
+        # ID group; odd raw numeric/bool IDs can compare across groups.
+        if isinstance(target.get("id"), str):
+            candidates = set(self.state.positions(str(target["id"])))
+            candidates.update(slot for slot, node in self.replacements.items()
+                              if node.get("id") == target["id"])
+        else:
+            candidates = range(self.next_slot)
+        for slot in sorted(candidates):
+            if slot not in self.removals and self.node(slot) == target:
+                self.removals.add(slot)
+                break
+        self.overrides[key] = None
+        return True
+
+    def children(self, parent):
+        candidates = set(self.state.parents.get(parent, ()))
+        candidates.update(slot for slot, node in self.replacements.items()
+                          if node.get("parent_id") == parent)
+        return [(slot, self.node(slot)) for slot in sorted(candidates)
+                if slot not in self.removals and self.node(slot).get("parent_id") == parent]
+
+    def commit(self):
+        touched = set(self.replacements) | self.removals
+        for slot in sorted(touched):
+            new = None if slot in self.removals else self.replacements[slot]
+            if slot < len(self.state.slots):
+                old = self.state.slots[slot]
+            else:
+                old = None
+                self.state.slots.extend([None] * (slot + 1 - len(self.state.slots)))
+            old_id = old.get("id") if old is not None else None
+            new_id = new.get("id") if new is not None else None
+            same_id = old is not None and new is not None and (
+                (old_id is None and new_id is None) or
+                (old_id is not None and new_id is not None and str(old_id) == str(new_id)))
+            old_parent = old.get("parent_id") if old is not None else None
+            new_parent = new.get("parent_id") if new is not None else None
+            old_parent = old_parent if isinstance(old_parent, str) else None
+            new_parent = new_parent if isinstance(new_parent, str) else None
+            same_parent = old is not None and new is not None and old_parent == new_parent
+            if old is not None:
+                self.state._remove(slot, old, ids=not same_id, parents=not same_parent)
+            self.state.slots[slot] = new
+            if new is not None:
+                self.state._add(slot, new, ids=not same_id, parents=not same_parent)
+
+
+# @beacon[
+#   id=coherence@effect-working-copy,
+#   slice_labels=mci-journal-effects,
+#   kind=ast,
+#   comment=Acquire one explicitly borrowed or transferred indexed private replay workspace; transactions stage touched slots atomically, and finish emits one ordered list and consumes mutation authority.,
+# ]
+class EffectWorkingCopy:
+    """Explicitly owned replay state, never directly publishable as a payload."""
+
+    def __init__(self, state: _EffectState):
+        self._state = state
+
+    @classmethod
+    def from_payload(cls, payload, *, ownership: Literal["borrowed", "transferred"]):
+        """Acquire once: borrowed deep-owns the payload; transferred consumes it.
+
+        Both contracts build the same private indexes. Neither publishes,
+        persists, consults a ContextVar or infers mutation authority.
+        """
+        if ownership not in ("borrowed", "transferred"):
+            raise EffectApplicationError("workspace ownership must be borrowed or transferred")
+        if not isinstance(payload, Mapping):
+            raise EffectApplicationError("nodes_export must be a mapping with a 'nodes' list")
+        if not isinstance(payload.get("nodes"), list):
+            raise EffectApplicationError("nodes_export is missing its 'nodes' list")
+        if ownership == "borrowed":
+            payload = copy.deepcopy(dict(payload))
+        elif type(payload) is not dict or type(payload["nodes"]) is not list:
+            raise EffectApplicationError("transferred workspace requires ordinary dict/list containers")
+        return cls(_EffectState(payload))
+
+    def finish(self) -> dict[str, Any]:
+        """Transfer the owned payload, compact live slots once, and consume self."""
+        return self._state.finish()
+
+
 # @beacon[
 #   id=auto-beacon@apply_semantic_effects-9p6f,
 #   role=apply_semantic_effects,
 #   slice_labels=mci-journal-effects,
 #   kind=ast,
+#   comment=One indexed transactional engine: default COW shares untouched nodes read-only, explicit working_copy updates private replay state; only touched records/values are cloned, validation and late failures remain all-or-none.,
 # ]
 def apply_semantic_effects(
-    nodes_export: Mapping[str, Any],
+    nodes_export: Mapping[str, Any] | EffectWorkingCopy,
     effects: Sequence[SemanticEffect],
     *,
     mode: ApplicationMode,
     diagnostics: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """Apply one validated transaction to a ``{"nodes": [...]}`` payload.
+    input_mode: Literal["copy_on_write", "working_copy"] = "copy_on_write",
+) -> dict[str, Any] | EffectWorkingCopy:
+    """Apply atomically through one engine with an explicit input contract.
 
-    All-or-none and pure: the whole transaction is validated first, private
-    copies are built, invariants are verified, and only then is the new
-    payload returned.  No input cache/node dict or list is mutated.
+    COW never mutates its input and shares unchanged nodes read-only.
+    Working-copy input privately commits touched slots only after success.
     """
 
     if not isinstance(mode, ApplicationMode):
         raise EffectValidationError("application mode must be an explicit ApplicationMode")
-    if not isinstance(nodes_export, Mapping):
+    if input_mode == "working_copy" and isinstance(nodes_export, EffectWorkingCopy):
+        state = nodes_export._state
+        state.active()
+        _apply_effect_transaction(state, effects, mode=mode, diagnostics=diagnostics)
+        return nodes_export
+    if input_mode != "copy_on_write" or not isinstance(nodes_export, Mapping):
         raise EffectApplicationError("nodes_export must be a mapping with a 'nodes' list")
     source_nodes = nodes_export.get("nodes")
     if not isinstance(source_nodes, list):
         raise EffectApplicationError("nodes_export is missing its 'nodes' list")
 
-    input_index: dict[str, Mapping[str, Any]] = {}
-    for node in source_nodes:
-        if isinstance(node, Mapping) and node.get("id") is not None:
-            input_index[str(node["id"])] = node
-    validate_transaction_effects(effects, input_index, mode=mode)
-    created, _masks, _values, tombstoned, reparented = _transaction_authority(effects)
+    # Rare dict-convertible raw entries retain the old validation-before-
+    # conversion behavior. Canonical/Mapping exports take the indexed route.
+    validated = False
+    if any(not isinstance(node, dict) for node in source_nodes):
+        input_index = {str(node["id"]): node for node in source_nodes
+                       if isinstance(node, Mapping) and node.get("id") is not None}
+        validate_transaction_effects(effects, input_index, mode=mode)
+        validated = True
+    state = _EffectState(dict(nodes_export))
+    _apply_effect_transaction(state, effects, mode=mode, diagnostics=diagnostics,
+                              validated=validated)
+    return state.finish()
 
-    # Private working copies (all-or-none purity).
-    work: list[dict[str, Any]] = [copy.deepcopy(dict(n)) for n in source_nodes]
-    index: dict[str, dict[str, Any]] = {}
-    for node in work:
-        node_id = node.get("id")
-        if node_id is not None:
-            index[str(node_id)] = node
+
+def _apply_effect_transaction(state, effects, *, mode, diagnostics, validated=False):
+    """The sole application body, with a sparse transaction-local overlay."""
+    state.active()
+    if not validated:
+        _validate_transaction_effects(effects, _EffectLookup(state), mode=mode,
+                                      children_for_parent=state.validation_children)
+    created, _masks, _values, tombstoned, reparented = _transaction_authority(effects)
+    transaction = _EffectTransaction(state)
 
     strict = mode is ApplicationMode.PUBLICATION_STRICT
 
@@ -729,9 +1003,9 @@ def apply_semantic_effects(
         payload = effect.payload
 
         if effect.effect_type == NODE_CREATE:
-            node = copy.deepcopy(payload["node"])
+            node = payload["node"]
             node_id = node["id"]
-            if node_id in index:
+            if transaction.get(node_id) is not None:
                 if strict:
                     raise EffectApplicationError(
                         f"node_create targets already-existing id {node_id!r}",
@@ -743,16 +1017,12 @@ def apply_semantic_effects(
                     f"node_create upserts existing id {node_id!r} (idempotent replay)",
                     node_id=node_id,
                 )
-                index[node_id].clear()
-                index[node_id].update(node)
-            else:
-                work.append(node)
-                index[node_id] = node
+            transaction.install(node)
             continue
 
         if effect.effect_type == NODE_FIELDS:
             node_id = payload["node_id"]
-            node = index.get(node_id)
+            node = transaction.get(node_id)
             if node is None:
                 if strict:
                     raise EffectApplicationError(
@@ -765,13 +1035,14 @@ def apply_semantic_effects(
                     node_id=node_id,
                 )
                 continue
+            node = transaction.mutable(node_id)
             for field_name in payload["field_mask"]:
                 node[field_name] = copy.deepcopy(payload["values"][field_name])
             continue
 
         if effect.effect_type == NODE_PARENTAGE:
             node_id = payload["node_id"]
-            node = index.get(node_id)
+            node = transaction.get(node_id)
             if node is None:
                 if strict:
                     raise EffectApplicationError(
@@ -784,13 +1055,12 @@ def apply_semantic_effects(
                     node_id=node_id,
                 )
                 continue
-            node["parent_id"] = payload["parent_id"]
+            transaction.mutable(node_id)["parent_id"] = payload["parent_id"]
             continue
 
         if effect.effect_type == TOMBSTONE:
             for node_id in payload["node_ids"]:
-                node = index.pop(node_id, None)
-                if node is None:
+                if not transaction.remove(node_id):
                     _diagnostic(
                         diagnostics,
                         "absent_target",
@@ -798,7 +1068,6 @@ def apply_semantic_effects(
                         node_id=node_id,
                     )
                     continue
-                work.remove(node)
             continue
 
         # CHILD_ORDER
@@ -814,19 +1083,12 @@ def apply_semantic_effects(
             if record_id in created:
                 # Full installation is allowed for transaction-created ids
                 # (A3): install fresh or replace the same-transaction node.
-                record_node = copy.deepcopy(record)
-                existing = index.get(record_id)
-                if existing is not None:
-                    existing.clear()
-                    existing.update(record_node)
-                else:
-                    work.append(record_node)
-                    index[record_id] = record_node
+                transaction.install(record)
                 continue
             # A canonical record for a PRE-EXISTING (content-verified) id is
             # verification cargo ONLY (A3): node_fields effects own content,
             # child_order owns parentage/order.  Never a wholesale replace.
-            if index.get(record_id) is None:
+            if transaction.get(record_id) is None:
                 _diagnostic(
                     diagnostics,
                     "canonical_record_absent_preexisting",
@@ -838,7 +1100,7 @@ def apply_semantic_effects(
         resolved: list[tuple[str, dict[str, Any]]] = []
         missing: list[str] = []
         for child_id in ordered:
-            node = index.get(child_id)
+            node = transaction.get(child_id)
             if node is None:
                 missing.append(child_id)
             else:
@@ -859,12 +1121,13 @@ def apply_semantic_effects(
         ranks = _resolve_ranks(resolved_ids, payload.get("priority_by_id"))
         _assert_ranks_reproduce(resolved_ids, ranks)
         for (_child_id, node), rank in zip(resolved, ranks, strict=True):
+            node = transaction.mutable(_child_id)
             # Structural fields ONLY — never a pre-existing sibling's
             # name/note/data/timestamps/completion.
             node["parent_id"] = parent_uuid
             node["priority"] = rank
 
-        for node in list(work):
+        for slot, node in transaction.children(parent_uuid):
             node_id = node.get("id")
             if (
                 node.get("parent_id") == parent_uuid
@@ -880,7 +1143,7 @@ def apply_semantic_effects(
                 # replay_authoritative: the record's declared membership
                 # authority is applied as-is (the documented tolerated-tier
                 # brief cache regression, healed by the next refresh).
-                node["parent_id"] = None
+                transaction.mutable_slot(slot)["parent_id"] = None
                 _diagnostic(
                     diagnostics,
                     "membership_removed",
@@ -890,9 +1153,7 @@ def apply_semantic_effects(
                     parent_uuid=parent_uuid,
                 )
 
-    result = dict(nodes_export)
-    result["nodes"] = work
-    return result
+    transaction.commit()
 
 
 # @beacon[
@@ -900,6 +1161,7 @@ def apply_semantic_effects(
 #   role=apply_journal_transaction,
 #   slice_labels=mci-journal-effects,
 #   kind=ast,
+#   comment=Apply one journal record with unchanged account/sequence discipline through explicit COW or working-copy input; only complete success advances markers, and new CacheViews explicitly consume transferred reducer output.,
 # ]
 def apply_journal_transaction(
     cache_view_or_payload: Any,
@@ -909,6 +1171,7 @@ def apply_journal_transaction(
     mode: ApplicationMode = ApplicationMode.REPLAY_AUTHORITATIVE,
     expected_account: str | None = None,
     diagnostics: list[dict[str, Any]] | None = None,
+    input_mode: Literal["copy_on_write", "working_copy"] = "copy_on_write",
 ) -> Any:
     """Apply one committed journal transaction to a cache view or payload.
 
@@ -923,6 +1186,9 @@ def apply_journal_transaction(
     Adopted sequence advances only after the complete private apply
     succeeds.  Account mismatches fail closed in BOTH modes when the view
     or caller binds an expected account (A6).
+    ``working_copy`` explicitly selects the same indexed engine over an
+    owned workspace and returns that same workspace; COW view output is
+    explicitly transferred to the builder only after successful application.
     """
 
     if transaction.sequence != expected_sequence:
@@ -933,6 +1199,10 @@ def apply_journal_transaction(
         )
     from .cache_view import CacheView  # lazy: avoids an import cycle
 
+    if input_mode not in ("copy_on_write", "working_copy") or (
+        isinstance(cache_view_or_payload, EffectWorkingCopy) != (input_mode == "working_copy")
+    ):
+        raise EffectApplicationError("journal input does not match its input_mode")
     if isinstance(cache_view_or_payload, CacheView):
         view = cache_view_or_payload
         if (
@@ -967,8 +1237,9 @@ def apply_journal_transaction(
             adopted_sequence=transaction.sequence,
             nodes_export=new_payload,
             account_scope_id=view.account_scope_id,
+            ownership="transferred",
         )
-    if isinstance(cache_view_or_payload, Mapping):
+    if isinstance(cache_view_or_payload, (Mapping, EffectWorkingCopy)):
         if expected_account is not None and transaction.account_scope_id != expected_account:
             raise CoherenceAccountMismatchError(
                 "journal transaction account does not match the expected account",
@@ -976,7 +1247,8 @@ def apply_journal_transaction(
                 sequence=transaction.sequence,
             )
         return apply_semantic_effects(
-            cache_view_or_payload, transaction.effects, mode=mode, diagnostics=diagnostics
+            cache_view_or_payload, transaction.effects, mode=mode, diagnostics=diagnostics,
+            input_mode=input_mode,
         )
     raise EffectApplicationError(
         "apply_journal_transaction requires a CacheView or a nodes-export mapping"

@@ -27,7 +27,7 @@ import os
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from .errors import CacheViewError
 
@@ -36,15 +36,16 @@ from .errors import CacheViewError
 #   id=coherence@cache-view,
 #   slice_labels=ra-workflowy-cache,mci-cache-codec,
 #   kind=ast,
-#   comment=S01 Axiom-5 immutable CacheView + COW publisher: deep-owned nodes_export/nodes_by_id sharing identity within one view, one-ID-index build with duplicate/missing-ID failure, atomic swap under the process-local publisher mutex, stale CAS rejection. CF-A01 (Waypoint A Stage2-15): opt-in TEST-MODE deep-freeze — under WORKFLOWY_MCP_TEST_DEEP_FREEZE=1 (or set_test_deep_freeze(True)), __post_init__ recursively wraps the payload in read-only dict/list subclasses so any cross-function alias mutation raises TypeError at the mutation site; deepcopy/copy yield plain mutable containers so COW flows are unaffected, aliasing between nodes_export and nodes_by_id is preserved via a shared memo, and production (flag off) stays plain JSON-shaped and unwrapped.,
+#   comment=Immutable CacheView: explicit borrowed deep-ownership or transferred zero-copy construction with one validated ID index; unchanged predecessor nodes are shared read-only. CF-A01 freezes new descendants and preserves already-frozen shared nodes and index/list identity; copy hooks yield private plain containers. Publication remains identity-CAS under the existing publisher mutex.,
 # ]
 @dataclass(frozen=True)
 class CacheView:
     """One immutable published cache generation.
 
     ``nodes_export`` and ``nodes_by_id`` reference the SAME owned node
-    objects within one view, but no object is aliased to caller-owned input
-    or to another view.  ``account_scope_id`` is optional in S01 scaffold
+    objects within one view; unchanged predecessor nodes may be shared
+    read-only. Borrowed caller input is detached; transferred input surrenders
+    mutation authority. ``account_scope_id`` is optional in S01 scaffold
     use; replay/adoption (S03) binds it so journal application can reject
     cross-account records (audit amendment A6).
     """
@@ -81,13 +82,14 @@ class CacheView:
         adopted_sequence: int,
         nodes_export: Mapping[str, Any],
         account_scope_id: str | None = None,
+        ownership: Literal["borrowed", "transferred"] = "borrowed",
     ) -> CacheView:
-        """Deep-copy/normalize ownership and build exactly one ID index.
+        """Validate explicit ownership and build exactly one ID index.
 
-        Deep-owns the ENTIRE payload — nodes AND top-level nested metadata —
-        while retaining one shared node identity between ``nodes_export``
-        and ``nodes_by_id``.  Duplicate or missing node IDs fail before
-        publication.
+        Borrowed input is deeply detached, including nested metadata.
+        Transferred ordinary outer dict/list containers are consumed without
+        copying; unchanged immutable predecessor nodes are never written.
+        Invalid transfers raise, never fall back to a defensive copy.
         """
 
         if isinstance(epoch_number, bool) or not isinstance(epoch_number, int) or epoch_number < 0:
@@ -110,7 +112,14 @@ class CacheView:
         if not isinstance(nodes, list):
             raise CacheViewError("CacheView: nodes_export is missing its 'nodes' list")
 
-        owned_export = copy.deepcopy(dict(nodes_export))
+        if ownership not in ("borrowed", "transferred"):
+            raise CacheViewError("CacheView: ownership must be borrowed or transferred")
+        if ownership == "transferred":
+            if type(nodes_export) is not dict or type(nodes) is not list:
+                raise CacheViewError("CacheView: transferred payload requires ordinary dict/list containers")
+            owned_export = nodes_export
+        else:
+            owned_export = copy.deepcopy(dict(nodes_export))
         owned_nodes = owned_export["nodes"]
         index: dict[str, dict[str, Any]] = {}
         for node in owned_nodes:
@@ -119,8 +128,10 @@ class CacheView:
             node_id = node.get("id")
             if node_id is None or not str(node_id).strip():
                 raise CacheViewError("CacheView: node with missing/blank id")
-            node_id = str(node_id)
-            node["id"] = node_id
+            normalized_id = str(node_id)
+            if not isinstance(node_id, str):
+                node["id"] = normalized_id
+            node_id = normalized_id
             if node_id in index:
                 raise CacheViewError(f"CacheView: duplicate node id {node_id!r}")
             index[node_id] = node
@@ -133,6 +144,34 @@ class CacheView:
             nodes_by_id=index,
             account_scope_id=account_scope_id,
         )
+
+
+# @beacon[
+#   id=coherence@prepare-cow-payload,
+#   slice_labels=mci-cache-codec,
+#   kind=ast,
+#   comment=Detach only added/replaced nodes and metadata from a transform; retain exact immutable predecessor fragments and hand private outer containers to transferred construction.,
+# ]
+def prepare_cow_payload(previous: CacheView, candidate: Mapping[str, Any]) -> dict[str, Any]:
+    """Prepare a transferred candidate without traversing unchanged nodes.
+
+    Identity against the explicitly supplied immutable predecessor selects
+    unchanged structure, never guesses ownership of other borrowed objects.
+    Invalid shapes are left for CacheView.build's existing validation.
+    """
+    result = {}
+    for key, value in candidate.items():
+        if key == "nodes" and isinstance(value, list):
+            prepared = []
+            for node in value:
+                node_id = node.get("id") if isinstance(node, Mapping) else None
+                old = previous.nodes_by_id.get(str(node_id)) if node_id is not None else None
+                prepared.append(node if old is node else copy.deepcopy(node))
+            result[key] = prepared
+        else:
+            result[key] = (value if key in previous.nodes_export and
+                           value is previous.nodes_export[key] else copy.deepcopy(value))
+    return result
 
 
 # @beacon[

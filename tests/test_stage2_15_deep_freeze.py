@@ -278,6 +278,27 @@ def test_cow_build_from_frozen_payload_refreezes_and_owns(freeze_on):
         view_b.nodes_export["nodes"][1]["name"] = "mutate-b"
 
 
+def test_shared_predecessor_successor_aliases_remain_deeply_frozen(freeze_on):
+    from workflowy_mcp.coherence.cache_view import _deep_freeze, prepare_cow_payload
+    before = _build_view([_node("a", data={"tags": ["x", {"nested": [1]}]}), _node("b")])
+    candidate = dict(before.nodes_export)
+    candidate["nodes"] = [before.nodes_by_id["a"], dict(before.nodes_by_id["b"], name="changed")]
+    after = CacheView.build(
+        epoch_number=1, epoch_id=before.epoch_id, adopted_sequence=0,
+        nodes_export=prepare_cow_payload(before, candidate), ownership="transferred")
+    aliases = [before.nodes_by_id["a"], before.nodes_export["nodes"][0],
+               after.nodes_by_id["a"], after.nodes_export["nodes"][0]]
+    assert all(node is aliases[0] for node in aliases)
+    for node in aliases:
+        assert _deep_freeze(node, {}) is node
+        with pytest.raises(TypeError, match=CF_A01_MARK):
+            node["name"] = "forbidden shared write"
+        with pytest.raises(TypeError, match=CF_A01_MARK):
+            node["data"]["tags"].append("forbidden nested list write")
+        with pytest.raises(TypeError, match=CF_A01_MARK):
+            node["data"]["tags"][1]["nested"][0] = 2
+
+
 # ---------------------------------------------------------------------------
 # Flag off — production shape is plain JSON, unwrapped
 # ---------------------------------------------------------------------------

@@ -8,6 +8,25 @@ FIXTURE_SCALE = 1.2408
 FIXTURE_DIGEST = "49209c14f3aab229629fe16cfc860e3d3e6c47e1c29291dd4cfdf1e61af8a0b7"
 FIXTURE_BYTES = 67_080_195
 
+# Generated ONCE by the frozen old-code reducer before production edits:
+# PYTHONPATH=tests:src .venv-wsl/bin/python tests/n01_copy_fixture.py \
+#   --generate-goldens /mnt/c/tmp/n01-impl-327368e9/goldens.json
+# effects blob3193a1b9818f570478d187a2dd52b7911c189d9b;
+# transition blob16e3e7e74d85fc312ef4e5a7f401add82ca08d05.
+# Node5000 workload adopted by conductor DECISION DMMILU; never regenerate
+# expectations with the implementation under test.
+EMPTY_DIAGNOSTICS_DIGEST = "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+GOLDEN_PAYLOADS = {
+    ("warm_start", 200): "48370d33d7956a5a3d4da7e10127dffc5ea01c6b0adfbd005d801b9456370b17",
+    ("warm_start", 500): "ddf590cad6086c566655ea2df8dd0eabc8db10fbb981aa785482b422a8d8ded3",
+    ("full_refresh", 200): "48370d33d7956a5a3d4da7e10127dffc5ea01c6b0adfbd005d801b9456370b17",
+    ("full_refresh", 500): "ddf590cad6086c566655ea2df8dd0eabc8db10fbb981aa785482b422a8d8ded3",
+    ("compat", 200): "eb7c8566c7e58956c134a5b52526415e38eff956498af55b587d0fd646015bce",
+    ("compat", 500): "4665cb87e66e3e91d40a57129e8bda9ba1af388109d36e49bd2fa1d150c22797",
+    ("checkpoint", 200): "32d9c4a2f9237e24653043baac444c04f148a1038a8330bbe5b63a50f94cc470",
+    ("checkpoint", 500): "77c3ffaff52fd999b2824cda55114587e4469b4ae4ab6ed459b2224ed5762410",
+}
+
 N_TOTAL = 38_735
 N_SECTIONS = 40
 FLAT_PARENT = 41

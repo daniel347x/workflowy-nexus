@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -505,7 +505,7 @@ class WorkFlowyClientCore:
     #   id=coherence@client-lineage-adoption,
     #   slice_labels=ra-coherence,ra-workflowy-cache,mci-cache-seams,
     #   kind=ast,
-    #   comment=S03 client cache-view integration: _publish_lineage_view = the ONE real-adoption adapter (warm start / S02 refresh + compat-patch / job-basis / worker bootstrap) — builds a CacheView with NEW markers and publishes it regression-guarded with atomic timestamp/dirty bookkeeping; publish_local_cache_view = the §6.2 transition COW bridge for legacy eager patchers; _adopt_coherence_head = the §7.1 operation-boundary adoption adapter. S03-CR-02 (sparse repair, supersedes the 4fb06a1 ID-only overlay): a strict-newer lineage offer rebases through the ONE shared sparse merge authority (merge_offer_with_transition_effects) — per-field reflect/stale-carry/conflict-offer-wins with legacy-dirty evidence on every non-clean resolution, the surviving effect store committing atomically with the swap. WO-S03-CLOSURE-F5-1 threads snapshot publication kind into the merge: only two successive full-refresh absences retire an orphaned CREATE; compat-patch/checkpoint/job-basis offers carry it without advancing evidence.,
+    #   comment=One lineage-adoption adapter: forward explicit payload ownership into CacheView construction, preserve account/equal-marker/no-regression rules and identity-CAS. Strict-newer offers use the one sparse transition merge; timestamp, dirty evidence and surviving effect store commit atomically with the swap, with publication-kind CREATE evidence unchanged.,
     # ]
     def _publish_lineage_view(
         self,
@@ -519,6 +519,7 @@ class WorkFlowyClientCore:
         publication_kind: str | None = None,
         clear_dirty: bool = False,
         discard_dirty: tuple[str, ...] = (),
+        ownership: Literal["borrowed", "transferred"] = "borrowed",
     ) -> CacheView:
         """REAL adoption integration: publish a lineage view with NEW markers.
 
@@ -528,6 +529,9 @@ class WorkFlowyClientCore:
         newer view (higher ``(epoch_number, adopted_sequence)``) is never
         overwritten by an older lineage payload.  The snapshot timestamp
         and any dirty-set bookkeeping commit atomically with the swap.
+        Ownership is passed unchanged to the one builder: production callers
+        surrender their private materializations; arbitrary borrowed callers
+        retain the defensive deep-isolation default.
         """
 
         # Seal-2 item 2: bind the offer to THIS CLIENT's authoritative
@@ -554,6 +558,7 @@ class WorkFlowyClientCore:
             adopted_sequence=adopted_sequence,
             nodes_export=nodes_export,
             account_scope_id=account_scope_id,
+            ownership=ownership,
         )
         publisher = self._cache_view_publisher
 
@@ -679,6 +684,7 @@ class WorkFlowyClientCore:
     #   role=WorkFlowyClientCore.publish_local_cache_view,
     #   slice_labels=mci-cache-seams,
     #   kind=ast,
+    #   comment=Delegate legacy patch transforms to the one COW bridge: detached changed fragments, unchanged nodes shared read-only, transferred build on every CAS attempt and atomic winning effect/dirty commit.,
     # ]
     def publish_local_cache_view(
         self,
@@ -690,7 +696,8 @@ class WorkFlowyClientCore:
     ) -> CacheView:
         """S03 §6.2 transition COW bridge (client-bound).
 
-        Runs one legacy eager-cache transform against a private clone and
+        Runs one legacy eager-cache transform against private outer containers;
+        the bridge detaches changed fragments and shares unchanged nodes, then
         atomically publishes the successor view with UNCHANGED adopted
         markers (see ``coherence.operation_cache.publish_local_cache_view``).
         Raises ``RuntimeError`` when no cache is populated — the exact
@@ -835,6 +842,7 @@ class WorkFlowyClientCore:
     #   role=WorkFlowyClientCore._load_nodes_export_cache_from_disk,
     #   slice_labels=ra-workflowy-cache,mci-epoch-seams,
     #   kind=ast,
+    #   comment=Manifest-only warm start replays via the one indexed S2 workspace and explicitly transfers its owned materialization to local lineage adoption; existing bootstrap and error taxonomy remain.,
     # ]
     def _load_nodes_export_cache_from_disk(self) -> bool:
         """Manifest-aware warm start (S02 §10.2/§10.3).
@@ -846,6 +854,7 @@ class WorkFlowyClientCore:
         bootstrap manifest).  Malformed/mismatched lineage is recorded
         distinctly in ``_nodes_export_lineage_error`` and returns False —
         never a silent timestamp fallback.
+        S2 returns private owned containers, surrendered to lineage adoption.
         """
         try:
             paths = self._coherence_paths()
@@ -881,6 +890,7 @@ class WorkFlowyClientCore:
             snapshot_timestamp=view.snapshot_timestamp,
             account_scope_id=manifest.account_scope_id,
             clear_dirty=True,
+            ownership="transferred",
         )
         self._nodes_export_lineage_error = None
         self._log_debug(
@@ -2207,7 +2217,7 @@ class WorkFlowyClientCore:
     #   role=⚡ patch_nodes_export_snapshot_on_disk(self, patches),
     #   slice_labels=ra-workflowy-cache,nexus--broker,carto-rev-markdown-materialize,mci-epoch-seams,
     #   kind=ast,
-    #   comment=TRANSITIONAL mini epoch publication for narrow name/note patches (S02 §12). Acquires the same epoch-publication claim as a full refresh (compat_patch kind, never deduped), materializes the active manifest base PLUS journal through the captured head, applies validated patches all-or-none through the S01 effect reducer, and publishes the result as epoch E+1 — clearing NO barrier or external-dirt generations. Fail-closed: any failure returns a structured refresh_required result so the transition terminal-refresh healer repairs lineage. S16 retires it once these updates become ordinary journaled effects.,
+    #   comment=Transitional narrow name/note epoch publication: one indexed S2 materialization plus sparse strict reduction, then explicit transfer of the owned result into local lineage adoption. Existing compat claim, all-or-none semantics, barrier/dirt non-clearing, archive guard and refresh_required taxonomy remain unchanged.,
     # ]
     async def patch_nodes_export_snapshot_on_disk(
         self,
@@ -2224,6 +2234,7 @@ class WorkFlowyClientCore:
         external-dirt generations.  Fail-closed: any failure returns a
         structured ``refresh_required`` result so the still-active transition
         terminal-refresh healer repairs lineage.
+        The owned materialized result is explicitly transferred at local adoption.
 
         ``patches`` is a list of ``{"id": <uuid>, "note"?: str, "name"?: str}``
         dicts.  Does NOT call the Workflowy API.
@@ -2256,7 +2267,7 @@ class WorkFlowyClientCore:
                 "refresh_required": True,
             }
 
-        # Adopt the fully materialized new lineage locally (H3-f, S03).
+        # Surrender the owned materialized lineage to local adoption (H3-f).
         details = dict(outcome.details or {})
         self._publish_lineage_view(
             outcome.nodes_export,
@@ -2266,6 +2277,7 @@ class WorkFlowyClientCore:
             snapshot_timestamp=outcome.snapshot_timestamp or datetime.now().isoformat(),
             account_scope_id=self._safe_account_scope_id(),
             publication_kind="compat_patch",
+            ownership="transferred",
             discard_dirty=tuple(str(pid) for pid in details.get("patched_ids", [])),
         )
         return {
@@ -2313,8 +2325,8 @@ class WorkFlowyClientCore:
             node_dict["parentId"] = parent_id
 
         def _transform(working: dict[str, Any]) -> None:
-            # Append a fresh dict (never a published object); the view build
-            # deep-owns it from here.
+            # Append a fresh outer dict; the bridge detaches its changed
+            # nested fragments before explicitly transferring the candidate.
             working["nodes"].append(dict(node_dict))
 
         self.publish_local_cache_view(
@@ -2438,6 +2450,7 @@ class WorkFlowyClientCore:
     #   role=WorkFlowyClientCore.refresh_nodes_export_cache,
     #   slice_labels=ra-workflowy-cache,mci-epoch-seams,
     #   kind=ast,
+    #   comment=Own or join the existing full-refresh authority, replay through indexed S2, and explicitly transfer the materialized result to local adoption; require_new_fetch and final publication receipt semantics are preserved.,
     # ]
     async def refresh_nodes_export_cache(
         self,
@@ -2454,6 +2467,7 @@ class WorkFlowyClientCore:
         head, published as a new manifest epoch by the single epoch
         publisher, and only THEN adopted locally from the fully materialized
         result — never an eager pre-publication assignment.
+        Local adoption consumes the owned materialization without copying it.
         """
         from ..coherence.refresh_authority import run_full_refresh
         from .api_client_etch import fetch_nodes_export_uncached
@@ -2468,8 +2482,8 @@ class WorkFlowyClientCore:
             snapshot_dir=self._get_nodes_export_snapshot_dir(),
             require_new_fetch=require_new_fetch,
         )
-        # H3(f): REAL local adoption from the fully materialized result
-        # (S03: published through the one lineage-view adapter).
+        # H3(f): surrender the owned materialized result through the one
+        # lineage-view adapter; subsequent uses are read-only metadata.
         adopted_view = self._publish_lineage_view(
             outcome.nodes_export,
             epoch_number=outcome.epoch_number,
@@ -2478,6 +2492,7 @@ class WorkFlowyClientCore:
             snapshot_timestamp=outcome.snapshot_timestamp or datetime.now().isoformat(),
             account_scope_id=self._safe_account_scope_id(),
             publication_kind="full_refresh",
+            ownership="transferred",
             clear_dirty=True,
         )
         self._nodes_export_lineage_error = None

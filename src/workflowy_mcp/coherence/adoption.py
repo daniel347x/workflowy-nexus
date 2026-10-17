@@ -78,7 +78,7 @@ UNPOPULATED_EPOCH_ID = "0" * 32
 
 
 def unpopulated_cache_view(*, account_scope_id: str | None = None) -> CacheView:
-    """The empty sentinel view: no adopted cache, no lineage, sequence 0."""
+    """Transfer a fresh empty sentinel: no adopted cache/lineage, sequence 0."""
 
     return CacheView.build(
         epoch_number=0,
@@ -86,6 +86,7 @@ def unpopulated_cache_view(*, account_scope_id: str | None = None) -> CacheView:
         adopted_sequence=0,
         nodes_export={"nodes": []},
         account_scope_id=account_scope_id,
+        ownership="transferred",
     )
 
 
@@ -323,6 +324,9 @@ def _publish_tail_replay(
     - current same epoch, BELOW the basis → impossible by construction;
       fail closed (never a blind last-writer-wins swap);
     - current epoch changed → the caller restarts from the new state.
+
+    Each attempt transfers the COW tail result to its terminal build; the
+    unchanged S1 loop still pays k shallow preparations, never k deep copies.
     """
 
     target_head = manifest.journal_head_seq
@@ -360,6 +364,7 @@ def _publish_tail_replay(
             adopted_sequence=target_head,
             nodes_export=working,
             account_scope_id=manifest.account_scope_id,
+            ownership="transferred",
         )
 
     published, did_publish = _cas_publish(
@@ -462,6 +467,7 @@ def _reload_from_manifest(
 
     Replay-authoritative diagnostics from the active-record replay are
     collected and returned (seal item 6).
+    S2's owned materialized payload is explicitly transferred into the view.
     """
 
     diagnostics: list[dict[str, Any]] = list(prior_diagnostics or [])
@@ -477,6 +483,7 @@ def _reload_from_manifest(
         adopted_sequence=manifest.journal_head_seq,
         nodes_export=materialized.payload,
         account_scope_id=manifest.account_scope_id,
+        ownership="transferred",
     )
     records_applied = max(
         0, manifest.journal_head_seq - manifest.journal_floor_seq + 1

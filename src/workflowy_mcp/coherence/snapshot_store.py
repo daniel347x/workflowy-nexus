@@ -34,7 +34,7 @@ from typing import Any
 
 from .. import carto_job_governance as gov
 from .durable_io import DurableFileOps, atomic_write_json_durable
-from .effects import ApplicationMode, apply_journal_transaction
+from .effects import ApplicationMode, EffectWorkingCopy, apply_journal_transaction
 from .errors import (
     CoherenceAccountMismatchError,
     CoherenceError,
@@ -484,6 +484,12 @@ def read_journal_records(
     return records
 
 
+# @beacon[
+#   id=coherence@materialize-payload-with-records,
+#   slice_labels=mci-epoch-snapshot,mci-journal-effects,
+#   kind=ast,
+#   comment=S2 replay acquires one borrowed indexed workspace before the record loop, applies contiguous authoritative transactions atomically and finishes once to return an owned transferable payload, including empty tails.,
+# ]
 def materialize_payload_with_records(
     base_nodes_export: Mapping[str, Any],
     records: list[JournalTransaction],
@@ -498,22 +504,24 @@ def materialize_payload_with_records(
     even when the base already contains that mutation.  Replay remains
     strictly contiguous and sequence-ordered.  ``diagnostics`` (S03) is an
     optional sink for replay-authoritative divergence records; existing
-    callers are unaffected.
+    callers are unaffected. One private indexed workspace survives the whole
+    tail; finish transfers its owned payload only after complete success.
     """
 
-    payload: dict[str, Any] = dict(base_nodes_export)
+    working = EffectWorkingCopy.from_payload(base_nodes_export, ownership="borrowed")
     sequence = start_sequence
     for record in records:
-        payload = apply_journal_transaction(
-            payload,
+        apply_journal_transaction(
+            working,
             record,
             expected_sequence=sequence,
             mode=ApplicationMode.REPLAY_AUTHORITATIVE,
             expected_account=account_scope_id,
             diagnostics=diagnostics,
+            input_mode="working_copy",
         )
         sequence += 1
-    return payload
+    return working.finish()
 
 
 @dataclass(frozen=True)
