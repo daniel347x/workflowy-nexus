@@ -1,18 +1,14 @@
-"""S05 §18.1 — typed-region and lease-set schema tests: round-trips, strict
+"""Typed-region schema tests: round-trips, strict
 validation, canonical ordering, the intersection truth table, and the A1
 admission-time-rehydration containment authority.
 """
 
 from __future__ import annotations
 
-import os
-
 import pytest
-from mutation_lease_harness import ACCOUNT_A, NOW, cache_of, make_lease_env
+from mutation_lease_harness import ACCOUNT_A, cache_of
 
-from workflowy_mcp import mutation_lease_governance as mlg
 from workflowy_mcp.mutation_lease_governance import (
-    MutationLeaseSet,
     MutationRegion,
     MutationRegionError,
     build_region_ap_core,
@@ -248,113 +244,6 @@ def test_carto_claim_intersection():
     assert mutation_regions_intersect_carto_claim([narrower], claim, cache_by_id=_CHAIN_CACHE) is None
     ap = build_region_ap_core("AAA111")
     assert mutation_regions_intersect_carto_claim([ap], claim, cache_by_id=_CHAIN_CACHE) is None
-
-
-# ---------------------------------------------------------------------------
-# Lease-set artifact schema (§6.2)
-# ---------------------------------------------------------------------------
-
-
-def _lease_kwargs(regions) -> dict:
-    return {
-        "schema_version": 1,
-        "lease_id": "1" * 32,
-        "transaction_id": "2" * 32,
-        "account_scope_id": ACCOUNT_A,
-        "owner_pid": os.getpid(),
-        "owner_pid_create_time": 1.0,
-        "owner_kind": "process",
-        "operation_kind": "test_op",
-        "hold_mode": "short",
-        "phase": "acquired",
-        "regions": tuple(regions),
-        "barrier_required": False,
-        "journal_sequence": None,
-        "journal_transaction_id": None,
-        "created_at": NOW,
-        "updated_at": NOW,
-    }
-
-
-def test_lease_set_roundtrip_every_phase():
-    regions = normalize_mutation_regions(
-        [build_region_child_set("file", cache_by_id=_CHAIN_CACHE), build_region_ap_core("AAA111")]
-    )
-    for phase in ("acquired", "sent", "verified"):
-        lease = MutationLeaseSet(**{**_lease_kwargs(regions), "phase": phase})
-        assert MutationLeaseSet.from_dict(lease.to_dict()) == lease
-    journaled = MutationLeaseSet(
-        **{
-            **_lease_kwargs(regions),
-            "phase": "journaled",
-            "journal_sequence": 7,
-            "journal_transaction_id": "2" * 32,
-        }
-    )
-    assert MutationLeaseSet.from_dict(journaled.to_dict()) == journaled
-
-
-def test_one_artifact_for_n_regions(tmp_path):
-    env = make_lease_env(tmp_path, ACCOUNT_A)
-    regions = normalize_mutation_regions(
-        [
-            build_region_ap_core("AAA111"),
-            build_region_ap_core("BBB222"),
-            build_region_ap_core("CCC333"),
-        ]
-    )
-    lease = MutationLeaseSet(**_lease_kwargs(regions))
-    path = mlg.write_mutation_lease_set(lease, env.jobs_root)
-    assert path.name == f"{lease.lease_id}.lease.json"
-    from workflowy_mcp.carto_job_governance import governance_paths
-
-    files = list(governance_paths(env.jobs_root).mutation_leases_dir.glob("*.lease.json"))
-    assert len(files) == 1
-    assert mlg.read_mutation_lease_set(path) == lease
-
-
-def test_lease_schema_rejections():
-    regions = normalize_mutation_regions([build_region_ap_core("AAA111")])
-    base = _lease_kwargs(regions)
-    # unknown version / unknown key
-    with pytest.raises(mlg.MutationLeaseUnclassifiableError):
-        MutationLeaseSet.from_dict({**MutationLeaseSet(**base).to_dict(), "schema_version": 99})
-    with pytest.raises(mlg.MutationLeaseUnclassifiableError):
-        MutationLeaseSet.from_dict({**MutationLeaseSet(**base).to_dict(), "surprise": 1})
-    # bool-as-int pid
-    with pytest.raises(mlg.MutationLeaseUnclassifiableError):
-        MutationLeaseSet(**{**base, "owner_pid": True})
-    # malformed account / tokens
-    with pytest.raises(mlg.MutationLeaseUnclassifiableError):
-        MutationLeaseSet(**{**base, "account_scope_id": "ZZZ"})
-    with pytest.raises(mlg.MutationLeaseUnclassifiableError):
-        MutationLeaseSet(**{**base, "lease_id": "not-hex"})
-    # malformed timestamp
-    with pytest.raises(mlg.MutationLeaseUnclassifiableError):
-        MutationLeaseSet(**{**base, "created_at": "not-a-time"})
-    # invalid owner_kind / hold_mode / phase
-    with pytest.raises(mlg.MutationLeaseUnclassifiableError):
-        MutationLeaseSet(**{**base, "owner_kind": "ghost"})
-    with pytest.raises(mlg.MutationLeaseUnclassifiableError):
-        MutationLeaseSet(**{**base, "hold_mode": "eternal"})
-    with pytest.raises(mlg.MutationLeaseUnclassifiableError):
-        MutationLeaseSet(**{**base, "phase": "exploded"})
-    # journaled coherence rules both directions
-    with pytest.raises(mlg.MutationLeaseUnclassifiableError):
-        MutationLeaseSet(**{**base, "phase": "journaled"})
-    with pytest.raises(mlg.MutationLeaseUnclassifiableError):
-        MutationLeaseSet(**{**base, "phase": "sent", "journal_sequence": 3})
-
-
-def test_lease_regions_must_be_canonical_on_read():
-    regions = normalize_mutation_regions(
-        [build_region_ap_core("AAA111"), build_region_ap_core("BBB222")]
-    )
-    lease = MutationLeaseSet(**_lease_kwargs(regions))
-    payload = lease.to_dict()
-    payload["regions"] = list(reversed(payload["regions"]))
-    with pytest.raises(mlg.MutationLeaseUnclassifiableError):
-        MutationLeaseSet.from_dict(payload)
 
 
 def test_cross_account_graph_regions_do_not_conflict():

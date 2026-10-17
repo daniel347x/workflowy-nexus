@@ -602,7 +602,7 @@ def s02_node(node_id: str, *, name: str | None = None, **extra: Any) -> dict[str
 # S02 artifact-classified fault seams (the §14.3 crash matrix)
 # ---------------------------------------------------------------------------
 
-S02_ARTIFACTS = ("record", "manifest", "claim", "dirt", "candidate", "lease")
+S02_ARTIFACTS = ("record", "manifest", "claim", "dirt", "candidate")
 S02_PHASES = ("temp_write", "fsynced", "replace", "unlink")
 S02_FAULT_POINTS = tuple(
     f"{artifact}_{phase}" for artifact in S02_ARTIFACTS for phase in S02_PHASES
@@ -610,18 +610,9 @@ S02_FAULT_POINTS = tuple(
 
 
 def _s02_artifact_of(path: Path) -> str:
-    """Classify one durable-writer path (temp or target) by artifact.
-
-    Waypoint A Stage2-14 (CF-S05-H13): mutation-lease artifacts (the named
-    token-clearing seam) classify as ``lease``.  This check must precede
-    the record check: a 32-hex lease id may start with ``0``, and the
-    dotted temp form (``.<lease>.lease.json.<pid>.<uuid>.tmp``) would
-    otherwise match the record classifier's ``.0`` prefix.
-    """
+    """Classify one durable-writer path (temp or target) by retained artifact."""
 
     name = path.name
-    if ".lease.json" in name or path.parent.name == ".mutation_leases":
-        return "lease"
     if path.parent.name == "journal" or name.startswith(".0"):
         return "record"
     if "refresh_publication.json" in name:

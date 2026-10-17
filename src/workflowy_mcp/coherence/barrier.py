@@ -14,16 +14,13 @@ Contracts implemented here:
   spurious extra generation is harmless, while a post-cut event deduped
   onto a pre-cut generation would be wrongly cleared by an in-flight
   refresh cut), exact bounded diagnostics, and durable-only return.
-  :func:`raise_global_dirty_barrier_async` (S05 Remediation Chain 3) is
-  the same ONE authority for asyncio event-loop threads (async lock
-  facade + an exact lease-token coverage guard), never a second writer.
+  :func:`raise_global_dirty_barrier_async` is the async lock facade over
+  the same ONE locked authority, never a second writer.
 - **Status** (:func:`read_coherence_boundary_status` /
   :func:`hard_stop_state`): the ONE boundary-status authority (H1).  The
   lock-free capture path serves operation-boundary advisory capture; the
-  locked fresh path serves mutation/identity admission.  S05 extends the
-  ONE predicate to treat live ``barrier_required`` ownership artifacts as
-  equivalent — nothing else may decide hard-stop state by reading the
-  manifest directly.
+  locked fresh path serves mutation/identity admission. The manifest
+  barrier is the sole hard-stop source; external dirt remains advisory.
 - **Sealing** (:func:`seal_verified_journal_transaction`, §6.1): the ONE
   production journal-publication door (H3).  Future S07+ mutation funnels
   and S15 accumulators call THIS wrapper, never the raw S01 appender.
@@ -63,8 +60,6 @@ from .paths import (
     journal_record_filename,
 )
 from .schema import (
-    FULL_REFRESH_KINDS,
-    REFRESH_CLAIM_ACTIVE_STATUSES,
     CoherenceManifest,
     DirtyBarrierState,
     JournalProducer,
@@ -73,7 +68,6 @@ from .schema import (
     manifest_with_updates,
     read_external_dirt,
     read_manifest,
-    read_refresh_claim,
     utc_now,
     write_manifest,
 )
@@ -88,14 +82,14 @@ LOGGER = logging.getLogger(__name__)
 
 #: Reasons S04 may activate.  The schema's string field stays
 #: forward-compatible; unknown reasons are rejected HERE, at the writer.
-#: S05 activated ``lease_owner_died_after_send`` (dead mutation-lease owner
-#: at sent/verified without conclusive durable journal proof).
+#: The historical ``lease_owner_died_after_send`` reason stays accepted for
+#: compatibility; its on-disk plane retired in CUT-1 with no surviving producer.
 BARRIER_REASONS_ACTIVE = frozenset(
     {
         "ambiguous_commit_outcome",
         "verified_effect_unpublishable",
         "journal_publication_failed",
-        "lease_owner_died_after_send",  # S05
+        "lease_owner_died_after_send",  # historical compatibility vocabulary
     }
 )
 
@@ -129,12 +123,6 @@ class CoherenceBoundaryStatus:
     a mutation/identity admission point.  Advisory shaping consumes the
     captured value; it never re-reads the manifest mid-operation (H4).
 
-    S05 §9.4 additive fields: when a live ``barrier_required`` mutation
-    lease (or an unclassifiable lease artifact whose flag state cannot be
-    safely established) hard-stops the machine WITHOUT a manifest barrier,
-    ``hard_dirty`` is True and ``hard_dirty_equivalent`` names the cause
-    (``barrier_required_artifact`` | ``unclassifiable_mutation_lease``) with
-    ``blocking_artifacts`` carrying the exact artifact paths.
     """
 
     epoch_id: str
@@ -146,8 +134,6 @@ class CoherenceBoundaryStatus:
     external_dirty: bool
     external_generation: int
     external_mutation_kind: str | None
-    hard_dirty_equivalent: str | None = None
-    blocking_artifacts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -160,12 +146,9 @@ class CoherenceBoundaryStatus:
 class BarrierPublicationResult:
     """The outcome of one :func:`raise_global_dirty_barrier` call.
 
-    The two ``covered_by_*`` dispositions (``changed=False``) are returned
-    only by the async adapter when its exact lease-token coverage guard
-    skips the raise: an authoritative full refresh's persisted claim cut
-    conclusively covers the token (completed), or an in-flight full
-    refresh's claim cut already captured it (active — coverage pending,
-    not yet proven).
+    The two ``covered_by_*`` dispositions are historical compatibility
+    vocabulary. They are no longer returned after CUT-1 retired the
+    lease-token coverage guard.
     """
 
     state: DirtyBarrierState
@@ -218,46 +201,6 @@ def _compose_boundary_status(
     )
 
 
-def _apply_barrier_required_equivalence(
-    paths: CoherencePaths, status: CoherenceBoundaryStatus
-) -> CoherenceBoundaryStatus:
-    """S05 §9.4: merge barrier_required hard-stop equivalence into a status.
-
-    THE ONE merge point, consulted by both boundary-status read paths so
-    EVERY S04 hard-stop boundary (the read advisory, mutation admission,
-    and later S17 elision criterion 6) treats a live ``barrier_required``
-    ownership artifact — and any unclassifiable lease artifact whose flag
-    state cannot be safely established — as EQUIVALENT to the hard barrier.
-    Lazy import: barrier.py stays import-clean of the lease substrate (the
-    lease module imports THIS module eagerly).  Account-scoped: equivalence
-    binds to the manifest's account, mirroring the barrier itself.
-    """
-
-    from ..mutation_lease_governance import mutation_barrier_required_tokens
-
-    account = paths.account_root.name
-    jobs_root = paths.account_root.parent.parent
-    result = mutation_barrier_required_tokens(jobs_root, account_scope_id=account)
-    if not result.tokens and not result.blocking_artifacts:
-        return status
-    equivalent = (
-        "barrier_required_artifact" if result.tokens else "unclassifiable_mutation_lease"
-    )
-    return CoherenceBoundaryStatus(
-        epoch_id=status.epoch_id,
-        journal_head_seq=status.journal_head_seq,
-        hard_dirty=True,
-        hard_generation=status.hard_generation,
-        hard_reason_code=status.hard_reason_code,
-        hard_transaction_id=status.hard_transaction_id,
-        external_dirty=status.external_dirty,
-        external_generation=status.external_generation,
-        external_mutation_kind=status.external_mutation_kind,
-        hard_dirty_equivalent=status.hard_dirty_equivalent or equivalent,
-        blocking_artifacts=tuple(status.blocking_artifacts) + result.blocking_artifacts,
-    )
-
-
 # @beacon[
 #   id=auto-beacon@read_coherence_boundary_status-m0g9,
 #   role=read_coherence_boundary_status,
@@ -273,9 +216,8 @@ def read_coherence_boundary_status(
     to the adoption engine's fast-path manifest read).  Used at operation
     adoption boundaries where a torn read is impossible and a slightly-old
     capture is a documented linearization (S04 §7.6).  Returns None only
-    when no manifest exists and ``required`` is False.  S05 §9.4: the
-    capture is barrier_required-equivalence-aware, so the standardized
-    read advisory also fires under an artifact-only hard stop.
+    when no manifest exists and ``required`` is False. The status is
+    composed from the manifest barrier and external dirt only.
     """
 
     manifest = read_manifest(paths, required=required)
@@ -283,7 +225,7 @@ def read_coherence_boundary_status(
         return None
     dirt = read_external_dirt(paths)
     assert dirt is not None
-    return _apply_barrier_required_equivalence(paths, _compose_boundary_status(manifest, dirt))
+    return _compose_boundary_status(manifest, dirt)
 
 
 # @beacon[
@@ -297,11 +239,8 @@ async def hard_stop_state(paths: CoherencePaths) -> CoherenceBoundaryStatus:
 
     Mutation and identity-proof admission consult THIS function and no
     other (§7.6 — the read must be fresh and locked at the admission
-    point).  It returns hard-stopped when the manifest dirty barrier is
-    active OR a valid mutation lease carries ``barrier_required=true`` OR
-    a mutation lease in uncertain state is unreadable/unclassifiable such
-    that the flag cannot be safely established (S05 §9.4) — no S05 check
-    scatters.
+    point). It returns hard-stopped only when the manifest dirty barrier
+    is active; external dirt remains a distinct indicator.
     """
 
     async with coherence_lock_async(paths):
@@ -309,9 +248,7 @@ async def hard_stop_state(paths: CoherencePaths) -> CoherenceBoundaryStatus:
         assert manifest is not None
         dirt = read_external_dirt(paths)
         assert dirt is not None
-        return _apply_barrier_required_equivalence(
-            paths, _compose_boundary_status(manifest, dirt)
-        )
+        return _compose_boundary_status(manifest, dirt)
 
 
 # ---------------------------------------------------------------------------
@@ -465,41 +402,11 @@ def raise_global_dirty_barrier(
         )
 
 
-def _refresh_claim_lease_token_coverage(
-    claim: Any, lease_id: str
-) -> str | None:
-    """Exact lease-token coverage evidence from the persisted refresh claim.
-
-    Returns ``covered_by_completed_refresh`` when a COMPLETED full-refresh
-    claim's captured cut lists the exact ``barrier_required`` lease id (the
-    covering epoch already published — coverage PROVEN, even when the
-    post-publish token deletion failed and the artifact survives), and
-    ``covered_by_active_refresh`` when an IN-FLIGHT full-refresh claim's
-    cut already captured the token (coverage PENDING — the refresh may
-    still fail, so neither a barrier raise nor a deletion is justified
-    yet).  ``None`` otherwise: no claim, a failed claim, a claim without a
-    cut, a checkpoint/compat-patch claim (those NEVER clear generations or
-    tokens), or a cut that does not list the token.
-    """
-
-    if claim is None or claim.cut_token is None:
-        return None
-    if claim.refresh_kind not in FULL_REFRESH_KINDS:
-        return None
-    if lease_id not in set(claim.cut_token.barrier_required_lease_ids):
-        return None
-    if claim.status == "completed":
-        return "covered_by_completed_refresh"
-    if claim.status in REFRESH_CLAIM_ACTIVE_STATUSES:
-        return "covered_by_active_refresh"
-    return None
-
-
 # @beacon[
 #   id=coherence@dirty-barrier-async,
 #   slice_labels=ra-coherence,carto-governance,mci-barrier-hard,
 #   kind=ast,
-#   comment=S05 Remediation Chain 3 (Items A+C) async-safe adapter around the ONE S04 barrier authority: identical publication semantics (the shared locked body), but the coherence mutex is acquired through the async facade so MCP event-loop threads never synchronously poll the ~10s ceiling; an acquisition timeout/cancellation surfaces as an ordinary failure the caller's double-fault retention handles (flagged lease + cleanup obligation retained — uncertain ownership is never cleaned). The optional exact lease-token coverage guard (skip_if_lease_token_covered) is evaluated UNDER THE SAME coherence-mutex hold as the raise, and the refresh claim (with its cut) plus the manifest coverage receipt are minted under that same mutex — so no refresh can finalize a covering cut or receipt between the check and the raise: a token already covered by a completed full refresh terminates as healed (no false post-refresh barrier), a token captured by an in-flight full refresh keeps its recovery obligation pending, and anything else publishes normally. S05 Remediation Chain 4 (Item C): the MANIFEST's durable exact-token coverage receipt (covered_barrier_required_lease_ids — written only by a completed full-refresh publication's manifest CAS) is consulted FIRST, so the guard's completed coverage survives refresh_publication.json turnover and any post-publication clearing interruption (cancellation, admission-lock timeout, wholesale raise, or process death).,
+#   comment=Async-safe facade over the ONE locked barrier body: the existing async coherence lock avoids synchronous polling on the event loop; publication semantics and failure propagation are unchanged. CUT-1 removed the lease-token coverage guard.,
 # ]
 async def raise_global_dirty_barrier_async(
     paths: CoherencePaths,
@@ -509,7 +416,6 @@ async def raise_global_dirty_barrier_async(
     affected_region: dict | None = None,
     detail: str | None = None,
     fs_ops: DurableFileOps | None = None,
-    skip_if_lease_token_covered: str | None = None,
     lock_timeout_seconds: float | None = None,
     cancel_check: Callable[[], Any] | None = None,
 ) -> BarrierPublicationResult:
@@ -521,25 +427,7 @@ async def raise_global_dirty_barrier_async(
     polling) so an event-loop thread is never parked in a synchronous
     sleep-poll.  An acquisition timeout or cancellation raises
     :class:`CoherenceLockError` (busy/broken) like any other publication
-    failure — callers retain the flagged lease and its cleanup obligation
-    and NEVER clean uncertain ownership on this path.
-
-    ``skip_if_lease_token_covered`` (S05 Remediation Chain 3, Item A;
-    Chain 4 Item C): when it names an exact ``barrier_required``
-    mutation-lease id, the raise is SKIPPED with a coverage disposition
-    (``changed=False``) when coverage conclusively exists.  Coverage is
-    evaluated UNDER THE SAME coherence-mutex hold as the raise, and the
-    refresh claim (with its captured cut) plus the manifest coverage
-    receipt are minted under that same mutex — so the check and the raise
-    are atomic against cut finalization and publication.  The MANIFEST's
-    durable receipt (Chain 4 Item C — written only by a completed
-    full-refresh manifest CAS) is consulted FIRST and survives claim
-    turnover plus any post-publication clearing interruption; the
-    persisted refresh claim's cut is then consulted for genuinely
-    in-flight coverage: a barrier raised before a refresh mints its cut is
-    captured by that cut and cleared (covered), while a token already
-    covered by a completed full refresh terminates as healed instead of
-    manufacturing a false post-refresh barrier.
+    failure. The shared locked body remains the sole writer.
     """
 
     tx, affected_region, bounded_detail = _normalize_barrier_event(
@@ -551,32 +439,6 @@ async def raise_global_dirty_barrier_async(
     if cancel_check is not None:
         lock_kwargs["cancel_check"] = cancel_check
     async with coherence_lock_async(paths, **lock_kwargs):
-        if skip_if_lease_token_covered:
-            manifest = read_manifest(paths, required=True)
-            assert manifest is not None
-            # S05 Remediation Chain 4 (Item C): the manifest's DURABLE
-            # exact-token coverage receipt is consulted FIRST.  It is
-            # written ONLY by a COMPLETED full-refresh publication (the
-            # manifest CAS under this same mutex), so membership is
-            # conclusive completed coverage that survives
-            # refresh_publication.json turnover AND any post-publication
-            # token-clearing interruption (cancellation, admission-lock
-            # timeout, wholesale raise, or process death) — a later recovery
-            # retry never raises a new barrier for a covered token.  The
-            # claim-carried check then distinguishes genuinely IN-FLIGHT
-            # coverage (pending) from no coverage.
-            if skip_if_lease_token_covered in set(
-                manifest.covered_barrier_required_lease_ids
-            ):
-                coverage = "covered_by_completed_refresh"
-            else:
-                coverage = _refresh_claim_lease_token_coverage(
-                    read_refresh_claim(paths), skip_if_lease_token_covered
-                )
-            if coverage is not None:
-                return BarrierPublicationResult(
-                    state=manifest.dirty_status, changed=False, disposition=coverage
-                )
         return _raise_global_dirty_barrier_locked(
             paths,
             reason_code=reason_code,

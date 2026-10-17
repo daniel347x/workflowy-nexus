@@ -982,7 +982,7 @@ async def _launch_phase8_refresh_via_authority(
     env["WORKFLOWY_API_KEY"] = api_key
     worker_script = Path(__file__).parent / "weave_worker.py"
 
-    # S05 (A1c): head-currency gate + mutation-lease overlap view + head-stale
+    # Head-currency gate + held-node-lock consult view + head-stale
     # revalidation hook, derived from this job's pinned snapshot.  The
     # inherited footprint's basis is the PARENT's admission view (potentially
     # minutes old), so the phase-8 child enforces the same head-currency

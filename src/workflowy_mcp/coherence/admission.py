@@ -253,9 +253,7 @@ def mutation_admission_class(
 
 def barrier_refusal_extra(status: CoherenceBoundaryStatus) -> dict[str, Any]:
     """The §7.1 structured refusal ``error.extra`` payload, built from a
-    boundary status (omits unavailable values; never fabricates).  S05
-    §9.4: under a barrier_required-equivalent hard stop the payload names
-    the equivalence and the exact blocking artifacts."""
+    boundary status (omits unavailable values; never fabricates)."""
 
     extra: dict[str, Any] = {
         "refresh_required": True,
@@ -267,10 +265,6 @@ def barrier_refusal_extra(status: CoherenceBoundaryStatus) -> dict[str, Any]:
         extra["reason_code"] = status.hard_reason_code
     if status.hard_transaction_id is not None:
         extra["transaction_id"] = status.hard_transaction_id
-    if status.hard_dirty_equivalent is not None:
-        extra["hard_dirty_equivalent"] = status.hard_dirty_equivalent
-    if status.blocking_artifacts:
-        extra["blocking_artifacts"] = list(status.blocking_artifacts)
     return extra
 
 
@@ -281,11 +275,6 @@ def _raise_barrier_refusal(status: CoherenceBoundaryStatus, operation: str) -> N
         + (
             f", reason {status.hard_reason_code}"
             if status.hard_reason_code
-            else ""
-        )
-        + (
-            f", equivalent {status.hard_dirty_equivalent}"
-            if status.hard_dirty_equivalent
             else ""
         )
         + "); run a full system.cache.refresh to recover",
@@ -307,8 +296,8 @@ async def require_coherence_mutation_admission(
 ) -> None:
     """Refuse a coherence-sensitive mutation under hard dirt — BEFORE any
     side effect.  A fresh locked hard-stop read at the admission point
-    (§7.6); future S07/S05 lifecycle code rechecks after lease
-    acquisition/revalidation.  ``paths`` may be resolved CoherencePaths or
+    (§7.6); future typed-region/lifecycle code rechecks after acquisition
+    and revalidation. ``paths`` may be resolved CoherencePaths or
     a zero-argument resolver (lazy — resolved only when the gate runs)."""
 
     status = await hard_stop_state(_resolve_paths(paths))

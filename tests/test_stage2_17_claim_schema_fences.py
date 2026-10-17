@@ -9,15 +9,9 @@ Two halves:
    the journal head captured at acquisition (the checkpoint↔checkpoint
    dedupe-coverage input), and no other claim kind ever carries the field.
 
-2. Mutation sensitivity of the two S05 caller-confinement fences that
-   shipped without injection locks.  Per the PERMANENT_FENCE evidence-class
-   rule, each fence is fed the prohibited production shape it claims to
-   prevent and must FAIL in the predicted way:
-   - the raw-acquire fence (A1c/H5a): a production caller of
-     ``acquire_mutation_lease_set_async`` outside the fenced substrate;
-   - the rebase-confinement fence (H5b): a production caller of
-     ``rebase_during_admission`` / ``establish_admission_snapshot``
-     outside the revalidated orchestrator.
+2. Mutation sensitivity of the CUT-1 absolute zero-caller rebase fence,
+   including calls injected inside operation_cache itself. Definition-only
+   controls remain clean; no module has a caller exemption.
    The single-epoch-writer fence already carries its own injection locks
    (tests/test_coherence_s04_fences.py: rogue writer, field-role
    violation, rogue construction, and the old-scan-misses proof) and is
@@ -122,26 +116,6 @@ def test_non_checkpoint_claim_without_basis_head_seq_remains_valid():
 # Part 2 — fence mutation sensitivity (PERMANENT_FENCE discipline)
 # ---------------------------------------------------------------------------
 
-_ORCHESTRATOR_MODULE = "workflowy_mcp/mutation_lease_governance.py"
-
-# The prohibited production shape the A1c/H5a raw-acquire fence claims to
-# prevent: a production mutation funnel acquiring a lease DIRECTLY through
-# the raw primitive, bypassing the ADOPT→LEASE→REVALIDATE orchestrator.
-_PROHIBITED_RAW_ACQUIRE_SHAPE = '''\
-"""A hypothetical production mutation funnel (prohibited shape)."""
-
-from workflowy_mcp.mutation_lease_governance import acquire_mutation_lease_set_async
-
-
-async def mutate_without_revalidation(client, regions, transaction_id):
-    handle = await acquire_mutation_lease_set_async(
-        client=client,
-        regions=regions,
-        transaction_id=transaction_id,
-    )
-    return handle
-'''
-
 # The prohibited production shape the H5b rebase-confinement fence claims
 # to prevent: a mid-operation journal re-adoption outside the orchestrator.
 _PROHIBITED_REBASE_SHAPE = '''\
@@ -158,44 +132,6 @@ async def mid_operation_readmit(client, snapshot):
     return await establish_admission_snapshot(client, snapshot)
 '''
 
-# Control shape: the SAME calls made by the fenced orchestrator itself —
-# must NOT be flagged (the fence fires on caller location, not vocabulary).
-_ORCHESTRATOR_SHAPED_CONTROL = '''\
-from workflowy_mcp.mutation_lease_governance import acquire_mutation_lease_set_async
-from workflowy_mcp.coherence.operation_cache import rebase_during_admission
-
-
-async def orchestrator_acquire(client, regions):
-    await rebase_during_admission(client)
-    return await acquire_mutation_lease_set_async(client, regions)
-'''
-
-
-# @beacon[
-#   id=auto-beacon@test_raw_acquire_fence_catches_injected_production_bypass-tnid,
-#   role=test_raw_acquire_fence_catches_injected_production_bypass,
-#   slice_labels=mci-harness-tests,
-#   kind=ast,
-# ]
-def test_raw_acquire_fence_catches_injected_production_bypass():
-    """Introduce the prohibited production shape → the raw-acquire fence
-    flags it; restore (orchestrator-shaped control) → clean."""
-    offenders = _offenders_in(
-        [("workflowy_mcp/server.py", _PROHIBITED_RAW_ACQUIRE_SHAPE)],
-        {"acquire_mutation_lease_set_async"},
-        allowed_modules={_ORCHESTRATOR_MODULE},
-    )
-    assert offenders, "raw-acquire fence missed an injected production bypass"
-    assert any("acquire_mutation_lease_set_async" in hit for hit in offenders)
-
-    clean = _offenders_in(
-        [(_ORCHESTRATOR_MODULE, _ORCHESTRATOR_SHAPED_CONTROL)],
-        {"acquire_mutation_lease_set_async"},
-        allowed_modules={_ORCHESTRATOR_MODULE},
-    )
-    assert clean == [], "raw-acquire fence false-fired on the fenced orchestrator"
-
-
 # @beacon[
 #   id=auto-beacon@test_rebase_seam_fence_catches_injected_production_bypass-ua53,
 #   role=test_rebase_seam_fence_catches_injected_production_bypass,
@@ -203,36 +139,19 @@ def test_raw_acquire_fence_catches_injected_production_bypass():
 #   kind=ast,
 # ]
 def test_rebase_seam_fence_catches_injected_production_bypass():
-    """Introduce the prohibited production shape → the rebase-confinement
-    fence flags BOTH seam names; orchestrator-shaped control → clean."""
-    offenders = _offenders_in(
-        [("workflowy_mcp/server.py", _PROHIBITED_REBASE_SHAPE)],
-        {"rebase_during_admission", "establish_admission_snapshot"},
-        allowed_modules={_ORCHESTRATOR_MODULE},
-    )
-    assert offenders, "rebase-confinement fence missed an injected production bypass"
-    assert any("rebase_during_admission" in hit for hit in offenders)
-    assert any("establish_admission_snapshot" in hit for hit in offenders)
-
-    clean = _offenders_in(
-        [(_ORCHESTRATOR_MODULE, _ORCHESTRATOR_SHAPED_CONTROL)],
-        {"rebase_during_admission", "establish_admission_snapshot"},
-        allowed_modules={_ORCHESTRATOR_MODULE},
-    )
-    assert clean == [], "rebase-confinement fence false-fired on the fenced orchestrator"
+    """Every call rejects, even inside operation_cache; definitions are clean."""
+    for rel in ("workflowy_mcp/server.py", "workflowy_mcp/new.py", "workflowy_mcp/coherence/operation_cache.py"):
+        offenders = _offenders_in([(rel, _PROHIBITED_REBASE_SHAPE)])
+        assert any("rebase_during_admission" in hit for hit in offenders)
+        assert any("establish_admission_snapshot" in hit for hit in offenders)
+    definitions = "async def rebase_during_admission(client): pass\nasync def establish_admission_snapshot(client): pass"
+    assert _offenders_in([("workflowy_mcp/coherence/operation_cache.py", definitions)]) == []
 
 
 def test_fences_hold_on_current_production_tree():
     """The companion direction of the introduce-and-restore discipline:
-    with no prohibited shape present, both fences report zero offenders on
+    with no prohibited shape present, the fence reports zero offenders on
     the real production tree (re-verified here alongside the S05 fences)."""
     from test_mutation_leases_s05_fences import _offenders_for
 
-    assert _offenders_for(
-        {"acquire_mutation_lease_set_async"},
-        allowed_modules={_ORCHESTRATOR_MODULE},
-    ) == []
-    assert _offenders_for(
-        {"rebase_during_admission", "establish_admission_snapshot"},
-        allowed_modules={_ORCHESTRATOR_MODULE},
-    ) == []
+    assert _offenders_for() == []

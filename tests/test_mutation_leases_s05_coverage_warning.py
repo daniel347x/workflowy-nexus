@@ -11,14 +11,13 @@ from mutation_lease_harness import (
     ACCOUNT_A,
     ACCOUNT_B,
     async_test,
-    build_region_child_set,
     cache_of,
     make_lease_env,
 )
 
+from workflowy_mcp import carto_job_governance as gov
 from workflowy_mcp import mutation_lease_governance as mlg
 from workflowy_mcp.mutation_lease_governance import (
-    MutationLeaseHandle,
     warn_create_governance_coverage,
 )
 
@@ -41,15 +40,9 @@ class _RecordingLogger:
 _CACHE = cache_of(("vault", None), ("repo", "vault"), ("file", "repo"))
 
 
-def _hint_for_parent(env, parent: str, account: str | None = None) -> MutationLeaseHandle:
-    return MutationLeaseHandle(
-        lease_id="1" * 32,
-        transaction_id="2" * 32,
-        account_scope_id=account or env.account,
-        regions=(build_region_child_set(parent, cache_by_id=_CACHE),),
-        hold_mode="short",
-        artifact_path="unused",
-    )
+def _hint_for_parent(env, parent: str, account: str | None = None) -> dict:
+    return {"account_scope_id": account or env.account, "root_uuid": parent,
+            "ancestor_chain": list(gov.compute_footprint(None, parent, _CACHE, kind="file")["ancestor_chain"])}
 
 
 def test_warning_emitted_without_hint():
@@ -123,13 +116,21 @@ def test_mismatched_hint_does_not_suppress(tmp_path):
 
 
 def test_no_governance_directory_scan(tmp_path):
-    """PERMANENT FUNCTIONAL LOCK: plant a lease artifact that WOULD cover the
+    """PERMANENT FUNCTIONAL LOCK: plant a CARTO claim that WOULD cover the
     parent if a directory scan existed; with NO passed hint the warning must
     STILL fire — the helper never borrows coverage from the directory."""
     env = make_lease_env(tmp_path, ACCOUNT_A)
-    from mutation_lease_harness import make_lease
+    from mutation_lease_harness import live_identity
 
-    make_lease(env, regions=[build_region_child_set("file", cache_by_id=_CACHE)])
+    owner = live_identity()
+    claim = gov.build_claim(
+        job_id="covering", job_type="CARTO_REFRESH", dedupe_key="c" * 64,
+        account_scope_id=env.account, footprint=gov.compute_footprint(None, "file", _CACHE, kind="file"),
+        launcher="agent", parent_job_id=None, launcher_pid=owner.pid, pid=owner.pid,
+        pid_create_time=owner.create_time, pid_start_ticks=owner.start_ticks, pid_boot_id=owner.boot_id,
+        handoff_state="running", spawn_started_at=None, execution_owner="launcher",
+    )
+    gov.write_claim(claim, env.jobs_root)
     logger = _RecordingLogger()
     emitted = warn_create_governance_coverage(
         operation_label="create_node",
@@ -141,13 +142,8 @@ def test_no_governance_directory_scan(tmp_path):
     assert emitted is True  # the planted artifact confers NOTHING
 
 
-def test_ast_no_directory_scan_in_warning_helper():
-    """PERMANENT AST LOCK: the warning helper's own module section references
-    no governance-directory scanning primitives."""
+def _coverage_scan_offenders(source):
     import ast
-    from pathlib import Path
-
-    source = (Path(__file__).parent.parent / "src" / "workflowy_mcp" / "mutation_lease_governance.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
     banned = {"governance_paths", "scan_mutation_leases_locked", "mutation_barrier_required_tokens", "glob"}
     offenders: list[str] = []
@@ -161,7 +157,28 @@ def test_ast_no_directory_scan_in_warning_helper():
                     offenders.append(f"{node.name}:{sub.id}@{sub.lineno}")
                 if isinstance(sub, ast.Attribute) and sub.attr in banned:
                     offenders.append(f"{node.name}:.{sub.attr}@{sub.lineno}")
-    assert offenders == []
+    return offenders
+
+
+def test_ast_no_directory_scan_in_warning_helper():
+    """PERMANENT AST LOCK: no directory scanning in the warning authority."""
+    from pathlib import Path
+
+    source = (Path(__file__).parent.parent / "src" / "workflowy_mcp" / "mutation_lease_governance.py").read_text(encoding="utf-8")
+    assert _coverage_scan_offenders(source) == []
+
+
+def test_coverage_witness_sensitivity(tmp_path, monkeypatch):
+    assert _coverage_scan_offenders("def _hint_covers_parent():\n    return governance_paths().glob('*')\n")
+    test_no_governance_directory_scan(tmp_path / "restored-before")
+    # An implementation that borrows on-disk coverage suppresses this exact
+    # no-hint warning. Neutralize that one result while the real claim exists.
+    with monkeypatch.context() as patch:
+        patch.setattr(__import__(__name__), "warn_create_governance_coverage", lambda **kw: False)
+        with pytest.raises(AssertionError):
+            test_no_governance_directory_scan(tmp_path / "neutralized")
+    mlg._COVERAGE_WARNED_KEYS.clear()
+    test_no_governance_directory_scan(tmp_path / "restored-after")
 
 
 @async_test

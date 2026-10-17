@@ -64,7 +64,7 @@ Design notes (spec §6.4–§6.6):
 Public surface (spec §5 — stable for later units; nothing else here is
 public): ``mutation_node_locks`` · ``MutationSerializationTimeoutError`` ·
 ``held_mutation_lock_keys`` · ``registry_held_keys`` · ``MUTATION_LOCK_STATE``.
-The §6.9 CARTO admission hook (fast-follow, NOT this unit) will consume
+The CUT-1 CARTO admission hook in ``admit_carto_job_locked`` consumes
 ``registry_held_keys()``.
 """
 
@@ -414,15 +414,15 @@ def held_mutation_lock_keys() -> frozenset[str]:
 #   id=mutation-locks@registry-held-keys,
 #   slice_labels=mutation-serialization,
 #   kind=ast,
-#   comment=U01 diagnostics + the §6.9 exposure point (spec §5): EVERY key currently held by ANY task in this process. The CARTO admission hook (named fast-follow, NOT this unit) synthesizes one exact_node region per held key and runs it through the existing overlap scan. Tests assert inner nested acquisitions take no key the outer did not already hold.,
+#   comment=Process-local synchronous snapshot of EVERY key actually held by ANY task. CUT-1 admit_carto_job_locked consults it once against the current view; this is admission-time protection, not a lifetime hold. Tests assert inner nested acquisitions take no key the outer did not already hold.,
 # ]
 def registry_held_keys() -> frozenset[str]:
     """Every key currently held by any task in this process.
 
     Synchronous snapshot; the holder mark is set/cleared in the same task
     step / synchronous segment as the lock's grant/release, so this never
-    reports a phantom holder. This is the §6.9 admission hook's exposure
-    point (the hook itself is the named fast-follow — NOT implemented in
-    this unit).
+    reports a phantom holder. CUT-1 admit_carto_job_locked consults this
+    process-local snapshot synchronously at admission; it is not a lifetime
+    hold and does not report waiting keys.
     """
     return frozenset(key for key, entry in _LOCKS.items() if entry.holder is not None)

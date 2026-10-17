@@ -1643,7 +1643,7 @@ def _delete_carto_final_marker_if_discharged(base, marker):
         record = gov._read_json(marker)
         if not _carto_final_disposition_valid(record):
             return False
-        sweep = sweep_region_governance_locked(
+        sweep_region_governance_locked(
             paths.jobs_root, cooldown_seconds=config.admission.cooldown_seconds,
             start_grace_seconds=config.admission.start_grace_seconds,
             spawn_grace_seconds=config.admission.spawn_grace_seconds)
@@ -2288,20 +2288,6 @@ async def _sweep_carto_governance(trigger: str) -> None:
             orphan_grace_seconds=config.admission.orphan_grace_seconds,
             diagnostic=diagnostic,
         )
-    # S05 (§9.3): the watcher/startup trigger advances any sweep-produced
-    # mutation-lease recovery plans POST-LOCK (stage 2+ of the no-nested-lock
-    # protocol): hard-barrier publication (idempotent on the lease's
-    # transaction id) + exact-token cleanup of covered artifacts.  Startup,
-    # watcher, and admission triggers all advance the same exact plan without
-    # ever duplicating ownership deletion.
-    if sweep.mutation_recovery_plans:
-        from . import mutation_lease_governance as _mlg
-
-        summary = await _mlg.advance_mutation_recovery_plans_async(
-            paths.jobs_root, sweep.mutation_recovery_plans
-        )
-        for entry in summary.get("plans", []):
-            diagnostic(f"mutation-lease recovery advance: {entry}")
 
 
 # @beacon-close[
@@ -10910,13 +10896,13 @@ def _carto_admission_coherence_kwargs(
     source_regime: str,
     selection: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """S05 (A1c): head-currency + mutation-lease overlap kwargs for CARTO
+    """Head-currency + held-node-lock view kwargs for CARTO
     admission call sites, derived from the operation's pinned snapshot.
 
     Returns an empty dict when no operation boundary is active (defensive /
-    launcher-internal paths behave exactly as before, except that a live
-    mutation lease with no view still fails closed per A1).  The
-    ``revalidate_fn`` hook adopts the manifest head and re-derives the
+    launcher-internal paths behave exactly as before, except that held
+    keys with no view refuse that call). The
+    ``adopt_fn`` hook adopts the manifest head and re-derives the
     footprint from the freshly adopted view so the admission retry never
     proceeds on stale topology.
     """
@@ -11134,7 +11120,7 @@ async def _start_carto_refresh_job(
         initial_footprint=initial_footprint,
         cancel_scope_factory=operation_cancel_scope,
         task_observer=observe_inprocess_task,
-        # S05 (A1c): head-currency gate + mutation-lease overlap view +
+        # Head-currency gate + held-node-lock consult view +
         # head-stale revalidation hook, derived from the pinned snapshot.
         **_carto_admission_coherence_kwargs(
             root_uuid=str(root_uuid),
@@ -11254,7 +11240,7 @@ async def _start_carto_markdown_generate_job(
             parent_job_id=None,
             prepared=False,
             jobs_root=jobs,
-            # S05 (A1c): head-currency gate + mutation-lease overlap view +
+            # Head-currency gate + held-node-lock consult view +
             # head-stale revalidation hook, from the pinned snapshot.
             **_carto_admission_coherence_kwargs(
                 root_uuid=str(root_uuid),
@@ -12655,7 +12641,7 @@ async def _start_carto_bulk_visible_apply_job(
             parent_job_id=None,
             prepared=True,
             jobs_root=jobs,
-            # S05 (A1c): head-currency gate + mutation-lease overlap view +
+            # Head-currency gate + held-node-lock consult view +
             # head-stale revalidation hook, from the pinned snapshot.
             **_carto_admission_coherence_kwargs(
                 root_uuid=str(root_uuid),

@@ -1,9 +1,7 @@
-"""S05 mutation-lease test harness: isolated jobs/coherence roots, a real-adoption
-client double, identity fixtures, and lease/journal builders.
+"""Neutral isolated coherence/owner fixtures retained under a historical name.
 
-Every S05 test runs against REAL filesystem governance artifacts in a tmp dir —
-no in-process lock mocking (Family-5 discipline: exclusion is proven against
-the real substrate).
+Real adoption, journal setup and process lock holders use isolated roots.
+The retired on-disk mutation-lease plane has no fixture carrier here.
 """
 
 from __future__ import annotations
@@ -34,15 +32,6 @@ from workflowy_mcp.coherence.schema import (
 from workflowy_mcp.coherence.snapshot_store import (
     new_snapshot_candidate_path,
     write_snapshot_candidate,
-)
-from workflowy_mcp.mutation_lease_governance import (
-    MutationLeaseSet,
-    build_region_ap_core,  # noqa: F401 — re-exported helper for S05 test modules
-    build_region_child_set,
-    build_region_exact_node,
-    build_region_subtree,
-    normalize_mutation_regions,
-    write_mutation_lease_set,
 )
 
 NOW = "2026-11-01T00:00:00+00:00"
@@ -181,7 +170,7 @@ def make_lease_env(
 
 
 # ---------------------------------------------------------------------------
-# Identity + lease builders
+# Owner identities
 # ---------------------------------------------------------------------------
 
 
@@ -202,31 +191,9 @@ def dead_identity() -> gov.ProcessIdentity:
     return identity
 
 
-def live_subprocess_owner() -> tuple[subprocess.Popen, gov.ProcessIdentity]:
-    """A REAL live subprocess plus its full clock-independent owner identity,
-    for fixtures that must kill the owner at a precise point in a sequence
-    (A2 adversarial ordering: the owner dies BEFORE the journaled phase)."""
-
-    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
-    assert process.pid is not None
-    identity = gov.read_process_identity(process.pid)
-    return process, identity
-
-
-def kill_owner(process: subprocess.Popen) -> None:
-    """Kill the live-owner subprocess and let the OS reap its handle."""
-
-    process.kill()
-    process.wait(timeout=10)
-    time.sleep(0.05)
-
-
 # ---------------------------------------------------------------------------
 # Real-process OS-lock holder (A1 contention tests — the gov02 shape)
 # ---------------------------------------------------------------------------
-
-_REPO_ROOT = Path(__file__).resolve().parents[1]
-
 
 def admission_lock_holder(lock_path: Path, tmp_path: Path) -> tuple[subprocess.Popen, Path, Path]:
     """Park one REAL subprocess inside an OS lock until released."""
@@ -249,7 +216,7 @@ finally:
 """
     process = subprocess.Popen(
         [sys.executable, "-c", code, str(lock_path), str(ready), str(release)],
-        cwd=_REPO_ROOT,
+        cwd=Path(__file__).resolve().parents[1],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -272,65 +239,6 @@ def finish_lock_holder(process: subprocess.Popen, release: Path) -> None:
     assert process.returncode == 0, f"{out}\n{err}"
 
 
-async def quiet_supervisor(key: str) -> None:
-    """Cancel the process-local cleanup supervisor for one obligation so a
-    test drives ``retry_cleanup_obligations_async`` manually and
-    deterministically (the obligation itself REMAINS registered)."""
-
-    import asyncio as _asyncio
-    import contextlib as _contextlib
-
-    from workflowy_mcp import carto_job_governance as _gov
-
-    task = _gov._CLEANUP_TASKS.get(key)
-    if task is not None and not task.done():
-        task.cancel()
-        with _contextlib.suppress(_asyncio.CancelledError):
-            await task
-
-
-def make_lease(
-    env: SimpleNamespace,
-    *,
-    regions: Iterable[Any],
-    phase: str = "acquired",
-    hold_mode: str = "short",
-    owner: gov.ProcessIdentity | None = None,
-    account: str | None = None,
-    operation_kind: str = "test_op",
-    transaction_id: str | None = None,
-    lease_id: str | None = None,
-    barrier_required: bool = False,
-    journal_sequence: int | None = None,
-    journal_transaction_id: str | None = None,
-) -> MutationLeaseSet:
-    """Build + persist one lease artifact directly (contention/dead-owner setups)."""
-
-    identity = owner if owner is not None else live_identity()
-    lease = MutationLeaseSet(
-        schema_version=1,
-        lease_id=lease_id or os.urandom(16).hex(),
-        transaction_id=transaction_id or os.urandom(16).hex(),
-        account_scope_id=account or env.account,
-        owner_pid=identity.pid,
-        owner_pid_create_time=identity.create_time,
-        owner_start_ticks=identity.start_ticks,
-        owner_boot_id=identity.boot_id,
-        owner_kind="process",
-        operation_kind=operation_kind,
-        hold_mode=hold_mode,
-        phase=phase,
-        regions=normalize_mutation_regions(regions),
-        barrier_required=barrier_required,
-        journal_sequence=journal_sequence,
-        journal_transaction_id=journal_transaction_id,
-        created_at=NOW,
-        updated_at=NOW,
-    )
-    write_mutation_lease_set(lease, env.jobs_root)
-    return lease
-
-
 def append_tx(
     env: SimpleNamespace,
     transaction_id: str,
@@ -349,32 +257,6 @@ def append_tx(
     )
 
 
-def effects_move(node_id: str, new_parent: str) -> list[SemanticEffect]:
-    return [SemanticEffect.node_parentage(node_id, new_parent)]
-
-
 def effects_create(node_dict: Mapping[str, Any]) -> list[SemanticEffect]:
     return [SemanticEffect.node_create(node_dict)]
 
-
-# Region factory helpers (view-driven)
-
-def regions_child_set(parent: str):
-    def factory(snapshot) -> list[Any]:
-        return [build_region_child_set(parent, cache_by_id=snapshot.nodes_by_id)]
-
-    return factory
-
-
-def regions_exact(node_id: str):
-    def factory(snapshot) -> list[Any]:
-        return [build_region_exact_node(node_id, cache_by_id=snapshot.nodes_by_id)]
-
-    return factory
-
-
-def regions_subtree(root: str):
-    def factory(snapshot) -> list[Any]:
-        return [build_region_subtree(root, cache_by_id=snapshot.nodes_by_id)]
-
-    return factory

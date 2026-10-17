@@ -188,27 +188,9 @@ class AdmissionConfiguration(BaseModel):
 
 
 class GovernanceConfiguration(BaseModel):
-    """Shared governance mutex settings + S05 mutation-lease contention timing."""
+    """Shared governance mutex settings and Cartographer deletion thresholds."""
 
     mutex_wait_seconds: float = Field(10.0, gt=0)
-    # S05 §7.3: bounded lease-vs-lease wait/retry policy.  Routine same-region
-    # short interactive leases serialize through cancel-aware polling OUTSIDE
-    # admission.mutex (never while holding it); pathological/long-held
-    # conflicts refuse with retry_after instead of a hidden multi-minute wait.
-    mutation_lease_wait_seconds: float = Field(
-        3.0, alias="mutationLeaseWaitSeconds", ge=0, le=30
-    )
-    mutation_lease_poll_seconds: float = Field(
-        0.05, alias="mutationLeasePollSeconds", gt=0, le=1
-    )
-    mutation_lease_retry_after_seconds: float = Field(
-        1.0, alias="mutationLeaseRetryAfterSeconds", ge=0, le=30
-    )
-    # S05 §11.2: the short retry guidance a CARTO admission receives when an
-    # interactive mutation lease blocks its footprint (refuse, never queue).
-    carto_mutation_lease_retry_after_seconds: float = Field(
-        1.0, alias="cartoMutationLeaseRetryAfterSeconds", ge=0, le=30
-    )
     # U5 fail-closed refresh guards: deletion-count thresholds armed on the
     # Cartographer refresh paths.  A folder refresh whose missing-FILE sweep
     # would delete more than carto_folder_file_delete_threshold nodes refuses

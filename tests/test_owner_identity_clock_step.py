@@ -38,7 +38,6 @@ import psutil
 import pytest
 
 from workflowy_mcp import carto_job_governance as gov
-from workflowy_mcp import mutation_lease_governance as mlg
 
 if sys.platform.startswith("linux"):
     import psutil._pslinux as psutil_linux
@@ -47,11 +46,9 @@ else:  # the btime injection exists only on Linux
 
 from mutation_lease_harness import (
     ACCOUNT_A,
-    build_region_child_set,
     cache_of,
     dead_identity,
     live_identity,
-    make_lease,
     make_lease_env,
 )
 
@@ -59,11 +56,6 @@ LINUX_ONLY = pytest.mark.skipif(psutil_linux is None, reason="btime injection is
 
 _STEP_IDS = ["-1s", "control-0", "+1s"]
 _STEPS = [-1.0, 0.0, 1.0]
-
-
-def _regions(key="file"):
-    cache = cache_of(("vault", None), ("repo", "vault"), ("file", "repo"))
-    return [build_region_child_set(key, cache_by_id=cache)]
 
 
 # ---------------------------------------------------------------------------
@@ -180,26 +172,6 @@ class _ClockStep:
 
 @LINUX_ONLY
 @pytest.mark.parametrize("step", _STEPS, ids=_STEP_IDS)
-def test_l2_a1b_lease_race_lock_survives_clock_step(tmp_path, monkeypatch, step):
-    """The A1/A1b regression lock under a ±1 s btime step: the live holder's
-    lease is NEVER reaped, the waiter still refuses on the live conflict."""
-    import test_mutation_leases_s05_adopt_revalidate as a1b
-
-    injection = _ClockStep(monkeypatch, step)
-    original = a1b.make_lease
-
-    def stamping_make_lease(*args, **kwargs):
-        held = original(*args, **kwargs)  # the live holder is stamped...
-        injection.inject()  # ...then the clock steps
-        return held
-
-    monkeypatch.setattr(a1b, "make_lease", stamping_make_lease)
-    a1b.test_a1b_three_operation_topology_race_lock(tmp_path)
-    injection.assert_used()
-
-
-@LINUX_ONLY
-@pytest.mark.parametrize("step", _STEPS, ids=_STEP_IDS)
 def test_l2_refresh_successor_serializes_survives_clock_step(tmp_path, monkeypatch, step):
     """The newer-generation successor lock under a ±1 s btime step: the live
     active publisher is NEVER recovered as dead; exactly one successor."""
@@ -215,28 +187,6 @@ def test_l2_refresh_successor_serializes_survives_clock_step(tmp_path, monkeypat
 
     monkeypatch.setattr(s02, "_fake_claim", stamping_fake_claim)
     s02.test_newer_generation_serializes_exactly_one_successor(tmp_path)
-    injection.assert_used()
-
-
-@LINUX_ONLY
-@pytest.mark.parametrize("step", _STEPS, ids=_STEP_IDS)
-def test_l2_w1_uncovered_token_successor_survives_clock_step(tmp_path, monkeypatch, step):
-    """The W1 uncovered-token lock under a ±1 s btime step: the parked live
-    owner is NEVER a false-death successor trigger; the joiner waits, then
-    publishes exactly one successor."""
-    import test_mutation_leases_s05_refresh_cut as w1
-
-    injection = _ClockStep(monkeypatch, step)
-    original = w1.read_refresh_claim
-
-    def observing_read(*args, **kwargs):
-        claim = original(*args, **kwargs)
-        if claim is not None and not claim.is_terminal:
-            injection.inject()  # the owner's claim is ACTIVE...
-        return claim
-
-    monkeypatch.setattr(w1, "read_refresh_claim", observing_read)
-    w1.test_w1_uncovered_token_serializes_successor_not_dedupe(tmp_path)
     injection.assert_used()
 
 
@@ -266,10 +216,36 @@ def test_l2_compat_patch_gate_survives_clock_step(tmp_path, monkeypatch, step):
 
 
 def test_l3_genuinely_dead_owner_reaped_through_real_sweep(tmp_path):
-    env = make_lease_env(tmp_path, ACCOUNT_A)
-    lease = make_lease(env, regions=_regions(), phase="acquired", owner=dead_identity())
+    _prove_q3_owner_reaping(tmp_path, dead_identity())
+
+
+def _q3_owner_reaping_witness(root, owner):
+    env = make_lease_env(root, ACCOUNT_A)
+    lease = gov.build_q3_lease(
+        lease_id="3" * 32, account_scope_id=env.account,
+        footprint=gov.compute_footprint(None, "file", cache_of(("vault", None), ("repo", "vault"), ("file", "repo")), kind="file"),
+        pid=owner.pid, pid_create_time=owner.create_time,
+        pid_start_ticks=owner.start_ticks, pid_boot_id=owner.boot_id,
+    )
+    path = gov.write_q3_lease(lease, env.jobs_root)
     sweep = gov.sweep_region_governance(env.jobs_root)
-    assert lease.lease_id in sweep.reaped_mutation_lease_ids
+    assert lease["lease_id"] in sweep.reaped_lease_ids
+    assert not path.exists()
+
+
+def _prove_q3_owner_reaping(root, owner):
+    original = gov.classify_owner_liveness
+
+    def planted_alive(stored, **kwargs):
+        if (stored.pid, stored.start_ticks, stored.boot_id) == (owner.pid, owner.start_ticks, owner.boot_id):
+            return "alive"
+        return original(stored, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(gov, "classify_owner_liveness", planted_alive)
+        with pytest.raises(AssertionError):
+            _q3_owner_reaping_witness(root / "neutralized", owner)
+    _q3_owner_reaping_witness(root / "restored", owner)
 
 
 def test_l3_genuinely_dead_refresh_owner_recovers_through_real_flow(tmp_path):
@@ -306,7 +282,6 @@ def test_l3_genuinely_dead_refresh_owner_recovers_through_real_flow(tmp_path):
 
 def test_l3_pid_reuse_is_dead_end_to_end(tmp_path):
     """Same pid, different incarnation (start ticks differ) -> dead."""
-    env = make_lease_env(tmp_path, ACCOUNT_A)
     current = live_identity()
     reused = gov.ProcessIdentity(
         pid=current.pid,
@@ -314,15 +289,12 @@ def test_l3_pid_reuse_is_dead_end_to_end(tmp_path):
         boot_id=current.boot_id,
         create_time=current.create_time,
     )
-    lease = make_lease(env, regions=_regions(), phase="acquired", owner=reused)
-    sweep = gov.sweep_region_governance(env.jobs_root)
-    assert lease.lease_id in sweep.reaped_mutation_lease_ids
+    _prove_q3_owner_reaping(tmp_path, reused)
 
 
 @LINUX_ONLY
 def test_l3_different_boot_id_is_dead_end_to_end(tmp_path):
     """Same pid and ticks, different boot -> dead (Linux boot token)."""
-    env = make_lease_env(tmp_path, ACCOUNT_A)
     current = live_identity()
     other_boot = gov.ProcessIdentity(
         pid=current.pid,
@@ -330,66 +302,12 @@ def test_l3_different_boot_id_is_dead_end_to_end(tmp_path):
         boot_id="0" * 36,
         create_time=current.create_time,
     )
-    lease = make_lease(env, regions=_regions(), phase="acquired", owner=other_boot)
-    sweep = gov.sweep_region_governance(env.jobs_root)
-    assert lease.lease_id in sweep.reaped_mutation_lease_ids
+    _prove_q3_owner_reaping(tmp_path, other_boot)
 
 
 # ---------------------------------------------------------------------------
 # L4 — legacy (pre-upgrade) fail-closed policy
 # ---------------------------------------------------------------------------
-
-
-def test_l4_legacy_lease_live_pid_never_reaped_despite_epoch_mismatch(tmp_path):
-    """A pre-upgrade lease (NO stable fields) owned by a live pid classifies
-    unknown≡live — epoch-mismatch alone NEVER reaps (Astra qualification 3)."""
-    env = make_lease_env(tmp_path, ACCOUNT_A)
-    current = live_identity()
-    lease = mlg.build_mutation_lease_set(
-        account_scope_id=env.account,
-        operation_kind="test_op",
-        regions=_regions(),
-        owner_pid=current.pid,
-        owner_pid_create_time=current.create_time + 3600.0,  # wildly wrong — never consulted
-    )
-    mlg.write_mutation_lease_set(lease, env.jobs_root)
-    sweep = gov.sweep_region_governance(env.jobs_root)
-    assert sweep.reaped_mutation_lease_ids == []
-    assert [entry["lease_id"] for entry in sweep.live_mutation_leases] == [lease.lease_id]
-
-
-def test_l4_legacy_phase_advance_decides_on_token_and_pid(tmp_path):
-    """Legacy _verify_owner_token: the token triple + pid equality decide;
-    the epoch is never consulted."""
-    env = make_lease_env(tmp_path, ACCOUNT_A)
-    current = live_identity()
-    lease = mlg.build_mutation_lease_set(
-        account_scope_id=env.account,
-        operation_kind="test_op",
-        regions=_regions(),
-        owner_pid=current.pid,
-        owner_pid_create_time=current.create_time + 3600.0,
-    )
-    handle = mlg.MutationLeaseHandle.from_lease(
-        lease, mlg.mutation_lease_path_for(lease.lease_id, env.jobs_root)
-    )
-    mlg._verify_owner_token(handle, lease)  # must NOT raise
-
-
-def test_l4_legacy_lease_absent_pid_is_dead_and_recovered(tmp_path):
-    """A legacy lease whose pid is gone classifies dead and recovers."""
-    env = make_lease_env(tmp_path, ACCOUNT_A)
-    dead = dead_identity()
-    lease = mlg.build_mutation_lease_set(
-        account_scope_id=env.account,
-        operation_kind="test_op",
-        regions=_regions(),
-        owner_pid=dead.pid,
-        owner_pid_create_time=dead.create_time,
-    )
-    mlg.write_mutation_lease_set(lease, env.jobs_root)
-    sweep = gov.sweep_region_governance(env.jobs_root)
-    assert lease.lease_id in sweep.reaped_mutation_lease_ids
 
 
 def test_l4_legacy_claim_kill_verification_decides_on_argv_and_pid(tmp_path):
@@ -505,31 +423,6 @@ def test_l6_identity_failure_refuses_refresh_claim_before_persist(tmp_path, monk
         )
     assert calls == []
     assert read_refresh_claim(paths) is None
-
-
-def test_l6_identity_failure_propagates_from_lease_acquisition_without_writes(
-    tmp_path, monkeypatch
-):
-    """Identity-reader failure at lease acquisition propagates; no lease is
-    ever written (never a fabricated owner)."""
-
-    def _failing_identity():
-        raise gov.ProcessIdentityError("identity unavailable")
-
-    monkeypatch.setattr(gov, "current_process_identity", _failing_identity)
-    env = make_lease_env(tmp_path, ACCOUNT_A)
-    with pytest.raises(gov.ProcessIdentityError):
-        asyncio.run(
-            mlg.acquire_mutation_lease_set_async(
-                account_scope_id=env.account,
-                operation_kind="test_op",
-                regions=_regions(),
-                jobs_root=env.jobs_root,
-                cache_by_id=cache_of(("vault", None), ("repo", "vault"), ("file", "repo")),
-            )
-        )
-    leases_dir = gov.governance_paths(env.jobs_root).mutation_leases_dir
-    assert list(leases_dir.glob("*.lease.json")) == [] if leases_dir.exists() else True
 
 
 # ---------------------------------------------------------------------------

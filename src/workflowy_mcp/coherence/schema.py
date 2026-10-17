@@ -472,15 +472,14 @@ class ExternalDirtState:
 #   id=coherence@schema-models,
 #   slice_labels=carto-governance,mci-epoch-schema,
 #   kind=ast,
-#   comment=S01 durable manifest authority model: account/epoch identity (with durable previous_epoch_id for post-cut lineage), base incorporation watermark, journal floor/head, coherence mode, nested hard dirty barrier; strict v1 validation with every lineage invariant fail-closed. S05 Remediation Chain 4 (Item C): the additive-optional covered_barrier_required_lease_ids field is the DURABLE exact-token coverage receipt — written only by a full-refresh publication's manifest CAS (naming the persisted cut's barrier_required lease ids), preserved by every other epoch publisher, and the claim-turnover-resistant proof a later recovery advance consults before it may raise a new barrier for a covered token.,
+#   comment=S01 durable manifest authority model: account/epoch identity (with durable previous_epoch_id for post-cut lineage), base incorporation watermark, journal floor/head, coherence mode, nested hard dirty barrier; strict v1 validation with every lineage invariant fail-closed. Since CUT-1 covered_barrier_required_lease_ids is inert parsed residue, carried unchanged by every publisher; CUT-2A owns its removal.,
 # ]
 @dataclass(frozen=True)
 class CoherenceManifest:
     """The Coherence Manifest: account/epoch identity, base snapshot lineage,
     journal watermarks, coherence mode, the nested hard dirty barrier, and
-    the durable exact-token ``barrier_required`` lease coverage receipt
-    (S05 Remediation Chain 4, Item C — full-refresh publications write it;
-    every other publisher preserves it)."""
+    the inert parsed ``covered_barrier_required_lease_ids`` residue.
+    Since CUT-1 every publisher carries it unchanged; CUT-2A removes it."""
 
     schema_version: int
     account_scope_id: str
@@ -497,15 +496,9 @@ class CoherenceManifest:
     # Durable immediate-predecessor epoch identity (S02 forward-blocking
     # lineage fix): set by the epoch publisher at a cut; None in bootstrap.
     previous_epoch_id: str | None = None
-    # DURABLE exact-token coverage receipt (S05 Remediation Chain 4, Item C):
-    # written ONLY by a full-refresh publication (the manifest CAS names the
-    # persisted cut's barrier_required lease ids); every other epoch
-    # publisher (checkpoint / compat patch) preserves it, so the coverage
-    # proof survives refresh_publication.json turnover AND any
-    # post-publication token-clearing interruption (cancellation,
-    # admission-lock timeout, wholesale raise, or process death).  A failed
-    # refresh writes nothing; a later full refresh overwrites it with its
-    # own cut's complete live-flagged set.  Empty in bootstrap.
+    # Inert parsed residue since CUT-1: empty in bootstrap and carried
+    # unchanged by every publisher, including full refresh. Keep the shape,
+    # validation and serialization until CUT-2A removes the field.
     covered_barrier_required_lease_ids: tuple[str, ...] = ()
 
     _KEYS = (
@@ -1358,11 +1351,10 @@ class RefreshCutToken:
     before the export request is issued.
 
     Publication clears ONLY hard-barrier/external-dirt generations at or
-    before this cut — and exact-token-clears ONLY the ``barrier_required``
-    mutation-lease artifacts whose exact lease ids were captured here; any
-    signal or token arriving after the cut SURVIVES.  v2 adds
-    ``barrier_required_lease_ids`` (sorted, duplicate-free, 32-hex lease
-    ids); a v1 artifact reads as the empty tuple.
+    before this cut; a later signal survives. Since CUT-1 the v2
+    ``barrier_required_lease_ids`` field is inert parsed residue and new
+    cuts default to empty. The sorted, duplicate-free, 32-hex validation
+    and v1 empty-tuple compatibility stay until CUT-2A removes the field.
     """
 
     schema_version: int

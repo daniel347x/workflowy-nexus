@@ -308,53 +308,6 @@ DELETION_CALLSITE_REGISTRY = {
         "os.unlink",
         "tmp_path",
     ): ("temporary_file", 1),
-    # S05: the mutation-lease substrate's exact-token deletions (one artifact
-    # class; every site is token-verified before removal).
-    (
-        "workflowy_mcp.mutation_lease_governance:scan_mutation_leases_locked",
-        "attribute.unlink",
-        "path",
-    ): ("mutation_lease", 1),
-    (
-        "workflowy_mcp.mutation_lease_governance:scan_mutation_leases_locked._reap_clean",
-        "callback.remover",
-        "artifact_path",
-    ): ("mutation_lease", 1),
-    (
-        "workflowy_mcp.mutation_lease_governance:clear_covered_barrier_required_tokens",
-        "attribute.unlink",
-        "path",
-    ): ("mutation_lease", 1),
-    (
-        "workflowy_mcp.mutation_lease_governance:clear_covered_barrier_required_tokens",
-        "callback.remover",
-        "artifact_path",
-    ): ("mutation_lease", 1),
-    (
-        "workflowy_mcp.mutation_lease_governance:advance_mutation_recovery_plans_async",
-        "attribute.unlink",
-        "path",
-    ): ("mutation_lease", 1),
-    (
-        "workflowy_mcp.mutation_lease_governance:acquire_mutation_lease_set_async",
-        "attribute.unlink",
-        "path",
-    ): ("mutation_lease", 1),
-    (
-        "workflowy_mcp.mutation_lease_governance:acquire_mutation_lease_set_async",
-        "callback.remover",
-        "path",
-    ): ("mutation_lease", 1),
-    (
-        "workflowy_mcp.mutation_lease_governance:_release_mutation_lease_locked_outcome",
-        "attribute.unlink",
-        "path",
-    ): ("mutation_lease", 1),
-    (
-        "workflowy_mcp.mutation_lease_governance:_release_mutation_lease_locked_outcome",
-        "callback.remover",
-        "artifact_path",
-    ): ("mutation_lease", 1),
 }
 
 

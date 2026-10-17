@@ -39,7 +39,6 @@ DIRTY_STATUS_READ_ALLOWLIST = {
     ("src/workflowy_mcp/coherence/schema.py", "CoherenceManifest.to_dict"): "serialization",
     ("src/workflowy_mcp/coherence/barrier.py", "_compose_boundary_status"): "the boundary-status authority",
     ("src/workflowy_mcp/coherence/barrier.py", "_raise_global_dirty_barrier_locked"): "barrier publication (the ONE locked body, both facades)",
-    ("src/workflowy_mcp/coherence/barrier.py", "raise_global_dirty_barrier_async"): "barrier publication (async adapter coverage-state read)",
     ("src/workflowy_mcp/coherence/epoch_publisher.py", "publish_epoch"): "S02 clearing + A3 publication-time carry-forward",
     ("src/workflowy_mcp/coherence/refresh_authority.py", "_required_generations"): "S02 cut computation",
     ("src/workflowy_mcp/coherence/refresh_authority.py", "_acquire_or_join"): "S02 cut minting",

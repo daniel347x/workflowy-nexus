@@ -371,9 +371,6 @@ class GovernancePaths:
     cancel_dir: Path
     heartbeats_dir: Path
     admission_mutex: Path
-    # S05 §6.1: the second governance class (typed mutation leases) lives in
-    # its own sibling directory; Q3 `.q3_leases` semantics are untouched.
-    mutation_leases_dir: Path
 
 
 @dataclass
@@ -389,17 +386,6 @@ class SweepResult:
     terminalized_claimless_job_ids: list[str] = field(default_factory=list)
     unclassifiable_artifacts: list[str] = field(default_factory=list)
     diagnostics: list[str] = field(default_factory=list)
-    # S05 §9.1: additive mutation-lease collections.  `live_leases` keeps its
-    # historical Q3-only meaning for compatibility; mutation leases are a
-    # separate collection with their own typed schema (never fed into the Q3
-    # `validate_footprint`/`live_leases` loops).
-    live_mutation_leases: list[dict[str, Any]] = field(default_factory=list)
-    reaped_mutation_lease_ids: list[str] = field(default_factory=list)
-    # Artifacts whose dead owner left an uncertain sent/verified (or unproven
-    # journaled) outcome: `barrier_required=true` is persisted and each maps
-    # to one recovery plan the post-lock advance publishes the barrier for.
-    mutation_barrier_required: list[dict[str, Any]] = field(default_factory=list)
-    mutation_recovery_plans: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def blocked_by_unclassifiable_state(self) -> bool:
@@ -446,7 +432,6 @@ def governance_paths(jobs_root: str | os.PathLike[str] | None = None) -> Governa
         cancel_dir=root / ".cancel_requests",
         heartbeats_dir=root / ".heartbeats",
         admission_mutex=root / "admission.mutex",
-        mutation_leases_dir=root / ".mutation_leases",
     )
 
 
@@ -1602,17 +1587,6 @@ class StoredOwnerIdentity:
     boot_id: Any
 
     @classmethod
-    def from_lease(cls, lease: Any) -> StoredOwnerIdentity:
-        """Read the stored owner identity off a ``MutationLeaseSet``."""
-
-        return cls(
-            pid=lease.owner_pid,
-            pid_create_time=lease.owner_pid_create_time,
-            start_ticks=lease.owner_start_ticks,
-            boot_id=lease.owner_boot_id,
-        )
-
-    @classmethod
     def from_claim_dict(cls, claim: Mapping[str, Any]) -> StoredOwnerIdentity:
         """Read the stored owner identity off a CARTO-claim or Q3-lease mapping."""
 
@@ -2149,25 +2123,6 @@ def sweep_region_governance_locked(
                     diagnostic,
                 )
         result.live_leases.append(lease)
-
-    # S05 (H1): the ONE shared sweep also owns mutation-lease ownership
-    # classification — a separate additive collection, never fed into the Q3
-    # `validate_footprint`/`live_leases` loops (§11.3).  Lazy import: this
-    # module stays import-clean of the lease substrate (circular safety —
-    # the lease module imports THIS module eagerly at top level).
-    from . import mutation_lease_governance as _mlg
-
-    mutation_outcome = _mlg.scan_mutation_leases_locked(
-        paths.jobs_root,
-        now_epoch=now,
-        liveness_classifier=classify,
-        diagnostic=diagnostic,
-    )
-    result.live_mutation_leases.extend(mutation_outcome.live_mutation_leases)
-    result.reaped_mutation_lease_ids.extend(mutation_outcome.reaped_mutation_lease_ids)
-    result.mutation_barrier_required.extend(mutation_outcome.mutation_barrier_required)
-    result.mutation_recovery_plans.extend(mutation_outcome.mutation_recovery_plans)
-    result.unclassifiable_artifacts.extend(mutation_outcome.unclassifiable_artifacts)
 
     for tombstone_path in _find_tombstone_files(paths):
         try:
@@ -3456,62 +3411,6 @@ async def retry_cleanup_obligations_async(
                     raise_on_failure=False,
                 )
                 success = not failures
-            elif obligation["kind"] == "mutation_lease_release":
-                # S05 (H4): lease-specific exact-token cleanup ACTIONS ride
-                # the ONE scheduler — never a second supervisor.
-                from . import mutation_lease_governance as _mlg
-
-                _handle = _mlg.MutationLeaseHandle(
-                    lease_id=obligation["handle"]["lease_id"],
-                    transaction_id=obligation["handle"]["transaction_id"],
-                    account_scope_id=obligation["handle"]["account_scope_id"],
-                    regions=tuple(
-                        _mlg.MutationRegion.from_dict(entry)
-                        for entry in obligation["handle"].get("regions", [])
-                    ),
-                    hold_mode=obligation["handle"].get("hold_mode", "short"),
-                    artifact_path=obligation["handle"]["artifact_path"],
-                )
-                failures = await _mlg.release_mutation_lease_set_async(
-                    _handle,
-                    disposition=obligation["disposition"],
-                    barrier_generation=obligation.get("barrier_generation"),
-                    jobs_root=obligation["jobs_root"],
-                    mutex_wait_seconds=obligation.get(
-                        "mutex_wait_seconds", DEFAULT_MUTEX_WAIT_SECONDS
-                    ),
-                    immediate_attempts=1,
-                    queue_on_failure=False,
-                    raise_on_failure=False,
-                )
-                success = not failures
-            elif obligation["kind"] == "mutation_lease_recovery":
-                from . import mutation_lease_governance as _mlg
-
-                _summary = await _mlg.advance_mutation_recovery_plans_async(
-                    obligation["jobs_root"],
-                    [obligation["plan"]],
-                )
-                # S05 Remediation Chain 3 (Item A): the obligation discharges
-                # when the plan TERMINATES — cleaned (barrier raised here),
-                # cleaned_covered (a completed covering refresh healed the
-                # uncertainty), already_absent / already_healed (the exact
-                # artifact is gone), or token_mismatch_preserved (a
-                # replacement artifact is preserved and the stale plan
-                # terminates).  barrier_publication_failed, cleanup_failed,
-                # unclassifiable_preserved, and covered_pending_refresh all
-                # KEEP the obligation (fail-closed; never discharge while
-                # the outcome is uncertain or coverage is merely pending).
-                success = all(
-                    entry.get("outcome") in {
-                        "cleaned",
-                        "cleaned_covered",
-                        "already_absent",
-                        "already_healed",
-                        "token_mismatch_preserved",
-                    }
-                    for entry in _summary.get("plans", [])
-                )
             else:
                 success = await finalize_claim_async(
                     obligation["claim_id"],
@@ -3618,26 +3517,6 @@ def _raise_for_sweep_blockers(sweep: SweepResult) -> None:
             f"Claimless legacy CARTO job '{conflict.get('id')}' is alive or unverifiable and globally blocks admission.",
             conflict=conflict,
         )
-    # S05 (A2): a sweep that established a barrier-required recovery plan (or
-    # found one pending) refuses the acquisition BEFORE any candidate
-    # ownership artifact is written.  The async admission wrapper advances
-    # the plan's post-lock barrier publication/recovery after releasing
-    # admission.mutex; the original admission never resumes from this
-    # decision — the caller retries only after hard-stop recovery completes.
-    if sweep.mutation_recovery_plans:
-        raise AdmissionRefusal(
-            "barrier_required",
-            "A mutation-lease dead-owner recovery requires the global hard "
-            "barrier before further admissions; refusing before candidate "
-            "publication (S05 A2). Retry after hard-stop recovery completes.",
-            conflict={
-                "owner_kind": "mutation_lease_recovery",
-                "recovery_plans": sweep.mutation_recovery_plans,
-                "blocking_artifacts": [
-                    str(plan.get("artifact_path")) for plan in sweep.mutation_recovery_plans
-                ],
-            },
-        )
 
 
 # @beacon[
@@ -3740,6 +3619,7 @@ def _validated_continuation_parent(
 #   role=admit_carto_job_locked,
 #   slice_labels=mci-lease-carto,
 #   kind=ast,
+#   comment=Cartographer admission with one synchronous held-node-lock consult against the current view; head-currency, claim/Q3 overlap and cooldown gates remain.,
 # ]
 def admit_carto_job_locked(
     *,
@@ -3764,10 +3644,9 @@ def admit_carto_job_locked(
 ) -> dict[str, Any]:
     """Run the complete admission decision while admission.mutex is held.
 
-    S05 (§11.2 + A1c): the INITIAL mutation-lease overlap check executes
-    INSIDE this one locked admission authority (H2c) with every live lease
-    region's chain rehydrated from the caller's current adopted view (A1 —
-    fail closed when a live lease exists and no view was supplied), and the
+    CUT-1: one synchronous consult of the process-local held-node-lock
+    snapshot rehydrates every key against the caller's current adopted view.
+    This is admission-time protection only, with no lifetime hold. The kept
     head-currency gate refuses a footprint whose topology basis predates the
     current manifest head (the caller then adopts + re-derives + retries).
     """
@@ -3843,45 +3722,55 @@ def admit_carto_job_locked(
             )
         raise AdmissionRefusal("overlap_conflict", message, conflict=dict(active))
 
-    # S05 (§11.2, H2c): typed mutation-lease overlap — refuse with short
-    # retry guidance; no dedupe, no queue, no cooldown.  The continuation-
-    # parent CARTO co-claim exception does NOT apply to independent leases.
-    if sweep.live_mutation_leases:
-        from . import mutation_lease_governance as _mlg
+    # Admission-time only; continuation co-claims do not exempt held keys.
+    from .mutation_locks import registry_held_keys
+
+    held = registry_held_keys()
+    if held:
+        from .mutation_lease_governance import (
+            MutationRegionError,
+            build_region_exact_node,
+            mutation_regions_intersect_carto_claim,
+        )
 
         if live_mutation_lease_view is None:
             raise AdmissionRefusal(
                 "governance_state_unclassifiable",
-                "Live mutation leases exist but no current adopted view was "
-                "supplied for chain rehydration; refusing to admit on stale "
-                "topology (S05 A1 fail-closed).",
+                "Held mutation-lock keys exist but no current adopted view was supplied "
+                "for chain rehydration; refusing to admit on unproved topology. "
+                "Retry with a current admission view.",
             )
-        for lease_dict in sweep.live_mutation_leases:
+        regions = []
+        for key in sorted(held):
             try:
-                lease = _mlg.MutationLeaseSet.from_dict(lease_dict)
-            except _mlg.MutationLeaseUnclassifiableError:
-                continue  # the sweep already preserved it as unclassifiable
-            if lease.account_scope_id != account_scope_id:
-                continue
-            region = _mlg.mutation_regions_intersect_carto_claim(
-                lease.regions, candidate, cache_by_id=live_mutation_lease_view
-            )
-            if region is not None:
+                regions.append(build_region_exact_node(key, cache_by_id=live_mutation_lease_view))
+            except MutationRegionError:
                 raise AdmissionRefusal(
                     "overlap_conflict",
-                    f"Active mutation lease {lease.lease_id} (phase {lease.phase}) "
-                    f"overlaps CARTO candidate '{normalized_footprint.get('path') or normalized_footprint['root_uuid']}'; "
+                    f"Held mutation lock '{key[:8]}' cannot be placed in the current "
+                    f"admission view for CARTO candidate '{normalized_footprint.get('path') or normalized_footprint['root_uuid']}'; "
                     "retry shortly (refuse, never queue).",
                     retry_after=float(mutation_lease_retry_after_seconds),
                     conflict={
-                        "owner_kind": "mutation_lease",
-                        "lease_id": lease.lease_id,
-                        "transaction_id": lease.transaction_id,
-                        "phase": lease.phase,
-                        "hold_mode": lease.hold_mode,
-                        "region": region.to_dict(),
+                        "owner_kind": "mutation_lock", "node_id": key, "region": None,
+                        "reason": "held_key_not_in_admission_view",
                     },
                 )
+        region = mutation_regions_intersect_carto_claim(
+            regions, candidate, cache_by_id=live_mutation_lease_view
+        )
+        if region is not None:
+            raise AdmissionRefusal(
+                "overlap_conflict",
+                f"Active mutation lock '{region.node_uuid[:8]}' overlaps CARTO candidate "
+                f"'{normalized_footprint.get('path') or normalized_footprint['root_uuid']}'; "
+                "retry shortly (refuse, never queue).",
+                retry_after=float(mutation_lease_retry_after_seconds),
+                conflict={
+                    "owner_kind": "mutation_lock", "node_id": region.node_uuid,
+                    "region": region.to_dict(),
+                },
+            )
 
     for tombstone in sweep.live_tombstones:
         if continuation_parent is not None:
@@ -4029,18 +3918,6 @@ async def admit_carto_job(**kwargs: Any) -> dict[str, Any]:
                     kwargs["footprint_basis_sequence"] = refreshed.get("basis_sequence")
                     kwargs["footprint_basis_epoch_id"] = refreshed.get("basis_epoch_id")
                     continue
-                if refusal.kind == "barrier_required":
-                    # S05 (A2): advance the sweep's recovery plans post-lock
-                    # (barrier publication needs the coherence mutex — never
-                    # nested under admission.mutex), then surface the refusal;
-                    # the original admission never resumes from this decision.
-                    from . import mutation_lease_governance as _mlg
-
-                    plans = (refusal.details.get("conflict") or {}).get("recovery_plans") or []
-                    if plans:
-                        await _mlg.advance_mutation_recovery_plans_async(
-                            paths.jobs_root, plans, cancel_check=cancel_check
-                        )
                 raise
     except _PostClaimAdmissionFailure as failure:
         primary = failure.primary_error
