@@ -237,6 +237,11 @@ def test_t4_no_keys_matches_fixed_base(tmp_path):
 @async_test
 async def test_clean_machine_is_byte_identical(tmp_path):
     assert await _boundary_observations(tmp_path) == _BASE_BOUNDARY
+
+
+@async_test
+async def test_boundary_status_retired_fields_are_absent(tmp_path):
+    """N3 deletion fence, separate from the BASE-passing wire control."""
     status = await hard_stop_state(make_lease_env(tmp_path / "absence", ACCOUNT_A).paths)
     assert not hasattr(status, "hard_dirty_equivalent")
     assert not hasattr(status, "blocking_artifacts")
@@ -296,6 +301,11 @@ async def test_t5_no_view_with_holder_refuses(tmp_path):
     }
     assert not (env.jobs_root / "job-candidate.json").exists()
     assert list(gov.governance_paths(env.jobs_root).claims_dir.glob("*.lock.json")) == []
+
+
+def test_empty_registry_without_view_admits(tmp_path):
+    """T5's empty/None preservation control has its own BASE answer."""
+    env = make_lease_env(tmp_path, ACCOUNT_A, nodes=_CACHE.values())
     assert gov.admit_carto_job_locked(**_admit_kwargs(env))["success"] is True
 
 
@@ -395,8 +405,8 @@ async def test_t9_empty_read_neutralization_rejects_t1_and_t8(tmp_path, monkeypa
 @async_test
 async def test_t10_base_shaped_files_and_inert_residue(tmp_path):
     from test_coherence_s02_refresh_claim import _fake_claim
-    from workflowy_mcp.coherence import read_manifest, read_refresh_claim, run_compat_patch, run_full_refresh
-    from workflowy_mcp.coherence.schema import CoherenceManifest, RefreshPublicationClaim, manifest_with_updates, write_manifest
+    from workflowy_mcp.coherence import read_manifest, read_refresh_claim, run_full_refresh
+    from workflowy_mcp.coherence.schema import CoherenceManifest, RefreshPublicationClaim
 
     env = make_lease_env(tmp_path, ACCOUNT_A, nodes=_CACHE.values())
     _fake_claim(env.paths, status="completed")
@@ -418,12 +428,37 @@ async def test_t10_base_shaped_files_and_inert_residue(tmp_path):
     assert new_claim["cut_token"]["barrier_required_lease_ids"] == []
     assert json.loads(env.paths.manifest_path.read_text())["schema_version"] == 1
     assert new_claim["cut_token"]["schema_version"] == 2
+
+
+@async_test
+async def test_t10_nonempty_parser_and_compat_carry_are_preserved(tmp_path):
+    """Nonempty parser/compat-patch preservation, not full-refresh behavior."""
+    from workflowy_mcp.coherence import read_manifest, run_compat_patch
+    from workflowy_mcp.coherence.schema import CoherenceManifest, manifest_with_updates, write_manifest
+
+    env = make_lease_env(tmp_path, ACCOUNT_A, nodes=_CACHE.values())
     old = read_manifest(env.paths)
     write_manifest(env.paths, manifest_with_updates(old, covered_barrier_required_lease_ids=("1" * 32,)),
                    expected_epoch_id=old.epoch_id, expected_head_seq=old.journal_head_seq)
     assert CoherenceManifest.from_dict(read_manifest(env.paths).to_dict()).covered_barrier_required_lease_ids == ("1" * 32,)
     await run_compat_patch(paths=env.paths, patches=[{"id": "file", "name": "renamed"}], snapshot_dir=env.snapshot_dir)
     assert read_manifest(env.paths).covered_barrier_required_lease_ids == ("1" * 32,)
+
+
+@async_test
+async def test_p7_full_refresh_carries_nonempty_inert_field(tmp_path):
+    """P7 new-behavior witness: BASE overwrites this synthetic receipt."""
+    from workflowy_mcp.coherence import read_manifest, run_full_refresh
+    from workflowy_mcp.coherence.schema import manifest_with_updates, write_manifest
+
+    env = make_lease_env(tmp_path, ACCOUNT_A, nodes=_CACHE.values())
+    old = read_manifest(env.paths)
+    write_manifest(env.paths, manifest_with_updates(old, covered_barrier_required_lease_ids=("1" * 32,)),
+                   expected_epoch_id=old.epoch_id, expected_head_seq=old.journal_head_seq)
+
+    async def fetch():
+        return {"nodes": list(_CACHE.values())}
+
     await run_full_refresh(paths=env.paths, fetch=fetch, settle_seconds=0, snapshot_dir=env.snapshot_dir)
     assert read_manifest(env.paths).covered_barrier_required_lease_ids == ("1" * 32,)
 
@@ -521,6 +556,16 @@ def test_t11_retired_plane_and_consult_fence_sensitivity():
         assert _retired_offenders_in([("workflowy_mcp/rogue.py", shape)])
     actor = 'code = "from workflowy_mcp.mutation_lease_governance import mark_mutation_sent as send\\nsend(None)"\nlaunch_actor(code)'
     assert _retired_offenders_in([("tests/rogue.py", actor)], tests=True)
+    multiplied_actor = '''account = "a" * 32
+common = f"ACCOUNT = {account!r}\\n"
+code = common + "from workflowy_mcp.mutation_lease_governance import mark_mutation_sent as send\\nsend(None)"
+launch_actor(code)
+'''
+    assert _retired_offenders_in([("tests/rogue.py", multiplied_actor)], tests=True)
+    popen_actor = '''code = "from workflowy_mcp.mutation_lease_governance import mark_mutation_sent as send\\nsend(None)"
+subprocess.Popen([sys.executable, "-c", code, str(root)])
+'''
+    assert _retired_offenders_in([("tests/rogue.py", popen_actor)], tests=True)
     assert not _retired_offenders_in([("tests/fence.py", 'prohibited = "mark_mutation_sent(None)"')], tests=True)
     assert _retired_offenders_in([("workflowy_mcp/rogue.py", "_HEX_32_RE = None")])
     assert not _retired_offenders_in([("workflowy_mcp/carto_job_governance.py", "_HEX_32_RE = None")])

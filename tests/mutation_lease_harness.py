@@ -259,4 +259,3 @@ def append_tx(
 
 def effects_create(node_dict: Mapping[str, Any]) -> list[SemanticEffect]:
     return [SemanticEffect.node_create(node_dict)]
-

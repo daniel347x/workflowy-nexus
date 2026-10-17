@@ -65,6 +65,10 @@ def _static_value(node, values):
         return values[node.id]
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
         return _static_value(node.left, values) + _static_value(node.right, values)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+        left, right = _static_value(node.left, values), _static_value(node.right, values)
+        if (isinstance(left, str) and isinstance(right, int)) or (isinstance(left, int) and isinstance(right, str)):
+            return left * right
     if isinstance(node, (ast.List, ast.Tuple)):
         return [_static_value(n, values) for n in node.elts]
     if isinstance(node, ast.JoinedStr):
@@ -85,7 +89,7 @@ def _static_value(node, values):
     raise ValueError("not statically assembled")
 
 
-def _actor_sources(tree):
+def _actor_sources(tree, *, with_origins=False):
     """Resolve the retained static actor strings at their executable sinks.
 
     Evidence/prohibited-shape literals are not actors. This is a bounded
@@ -109,16 +113,31 @@ def _actor_sources(tree):
     actors = []
     for call in (n for n in ast.walk(tree) if isinstance(n, ast.Call)):
         name = call.func.id if isinstance(call.func, ast.Name) else getattr(call.func, "attr", "")
-        if not call.args or name not in {"launch_actor", "Popen", "run", "check_call", "check_output"}:
+        if not call.args or name not in {"launch_actor", "run_actor", "launch_subprocess", "Popen", "run", "check_call", "check_output"}:
+            continue
+        argument = call.args[0]
+        if isinstance(argument, (ast.List, ast.Tuple)):
+            # Only the -c payload is code. Interpreter/argv expressions such
+            # as sys.executable and str(path) need not be statically valued.
+            for index, element in enumerate(argument.elts[:-1]):
+                if isinstance(element, ast.Constant) and element.value == "-c":
+                    try:
+                        value = _static_value(argument.elts[index + 1], values)
+                    except (KeyError, ValueError, TypeError):
+                        break
+                    if isinstance(value, str):
+                        actors.append((call.lineno, value) if with_origins else value)
+                    break
             continue
         try:
-            value = _static_value(call.args[0], values)
+            value = _static_value(argument, values)
         except (KeyError, ValueError, TypeError):
             continue
-        if name == "launch_actor" and isinstance(value, str):
-            actors.append(value)
+        if name in {"launch_actor", "run_actor", "launch_subprocess"} and isinstance(value, str):
+            actors.append((call.lineno, value) if with_origins else value)
         elif isinstance(value, list) and "-c" in value:
-            actors.append(value[value.index("-c") + 1])
+            code = value[value.index("-c") + 1]
+            actors.append((call.lineno, code) if with_origins else code)
     return actors
 
 
@@ -227,6 +246,24 @@ def test_rebase_seam_caller_confinement():
 
 def test_one_synchronous_consult():
     assert _held_consult_offenders(_source_pairs()) == []
+
+
+def test_static_actor_sink_coverage():
+    """Every retained Stage-2 launch and the neutral harness/owner -c sink is scanned."""
+    paths = sorted((REPO / "tests").glob("test_stage2_*.py"))
+    paths += [REPO / "tests/mutation_lease_harness.py", REPO / "tests/test_owner_identity_clock_step.py"]
+    for path in paths:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        expected = set()
+        for call in (n for n in ast.walk(tree) if isinstance(n, ast.Call)):
+            name = call.func.id if isinstance(call.func, ast.Name) else getattr(call.func, "attr", "")
+            if name == "launch_actor":
+                expected.add(call.lineno)
+            elif name == "Popen" and call.args and isinstance(call.args[0], (ast.List, ast.Tuple)):
+                if any(isinstance(n, ast.Constant) and n.value == "-c" for n in call.args[0].elts):
+                    expected.add(call.lineno)
+        scanned = {lineno for lineno, _ in _actor_sources(tree, with_origins=True)}
+        assert expected <= scanned, (path.name, sorted(expected - scanned))
 
 
 def test_retired_structural_surface_n1_n7():
