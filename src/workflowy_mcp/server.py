@@ -40824,14 +40824,183 @@ async def _beacon_map_refresh_impl(
 
 
 # @beacon[
+#   id=mcp-api@beacon-check-impl,
+#   slice_labels=nexus--mcp-api,handle-resolution,
+#   kind=ast,
+#   comment=The read-only integrity check behind beacon.check. Takes exactly one target: a node_handle, resolved through _resolve_beacon_graph_handle against the pinned cache and classified FILE / FOLDER / Root: as map.refresh classifies it, or one file_path, resolved through resolve_tool_path(direction=read). Runs the beacon_integrity engine (collect_mapped_beacon_files + run_beacon_check) in a worker thread via _await_thread_to_completion and returns its summary_line, counts and rows with a target record. Fails only with the family's existing codes (node_handle_unresolved, map_target_invalid, beacon_target_unsupported, invalid_parameter_value). No write, lease, refresh, job, Workflowy call or tab (it never reads the suppress list); computes no row, count or summary of its own.,
+# ]
+async def _beacon_check_impl(
+    node_handle: str | None,
+    file_path: str | None,
+    min_severity: str = "warning",
+    max_rows: int = 300,
+) -> dict[str, Any]:
+    """Run the read-only beacon integrity check on one mapped node or one file.
+
+    The handler guarantees exactly one non-blank target. Validation, handle
+    resolution against the pinned operation cache and path resolution run on
+    the event loop; reading, parsing and mapping the files run in a worker
+    thread. Every row, count and the summary line come from
+    ``beacon_integrity``; this front only chooses the files.
+    """
+
+    from .client.api_client_nexus import (
+        _BEACON_LANGUAGE_BY_EXT,
+        _await_thread_to_completion,
+    )
+    from .tool_path_resolution import _display_path as _tool_path_display
+
+    if max_rows < 1:
+        raise _BeaconOperationError(
+            "invalid_parameter_value",
+            f"beacon.check max_rows must be an integer >= 1 (got {max_rows!r}).",
+        )
+    supported = " ".join(sorted(_BEACON_LANGUAGE_BY_EXT))
+
+    if str(node_handle or "").strip():
+        resolved, outcome = _resolve_beacon_graph_handle(node_handle)
+        if not resolved:
+            raise _BeaconOperationError(
+                "node_handle_unresolved",
+                f"node_handle {node_handle!r} did not resolve uniquely to a Workflowy node.",
+                {"candidates": outcome.get("candidates") or []},
+            )
+        cache_by_id = outcome.get("nodes_by_id") or _current_cache_by_id()
+        target = cache_by_id.get(resolved) or {}
+        header = _node_is_path_or_file_header(
+            str(target.get("note") or target.get("no") or "")
+        )
+        kind = None
+        if header:
+            header_kind, value = header
+            if header_kind == "Path" and _path_value_looks_like_any_file(value):
+                kind = "file"
+            elif header_kind == "Root" or header_kind == "Path":
+                kind = "folder"
+        extra = {
+            "node_handle": node_handle,
+            "resolved_uuid": resolved,
+            "header": list(header) if header else None,
+            "name": target.get("name") or target.get("nm"),
+        }
+        if kind is None:
+            raise _BeaconOperationError(
+                "map_target_invalid",
+                "beacon.check node_handle requires a mapped FILE node, a mapped FOLDER node or the source-map Root: node; plain nodes and nodes inside mapped files (symbols, headings) are not check targets.",
+                extra,
+            )
+        ext = os.path.splitext(value)[1].lower()
+        if kind == "file" and ext not in _BEACON_LANGUAGE_BY_EXT:
+            raise _BeaconOperationError(
+                "beacon_target_unsupported",
+                f"beacon.check: the mapped FILE {value!r} has the extension {ext!r}, which no beacon parser or writer reads (supported: {supported}).",
+                extra,
+            )
+        root_abs, report = await _await_thread_to_completion(
+            _beacon_check_run, cache_by_id, resolved, None, min_severity, max_rows
+        )
+        target_record = {
+            "kind": kind,
+            "node_uuid": resolved,
+            "header": list(header),
+            "root_abs": root_abs,
+            "path_record": None,
+        }
+    else:
+        try:
+            resolution = resolve_tool_path(
+                file_path, param="file_path", context="beacon.check", direction="read"
+            )
+        except ToolPathError as exc:
+            raise _BeaconOperationError("invalid_parameter_value", str(exc)) from exc
+        path_extra = {"path_record": resolution.as_dict()}
+        shown = _tool_path_display(resolution)
+        if os.path.isdir(resolution.resolved):
+            raise _BeaconOperationError(
+                "invalid_parameter_value",
+                f"beacon.check file_path {shown} is a directory. Check a folder through its mapped FOLDER node or the source-map Root: node (node_handle): the check then covers exactly the files the map lists, because the .nexusignore rules that decide which files a folder holds exist only inside the map refresh. A file the map does not list yet is checked by its own file_path.",
+                path_extra,
+            )
+        if not os.path.isfile(resolution.resolved):
+            raise _BeaconOperationError(
+                "invalid_parameter_value",
+                f"beacon.check file_path {shown} is not an existing file on the MCP server host.",
+                path_extra,
+            )
+        ext = os.path.splitext(resolution.resolved)[1].lower()
+        if ext not in _BEACON_LANGUAGE_BY_EXT:
+            raise _BeaconOperationError(
+                "beacon_target_unsupported",
+                f"beacon.check file_path {shown} has the extension {ext!r}, which no beacon parser or writer reads (supported: {supported}).",
+                path_extra,
+            )
+        entry = {
+            "abs_path": resolution.resolved,
+            "display_path": resolution.resolved,
+            "node_id": None,
+        }
+        _root_abs, report = await _await_thread_to_completion(
+            _beacon_check_run, None, None, entry, min_severity, max_rows
+        )
+        target_record = {
+            "kind": "file",
+            "node_uuid": None,
+            "header": None,
+            "root_abs": None,
+            "path_record": resolution.as_dict(),
+        }
+
+    return {
+        "success": True,
+        "operation": "beacon.check",
+        "summary_line": report["summary_line"],
+        "target": target_record,
+        "counts": report["counts"],
+        "rows": report["rows"],
+        "rows_truncated": report["rows_truncated"],
+        "min_severity": report["min_severity"],
+    }
+
+
+def _beacon_check_run(
+    cache_by_id: dict[str, dict[str, Any]] | None,
+    node_id: str | None,
+    file_entry: dict[str, Any] | None,
+    min_severity: str,
+    max_rows: int,
+) -> tuple[str | None, dict[str, Any]]:
+    """Worker-thread body of ``beacon.check``: returns ``(root_abs, report)``.
+
+    Node form: the engine collects the FILE nodes the pinned cache lists under
+    ``node_id`` and checks them. Path form: the one ``file_entry``.
+    """
+
+    from .beacon_integrity import collect_mapped_beacon_files, run_beacon_check
+
+    if file_entry is not None:
+        return None, run_beacon_check(
+            [file_entry], repo_root=None, min_severity=min_severity, max_rows=max_rows
+        )
+    entry = collect_mapped_beacon_files(cache_by_id, node_id)
+    return entry["root_abs"], run_beacon_check(
+        entry["files"],
+        repo_root=entry["root_abs"],
+        missing=entry["missing"],
+        skipped=entry["skipped"],
+        min_severity=min_severity,
+        max_rows=max_rows,
+    )
+
+
+# @beacon[
 #   id=mcp-api@build-beacon-registry,
 #   role=build_beacon_registry(),
 #   slice_labels=nexus--mcp-api,nexus--tags,ra-read-text-snippet,
 #   kind=ast,
-#   comment=Assembly point for the six-operation public Beacon family. Re-fronts live mapped-source reads, disk-only Q3/sync mutation, and validated async map refresh while the registry owns schemas, aliases, effects, errors, and describe output.,
+#   comment=Assembly point for the seven-operation public Beacon family. Re-fronts live mapped-source reads, the read-only beacon.check integrity report, disk-only Q3/sync mutation, and validated async map refresh while the registry owns schemas, aliases, effects, errors, and describe output.,
 # ]
 def build_beacon_registry() -> OperationRegistry:
-    """Build the six-operation public ``beacon`` family registry."""
+    """Build the seven-operation public ``beacon`` family registry."""
 
     SUP = (
         "SUPPRESSION: symbol resolution ignores subtrees under a global-suppress tag "
@@ -40843,7 +41012,7 @@ def build_beacon_registry() -> OperationRegistry:
         "beacon",
         "Disk-backed Cartographer source-map reads, mapping, and beacon metadata mutation; a mapped symbol needs no beacon block merely to be read.\n\n"
         "⚠️ DANGER — map.refresh launches a detached, bulk Workflowy-rewriting job whose write volume multiplies (one inserted symbol ≈ up to N sequential move calls). Over-use HAS CAUSED a full account-level write-lockout (403 WFB(3)). NEVER loop it, NEVER launch overlapping refreshes, and NEVER re-fire because the cache still looks stale — poll system.job.status instead (a stale cache is NOT a failed refresh). Prefer ONE whole-repository refresh over many per-file refreshes; non-overlapping repositories MAY run concurrently (all writes are globally paced account-wide), but you rarely need to.\n\n"
-        "🙈 SUPPRESSION — symbol resolution (snippet, resolve, tags.ensure, tags.remove) ignores every subtree under a global-suppress tag (#wfy-suppress, the extension option f8_global_never_expand_tags): suppressed candidates are dropped before the 0/1/N decision, so a suppressed duplicate never makes a symbol ambiguous. To hide a repository or a file copy from resolution, put #wfy-suppress on an ancestor and refresh the cache once; to change beacons inside a suppressed subtree, unsuppress it first (or rename the tag, e.g. #wfy-suppress-old). The list is read from the connected Workflowy tab; symbol resolution fails loudly when no tab is connected. Other disambiguators: file_path (one file), and root_handles (batch writes on tags.ensure/tags.remove; on snippet/resolve they scope symbol resolution beneath given roots). sync_node and map.refresh target node handles, not symbols, and are unaffected."
+        "🙈 SUPPRESSION — symbol resolution (snippet, resolve, tags.ensure, tags.remove) ignores every subtree under a global-suppress tag (#wfy-suppress, the extension option f8_global_never_expand_tags): suppressed candidates are dropped before the 0/1/N decision, so a suppressed duplicate never makes a symbol ambiguous. To hide a repository or a file copy from resolution, put #wfy-suppress on an ancestor and refresh the cache once; to change beacons inside a suppressed subtree, unsuppress it first (or rename the tag, e.g. #wfy-suppress-old). The list is read from the connected Workflowy tab; symbol resolution fails loudly when no tab is connected. Other disambiguators: file_path (one file), and root_handles (batch writes on tags.ensure/tags.remove; on snippet/resolve they scope symbol resolution beneath given roots). sync_node, map.refresh and check target node handles (check also an absolute file path), not symbols, and are unaffected."
         + _BEACON_FAMILY_SENTENCE_SERVER,
         handle_grammar=(
             "source_handle = mapped source symbol | mapped-node UUID | its 8-hex segment "
@@ -40895,6 +41064,33 @@ def build_beacon_registry() -> OperationRegistry:
             # runs; a mistyped or ambiguous root is a typed parameter error,
             # never a generic operation_failed.
             return _beacon_error_result(registry, "resolve", exc)
+
+    async def _check(params: dict[str, Any]) -> dict[str, Any]:
+        has_node = bool(str(params.get("node_handle") or "").strip())
+        has_path = bool(str(params.get("file_path") or "").strip())
+        if has_node == has_path:
+            spec = registry.resolve("check")
+            return make_error(
+                family="beacon",
+                operation="beacon.check",
+                code="invalid_parameter_combination",
+                message=(
+                    "beacon.check requires exactly one target, "
+                    + ("but both were given: " if has_node else "but neither was given: ")
+                    + "node_handle (a mapped FILE node, a mapped FOLDER node or the "
+                    "source-map Root: node) or file_path (an absolute path to one file)."
+                ),
+                operation_spec=spec,
+            )
+        try:
+            return await _beacon_check_impl(
+                params.get("node_handle"),
+                params.get("file_path"),
+                str(params.get("min_severity") or "warning"),
+                int(params.get("max_rows", 300)),
+            )
+        except _BeaconOperationError as exc:
+            return _beacon_error_result(registry, "check", exc)
 
     async def _tags(
         params: dict[str, Any], *, mode: str, verb: str
@@ -41118,6 +41314,146 @@ def build_beacon_registry() -> OperationRegistry:
             handler=_resolve,
             param_aliases={"symbol": "source_handle"},
             domain_error_codes=("invalid_parameter_value",),
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="beacon",
+            verb="check",
+            cache_backed=True,
+            summary=(
+                "Report every beacon problem in one file, a mapped FOLDER, or a "
+                "whole source-map Root (duplicate ids, blocks Cartographer drops "
+                "or the tag writer cannot anchor, malformed blocks, unsafe or "
+                "empty comments), read from disk: no write, no refresh, no "
+                "lease, no tab."
+            ),
+            side_effects=("pure_read",),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {
+                    "node_handle": {
+                        "type": "string",
+                        "description": (
+                            "A mapped FILE node, a mapped FOLDER node or the source-map "
+                            "Root: node: exact UUID | its 8-hex first segment | unique "
+                            "longer prefix | [ap:CORE]. Exactly one of node_handle / file_path."
+                        ),
+                    },
+                    "file_path": {
+                        "type": "string",
+                        "description": (
+                            "An absolute path to ONE file, mapped or not (a folder is "
+                            "checked through its mapped FOLDER or Root: node). Exactly one "
+                            "of node_handle / file_path. " + _TOOL_PATH_HOST_RULE
+                        ),
+                    },
+                    "min_severity": {
+                        "type": "string",
+                        "enum": ["error", "warning", "info"],
+                        "description": "Lowest severity listed in rows (default warning); rows below it are counted, not listed.",
+                    },
+                    "max_rows": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Most rows listed (default 300): errors are kept first, then warnings, then info; rows_truncated counts the cut.",
+                    },
+                },
+                "additionalProperties": False,
+            },
+            returns={
+                "description": (
+                    "A report dict: {success: true, operation: 'beacon.check', summary_line, "
+                    "target: {kind: 'file'|'folder', the resolved node's UUID, header: [kind, value] (the node's Path:/Root: header), root_abs, path_record}, "
+                    "counts: {files_checked, files_skipped, files_missing, files_unreadable, files_with_problems, by_severity: {error, warning, info}, by_code}, "
+                    "rows, rows_truncated, min_severity}. A node_handle call fills the target's UUID, header and root_abs (the source-map root); "
+                    "a file_path call fills path_record (requested/resolved/translated/host) and leaves the others null. "
+                    "A report with problems is still success: true (the check succeeded); success: false is only a verb error (a bad target or parameter). "
+                    "SUMMARY LINE: 'N files · E errors · W warnings · I info', then in parentheses either the one error/warning row as 'file:line code — message' "
+                    "(message cut to 110 characters) or, with several, the distinct error codes then warning codes with counts ('code ×n', at most four, then ', ...'); "
+                    "with none, the base alone. counts and summary_line always cover every row, whatever min_severity hides. "
+                    "ROWS: {file (relative to the source-map root on a node call; the resolved path on a file_path call), line (1-based; 0 = the whole file), code, severity, "
+                    "view (file | parser | mapper | writer | comment), authority (the existing function whose rule the row reports: the check defines no rule of its own), "
+                    "beacon_id, message (one sentence naming the block and the consequence), detail}. "
+                    "CODES (22). Errors: file_unreadable (the file cannot be read as UTF-8: neither Cartographer nor the tag writers can use it); "
+                    "mapper_parse_error (Cartographer's outline builder failed: no beacon in the file, or in that Vue section, reaches the map); "
+                    "unterminated_block (no closing ] line: the parser reads to the end of the file and every later beacon in it is invisible); "
+                    "unknown_kind (kind= is neither ast nor span: the block is skipped and does not exist for Cartographer or the writers); "
+                    "missing_id (no id=: Markdown drops the block; other languages map it under a fallback name the writer cannot address); "
+                    "duplicate_id (two or more blocks share the id: the refresh adds a duplicate-warning node and tags.ensure/remove refuse with ambiguous_beacon_id); "
+                    "block_not_mapped (no mapped node carries the block's id: Cartographer drops it silently); "
+                    "two_blocks_one_symbol (one mapped node carries two or more beacon records); "
+                    "block_end_mismatch (the tag writer's block extent is missing or ends elsewhere than the parser's: tags.ensure/remove refuse or rewrite the wrong lines); "
+                    "writer_anchor_mismatch (Cartographer attaches the block to a symbol the writer's anchor rule does not reach: tags.ensure on it refuses with beacon_identity_conflict; "
+                    "an ordinary line between block and symbol, or a block that lost its closing ] and ran into the next block); "
+                    "writer_anchor_ambiguous (two or more blocks anchor one symbol for the writer: ambiguous_beacon_anchor); "
+                    "writer_target_ambiguous (the symbol's qualified name names several outline nodes: ambiguous_beacon_anchor). "
+                    "Warnings: file_missing (folder checks: the map lists a FILE node but nothing is on disk at its path); "
+                    "unknown_field_key (a line starting with a key= outside the beacon field keys is glued onto the previous field, or ignored before the first); "
+                    "kind_changed_by_mapper (an explicit kind= maps as the other kind: a Markdown ast block with no later heading becomes a span); "
+                    "no_slice_labels (the beacon maps with no label: it is in no slice). "
+                    "Info: legacy_field (role= is deprecated; comments= is read as comment=); "
+                    "slice_labels_derived (no slice_labels=: Cartographer derived the label from role or the id prefix); "
+                    "span_without_close (an open-only span: legitimate per the grammar; it runs to the end of the file); "
+                    "orphan_close (a close candidate the parser examined and matched to no span opener: inert for Cartographer and the writers); "
+                    "comment_rejected (the comment would be refused if sent as a new comment; on disk it maps and is kept as is; the validator's message says why); "
+                    "empty_comment (the block has no comment). "
+                    "MIN_SEVERITY / MAX_ROWS: rows below min_severity (default warning) are counted, not listed; min_severity: 'info' lists the info rows, "
+                    "empty comments (empty_comment) among them. When more rows qualify than max_rows (default 300), every error is kept first, then warnings, then info, "
+                    "the kept rows are returned sorted by file and line, and rows_truncated counts the cut. "
+                    "A CLOSE-ID TYPO shows as two rows together, span_without_close on the opener and orphan_close on the close (MasterSpec R3): both rows are info; "
+                    "list them with min_severity: 'info'. The exception: when the mistyped close sits on the line directly after another close block (T2.10), "
+                    "the parser's pass never examines it, so only span_without_close appears. "
+                    "FOLDER COVERAGE: a FOLDER or Root: check covers exactly the FILE nodes the current map lists beneath the node (T3.1/T3.2): "
+                    "files created since the last refresh are not part of it (check each by file_path), and a raw disk folder path is refused, "
+                    "because the .nexusignore rules exist only inside the refresh. Files with an extension no beacon writer reads are skipped and counted (files_skipped). "
+                    "READ-ONLY: the check never writes (no disk write, no Workflowy write, no cache patch), never refreshes, takes no lease, starts no job and needs no "
+                    "Workflowy tab; the files are read in a worker thread, so other clients keep being served during a whole-repository sweep. "
+                    "Use it, not beacon.map.refresh, to find beacon problems: map.refresh writes Workflowy and, on claimed runs, rewrites source. "
+                    "The writer-view codes predict beacon.tags.ensure/remove refusals before you send them. "
+                    "TIER NOTES (what a quiet result does not prove). "
+                    "VUE (T2.8): template and style blocks are outside the tag writer's capability (operation_not_supported_for_target), so no writer-view code is "
+                    "reported for them; their parser and mapper codes still are. "
+                    "CLOSE CANDIDATES (T2.10): the parsers' close test is a substring test, so a code or prose line that mentions the close marker inside a span, "
+                    "before its real close, can end that span there for Cartographer and the tag writer alike, and the check does not report it; "
+                    "otherwise, when the parser's pass examines it, such a line is an orphan_close info row (T2.10 names the lines it never examines). "
+                    "MARKDOWN (T2.4): a Markdown block that lost its closing --> and is followed later by a stray --> (a prose arrow, an HTML comment, a mermaid edge) "
+                    "passes at default severity: a kind=ast block shows only a kind_changed_by_mapper warning that names no cause, a kind=span block nothing. "
+                    "Meanwhile Cartographer drops the headings in between, and the tag writer's extent covers them, so tags.ensure/remove on that block would rewrite "
+                    "or delete them (recoverable from git): before writing to a Markdown block, make sure it closes on its own -->. "
+                    "STRINGS, DOCSTRINGS AND FIXTURES (T2.1): beacon syntax inside strings, docstrings and test fixtures produces rows, because Cartographer parses "
+                    "such text as beacon blocks, so the rows are true to its parse. They are recognised by their line, which falls inside a string literal, a docstring "
+                    "or a test fixture, and typically by their code: unknown_kind from a quoted 'kind=ast|span', missing_id, block_not_mapped, or an unterminated_block "
+                    "that reads to the end of the file. Leave such a row when it is a deliberate example whose effect stays inside it. Reword the example so the parser "
+                    "no longer opens a block when its effect reaches real beacons, as an unterminated_block does by hiding every later beacon in the file. "
+                    "NEXUS itself is the outlier: at the time of writing 20 of its 24 default-listed errors are fixture or docstring text; the 4 real ones are "
+                    "f8_slice_policy.py lines 1 and 764, transforms.py line 1 and server.py line 25197. "
+                    "The rest of the tiers, and how to fix each code: docs/BEACON-CHECK.md. "
+                    "ADVISORY FRAMING (system-state conditions): the standard read finalizer may add ONE coherence_advisory entry to this dict per active "
+                    "system-state warning/error condition (e.g. a coherence failure notice); it is framing, NOT part of the report — take it seriously and "
+                    "report it to the user whenever it appears."
+                )
+            },
+            examples=(
+                {"call": {"verb": "check", "params": {"node_handle": "[ap:K7M2QF]"}}},
+                {"call": {"verb": "check", "params": {"file_path": "/mnt/e/repo/src/app.py", "min_severity": "info"}}},
+            ),
+            related=("beacon.map.refresh", "beacon.tags.ensure", "beacon.snippet"),
+            handler=_check,
+            # `path` -> file_path is the shared tolerated slip
+            # (_TOLERATED_KEY_SLIPS), which a declared alias may not repeat.
+            param_aliases={"node_id": "node_handle", "root_uuid": "node_handle"},
+            domain_error_codes=(
+                "node_handle_unresolved",
+                "map_target_invalid",
+                "beacon_target_unsupported",
+                "invalid_parameter_value",
+            ),
+            describe_suffix=(
+                " Reference: docs/BEACON-CHECK.md (every code with how to fix it, "
+                "and what a quiet result does not prove)."
+            ),
         )
     )
 
