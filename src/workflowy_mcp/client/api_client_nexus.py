@@ -6709,6 +6709,261 @@ def _prepare_carto_source_file(path, repo_root, *, dry_run, claimed):
             "messages": messages}
 
 
+def _prepare_carto_file_facts(flat_nodes, file_node_id, nodes_by_id_cache, source_path_override):
+    """Classify the exported FILE and disk path on explicit immutable data."""
+    # PRE-REFRESH ETHER DUPLICATE DIAGNOSTIC (not user-facing).
+    try:
+        duplicates = _detect_duplicate_ether_beacon_ids(flat_nodes)
+        for beacon_id, rows in duplicates.items():
+            message = (
+                f"Pre-refresh Workflowy subtree contains duplicate beacon id {beacon_id!r} "
+                f"claimed by {len(rows)} nodes. This is diagnostic only; "
+                f"user-facing duplicate-id warnings are based on the current disk parse."
+            )
+            _log_to_file_helper(f"DIAGNOSTIC: {message} matches={rows}", "reconcile")
+            log_event(f"DIAGNOSTIC: {message}", "BEACON")
+    except Exception as exc:  # noqa: BLE001
+        log_event(
+            "refresh_file_node_beacons: pre-refresh duplicate-beacon-id diagnostic failed "
+            f"for file_node_id={file_node_id}: {exc}", "BEACON",
+        )
+    file_node = next((node for node in flat_nodes if str(node.get("id")) == str(file_node_id)), None)
+    if not file_node:
+        raise NetworkError(f"File node {file_node_id} not present in exported subtree (incremental scaffold)")
+    note_text = str(file_node.get("note") or "")
+    eligible_file_header_refresh = False
+    pending_path_segment = None
+    if source_path_override:
+        source_path, repo_root_abs = source_path_override, None
+        log_event(
+            "refresh_file_node_beacons (incremental): using source_path_override "
+            f"={source_path!r} for node {file_node_id} (no Path: header expected)", "BEACON",
+        )
+    else:
+        source_path = parse_path_or_root_from_note(note_text)
+        dummy_saved_path = None
+        if not source_path:
+            dummy_saved_path = _extract_dummy_path_from_metadata_block(note_text)
+            if dummy_saved_path:
+                source_path, repo_root_abs = dummy_saved_path, None
+                log_event(
+                    "refresh_file_node_beacons (incremental): using F12+4 dummy-block "
+                    f"absolute Path: {source_path!r} for node {file_node_id} "
+                    "(saved-generated-file regime; no portability rewrite)", "BEACON",
+                )
+        if not source_path:
+            raise NetworkError(f"File node {file_node_id} note is missing 'Path:'/'Root:' line; cannot build incremental map")
+        if not dummy_saved_path:
+            if not nodes_by_id_cache:
+                raise NetworkError(
+                    "refresh_file_node_beacons: /nodes-export cache unavailable; cannot resolve relative Path:/Root: "
+                    f"for file_node_id={file_node_id}"
+                )
+            try:
+                resolved_path = resolve_cartographer_path_from_node(
+                    node_id=str(file_node_id), nodes_by_id=nodes_by_id_cache,
+                )
+            except Exception as exc:  # noqa: BLE001
+                raise NetworkError(
+                    "refresh_file_node_beacons: failed to resolve Cartographer Path:/Root: to absolute path "
+                    f"for file_node_id={file_node_id}: {exc}"
+                ) from exc
+            source_path = str(resolved_path.get("abs_path") or "")
+            repo_root_abs = resolved_path.get("root_abs")
+            header = _extract_path_header_from_note(note_text)
+            eligible_file_header_refresh = (header[0] if header else None) == "Path"
+            if repo_root_abs and eligible_file_header_refresh:
+                segment = os.path.basename(str(source_path).rstrip("\\/"))
+                if segment:
+                    pending_path_segment = segment
+    if not os.path.exists(source_path):
+        raise NetworkError(
+            "Cartographer source path does not exist on disk after resolution: "
+            f"{source_path!r} (file_node_id={file_node_id}). "
+            "Refusing to run F12 refresh to avoid destructive deletes."
+        )
+    return {"file_node": file_node, "note_text": note_text,
+            "source_path": source_path, "repo_root_abs": repo_root_abs,
+            "eligible_file_header_refresh": eligible_file_header_refresh,
+            "pending_path_segment": pending_path_segment,
+            "is_directory": os.path.isdir(source_path)}
+
+
+# @beacon[
+#   id=carto-runtime@plan-file-refresh,
+#   slice_labels=ra-carto-jobs,ra-reconcile,
+#   kind=ast,
+#   comment=Runs FILE header comparisons parse-sentinel matching duplicate diagnostics and identity seeding on owned data; yields each existing diagnostic write before later seeding so the owning loop retains original send and failure order; returns the exact source plan without a client or callback.,
+# ]
+def _plan_carto_file_refresh(parsed, ether_tree, metadata):
+    """Sequential data planner; fulfill each diagnostic yield before resuming.
+
+    The yield preserves earlier diagnostic writes if later seeding fails. No
+    client or write callback enters the frame, including on no-op/dry runs.
+    """
+    cartographer = _import_cartographer_module()
+    file_map, new_children = parsed["file_map"], parsed["new_children"]
+    file_node_id, file_node = metadata["file_node_id"], metadata["file_node"]
+    note_text, source_path = metadata["note_text"], metadata["source_path"]
+    repo_root_abs = metadata["repo_root_abs"]
+    eligible_file_header_refresh = metadata["eligible_file_header_refresh"]
+    pending_path_segment = metadata["pending_path_segment"]
+    diagnostic_parent_id, dry_run = metadata["diagnostic_parent_id"], metadata["dry_run"]
+    nodes_by_id_cache, flat_nodes = metadata["nodes_by_id_cache"], metadata["flat_nodes"]
+    refresh_warnings = []
+    ether_root = None
+    if ether_tree and len(ether_tree) == 1:
+        ether_root = ether_tree[0]
+    else:
+        for candidate in ether_tree or []:
+            if str(candidate.get("id")) == str(file_node_id):
+                ether_root = candidate
+                break
+    if ether_root is None:
+        ether_root = {"id": str(file_node_id), "name": file_node.get("name"),
+                      "note": note_text, "children": []}
+    pending_file_note = None
+    merged_file_note = None
+    if eligible_file_header_refresh:
+        fresh_map_note = str(file_map.get("note") or "")
+        match = re.search(r"^LINE COUNT:\s*(\d+)\s*$", fresh_map_note, re.MULTILINE)
+        if match is None:
+            raise NetworkError(
+                "refresh_file_node_beacons: map_codebase produced no usable LINE COUNT header "
+                f"for {source_path} (file_node_id={file_node_id}); refusing to finish with a stale FILE header"
+            )
+        merged_file_note = _merge_file_note_header(note_text, int(match.group(1)), pending_path_segment)
+        if merged_file_note is None:
+            raise NetworkError(
+                "refresh_file_node_beacons: FILE header merge refused the existing note "
+                f"for {source_path} (file_node_id={file_node_id}); refusing to finish with a stale FILE header"
+            )
+        if merged_file_note != note_text:
+            pending_file_note = merged_file_note
+    if diagnostic_parent_id and new_children:
+        parse_error_nodes, kept_children = [], []
+        for child in new_children:
+            if _is_cartographer_parse_error_sentinel(str(child.get("name") or "")):
+                parse_error_nodes.append(child)
+            else:
+                kept_children.append(child)
+        if parse_error_nodes:
+            new_children = kept_children
+            if not dry_run:
+                for pe in parse_error_nodes:
+                    raw_note = str(pe.get("note") or "")
+                    diag_name = f"🚨 Parse error: {os.path.basename(source_path)}"
+                    diag_note = f"File: {source_path}\n---\n{raw_note}".rstrip()
+                    existing_id = None
+                    if nodes_by_id_cache:
+                        target_parent, needle = str(diagnostic_parent_id), f"File: {source_path}"
+                        for node in nodes_by_id_cache.values():
+                            if str(node.get("parent_id") or node.get("parentId")) != target_parent:
+                                continue
+                            if "parse error" not in str(node.get("name") or "").casefold():
+                                continue
+                            if needle in str(node.get("note") or node.get("no") or ""):
+                                existing_id = str(node.get("id"))
+                                break
+                    yield {"existing_id": existing_id, "diag_name": diag_name, "diag_note": diag_note}
+    source_root = {"name": file_node.get("name") or "",
+                   "note": merged_file_note if merged_file_note is not None else note_text,
+                   "children": new_children}
+    try:
+        display_path = None
+        try:
+            if repo_root_abs and hasattr(cartographer, "_portable_relpath"):
+                display_path = cartographer._portable_relpath(source_path, str(repo_root_abs))
+        except Exception:
+            display_path = None
+        if not display_path:
+            display_path = os.path.basename(str(source_path).replace("\\", "/").rstrip("/")) or str(source_path)
+        for beacon_id, rows in _detect_duplicate_source_beacon_ids(source_root).items():
+            message = (
+                f"Duplicate beacon id {beacon_id!r} appears {len(rows)} times in "
+                f"the current disk parse of {display_path}. F12 identity-matches "
+                f"by beacon id, so a within-file duplicate makes the match ambiguous "
+                f"and can cause CREATE+DELETE+reorder churn (non-idempotent F12+1). "
+                f"Fix: give each @beacon block in that file a unique id, then F12 again."
+            )
+            refresh_warnings.append({"type": "duplicate_source_beacon_id", "severity": "warning",
+                                     "file_node_id": str(file_node_id), "file": display_path,
+                                     "source_path": str(source_path), "beacon_id": beacon_id,
+                                     "matches": rows, "message": message})
+            _log_to_file_helper(f"WARNING: {message} matches={rows}", "reconcile")
+            log_event(f"WARNING: {message}", "BEACON")
+    except Exception as exc:  # noqa: BLE001
+        log_event(
+            "refresh_file_node_beacons: source duplicate-beacon-id detection failed "
+            f"for file_node_id={file_node_id} path={source_path!r}: {exc}", "BEACON",
+        )
+    try:
+        if hasattr(cartographer, "reconcile_trees_cartographer"):
+            cartographer.reconcile_trees_cartographer(source_root, ether_root)
+        else:
+            cartographer.reconcile_trees(source_root, ether_root)
+    except Exception as exc:  # noqa: BLE001
+        raise NetworkError(f"reconcile_trees(source_root, ether_root) failed in incremental scaffold: {exc}") from exc
+    carto_identity_seed_report = {}
+    try:
+        seed_report = source_root.get("_carto_identity_seed_report")
+        if isinstance(seed_report, dict):
+            carto_identity_seed_report = seed_report
+            if seed_report.get("ambiguous_count") or seed_report.get("preserve_count") or seed_report.get("error"):
+                rows = seed_report.get("ambiguous") if isinstance(seed_report.get("ambiguous"), list) else []
+                keys = [str(row.get("key")) for row in rows if isinstance(row, dict) and row.get("key")]
+                display_keys = ", ".join(keys[:5])
+                if len(keys) > 5:
+                    display_keys += f", ...(+{len(keys) - 5} more)"
+                if not display_keys:
+                    display_keys = "-"
+                message = (
+                    "Cartographer identity seeding reported ambiguity/error while preparing F12 reconcile: "
+                    f"seeded={seed_report.get('seeded_count', 0)} "
+                    f"ambiguous={seed_report.get('ambiguous_count', 0)} "
+                    f"preserve={seed_report.get('preserve_count', 0)} "
+                    f"ambiguous_keys={display_keys} "
+                    f"error={seed_report.get('error')!r}"
+                )
+                refresh_warnings.append({"type": "cartographer_identity_seed_report", "severity": "warning",
+                                         "file_node_id": str(file_node_id), "source_path": str(source_path),
+                                         "message": message, "report": seed_report})
+                _log_to_file_helper(f"WARNING: {message}", "reconcile")
+                log_event(f"WARNING: {message}", "BEACON")
+    except Exception as exc:  # noqa: BLE001
+        log_event(
+            "refresh_file_node_beacons: failed to read Cartographer identity seed report "
+            f"for file_node_id={file_node_id}: {exc}", "BEACON",
+        )
+    original_ids_seen = {str(node.get("id")) for node in flat_nodes if node.get("id")}
+    explicitly_preserved_ids = set()
+    try:
+        for node_id in carto_identity_seed_report.get("preserve_ids", []) or []:
+            if node_id:
+                explicitly_preserved_ids.add(str(node_id))
+    except Exception:
+        pass
+    source_json = {"export_root_id": str(file_node_id), "export_root_name": file_node.get("name"),
+                   "export_root_children_status": "complete", "nodes": source_root.get("children") or [],
+                   "original_ids_seen": sorted(original_ids_seen),
+                   "explicitly_preserved_ids": sorted(explicitly_preserved_ids),
+                   "carto_identity_seed_report": carto_identity_seed_report}
+    return {"source_json": source_json, "pending_file_note": pending_file_note, "warnings": refresh_warnings}
+
+
+def _advance_carto_file_plan(plan):
+    """One joined data advance; never expose StopIteration through a Future."""
+    try:
+        return False, next(plan)
+    except StopIteration as done:
+        return True, done.value
+
+
+def _log_carto_source_messages(messages):
+    for message in messages:
+        log_event(message, "BEACON")
+
+
 def _index_carto_export_nodes(all_nodes):
     return {str(node.get("id")): node for node in all_nodes if node.get("id")}
 
@@ -15968,7 +16223,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ refresh_file_node_beacons(self, file_node_id: str),
     #   slice_labels=ra-reconcile,ra-logging,ra-carto-jobs,nexus--config,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Shared per-file F12+1 primitive for daemon work and retained legacy workers; effective FILE selection uses the pure job-region root resolver and per-file weave logging enters a task-local token scope reset in finally. U5 root-validity still raises NetworkError on a missing path even in dry_run and directory rerouting retains the folder guard. The one child reconcile keeps the configured delete threshold and explicit per-run force never defaulting True. After parsing an eligible ordinary FILE its fresh LINE COUNT is merged into exactly one note-only update before child reconcile; owned header and suffix rules legacy Source-SHA1 removal and deferred Path migration are unchanged. Overrides saved MD_PATH dummy blocks Root or directory targets and dry runs never update that header and missing or invalid fresh counts still fail loudly.,
+    #   comment=Shared per-file F12+1 primitive joins data-only facts hierarchy source preparation and sequential planning on its same-authority immutable view; diagnostic sends stay on-loop before later seeding header update and reconcile and weave scope resets in finally. U5 missing-source and folder-rerouting guards remain; child reconcile retains configured delete threshold and explicit per-run force. Eligible FILE headers receive exactly one preserved-suffix count merge before reconcile; overrides saved MD_PATH Root directory and dry targets keep their existing exemptions and bad fresh counts fail loudly.,
     # ]
     async def refresh_file_node_beacons(
         self,
@@ -15991,6 +16246,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
           to apply an incremental plan for this FILE node (no full rebuild).
         - Persists the per-file ``source_json`` to ``temp/cartographer_file_refresh``
           for inspection and debugging.
+        - Joins data-only facts, hierarchy, source hygiene/parse and sequential
+          planning phases. Diagnostic sends remain in this task before any
+          later identity-seeding failure; no client or cancel callback enters
+          those workers. Artifact/progress placement is a separate phase.
 
         If the incremental pipeline fails for any reason, the failure is raised
         with probe metadata and traceback so the owning CARTO job becomes visibly
@@ -16051,10 +16310,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 use_cache=True,
                 force_refresh=False,
             )
-            all_nodes_cache = raw_cache.get("nodes", []) or []
-            nodes_by_id_cache: dict[str, dict[str, Any]] = {
-                str(n.get("id")): n for n in all_nodes_cache if n.get("id")
-            }
+            from ..coherence.operation_cache import current_operation_cache
+            snapshot = current_operation_cache(required=False)
+            if snapshot is not None and snapshot.owner is (getattr(self, "_cache_view_publisher", None) or self):
+                nodes_by_id_cache = snapshot.view.nodes_by_id
+            else:
+                nodes_by_id_cache = await run_carto_cpu(
+                    "file:index", _index_carto_export_nodes, raw_cache.get("nodes", []) or [],
+                )
         except Exception:
             nodes_by_id_cache = {}
 
@@ -16073,9 +16336,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             resolved_from_descendant = True
 
         try:
-            import importlib
             import json as json_module
-            import copy
             import datetime
 
             # 1) Export the FILE subtree to discover current structure and Path
@@ -16092,167 +16353,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     f"File node {file_node_id} not found or has empty subtree (incremental scaffold)",
                 )
 
-            # PRE-REFRESH ETHER DUPLICATE DIAGNOSTIC (not user-facing).
-            # This scans the EXISTING Workflowy FILE subtree. That is useful
-            # instrumentation for reconcile ambiguity, but it is NOT the right
-            # state to surface as a CARTO warning: F12+1 is disk -> Workflowy,
-            # so the pre-refresh Workflowy export can lag the disk by one run
-            # (miss a just-created disk duplicate, then falsely report it after
-            # disk has been fixed). User-facing duplicate-id warnings are emitted
-            # below from the freshly parsed disk-derived source tree instead.
-            try:
-                _dup_beacons = _detect_duplicate_ether_beacon_ids(flat_nodes)
-                for _bid, _rows in _dup_beacons.items():
-                    _dmsg = (
-                        f"Pre-refresh Workflowy subtree contains duplicate beacon id {_bid!r} "
-                        f"claimed by {len(_rows)} nodes. This is diagnostic only; "
-                        f"user-facing duplicate-id warnings are based on the current disk parse."
-                    )
-                    _log_to_file_helper(f"DIAGNOSTIC: {_dmsg} matches={_rows}", "reconcile")
-                    log_event(f"DIAGNOSTIC: {_dmsg}", "BEACON")
-            except Exception as _dup_e:  # noqa: BLE001
-                # Detection is best-effort; never let it break the refresh.
-                log_event(
-                    f"refresh_file_node_beacons: pre-refresh duplicate-beacon-id diagnostic failed "
-                    f"for file_node_id={file_node_id}: {_dup_e}",
-                    "BEACON",
-                )
-
-            file_node: dict[str, Any] | None = None
-            for n in flat_nodes:
-                if str(n.get("id")) == str(file_node_id):
-                    file_node = n
-                    break
-
-            if not file_node:
-                raise NetworkError(
-                    f"File node {file_node_id} not present in exported subtree (incremental scaffold)",
-                )
-
-            note_text = str(file_node.get("note") or "")
-
-            # FILE-NOTE HEADER FRESHNESS (Dan 2026) eligibility, captured while
-            # the note/header is classified below. True ONLY for an ordinary
-            # FILE: a strict line-0 ``Path:`` header reached WITHOUT
-            # source_path_override (F12+4 temporary split) and WITHOUT the
-            # saved MD_PATH dummy block, and not rerouted to the folder sync.
-            # ``pending_path_segment`` carries the deferred portability segment
-            # migration for _merge_file_note_header (one preserved-suffix note
-            # write before reconcile, replacing the old lossy whole-note
-            # rewrite). Special targets never set eligibility and keep their
-            # existing untouched-note behavior.
-            eligible_file_header_refresh = False
-            pending_path_segment: str | None = None
-
-            if source_path_override:
-                # TEMPORARY-FILE OVERRIDE PATH (F12+4 markdown-inside-markdown).
-                # The node has no Path:/Root: header; use the explicit throwaway
-                # .md path verbatim. No portability rewrite (the file is deleted
-                # right after this reconcile), no enclosing-file resolution.
-                source_path = source_path_override
-                repo_root_abs = None
-                log_event(
-                    "refresh_file_node_beacons (incremental): using source_path_override "
-                    f"={source_path!r} for node {file_node_id} (no Path: header expected)",
-                    "BEACON",
-                )
-            else:
-                source_path = parse_path_or_root_from_note(note_text)
-
-                # F12+4 "saved generated file" regime (Dan, 2026): a node that
-                # lives INSIDE a mapped Markdown file and was materialized with
-                # "keep the generated .md" carries a DUMMY metadata block whose
-                # body holds an ABSOLUTE Path: line (see
-                # _extract_dummy_path_from_metadata_block). parse_path_or_root_
-                # from_note returns None for it (its first line is 'MD_PATH:',
-                # not 'Path:'), so we fall back to the isolated dummy-block
-                # reader. When found, we use the absolute path VERBATIM and skip
-                # the ancestor-chain resolution + portable-Path rewrite entirely
-                # (this node is NOT a portable descendant FILE node; its
-                # ancestors are headings of the primary file, not folder roots).
-                # A later F12+3 on the primary file strips this dummy block, so
-                # it never leaks to disk.
-                dummy_saved_path: str | None = None
-                if not source_path:
-                    dummy_saved_path = _extract_dummy_path_from_metadata_block(note_text)
-                    if dummy_saved_path:
-                        source_path = dummy_saved_path
-                        repo_root_abs = None
-                        log_event(
-                            "refresh_file_node_beacons (incremental): using F12+4 dummy-block "
-                            f"absolute Path: {source_path!r} for node {file_node_id} "
-                            "(saved-generated-file regime; no portability rewrite)",
-                            "BEACON",
-                        )
-
-                if not source_path:
-                    raise NetworkError(
-                        f"File node {file_node_id} note is missing 'Path:'/'Root:' line; cannot build incremental map",
-                    )
-
-                # F12+4 dummy-block path is already ABSOLUTE and resolved: skip
-                # the ancestor-chain resolution AND the portable-Path rewrite
-                # entirely. (Rewriting would corrupt the dummy block; resolving
-                # via ancestors would walk into the enclosing Markdown file's
-                # heading chain, which has no folder Root.) Only the ordinary
-                # Path:/Root: header case runs the resolution + rewrite below.
-                if not dummy_saved_path:
-                    # Resolve possibly-relative Path:/Root: values via ancestor chain.
-                    if not nodes_by_id_cache:
-                        raise NetworkError(
-                            "refresh_file_node_beacons: /nodes-export cache unavailable; cannot resolve relative Path:/Root: "
-                            f"for file_node_id={file_node_id}"
-                        )
-
-                    try:
-                        resolved_path = resolve_cartographer_path_from_node(
-                            node_id=str(file_node_id),
-                            nodes_by_id=nodes_by_id_cache,
-                        )
-                    except Exception as e:  # noqa: BLE001
-                        raise NetworkError(
-                            "refresh_file_node_beacons: failed to resolve Cartographer Path:/Root: to absolute path "
-                            f"for file_node_id={file_node_id}: {e}"
-                        ) from e
-
-                    source_path = str(resolved_path.get("abs_path") or "")
-                    repo_root_abs = resolved_path.get("root_abs")
-
-                    # GUARDRAIL (PR1.2): never rewrite a Cartographer ROOT node (Root: ...)
-                    # into a Path: ... line (especially "Path: ."). Root must stay absolute.
-                    header = _extract_path_header_from_note(note_text)
-                    header_kind = header[0] if header else None
-
-                    # FILE-NOTE HEADER FRESHNESS (Dan 2026): an ordinary FILE
-                    # (strict line-0 Path:) is eligible for the owned-header
-                    # merge below. The segments-mode portability migration is
-                    # DEFERRED into that merge (one preserved-suffix note write
-                    # before the child reconcile) instead of the old lossy
-                    # _rewrite_note_path_or_root_header whole-note split/join,
-                    # which discarded the note's terminal-newline shape and any
-                    # suffix. Root: headers and directory targets stay exempt.
-                    eligible_file_header_refresh = header_kind == "Path"
-                    if repo_root_abs and eligible_file_header_refresh:
-                        # Segments mode: descendants under a Root store only their own segment
-                        # (folder name or filename). This is the global default for portability.
-                        seg = os.path.basename(str(source_path).rstrip("\\/"))
-                        if seg:
-                            pending_path_segment = seg
-
-            # FAIL CLOSED: if the path does not exist, do NOT proceed.
-            # Proceeding with a non-existent path can yield an empty Cartographer tree,
-            # and then reconcile_tree would delete all structural nodes under the FILE.
-            if not os.path.exists(source_path):
-                raise NetworkError(
-                    "Cartographer source path does not exist on disk after resolution: "
-                    f"{source_path!r} (file_node_id={file_node_id}). "
-                    "Refusing to run F12 refresh to avoid destructive deletes."
-                )
+            facts = await run_carto_cpu(
+                "file:facts", _prepare_carto_file_facts, flat_nodes, str(file_node_id),
+                nodes_by_id_cache, source_path_override,
+            )
+            source_path, repo_root_abs = facts["source_path"], facts["repo_root_abs"]
 
             # NEW: directory-aware routing – if Path/Root points to a directory,
             # delegate to the FOLDER-level Cartographer sync instead of the
             # per-file incremental pipeline.
-            if os.path.isdir(source_path):
+            if facts["is_directory"]:
                 log_event(
                     "refresh_file_node_beacons: Path/Root points to directory; "
                     f"routing to refresh_folder_cartographer_sync for node {file_node_id}",
@@ -16270,366 +16380,43 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     folder_result.setdefault("routed_from", "refresh_file_node_beacons")
                 return folder_result
 
-            # 2) Build an in-memory hierarchy for the existing Workflowy subtree
-            hierarchical_tree = self._build_hierarchy(flat_nodes, True)
-            ether_root: dict[str, Any] | None = None
-            if hierarchical_tree and len(hierarchical_tree) == 1:
-                ether_root = hierarchical_tree[0]
-            else:
-                for cand in hierarchical_tree or []:
-                    if str(cand.get("id")) == str(file_node_id):
-                        ether_root = cand
+            # Only data enters these joined phases. A diagnostic write is
+            # fulfilled here before advancing into any later seeding work.
+            hierarchical_tree = await run_carto_cpu("file:hierarchy", _prepare_carto_file_tree, flat_nodes)
+            parsed = await run_carto_cpu(
+                "file:source", _prepare_carto_source_file, source_path, repo_root_abs,
+                dry_run=dry_run, claimed=carto_claim_id,
+            )
+            await run_carto_cpu("file:source-diagnostics", _log_carto_source_messages, parsed["messages"])
+            metadata = {**facts, "file_node_id": str(file_node_id),
+                        "diagnostic_parent_id": diagnostic_parent_id, "dry_run": dry_run,
+                        "nodes_by_id_cache": nodes_by_id_cache, "flat_nodes": flat_nodes}
+            file_plan = _plan_carto_file_refresh(parsed, hierarchical_tree, metadata)
+            try:
+                while True:
+                    done, item = await run_carto_cpu("file:plan", _advance_carto_file_plan, file_plan)
+                    if done:
                         break
-            if ether_root is None:
-                # Fall back to a minimal shell with just the file node stats.
-                ether_root = {
-                    "id": str(file_node_id),
-                    "name": file_node.get("name"),
-                    "note": note_text,
-                    "children": [],
-                }
-
-            # 3) Import Cartographer and build a fresh per-file map
-            client_dir = os.path.dirname(os.path.abspath(__file__))
-            wf_mcp_dir = os.path.dirname(client_dir)
-            mcp_servers_dir = os.path.dirname(wf_mcp_dir)
-            project_root = os.path.dirname(mcp_servers_dir)
-            if project_root not in sys.path:
-                sys.path.insert(0, project_root)
-
-            try:
-                cartographer = importlib.import_module("nexus_map_codebase")
-            except Exception as e:  # noqa: BLE001
-                raise NetworkError(
-                    f"Failed to import nexus_map_codebase in incremental scaffold: {e}",
-                ) from e
-
-            # Persistent C0 repair is explicit, atomic, and claim-gated. Pure
-            # parser/snippet/dry-run callers never enter this branch.
-            if (
-                not dry_run
-                and carto_claim_id
-                and str(source_path).lower().endswith((".md", ".markdown"))
-                and hasattr(cartographer, "repair_markdown_c0_controls_on_disk")
-            ):
-                cartographer.repair_markdown_c0_controls_on_disk(
-                    source_path,
-                    claim_id=str(carto_claim_id),
-                    cancel_check=cancel_callback,
-                    log_callback=lambda message: log_event(message, "BEACON"),
-                )
-
-            # Optional claimed-reconcile hygiene pass: normalize legacy `comments=`
-            # key aliases to canonical `comment=` inside beacon metadata. Like C0
-            # repair above, this persistent mutation is forbidden for dry runs and
-            # for callers that do not own a CARTO claim.
-            try:
-                if (
-                    not dry_run
-                    and carto_claim_id
-                    and hasattr(cartographer, "normalize_beacon_comment_field_aliases_in_file")
-                ):
-                    norm_comment_res = cartographer.normalize_beacon_comment_field_aliases_in_file(source_path)  # type: ignore[attr-defined]
-                    if isinstance(norm_comment_res, dict) and norm_comment_res.get("changed"):
+                    try:
+                        if item["existing_id"]:
+                            await self.update_node(item["existing_id"], NodeUpdateRequest(
+                                name=item["diag_name"], note=item["diag_note"], layoutMode=None,
+                            ))
+                        else:
+                            await self.create_node(NodeCreateRequest(
+                                name=item["diag_name"], parent_id=str(diagnostic_parent_id),
+                                note=item["diag_note"], layoutMode=None, position="top",
+                            ), _internal_call=True)
+                    except Exception as e:  # noqa: BLE001
                         log_event(
-                            "refresh_file_node_beacons: normalized beacon key alias "
-                            f"comments= -> comment= in {source_path}",
-                            "BEACON",
+                            "refresh_file_node_beacons: failed to write folder-level parse-error diagnostic "
+                            f"for {source_path}: {e}", "BEACON",
                         )
-            except Exception as e:  # noqa: BLE001
-                # Fail-open: never let normalization issues block refresh.
-                log_event(
-                    "refresh_file_node_beacons: comment-field alias normalization failed "
-                    f"for {source_path}: {e}",
-                    "BEACON",
-                )
-
-            # Optional claimed-reconcile hygiene pass: normalize duplicate AST
-            # beacons introduced by manual/agent edits (edit_file) so the
-            # Cartographer map is deterministic and does not accumulate duplicate
-            # metadata blocks over time. This is subject to the same dry-run and
-            # owning-claim gate as every persistent source hygiene mutation above.
-            try:
-                if (
-                    not dry_run
-                    and carto_claim_id
-                    and hasattr(cartographer, "normalize_duplicate_ast_beacons_in_file")
-                ):
-                    norm_res = cartographer.normalize_duplicate_ast_beacons_in_file(source_path)  # type: ignore[attr-defined]
-                    if isinstance(norm_res, dict) and norm_res.get("changed"):
-                        log_event(
-                            "refresh_file_node_beacons: normalized duplicate AST beacons "
-                            f"in {source_path}: {norm_res}",
-                            "BEACON",
-                        )
-            except Exception as e:  # noqa: BLE001
-                # Fail-open: never let normalization issues block refresh.
-                log_event(
-                    "refresh_file_node_beacons: duplicate AST beacon normalization failed "
-                    f"for {source_path}: {e}",
-                    "BEACON",
-                )
-
-            try:
-                # Pass repo_root when available so Cartographer emits relative Path: notes.
-                file_map = cartographer.map_codebase(  # type: ignore[attr-defined]
-                    source_path,
-                    repo_root=repo_root_abs,
-                )
-            except Exception as e:  # noqa: BLE001
-                raise NetworkError(
-                    f"Cartographer map_codebase failed for {source_path} (incremental scaffold): {e}",
-                ) from e
-
-            new_children = copy.deepcopy(file_map.get("children") or [])
-
-            # FILE-NOTE HEADER FRESHNESS (Dan 2026): map_codebase produced a
-            # fresh FILE header in file_map["note"] — but the old pipeline
-            # dropped it here (only ``children`` is copied, and the reconcile
-            # payload carries the FILE UUID solely as export_root_id metadata),
-            # so the FILE node's LINE COUNT stayed stale forever. For an
-            # ordinary eligible FILE, merge the fresh count into the existing
-            # note now; the single actual note write happens just before the
-            # child reconcile. Missing/unreadable fresh count, or a refused
-            # merge, fails the refresh LOUDLY: a stale header under a claimed
-            # success is exactly the bug this fixes.
-            pending_file_note: str | None = None
-            merged_file_note: str | None = None
-            if eligible_file_header_refresh:
-                fresh_map_note = str(file_map.get("note") or "")
-                _fresh_count_match = re.search(
-                    r"^LINE COUNT:\s*(\d+)\s*$",
-                    fresh_map_note,
-                    re.MULTILINE,
-                )
-                if _fresh_count_match is None:
-                    raise NetworkError(
-                        "refresh_file_node_beacons: map_codebase produced no usable LINE COUNT header "
-                        f"for {source_path} (file_node_id={file_node_id}); refusing to finish with a stale FILE header",
-                    )
-                merged_file_note = _merge_file_note_header(
-                    note_text,
-                    int(_fresh_count_match.group(1)),
-                    pending_path_segment,
-                )
-                if merged_file_note is None:
-                    raise NetworkError(
-                        "refresh_file_node_beacons: FILE header merge refused the existing note "
-                        f"for {source_path} (file_node_id={file_node_id}); refusing to finish with a stale FILE header",
-                    )
-                if merged_file_note != note_text:
-                    pending_file_note = merged_file_note
-
-            # If we're running as part of a FOLDER-level refresh, promote parse-error
-            # diagnostics to the folder root instead of leaving them buried under the
-            # FILE node.
-            #
-            # We detect this via the narrow Cartographer parse-error sentinel
-            # predicate (_is_cartographer_parse_error_sentinel: ⚠️ + explicit
-            # 'Parse Error' denotation) — never a broad emoji whitelist.
-            if diagnostic_parent_id and new_children:
-                parse_error_nodes: list[dict[str, Any]] = []
-                kept_children: list[dict[str, Any]] = []
-
-                for child in new_children:
-                    cname = str(child.get("name") or "")
-                    # Recognize Cartographer parse-error sentinel nodes by their
-                    # exact diagnostic name shape.
-                    if _is_cartographer_parse_error_sentinel(cname):
-                        parse_error_nodes.append(child)
-                    else:
-                        kept_children.append(child)
-
-                # Remove parse-error nodes from the FILE subtree when we're promoting.
-                if parse_error_nodes:
-                    new_children = kept_children
-
-                    if not dry_run:
-                        for pe in parse_error_nodes:
-                            raw_note = str(pe.get("note") or "")
-                            base = os.path.basename(source_path)
-                            diag_name = f"🚨 Parse error: {base}"
-                            diag_note = f"File: {source_path}\n---\n{raw_note}".rstrip()
-
-                            # Avoid spamming duplicates: if a matching diagnostic already
-                            # exists under the folder root, update it in place.
-                            existing_id: str | None = None
-                            if nodes_by_id_cache:
-                                target_parent = str(diagnostic_parent_id)
-                                needle = f"File: {source_path}"
-                                for n_local in nodes_by_id_cache.values():
-                                    pid_local = n_local.get("parent_id") or n_local.get("parentId")
-                                    if str(pid_local) != target_parent:
-                                        continue
-                                    nn = str(n_local.get("name") or "")
-                                    if "parse error" not in nn.casefold():
-                                        continue
-                                    nnote = str(n_local.get("note") or n_local.get("no") or "")
-                                    if needle in nnote:
-                                        existing_id = str(n_local.get("id"))
-                                        break
-
-                            try:
-                                if existing_id:
-                                    await self.update_node(
-                                        existing_id,
-                                        NodeUpdateRequest(name=diag_name, note=diag_note, layoutMode=None),
-                                    )
-                                else:
-                                    await self.create_node(
-                                        NodeCreateRequest(
-                                            name=diag_name,
-                                            parent_id=str(diagnostic_parent_id),
-                                            note=diag_note,
-                                            layoutMode=None,
-                                            position="top",
-                                        ),
-                                        _internal_call=True,
-                                    )
-                            except Exception as e:  # noqa: BLE001
-                                log_event(
-                                    "refresh_file_node_beacons: failed to write folder-level parse-error diagnostic "
-                                    f"for {source_path}: {e}",
-                                    "BEACON",
-                                )
-
-            # 4) Seed IDs into the Cartographer tree by matching existing
-            # Workflowy children by name via reconcile_trees.
-            # FILE-NOTE HEADER FRESHNESS: the seeded root note reflects the
-            # merged candidate for preparation/debug consistency — the ACTUAL
-            # write is the single note-only update below.
-            source_root = {
-                "name": file_node.get("name") or "",
-                "note": merged_file_note if merged_file_note is not None else note_text,
-                "children": new_children,
-            }
-
-            # CURRENT-DISK DUPLICATE-BEACON-ID DETECTION (user-facing warning).
-            # Run this against the freshly parsed source tree, NOT the
-            # pre-refresh Workflowy export. This makes the warning describe the
-            # file as it exists on disk for THIS F12+1 run: no one-run lag, no
-            # stale false-positive after the user fixes the file.
-            try:
-                _display_path = None
-                try:
-                    if repo_root_abs and hasattr(cartographer, "_portable_relpath"):
-                        _display_path = cartographer._portable_relpath(source_path, str(repo_root_abs))  # type: ignore[attr-defined]
-                except Exception:
-                    _display_path = None
-                if not _display_path:
-                    _display_path = os.path.basename(str(source_path).replace("\\", "/").rstrip("/")) or str(source_path)
-
-                _source_dup_beacons = _detect_duplicate_source_beacon_ids(source_root)
-                for _bid, _rows in _source_dup_beacons.items():
-                    _wmsg = (
-                        f"Duplicate beacon id {_bid!r} appears {len(_rows)} times in "
-                        f"the current disk parse of {_display_path}. F12 identity-matches "
-                        f"by beacon id, so a within-file duplicate makes the match ambiguous "
-                        f"and can cause CREATE+DELETE+reorder churn (non-idempotent F12+1). "
-                        f"Fix: give each @beacon block in that file a unique id, then F12 again."
-                    )
-                    refresh_warnings.append(
-                        {
-                            "type": "duplicate_source_beacon_id",
-                            "severity": "warning",
-                            "file_node_id": str(file_node_id),
-                            "file": _display_path,
-                            "source_path": str(source_path),
-                            "beacon_id": _bid,
-                            "matches": _rows,
-                            "message": _wmsg,
-                        }
-                    )
-                    _log_to_file_helper(f"WARNING: {_wmsg} matches={_rows}", "reconcile")
-                    log_event(f"WARNING: {_wmsg}", "BEACON")
-            except Exception as _source_dup_e:  # noqa: BLE001
-                log_event(
-                    "refresh_file_node_beacons: source duplicate-beacon-id detection failed "
-                    f"for file_node_id={file_node_id} path={source_path!r}: {_source_dup_e}",
-                    "BEACON",
-                )
-
-            try:
-                # Prefer the Cartographer-aware reconciliation when available.
-                if hasattr(cartographer, "reconcile_trees_cartographer"):
-                    cartographer.reconcile_trees_cartographer(  # type: ignore[attr-defined]
-                        source_root,
-                        ether_root,
-                    )
-                else:
-                    cartographer.reconcile_trees(source_root, ether_root)  # type: ignore[attr-defined]
-            except Exception as e:  # noqa: BLE001
-                raise NetworkError(
-                    f"reconcile_trees(source_root, ether_root) failed in incremental scaffold: {e}",
-                ) from e
-
-            carto_identity_seed_report: dict[str, Any] = {}
-            try:
-                _seed_report = source_root.get("_carto_identity_seed_report")
-                if isinstance(_seed_report, dict):
-                    carto_identity_seed_report = _seed_report
-                    if _seed_report.get("ambiguous_count") or _seed_report.get("preserve_count") or _seed_report.get("error"):
-                        _ambiguous_rows = _seed_report.get("ambiguous") if isinstance(_seed_report.get("ambiguous"), list) else []
-                        _ambiguous_keys = [str(r.get("key")) for r in _ambiguous_rows if isinstance(r, dict) and r.get("key")]
-                        _ambiguous_keys_display = ", ".join(_ambiguous_keys[:5])
-                        if len(_ambiguous_keys) > 5:
-                            _ambiguous_keys_display += f", ...(+{len(_ambiguous_keys) - 5} more)"
-                        if not _ambiguous_keys_display:
-                            _ambiguous_keys_display = "-"
-                        _wmsg = (
-                            "Cartographer identity seeding reported ambiguity/error while preparing F12 reconcile: "
-                            f"seeded={_seed_report.get('seeded_count', 0)} "
-                            f"ambiguous={_seed_report.get('ambiguous_count', 0)} "
-                            f"preserve={_seed_report.get('preserve_count', 0)} "
-                            f"ambiguous_keys={_ambiguous_keys_display} "
-                            f"error={_seed_report.get('error')!r}"
-                        )
-                        refresh_warnings.append(
-                            {
-                                "type": "cartographer_identity_seed_report",
-                                "severity": "warning",
-                                "file_node_id": str(file_node_id),
-                                "source_path": str(source_path),
-                                "message": _wmsg,
-                                "report": _seed_report,
-                            }
-                        )
-                        _log_to_file_helper(f"WARNING: {_wmsg}", "reconcile")
-                        log_event(f"WARNING: {_wmsg}", "BEACON")
-            except Exception as _seed_e:  # noqa: BLE001
-                log_event(
-                    "refresh_file_node_beacons: failed to read Cartographer identity seed report "
-                    f"for file_node_id={file_node_id}: {_seed_e}",
-                    "BEACON",
-                )
-
-            # 5) Build a per-file source_json shaped for reconcile_tree
-            original_ids_seen: set[str] = set()
-            for n in flat_nodes:
-                nid = n.get("id")
-                if nid:
-                    original_ids_seen.add(str(nid))
-
-            # Identity-seeding ambiguity protection: IDs the Cartographer
-            # identity seeder could not match unambiguously (plus their
-            # ancestors, handled by reconcile_tree) are never deleted.
-            explicitly_preserved_ids: set[str] = set()
-            try:
-                for _pid in carto_identity_seed_report.get("preserve_ids", []) or []:
-                    if _pid:
-                        explicitly_preserved_ids.add(str(_pid))
-            except Exception:
-                pass
-
-            source_json: dict[str, Any] = {
-                "export_root_id": str(file_node_id),
-                "export_root_name": file_node.get("name"),
-                "export_root_children_status": "complete",
-                "nodes": source_root.get("children") or [],
-                "original_ids_seen": sorted(original_ids_seen),
-                "explicitly_preserved_ids": sorted(explicitly_preserved_ids),
-                "carto_identity_seed_report": carto_identity_seed_report,
-            }
+            finally:
+                await run_carto_cpu("file:plan-close", file_plan.close)
+            source_json = item["source_json"]
+            pending_file_note = item["pending_file_note"]
+            refresh_warnings = item["warnings"]
 
             # 6) Persist JSON for inspection.
             #

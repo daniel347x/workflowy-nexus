@@ -372,7 +372,7 @@ async def test_disk_beacon_phase_uses_only_snapshot_data_off_loop(task_core_envi
 @pytest.mark.parametrize("extension", ["py", "md"])
 @pytest.mark.parametrize("dry_run,claimed", [(True, None), (True, "fixture-claim"), (False, None), (False, "fixture-claim")])
 async def test_source_preparation_keeps_hygiene_gates_order_and_owned_parse(scrubbed_runtime, monkeypatch, extension, dry_run, claimed):
-    """Source-phase component only; public FILE planner wiring is still pending."""
+    """Source component gates; the separate FILE integration arm pins its caller."""
     from workflowy_mcp.client import api_client_nexus as nexus
     from workflowy_mcp.coherence.operation_cache import current_operation_cache
     from workflowy_mcp import mutation_locks
@@ -470,6 +470,160 @@ async def test_source_preparation_parse_failure_is_latched_before_caller_catches
                                         str(path), None, dry_run=True, claimed=None)
     assert control.cpu_failure is not None and control.cpu_failure[0] == "file:source"
     assert "fixture parser failure" in str(control.cpu_failure[1]) and control.cpu_future is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("language", ["python", "markdown"])
+async def test_file_pipeline_runs_real_source_and_plan_under_one_loop_hold(task_core_environment, monkeypatch, dry_run, language):
+    """C06 FILE arm: real parse/seed; fake loop sends, real boundary and grant."""
+    from types import SimpleNamespace
+    from coherence_harness import make_boundary_capable
+    from n05_region_harness import node_uuid
+    from workflowy_mcp.client import api_client_nexus as nexus
+    from workflowy_mcp.client import workflowy_move_reconcile as driver
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary, current_operation_cache
+    from workflowy_mcp.mutation_locks import mutation_region_locks, held_mutation_lock_regions, MUTATION_LOCK_STATE
+    from workflowy_mcp.mutation_lease_governance import build_region_subtree
+    env = task_core_environment
+    path = env.path / ("source.py" if language == "python" else "source.md")
+    path.write_text("def function():\n    return 1\n" if language == "python" else "# Heading\n\nbody\n", encoding="utf-8")
+    file_id = node_uuid("file")
+    client = make_boundary_capable(SimpleNamespace(), nodes=[{
+        "id": file_id, "name": path.name, "note": f"Path: {path}\nLINE COUNT: 999\n\nkeep suffix\n",
+    }])
+    owner, loop_thread = asyncio.current_task(), threading.get_ident()
+    marker = contextvars.ContextVar("file-worker-marker", default="empty")
+    token = marker.set("loop")
+    phases, sends = [], []
+    originals = {name: getattr(nexus, name) for name in (
+        "_prepare_carto_file_facts", "_prepare_carto_file_tree", "_prepare_carto_source_file",
+        "_advance_carto_file_plan", "_log_carto_source_messages",
+    )}
+    map_seen = []
+    for name, original in originals.items():
+        def traced(*args, _name=name, _original=original, **kwargs):
+            assert threading.get_ident() != loop_thread, f"{_name} ran on event loop"
+            assert runtime.current_carto_job_context() is None and current_operation_cache(required=False) is None
+            assert MUTATION_LOCK_STATE.get() is None and marker.get() == "empty"
+            if _name == "_prepare_carto_file_facts":
+                map_seen.append(args[2])
+            phases.append(_name)
+            return _original(*args, **kwargs)
+        monkeypatch.setattr(nexus, name, traced)
+    def forbidden_index(*args):
+        raise AssertionError("FILE rebuilt the whole cache despite a same-authority pin")
+    monkeypatch.setattr(nexus, "_index_carto_export_nodes", forbidden_index)
+    monkeypatch.setattr(nexus, "get_cartographer_file_refresh_dir", lambda: env.path / "artifacts")
+    async def update(node_id, request):
+        assert asyncio.current_task() is owner and threading.get_ident() == loop_thread
+        assert held_mutation_lock_regions() and current_operation_cache().operation_id == operation_id
+        sends.append((node_id, request.model_dump()))
+    async def reconcile(**kwargs):
+        assert asyncio.current_task() is owner and held_mutation_lock_regions()
+        assert current_operation_cache().operation_id == operation_id
+        assert kwargs["source_json"]["nodes"], "real parse/identity plan disappeared"
+        assert kwargs["source_json"]["original_ids_seen"] == [file_id]
+        assert kwargs["source_json"]["export_root_id"] == file_id
+        assert kwargs["source_json"]["export_root_children_status"] == "complete"
+        assert "carto_identity_seed_report" in kwargs["source_json"]
+        assert kwargs["dry_run"] is dry_run
+        sends.append(("reconcile", kwargs["source_json"]))
+        return {"fixture": "reconcile"}
+    client.update_node = update
+    client._mark_nodes_export_dirty = lambda ids: None
+    monkeypatch.setattr(driver, "reconcile_tree", reconcile)
+    control = runtime.CartoJobControl(task=owner)
+    context = job_context(env.path, control)
+    try:
+        with runtime.carto_job_scope(context):
+            async with cache_operation_boundary(client, "n07-real-file-plan") as snapshot:
+                operation_id = snapshot.operation_id
+                before = snapshot.view
+                async with mutation_region_locks(client=client, operation_label="n07-file-plan", region_factory=lambda proof: (
+                    build_region_subtree(file_id, cache_by_id=proof.nodes_by_id),
+                ), hold_mode="long_lived", expected_duration_seconds=None):
+                    result = await nexus.WorkFlowyClientNexus.refresh_file_node_beacons(client, file_id, dry_run=dry_run)
+                    assert result["success"] and result["reconcile_result"] == {"fixture": "reconcile"}
+                    assert map_seen == [before.nodes_by_id] and map_seen[0] is before.nodes_by_id
+                    assert current_operation_cache().view is before
+                assert not held_mutation_lock_regions()
+    finally:
+        marker.reset(token)
+    assert set(phases) == set(originals)
+    assert phases.index("_prepare_carto_file_tree") < phases.index("_prepare_carto_source_file") < phases.index("_advance_carto_file_plan")
+    assert [item[0] for item in sends] == (["reconcile"] if dry_run else [file_id, "reconcile"])
+    if not dry_run:
+        assert sends[0][1]["note"] == f"Path: {path}\nLINE COUNT: {2 if language == 'python' else 3}\n\nkeep suffix\n"
+    assert control.cpu_future is None and control.cpu_failure is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["create", "update", "diagnostic-error", "seed-error", "header-error", "dry"])
+async def test_file_plan_preserves_diagnostic_header_seed_failure_order(scrubbed_runtime, monkeypatch, case):
+    from types import SimpleNamespace
+    import nexus_map_codebase as cartographer
+    from workflowy_mcp.client import api_client_nexus as nexus, workflowy_move_reconcile as driver
+    from workflowy_mcp.models import NetworkError
+    path = scrubbed_runtime / "diagnostic.py"
+    path.write_text("fixture\n", encoding="utf-8")
+    rows = [{"id": "FILE", "name": path.name, "note": f"Path: {path}\nLINE COUNT: 999\n"}]
+    if case == "update":
+        rows.append({"id": "DIAG", "parentId": "FOLDER", "name": "🚨 Parse error: old",
+                     "no": f"File: {path}\n---\nold"})
+    events = []
+    owner, loop_thread = asyncio.current_task(), threading.get_ident()
+    def parse(*args, **kwargs):
+        assert threading.get_ident() != loop_thread
+        return {"note": "missing" if case == "header-error" else "LINE COUNT: 1",
+                "children": [{"name": "⚠️ Parse Error", "note": "syntax diagnostic"},
+                             {"name": "⚠️ User heading", "note": "ordinary child"}]}
+    def seed(source, target):
+        assert threading.get_ident() != loop_thread
+        events.append("seed")
+        assert [child["name"] for child in source["children"]] == ["⚠️ User heading"]
+        if case == "seed-error":
+            raise ValueError("fixture seeding failed")
+        source["_carto_identity_seed_report"] = {"preserve_ids": ["KEPT"], "ambiguous_count": 1,
+                                                  "preserve_count": 1, "seeded_count": 0}
+    async def export(*args, **kwargs):
+        return {"nodes": rows}
+    async def update(node_id, request):
+        assert asyncio.current_task() is owner and threading.get_ident() == loop_thread
+        events.append("diagnostic" if node_id == "DIAG" else "header")
+    async def create(request, **kwargs):
+        assert asyncio.current_task() is owner and threading.get_ident() == loop_thread
+        assert request.parent_id == "FOLDER" and request.position == "top"
+        assert request.name == "🚨 Parse error: diagnostic.py"
+        assert request.note == f"File: {path}\n---\nsyntax diagnostic"
+        events.append("diagnostic")
+        if case == "diagnostic-error":
+            raise ValueError("fixture diagnostic write failed")
+    async def reconcile(**kwargs):
+        assert asyncio.current_task() is owner
+        assert kwargs["source_json"]["explicitly_preserved_ids"] == ["KEPT"]
+        assert kwargs["source_json"]["carto_identity_seed_report"]["preserve_count"] == 1
+        events.append("reconcile")
+    monkeypatch.setattr(cartographer, "map_codebase", parse)
+    monkeypatch.setattr(cartographer, "reconcile_trees_cartographer", seed)
+    monkeypatch.setattr(nexus, "export_nodes_impl", export)
+    monkeypatch.setattr(nexus, "get_cartographer_file_refresh_dir", lambda: scrubbed_runtime / "artifacts")
+    monkeypatch.setattr(driver, "reconcile_tree", reconcile)
+    client = SimpleNamespace(update_node=update, create_node=create, _mark_nodes_export_dirty=lambda ids: None)
+    context = job_context(scrubbed_runtime, runtime.CartoJobControl(task=owner))
+    with runtime.carto_job_scope(context):
+        if case in {"seed-error", "header-error"}:
+            with pytest.raises(NetworkError) as raised:
+                await nexus.WorkFlowyClientNexus.refresh_file_node_beacons(client, "FILE", diagnostic_parent_id="FOLDER")
+            assert ("fixture seeding failed" if case == "seed-error" else "no usable LINE COUNT") in str(raised.value.details)
+            assert events == (["diagnostic", "seed"] if case == "seed-error" else [])
+        else:
+            result = await nexus.WorkFlowyClientNexus.refresh_file_node_beacons(
+                client, "FILE", diagnostic_parent_id="FOLDER", dry_run=case == "dry",
+            )
+            assert result["success"] and result["warning_count"] == 1
+            assert events == (["seed", "reconcile"] if case == "dry" else ["diagnostic", "seed", "header", "reconcile"])
+            assert context.job_control.cpu_failure is None, "nonfatal diagnostic write promoted to planner failure"
 
 
 def test_runtime_spec_freezes_intent_without_copying_view(scrubbed_runtime):
