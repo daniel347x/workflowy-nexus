@@ -10,6 +10,9 @@
 
 import os
 import sys
+import importlib.util
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -152,3 +155,139 @@ def test_js_case2_idempotency_guard_updates_instead_of_duplicating(tmp_path):
     content = p.read_text(encoding="utf-8")
     assert content.count("@beacon[") == 1
     assert "slice_labels=new," in content
+
+
+@pytest.fixture(params=["nexus", "agent-kit"])
+def close_finder(request):
+    """Run the safety locks against the source and the generated engine."""
+    if request.param == "nexus":
+        return nmc._find_beacon_close_block_extent
+    path = Path(_REPO_ROOT) / "agent-kit/.claude/skills/code-map/scripts/_engine.py"
+    spec = importlib.util.spec_from_file_location("_cf09_engine", path)
+    engine = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = engine
+    spec.loader.exec_module(engine)
+    return engine._find_beacon_close_block_extent
+
+
+_LINE_LANGUAGES = [
+    ("python", "#"), ("js_ts", "//"), ("vue", "//"),
+    ("sql", "--"), ("shell", "#"), ("yaml", "#"),
+]
+
+
+@pytest.mark.parametrize("language,prefix", _LINE_LANGUAGES)
+def test_close_finder_ignores_mentions_and_other_ids(close_finder, language, prefix):
+    lines = [
+        f'{prefix} Example: @beacon-close[ is not an opener',
+        'value = "@beacon-close["',
+        '@beacon-close[',  # No language comment prefix: not a block.
+        f'{prefix} @beacon-close[', f'{prefix} id=other,', f'{prefix} ]',
+        f'{prefix} id=span-1,',  # Outside the other block: cannot change its id.
+        'keep_this_code()',
+        f'{prefix} @beacon-close[', f'{prefix} id="span-1",', f'{prefix} ]',
+    ]
+    assert close_finder(language, lines, "span-1") == (8, 10)
+    assert close_finder(language, lines, "span") is None
+
+
+@pytest.mark.parametrize("language,prefix", _LINE_LANGUAGES)
+@pytest.mark.parametrize("interruption", ["code", "opener", "eof"])
+def test_close_finder_does_not_borrow_id_or_terminator(
+    close_finder, language, prefix, interruption,
+):
+    lines = [f"{prefix} @beacon-close[", f"{prefix} id=span-1,"]
+    if interruption == "eof":
+        assert close_finder(language, lines, "span-1") is None
+        return
+    if interruption == "code":
+        lines += ["keep_this_code()", f"{prefix} ]"]
+    # A new structural opener cannot finish the preceding malformed block.
+    lines += [f"{prefix} @beacon-close[", f"{prefix} id=span-1,", f"{prefix} ]"]
+    start = len(lines) - 3
+    assert close_finder(language, lines, "span-1") == (start, start + 2)
+
+
+_MD_REAL_CLOSE = "<!--\n@beacon-close[\n  id=span-1,\n]\n-->\n"
+_MD_FALSE_CLOSES = [
+    "Prose mentions @beacon-close[\nKeep this text.\n",
+    "@beacon-close[\n  id=span-1,\n]\n",  # Bare prose, no HTML comment.
+    f"```markdown\n{_MD_REAL_CLOSE}```\n",
+    f"~~~markdown\n{_MD_REAL_CLOSE}~~~\n",
+    f"````markdown\n```\n{_MD_REAL_CLOSE}````\n",
+    "<!--\nExample: @beacon-close[\n  id=span-1,\n]\n-->\n",
+    "<!--\n@beacon-close[\n  id=other,\n]\n-->\nid=span-1,\n",
+    "<!--\n@beacon-close[\n]\nid=span-1,\n-->\n",
+    "<!--\n@beacon-close[\nid=span-1,\n-->\n",  # No metadata terminator.
+]
+
+
+@pytest.mark.parametrize("false_close", _MD_FALSE_CLOSES)
+def test_markdown_close_requires_own_html_comment_outside_fences(close_finder, false_close):
+    before = false_close + "Keep this paragraph.\n"
+    lines = (before + _MD_REAL_CLOSE).splitlines()
+    start = len(before.splitlines())
+    assert close_finder("markdown", lines, "span-1") == (start, start + 4)
+
+
+@pytest.mark.parametrize("close", [
+    "<!-- @beacon-close[\n id=span-1,\n] -->",
+    "<!--\n\n @beacon-close[\n id='span-1',\n]\n\n-->",
+])
+def test_markdown_close_accepts_inline_wrapper_and_blank_lines(close_finder, close):
+    lines = close.splitlines()
+    assert close_finder("markdown", lines, "span-1") == (0, len(lines) - 1)
+
+
+@pytest.mark.parametrize("close", [
+    "<!--\n@beacon-close[\nid=span-1,\n]",  # Missing HTML terminator.
+    "<!--\n@beacon-close[\nid=span-1,\n]\nReal prose\n-->",
+    "<!--\n@beacon-close[\nid=span-1,\n] --> Keep this prose",
+])
+def test_markdown_malformed_close_does_not_extend_into_prose(close_finder, close):
+    assert close_finder("markdown", close.splitlines(), "span-1") is None
+
+
+@pytest.mark.parametrize("planned", [False, True], ids=["legacy", "planned"])
+@pytest.mark.parametrize("language,suffix,prefix,code", [
+    ("python", ".py", "#", 'value = "@beacon-close["\nkeep = 1\n'),
+    ("js_ts", ".js", "//", 'const value = "@beacon-close[";\nconst keep = 1;\n'),
+    ("js_ts", ".ts", "//", 'const value: string = "@beacon-close[";\nconst keep = 1;\n'),
+    ("vue", ".vue", "//", 'const value = "@beacon-close[";\nconst keep = 1;\n'),
+    ("sql", ".sql", "--", "SELECT '@beacon-close[';\nSELECT 1;\n"),
+    ("shell", ".sh", "#", "echo '@beacon-close['\necho keep\n"),
+    ("yaml", ".yaml", "#", 'value: "@beacon-close["\nkeep: true\n'),
+    ("markdown", ".md", None, "".join(_MD_FALSE_CLOSES)),
+])
+def test_final_label_delete_preserves_marker_mentions(
+    tmp_path, planned, language, suffix, prefix, code,
+):
+    """Both tags.remove's plan seam and F12/sync_node's legacy writers are safe."""
+    if language == "vue" and not nmc._HAVE_TREE_SITTER:
+        pytest.skip("tree-sitter not available")
+    if prefix:
+        opening = "\n".join(
+            f"{prefix} {body}" for body in
+            ["@beacon[", "id=span-1,", "slice_labels=old,", "kind=span,", "]"]
+        ) + "\n"
+        closing = f"{prefix} @beacon-close[\n{prefix} id=span-1,\n{prefix} ]\n"
+        code += f"{prefix} Example: @beacon-close[ is not a block\n"
+    else:
+        opening = "<!--\n@beacon[\nid=span-1,\nslice_labels=old,\nkind=span,\n]\n-->\n"
+        closing = _MD_REAL_CLOSE
+    head, tail = ("<script>\n", "</script>\n") if language == "vue" else ("", "")
+    path = tmp_path / ("source" + suffix)
+    path.write_text(head + opening + code + closing + tail, encoding="utf-8")
+    writer = getattr(nmc, "update_beacon_from_node_" + language)
+    kwargs = {}
+    if planned:
+        kwargs = {
+            "write_intent": object(),
+            "write_plan": SimpleNamespace(
+                success=True, planned_operation="delete", beacon_id="span-1",
+                intended_slice_labels=(),
+            ),
+        }
+    result = writer(str(path), "source", "BEACON (AST)\nid: span-1\nkind: span\n---\n", **kwargs)
+    assert result.get("operation") == "deleted_beacon", result
+    assert path.read_text(encoding="utf-8") == head + code + tail

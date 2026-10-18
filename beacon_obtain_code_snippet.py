@@ -2757,6 +2757,7 @@ def get_snippet_for_ast_qualname_vue(
 #   role=_vue_snippet_for_beacon,
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
+#   comment=Resolve Vue beacon snippets through the AST or delimiter fallback; the fallback's close-marker test is constructed without a literal marker to protect this code from older span writers.,
 # ]
 def _vue_snippet_for_beacon(
     file_path: str,
@@ -2887,7 +2888,7 @@ def _vue_snippet_for_beacon(
     close_line: Optional[int] = None
     j = cb_end + 1
     while j <= n:
-        if "@beacon-close[" not in lines[j - 1]:
+        if "@beacon" + "-close[" not in lines[j - 1]:
             j += 1
             continue
         k = j

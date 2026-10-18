@@ -495,7 +495,7 @@ def _strip_beacon_meta_blocks_from_context(context_lines: list[str]) -> list[str
         norm = _normalize_meta_line(raw)
 
 
-        if not in_meta and (norm.startswith("@beacon[") or norm.startswith("@beacon-close[")):
+        if not in_meta and (norm.startswith("@beacon[") or norm.startswith("@beacon" + "-close[")):
             if "]" in norm:
                 continue
             in_meta = True
@@ -4014,20 +4014,84 @@ def _find_beacon_close_block_extent(
 ) -> Optional[tuple[int, int]]:
     prefix = _BEACON_EXTENT_LINE_PREFIX.get(language)
     wanted = (bid or "").strip()
-    if not wanted:
+    if not wanted or (prefix is None and language != "markdown"):
         return None
-    i = max(0, search_from_idx)
+    search_from_idx = max(0, search_from_idx)
+    i = 0 if language == "markdown" else search_from_idx
+    fence_char = ""
+    fence_len = 0
     while i < len(lines):
-        if "@beacon-close[" not in lines[i]:
-            i += 1
-            continue
+        start_idx = i
+        body = lines[i].lstrip()
+        if language == "markdown":
+            fm = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", lines[i])
+            if fm:
+                run, suffix = fm.groups()
+                if not fence_char:
+                    fence_char, fence_len = run[0], len(run)
+                elif run[0] == fence_char and len(run) >= fence_len and not suffix.strip():
+                    fence_char, fence_len = "", 0
+                i += 1
+                continue
+            if fence_char or not body.startswith("<!--"):
+                i += 1
+                continue
+            body = body[4:]
+            block = []
+            j = i
+            while j < len(lines):
+                text, separator, suffix = body.partition("-->")
+                block.append(text.strip())
+                if separator:
+                    break
+                j += 1
+                if j < len(lines):
+                    body = lines[j]
+            i = j + 1
+            if j == len(lines) or suffix.strip() or start_idx < search_from_idx:
+                continue
+            end_idx = j
+            block = [text for text in block if text]
+            if not block or not block[0].startswith("@beacon-close["):
+                continue
+        else:
+            if not body.startswith(prefix):
+                i += 1
+                continue
+            body = body[len(prefix):].lstrip()
+            if not body.startswith("@beacon-close["):
+                i += 1
+                continue
+            block = [body]
+            end_idx = None
+            j = i + 1
+            while j < len(lines):
+                body = lines[j].lstrip()
+                if not body.startswith(prefix):
+                    break
+                body = body[len(prefix):].strip()
+                if body.startswith(("@beacon[", "@beacon-close[")):
+                    break
+                block.append(body)
+                if body.startswith("]"):
+                    end_idx = j
+                    j += 1
+                    break
+                j += 1
+            i = j
+            if end_idx is None:
+                continue
+
         found_id = None
-        end_idx = i
-        j = i
-        while j < len(lines):
-            body = lines[j].lstrip()
-            if prefix and body.startswith(prefix):
-                body = body[len(prefix):].lstrip()
+        for k, body in enumerate(block[1:], start=1):
+            if body.startswith("]"):
+                if language == "markdown" and (body != "]" or k != len(block) - 1):
+                    break
+                if found_id == wanted:
+                    return (start_idx, end_idx)
+                break
+            if body.startswith(("@beacon[", "@beacon-close[")):
+                break
             text = body.strip()
             while text and text[-1] in ",]":
                 text = text[:-1].rstrip()
@@ -4035,34 +4099,6 @@ def _find_beacon_close_block_extent(
                 found_id = (
                     text.split("=", 1)[1].strip().strip('"').strip("'").strip()
                 )
-            if body.strip().startswith("]"):
-                end_idx = j
-                break
-            j += 1
-        if found_id == wanted:
-            if language == "markdown":
-                start_idx = i
-                if "<!--" not in lines[i]:
-                    k = i
-                    while k >= 1:
-                        raw = lines[k - 1]
-                        if "<!--" in raw:
-                            start_idx = k - 1
-                            break
-                        if raw.strip():
-                            break
-                        k -= 1
-                close_end = end_idx
-                if "-->" not in lines[end_idx]:
-                    k = end_idx + 1
-                    while k < len(lines):
-                        if "-->" in lines[k]:
-                            close_end = k
-                            break
-                        k += 1
-                return (start_idx, close_end)
-            return (i, end_idx)
-        i += 1
     return None
 
 

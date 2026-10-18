@@ -3857,6 +3857,7 @@ def _extract_show_span_from_note(note: str | None) -> Optional[bool]:
 #   role=ƒ _strip_beacon_meta_blocks_from_context(context_lines: list[str]),
 #   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,nexus-md-header-path,carto-fwd-source,
 #   kind=ast,
+#   comment=Strip normalized beacon metadata blocks from context; construct the close-marker test without a literal marker so older span writers cannot mistake this code for a closer.,
 # ]
 def _strip_beacon_meta_blocks_from_context(context_lines: list[str]) -> list[str]:
     """Remove literal @beacon[...] / @beacon-close[...] metadata blocks from context.
@@ -3921,7 +3922,7 @@ def _strip_beacon_meta_blocks_from_context(context_lines: list[str]) -> list[str
             # user-authored context comments for the following function/class.
             continue
 
-        if not in_meta and (norm.startswith("@beacon[") or norm.startswith("@beacon-close[")):
+        if not in_meta and (norm.startswith("@beacon[") or norm.startswith("@beacon" + "-close[")):
             # Single-line meta blocks (rare) or start of a multi-line block.
             if "]" in norm:
                 continue
@@ -11176,7 +11177,7 @@ def _build_beacon_block_for_language(
 #   role=_find_beacon_close_block_extent(language, lines, bid, search_from_idx),
 #   slice_labels=beacon-writeback,agent-kit-vendor,
 #   kind=ast,
-#   comment=Find the @beacon-close[ ... ] block whose id matches bid and return its 0-based (start, end) extent. §6 ALL-writers DELETE semantics: when deleting a kind=span beacon, a matching close block is deleted too (no orphaned closers).,
+#   comment=Find a structural close-marker comment block with the exact id and return its 0-based inclusive extent for every writer's span delete. Never open on marker mentions or borrow fields/terminators across blocks; Markdown requires a complete dedicated HTML comment outside code fences. Malformed or differently identified blocks are not deleted.,
 # ]
 def _find_beacon_close_block_extent(
     language: str,
@@ -11184,24 +11185,97 @@ def _find_beacon_close_block_extent(
     bid: str,
     search_from_idx: int = 0,
 ) -> Optional[tuple[int, int]]:
-    """Return the 0-based ``(start_idx, end_idx)`` extent of the
-    ``@beacon-close[ ... ]`` block whose id equals ``bid``, or ``None``."""
+    """Return a matching close comment's inclusive extent, or ``None``.
+
+    Only a prefix-stripped structural opener starts a block. Its id must
+    occur before its own terminator, without crossing code or a new opener.
+    Markdown additionally requires a dedicated, terminated HTML comment
+    outside fences; neither prose nor fenced examples are delete targets.
+    """
     prefix = _BEACON_EXTENT_LINE_PREFIX.get(language)
     wanted = (bid or "").strip()
-    if not wanted:
+    if not wanted or (prefix is None and language != "markdown"):
         return None
-    i = max(0, search_from_idx)
+    search_from_idx = max(0, search_from_idx)
+    # Markdown starts at BOF so a fence opened before search_from_idx still
+    # protects its contents. Whole comments are consumed, never reinterpreted.
+    i = 0 if language == "markdown" else search_from_idx
+    fence_char = ""
+    fence_len = 0
     while i < len(lines):
-        if "@beacon-close[" not in lines[i]:
-            i += 1
-            continue
+        start_idx = i
+        body = lines[i].lstrip()
+        if language == "markdown":
+            fm = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", lines[i])
+            if fm:
+                run, suffix = fm.groups()
+                if not fence_char:
+                    fence_char, fence_len = run[0], len(run)
+                elif run[0] == fence_char and len(run) >= fence_len and not suffix.strip():
+                    fence_char, fence_len = "", 0
+                i += 1
+                continue
+            if fence_char or not body.startswith("<!--"):
+                i += 1
+                continue
+            body = body[4:]
+            block = []
+            j = i
+            while j < len(lines):
+                text, separator, suffix = body.partition("-->")
+                block.append(text.strip())
+                if separator:
+                    break
+                j += 1
+                if j < len(lines):
+                    body = lines[j]
+            i = j + 1
+            if j == len(lines) or suffix.strip() or start_idx < search_from_idx:
+                continue
+            end_idx = j
+            block = [text for text in block if text]
+            if not block or not block[0].startswith("@beacon-close["):
+                continue
+        else:
+            if not body.startswith(prefix):
+                i += 1
+                continue
+            body = body[len(prefix):].lstrip()
+            if not body.startswith("@beacon-close["):
+                i += 1
+                continue
+            block = [body]
+            end_idx = None
+            j = i + 1
+            while j < len(lines):
+                body = lines[j].lstrip()
+                if not body.startswith(prefix):
+                    break
+                body = body[len(prefix):].strip()
+                if body.startswith(("@beacon[", "@beacon-close[")):
+                    break
+                block.append(body)
+                if body.startswith("]"):
+                    end_idx = j
+                    j += 1
+                    break
+                j += 1
+            i = j
+            if end_idx is None:
+                continue
+
         found_id = None
-        end_idx = i
-        j = i
-        while j < len(lines):
-            body = lines[j].lstrip()
-            if prefix and body.startswith(prefix):
-                body = body[len(prefix):].lstrip()
+        for k, body in enumerate(block[1:], start=1):
+            if body.startswith("]"):
+                # HTML wrappers must contain ONLY the close block. Never
+                # extend a deletion through prose to some later stray -->.
+                if language == "markdown" and (body != "]" or k != len(block) - 1):
+                    break
+                if found_id == wanted:
+                    return (start_idx, end_idx)
+                break
+            if body.startswith(("@beacon[", "@beacon-close[")):
+                break
             text = body.strip()
             while text and text[-1] in ",]":
                 text = text[:-1].rstrip()
@@ -11209,37 +11283,6 @@ def _find_beacon_close_block_extent(
                 found_id = (
                     text.split("=", 1)[1].strip().strip('"').strip("'").strip()
                 )
-            if body.strip().startswith("]"):
-                end_idx = j
-                break
-            j += 1
-        if found_id == wanted:
-            if language == "markdown":
-                # HTML-style close blocks: include the surrounding <!-- ... -->
-                # wrapper so a span delete leaves NO orphan comment shell
-                # behind (SPEC v5 §6: no orphaned closers).
-                start_idx = i
-                if "<!--" not in lines[i]:
-                    k = i
-                    while k >= 1:
-                        raw = lines[k - 1]
-                        if "<!--" in raw:
-                            start_idx = k - 1
-                            break
-                        if raw.strip():
-                            break
-                        k -= 1
-                close_end = end_idx
-                if "-->" not in lines[end_idx]:
-                    k = end_idx + 1
-                    while k < len(lines):
-                        if "-->" in lines[k]:
-                            close_end = k
-                            break
-                        k += 1
-                return (start_idx, close_end)
-            return (i, end_idx)
-        i += 1
     return None
 
 
