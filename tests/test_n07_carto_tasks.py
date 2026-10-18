@@ -296,6 +296,78 @@ async def test_weave_log_scope_interleaves_paths_and_resets_after_failure(scrubb
     assert "second-before" in second_log and "first-" not in second_log
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["python", "markdown", "virtual", "unsupported", "helper-error", "noop"])
+async def test_disk_beacon_phase_uses_only_snapshot_data_off_loop(task_core_environment, monkeypatch, mode):
+    """C06 beacon arm; current task/publisher/grant never enter the data worker."""
+    from types import SimpleNamespace
+    from n05_region_harness import node_uuid
+    from workflowy_mcp.client import api_client_nexus as nexus
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary, current_operation_cache
+    from workflowy_mcp import mutation_locks
+    from workflowy_mcp.models import NetworkError
+    env = task_core_environment
+    loop_thread, owner = threading.get_ident(), asyncio.current_task()
+    path = env.path / "beacon-output.txt"
+    phase_calls, helper_calls = [], []
+    original = nexus._apply_beacon_from_node_data
+    context = job_context(env.path, runtime.CartoJobControl(task=owner))
+
+    def phase(nodes_by_id, node_id, name, note):
+        assert threading.get_ident() != loop_thread, "beacon phase ran on loop"
+        assert current_operation_cache(required=False) is None
+        assert mutation_locks.MUTATION_LOCK_STATE.get() is None
+        assert runtime.current_carto_job_context() is None
+        phase_calls.append(nodes_by_id)
+        return original(nodes_by_id, node_id, name, note)
+
+    def disk_helper(source_path, name, note, **kwargs):
+        assert threading.get_ident() != loop_thread
+        helper_calls.append((source_path, name, note, kwargs))
+        if mode == "helper-error":
+            raise ValueError("fixture disk failure")
+        path.write_text(name + "\n" + note, encoding="utf-8")
+        return {"operation": "noop" if mode == "noop" else "update", "language": mode}
+
+    def target(nodes_by_id, node_id):
+        assert mode != "virtual", "virtual group reached disk target resolution"
+        language = "markdown" if mode == "markdown" else "python"
+        cartographer = SimpleNamespace()
+        if mode != "unsupported":
+            setattr(cartographer, nexus._BEACON_LANGUAGE_HELPER_NAME[language], disk_helper)
+        return {"success": True, "file_node": nodes_by_id[node_uuid("file")],
+                "source_path": str(path), "ext": ".md" if mode == "markdown" else ".py",
+                "language": language, "cartographer": cartographer}
+
+    monkeypatch.setattr(nexus, "_apply_beacon_from_node_data", phase)
+    monkeypatch.setattr(nexus, "_resolve_beacon_target_from_cache", target)
+    note = "CARTOGRAPHER_VIRTUAL_GROUP: python" if mode == "virtual" else "BEACON id: n07-fixture"
+    with runtime.carto_job_scope(context):
+        async with cache_operation_boundary(env.client, "n07-beacon-disk") as snapshot:
+            before = snapshot.view
+            if mode == "helper-error":
+                with pytest.raises(NetworkError, match="helper failed.*fixture disk failure"):
+                    await nexus.WorkFlowyClientNexus.update_beacon_from_node(env.client, node_uuid("symbol"), "fixture #tag", note)
+            else:
+                result = await nexus.WorkFlowyClientNexus.update_beacon_from_node(env.client, node_uuid("symbol"), "fixture #tag", note)
+                if mode == "virtual":
+                    assert result["success"] and result["reason"] == "virtual_group_noop"
+                elif mode == "unsupported":
+                    assert result["success"] is False and result["reason"] == "unsupported_extension"
+                else:
+                    assert result["success"] is (mode != "noop")
+                    assert path.read_text(encoding="utf-8") == "fixture #tag\n" + note
+            assert phase_calls == [before.nodes_by_id] and phase_calls[0] is before.nodes_by_id
+            assert env.client._cache_view_publisher.capture() is before
+            assert current_operation_cache().view is before
+    if mode not in {"virtual", "unsupported"}:
+        assert len(helper_calls) == 1
+        assert helper_calls[0][3] == ({"occurrence": None} if mode == "markdown" else {})
+    else:
+        assert helper_calls == [] and not path.exists()
+    assert context.job_control.cpu_future is None
+
+
 def test_runtime_spec_freezes_intent_without_copying_view(scrubbed_runtime):
     from n05_region_harness import LookupOnlyMap
     selection = {"snapshot_lineage": {"epoch_id": "selected"}}

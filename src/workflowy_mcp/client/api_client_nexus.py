@@ -27,6 +27,7 @@ from ..config import (
     get_server_config,
 )
 from ..handle_corrections import record_handle_correction
+from ..carto_job_runtime import run_carto_cpu
 from ..models import (
     APIResponseError,
     NetworkError,
@@ -6652,6 +6653,93 @@ def _resolve_carto_refresh_root(
 def _prepare_carto_file_tree(flat_nodes):
     """Data-only hierarchy construction; the unchanged builder uses no client."""
     return WorkFlowyClientEtch._build_hierarchy(None, flat_nodes, True)
+
+
+def _index_carto_export_nodes(all_nodes):
+    return {str(node.get("id")): node for node in all_nodes if node.get("id")}
+
+
+# @beacon[
+#   id=carto-runtime@apply-beacon-from-node-data,
+#   slice_labels=ra-carto-jobs,ra-reconcile,beacon-writeback,
+#   kind=ast,
+#   comment=Runs the unchanged disk-only beacon resolver language helper and Markdown sibling ordinal on explicit snapshot data off-loop; virtual-group unsupported helper and failure normalization stay unchanged and no client Workflowy send cache patch or cancellation setter enters this phase.,
+# ]
+def _apply_beacon_from_node_data(nodes_by_id, node_id, name, note):
+    """Data/disk half of update_beacon_from_node; never holds a client."""
+    wf_node = nodes_by_id.get(str(node_id))
+    if not wf_node:
+        raise NetworkError(f"update_beacon_from_node: node {node_id!r} not found in /nodes-export cache")
+
+    cached_note = wf_node.get("note")
+    if cached_note is None:
+        cached_note = wf_node.get("no")
+    virtual_note = str(note if note is not None else (cached_note if cached_note is not None else ""))
+    if _is_carto_virtual_group_note(virtual_note):
+        return {
+            "success": True, "changed": False, "noop": True,
+            "reason": "virtual_group_noop", "node_id": str(node_id),
+            "message": "This is a Cartographer virtual group. Edit the @carto-group marker in source to rename or remove it.",
+        }
+
+    _target = _resolve_beacon_target_from_cache(nodes_by_id, node_id)
+    if not _target.get("success"):
+        raise NetworkError(f"update_beacon_from_node: {_target.get('error')}")
+    file_node = _target["file_node"]
+    source_path = _target["source_path"]
+    ext = _target["ext"]
+    cartographer = _target["cartographer"]
+    helper = (
+        getattr(cartographer, _BEACON_LANGUAGE_HELPER_NAME[_target["language"]], None)
+        if _target["language"] else None
+    )
+    if helper is None:
+        return {"success": False, "reason": "unsupported_extension", "source_path": source_path,
+                "node_id": node_id, "ext": ext}
+    log_event(
+        f"update_beacon_from_node dispatch (node_id={node_id}, "
+        f"source_path={source_path!r}, ext={ext}, name={name!r})", "BEACON",
+    )
+
+    # Option C is unchanged: only Markdown accepts the current snapshot's
+    # priority-ordered same-name sibling ordinal; other helpers get no keyword.
+    try:
+        if ext in {".md", ".markdown"}:
+            md_occurrence = _compute_same_name_sibling_ordinal(nodes_by_id, wf_node)
+            result = helper(source_path, name, note, occurrence=md_occurrence)
+        else:
+            result = helper(source_path, name, note)
+    except Exception as e:  # noqa: BLE001
+        raise NetworkError(f"update_beacon_from_node: helper failed for {source_path!r}: {e}") from e
+    if not isinstance(result, dict):
+        result = {"raw_result": result}
+    operation = result.get("operation")
+    if result.get("error") or operation in {None, "noop"}:
+        result["success"] = False
+    else:
+        result.setdefault("success", True)
+    result.setdefault("node_id", node_id)
+    result.setdefault("source_path", source_path)
+    log_event(
+        "update_beacon_from_node helper_result "
+        f"(op={result.get('operation')}, "
+        f"lang={result.get('language')}, "
+        f"beacon_id={result.get('beacon_id')!r}, "
+        f"ast_qualname={result.get('ast_qualname')!r}, "
+        f"tags={result.get('tags')})", "BEACON",
+    )
+    try:
+        op = result.get("operation")
+        lang = result.get("language") or "unknown"
+        beacon_id_from_helper = result.get("beacon_id")
+        base_name_logged = result.get("base_name") or name
+        log_event(
+            f"update_beacon_from_node done (op={op}, lang={lang}, node_id={node_id}, "
+            f"name={base_name_logged!r}, beacon_id={beacon_id_from_helper!r})", "BEACON",
+        )
+    except Exception:
+        pass  # Logging must never interfere with tool behavior, as in H.
+    return result
 
 
 
@@ -16953,6 +17041,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ update_beacon_from_node(self, node_id: str, name: str, note: str),
     #   slice_labels=ra-reconcile,nexus-path-resolution-logic,nexus--tags,beacon-writeback,
     #   kind=ast,
+    #   comment=Captures the validated loop snapshot then joins the data-only disk beacon phase on the default executor; keeps existing disk-only semantics and never installs a shared client cancel callback or publishes Workflowy cache state.,
     # ]
     async def update_beacon_from_node(
         self,
@@ -16972,9 +17061,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         This low-level primitive is literally disk-only. It performs no
         /nodes-export cache patch and no automatic Workflowy reconciliation;
-        the owning boundary decides whether a claimed refresh follows.
+        the owning boundary decides whether a claimed refresh follows. After
+        the loop snapshot checks the resolver/language/ordinal work is joined
+        off-loop with only explicit immutable/owned data, never this client.
         """
-        logger = _ClientLogger()
         log_event(
             f"update_beacon_from_node start (node_id={node_id})",
             "BEACON",
@@ -16982,136 +17072,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         # 1) Load /nodes-export snapshot and locate the target node.
         raw = await export_nodes_impl(self, node_id=None, use_cache=True, force_refresh=False)
-        all_nodes = raw.get("nodes", []) or []
-        nodes_by_id: dict[str, dict[str, Any]] = {
-            str(n.get("id")): n for n in all_nodes if n.get("id")
-        }
-        wf_node = nodes_by_id.get(str(node_id))
-        if not wf_node:
-            raise NetworkError(f"update_beacon_from_node: node {node_id!r} not found in /nodes-export cache")
-
-        cached_note = wf_node.get("note")
-        if cached_note is None:
-            cached_note = wf_node.get("no")
-        virtual_note = str(
-            note if note is not None else (cached_note if cached_note is not None else "")
-        )
-        if _is_carto_virtual_group_note(virtual_note):
-            return {
-                "success": True,
-                "changed": False,
-                "noop": True,
-                "reason": "virtual_group_noop",
-                "node_id": str(node_id),
-                "message": (
-                    "This is a Cartographer virtual group. Edit the @carto-group marker "
-                    "in source to rename or remove it."
-                ),
-            }
-
-        # 2-3) Shared target resolution (ONE path-resolution implementation,
-        # factored for the Lightning Rod beacon mutation plan seam; identical
-        # semantics to the historic inline walk + Path:/Root: resolution +
-        # cartographer import + ext dispatch). Failures keep their historic
-        # NetworkError surface.
-        _target = _resolve_beacon_target_from_cache(nodes_by_id, node_id)
-        if not _target.get("success"):
-            raise NetworkError(f"update_beacon_from_node: {_target.get('error')}")
-
-        file_node = _target["file_node"]
-        source_path = _target["source_path"]
-        ext = _target["ext"]
-        cartographer = _target["cartographer"]
-        helper = (
-            getattr(cartographer, _BEACON_LANGUAGE_HELPER_NAME[_target["language"]], None)
-            if _target["language"]
-            else None
-        )
-
-        if helper is None:
-            return {
-                "success": False,
-                "reason": "unsupported_extension",
-                "source_path": source_path,
-                "node_id": node_id,
-                "ext": ext,
-            }
-
-        log_event(
-            f"update_beacon_from_node dispatch (node_id={node_id}, "
-            f"source_path={source_path!r}, ext={ext}, name={name!r})",
-            "BEACON",
-        )
-
-        # Option C duplicate-sibling disambiguation (Dan June 2026): for
-        # Markdown, the node's MD_PATH chain may be shared by N>1 sibling
-        # headings under the same parent (e.g. two '## Dump Bay' under one
-        # Curation Capsule). Compute THIS node's 1-based ordinal among
-        # same-name siblings (cache 'priority' order == disk document order)
-        # and pass it to the Markdown helper so the on-disk beacon anchors to
-        # the correct duplicate instead of fail-closing. None for unique
-        # headings (the common case) leaves behaviour unchanged. Only the
-        # Markdown helper accepts 'occurrence'; other language helpers do not.
-        try:
-            if ext in {".md", ".markdown"}:
-                md_occurrence = _compute_same_name_sibling_ordinal(nodes_by_id, wf_node)
-                result = helper(source_path, name, note, occurrence=md_occurrence)  # type: ignore[misc]
-            else:
-                result = helper(source_path, name, note)  # type: ignore[misc]
-        except Exception as e:  # noqa: BLE001
-            raise NetworkError(
-                f"update_beacon_from_node: helper failed for {source_path!r}: {e}",
-            ) from e
-
-        if not isinstance(result, dict):
-            result = {"raw_result": result}
-
-        # Fail closed on helper failures/no-ops (Dan, May 2026).
-        # Language helpers historically returned dicts with an "error" field
-        # (or operation="noop") without setting success=False. Treating those
-        # as success is dangerous in F12+2: the caller then refreshes the FILE
-        # from disk even though no beacon was written, which can push the
-        # disk-derived untagged state back into Workflowy and delete the user's
-        # newly typed tag. A helper must report a real disk-side beacon op to
-        # count as success here.
-        operation = result.get("operation")
-        if result.get("error") or operation in {None, "noop"}:
-            result["success"] = False
+        from ..coherence.operation_cache import current_operation_cache
+        snapshot = current_operation_cache(required=False)
+        if snapshot is not None and snapshot.owner is (getattr(self, "_cache_view_publisher", None) or self):
+            nodes_by_id = snapshot.nodes_by_id
         else:
-            result.setdefault("success", True)
-        result.setdefault("node_id", node_id)
-        result.setdefault("source_path", source_path)
-
-        log_event(
-            "update_beacon_from_node helper_result "
-            f"(op={result.get('operation')}, "
-            f"lang={result.get('language')}, "
-            f"beacon_id={result.get('beacon_id')!r}, "
-            f"ast_qualname={result.get('ast_qualname')!r}, "
-            f"tags={result.get('tags')})",
-            "BEACON",
-        )
-
-        # Cache name/note patching was intentionally deleted: this primitive is disk-only.
-
-        # Emit a concise summary log for this beacon operation.
-        try:
-            op = result.get("operation")
-            lang = result.get("language") or "unknown"
-            beacon_id_from_helper = result.get("beacon_id")
-            base_name_logged = result.get("base_name") or name
-            log_event(
-                f"update_beacon_from_node done (op={op}, lang={lang}, node_id={node_id}, "
-                f"name={base_name_logged!r}, beacon_id={beacon_id_from_helper!r})",
-                "BEACON",
-            )
-        except Exception:
-            # Logging must never interfere with tool behavior.
-            pass
-
-        # Automatic FILE reconciliation was intentionally deleted.
-        # The caller owns any subsequent governed refresh.
-        return result
+            # Retained boundary-less/fake-export primitive callers: build their
+            # already-returned rows off-loop too, never scan them in this task.
+            nodes_by_id = await run_carto_cpu("beacon:index", _index_carto_export_nodes, raw.get("nodes", []) or [])
+        return await run_carto_cpu("beacon:apply", _apply_beacon_from_node_data, nodes_by_id, node_id, name, note)
 
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.preflight_beacon_write_from_node-pfbw,

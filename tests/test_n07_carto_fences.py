@@ -65,3 +65,37 @@ def test_zero_worker_mode_fence_keeps_all_literal_and_vocabulary_checks(tmp_path
     else:
         with pytest.raises(AssertionError, match=marker):
             fence.test_launch_command_inventory_contains_only_governed_modes()
+
+
+_BEACON_CLIENT_SOURCE = "src/workflowy_mcp/client/api_client_nexus.py"
+_BEACON_OWNER_CHECK = "return snapshot.owner is (getattr(self, '_cache_view_publisher', None) or self)"
+
+
+def test_beacon_snapshot_owner_has_exact_read_only_registration():
+    """CUAC55 declares identity observation, never publisher or worker writes."""
+    registry = scanner.load_registry()
+    entries = [entry for entry in registry["allowlist"]
+               if entry["file"] == _BEACON_CLIENT_SOURCE
+               and entry["function"] == "WorkFlowyClientNexus.update_beacon_from_node"]
+    assert len(entries) == 1 and entries[0]["access_kind"] == "publisher_read"
+    source = ("class WorkFlowyClientNexus:\n"
+              "    async def update_beacon_from_node(self, snapshot):\n"
+              f"        {_BEACON_OWNER_CHECK}\n")
+    assert scanner.scan_source(_BEACON_CLIENT_SOURCE, source, registry) == []
+
+
+@pytest.mark.parametrize("source", [
+    "class Other:\n    async def update_beacon_from_node(self, snapshot):\n"
+    f"        {_BEACON_OWNER_CHECK}\n",
+    "class WorkFlowyClientNexus:\n    async def update_beacon_from_node_extra(self, snapshot):\n"
+    f"        {_BEACON_OWNER_CHECK}\n",
+    "class WorkFlowyClientNexus:\n    async def update_beacon_from_node(self, snapshot):\n"
+    f"        def worker():\n            {_BEACON_OWNER_CHECK}\n",
+    "class WorkFlowyClientNexus:\n    async def update_beacon_from_node(self, snapshot):\n"
+    "        self._cache_view_publisher = snapshot.owner\n",
+])
+def test_beacon_snapshot_permission_rejects_wrong_origin_and_store(source):
+    violations = scanner.scan_source(_BEACON_CLIENT_SOURCE, source, scanner.load_registry())
+    assert any(violation.kind == "attr_access" for violation in violations), (
+        "identity-only beacon permission admitted a wrong-class near-name nested or store access"
+    )
