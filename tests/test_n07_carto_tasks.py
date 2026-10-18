@@ -5,12 +5,207 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import threading
+import json
 from dataclasses import FrozenInstanceError
 
 import pytest
 
 from n07_job_harness import job_context, scrubbed_runtime, task_core_environment, claimed_task_environment
 from workflowy_mcp import carto_job_runtime as runtime
+
+
+# Captured BEFORE extraction, receipt20261018T221414517977-4b8d3440-files.
+# H/adf3251b canonical reconciler SHA256:
+# ff2602ca0f66bac8a12b91edaf456001fb559ea7976e317d2f8aec9ecb184605.
+# Each digest covers ALL ordered requests and payloads, full returned plan,
+# fixed-clock journal, phase/error/cancel diagnostics, exception and annotated
+# input. No sorting/dropping request fields or source order. Full capture is
+# preserved in /mnt/c/tmp/n07-cont11-evidence/h-oracle.json for readable audit.
+_C05_H_ORACLE = {
+    'create_ids_and_synthetic_priorities': 'abd228441978feba2a0f90b6882598b1d8dee6cc2e15686e99c68e49a400b850',
+    'create_dry_run': '86519fc52463efe80634e56d5cea5830a77006298567a8d3ee3893d8e9a183e8',
+    'cross_parent_move': 'e52d1a48a75023dcedb4114f98f961af41b7837e90674dc775b50ef77351bbb2',
+    'cross_parent_dry_run': '7c61f13a389946e7aec238d096530909aff7e191b7060e98b877d053d2bf6cc2',
+    'pure_reorder': '9f6af8395611ac87eac998fbff77df860150e1fdbc5eca85b88c633058d14633',
+    'skipped_reorder': '941ba98719e53e612123e095854ff0eec826293ab140599946a89ece40b4e046',
+    'normalized_noop': 'ece9ce4e8f07eabfee60e43f7fdd07a1b5deef3f1d1220e344d9106eaf65d646',
+    'content_update': '9f2c16ee46ed82c0fd924680ddbe34db2e1b623a270bf3a7d3cda51718b1cf5e',
+    'option_b_delete': 'a3310d5ecab2de18422b6ef25d87909ecbd5e4ccaba228e1a9f4b553e6a3c058',
+    'delete_threshold': 'a6c6ed97f7311a48d8c0704fac99fe9fc86fd0c2096f3bb8687156458989ded0',
+    'delete_force': 'a3310d5ecab2de18422b6ef25d87909ecbd5e4ccaba228e1a9f4b553e6a3c058',
+    'delete_dry_run': '1f058be42181915eaa1444491a3ebfaf7d4a40dbd02ac6a5b4c8c3b837e08d1c',
+    'no_ledger_no_delete': 'bed30b4e8d0506961f062ffa4e943d81b601d24eb9d1812832471abbccd59bf2',
+    'explicit_preservation': 'af8568b80f3bcbcc59b6f00cfdc3ba2ea79410d4006b96066159563544c92ab0',
+    'truncated_ledger': 'd9dc0b8f774f17cfc446b91e5004e3ff07c785c123a73b3413fda87eed9384a1',
+    'truncated_unknown': '5951943558adff419a6f211383ce2d2d4e802f5465ff41cd112bb9a86dfdf05f',
+    'strict_mismatch': 'aaf16446652dde750554be7209a766fa54191a028f727fd75492987d92b2df72',
+    'rebase': 'beca9a2ad3378ae99b1ef7f8444f19b6bff53ed4803eb36a4f0ec004f086cc0d',
+    'clone': '5b951e5c4ae8b6e8e4d5d8417ee012ce238fda25d6f3d7331380593780a4d07c',
+    'cancel_prefix': 'dfd6be31d84a960772d14261d0b8cd30fa61cd1624372f63357e2c0cc2bde887',
+    'cancel_interval': '3700bdfaf870d3e122736e69137beb032d83d6ac25caea1b936704d52573dd51',
+    'cancel_probe_failure': '60f1850e8e941c2f6e4cc2fd8d248fb06c110a6657eede98cf92b7d6efc90761',
+    'bfs_snapshot': '2faad9565bcae756fa5be2eabacffa29416d9de79a47901a03bfb84934dc661b',
+    'existing_export_wait': 'a9a8a7129ac67b1632d314031b733b70a721f2e1f50bd5ff93d6e868878e67a6',
+    'create_exception': 'b9451f370569ca8034c221ebf08253fcf252c497210d4ab97930bbc7d90d8237',
+    'move_exception': 'ea37058c0db8c0f59e5c5678ea5ec49fe2134a0998329ef5a2d922270a68e5b1',
+    'update_exception': '6839e14e2c67fbcbc22c2170817dbe0844a807559b8e356da4c67597f1a5c2b1',
+    'delete_exception': '25bad3f596bb23202ba145368d5031bae4708ae402f60704acf90839368938e8',
+    'export_exception': '19a5df8910478bc6ea8f78b17ea467a106b675a99423484ba92fc695efad26de',
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case_name", tuple(_C05_H_ORACLE))
+async def test_reconcile_cpu_driver_preserves_plans_and_send_order(scrubbed_runtime, monkeypatch, case_name):
+    """C05: exact captured-H byte oracle, independent of the new generator."""
+    import hashlib
+    from n07_job_harness import reconcile_oracle_cases, run_reconcile_oracle
+    observed = await run_reconcile_oracle(reconcile_oracle_cases()[case_name], monkeypatch)
+    encoded = json.dumps(observed, ensure_ascii=False, separators=(",", ":"))
+    assert hashlib.sha256(encoded.encode()).hexdigest() == _C05_H_ORACLE[case_name], encoded
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [False, True])
+async def test_reconcile_decisions_are_empty_context_data_work_even_when_unchanged(scrubbed_runtime, monkeypatch, dry_run):
+    """C06 reconcile arm: offload is structural, not a machine-speed assertion."""
+    from workflowy_mcp.client import workflowy_move_reconcile as driver
+    from workflowy_mcp import mutation_locks
+    from workflowy_mcp.coherence import operation_cache
+    loop_thread, owner = threading.get_ident(), asyncio.current_task()
+    arbitrary = contextvars.ContextVar("n07-reconcile-worker-marker", default="empty")
+    marker_token = arbitrary.set("loop")
+    cache_token = operation_cache._OPERATION_CACHE_SNAPSHOT.set(object())
+    lock_token = mutation_locks.MUTATION_LOCK_STATE.set(object())
+    control = runtime.CartoJobControl(task=owner)
+    advances, callbacks = [], []
+    original = driver._advance_reconcile_steps
+
+    def advance(steps, response=None, error=None):
+        assert threading.get_ident() != loop_thread, "reconcile advanced on event loop"
+        assert arbitrary.get() == "empty" and runtime.current_carto_job_context() is None
+        assert operation_cache.current_operation_cache(required=False) is None
+        assert mutation_locks.MUTATION_LOCK_STATE.get() is None
+        # Only source/scalar capabilities are in the initial generator frame.
+        if steps.gi_frame is not None:
+            for name in ("export_nodes", "cancel_callback", "log_weave_entry"):
+                assert type(steps.gi_frame.f_locals[name]) is bool, "callback crossed into data worker"
+        advances.append(threading.get_ident())
+        return original(steps, response, error)
+
+    def check_loop(kind):
+        assert threading.get_ident() == loop_thread and asyncio.current_task() is owner
+        assert runtime.current_carto_job_context().job_control is control
+        assert arbitrary.get() == "loop"
+        callbacks.append(kind)
+
+    async def export(parent):
+        check_loop("export")
+        return {"nodes": [{"id": "A", "parent_id": "ROOT", "priority": 1,
+                            "name": "same", "note": ""}]}
+    async def forbidden(*args, **kwargs):
+        pytest.fail("unchanged reconcile emitted a write")
+    def log(message):
+        check_loop("log")
+    def cancel():
+        check_loop("cancel")
+        return False
+
+    monkeypatch.setattr(driver, "_advance_reconcile_steps", advance)
+    try:
+        with runtime.carto_job_scope(job_context(scrubbed_runtime, control)):
+            plan = await driver.reconcile_tree(
+                {"nodes": [{"id": "A", "name": "same", "note": "", "children": [],
+                            "children_status": "complete"}]}, "ROOT",
+                forbidden, forbidden, forbidden, forbidden, forbidden, export,
+                dry_run=dry_run, skip_delete_bulk_export_wait=True,
+                cancel_callback=cancel, cancel_check_interval=1, log_to_file_msg=log,
+            )
+        assert len(advances) > 10 and callbacks.count("export") == 2
+        assert "cancel" in callbacks and "log" in callbacks
+        if dry_run:
+            assert plan["counts"] == {"creates": 0, "moves": 0, "reorders": 0, "updates": 0, "deletes": 0}
+        else:
+            assert plan is None
+        assert control.cpu_future is None
+    finally:
+        mutation_locks.MUTATION_LOCK_STATE.reset(lock_token)
+        operation_cache._OPERATION_CACHE_SNAPSHOT.reset(cache_token)
+        arbitrary.reset(marker_token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("broken_journal", [False, True])
+async def test_reconcile_path_sink_is_joined_and_journal_failure_stays_best_effort(scrubbed_runtime, monkeypatch, broken_journal):
+    from workflowy_mcp.client import workflowy_move_reconcile as driver
+    from workflowy_mcp.client.carto_reconcile_cpu import CartoDiagnosticSink
+    loop_thread = threading.get_ident()
+    debug_path, journal_path = scrubbed_runtime / "reconcile.log", scrubbed_runtime / "journal.json"
+    if not broken_journal:
+        journal_path.write_text('{"entries": [], "last_run_completed": false}', encoding="utf-8")
+    context = job_context(scrubbed_runtime, runtime.CartoJobControl(task=asyncio.current_task()))
+    context.diagnostic_sink = CartoDiagnosticSink(debug_path, journal_path)
+    appends, writes = [], []
+    original = CartoDiagnosticSink.append_batch
+
+    def append(sink, events):
+        assert threading.get_ident() != loop_thread, "diagnostic disk work ran on loop"
+        assert runtime.current_carto_job_context() is None
+        appends.extend(event[0] for event in events)
+        return original(sink, events)
+    async def export(parent):
+        assert threading.get_ident() == loop_thread
+        return {"nodes": []}
+    async def create(parent, payload):
+        assert threading.get_ident() == loop_thread
+        writes.append(payload)
+        return "created"
+    async def forbidden(*args, **kwargs):
+        pytest.fail("unexpected non-create write")
+    def forbidden_diagnostic(*args):
+        pytest.fail("job invoked an arbitrary legacy diagnostic callback")
+
+    monkeypatch.setattr(CartoDiagnosticSink, "append_batch", append)
+    with runtime.carto_job_scope(context):
+        await driver.reconcile_tree(
+            {"nodes": [{"name": "created", "note": "", "children": []}]}, "ROOT",
+            forbidden, create, forbidden, forbidden, forbidden, export,
+            log_weave_entry=forbidden_diagnostic, log_to_file_msg=forbidden_diagnostic,
+            skip_delete_bulk_export_wait=True,
+        )
+    assert len(writes) == 1 and appends.count("journal") == 2
+    assert "[SUMMARY]" in debug_path.read_text(encoding="utf-8")
+    assert context.job_control.cpu_failure is None and context.job_control.cpu_future is None
+    if broken_journal:
+        assert "Failed to append weave journal entry: FileNotFoundError" in debug_path.read_text(encoding="utf-8")
+    else:
+        entries = json.loads(journal_path.read_text(encoding="utf-8"))["entries"]
+        assert [(entry["op"], entry["status"]) for entry in entries] == [("create", "started"), ("create", "completed")]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_nonjob_journal_callback_failure_is_thrown_back_at_original_site(scrubbed_runtime):
+    from workflowy_mcp.client.workflowy_move_reconcile import reconcile_tree
+    owner, loop_thread = asyncio.current_task(), threading.get_ident()
+    logs, writes, journal_attempts = [], [], []
+    async def export(parent):
+        return {"nodes": []}
+    async def create(parent, payload):
+        writes.append(payload)
+        return "created"
+    async def forbidden(*args, **kwargs):
+        pytest.fail("unexpected non-create write")
+    def journal(entry):
+        assert asyncio.current_task() is owner and threading.get_ident() == loop_thread
+        journal_attempts.append(entry["status"])
+        raise ValueError("fixture journal unavailable")
+    await reconcile_tree(
+        {"nodes": [{"name": "created", "children": []}]}, "ROOT",
+        forbidden, create, forbidden, forbidden, forbidden, export,
+        log_weave_entry=journal, log_to_file_msg=logs.append, skip_delete_bulk_export_wait=True,
+    )
+    assert len(writes) == 1 and journal_attempts == ["started", "completed"]
+    assert sum("Failed to append weave journal entry: ValueError: fixture journal unavailable" in message for message in logs) == 2
 
 
 def test_runtime_spec_freezes_intent_without_copying_view(scrubbed_runtime):

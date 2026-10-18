@@ -233,3 +233,172 @@ def install_legacy_task_fixture(monkeypatch, *, jobs, account, client=None):
             tasks.append(task)
         return result
     return SimpleNamespace(client=client, calls=calls, tasks=tasks, schedule=schedule)
+
+
+def reconcile_oracle_cases():
+    """Literal C05 inputs; one delete root removes hash-sensitive set ordering.
+
+    Expected outputs are captured from H's unchanged reconciler, NOT computed
+    from the extracted engine. In particular these fixtures preserve H's
+    existing reorder swarm and Option B behavior rather than improving either.
+    """
+    from copy import deepcopy
+
+    def source(node_id, name, children=(), **extra):
+        return {"id": node_id, "name": name, "note": "", "children_status": "complete",
+                "children": list(children), **extra}
+
+    def target(node_id, name, parent="ROOT", priority=100, **extra):
+        return {"id": node_id, "name": name, "note": "", "parent_id": parent,
+                "priority": priority, **extra}
+
+    cases = {}
+    def add(name, nodes, rows, *, root="ROOT", ledger=(), **options):
+        cases[name] = {"source": {"export_root_id": root, "nodes": deepcopy(nodes),
+                                  "original_ids_seen": list(ledger)},
+                       "target": deepcopy(rows), "options": options}
+
+    add("create_ids_and_synthetic_priorities",
+        [source(None, "new top", [source(None, "new child")], _position_hint="top"),
+         source("A", "existing")], [target("A", "existing", priority=700)])
+    add("create_dry_run", [source(None, "new top"), source("A", "existing")],
+        [target("A", "existing", priority=700)], dry_run=True)
+    moving = [source("P2", "second", [source("A", "moving")]), source("P1", "first")]
+    rows = [target("P1", "first"), target("P2", "second", priority=200),
+            target("A", "moving", "P1")]
+    add("cross_parent_move", moving, rows)
+    add("cross_parent_dry_run", moving, rows, dry_run=True)
+    # Intentionally export in reverse priority order: snapshot sorting matters.
+    reversed_rows = [target("B", "second", priority=200), target("A", "first")]
+    add("pure_reorder", [source("B", "second"), source("A", "first")], reversed_rows)
+    add("skipped_reorder", [source("B", "second"), source("A", "first")],
+        reversed_rows, allow_pure_reorder=False)
+    add("normalized_noop", [source("A", "  A & B  ", note=" x > y ", data={"layoutMode": "x"})],
+        [target("A", "A &amp; B", note="x &gt; y", data={"layoutMode": "y"})])
+    add("content_update", [source("A", "new", note="new note", completed=True)],
+        [target("A", "old", note="old note", completed=False)])
+    deleting = [target("P", "removed parent"), target("D", "removed child", "P")]
+    for name, options in (("option_b_delete", {}), ("delete_threshold", {"max_delete_threshold": 0}),
+                          ("delete_force", {"max_delete_threshold": 0, "force": True}),
+                          ("delete_dry_run", {"dry_run": True})):
+        add(name, [], deleting, ledger=("P", "D"), **options)
+    add("no_ledger_no_delete", [], deleting)
+    add("explicit_preservation", [], deleting, ledger=("P", "D"))
+    cases["explicit_preservation"]["source"]["explicitly_preserved_ids"] = ["D"]
+    add("truncated_ledger", [source("P", "parent", children_status="partial")],
+        [target("P", "parent"), target("D", "visible then removed", "P")], ledger=("P", "D"))
+    cases["truncated_ledger"]["source"]["export_root_children_status"] = "partial"
+    add("truncated_unknown", [source("P", "parent", children_status="partial")],
+        [target("P", "parent"), target("D", "never loaded", "P")])
+    add("strict_mismatch", [source("A", "new")], [target("A", "old", "OTHER")], root="OTHER")
+    add("rebase", [source("A", "new")], [target("A", "old", "OTHER")], root="OTHER", import_policy="rebase")
+    add("clone", [source("A", "clone")], [target("A", "old")], import_policy="clone", ledger=("A",))
+    add("cancel_prefix", [source(None, "one"), source(None, "two"), source(None, "three")], [], stop_after=1)
+    add("cancel_interval", [source(None, "one"), source(None, "two"), source(None, "three")], [],
+        stop_after=1, cancel_check_interval=3)
+    add("cancel_probe_failure", [source("A", "new")], [target("A", "old")], probe_error=True)
+    add("bfs_snapshot", [source("P", "parent", [source("A", "same")])],
+        [target("P", "parent"), target("A", "same", "P")], bfs=True)
+    add("existing_export_wait", [], [], skip_delete_bulk_export_wait=False)
+    for operation in ("create", "move", "update", "delete", "export"):
+        template = {"create": "create_ids_and_synthetic_priorities", "move": "cross_parent_move",
+                    "update": "content_update", "delete": "option_b_delete", "export": "content_update"}[operation]
+        cases[operation + "_exception"] = deepcopy(cases[template])
+        cases[operation + "_exception"]["options"]["fail_operation"] = operation
+    return cases
+
+
+async def run_reconcile_oracle(case, monkeypatch, *, engine=None):
+    """Record exact request bytes/order/plans with no network or real clock wait."""
+    from copy import deepcopy
+    from datetime import datetime
+    import json
+    from workflowy_mcp.client import workflowy_move_reconcile as reconcile
+
+    class FrozenClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2020, 1, 2, 3, 4, 5, 678000, tzinfo=tz)
+
+    monkeypatch.setattr(reconcile, "datetime", FrozenClock, raising=False)
+    # The extracted module is absent during H capture; no engine-dependent oracle.
+    import sys
+    cpu = sys.modules.get("workflowy_mcp.client.carto_reconcile_cpu")
+    if cpu is not None:
+        monkeypatch.setattr(cpu, "datetime", FrozenClock)
+    real_sleep = asyncio.sleep
+    events, journals, diagnostics = [], [], []
+    store = {row["id"]: deepcopy(row) for row in case["target"]}
+    source = deepcopy(case["source"])
+    options = dict(case["options"])
+    failed_operation = options.pop("fail_operation", None)
+    stop_after = options.pop("stop_after", None)
+    probe_error = options.pop("probe_error", False)
+    bfs = options.pop("bfs", False)
+    writes = 0
+
+    def record(kind, *args, **kwargs):
+        nonlocal writes
+        # JSON serialization is an exact, scalar-preserving payload oracle.
+        events.append(json.loads(json.dumps([kind, args, kwargs], ensure_ascii=False)))
+        if kind == failed_operation:
+            raise ValueError("fixture " + kind + " failed")
+        if kind in {"create", "move", "update", "delete"}:
+            writes += 1
+
+    async def listing(parent):
+        record("list", parent)
+        return deepcopy([row for row in store.values() if row["parent_id"] == parent])
+
+    async def export(parent):
+        record("export", parent)
+        return {"nodes": deepcopy(list(store.values()))}
+
+    async def create(parent, payload):
+        record("create", parent, payload)
+        node_id = "CREATED-" + str(sum(event[0] == "create" for event in events))
+        priority = max([row["priority"] for row in store.values() if row["parent_id"] == parent] or [0]) + 100
+        store[node_id] = {"id": node_id, "parent_id": parent, "priority": priority, **deepcopy(payload)}
+        return node_id
+
+    async def move(node_id, parent, *, position):
+        record("move", node_id, parent, position=position)
+        store[node_id]["parent_id"] = parent
+
+    async def update(node_id, payload):
+        record("update", node_id, payload)
+        store[node_id].update(deepcopy(payload))
+
+    async def delete(node_id):
+        record("delete", node_id)
+        store.pop(node_id)
+
+    def cancelled():
+        record("cancel_check")
+        if probe_error:
+            raise ValueError("fixture cancel probe failed")
+        return stop_after is not None and writes >= stop_after
+
+    async def sleep(seconds):
+        if seconds:
+            record("sleep", seconds)
+        await real_sleep(0)
+
+    def diagnostic(message):
+        if "[PHASE " in message or "[CANCEL]" in message or "FAILED" in message or "cancel_callback raised" in message:
+            diagnostics.append(message)
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    settings = {"skip_delete_bulk_export_wait": True, "allow_pure_reorder": True,
+                "cancel_check_interval": 1, **options}
+    error = None
+    try:
+        result = await (engine or reconcile.reconcile_tree)(
+            source, "ROOT", listing, create, update, delete, move,
+            export_nodes=None if bfs else export, cancel_callback=cancelled,
+            log_weave_entry=journals.append, log_to_file_msg=diagnostic, **settings,
+        )
+    except Exception as exc:
+        result, error = None, [type(exc).__name__, str(exc)]
+    return {"requests": events, "plan": result, "journal": journals,
+            "diagnostics": diagnostics, "error": error, "source_after": source}

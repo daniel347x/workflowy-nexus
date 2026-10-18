@@ -154,6 +154,9 @@ class CartoJobContext:
     warnings: list[Any] = field(default_factory=list)
     errors: list[Any] = field(default_factory=list)
     relpath_memo: dict[str, str | None] = field(default_factory=dict)
+    # Installed by the file phase: an immutable paths-only CartoDiagnosticSink,
+    # never an arbitrary callback or a live cache/client reference.
+    diagnostic_sink: Any = None
 
 
 _CARTO_JOB_CONTEXT: contextvars.ContextVar[CartoJobContext | None] = contextvars.ContextVar(

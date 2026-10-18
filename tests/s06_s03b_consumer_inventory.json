@@ -80,6 +80,7 @@
     "reconcile_tree": [
       "nexus_map_codebase.py",
       "src/workflowy_mcp/client/api_client_nexus.py",
+      "src/workflowy_mcp/client/carto_reconcile_cpu.py",
       "src/workflowy_mcp/client/workflowy_move_reconcile.py",
       "src/workflowy_mcp/markdown_generate_pipeline.py",
       "src/workflowy_mcp/server.py"
