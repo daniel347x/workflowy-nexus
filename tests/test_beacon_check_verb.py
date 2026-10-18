@@ -509,3 +509,16 @@ def test_describe_teaches_every_code_and_names_the_doc():
     assert "sync_node, map.refresh and check target node handles (check also an absolute file path)" in registry.family_summary
     assert any(line.startswith("check — ") for line in registry.index_lines())
     assert "check — " in server._BEACON_TOOL_DESCRIPTION
+
+
+def test_reference_doc_lists_every_code():
+    """§11 item 6: docs/BEACON-CHECK.md carries the whole code table."""
+    path = os.path.join(_REPO_ROOT, "docs", "BEACON-CHECK.md")
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    table_rows = [line for line in text.splitlines() if line.startswith("| `")]
+    assert [line.split("`")[1] for line in table_rows] == list(bi.BEACON_CHECK_CODES)
+    for line in table_rows:
+        code = line.split("`")[1]
+        assert f"| {bi.BEACON_CHECK_CODES[code]['severity']} | {bi.BEACON_CHECK_CODES[code]['view']} |" in line, code
+    assert "docs/BEACON-CHECK.md" in server.BEACON_REGISTRY.resolve("check").describe_suffix
