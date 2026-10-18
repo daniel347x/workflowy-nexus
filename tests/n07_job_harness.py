@@ -90,3 +90,52 @@ def job_region_geometry():
                         ("other-file", "Path: other.md")):
         rows[node_uuid(label)]["note"] = note
     return rows
+
+
+@pytest.fixture
+def task_core_environment(scrubbed_runtime, monkeypatch):
+    """Real N01/N05/N06 core; no public launch, claim process or HTTP endpoint.
+
+    Claim finalizers are spies here because the reverse claim consult remains
+    connected until all actual launches have real grants. These tests prove
+    the new ownership core, not complete C01/C03 token/family integration.
+    """
+    from types import SimpleNamespace
+    from coherence_harness import make_boundary_capable
+    from workflowy_mcp import daemon_lifecycle as lifecycle, mutation_locks as locks, server
+    from workflowy_mcp.coherence.operation_cache import current_operation_cache
+
+    monkeypatch.setenv(lifecycle.DRAIN_TIMEOUT_ENV, "3600")
+    monkeypatch.setenv(lifecycle._CALL_TIMEOUT_ENV, "0")
+    monkeypatch.setattr(locks, "_LOCKS", locks._RegionRegistry())
+    monkeypatch.setattr(server, "_carto_inprocess_tasks", {})
+    monkeypatch.setattr(server, "_carto_job_controls", {})
+    monkeypatch.setattr(server, "_carto_operation_jobs", {})
+    monkeypatch.setattr(server, "_inprocess_restart_stops", {})
+    controller = lifecycle.DaemonLifecycle(identity=SimpleNamespace(warnings=()))
+    controller.start()  # Lifecycle state only; no daemon, server or transport starts.
+    monkeypatch.setattr(lifecycle, "active_lifecycle", lambda: controller)
+    client = make_boundary_capable(SimpleNamespace(_write_governor=SimpleNamespace(
+        paths=SimpleNamespace(jobs_root=scrubbed_runtime / "claims", account_scope_id="a" * 32),
+    )), nodes=job_region_geometry().values())
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    events = []
+
+    def trace(kind):
+        snapshot = current_operation_cache(required=False)
+        state = locks.MUTATION_LOCK_STATE.get()
+        held = tuple(r for h in state.holds if not h.released for r in h.regions) if state else ()
+        events.append((kind, snapshot.operation_id if snapshot else None, held, asyncio.current_task()))
+
+    async def barrier(paths, *, operation):
+        trace("barrier")
+    monkeypatch.setattr("workflowy_mcp.coherence.admission.require_coherence_mutation_admission", barrier)
+
+    async def finalize(*args, **kwargs):
+        trace("finalize")
+    async def cancel_finalize(*args, **kwargs):
+        trace("cancel-finalize")
+    monkeypatch.setattr(server, "finalize_claim_async", finalize)
+    monkeypatch.setattr(server, "finalize_cancelled_job_claim_async", cancel_finalize)
+    return SimpleNamespace(path=scrubbed_runtime, server=server, client=client,
+                           controller=controller, events=events, trace=trace)

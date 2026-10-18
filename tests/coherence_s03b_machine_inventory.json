@@ -91,6 +91,7 @@
     "weave_worker.main": "migrated (Gate c + audit A3: claim adoption -> job-basis lineage validation -> pin_worker_operation_cache, the SINGLE manifest-head adoption authority, before mutation work)"
   },
   "task_spawns": {
+    "src/workflowy_mcp/server.py::_schedule_carto_job": "new_operation_fresh_context + cache_operation_boundary inside _run_carto_job after B0 (carto:<job_id>); lifecycle-active scheduling through N06's child seam; create_isolated_context_task only with no active lifecycle (N07, 6LXJMA)",
     "src/workflowy_mcp/daemon_lifecycle.py::DaemonLifecycle.run_admitted": "same_operation_inherit (accepted handler pipeline retained independently of its transport waiter; same cache/region operation)",
     "src/workflowy_mcp/daemon_lifecycle.py::DaemonLifecycle.spawn_admitted_child": "new_operation_fresh_context (pre-reserved independent continuation; existing handler owns its execution-site cache boundary)",
     "src/workflowy_mcp/daemon_lifecycle.py::DaemonLifecycle.request_restart": "new_operation_fresh_context (cache_free: independent non-killing drain coordinator; only observes existing authorities)",
@@ -231,6 +232,7 @@
     "src/workflowy_mcp/server.py::_refresh_carto_job_tracker_once [create_task]",
     "src/workflowy_mcp/server.py::_refresh_carto_job_tracker_once [create_task]",
     "src/workflowy_mcp/server.py::_request_nodes_export_cache_refresh_async [create_isolated_context_task]",
+    "src/workflowy_mcp/server.py::_schedule_carto_job [create_isolated_context_task]",
     "src/workflowy_mcp/server.py::_start_background_job [create_isolated_context_task]",
     "src/workflowy_mcp/server.py::_start_carto_bulk_visible_apply_job [create_isolated_context_task]",
     "src/workflowy_mcp/server.py::lifespan [create_isolated_context_task]",

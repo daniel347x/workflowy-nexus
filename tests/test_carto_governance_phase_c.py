@@ -548,12 +548,14 @@ def test_phase_c_matrix_static_caller_closure():
 
 def test_reconcile_and_q3_matrix_static_caller_closure():
     assert _callers_of("refresh_file_node_beacons") == {
+        "_execute_carto_job",  # N07 common ownership core; public fronts convert later
         "_handle_open_node_in_windsurf",  # dry_run=True N6
         "_run_carto_bulk_visible_apply_job",  # claimed N4
         "main",  # adopted worker N5
         "refresh_folder_cartographer_sync",  # primitive-internal N2
     }
     assert _callers_of("refresh_folder_cartographer_sync") == {
+        "_execute_carto_job",  # N07 common ownership core
         "main",  # adopted folder worker
         "refresh_file_node_beacons",  # primitive-internal N1
     }

@@ -124,7 +124,10 @@ from .config import (
     setup_logging,
 )
 from . import server_bootstrap, daemon_lifecycle
-from .carto_job_runtime import CartoJobControl, CartoJobSpec
+from .carto_job_runtime import (
+    CartoJobContext, CartoJobControl, CartoJobSpec, carto_job_scope,
+    current_carto_job_context, run_carto_cpu,
+)
 from .models import (
     NetworkError,
     NodeCreateRequest,
@@ -11140,6 +11143,299 @@ def _carto_job_regions(spec: CartoJobSpec, snapshot) -> tuple[MutationRegion, ..
         if not any(root in exact.ancestor_chain for root in subtrees)
     )]
     return normalize_mutation_regions(additions) if additions else ()
+
+
+# @beacon[
+#   id=carto-runtime@schedule-job,
+#   slice_labels=ra-carto-jobs,nexus--daemon,
+#   kind=ast,
+#   comment=Creates one isolated daemon child and synchronously registers its task control shared restart state boundary callback and exception observer before returning; scheduling failure uses the same exit adapter with no grant or effects and never a process fallback.,
+# ]
+async def _schedule_carto_job(spec: CartoJobSpec) -> dict[str, Any]:
+    """Register the actual lifetime before ack; execution cannot run mid-setup."""
+    from .coherence.operation_cache import create_isolated_context_task
+
+    control = CartoJobControl()
+    coroutine = _run_carto_job(spec, control)
+    controller = daemon_lifecycle.active_lifecycle()
+    try:
+        task = (controller.spawn_admitted_child(f"carto:{spec.job_id}", coroutine)
+                if controller is not None else create_isolated_context_task(coroutine))
+    except BaseException as exc:
+        coroutine.close()
+        # This is still the admitted launch caller's accounted lifetime; there
+        # is no task/grant and no body has run. Keep cleanup on this same path.
+        control.task = asyncio.current_task()
+        with carto_job_scope(CartoJobContext(
+            spec.job_file, spec.job_file.parent, spec.log_file, control,
+        )):
+            await _finalize_carto_task(spec, control, {"exception": exc, "scheduling_failed": True})
+        terminal = control.terminal_result or {}
+        return {"success": False, "error_kind": terminal.get("error_kind", "scheduling_failed"),
+                "error": terminal.get("error", str(exc)), "job_id": spec.job_id}
+
+    control.task = task
+    _carto_inprocess_tasks[spec.job_id] = task
+    _carto_job_controls[spec.job_id] = control
+    _inprocess_restart_stops[task] = control.restart_state
+    def finished(done):
+        # Retrieve even an unexpected runner exception; never an unhandled loop
+        # error. Identity checks cannot unregister a later task with this id.
+        if not done.cancelled():
+            done.exception()
+        if _carto_inprocess_tasks.get(spec.job_id) is done:
+            _carto_inprocess_tasks.pop(spec.job_id)
+        if _carto_job_controls.get(spec.job_id) is control:
+            _carto_job_controls.pop(spec.job_id)
+        if _inprocess_restart_stops.get(done) is control.restart_state:
+            _inprocess_restart_stops.pop(done)
+    task.add_done_callback(finished)
+    if controller is not None:
+        try:
+            controller.register_job_boundary_stop(
+                spec.job_id,
+                lambda restart_id: _request_inprocess_restart_stop(restart_id, task=task), task,
+            )
+        except BaseException as exc:
+            # No await has run since task creation. The child observes this
+            # setup failure before freshness/adoption/effects, exits through
+            # its own adapter and remains joined/accounted without Task.cancel.
+            control.scheduling_failure = exc
+            await task
+            terminal = control.terminal_result or {}
+            return {"success": False, "error_kind": terminal.get("error_kind", "scheduling_failed"),
+                    "error": terminal.get("error", str(exc)), "job_id": spec.job_id}
+    return {"success": True, "job_id": spec.job_id, "pid": os.getpid(), "detached": False}
+
+
+# @beacon[
+#   id=carto-runtime@run-job,
+#   slice_labels=ra-carto-jobs,mci-lock-plane,ra-workflowy-cache,
+#   kind=ast,
+#   comment=Owns one isolated cache boundary after B0 and one complete long-lived typed grant; hard-barrier rechecks bracket acquisition and preparation work dispatch and the contained exit door all stay inside that grant; finalization precedes release and diagnostic association cleanup.,
+# ]
+async def _run_carto_job(spec: CartoJobSpec, control: CartoJobControl) -> None:
+    """Ownership core shared by every job family, never the launcher's pin."""
+    from contextlib import nullcontext
+    from .coherence.admission import require_coherence_mutation_admission
+    from .coherence.operation_cache import cache_operation_boundary, current_operation_cache
+
+    context = CartoJobContext(spec.job_file, spec.job_file.parent, spec.log_file, control)
+    outcome: dict[str, Any] = {}
+    finalized = False
+    operation_id = None
+    async with daemon_lifecycle.operation_accounting(f"carto:{spec.job_id}"):
+        with carto_job_scope(context), operation_cancel_scope(control.user_cancel_requested):
+            if control.scheduling_failure is not None:
+                await _finalize_carto_task(spec, control, {
+                    "exception": control.scheduling_failure, "scheduling_failed": True,
+                })
+                return
+            try:
+                control.checkpoint("before-freshness", restart_boundary=True)
+                selection = spec.selection_metadata
+                if spec.freshness_callback is not None:
+                    control.phase = "freshness"
+                    selection = await spec.freshness_callback()
+                control.checkpoint("after-freshness", restart_boundary=True)
+                async with cache_operation_boundary(get_client(), f"carto:{spec.job_id}"):
+                    operation_id = current_operation_cache().operation_id
+                    _carto_operation_jobs[operation_id] = spec.job_id
+                    operation = (f"carto.prepare:{spec.mode}" if spec.preparation is not None else
+                                 f"carto.refresh:{spec.mode}" if spec.job_type == "CARTO_REFRESH" else
+                                 "carto.markdown_generate" if spec.job_type == "CARTO_MARKDOWN_GENERATE" else
+                                 f"carto-bulk-apply:{spec.job_id}")
+                    control.phase = "admission"
+                    await require_coherence_mutation_admission(_admission_coherence_paths, operation=operation)
+                    # Frozen empty bulk membership proves there is no graph
+                    # work; do not feed an empty set to N05's nonempty grammar.
+                    empty_bulk = spec.job_type == "CARTO_BULK_APPLY" and not spec.bulk_groups
+                    grant_scope = nullcontext() if empty_bulk else mutation_region_locks(
+                        client=get_client(), operation_label=f"carto:{spec.job_id}",
+                        region_factory=lambda proof: _carto_job_regions(spec, proof),
+                        hold_mode="long_lived", expected_duration_seconds=None,
+                    )
+                    async with grant_scope:
+                        try:
+                            await require_coherence_mutation_admission(_admission_coherence_paths, operation=operation)
+                            control.checkpoint("preparation", restart_boundary=True)
+                            if spec.preparation is not None:
+                                import inspect
+                                from .carto_job_runtime import _thaw_job_data
+                                prepared = await run_carto_cpu("preparation-payload", _thaw_job_data, spec.preparation_payload)
+                                prepared.update(_job_file=str(spec.job_file), _claim_id=spec.claim_id)
+                                value = spec.preparation(prepared, selection)
+                                if inspect.isawaitable(value):
+                                    value = await value
+                                gate = spec.preparation_gate(value) if spec.preparation_gate else {"proceed": True}
+                                if not gate.get("proceed"):
+                                    outcome.update(gate)
+                                    outcome.setdefault("status", "failed")
+                                else:
+                                    outcome["result"] = await _execute_carto_job(spec, control)
+                            else:
+                                outcome["result"] = await _execute_carto_job(spec, control)
+                            control.checkpoint("body-complete", restart_boundary=True)
+                        except BaseException as exc:
+                            outcome["exception"] = exc
+                        finally:
+                            finalized = True
+                            await _finalize_carto_task(spec, control, outcome)
+            except BaseException as exc:
+                outcome["exception"] = exc
+            finally:
+                # Freshness/adoption/acquisition can fail before any grant.
+                # They still use the same finalizer exactly once, no effects.
+                if not finalized:
+                    await _finalize_carto_task(spec, control, outcome)
+                if operation_id is not None and _carto_operation_jobs.get(operation_id) == spec.job_id:
+                    _carto_operation_jobs.pop(operation_id)
+
+
+async def _execute_carto_job(spec: CartoJobSpec, control: CartoJobControl) -> Any:
+    """Dispatch existing work under the caller's complete hold, never repin."""
+    client = get_client()
+    if spec.job_type == "CARTO_REFRESH":
+        control.phase = f"{spec.mode}-refresh"
+        control.may_have_workflowy_effects = True
+        if spec.mode == "folder":
+            return await client.refresh_folder_cartographer_sync(
+                folder_node_id=spec.root_uuid, cancel_callback=control.user_cancel_requested,
+                carto_claim_id=spec.claim_id, force=spec.force,
+            )
+        return await client.refresh_file_node_beacons(
+            file_node_id=spec.root_uuid, dry_run=False,
+            cancel_callback=control.user_cancel_requested, source_path_override=spec.source_path_override,
+            carto_claim_id=spec.claim_id, force=spec.force,
+        )
+    if spec.job_type == "CARTO_MARKDOWN_GENERATE":
+        from .markdown_generate_pipeline import run_markdown_generate_pipeline
+        control.phase = "markdown-generate"
+        control.may_have_workflowy_effects = True
+        return await run_markdown_generate_pipeline(client=client, root_uuid=spec.root_uuid, job_file=str(spec.job_file))
+    if spec.job_type == "CARTO_BULK_APPLY":
+        from .carto_job_runtime import _thaw_job_data
+        control.phase = "bulk-apply"
+        if not spec.bulk_groups:
+            return {"success": True, "message": "No eligible visible AST/beacon nodes found."}
+        root = await run_carto_cpu("bulk-working-tree", _thaw_job_data, spec.visible_tree_payload)
+        control.may_have_workflowy_effects = True
+        await _run_carto_bulk_visible_apply_job(str(spec.job_file), root, spec.mode)
+        return await run_carto_cpu("bulk-result", _read_carto_job_payload, str(spec.job_file))
+    raise ValueError(f"Unsupported Cartographer task type {spec.job_type!r}")
+
+
+def _carto_task_terminal_payload(spec: CartoJobSpec, control: CartoJobControl, outcome: Mapping[str, Any]) -> dict[str, Any]:
+    """Loop-owned outcome normalization; no I/O, mutation authority or retry."""
+    exception = outcome.get("exception")
+    if control.cpu_failure is not None:
+        phase, cpu_exception = control.cpu_failure
+        exception = exception or cpu_exception
+    else:
+        phase = control.phase
+    stopped = control.user_observed or control.restart_state["observed"]
+    result = outcome.get("result")
+    result = dict(result) if isinstance(result, Mapping) else {}
+    errors = result.get("refresh_errors") or result.get("errors") or (result.get("result_summary") or {}).get("errors")
+    if exception is None and (result.get("success") is False or result.get("status") == "failed" or errors):
+        exception = RuntimeError(str(result.get("error") or errors or "Cartographer work returned failure"))
+    status = ("cancelled" if stopped else "failed" if exception is not None else
+              str(outcome.get("status") or ("completed_with_warnings" if result.get("warnings") else "completed")))
+    extra = {"job_id": spec.job_id, "phase": phase,
+             "may_have_workflowy_effects": control.may_have_workflowy_effects}
+    payload = {"id": spec.job_id, "type": spec.job_type, "mode": spec.mode,
+               "root_uuid": spec.root_uuid, "claim_id": spec.claim_id,
+               "execution_model": "daemon_task", "execution_owner": "launcher",
+               "detached": False, "pid": os.getpid(), "status": status,
+               "updated_at": datetime.utcnow().isoformat(),
+               "cache_refresh_required": control.may_have_workflowy_effects,
+               "result_summary": dict(outcome.get("result_summary") or result),
+               "error": outcome.get("error")}
+    if exception is not None and not stopped:
+        extra["exception_type"] = type(exception).__name__
+        kind = "scheduling_failed" if outcome.get("scheduling_failed") else "carto_job_exception"
+        if hasattr(exception, "refusal_extra"):
+            kind = getattr(exception, "code", "coherence_barrier_active")
+            extra = {**exception.refusal_extra(), **extra}
+        elif isinstance(exception, (MutationRegionError, MutationSerializationConflictError, MutationSerializationTimeoutError)):
+            kind = exception.code
+            extra = {**_mutation_refusal_extra(exception), **extra}
+        elif isinstance(exception, AdmissionRefusal):
+            kind = exception.kind
+            extra = {**exception.details, **extra}
+        payload.update(error_kind=kind, error_extra=extra, error=(
+            f"Cartographer job {spec.job_id} failed during {phase}: {type(exception).__name__}: {exception}. "
+            "The daemon is still serving; inspect the job result before retrying."
+        ))
+    if control.restart_state["observed"]:
+        payload["result_summary"]["message"] = (
+            "Stopped at a safe job boundary for daemon restart; completed work is retained. Re-run the job if needed."
+        )
+    return payload
+
+
+# @beacon[
+#   id=carto-runtime@finalize-task,
+#   slice_labels=ra-carto-jobs,mci-lock-plane,ra-workflowy-cache,
+#   kind=ast,
+#   comment=Normalizes real job outcomes and contains Python or durable-status failures inside the still-held grant; invokes exactly one existing token-safe claim finalizer and retains primary plus cleanup diagnostics without claiming a failed cleanup released the claim; exit I/O futures are joined without another user-stop checkpoint.,
+# ]
+async def _finalize_carto_task(spec: CartoJobSpec, control: CartoJobControl, outcome: Mapping[str, Any]) -> None:
+    """The one exit adapter; scheduling/acquisition failure needs no grant."""
+    control.finalizing = True
+    stopped = control.user_observed or control.restart_state["observed"]
+    try:
+        payload = _carto_task_terminal_payload(spec, control, outcome)
+    except BaseException as normalization_error:
+        # Malformed work results are job failures too; normalization cannot
+        # bypass token-safe cleanup or make the runner call it a second time.
+        payload = {"id": spec.job_id, "type": spec.job_type, "root_uuid": spec.root_uuid,
+                   "claim_id": spec.claim_id, "status": "failed", "execution_model": "daemon_task",
+                   "error_kind": "carto_job_exception", "detached": False, "pid": os.getpid(),
+                   "cache_refresh_required": control.may_have_workflowy_effects,
+                   "error": f"Cartographer job {spec.job_id} failed during {control.phase}: {type(normalization_error).__name__}: {normalization_error}. The daemon is still serving; inspect the job result before retrying.",
+                   "error_extra": {"job_id": spec.job_id, "phase": control.phase,
+                                   "exception_type": type(normalization_error).__name__,
+                                   "may_have_workflowy_effects": control.may_have_workflowy_effects}}
+    extra = payload.get("error_extra") or {"job_id": spec.job_id, "phase": control.phase,
+                                           "may_have_workflowy_effects": control.may_have_workflowy_effects}
+    try:
+        previous = await run_carto_cpu("final-status-read", _read_carto_job_payload, str(spec.job_file)) or {}
+        previous.update(payload)
+        if not await run_carto_cpu("final-status-write", merge_write_carto_job_status, spec.job_file, previous):
+            raise OSError("Could not persist Cartographer terminal status")
+        payload = previous
+    except BaseException as status_error:
+        payload.update(status="failed", status_write_error=str(status_error))
+        payload.setdefault("error_kind", "carto_job_exception")
+        payload.setdefault("error_extra", extra)
+        payload["error"] = payload.get("error") or str(status_error)
+    try:
+        if stopped:
+            await finalize_cancelled_job_claim_async(
+                spec.job_file, spec.claim_id, jobs_root=spec.job_file.parent,
+                diagnostic=lambda message: log_event(message, "CARTO"),
+                **({"restart_boundary_stop": True} if control.restart_state["observed"] else {}),
+            )
+        else:
+            await finalize_claim_async(spec.claim_id, spec.job_file.parent)
+    except BaseException as cleanup_error:
+        cleanup_text = (
+            "Governance claim cleanup failed; the retained claim still blocks claim/Q3 admission. "
+            "The daemon task has stopped."
+        )
+        primary = payload.get("error")
+        payload.update(status="failed", error=(f"{primary} {cleanup_text}" if primary else cleanup_text))
+        payload["cleanup_error"] = str(cleanup_error)
+        if isinstance(cleanup_error, GovernanceCleanupError):
+            payload["governance_cleanup_required"] = True
+            payload["blocking_artifacts"] = list(cleanup_error.artifact_paths)
+        # Best effort only; failure is retained in the loop-owned control.
+        try:
+            await run_carto_cpu("cleanup-status-write", merge_write_carto_job_status, spec.job_file, dict(payload))
+        except BaseException:
+            pass
+    control.terminal_result = payload
 
 
 # @beacon[

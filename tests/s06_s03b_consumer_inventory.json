@@ -55,6 +55,7 @@
     "refresh_folder_cartographer_sync": [
       "src/workflowy_mcp/carto_job_governance.py",
       "src/workflowy_mcp/client/api_client_nexus.py",
+      "src/workflowy_mcp/server.py",
       "src/workflowy_mcp/weave_worker.py"
     ],
     "export_nodes_impl": [

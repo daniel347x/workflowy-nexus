@@ -48,6 +48,10 @@ FINALIZATION_LIFECYCLE_REGISTRY = {
     "workflowy_mcp.carto_job_governance:sweep_region_governance_locked": DEAD_OWNER_SWEEP,
     "workflowy_mcp.server:_start_carto_bulk_visible_apply_job.runner": LIVE_MCP_OWNER,
     "workflowy_mcp.server:_start_carto_bulk_visible_apply_job": LIVE_MCP_OWNER,
+    # N07 exit core. Legacy rows remain until their actual callers are dead.
+    "workflowy_mcp.server:_schedule_carto_job": LIVE_MCP_OWNER,
+    "workflowy_mcp.server:_run_carto_job": LIVE_MCP_OWNER,
+    "workflowy_mcp.server:_finalize_carto_task": COMPATIBILITY_WRAPPER,
     "workflowy_mcp.weave_worker:main": DETACHED_WORKER_EXIT,
 }
 
@@ -55,6 +59,10 @@ FINALIZATION_LIFECYCLE_REGISTRY = {
 # compatibility wrapper to a classified lifecycle boundary.
 EXPECTED_FINALIZATION_EDGES = Counter(
     {
+        ("workflowy_mcp.server:_schedule_carto_job", "workflowy_mcp.server:_finalize_carto_task"): 1,
+        ("workflowy_mcp.server:_run_carto_job", "workflowy_mcp.server:_finalize_carto_task"): 3,
+        ("workflowy_mcp.server:_finalize_carto_task", "workflowy_mcp.carto_job_governance:finalize_claim_async"): 1,
+        ("workflowy_mcp.server:_finalize_carto_task", "workflowy_mcp.carto_job_governance:finalize_cancelled_job_claim_async"): 1,
         (
             "workflowy_mcp.carto_job_governance:admit_carto_job_locked",
             FINALIZATION_SINK,

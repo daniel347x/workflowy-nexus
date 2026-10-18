@@ -9,7 +9,7 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from n07_job_harness import job_context, scrubbed_runtime
+from n07_job_harness import job_context, scrubbed_runtime, task_core_environment
 from workflowy_mcp import carto_job_runtime as runtime
 
 
@@ -328,3 +328,223 @@ def test_job_overlap_advice_is_positive_before_typed_consult(scrubbed_runtime, m
     assert result["error"].endswith(
         f" Retry after about {advice:g}s; check system.job.status because the job may still be running."
     )
+
+
+@pytest.mark.asyncio
+async def test_task_core_registration_boundary_grant_and_exit(task_core_environment):
+    from n05_region_harness import node_uuid
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary, current_operation_cache
+    env = task_core_environment
+    server = env.server
+    send_entered, release = asyncio.Event(), asyncio.Event()
+    captured = []
+
+    async def freshness():
+        assert current_operation_cache(required=False) is None, "B0 inherited the launching pin"
+        env.trace("B0")
+        return {"freshness_disposition": "performed", "cache_by_id": {}}
+    async def prepare(payload, selection):
+        assert payload["name"] == payload["note"] == "", "frozen empty bytes were lost"
+        assert payload["_claim_id"] == "fixture-claim"
+        env.trace("prepare")
+        return {"prepared": True}
+    async def refresh(**kwargs):
+        env.trace("send")
+        assert kwargs["file_node_id"] == node_uuid("symbol")
+        assert kwargs["force"] is True
+        send_entered.set()
+        await release.wait()
+        env.trace("send-complete")
+        return {"success": True, "nodes_updated": 1}
+    env.client.refresh_file_node_beacons = refresh
+    spec = _region_spec(env.path, force=True, preparation=prepare,
+                        preparation_payload={"name": "", "note": ""}, freshness_callback=freshness)
+    async with cache_operation_boundary(env.client, "launch-caller") as caller:
+        ack = await server._schedule_carto_job(spec)
+        assert ack["success"] and ack["detached"] is False
+        task = server._carto_inprocess_tasks[spec.job_id]
+        control = server._carto_job_controls[spec.job_id]
+        captured.append(control)
+        assert control.task is task and not task.done()
+        assert server._inprocess_restart_stops[task] is control.restart_state
+        assert env.controller._job_stops[spec.job_id][1] is task
+        assert not env.events, "job body ran before synchronous registration/ack"
+        assert current_operation_cache() is caller
+    await asyncio.wait_for(send_entered.wait(), 10)
+    try:
+        assert env.controller._busy()
+        assert server._carto_operation_jobs[env.events[-1][1]] == spec.job_id
+        assert all(r.key == node_uuid("file") for r in env.events[-1][2]), "AST sibling hold missing"
+    finally:
+        release.set()
+        await task
+        await asyncio.sleep(0)  # let actual N06 and lookup done callbacks finish
+    assert [event[0] for event in env.events] == ["B0", "barrier", "barrier", "prepare", "send", "send-complete", "finalize"]
+    body = env.events[2:]
+    assert len({event[1] for event in body}) == 1, "job repinned between preparation/send/finalizer"
+    assert all(event[2] and event[3] is task for event in body), "grant dropped before finalizer"
+    assert current_operation_cache(required=False) is None
+    assert runtime.current_carto_job_context() is None
+    assert not server._carto_inprocess_tasks and not server._carto_job_controls
+    assert not server._carto_operation_jobs and not server._inprocess_restart_stops
+    assert not env.controller._busy()
+    assert control.terminal_result["status"] == "completed" and control.cpu_future is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["raise", "system-exit", "returned", "collected", "latched", "warnings"])
+async def test_task_core_normalizes_body_outcomes_inside_hold(task_core_environment, failure):
+    env = task_core_environment
+    async def refresh(**kwargs):
+        env.trace("work")
+        if failure == "raise":
+            raise RuntimeError("fixture work error")
+        if failure == "system-exit":
+            raise SystemExit("fixture job-only exit")
+        if failure == "returned":
+            return {"success": False, "error": "returned failure"}
+        if failure == "collected":
+            return {"success": True, "refresh_errors": ["per-file operational failure"]}
+        if failure == "latched":
+            def bad_plan():
+                raise RuntimeError("swallowed planner failure")
+            try:
+                await runtime.run_carto_cpu("plan", bad_plan)
+            except RuntimeError:
+                pass
+            return {"success": True}
+        return {"success": True, "warnings": [{"message": "nonfatal parse sentinel"}]}
+    env.client.refresh_file_node_beacons = refresh
+    spec = _region_spec(env.path)
+    errors = []
+    loop = asyncio.get_running_loop()
+    old_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: errors.append(context))
+    try:
+        ack = await env.server._schedule_carto_job(spec)
+        assert ack["success"]
+        task = env.server._carto_inprocess_tasks[spec.job_id]
+        control = env.server._carto_job_controls[spec.job_id]
+        await task
+        await asyncio.sleep(0)
+        terminal = control.terminal_result
+        assert terminal["status"] == ("completed_with_warnings" if failure == "warnings" else "failed")
+        assert terminal["cache_refresh_required"] is True
+        assert [e[0] for e in env.events][-1] == "finalize" and env.events[-1][2]
+        if failure != "warnings":
+            assert terminal["error_kind"] == "carto_job_exception"
+            assert terminal["error_extra"]["job_id"] == spec.job_id
+            assert terminal["error_extra"]["may_have_workflowy_effects"] is True
+            assert "The daemon is still serving; inspect the job result before retrying." in terminal["error"]
+        assert not errors, "job exception escaped into the daemon event loop"
+        assert not env.controller._busy()
+    finally:
+        loop.set_exception_handler(old_handler)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["spawn", "registration"])
+async def test_task_core_scheduling_failure_has_one_effect_free_exit(task_core_environment, monkeypatch, where):
+    env = task_core_environment
+    def broken(*args, **kwargs):
+        raise RuntimeError("fixture scheduler failure")
+    monkeypatch.setattr(env.controller, "spawn_admitted_child" if where == "spawn" else "register_job_boundary_stop", broken)
+    spec = _region_spec(env.path)
+    result = await env.server._schedule_carto_job(spec)
+    await asyncio.sleep(0)
+    assert result["success"] is False and result["error_kind"] == "scheduling_failed"
+    assert [event[0] for event in env.events] == ["finalize"]
+    assert not env.events[0][2], "failed setup acquired a grant or executed work"
+    assert not env.controller._busy()
+    assert not env.server._carto_inprocess_tasks and not env.server._carto_job_controls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["status-write", "cleanup"])
+async def test_task_core_finalization_failure_retains_primary_and_releases_hold(task_core_environment, monkeypatch, failure):
+    env = task_core_environment
+    async def refresh(**kwargs):
+        env.trace("work")
+        raise RuntimeError("primary fixture error")
+    env.client.refresh_file_node_beacons = refresh
+    if failure == "status-write":
+        monkeypatch.setattr(env.server, "merge_write_carto_job_status", lambda *args: False)
+    else:
+        async def cleanup(*args, **kwargs):
+            env.trace("finalize")
+            raise env.server.GovernanceCleanupError("fixture tombstone failure", artifact_paths=["fixture-claim.lock"])
+        monkeypatch.setattr(env.server, "finalize_claim_async", cleanup)
+    spec = _region_spec(env.path)
+    await env.server._schedule_carto_job(spec)
+    control = env.server._carto_job_controls[spec.job_id]
+    await control.task
+    await asyncio.sleep(0)
+    terminal = control.terminal_result
+    assert terminal["status"] == "failed" and "primary fixture error" in terminal["error"]
+    assert [event[0] for event in env.events].count("finalize") == 1
+    assert env.events[-1][2], "cleanup moved outside the whole-life grant"
+    if failure == "cleanup":
+        assert terminal["governance_cleanup_required"] is True
+        assert terminal["blocking_artifacts"] == ["fixture-claim.lock"]
+        assert "The daemon task has stopped." in terminal["error"]
+    else:
+        assert "status_write_error" in terminal
+    assert not env.controller._busy() and not env.server._carto_operation_jobs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["completed", "failed"])
+async def test_task_core_preparation_noop_gate_never_dispatches(task_core_environment, status):
+    env = task_core_environment
+    def prepare(payload, selection):
+        env.trace("prepare")
+        return {"frozen": payload["note"]}
+    spec = _region_spec(env.path, preparation=prepare, preparation_payload={"note": ""},
+                        preparation_gate=lambda value: {"proceed": False, "status": status,
+                            "error": None if status == "completed" else "preparation refused",
+                            "result_summary": {"preparation": value}})
+    await env.server._schedule_carto_job(spec)
+    control = env.server._carto_job_controls[spec.job_id]
+    await control.task
+    await asyncio.sleep(0)
+    assert control.terminal_result["status"] == status
+    assert control.terminal_result["cache_refresh_required"] is False
+    assert [event[0] for event in env.events] == ["barrier", "barrier", "prepare", "finalize"]
+    assert env.events[-1][2], "preparation gate escaped the held exit door"
+
+
+@pytest.mark.asyncio
+async def test_task_core_user_stop_finalizes_without_reentering_checkpoint(task_core_environment):
+    env = task_core_environment
+    async def refresh(**kwargs):
+        env.trace("work")
+        context = runtime.current_carto_job_context()
+        context.job_control.request_user_cancel()
+        return {"success": True}
+    env.client.refresh_file_node_beacons = refresh
+    spec = _region_spec(env.path)
+    await env.server._schedule_carto_job(spec)
+    control = env.server._carto_job_controls[spec.job_id]
+    await control.task
+    await asyncio.sleep(0)
+    assert control.user_observed and control.finalizing and control.cpu_future is None
+    assert control.terminal_result["status"] == "cancelled"
+    assert [event[0] for event in env.events][-1] == "cancel-finalize"
+    assert env.events[-1][2] and not env.controller._busy()
+
+
+@pytest.mark.asyncio
+async def test_task_core_malformed_result_still_finalizes_exactly_once(task_core_environment):
+    env = task_core_environment
+    async def refresh(**kwargs):
+        return {"success": True, "result_summary": ["invalid result summary shape"]}
+    env.client.refresh_file_node_beacons = refresh
+    spec = _region_spec(env.path)
+    await env.server._schedule_carto_job(spec)
+    control = env.server._carto_job_controls[spec.job_id]
+    await control.task
+    await asyncio.sleep(0)
+    assert control.terminal_result["status"] == "failed"
+    assert control.terminal_result["error_kind"] == "carto_job_exception"
+    assert [event[0] for event in env.events].count("finalize") == 1
+    assert env.events[-1][2] and not env.controller._busy()

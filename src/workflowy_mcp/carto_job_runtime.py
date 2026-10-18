@@ -30,6 +30,17 @@ def _freeze_job_data(value: Any) -> Any:
     return value
 
 
+def _thaw_job_data(value: Any) -> Any:
+    """Make exclusively owned working containers from frozen job intent off-loop."""
+    if isinstance(value, Mapping):
+        return {key: _thaw_job_data(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_thaw_job_data(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        return {_thaw_job_data(item) for item in value}
+    return value
+
+
 @dataclass(frozen=True)
 class CartoJobSpec:
     """Frozen execution intent, not a second client/cache or ownership record.
@@ -91,6 +102,9 @@ class CartoJobControl:
     cpu_future: asyncio.Future[Any] | None = None
     cpu_failure: tuple[str, BaseException] | None = None
     task: asyncio.Task[Any] | None = None
+    finalizing: bool = False
+    terminal_result: dict[str, Any] | None = None
+    scheduling_failure: BaseException | None = None
 
     def request_user_cancel(self) -> None:
         self.user_requested = True
@@ -152,7 +166,7 @@ _Result = TypeVar("_Result")
 #   id=carto-runtime@run-carto-cpu,
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=Runs data-only CPU or job-local disk work on the default thread executor in an empty Context; loop-only job_control tracks the exact future joined despite repeated waiter cancellation before a safe user stop; Python failures remain latched and threads provide no native-crash isolation.,
+#   comment=Runs data-only CPU or job-local disk work on the default thread executor in an empty Context; loop-only job_control retains the exact joined future and failure latch; user stops occur at safe returns but never interrupt the exit door finalization; threads provide no native-crash isolation.,
 # ]
 async def run_carto_cpu(
     phase: str, function: Callable[..., _Result], *data_args: Any, **data_kwargs: Any,
@@ -208,7 +222,7 @@ async def run_carto_cpu(
             control.cpu_future = None
     if cancelled is not None:
         raise cancelled
-    if control is not None:
+    if control is not None and not control.finalizing:
         control.checkpoint(phase)
     return result
 
