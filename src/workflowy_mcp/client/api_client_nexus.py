@@ -6655,6 +6655,60 @@ def _prepare_carto_file_tree(flat_nodes):
     return WorkFlowyClientEtch._build_hierarchy(None, flat_nodes, True)
 
 
+# @beacon[
+#   id=carto-runtime@prepare-source-file,
+#   slice_labels=ra-carto-jobs,ra-reconcile,
+#   kind=ast,
+#   comment=Data-only source phase for the N07 file pipeline: lazily imports the existing parser and sequentially performs only real-run claimed C0 alias and duplicate hygiene then parsing and an owned children copy; known nonfatal normalization diagnostics return as data and no live cancel callback client or cache enters this worker.,
+# ]
+def _prepare_carto_source_file(path, repo_root, *, dry_run, claimed):
+    """Prepare owned parse data; the task observes cancellation around the join.
+
+    ``claimed`` is the existing opaque claim ID, not a new admission proof.
+    The caller must hold the job's complete grant before this disk phase.
+    No thread reads or stops the owning task: a user request is observed only
+    after the exact data future finishes, as required by N07's CPU contract.
+    """
+    import copy
+    try:
+        cartographer = _import_cartographer_module()
+    except Exception as e:  # noqa: BLE001
+        raise NetworkError(f"Failed to import nexus_map_codebase in incremental scaffold: {e}") from e
+
+    messages = []
+    if (not dry_run and claimed and str(path).lower().endswith((".md", ".markdown"))
+            and hasattr(cartographer, "repair_markdown_c0_controls_on_disk")):
+        # This callback appends to this worker's owned data list, never to a
+        # live task/client. Cancellation cannot interrupt an in-flight disk phase.
+        cartographer.repair_markdown_c0_controls_on_disk(
+            path, claim_id=str(claimed), log_callback=messages.append,
+        )
+    try:
+        if not dry_run and claimed and hasattr(cartographer, "normalize_beacon_comment_field_aliases_in_file"):
+            result = cartographer.normalize_beacon_comment_field_aliases_in_file(path)
+            if isinstance(result, dict) and result.get("changed"):
+                messages.append("refresh_file_node_beacons: normalized beacon key alias "
+                                f"comments= -> comment= in {path}")
+    except Exception as e:  # noqa: BLE001
+        messages.append("refresh_file_node_beacons: comment-field alias normalization failed "
+                        f"for {path}: {e}")
+    try:
+        if not dry_run and claimed and hasattr(cartographer, "normalize_duplicate_ast_beacons_in_file"):
+            result = cartographer.normalize_duplicate_ast_beacons_in_file(path)
+            if isinstance(result, dict) and result.get("changed"):
+                messages.append("refresh_file_node_beacons: normalized duplicate AST beacons "
+                                f"in {path}: {result}")
+    except Exception as e:  # noqa: BLE001
+        messages.append("refresh_file_node_beacons: duplicate AST beacon normalization failed "
+                        f"for {path}: {e}")
+    try:
+        file_map = cartographer.map_codebase(path, repo_root=repo_root)
+    except Exception as e:  # noqa: BLE001
+        raise NetworkError(f"Cartographer map_codebase failed for {path} (incremental scaffold): {e}") from e
+    return {"file_map": file_map, "new_children": copy.deepcopy(file_map.get("children") or []),
+            "messages": messages}
+
+
 def _index_carto_export_nodes(all_nodes):
     return {str(node.get("id")): node for node in all_nodes if node.get("id")}
 

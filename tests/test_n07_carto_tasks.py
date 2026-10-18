@@ -368,6 +368,110 @@ async def test_disk_beacon_phase_uses_only_snapshot_data_off_loop(task_core_envi
     assert context.job_control.cpu_future is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extension", ["py", "md"])
+@pytest.mark.parametrize("dry_run,claimed", [(True, None), (True, "fixture-claim"), (False, None), (False, "fixture-claim")])
+async def test_source_preparation_keeps_hygiene_gates_order_and_owned_parse(scrubbed_runtime, monkeypatch, extension, dry_run, claimed):
+    """Source-phase component only; public FILE planner wiring is still pending."""
+    from workflowy_mcp.client import api_client_nexus as nexus
+    from workflowy_mcp.coherence.operation_cache import current_operation_cache
+    from workflowy_mcp import mutation_locks
+    from test_carto_dry_run_byte_purity import _HYGIENE_FIXTURE
+    import nexus_map_codebase as cartographer
+    path = scrubbed_runtime / ("source." + extension)
+    before = _HYGIENE_FIXTURE if extension == "py" else b"# Heading\n\ncontrol:\x07 text\n"
+    path.write_bytes(before)
+    loop_thread = threading.get_ident()
+    calls = []
+    original_import = nexus._import_cartographer_module
+
+    def check_worker():
+        assert threading.get_ident() != loop_thread, "source preparation ran on loop"
+        assert runtime.current_carto_job_context() is None
+        assert current_operation_cache(required=False) is None
+        assert mutation_locks.MUTATION_LOCK_STATE.get() is None
+
+    def imported():
+        check_worker()
+        calls.append("import")
+        return original_import()
+
+    monkeypatch.setattr(nexus, "_import_cartographer_module", imported)
+    for name, label in (("repair_markdown_c0_controls_on_disk", "c0"),
+                        ("normalize_beacon_comment_field_aliases_in_file", "alias"),
+                        ("normalize_duplicate_ast_beacons_in_file", "duplicates"),
+                        ("map_codebase", "parse")):
+        original = getattr(cartographer, name)
+        def traced(*args, _original=original, _label=label, **kwargs):
+            check_worker()
+            calls.append(_label)
+            if _label == "c0":
+                assert kwargs["claim_id"] == claimed
+                assert "cancel_check" not in kwargs, "live cancellation probe crossed into disk worker"
+            return _original(*args, **kwargs)
+        monkeypatch.setattr(cartographer, name, traced)
+    control = runtime.CartoJobControl(task=asyncio.current_task())
+    with runtime.carto_job_scope(job_context(scrubbed_runtime, control)):
+        result = await runtime.run_carto_cpu("file:source", nexus._prepare_carto_source_file,
+                                             str(path), None, dry_run=dry_run, claimed=claimed)
+    expected = ["import"]
+    if not dry_run and claimed:
+        expected += (["c0"] if extension == "md" else []) + ["alias", "duplicates"]
+    expected += ["parse"]
+    assert calls == expected
+    assert result["new_children"] and result["new_children"] == result["file_map"]["children"]
+    assert result["new_children"] is not result["file_map"]["children"]
+    assert result["new_children"][0] is not result["file_map"]["children"][0]
+    assert isinstance(result["messages"], list) and all(isinstance(message, str) for message in result["messages"])
+    if dry_run or not claimed:
+        assert path.read_bytes() == before and result["messages"] == []
+    elif extension == "md":
+        assert b"\x07" not in path.read_bytes() and any("Claimed Markdown C0 repair" in message for message in result["messages"])
+    else:
+        assert b"comments=legacy alias" not in path.read_bytes()
+    assert control.cpu_future is None and control.cpu_failure is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", ["normalize_beacon_comment_field_aliases_in_file", "normalize_duplicate_ast_beacons_in_file"])
+async def test_source_preparation_keeps_known_nonfatal_hygiene_diagnostics(scrubbed_runtime, monkeypatch, failed):
+    import nexus_map_codebase as cartographer
+    from workflowy_mcp.client import api_client_nexus as nexus
+    path = scrubbed_runtime / "source.py"
+    path.write_text("def function():\n    return 1\n", encoding="utf-8")
+    def unavailable(*args):
+        raise ValueError("fixture hygiene unavailable")
+    monkeypatch.setattr(cartographer, failed, unavailable)
+    control = runtime.CartoJobControl(task=asyncio.current_task())
+    with runtime.carto_job_scope(job_context(scrubbed_runtime, control)):
+        result = await runtime.run_carto_cpu("file:source", nexus._prepare_carto_source_file,
+                                             str(path), None, dry_run=False, claimed="fixture-claim")
+    assert result["new_children"]
+    assert len(result["messages"]) == 1 and "normalization failed" in result["messages"][0]
+    assert "fixture hygiene unavailable" in result["messages"][0]
+    assert control.cpu_failure is None, "known nonfatal hygiene warning became a job failure"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exception_type", [RuntimeError, SystemExit])
+async def test_source_preparation_parse_failure_is_latched_before_caller_catches(scrubbed_runtime, monkeypatch, exception_type):
+    import nexus_map_codebase as cartographer
+    from workflowy_mcp.client import api_client_nexus as nexus
+    from workflowy_mcp.models import NetworkError
+    path = scrubbed_runtime / "source.py"
+    path.write_text("def function():\n    return 1\n", encoding="utf-8")
+    def failed(*args, **kwargs):
+        raise exception_type("fixture parser failure")
+    monkeypatch.setattr(cartographer, "map_codebase", failed)
+    control = runtime.CartoJobControl(task=asyncio.current_task())
+    with runtime.carto_job_scope(job_context(scrubbed_runtime, control)):
+        with pytest.raises(NetworkError if exception_type is RuntimeError else SystemExit, match="fixture parser failure"):
+            await runtime.run_carto_cpu("file:source", nexus._prepare_carto_source_file,
+                                        str(path), None, dry_run=True, claimed=None)
+    assert control.cpu_failure is not None and control.cpu_failure[0] == "file:source"
+    assert "fixture parser failure" in str(control.cpu_failure[1]) and control.cpu_future is None
+
+
 def test_runtime_spec_freezes_intent_without_copying_view(scrubbed_runtime):
     from n05_region_harness import LookupOnlyMap
     selection = {"snapshot_lineage": {"epoch_id": "selected"}}
