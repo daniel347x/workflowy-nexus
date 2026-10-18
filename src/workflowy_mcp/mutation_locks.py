@@ -176,6 +176,8 @@ class RegistryMutationRegions:
 @dataclass(frozen=True)
 class _RegionAcquireResult:
     hold: _RegionHold | None
+    regions: tuple[MutationRegion, ...]
+    snapshot: OperationCacheSnapshot
     waits: tuple[tuple[str, float], ...] = ()
 
 
@@ -356,14 +358,18 @@ async def _wait_for_region_change(waiter, *, deadline, timeout_seconds) -> None:
 #   role=_acquire_region_set: sole raw all-or-none acquisition primitive,
 #   slice_labels=mutation-serialization,mci-lock-plane,
 #   kind=ast,
-#   comment=Scans complete typed sets and installs one opaque token synchronously or waits on a registered Event under the original deadline; conflict-FIFO permits disjoint work and pending tickets never obstruct the closed nested fresh-root completion edges.,
+#   comment=Refreshes the injected ownership proof before every blocker decision including wakes; scans complete typed sets and installs one opaque token synchronously under the original ticket Event and deadline; conflict-FIFO permits disjoint work and pending tickets never obstruct the closed nested fresh-root completion edges.,
 # ]
 async def _acquire_region_set(
     regions, *, snapshot, state, deadline, timeout_seconds, hold_mode, expected_release_at,
+    refresh_proof,
 ) -> _RegionAcquireResult:
     waiter = None
     try:
         while True:
+            regions, snapshot = await refresh_proof(regions, snapshot)
+            if waiter is not None:
+                waiter.regions, waiter.snapshot = regions, snapshot
             held = tuple(r for h in state.holds for r in h.regions)
             additions = tuple(r for r in regions if not _regions_cover_request(held, (r,), cache_by_id=snapshot.nodes_by_id))
             blockers = set(_scan_region_blockers(regions, snapshot=snapshot, state=state, waiter=waiter))
@@ -388,7 +394,7 @@ async def _acquire_region_set(
                     hold = _RegionHold(object(), state, additions, state.client, hold_mode, expected_release_at)
                     _LOCKS.holders[hold.token] = hold
                     state.holds.append(hold)
-                return _RegionAcquireResult(hold, tuple(waiter.waits) if waiter else ())
+                return _RegionAcquireResult(hold, regions, snapshot, tuple(waiter.waits) if waiter else ())
             if waiter is None:
                 waiter = _RegionWaiter(_LOCKS.next_ticket, state, regions, snapshot, deadline)
                 _LOCKS.next_ticket += 1
@@ -435,7 +441,7 @@ def _public_region_error(exc: MutationRegionError) -> MutationRegionError:
 #   role=mutation_region_locks: sole production ADOPT LOCK REVALIDATE door,
 #   slice_labels=mutation-serialization,mci-lock-plane,
 #   kind=ast,
-#   comment=Derives pure typed factories on boundary/current proof views and acquires complete sets; any view-identity advance rescans every holder and claim with at most one replacement under the original budget; only first execution admission installs and finally releases exact additions.,
+#   comment=Derives pure typed factories on current proof views before initial derivation and every raw blocker decision or wake; post-grant view-identity advance still rescans every holder and claim with at most one replacement under the original budget; only first execution admission installs and finally releases exact additions.,
 # ]
 @asynccontextmanager
 async def mutation_region_locks(
@@ -468,10 +474,20 @@ async def mutation_region_locks(
                 expected_release_at = asyncio.get_running_loop().time() + estimate
             except (ValueError, TypeError, OverflowError):
                 LOGGER.warning("Invalid mutation hold-duration estimate; using configured retry advice, never expiring ownership.")
+        async def refresh_proof(regions, proof):
+            # Proof-only capture, not execution adoption/repinning. In the
+            # unchanged case this coroutine neither suspends nor performs I/O.
+            if publisher.capture() is proof.view:
+                return regions, proof
+            fresh = await rebase_during_admission(client, operation_label, install=False)
+            return normalize_mutation_regions(region_factory(fresh)), fresh
+
         initial = await establish_admission_snapshot(client, operation_label)
         if state.depth or state.execution_finalized:
             initial = await rebase_during_admission(client, operation_label, install=False)
-        regions = normalize_mutation_regions(region_factory(initial))
+        regions, initial = await refresh_proof(None, initial)
+        if regions is None:
+            regions = normalize_mutation_regions(region_factory(initial))
         timeout_seconds = _acquire_timeout_seconds()
         deadline = asyncio.get_running_loop().time() + timeout_seconds
         proof = initial
@@ -480,7 +496,9 @@ async def mutation_region_locks(
                 regions, snapshot=proof, state=state, deadline=deadline,
                 timeout_seconds=timeout_seconds, hold_mode=hold_mode,
                 expected_release_at=expected_release_at,
+                refresh_proof=refresh_proof,
             )
+            regions, proof = result.regions, result.snapshot
             token = result.hold.token if result.hold is not None else None
             events.extend(result.waits)
             if publisher.capture() is proof.view:

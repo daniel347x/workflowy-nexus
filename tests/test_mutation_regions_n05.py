@@ -1268,7 +1268,9 @@ async def test_n05_acquisition_costs(tmp_path, monkeypatch, capsys):
                                         measured_counts.append(observations)
                                         measured_lookups.append(lookups)
                             assert len(samples) == 200
-                            assert all(c == {"captures": 1, "stats": 1, "scans": 0, "json_opens": 0,
+                            # CF33 §6.8 L282/L286 (conductor 7PDGNM): initial
+                            # refresh_proof, first raw pass, post-grant check.
+                            assert all(c == {"captures": 3, "stats": 1, "scans": 0, "json_opens": 0,
                                              "mutex": 0, "liveness": 0} for c in measured_counts)
                             assert len(set(measured_lookups)) == 1
                             cell_key = (count_regions, count_holders, count_claims)

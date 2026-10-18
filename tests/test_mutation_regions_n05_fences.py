@@ -140,7 +140,14 @@ def _call_offenders(pairs, targets):
                 if isinstance(cursor, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
                     ancestry.append(getattr(cursor, "name", "<lambda>"))
             origin = (rel, ".".join(reversed(ancestry)))
-            if origin != ("workflowy_mcp/mutation_locks.py", "mutation_region_locks"):
+            # N07 CF33 keeps proof capture lexically inside the orchestrator.
+            # Only that exact callback may rebase; it may not establish a new
+            # admission or acquire raw regions (conductor ruling GLYSXW).
+            proof_callback = (
+                name == "rebase_during_admission"
+                and origin == ("workflowy_mcp/mutation_locks.py", "mutation_region_locks.refresh_proof")
+            )
+            if origin != ("workflowy_mcp/mutation_locks.py", "mutation_region_locks") and not proof_callback:
                 offenders.append(f"{rel}:{node.lineno} {name} caller {origin[1]}")
     return offenders
 
@@ -168,6 +175,68 @@ def test_rebase_only_orchestrator():
 def test_rebase_fence_injected_bypass(name):
     body = f"from .coherence import operation_cache as snapshots\nreadmit = getattr(snapshots, {name!r})\nasync def bad(): return await readmit(None, 'bad')"
     assert _call_offenders([("workflowy_mcp/server.py", body)], {name})
+
+
+def test_rebase_fence_accepts_only_prescribed_refresh_proof():
+    body = (
+        "from .coherence.operation_cache import rebase_during_admission\n"
+        "async def mutation_region_locks():\n"
+        "    async def refresh_proof(regions, proof):\n"
+        "        return await rebase_during_admission(None, 'proof', install=False)\n"
+    )
+    assert _call_offenders([("workflowy_mcp/mutation_locks.py", body)], {"rebase_during_admission"}) == []
+
+
+@pytest.mark.parametrize("nested_name", ["other_proof", "refresh_proof.child", "refresh_proof.<lambda>"])
+def test_rebase_fence_rejects_other_nested_origin(nested_name):
+    if nested_name == "refresh_proof.child":
+        statement = (
+            "async def refresh_proof(regions, proof):\n"
+            "        async def child():\n"
+            "            return await rebase_during_admission(None, 'proof', install=False)"
+        )
+    elif nested_name == "refresh_proof.<lambda>":
+        statement = (
+            "async def refresh_proof(regions, proof):\n"
+            "        return lambda: rebase_during_admission(None, 'proof', install=False)"
+        )
+    else:
+        statement = (
+            "async def other_proof(regions, proof):\n"
+            "        return await rebase_during_admission(None, 'proof', install=False)"
+        )
+    body = (
+        "from .coherence.operation_cache import rebase_during_admission\n"
+        "async def mutation_region_locks():\n    " + statement + "\n"
+    )
+    offenders = _call_offenders([("workflowy_mcp/mutation_locks.py", body)], {"rebase_during_admission"})
+    assert offenders and all("caller mutation_region_locks." + nested_name in hit for hit in offenders)
+
+
+@pytest.mark.parametrize("name", ["establish_admission_snapshot", "_acquire_region_set"])
+def test_rebase_fence_refresh_proof_cannot_establish_or_acquire(name):
+    body = (
+        f"async def mutation_region_locks():\n"
+        f"    async def refresh_proof(regions, proof):\n"
+        f"        return await {name}(None, 'proof')\n"
+    )
+    offenders = _call_offenders([("workflowy_mcp/mutation_locks.py", body)], {name})
+    assert offenders and all(f"{name} caller mutation_region_locks.refresh_proof" in hit for hit in offenders)
+
+
+@pytest.mark.parametrize("statement", [
+    "return await asyncio.to_thread(rebase_during_admission)",
+    "return await loop.run_in_executor(None, rebase_during_admission)",
+    "return await rebase_during_admission",
+])
+def test_rebase_fence_refresh_proof_still_rejects_callable_escape(statement):
+    body = (
+        "async def mutation_region_locks():\n"
+        "    async def refresh_proof(regions, proof):\n"
+        f"        {statement}\n"
+    )
+    offenders = _call_offenders([("workflowy_mcp/mutation_locks.py", body)], {"rebase_during_admission"})
+    assert offenders and all("callable escape" in hit for hit in offenders)
 
 
 def test_one_typed_consult_reader_and_no_thread_escape():

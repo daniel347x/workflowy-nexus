@@ -8,6 +8,7 @@ from dataclasses import replace
 
 import pytest
 
+from n07_job_harness import scrubbed_runtime
 from n05_region_harness import LookupOnlyMap, graph_cache, node_uuid, region_client
 from workflowy_mcp.coherence import operation_cache as operations
 from workflowy_mcp.coherence.cache_view import CacheView
@@ -352,8 +353,11 @@ async def test_a1b_neutralizations(tmp_path, monkeypatch, neutralization):
                 is_delete = kwargs["snapshot"].label == "delete"
                 fresh = kwargs["snapshot"].nodes_by_id[node_uuid("p")]["parent_id"] == node_uuid("g")
                 if is_delete and fresh:
-                    if neutralization == "equal_candidate_keys" and "exclude_token" in kwargs:
-                        return ()  # D's kind/key tuple did not change; omit its rescan.
+                    if neutralization == "equal_candidate_keys":
+                        # CF33 moves the first fresh proof scan before grant.
+                        # Omit it as well as the old post-grant rescan when D's
+                        # kind/key tuple stayed equal (GLYSXW / LE1PTI).
+                        return ()
                     if neutralization == "former_blocker_only":
                         before = locks._LOCKS.holders
                         # The former MOVE blocker is gone; omit the still-live C.
@@ -868,3 +872,160 @@ async def test_cross_decision_chain_memo_leak_neutralization(tmp_path, monkeypat
         with pytest.raises(AssertionError, match=marker):
             await witness(tmp_path / "missing", patch)
     await witness(tmp_path / "restored", monkeypatch)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("advance_at", ["before_derivation", "raw_decision"])
+@pytest.mark.parametrize("unplaceable_current", [False, True])
+async def test_pregrant_current_proof_places_fresh_unrelated_holder(
+    scrubbed_runtime, monkeypatch, advance_at, unplaceable_current,
+):
+    """R01: stale S0 is repaired by a proof capture, not a full cache refresh."""
+    client = region_client(scrubbed_runtime)
+    ready, release = asyncio.Event(), asyncio.Event()
+    holder_task, current_views, factory_views = [], [], []
+    establish, acquire = locks.establish_admission_snapshot, locks._acquire_region_set
+
+    async def holder():
+        async with operations.cache_operation_boundary(client, "r01-fresh-holder"):
+            async with locks.mutation_region_locks(
+                client=client, operation_label="r01-fresh-holder",
+                region_factory=_regions(("subtree", "fresh")),
+            ):
+                ready.set()
+                await release.wait()
+
+    async def advance():
+        before = client._cache_view_publisher.capture()
+        rows = [*before.nodes_export["nodes"], *graph_cache({
+            "fresh": "vault", "fresh-child": "fresh",
+        }).values()]
+        current_views.append(CacheView.build(
+            epoch_number=before.epoch_number, epoch_id=before.epoch_id,
+            adopted_sequence=before.adopted_sequence,
+            nodes_export={"nodes": rows}, account_scope_id=before.account_scope_id,
+        ))
+        client._cache_view_publisher.publish(current_views[-1])
+        holder_task.append(operations.create_isolated_context_task(holder()))
+        await asyncio.wait_for(ready.wait(), 2)
+        if unplaceable_current:
+            # A genuinely missing CURRENT holder still keeps N05's remedy.
+            latest = client._cache_view_publisher.capture()
+            missing = CacheView.build(
+                epoch_number=latest.epoch_number, epoch_id=latest.epoch_id,
+                adopted_sequence=latest.adopted_sequence,
+                nodes_export={"nodes": before.nodes_export["nodes"]},
+                account_scope_id=latest.account_scope_id,
+            )
+            client._cache_view_publisher.publish(missing)
+            current_views.append(missing)
+
+    async def advanced_establish(*args, **kwargs):
+        proof = await establish(*args, **kwargs)
+        if args[1] == "r01-request" and advance_at == "before_derivation":
+            await advance()
+        return proof
+
+    async def advanced_acquire(requested, **kwargs):
+        if kwargs["snapshot"].label == "r01-request" and advance_at == "raw_decision":
+            await advance()
+        result = await acquire(requested, **kwargs)
+        if kwargs["snapshot"].label == "r01-request":
+            assert result.snapshot.view is current_views[-1], "raw acquire returned its stale input proof"
+            assert result.regions == result.hold.regions
+        return result
+
+    monkeypatch.setattr(locks, "establish_admission_snapshot", advanced_establish)
+    monkeypatch.setattr(locks, "_acquire_region_set", advanced_acquire)
+    def factory(snapshot):
+        factory_views.append(snapshot.view)
+        return _regions(("subtree", "p"))(snapshot)
+    try:
+        async with operations.cache_operation_boundary(client, "r01-request") as s0:
+            assert node_uuid("fresh") not in s0.nodes_by_id
+            async def request():
+                async with locks.mutation_region_locks(
+                    client=client, operation_label="r01-request", region_factory=factory,
+                ) as grant:
+                    assert grant.snapshot.view is current_views[-1]
+                    assert grant.snapshot.operation_id == s0.operation_id
+                    assert node_uuid("fresh-child") in grant.snapshot.nodes_by_id
+            if unplaceable_current:
+                with pytest.raises(regions.MutationRegionError) as info:
+                    await request()
+                assert info.value.reason == "unresolvable_region"
+                assert "system.cache.refresh" in str(info.value)
+            else:
+                await request()
+            if advance_at == "before_derivation":
+                assert factory_views[0] is current_views[-1], "factory derived from stale S0"
+    finally:
+        release.set()
+        await asyncio.gather(*holder_task)
+    assert not locks._LOCKS.holders and not locks._LOCKS.waiters
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("move_in_first", [False, True])
+async def test_woken_waiter_reproves_moved_out_blocker_with_original_deadline(
+    scrubbed_runtime, monkeypatch, move_in_first,
+):
+    """R02: wakes refresh topology, never the pending request's ticket/budget."""
+    client = region_client(scrubbed_runtime)
+    _publish_parent(client, "p", "a" if move_in_first else "g")
+    release = asyncio.Event()
+    ready = {name: asyncio.Event() for name in (("p", "q") if move_in_first else ("p",))}
+    first_wait, second_wait, granted = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    observations = []
+    wait = locks._wait_for_region_change
+    async def observe(waiter, **kwargs):
+        observations.append((waiter, waiter.ticket, waiter.event, waiter.deadline,
+                             kwargs["deadline"], waiter.snapshot.view, tuple(waiter.waits)))
+        (first_wait if len(observations) == 1 else second_wait).set()
+        return await wait(waiter, **kwargs)
+    monkeypatch.setattr(locks, "_wait_for_region_change", observe)
+    async def holder(name):
+        async with operations.cache_operation_boundary(client, "r02-holder-" + name):
+            async with locks.mutation_region_locks(
+                client=client, operation_label="r02-holder-" + name,
+                region_factory=_regions(("child_set", name)),
+            ):
+                ready[name].set()
+                await release.wait()
+    async def request():
+        async with operations.cache_operation_boundary(client, "r02-waiter"):
+            async with locks.mutation_region_locks(
+                client=client, operation_label="r02-waiter", region_factory=_regions(("subtree", "g")),
+            ) as grant:
+                assert grant.snapshot.view is client._cache_view_publisher.capture()
+                assert grant.waited_on and grant.waited_seconds >= 0
+                granted.set()
+    holders = [operations.create_isolated_context_task(holder(name)) for name in ready]
+    contender = None
+    try:
+        await asyncio.wait_for(asyncio.gather(*(event.wait() for event in ready.values())), 2)
+        contender = operations.create_isolated_context_task(request())
+        await asyncio.wait_for(first_wait.wait(), 2)
+        assert not granted.is_set()
+        if move_in_first:
+            _publish_parent(client, "q", "a")  # The former blocker moves OUT.
+            latest = _publish_parent(client, "p", "g")  # Another holder moves IN.
+            locks._wake_region_waiters()
+            await asyncio.wait_for(second_wait.wait(), 2)
+            assert not granted.is_set(), "wake omitted the moved-in actual holder"
+            assert observations[-1][5] is latest
+            original, newer = observations[0], observations[-1]
+            assert newer[:5] == original[:5], "wake replaced its ticket Event or original deadline"
+            assert newer[6], "wake discarded accumulated wait accounting"
+        _publish_parent(client, "p", "a")
+        locks._wake_region_waiters()
+        done, _ = await asyncio.wait({contender}, timeout=2)
+        assert contender in done, "waiter did not promptly grant after its blocker moved out"
+        await contender
+        assert granted.is_set() and not release.is_set(), "grant waited for a disjoint holder's release"
+    finally:
+        release.set()
+        if contender is not None and not contender.done():
+            contender.cancel()  # Test cleanup only, not a production job front.
+        await asyncio.gather(*holders, *([contender] if contender is not None else []), return_exceptions=True)
+    assert not locks._LOCKS.holders and not locks._LOCKS.waiters
