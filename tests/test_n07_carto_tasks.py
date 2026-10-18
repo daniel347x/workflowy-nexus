@@ -548,3 +548,98 @@ async def test_task_core_malformed_result_still_finalizes_exactly_once(task_core
     assert control.terminal_result["error_kind"] == "carto_job_exception"
     assert [event[0] for event in env.events].count("finalize") == 1
     assert env.events[-1][2] and not env.controller._busy()
+
+
+@pytest.mark.asyncio
+async def test_live_basis_borrows_one_publisher_and_truthful_base_diagnostics(scrubbed_runtime, monkeypatch):
+    from types import SimpleNamespace
+    from coherence_harness import make_coherence_root
+    from workflowy_mcp import server
+    from workflowy_mcp.coherence.cache_view import CacheView, CacheViewPublisher
+    from workflowy_mcp.coherence.schema import read_manifest, manifest_with_updates, write_manifest
+    from workflowy_mcp.coherence import snapshot_store
+
+    paths = make_coherence_root(scrubbed_runtime)
+    bootstrap = read_manifest(paths, required=True)
+    # A real schema-valid fixture manifest but deliberately NO basis file:
+    # current adoption supplies the live map, never a selected-file bootstrap.
+    base_path = str((scrubbed_runtime / "not-loaded-base.json").resolve())
+    manifest = manifest_with_updates(bootstrap, base_snapshot_path=base_path,
+                                    coherence_mode="transition", journal_head_seq=7)
+    write_manifest(paths, manifest, expected_epoch_id=bootstrap.epoch_id, expected_head_seq=0)
+    view = CacheView.build(epoch_number=manifest.epoch_number, epoch_id=manifest.epoch_id,
+                           adopted_sequence=7, nodes_export={"nodes": [{"id": "root"}]},
+                           account_scope_id=manifest.account_scope_id)
+    publisher = CacheViewPublisher(view)
+    adopted = []
+    async def adopt():
+        adopted.append(threading.get_ident())
+        return SimpleNamespace(view=publisher.capture())
+    client = SimpleNamespace(_adopt_coherence_head=adopt, _coherence_paths=lambda: paths,
+                             _cache_view_publisher=publisher)
+    def forbidden(*args, **kwargs):
+        raise AssertionError("live basis loaded or wrote an independent execution snapshot")
+    monkeypatch.setattr(server, "load_usable_nodes_export_snapshot", forbidden)
+    monkeypatch.setattr(server, "_select_manifest_linked_snapshot", forbidden)
+    monkeypatch.setattr(snapshot_store, "write_snapshot_candidate", forbidden)
+    selected = await server._carto_select_live_basis(client, "skipped")
+    assert adopted == [threading.get_ident()]
+    assert selected["cache_by_id"] is view.nodes_by_id, "live basis copied the account ID map"
+    assert selected["snapshot_path"] == base_path
+    assert selected["snapshot_lineage"] == {
+        "account_scope_id": manifest.account_scope_id, "epoch_number": manifest.epoch_number,
+        "epoch_id": manifest.epoch_id, "incorporated_through_seq": 0,
+    }, "base lineage was mislabeled with the live journal head"
+    assert selected["live_basis_lineage"]["adopted_sequence"] == 7
+    assert selected["freshness_disposition"] == "skipped"
+    successor = CacheView.build(epoch_number=view.epoch_number, epoch_id=view.epoch_id,
+                                adopted_sequence=8, nodes_export={"nodes": [{"id": "root"}, {"id": "local"}]},
+                                account_scope_id=view.account_scope_id)
+    publisher.publish(successor)
+    next_selection = await server._carto_select_live_basis(client, "gesture_performed")
+    assert next_selection["cache_by_id"] is successor.nodes_by_id
+    assert selected["cache_by_id"] is view.nodes_by_id and set(selected["cache_by_id"]) == {"root"}
+    assert not (scrubbed_runtime / "not-loaded-base.json").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["pin", "override", "fallback", "admission", "adopt"])
+async def test_admission_adapters_borrow_pinned_override_and_adopted_maps(scrubbed_runtime, monkeypatch, case):
+    from types import SimpleNamespace
+    from n05_region_harness import LookupOnlyMap
+    from workflowy_mcp import server
+    from workflowy_mcp.coherence import operation_cache
+    from workflowy_mcp.client import api_client_nexus as nexus
+
+    pinned_map = LookupOnlyMap({"pinned": {"id": "pinned"}})
+    override_map = LookupOnlyMap({"override": {"id": "override"}})
+    selection_map = LookupOnlyMap({"selected": {"id": "selected"}})
+    fresh_map = LookupOnlyMap({"fresh": {"id": "fresh"}})
+    async def adopt():
+        return SimpleNamespace(view=SimpleNamespace(nodes_by_id=fresh_map, adopted_sequence=8, epoch_id="fixture"))
+    monkeypatch.setattr(server, "get_client", lambda: SimpleNamespace(_adopt_coherence_head=adopt))
+    pinned = SimpleNamespace(nodes_by_id=pinned_map, view=SimpleNamespace(adopted_sequence=7, epoch_id="fixture"))
+    token = operation_cache._OPERATION_CACHE_SNAPSHOT.set(None if case == "fallback" else pinned)
+    seen = []
+    monkeypatch.setattr(nexus, "resolve_cartographer_path_from_node", lambda **kwargs: {"abs_path": "/n07-fixture.py"})
+    def footprint(path, root, nodes, *, kind):
+        seen.append(nodes)
+        return {"root_uuid": root}
+    monkeypatch.setattr(server, "compute_footprint", footprint)
+    try:
+        if case in {"pin", "override", "fallback"}:
+            server._carto_footprint_from_selection(
+                root_uuid="root", mode="file", source_regime="standard",
+                selection={"cache_by_id": selection_map},
+                cache_by_id_override=override_map if case == "override" else None,
+            )
+            expected = {"pin": pinned_map, "override": override_map, "fallback": selection_map}[case]
+            assert len(seen) == 1 and seen[0] is expected
+        else:
+            forwarding = server._carto_admission_coherence_kwargs(root_uuid="root", mode="file", source_regime="standard")
+            if case == "admission":
+                assert forwarding["live_mutation_lease_view"] is pinned_map
+            else:
+                assert (await forwarding["adopt_fn"]())["view"] is fresh_map
+    finally:
+        operation_cache._OPERATION_CACHE_SNAPSHOT.reset(token)

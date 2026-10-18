@@ -10937,6 +10937,48 @@ def _select_manifest_linked_snapshot(client, *, freshness_disposition: str) -> d
 
 
 # @beacon[
+#   id=carto-runtime@select-live-basis,
+#   slice_labels=ra-carto-jobs,mci-epoch-seams,ra-workflowy-cache,
+#   kind=ast,
+#   comment=Adopts through the daemon existing authority and borrows its immutable ID map without a snapshot reload copy or job-basis write; manifest base lineage and actual adopted-view markers are separate truthful diagnostics rather than an execution bootstrap.,
+# ]
+async def _carto_select_live_basis(client, freshness_disposition: str) -> dict[str, Any]:
+    """Select one live basis; the eventual job pins only after its own B0.
+
+    The manifest base diagnostic can precede the adopted journal head. Do not
+    invent envelope-only publication_kind/schema fields or describe a live
+    view's later sequence as the incorporated watermark of that base file.
+    No source snapshot is loaded or serialized into another execution cache.
+    """
+    from .coherence.schema import read_manifest
+
+    adoption = await client._adopt_coherence_head()
+    view = adoption.view
+    manifest = read_manifest(client._coherence_paths(), required=True)
+    if manifest.base_snapshot_path is None:
+        raise RuntimeError("No manifest base snapshot exists; run a cache refresh first.")
+    if not view.nodes_by_id:
+        raise RuntimeError("The manifest base snapshot contains no usable nodes.")
+    return {
+        "snapshot_path": manifest.base_snapshot_path,
+        "freshness_disposition": freshness_disposition,
+        "cache_by_id": view.nodes_by_id,
+        "snapshot_lineage": {
+            "account_scope_id": manifest.account_scope_id,
+            "epoch_number": manifest.epoch_number,
+            "epoch_id": manifest.epoch_id,
+            "incorporated_through_seq": manifest.base_incorporated_through_seq,
+        },
+        "live_basis_lineage": {
+            "account_scope_id": view.account_scope_id,
+            "epoch_number": view.epoch_number,
+            "epoch_id": view.epoch_id,
+            "adopted_sequence": view.adopted_sequence,
+        },
+    }
+
+
+# @beacon[
 #   id=auto-beacon@_carto_select_snapshot-6qt2,
 #   role=_carto_select_snapshot,
 #   slice_labels=mci-epoch-seams,
@@ -10997,7 +11039,7 @@ def _carto_account_scope_and_env() -> tuple[str, dict[str, str]]:
 #   id=carto-governance@footprint-from-selection,
 #   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-coherence,
 #   kind=ast,
-#   comment=Admission footprint derivation for CARTO launches. S03-CR-04: one operation, one generation — when an operation boundary is active the footprint derives from the operation's PINNED view (the same generation that resolved and classified the target), never from the freshness selection's newer cache_by_id; the selection map remains the no-boundary fallback. Job-basis freshness (the selection lineage the worker adopts at current head) is deliberately a separate concern from admission-time topology.,
+#   comment=Admission footprint derivation borrows immutable keyed maps without whole-cache copies; an explicit revalidation proof wins then the operation pin then the freshness selection fallback. Execution selection is separate from this admission topology and the job takes its own post-B0 boundary.,
 # ]
 def _carto_footprint_from_selection(
     *,
@@ -11021,13 +11063,13 @@ def _carto_footprint_from_selection(
     from .coherence.operation_cache import current_operation_cache
 
     if cache_by_id_override is not None:
-        cache_by_id = dict(cache_by_id_override)
+        cache_by_id = cache_by_id_override
     else:
         pinned = current_operation_cache(required=False)
         if pinned is not None and pinned.nodes_by_id:
-            cache_by_id = dict(pinned.nodes_by_id)
+            cache_by_id = pinned.nodes_by_id
         else:
-            cache_by_id = dict(selection.get("cache_by_id") or {})
+            cache_by_id = selection.get("cache_by_id") or {}
     if source_regime == "temp_override":
         return compute_footprint(None, root_uuid, cache_by_id, kind=mode)
     from .client.api_client_nexus import resolve_cartographer_path_from_node
@@ -11066,7 +11108,7 @@ def _carto_admission_coherence_kwargs(
         return {"mutation_lease_retry_after_seconds": advice}
     basis_sequence = pinned.view.adopted_sequence
     basis_epoch_id = pinned.view.epoch_id
-    view = dict(pinned.nodes_by_id)
+    view = pinned.nodes_by_id
 
     async def adopt_fn() -> dict[str, Any]:
         # S05 (A1c): adopt the manifest head and hand the fresh view/markers
@@ -11077,7 +11119,7 @@ def _carto_admission_coherence_kwargs(
         adoption = await client._adopt_coherence_head()
         fresh_view = adoption.view
         return {
-            "view": dict(fresh_view.nodes_by_id),
+            "view": fresh_view.nodes_by_id,
             "basis_sequence": fresh_view.adopted_sequence,
             "basis_epoch_id": fresh_view.epoch_id,
         }
