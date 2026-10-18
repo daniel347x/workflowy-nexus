@@ -117,7 +117,18 @@ class RestartFailedError(DaemonCallError):
 
 
 class DaemonUnavailableError(DaemonCallError):
-    def __init__(self, url: str):
+    def __init__(self, url: str, *, local_is_wsl: bool = True):
+        if not local_is_wsl:
+            super().__init__({
+                "code": "daemon_unavailable",
+                "message": f"Workflowy daemon is not reachable at {url}; this shim starts a local daemon only when it dials loopback "
+                "(localhost, 127.0.0.1 or ::1). Start the daemon on that host with workflowy-mcp --transport http, "
+                "or dial loopback (leave WORKFLOWY_MCP_HTTP_DIAL_HOST unset and the bind host at its default) "
+                "so this shim can start it. No local full-server fallback was attempted.",
+                "retryable": True, "retry_after": 30, "outcome": "not_sent",
+                "recovery": "start_daemon_on_that_host_or_dial_loopback",
+            })
+            return
         super().__init__({
             "code": "daemon_unavailable",
             "message": f"Workflowy daemon is not reachable at {url}; this shim cannot start it on that host OS. "

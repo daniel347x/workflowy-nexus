@@ -187,9 +187,11 @@ def installed_identity() -> InstalledIdentity:
 
 
 def _source(value: InstalledIdentity | Mapping[str, Any]) -> tuple[Any, Any, Any, Any]:
+    """Extract source fields; only the exact three-field control target has an implicit git kind, never a full peer record."""
     if isinstance(value, InstalledIdentity):
         return value.package_version, value.commit, value.commit_time, value.identity_kind
-    return value.get("package_version"), value.get("commit"), value.get("commit_time"), value.get("identity_kind", "git")
+    kind = value.get("identity_kind", "git" if set(value) == {"package_version", "commit", "commit_time"} else None)
+    return value.get("package_version"), value.get("commit"), value.get("commit_time"), kind
 
 
 def comparison_warnings(
@@ -223,12 +225,12 @@ def comparison_warnings(
 #   role=compare_install_identity: declared partial release order without hash ordering,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Orders valid PEP 440 versions then equal-version full commits by strictly greater source time; missing malformed or tied source identity stays unknown and never authorizes a guessed restart.,
+#   comment=Orders valid PEP 440 versions first; equal-version source order needs an explicit full-record kind or the compact control target; missing full-record kind warns and is unorderable at equal versions.,
 # ]
 def compare_install_identity(
     local: InstalledIdentity | Mapping[str, Any], peer: InstalledIdentity | Mapping[str, Any]
 ) -> IdentityRelation:
-    """Compare versions, then identical commits or strictly ordered source times."""
+    """Compare versions first, then known source provenance; compact control targets retain their existing order."""
     lv, lc, lt, lk = _source(local)
     pv, pc, pt, pk = _source(peer)
     try:

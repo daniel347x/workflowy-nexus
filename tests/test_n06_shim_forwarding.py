@@ -558,6 +558,211 @@ def test_incapable_missing_listener_has_not_sent_remedy_without_spawn(monkeypatc
     asyncio.run(run())
 
 
+def g1_no_network(monkeypatch):
+    """Nonlocal fixtures may exercise real policy, never an actual connect or spawn."""
+    import socket
+    import subprocess
+    def forbidden(*args, **kwargs):
+        pytest.fail("G1 nonlocal fixture attempted network or Popen")
+    monkeypatch.setattr(socket, "create_connection", forbidden)
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+
+
+def g1_mutation(monkeypatch):
+    """Neutralize only the named CF seam, in memory; no production fault flag."""
+    import inspect
+    import textwrap
+    from workflowy_mcp import daemon_identity
+    fault = os.environ.get("CUT_G1_TEST_MUTATION", "")
+    choices = {
+        "main_locality_bypass": (shim, "main", "_can_spawn_local_daemon(url, local_is_wsl=local_is_wsl)", "not local_is_wsl"),
+        "recovery_locality_bypass": (shim.AttachState, "ensure_reachable", "allow_spawn and self.local_spawn_allowed", "allow_spawn"),
+        "capability_locality_bypass": (shim.AttachState, "observe", "self.local_spawn_allowed and can_replace_daemon", "can_replace_daemon"),
+        "nonlocal_expiry_native": (shim.AttachState, "replacement_ready", "if self.local_spawn_allowed:", "if not self.local_is_wsl:"),
+        "identity_old_kind": (daemon_identity, "_source", '"git" if set(value) == {"package_version", "commit", "commit_time"} else None', '"git"'),
+    }
+    if fault in choices:
+        owner, name, old, new = choices[fault]
+        original = getattr(owner, name)
+        text = textwrap.dedent(inspect.getsource(original))
+        assert text.count(old) == 1, (fault, text)
+        namespace = dict(original.__globals__)
+        exec(compile(text.replace(old, new), "<cut-g1-neutralized>", "exec"), namespace)
+        monkeypatch.setattr(owner, name, namespace[name])
+    elif fault == "spawn_helper_bypass":
+        monkeypatch.setattr(shim, "_can_spawn_local_daemon", lambda url, **kwargs: True)
+
+
+def g1_native_unavailable(url):
+    return {
+        "code": "daemon_unavailable",
+        "message": f"Workflowy daemon is not reachable at {url}; this shim starts a local daemon only when it dials loopback "
+        "(localhost, 127.0.0.1 or ::1). Start the daemon on that host with workflowy-mcp --transport http, "
+        "or dial loopback (leave WORKFLOWY_MCP_HTTP_DIAL_HOST unset and the bind host at its default) "
+        "so this shim can start it. No local full-server fallback was attempted.",
+        "retryable": True, "retry_after": 30, "outcome": "not_sent",
+        "recovery": "start_daemon_on_that_host_or_dial_loopback",
+    }
+
+
+def test_local_spawn_applicability_is_lexical(monkeypatch, isolated_environment):
+    g1_no_network(monkeypatch)
+    g1_mutation(monkeypatch)
+    local = ["localhost", "LOCALHOST.", "127.0.0.1", "127.0.0.2", "[::1]", "[::ffff:127.0.0.1]"]
+    nonlocal_hosts = ["192.0.2.1", "ordinary.invalid", "", "[broken"]
+    for host in local + nonlocal_hosts:
+        url = f"http://{host}:54321/mcp"
+        assert shim._can_spawn_local_daemon(url, local_is_wsl=False) is (host in local), host
+        assert shim._can_spawn_local_daemon(url, local_is_wsl=True) is False, host
+
+
+def test_nonlocal_destination_never_spawns_on_initial_or_recovery_attach(monkeypatch, capsys, isolated_environment):
+    g1_no_network(monkeypatch)
+    g1_mutation(monkeypatch)
+    scenario = isolated_environment
+    scenario.assert_endpoint()
+    monkeypatch.setenv(daemon.HTTP_DIAL_HOST_ENV_VAR, "192.0.2.1")
+    url = daemon.daemon_url()
+    assert url == f"http://192.0.2.1:{scenario.env[daemon.HTTP_PORT_ENV_VAR]}/mcp"
+    def forbidden_spawn(**kwargs):
+        pytest.fail("forbidden nonlocal local spawn at ensure_daemon_running")
+    monkeypatch.setattr(daemon, "ensure_daemon_running", forbidden_spawn)
+    monkeypatch.setattr(daemon, "is_daemon_listening", lambda: False)
+    monkeypatch.setattr(shim.server_bootstrap, "is_wsl", lambda: False)
+    monkeypatch.setattr(shim, "installed_identity", identity)
+    with pytest.raises(SystemExit) as exit_info:
+        shim.main()
+    assert exit_info.value.code == 2
+    assert capsys.readouterr().err == f"[workflowy-mcp shim] {g1_native_unavailable(url)['message']}\n"
+
+    async def run():
+        value = shim.AttachState(url, "g1-fake-token", local=identity(), local_is_wsl=False)
+        for cached in (False, True):
+            if cached:
+                value.observe(metadata())
+            with pytest.raises(lifecycle.DaemonUnavailableError) as raised:
+                await value.ensure_reachable(deadline=time.monotonic() + 3780, allow_spawn=True)
+            assert raised.value.error == g1_native_unavailable(url)
+            with pytest.raises(lifecycle.DaemonUnavailableError) as raised:
+                async with shim.HandshakingProxyClient(url, attach_state=value):
+                    pytest.fail("nonlocal missing target attached")
+            assert raised.value.error == g1_native_unavailable(url)
+        middleware = shim.ShimOutcomeMiddleware(value, console=True)
+        async def initialized(context):
+            return {"_meta": {}}
+        await middleware.on_initialize(None, initialized)
+        client_type = install_fake_negotiation(monkeypatch, value, [metadata()])
+        monkeypatch.setattr(value, "ensure_reachable", shim.AttachState.ensure_reachable.__get__(value))
+        effects = []
+        async def forwarded(self, *args, **kwargs):
+            effects.append("one send")
+            return CallToolResult(content=[TextContent(type="text", text="ok")])
+        monkeypatch.setattr(ProxyClient, "call_tool_mcp", forwarded)
+        async def invoke(context):
+            async with client_type(url, attach_state=value) as client:
+                return await client.call_tool_mcp("fixture", {})
+        refused = await middleware.on_call_tool(None, invoke)
+        assert refused.is_error and refused.structured_content == {"success": False, "error": g1_native_unavailable(url)}
+        monkeypatch.setattr(daemon, "is_daemon_listening", lambda: True)
+        result = await middleware.on_call_tool(None, invoke)
+        assert not result.is_error and effects == ["one send"]
+        probes = iter((True, False))
+        monkeypatch.setattr(daemon, "is_daemon_listening", lambda: next(probes))
+        async def lost(self):
+            raise ConnectionError("fixture probe-to-initialize loss")
+        monkeypatch.setattr(ProxyClient, "__aenter__", lost)
+        with pytest.raises(lifecycle.DaemonUnavailableError) as raised:
+            async with client_type(url, attach_state=value):
+                pytest.fail("nonlocal initialize loss spawned")
+        assert raised.value.error == g1_native_unavailable(url) and effects == ["one send"]
+    asyncio.run(run())
+
+
+def test_nonlocal_reachable_peer_is_never_stopped(monkeypatch, capsys, isolated_environment):
+    g1_no_network(monkeypatch)
+    g1_mutation(monkeypatch)
+    isolated_environment.assert_endpoint()
+    url = f"http://192.0.2.1:{isolated_environment.env[daemon.HTTP_PORT_ENV_VAR]}/mcp"
+    value = shim.AttachState(url, "g1-fake-token", local=identity("b", 20), local_is_wsl=False)
+    peer = metadata()
+    value.observe(peer)
+    assert value.relation == "local_newer" and value.replacement_capable is False, "nonlocal replacement capability"
+    async def run():
+        client_type = install_fake_negotiation(monkeypatch, value, [peer])
+        monkeypatch.setattr(value, "ensure_reachable", shim.AttachState.ensure_reachable.__get__(value))
+        monkeypatch.setattr(daemon, "is_daemon_listening", lambda: True)
+        def forbidden_spawn(**kwargs):
+            pytest.fail("nonlocal reachable peer spawned")
+        monkeypatch.setattr(daemon, "ensure_daemon_running", forbidden_spawn)
+        controls, effects = [], []
+        clock = [0.0]
+        async def control(method, **kwargs):
+            controls.append(method)
+            assert method == "GET", "nonlocal shim stopped a peer"
+            clock[0] = 5000.0
+            return 202, {"status": "restarting", "phase": "exiting"}
+        monkeypatch.setattr(value, "control", control)
+        async def forward(self, *args, **kwargs):
+            effects.append("forwarded")
+            return CallToolResult(content=[])
+        monkeypatch.setattr(ProxyClient, "call_tool_mcp", forward)
+        for _ in range(2):
+            async with client_type(url, attach_state=value) as client:
+                if not effects:
+                    await client.call_tool_mcp("advertised", {})
+        assert controls == [] and effects == ["forwarded"]
+        monkeypatch.setattr(shim, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+        monkeypatch.setattr(daemon, "is_daemon_listening", lambda: False)
+        draining = {**peer, "phase": "draining", "restart_id": "d" * 32}
+        with pytest.raises(lifecycle.DaemonUnavailableError) as raised:
+            await value.restart_or_join(draining, deadline=3780, started=0)
+        assert raised.value.error == g1_native_unavailable(url), "nonlocal expiry remedy"
+        assert controls == ["GET"] and effects == ["forwarded"]
+    asyncio.run(run())
+    assert capsys.readouterr().err.count("this shim is newer") == 1
+    assert [warning.code for warning in value.warnings] == ["shim_newer_attach_only"]
+
+
+def test_missing_full_identity_kind_warns_once_and_forwards(monkeypatch, capsys, isolated_environment):
+    g1_no_network(monkeypatch)
+    g1_mutation(monkeypatch)
+    isolated_environment.assert_endpoint()
+    value = state(isolated_environment, identity("b", 20))
+    peer = metadata()
+    del peer["identity_kind"]
+    comparisons, effects = [], []
+    original = shim.compare_install_identity
+    def compare(*args):
+        comparisons.append(1)
+        return original(*args)
+    monkeypatch.setattr(shim, "compare_install_identity", compare)
+    value.observe(peer)
+    assert value.relation == "unknown", "missing-kind peer was source-ordered"
+    assert value.replacement_capable is True
+    assert len(value.metadata()["warnings"]) == 1 and value.warnings[0].code == "identity_unknown"
+    assert "unrecognized identity metadata" in value.warnings[0].message
+    async def run():
+        client_type = install_fake_negotiation(monkeypatch, value, [peer])
+        async def forbidden(*args, **kwargs):
+            pytest.fail("missing-kind peer was stopped")
+        monkeypatch.setattr(value, "control", forbidden)
+        async def forward(self, *args, **kwargs):
+            effects.append("sent")
+            return CallToolResult(content=[TextContent(type="text", text="advertised surface")])
+        monkeypatch.setattr(ProxyClient, "call_tool_mcp", forward)
+        async with client_type(value.url, attach_state=value) as client:
+            reply = await client.call_tool_mcp("advertised", {})
+            assert not reply.is_error and reply.content[0].text == "advertised surface"
+        for _ in range(20):
+            value.observe(peer)
+        async with client_type(value.url, attach_state=value):
+            pass
+    asyncio.run(run())
+    assert comparisons == [1] and effects == ["sent"]
+    assert capsys.readouterr().err.count("installed identity cannot be ordered reliably") == 1
+
+
 @pytest.mark.parametrize("peer", [None, metadata(protocol=2), metadata(hostname=None), metadata(identity(platform="win32")), metadata(identity("c", 30))])
 @pytest.mark.parametrize("wsl", [False, True])
 def test_missing_listener_cold_start_ignores_cached_peer_but_never_wsl(monkeypatch, isolated_environment, peer, wsl):

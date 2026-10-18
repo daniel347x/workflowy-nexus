@@ -45520,7 +45520,7 @@ async def update_slice_group(
 if __name__ == "__main__":
     server_bootstrap.refuse_wsl_server("full server")
     # ☢️ NUCLEAR LOGGING OPTION ☢️
-    # Redirect EVERYTHING to sys.stderr so it appears in MCP console
+    # Redirect diagnostic text to stderr; binary MCP protocol output stays on stdout.
     import sys
     import logging
     
@@ -45538,16 +45538,19 @@ if __name__ == "__main__":
     handler.setFormatter(logging.Formatter('[%(asctime)s] [%(levelname)s] %(name)s: %(message)s', datefmt='%H:%M:%S'))
     root.addHandler(handler)
     
-    # 4. Monkey-patch sys.stdout to redirect to stderr (so print() works)
-    # This captures generic print() statements from any library
+    # Redirect text print diagnostics while exposing the original stdout buffer to the MCP SDK.
     class StderrRedirector:
+        """Redirect diagnostic text to stderr; preserve the original binary stdout for MCP."""
+        def __init__(self, protocol_stdout):
+            self.buffer = protocol_stdout.buffer
+
         def write(self, message):
             if message.strip(): # Avoid empty newline spam
                 sys.stderr.write(f"[STDOUT] {message}\n")
         def flush(self):
             sys.stderr.flush()
             
-    sys.stdout = StderrRedirector()
+    sys.stdout = StderrRedirector(sys.stdout)
 
     # 5. Log startup confirmation (via DAGGER logger + root logger)
     log_event("☢️ NUCLEAR LOGGING ACTIVE: DEBUG LEVEL ☢️", "SERVER")

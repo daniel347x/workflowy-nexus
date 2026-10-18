@@ -116,16 +116,12 @@ Homepage = "https://github.com/daniel347x/workflowy-nexus"
 Repository = "https://github.com/daniel347x/workflowy-nexus"
 Issues = "https://github.com/daniel347x/workflowy-nexus/issues"
 
-# Importable as: python -m workflowy_mcp
-# (Existing MCP host JSON configs using "python", "-m", "workflowy_mcp" work unchanged.)
+# Package and console entry share the shim default; explicit full transports remain available.
 [project.scripts]
-# Full server. stdio by default; `workflowy-mcp --transport http` (or
-# WORKFLOWY_MCP_TRANSPORT=http) runs it as the single Streamable-HTTP DAEMON
-# that every client on the machine attaches to (see src/workflowy_mcp/daemon.py).
+# Default stdio SHIM; --transport stdio selects the guarded full stdio server.
+# --transport http (or WORKFLOWY_MCP_TRANSPORT=http) selects the guarded HTTP daemon.
 workflowy-mcp = "workflowy_mcp.__main__:main"
-# stdio SHIM for hosts that only speak stdio (TypingMind connector, Claude
-# Desktop): finds-or-boots the daemon, then proxies stdio <-> HTTP to it.
-# Host JSON blobs change by one word: workflowy-mcp -> workflowy-mcp-shim.
+# Explicit stdio SHIM alias; existing workflowy-mcp host blobs now need no command change.
 workflowy-mcp-shim = "workflowy_mcp.shim:main"
 # Singleton GLIMPSE broker (Stage 1+): owns ws://127.0.0.1:8765 so the one
 # browser extension and the many MCP servers all connect to it as clients,

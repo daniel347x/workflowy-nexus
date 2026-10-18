@@ -97,6 +97,8 @@ A handful of fields can be overridden via environment variables at server startu
 | `WORKFLOWY_WS_PORT` | `websocket.port` |
 | `WORKFLOWY_WS_RECONNECT_DELAY_MS` | `timing.websocketReconnectDelayMs` |
 | `WORKFLOWY_CARTO_JOBS_POLL_INTERVAL_MS` | `timing.cartoJobsPollIntervalMs` |
+| `WORKFLOWY_MCP_TRANSPORT` | Package/console entry selector; unset or blank defaults to `shim`. `shim` uses the stdio proxy, `stdio` the maintained guarded full stdio server, `http` (also `streamable-http` / `streamable_http`) the guarded HTTP daemon. Values are stripped/lowercased; `--transport` wins, including an explicit blank. Unknown values warn on stderr and use the shim. Does not change `workflowy-mcp-shim`. |
+| `WORKFLOWY_MCP_HTTP_DIAL_HOST` | Existing concrete client destination override; takes precedence over the bind-host fallback, including with `--host`. Only a native shim dialing loopback (numeric loopback or `localhost`) may spawn a local daemon; WSL and non-loopback destinations are attach-only and use `daemon_unavailable` with the native-host remedy when absent. No DNS/interface discovery. |
 | `WORKFLOWY_MCP_DAEMON_DRAIN_TIMEOUT_S` | Seconds; default/floor 3600, lengthenable without an upper cap. Effective max with finite positive `WORKFLOWY_MCP_SHIM_CALL_TIMEOUT_S` and the requesting shim's call/drain bound. Invalid/short values warn and use the safe floor. Expiry cancels the restart attempt, never admitted work; the daemon resumes admitting. |
 | `WORKFLOWY_MCP_TEST_ALLOW_WSL_SERVER=1` | Test suite only: exact value `1` skips only the WSL full-server/broker refusal, never the writer guard or WSL classification. Not a deployment flag. |
 

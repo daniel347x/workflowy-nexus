@@ -101,6 +101,42 @@ def test_comparison_diagnostics_are_nonsecret_and_nonfatal(left, right, code, re
     assert set(warning.payload()) == {"code", "message", "recovery"}
 
 
+def test_missing_full_identity_kind_is_not_assumed_git(monkeypatch):
+    """G1-07: missing full provenance warns; compact targets and version order survive."""
+    fault = os.environ.get("CUT_G1_TEST_MUTATION", "")
+    if fault == "identity_old_kind":
+        def old_source(value):
+            if isinstance(value, identity.InstalledIdentity):
+                return value.package_version, value.commit, value.commit_time, value.identity_kind
+            return value.get("package_version"), value.get("commit"), value.get("commit_time"), value.get("identity_kind", "git")
+        monkeypatch.setattr(identity, "_source", old_source)
+    elif fault == "identity_no_compact":
+        original = identity._source
+        def no_compact(value):
+            fields = original(value)
+            return (*fields[:3], None) if isinstance(value, dict) and "identity_kind" not in value else fields
+        monkeypatch.setattr(identity, "_source", no_compact)
+    local = source(HASH_B, SOURCE_TIME + 10)
+    for commit in (HASH_A, HASH_B):
+        peer = peer_metadata(commit=commit)
+        del peer["identity_kind"]
+        assert identity.compare_install_identity(local, peer) == "unknown", "full peer missing kind was assumed git"
+        (warning,) = identity.comparison_warnings(local, peer)
+        assert warning.code == "identity_unknown" and "unrecognized identity metadata" in warning.message
+        for version, expected in (("1.0.0", "local_newer"), ("1.0.2", "peer_newer")):
+            unequal = {**peer, "package_version": version}
+            assert identity.compare_install_identity(local, unequal) == expected
+            assert identity.comparison_warnings(local, unequal) == (warning,)
+    installed = identity.InstalledIdentity("1.0.1", HASH_B, SOURCE_TIME + 10, "git", "win32", "host", "b" * 32)
+    compact = installed.source_payload()
+    assert set(compact) == {"package_version", "commit", "commit_time"}
+    assert identity.compare_install_identity(installed, compact) == "equal", "compact control target lost implicit git"
+    assert identity.compare_install_identity(compact, {**compact, "commit": HASH_A, "commit_time": SOURCE_TIME}) == "local_newer"
+    for kind in ("git", "future_kind", None, []):
+        explicit = peer_metadata(identity_kind=kind)
+        assert identity._source(explicit)[3] is kind
+
+
 def load_fixture(monkeypatch, direct=None, stamp=None):
     monkeypatch.setattr(identity, "_read_direct_url", lambda: direct)
     monkeypatch.setattr(identity, "_read_embedded_stamp", lambda: stamp)

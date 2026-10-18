@@ -17,9 +17,7 @@ Architecture (Manager-Session-012 ruling, see Workflowy [ap:ORT2S5]/[ap:EL6I7T])
   * Hosts that speak Streamable HTTP (OpenCode, Claude Code, Codex, ...) dial
     the daemon's URL directly.
   * Hosts that only speak stdio (TypingMind's connector, Claude Desktop, ...)
-    launch the **shim** (``workflowy_mcp.shim`` / console script
-    ``workflowy-mcp-shim``): a thin stdio MCP proxy that calls
-    :func:`ensure_daemon_running` and forwards every request to the daemon.
+    launch the **shim** (default package entry, or explicit ``workflowy-mcp-shim``): a thin stdio MCP proxy that finds-or-boots the local daemon and forwards every request to it.
 
 This module deliberately mirrors the broker pattern already proven in
 ``server._ensure_broker_running``: probe the port; if nothing answers, spawn a
@@ -59,7 +57,7 @@ from typing import Any
 # ---------------------------------------------------------------------------
 # Configuration surface (env names are the single source of truth here).
 # ---------------------------------------------------------------------------
-TRANSPORT_ENV_VAR = "WORKFLOWY_MCP_TRANSPORT"          # "stdio" (default) | "http"
+TRANSPORT_ENV_VAR = "WORKFLOWY_MCP_TRANSPORT"          # "shim" (default) | "stdio" | "http"
 HTTP_HOST_ENV_VAR = "WORKFLOWY_MCP_HTTP_HOST"          # bind address, default 0.0.0.0
 HTTP_PORT_ENV_VAR = "WORKFLOWY_MCP_HTTP_PORT"          # default 8766 (broker is 8765)
 HTTP_PATH_ENV_VAR = "WORKFLOWY_MCP_HTTP_PATH"          # default /mcp
@@ -80,21 +78,27 @@ def _truthy(raw: str | None) -> bool:
 
 # @beacon[
 #   id=daemon@resolve-transport,
-#   role=resolve_transport(): stdio|http from CLI arg or env,
+#   role=resolve_transport(): shim|stdio|http from CLI arg or env,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
+#   comment=One transport selector; defaults to the shim and warns rather than exits on unknown values; explicit full transports retain their meanings.,
 # ]
 def resolve_transport(explicit: str | None = None) -> str:
-    """Return ``"stdio"`` or ``"http"`` (CLI value wins over env; default stdio)."""
-    raw = (explicit or os.getenv(TRANSPORT_ENV_VAR) or "stdio").strip().lower()
+    """Return shim, stdio or http; explicit CLI wins over env, blank defaults to shim, unknown warns and uses shim."""
+    selected = explicit if explicit is not None else os.getenv(TRANSPORT_ENV_VAR)
+    raw = (selected or "").strip().lower()
+    if raw in ("", "shim"):
+        return "shim"
     if raw in ("http", "streamable-http", "streamable_http"):
         return "http"
     if raw == "stdio":
         return "stdio"
-    raise SystemExit(
-        f"Unknown Workflowy MCP transport {raw!r}; expected 'stdio' or 'http' "
-        f"(set via --transport or {TRANSPORT_ENV_VAR})."
+    print(
+        "WARNING: unrecognized Workflowy MCP transport; using the stdio shim. "
+        "Use --transport stdio for a guarded full stdio server or --transport http for the daemon.",
+        file=sys.stderr,
     )
+    return "shim"
 
 
 def http_bind_host() -> str:

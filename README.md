@@ -95,8 +95,7 @@ Full servers and the GLIMPSE broker refuse WSL with exit 2: run them on
 Windows and use `workflowy-mcp-shim` or an HTTP client from WSL. Native Linux,
 macOS and Windows remain supported, including Windows executables launched
 from a WSL shell. The test-only override is not a deployment flag and never
-skips the writer guard. `workflowy-mcp` still defaults to full stdio; the shim
-remains the separate client entry.
+skips the writer guard. `workflowy-mcp` with no transport selector runs the stdio shim by default. Existing host command and env blocks need no change. `python -m workflowy_mcp` has the same behavior; `workflowy-mcp-shim` remains an explicit shim entry. Use `--transport stdio` (or `WORKFLOWY_MCP_TRANSPORT=stdio`) for the maintained guarded full stdio server, or `--transport http` (or env `http`) for the daemon. `--transport shim` explicitly selects the default; unknown selector values warn and use the shim.
 
 A newly installed, replacement-capable native shim compares installed identity
 in the existing attach negotiation and automatically drains/replaces an older
@@ -117,10 +116,7 @@ attach/call: after `drain_timeout`, retry the same upgraded shim once active wor
 finishes; after `control_failed`, retry that attach (the old daemon still serves).
 After `exit_timeout` or `spawn_failed`, start the same upgraded installation on
 the daemon's native host with `workflowy-mcp --transport http` and check its log;
-never delete writer.lock or clear the uv cache as a restart remedy. With no
-reachable daemon, a native shim keeps its existing cold-start recovery regardless
-of any previously observed peer; a WSL-native shim returns `daemon_unavailable`
-and never launches a local full server.
+never delete writer.lock or clear the uv cache as a restart remedy. With no reachable daemon, a native shim dialing loopback keeps its existing cold-start recovery regardless of any previously observed peer. A Linux-process WSL shim or a shim dialing a non-loopback destination returns `daemon_unavailable` and never launches a local full server for that destination. Start the native-host shim there, or use the local loopback destination for a local daemon. Reachable destinations still forward; no DNS or interface discovery is performed.
 If a connection ends after forwarding, `upstream_outcome_unknown` is not retryable:
 "The connection ended after this call was forwarded; its outcome is unknown and
 the shim did not resend it. Read back the affected state before deciding whether

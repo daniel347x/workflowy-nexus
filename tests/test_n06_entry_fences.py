@@ -71,6 +71,12 @@ def imports(tree: ast.Module, module: str) -> dict[str, str]:
 
 
 def resolve(node: ast.AST, aliases: dict[str, str]) -> str:
+    """Resolve simple aliases and constant-name getattr on the bounded entry surface."""
+    if (
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr"
+        and len(node.args) == 2 and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str)
+    ):
+        return resolve(node.args[0], aliases) + "." + node.args[1].value
     value = dotted(node)
     head, *tail = value.split(".")
     return ".".join([aliases.get(head, head), *tail])
@@ -131,15 +137,16 @@ def assert_entry_fences(texts: dict[str, str]) -> None:
                     assert {kw.arg: ast.literal_eval(kw.value) for kw in node.keywords} == {"timeout_seconds": 0}
             # This is a maintained, enumerated app surface. A new/aliased app
             # run is not silently presumed to use server.lifespan.
-            if isinstance(node.func, ast.Attribute) and node.func.attr == "run" and any(
+            if callee.rsplit(".", 1)[-1] == "run" and any(
                 kw.arg == "transport" and isinstance(kw.value, ast.Constant) and kw.value.value in ("http", "stdio")
                 for kw in node.keywords
             ):
                 if module == "workflowy_mcp.shim":
-                    assert dotted(node.func.value) == "proxy"
+                    assert callee.rsplit(".", 1)[0] == "proxy"
                 else:
                     assert owner in ("workflowy_mcp.__main__.main", "workflowy_mcp.daemon.run_http_daemon", "workflowy_mcp.server"), f"alternate full entry: {owner}"
-                    assert dotted(node.func.value) == "mcp", f"unknown full app receiver: {dotted(node.func.value)}"
+                    receiver = callee.rsplit(".", 1)[0]
+                    assert receiver in ("mcp", "workflowy_mcp.server.mcp"), f"unknown full app receiver: {receiver}"
             # Follow aliases for release too; accepting a renamed release would
             # make a retained global merely decorative.
             if module == "workflowy_mcp.server_bootstrap" or owner == "workflowy_mcp.server.lifespan":
@@ -201,6 +208,12 @@ def injected(texts: dict[str, str], fault: str) -> dict[str, str]:
     elif fault == "early_release":
         key = "workflowy_mcp.server_bootstrap"
         changed[key] = changed[key].replace('        return _writer_guard\n', '        _writer_guard.release()\n        return _writer_guard\n')
+    elif fault == "bound_run_alias":
+        changed[main] += '\ndef illegal():\n    runner = mcp.run\n    runner(transport="stdio")\n'
+    elif fault == "getattr_writer_lock":
+        changed[main] += '\nfrom .coherence.paths import writer_lock_path\nfrom . import carto_job_governance as gov\ndef illegal(scope):\n    path = writer_lock_path(scope)\n    getattr(gov, "acquire_os_lock")(path, timeout_seconds=0)\n'
+    elif fault == "getattr_writer_lock_alias":
+        changed[main] += '\nfrom .coherence.paths import writer_lock_path\nfrom . import carto_job_governance as gov\ndef illegal(scope):\n    path = writer_lock_path(scope)\n    take = getattr(gov, "acquire_os_lock")\n    take(path, timeout_seconds=0)\n'
     else:
         raise AssertionError(f"unknown fixture fault {fault}")
     return changed
@@ -214,10 +227,36 @@ def test_production_entry_fence():
     assert_entry_fences(text)
 
 
-@pytest.mark.parametrize("fault", ["alternate_stdio", "foreign_lock", "alias_bypass", "early_release"])
+@pytest.mark.parametrize("fault", ["alternate_stdio", "foreign_lock", "alias_bypass", "early_release", "bound_run_alias", "getattr_writer_lock", "getattr_writer_lock_alias"])
 def test_fence_rejects_production_shaped_aliases_and_bypasses(fault):
     with pytest.raises(AssertionError):
         assert_entry_fences(injected(sources(), fault))
+
+
+@pytest.mark.parametrize("fault", ["bound_run_alias", "getattr_writer_lock", "getattr_writer_lock_alias"])
+def test_cf29_old_scanner_accepts_new_shapes_but_current_rejects(fault):
+    """The three planted shapes expose precisely the old bounded scanner's gap."""
+    import inspect
+    old_resolve = '''def resolve(node, aliases):
+    value = dotted(node)
+    head, *tail = value.split(".")
+    return ".".join([aliases.get(head, head), *tail])
+'''
+    current_run = '''            if callee.rsplit(".", 1)[-1] == "run" and any('''
+    old_run = '''            if isinstance(node.func, ast.Attribute) and node.func.attr == "run" and any('''
+    text = inspect.getsource(assert_entry_fences)
+    assert text.count(current_run) == 1
+    text = text.replace(current_run, old_run)
+    text = text.replace('assert callee.rsplit(".", 1)[0] == "proxy"', 'assert dotted(node.func.value) == "proxy"')
+    text = text.replace('receiver = callee.rsplit(".", 1)[0]', 'receiver = dotted(node.func.value)')
+    text = text.replace('receiver in ("mcp", "workflowy_mcp.server.mcp")', 'receiver == "mcp"')
+    namespace = dict(globals())
+    exec(old_resolve + "\n" + inspect.getsource(imports) + "\n" + text, namespace)
+    planted = injected(sources(), fault)
+    namespace["assert_entry_fences"](planted)
+    expected = "alternate full entry" if fault == "bound_run_alias" else "foreign writer acquisition"
+    with pytest.raises(AssertionError, match=expected):
+        assert_entry_fences(planted)
 
 
 def test_scripts_and_guard_environment_contract():

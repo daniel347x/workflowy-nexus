@@ -4,7 +4,7 @@
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=span,
 #   show_span=true,
-#   comment=Uses the ordinary upstream initialize for install/affinity comparison; eligible native shims drain and replace older code from their own installation while incapable clients warn/forward; forwarded calls are never resent.,
+#   comment=Uses the ordinary upstream initialize for install/affinity comparison; eligible native shims drain and replace older code from their own installation while incapable clients warn/forward; forwarded calls are never resent. Local spawn/replacement requires a native loopback destination.,
 # ]
 """A stdio proxy, never a full server or a fetch-latest launcher.
 
@@ -12,11 +12,13 @@ Fresh legacy ProxyClients preserve SDK routing/progress/roots. One local attach
 lock coalesces pre-forward upgrades; the daemon's lifecycle decides drain/exit.
 The own-interpreter spawn and bearer acquisition are unchanged. Failure after
 entering the forwarding API is unknown, never permission to replay a tool.
+Local spawn is only for native loopback destinations; other destinations remain attach-only.
 """
 
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import math
 import os
 import sys
@@ -59,6 +61,25 @@ _initializing: ContextVar[bool] = ContextVar("nexus_shim_initializing", default=
 
 def _log(msg: str) -> None:
     print(f"[workflowy-mcp shim] {msg}", file=sys.stderr, flush=True)
+
+
+def _can_spawn_local_daemon(url: str, *, local_is_wsl: bool) -> bool:
+    """Classify local spawn applicability lexically, without DNS or changing forwarding eligibility."""
+    if local_is_wsl:
+        return False
+    try:
+        host = urlsplit(url).hostname
+        if not host:
+            return False
+        host = host.casefold().rstrip(".")
+        if host == "localhost":
+            return True
+        address = ipaddress.ip_address(host)
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+            return address.ipv4_mapped.is_loopback
+        return address.is_loopback
+    except ValueError:
+        return False
 
 
 def _positive(value: Any) -> float:
@@ -133,6 +154,7 @@ class AttachState:
     _printed_warnings: set[IdentityWarning] = field(default_factory=set, repr=False)
 
     def __post_init__(self) -> None:
+        self.local_spawn_allowed = _can_spawn_local_daemon(self.url, local_is_wsl=self.local_is_wsl)
         self.bound, self.setting_warnings = drain_bound()
         self.spawn_budget = float(os.getenv(daemon.DAEMON_SPAWN_TIMEOUT_ENV_VAR) or daemon.DEFAULT_SPAWN_TIMEOUT_S)
 
@@ -172,7 +194,7 @@ class AttachState:
             ))
         else:
             self.relation = compare_install_identity(self.local, peer)
-            self.replacement_capable = can_replace_daemon(self.local.platform, self.local.hostname, self.local_is_wsl, peer)
+            self.replacement_capable = self.local_spawn_allowed and can_replace_daemon(self.local.platform, self.local.hostname, self.local_is_wsl, peer)
             peer_host, peer_platform = peer.get("hostname"), peer.get("platform")
             if isinstance(peer_host, str) and isinstance(peer_platform, str):
                 self.restart_supported = can_replace_daemon(peer_platform, peer_host, False, peer)
@@ -199,11 +221,11 @@ class AttachState:
         return max(deadline, started + self.bound + 2 * self.spawn_budget)
 
     async def ensure_reachable(self, *, deadline: float, allow_spawn: bool) -> None:
-        """Keep base cold recovery on native hosts, independent of any old peer."""
+        """Keep native-loopback cold recovery independent of stale peers; attach-only destinations never spawn."""
         if daemon.is_daemon_listening():
             return
-        if not allow_spawn:
-            raise DaemonUnavailableError(self.url)
+        if not (allow_spawn and self.local_spawn_allowed):
+            raise DaemonUnavailableError(self.url, local_is_wsl=self.local_is_wsl)
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not await asyncio.to_thread(daemon.ensure_daemon_running, timeout_s=min(self.spawn_budget, remaining)):
             raise RestartFailedError("spawn_failed", url=self.url)
@@ -300,9 +322,9 @@ class AttachState:
             # their own older installation for another participant's target.
             while not daemon.is_daemon_listening():
                 if time.monotonic() >= deadline:
-                    if not self.local_is_wsl:
+                    if self.local_spawn_allowed:
                         raise RestartFailedError("spawn_failed", url=self.url)
-                    raise DaemonUnavailableError(self.url)
+                    raise DaemonUnavailableError(self.url, local_is_wsl=self.local_is_wsl)
                 await asyncio.sleep(0.1)
 
 
@@ -311,7 +333,7 @@ class AttachState:
 #   role=HandshakingProxyClient: pre-forward singleflight attach and one-send outcome classification,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Consumes existing initialize before forwarding; bounded negotiation reconnects honor the current higher target without replay; independent native cold recovery ignores stale capability and control declines land forwarding; one base send preserves genuine replies or reports unknown.,
+#   comment=Consumes existing initialize before forwarding; bounded negotiation reconnects honor the current higher target without replay; independent native-loopback cold recovery ignores stale capability and control declines land forwarding; one base send preserves genuine replies or reports unknown.,
 # ]
 class HandshakingProxyClient(ProxyClient):
     """Bounded pre-forward negotiation/cold recovery never replay a forwarded call.
@@ -321,7 +343,7 @@ class HandshakingProxyClient(ProxyClient):
     A TCP probe can race shutdown: only connection-loss errors before metadata
     are re-negotiated, paced under the original attach deadline, never after send.
     The current attempt's higher target is honored without letting a stale
-    peer/attempt disable a later independent native cold start.
+    peer/attempt disable a later independent native-loopback cold start.
     """
 
     def __init__(self, transport: Any, *, attach_state: AttachState, **kwargs):
@@ -534,20 +556,21 @@ class ShimOutcomeMiddleware(Middleware):
 
 # @beacon[
 #   id=shim@main,
-#   role=main: native probe-or-spawn and an upstream-identity legacy FastMCPProxy,
+#   role=main: native-loopback probe-or-spawn and an upstream-identity legacy FastMCPProxy,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Constructs one immutable install/affinity attach state; WSL only probes and never spawns; outermost outcome middleware wraps the actual ProxyMetadataMiddleware and fresh clients keep ordinary forwarding in the SDK.,
+#   comment=Constructs one install/affinity state; only native loopback destinations may spawn or replace locally; WSL and nonlocal destinations probe/attach with existing typed outcomes and upstream identity.,
 # ]
 def main() -> None:
-    """Serve stdio; initial unreachable/failed attach exits 2, never a fallback."""
+    """Serve the existing stdio proxy; only a native loopback destination may spawn locally."""
     from fastmcp.server.providers.proxy import FastMCPProxy, ProxyMetadataMiddleware
 
     identity, local_is_wsl = installed_identity(), server_bootstrap.is_wsl()
     url = daemon.daemon_url()
-    ready = daemon.is_daemon_listening() if local_is_wsl else daemon.ensure_daemon_running()
+    local_spawn_allowed = _can_spawn_local_daemon(url, local_is_wsl=local_is_wsl)
+    ready = daemon.ensure_daemon_running() if local_spawn_allowed else daemon.is_daemon_listening()
     if not ready:
-        error = DaemonUnavailableError(url) if local_is_wsl else RestartFailedError("spawn_failed", url=url)
+        error = RestartFailedError("spawn_failed", url=url) if local_spawn_allowed else DaemonUnavailableError(url, local_is_wsl=local_is_wsl)
         _log(str(error))
         raise SystemExit(2)
     state = AttachState(url, daemon.shared_token(), local=identity, local_is_wsl=local_is_wsl)

@@ -146,21 +146,27 @@ def test_every_full_entry_reaches_guard_before_startup_and_service(entry):
 
 
 @pytest.mark.timing
-def test_direct_module_stdio_known_redirector_defect_cf25():
-    """Pre-existing at base 0c2ad831, Ledger CF-25; invert to assert service when fixed."""
+def test_direct_module_stdio_serves_with_binary_stdout_cf25():
+    """CF-25 regression: the maintained direct module serves after the shared guard and preserves stderr diagnostics."""
     scenario = Scenario.create()
     process = scenario.start("direct", "direct")
     try:
-        result = scenario.outcome("direct", process)
-        assert result.returncode == 1, result.stderr
-        assert "'StderrRedirector' object has no attribute 'buffer'" in result.stderr
+        scenario.ready("direct")
         events = scenario.events("direct")
-        assert events[0] == "wsl-check"
-        assert events.index("config") < events.index("guard") < events.index("client") < events.index("recovery")
+        assert_order(events)
+        assert Path((scenario.lane("direct") / "lock-path").read_text(encoding="utf-8")) == expected_lock(scenario)
         assert "lifespan-ready" in events
-        assert "service" not in events
+        assert "service" in events
     finally:
-        cleanup(process)
+        scenario.release("direct")
+        try:
+            result = collect(process)
+        finally:
+            cleanup(process)
+    assert result.returncode == 0, result.stderr
+    assert "'StderrRedirector' object has no attribute 'buffer'" not in result.stderr
+    for diagnostic in ("NUCLEAR LOGGING ACTIVE", "STDERR TEST", "Standard Output Redirection Test"):
+        assert diagnostic in result.stderr
 
 
 @pytest.mark.timing
