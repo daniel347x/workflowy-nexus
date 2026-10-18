@@ -72,6 +72,7 @@ from .api_client_etch import (
     WorkFlowyClientEtch,
     _log_to_file_helper,
     _current_weave_context,
+    weave_log_scope,
     export_nodes_impl,
     bulk_export_to_file_impl,
 )
@@ -15825,7 +15826,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ refresh_file_node_beacons(self, file_node_id: str),
     #   slice_labels=ra-reconcile,ra-logging,ra-carto-jobs,nexus--config,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Shared per-file F12+1 primitive for daemon work and retained legacy workers; effective FILE selection delegates to the extracted pure job-region root resolver. FAIL-CLOSED GUARDS (U5, spec [ap:HFYAG2]): (1) root-validity — raises NetworkError when the resolved source path does not exist, regardless of dry_run, including the unmounted case; a directory Path reroutes to refresh_folder_cartographer_sync which refuses on the same terms. (2b) delete threshold — its one live reconcile_tree call is armed with max_delete_threshold=governance.carto_reconcile_delete_threshold and the per-run force flag, so an emptied/truncated source file cannot delete the FILE node's whole symbol subtree without an explicit override. force is explicit per-run and never defaults True. FILE-NOTE HEADER FRESHNESS (Dan 2026): after a successful map_codebase, an ordinary eligible FILE root receives exactly ONE note-only header update BEFORE the child reconcile — the fresh LINE COUNT merged into the existing note by _merge_file_note_header (owned header only, suffix preserved, legacy Source-SHA1 dropped, deferred portability Path-segment migration rides the same merged write); source_path_override splits, saved MD_PATH dummy blocks, Root:/directory targets and dry runs never touch the note, and a missing/invalid fresh count fails the refresh loudly.,
+    #   comment=Shared per-file F12+1 primitive for daemon work and retained legacy workers; effective FILE selection uses the pure job-region root resolver and per-file weave logging enters a task-local token scope reset in finally. U5 root-validity still raises NetworkError on a missing path even in dry_run and directory rerouting retains the folder guard. The one child reconcile keeps the configured delete threshold and explicit per-run force never defaulting True. After parsing an eligible ordinary FILE its fresh LINE COUNT is merged into exactly one note-only update before child reconcile; owned header and suffix rules legacy Source-SHA1 removal and deferred Path migration are unchanged. Overrides saved MD_PATH dummy blocks Root or directory targets and dry runs never update that header and missing or invalid fresh counts still fail loudly.,
     # ]
     async def refresh_file_node_beacons(
         self,
@@ -16731,7 +16732,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # 7) Execute incremental reconcile_tree with per-file journal + debug log
             # Set tag-specific debug log context so reconcile_debug.log is written
             # next to the per-file source_json when available.
-            prev_weave_json_file = _current_weave_context.get("json_file")
+            weave_scope = weave_log_scope(source_json_path or _current_weave_context.get())
             f12_journal_path: str | None = None
             f12_journal: dict[str, Any] | None = None
             log_weave_entry_fn: Callable[[dict[str, Any]], None] | None = None
@@ -16772,9 +16773,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         # Journal failures must never break F12 behavior
                         pass
 
+            weave_scope.__enter__()
             try:
-                if source_json_path:
-                    _current_weave_context["json_file"] = source_json_path
 
                 # @beacon[
                 #   id=carto-cancel@refresh_file_node_beacons.reconcile_tree_cancel_callback,
@@ -16849,7 +16849,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 )
                 raise
             finally:
-                _current_weave_context["json_file"] = prev_weave_json_file
+                weave_scope.__exit__(None, None, None)
 
             incremental_probe = {
                 "success": True,

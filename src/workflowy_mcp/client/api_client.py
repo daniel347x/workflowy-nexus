@@ -24,6 +24,7 @@ from .api_client_core import (
 from .api_client_etch import (
     _log_to_file_helper,
     _current_weave_context,
+    weave_log_scope,
     export_nodes_impl,
     bulk_export_to_file_impl,
 )
@@ -37,6 +38,7 @@ __all__ = [
     "API_RATE_LIMIT_DELAY",
     "_log_to_file_helper",
     "_current_weave_context",
+    "weave_log_scope",
     "export_nodes_impl",
     "bulk_export_to_file_impl",
 ]

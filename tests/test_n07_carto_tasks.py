@@ -208,6 +208,94 @@ async def test_reconcile_nonjob_journal_callback_failure_is_thrown_back_at_origi
     assert sum("Failed to append weave journal entry: ValueError: fixture journal unavailable" in message for message in logs) == 2
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selected", [None, "file", "missing"])
+async def test_cached_export_projection_is_off_loop_and_keeps_pinned_aliases(task_core_environment, monkeypatch, selected):
+    from n05_region_harness import node_uuid
+    from workflowy_mcp.client import api_client_etch as etch
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary, current_operation_cache
+    from workflowy_mcp import mutation_locks
+    env = task_core_environment
+    loop_thread = threading.get_ident()
+    arbitrary = contextvars.ContextVar("n07-export-marker", default="empty")
+    token = arbitrary.set("caller")
+    observations = []
+    original = etch._project_cached_export
+
+    def project(data, node_id):
+        assert threading.get_ident() != loop_thread, "cached projection ran on loop"
+        assert current_operation_cache(required=False) is None
+        assert runtime.current_carto_job_context() is None and arbitrary.get() == "empty"
+        assert mutation_locks.MUTATION_LOCK_STATE.get() is None
+        observations.append((data, node_id))
+        return original(data, node_id)
+
+    monkeypatch.setattr(etch, "_project_cached_export", project)
+    try:
+        async with cache_operation_boundary(env.client, "n07-export-projection") as snapshot:
+            before = snapshot.view
+            selected_id = node_uuid(selected) if selected else None
+            result = await etch.export_nodes_impl(env.client, node_id=selected_id)
+            assert observations == [(before.nodes_export, selected_id)]
+            assert current_operation_cache().view is before
+            assert env.client._cache_view_publisher.capture() is before
+            if selected is None:
+                expected = tuple(before.nodes_by_id)
+            elif selected == "file":
+                expected = tuple(node_uuid(name) for name in ("file", "symbol", "sibling"))
+            else:
+                expected = ()
+            assert {row["id"] for row in result["nodes"]} == set(expected)
+            assert all(row is before.nodes_by_id[row["id"]] for row in result["nodes"])
+            assert result["_total_fetched_from_api"] == len(before.nodes_by_id)
+        assert arbitrary.get() == "caller"
+    finally:
+        arbitrary.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_weave_log_scope_interleaves_paths_and_resets_after_failure(scrubbed_runtime):
+    from workflowy_mcp.client import api_client_etch as etch, api_client as compatibility
+    assert isinstance(etch._current_weave_context, contextvars.ContextVar)
+    assert compatibility._current_weave_context is etch._current_weave_context
+    assert compatibility.weave_log_scope is etch.weave_log_scope
+    assert etch._current_weave_context.get() is None
+    first_entered, release_first = asyncio.Event(), asyncio.Event()
+    paths = [scrubbed_runtime / name / "source.json" for name in ("first", "second")]
+    for path in paths:
+        path.parent.mkdir()
+        path.write_text("{}", encoding="utf-8")
+
+    async def first():
+        assert etch._current_weave_context.get() is None
+        with etch.weave_log_scope(str(paths[0])):
+            etch._log_to_file_helper("first-before")
+            first_entered.set()
+            await release_first.wait()
+            assert etch._current_weave_context.get() == str(paths[0]), "another task stole the weave path"
+            etch._log_to_file_helper("first-after")
+        assert etch._current_weave_context.get() is None
+
+    task = asyncio.create_task(first())
+    await first_entered.wait()
+    try:
+        with pytest.raises(ValueError, match="scope failure"):
+            with etch.weave_log_scope(str(paths[1])):
+                etch._log_to_file_helper("second-before")
+                with etch.weave_log_scope(str(paths[0])):
+                    assert etch._current_weave_context.get() == str(paths[0])
+                assert etch._current_weave_context.get() == str(paths[1])
+                raise ValueError("scope failure")
+        assert etch._current_weave_context.get() is None
+    finally:
+        release_first.set()
+        await task
+    first_log = (paths[0].parent / "reconcile_debug.log").read_text(encoding="utf-8")
+    second_log = (paths[1].parent / "reconcile_debug.log").read_text(encoding="utf-8")
+    assert "first-before" in first_log and "first-after" in first_log and "second-before" not in first_log
+    assert "second-before" in second_log and "first-" not in second_log
+
+
 def test_runtime_spec_freezes_intent_without_copying_view(scrubbed_runtime):
     from n05_region_harness import LookupOnlyMap
     selection = {"snapshot_lineage": {"epoch_id": "selected"}}

@@ -3,10 +3,13 @@
 import json
 import sys
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 from datetime import datetime
 
 from ..config import get_runtime_subdir
+from ..carto_job_runtime import run_carto_cpu
 from ..models import (
     NetworkError,
     NodeCreateRequest,
@@ -21,8 +24,23 @@ from .api_client_core import (
     API_RATE_LIMIT_DELAY,
 )
 
-# Module-level variable to track current WEAVE context for tag-specific logging
-_current_weave_context = {"json_file": None}
+# Compatibility name is the task-local variable, never a mutable global dict.
+_current_weave_context: ContextVar[str | None] = ContextVar("weave_json_file", default=None)
+
+
+# @beacon[
+#   id=carto-runtime@weave-log-scope,
+#   slice_labels=ra-carto-jobs,ra-logging,
+#   kind=ast,
+#   comment=Sets and resets one task-local source JSON path for existing per-file logging; nested scopes restore their token even on failure and interleaved daemon jobs never save or overwrite another task log destination.,
+# ]
+@contextmanager
+def weave_log_scope(json_file):
+    token = _current_weave_context.set(json_file)
+    try:
+        yield
+    finally:
+        _current_weave_context.reset(token)
 
 
 # @beacon[
@@ -30,7 +48,7 @@ _current_weave_context = {"json_file": None}
 #   role=_log_to_file_helper,
 #   slice_labels=ra-logging,ra-reconcile,ra-carto-jobs,
 #   kind=ast,
-#   comment=Writes per-tag debug log entries (reconcile_debug.log / etch_debug.log / nexus_debug.log). For F12+3, the per-file F12 reconcile_debug.log under cartographer_file_refresh/ is produced here — this is the writer counterpart to the log files Step 1 of the F12+3 timeout investigation reads. Routes to tag-specific dir when _current_weave_context['json_file'] is set, else falls back to global temp/.,
+#   comment=Retains best-effort per-file reconcile etch and nexus log routing but reads the task-local weave JSON path rather than a shared dict; explicit CartoDiagnosticSink paths carry proportional reconcile output off-loop and ordinary callers retain their global fallback.,
 # ]
 def _log_to_file_helper(message: str, log_type: str = "reconcile") -> None:
     """Log message to a tag-specific debug file (best-effort).
@@ -40,7 +58,7 @@ def _log_to_file_helper(message: str, log_type: str = "reconcile") -> None:
         log_type: "reconcile" -> reconcile_debug.log
                     "etch"      -> etch_debug.log
     
-    If _current_weave_context["json_file"] is set, logs go to the same directory
+    If the current task's weave JSON path is set, logs go to the same directory
     as the JSON file (tag-specific). Otherwise, falls back to global temp/.
     """
     try:
@@ -51,7 +69,7 @@ def _log_to_file_helper(message: str, log_type: str = "reconcile") -> None:
             filename = "nexus_debug.log"
         
         # Determine log directory (tag-specific if in WEAVE/F12 context)
-        json_file = _current_weave_context.get("json_file")
+        json_file = _current_weave_context.get()
         if json_file and os.path.exists(json_file):
             # Tag-specific: for general WEAVE, keep a single reconcile_debug.log
             # per JSON directory (as before). For F12 Cartographer per-file
@@ -1211,7 +1229,7 @@ async def fetch_nodes_export_uncached(
 #   id=auto-beacon@export_nodes_impl-bweo,
 #   slice_labels=ra-workflowy-cache,mci-cache-seams,
 #   kind=ast,
-#   comment=S03 §9 alias + one-generation contract: a use_cache hit consumes the pinned task-local OperationCacheSnapshot (welded view+dirty, B1.1); boundary-less + populated publisher is a migration bug — loud CacheViewError (S03 closure, CF-S03CR-01; the pre-S03 property fallback is retired); the refresh branch delegates to the S02 authority under _allow_api_refresh; an unpopulated cache keeps the NetworkError refresh-required dialect.,
+#   comment=Keeps S03 pinned-view dirty checks and the explicit S02 refresh authority on-loop then joins the data-only cached export projection off-loop; row aliases shallow wrappers parent-key traversal and loud boundary/unpopulated errors remain unchanged with no worker cache or client transfer.,
 # ]
 async def export_nodes_impl(
     client: WorkFlowyClientCore,
@@ -1334,6 +1352,17 @@ async def export_nodes_impl(
             "cache_operation_boundary)"
         )
 
+    return await run_carto_cpu("export:project", _project_cached_export, data, node_id)
+
+
+# @beacon[
+#   id=carto-runtime@project-cached-export,
+#   slice_labels=ra-carto-jobs,ra-workflowy-cache,
+#   kind=ast,
+#   comment=Mechanically retained cached export debug indexing filtering and stack walk on a borrowed immutable payload; returns the same row aliases and shallow count wrappers without a client implicit operation lookup or cache publication.,
+# ]
+def _project_cached_export(data, node_id):
+    """Pure data projection; caller has already made every snapshot/dirty check."""
     # Filter if needed
     all_nodes = data.get("nodes", []) or []
 
