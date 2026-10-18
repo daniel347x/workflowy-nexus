@@ -537,8 +537,9 @@ def test_ws_dispatch_is_task_dispatched_not_inline():
     # vocabulary read is a nested Direction-A round-trip (deadlock class).
     import inspect
 
-    source = inspect.getsource(server.websocket_handler)
+    source = inspect.getsource(server._dispatch_ws_work)
     clause = source.split("if action == 'resolve_uuid_path':", 1)[1]
     clause = clause.split("continue", 1)[0]
     assert "create_isolated_context_task(" in clause
     assert "await _resolve_uuid_path_and_respond" not in clause
+    assert "await _resolve_uuid_path_and_respond" not in inspect.getsource(server.websocket_handler)

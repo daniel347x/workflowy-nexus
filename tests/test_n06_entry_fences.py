@@ -235,18 +235,24 @@ def test_scripts_and_guard_environment_contract():
     assert 'os.environ.pop("WORKFLOWY_MCP_TEST_ALLOW_WSL_SERVER", None)' in conftest
 
 
-def test_documentation_describes_only_delivered_n06a():
+def test_documentation_describes_delivered_n06_guard_and_handshake():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     config = (ROOT / "CONFIG_REFERENCE.md").read_text(encoding="utf-8")
     assert "<jobs_root>/.coherence/<32-hex account>/writer.lock" in readme
     assert "FATAL: another Workflowy full server already holds '{lock_path}'." in readme
     assert "FATAL: cannot acquire the Workflowy writer guard at '{lock_path}' ({exception_type})." in readme
     assert "Native Linux" in readme and "from a WSL shell" in readme
-    assert "No upgrade handshake is delivered" in readme
+    assert "automatically drains/replaces an older" in readme
+    assert "running old shim never fetches" in readme
+    assert "upstream_outcome_unknown" in readme and "not retryable" in readme
+    assert "Linux-process WSL shim" in readme and "Windows-side shim" in readme
+    assert "separate maintenance" in readme and "without a cache clear" in readme
     assert "WORKFLOWY_MCP_TEST_ALLOW_WSL_SERVER=1" in config
     assert "exact value `1`" in config and "never the writer guard" in config
     assert "whole account coherence artifact set" in config
-    assert "WORKFLOWY_MCP_DAEMON_DRAIN_TIMEOUT_S" not in config
+    assert "WORKFLOWY_MCP_DAEMON_DRAIN_TIMEOUT_S" in config
+    assert "default/floor 3600" in config and "without an upper cap" in config
+    assert "never admitted work" in config and "two spawn budgets" in config
 
 
 def test_direct_module_authorized_hunk_preserves_all_existing_diagnostics():
@@ -257,3 +263,127 @@ def test_direct_module_authorized_hunk_preserves_all_existing_diagnostics():
     assert 'mcp.run(transport=\'stdio\')' in text
     for diagnostic in ("NUCLEAR LOGGING ACTIVE", "STDERR TEST", "Standard Output Redirection Test"):
         assert diagnostic in text
+
+
+def assert_ws_dispatch_fence(source: str) -> None:
+    """One branch census, independent §6.6 table, no shadow work in the pump."""
+    tree = ast.parse(source)
+    expected = set("resolve_uuid_path list_anchors_for_widget refresh_nodes_export_cache set_cache_refresh_skip save_nodes_export_cache open_node_in_windsurf refresh_file_node refresh_folder_node bulk_apply_visible_nodes generate_markdown_file materialize_markdown_file classify_bulk_materialize bulk_materialize_markdown classify_bulk_f12p3 bulk_generate_markdown render_markdown_modal compile_slice_search f8_expansion_plan render_slice_modal render_slice_row render_lightning_dom_capture mutate_node_tags merge_slice_groups anchor_dock_update carto_list_jobs carto_clear_job_history carto_cancel_job".split())
+    constant = next(node.value for node in tree.body if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "_WS_WORK_ACTIONS" for target in node.targets))
+    assert isinstance(constant, ast.Call) and dotted(constant.func) == "frozenset"
+    assert set(ast.literal_eval(constant.args[0])) == expected
+    dispatcher = function(tree, "_dispatch_ws_work")
+    body = next(node for node in dispatcher.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "dispatch")
+    def actions(node):
+            return [term.value for child in ast.walk(node) if isinstance(child, ast.Compare) and all(isinstance(op, ast.Eq) for op in child.ops) and dotted(child.left) == "action" for term in child.comparators if isinstance(term, ast.Constant) and isinstance(term.value, str)]
+    actual = actions(body)
+    assert set(actual) == expected and len(actual) == len(expected), "missing or duplicated work branch"
+    pump = function(tree, "websocket_handler")
+    assert set(actions(pump)) == {"hello", "ping", "notify_node_mutated"}
+    calls = [node for node in ast.walk(pump) if isinstance(node, ast.Call)]
+    assert sum(dotted(call.func) == "_dispatch_ws_work" for call in calls) == 1
+    assert not any(dotted(call.func).startswith("_handle_") or dotted(call.func) == "create_isolated_context_task" for call in calls)
+    assert len([node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef) and node.name == "_dispatch_ws_work"]) == 1
+    assert any(isinstance(node, ast.Call) and dotted(node.func) == "controller.run_admitted" for node in ast.walk(dispatcher))
+
+
+def test_ws_one_body_and_exact_known_action_table():
+    text = (PACKAGE / "server.py").read_text(encoding="utf-8")
+    fault = os.environ.get("N06_TEST_MUTATION", "")
+    if fault == "ws_missing_action":
+        text = text.replace('"carto_list_jobs", "carto_clear_job_history", "carto_cancel_job",', '"carto_list_jobs", "carto_clear_job_history",')
+    assert_ws_dispatch_fence(text)
+
+
+@pytest.mark.parametrize("fault", ["missing", "duplicate", "pump_branch"])
+def test_ws_fence_detects_missing_duplicated_or_shadow_dispatch(fault):
+    text = (PACKAGE / "server.py").read_text(encoding="utf-8")
+    if fault == "missing":
+        text = text.replace("if action == 'anchor_dock_update':", "if action == 'unregistered_alias':")
+    elif fault == "duplicate":
+        text += '\nasync def _dispatch_ws_work(data, websocket):\n    pass\n'
+    else:
+        text = text.replace("action in _WS_WORK_ACTIONS", "action == 'carto_list_jobs'")
+    with pytest.raises(AssertionError):
+        assert_ws_dispatch_fence(text)
+
+
+def restart_sources():
+    return {"workflowy_mcp." + name: (PACKAGE / (name + ".py")).read_text(encoding="utf-8") for name in ("server_bootstrap", "daemon_lifecycle", "daemon", "shim")}
+
+
+def assert_restart_no_cut_or_replay(texts):
+    """Closed restart surface: aliases/getattr cannot hide a cut or forward retry."""
+    for module, source in texts.items():
+        tree = ast.parse(source)
+        aliases = imports(tree, module)
+        def callee(value):
+            if isinstance(value, ast.Call) and resolve(value.func, aliases) == "getattr" and len(value.args) >= 2 and isinstance(value.args[1], ast.Constant):
+                return resolve(value.args[0], aliases) + "." + str(value.args[1].value)
+            return resolve(value, aliases)
+        for _ in range(4):
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Assign):
+                    value = callee(node.value)
+                    if value != "<dynamic>":
+                        for target in node.targets:
+                            if isinstance(target, ast.Name):
+                                aliases.setdefault(target.id, value)
+        for node, owner in definitions(tree, module):
+            if isinstance(node, ast.Call):
+                called = callee(node.func)
+                assert called.rsplit(".", 1)[-1] not in {"kill", "killpg", "terminate", "taskkill", "raise_signal", "signal", "cancel"}, f"restart cut: {owner} -> {called}"
+                if called == "uvicorn.Config":
+                    values = {kw.arg: kw.value for kw in node.keywords}
+                    assert "timeout_graceful_shutdown" in values and isinstance(values["timeout_graceful_shutdown"], ast.Constant) and values["timeout_graceful_shutdown"].value is None, "HTTP graceful cut"
+                if called == "self._exit_callback":
+                    assert owner == "workflowy_mcp.daemon_lifecycle.DaemonLifecycle._coordinate_restart", "early exit request"
+            if isinstance(node, ast.Attribute) and node.attr in {"SIGTERM", "SIGKILL"}:
+                raise AssertionError("restart signal constant")
+            if isinstance(node, ast.Assign) and any(isinstance(target, ast.Attribute) and target.attr == "should_exit" for target in node.targets):
+                assert owner == "workflowy_mcp.daemon.run_http_daemon_async.request_exit", "foreign should_exit writer"
+        if module.endswith(".shim"):
+            client = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "HandshakingProxyClient")
+            forward = next(node for node in client.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "call_tool_mcp")
+            calls = [node for node in ast.walk(forward) if isinstance(node, ast.Call)]
+            assert sum(isinstance(node.func, ast.Attribute) and node.func.attr == "call_tool_mcp" for node in calls) == 1, "forwarded invocation resent"
+            assert not any(isinstance(node, (ast.For, ast.While)) for node in ast.walk(forward)), "forward retry loop"
+            for call in calls:
+                assert callee(call.func).rsplit(".", 1)[-1] not in {"control", "ping", "installed_identity", "_load_installed_identity", "distribution", "read_text", "check_output", "run", "Popen"}, "per-call identity/control I/O"
+            assert any(kw.arg == "mode" and isinstance(kw.value, ast.Constant) and kw.value.value == "legacy" for node in ast.walk(tree) if isinstance(node, ast.Call) for kw in node.keywords) or 'kwargs["mode"] = "legacy"' in source
+
+
+def test_restart_surface_has_no_cut_replay_or_per_call_identity_io():
+    texts = restart_sources()
+    fault = os.environ.get("N06_TEST_MUTATION", "")
+    if fault.startswith("restart_fence_"):
+        texts = injected_restart(texts, fault.removeprefix("restart_fence_"))
+    assert_restart_no_cut_or_replay(texts)
+
+
+def injected_restart(texts, fault):
+    texts = dict(texts)
+    key = "workflowy_mcp.shim"
+    if fault == "kill_alias":
+        texts[key] += '\nfrom os import kill as stop\nalias = stop\nalias(123, 9)\n'
+    elif fault == "getattr_terminate":
+        texts[key] += '\nstop = getattr(child, "terminate")\nstop()\n'
+    elif fault == "cancel_alias":
+        texts[key] += '\nstop = admitted_task.cancel\nstop()\n'
+    elif fault == "early_exit":
+        texts["workflowy_mcp.daemon_lifecycle"] += '\ndef illegal(self):\n    self._exit_callback()\n'
+    elif fault == "short_grace":
+        texts["workflowy_mcp.daemon"] = texts["workflowy_mcp.daemon"].replace('timeout_graceful_shutdown=None', 'timeout_graceful_shutdown=2')
+    elif fault == "per_call_identity":
+        texts[key] = texts[key].replace('    async def call_tool_mcp(self, *args, **kwargs):\n', '    async def call_tool_mcp(self, *args, **kwargs):\n        loader = installed_identity\n        loader()\n', 1)
+    elif fault == "resend":
+        texts[key] = texts[key].replace('result = await super().call_tool_mcp(*args, **kwargs)', 'await super().call_tool_mcp(*args, **kwargs)\n            result = await super().call_tool_mcp(*args, **kwargs)')
+    else:
+        raise AssertionError(fault)
+    return texts
+
+
+@pytest.mark.parametrize("fault", ["kill_alias", "getattr_terminate", "cancel_alias", "early_exit", "short_grace", "per_call_identity", "resend"])
+def test_restart_fence_rejects_production_shaped_aliases(fault):
+    with pytest.raises(AssertionError):
+        assert_restart_no_cut_or_replay(injected_restart(restart_sources(), fault))

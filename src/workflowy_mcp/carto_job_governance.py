@@ -2381,9 +2381,14 @@ async def finalize_cancelled_job_claim_async(
     *,
     jobs_root: str | os.PathLike[str] | None = None,
     allow_legacy_cancelled: bool = False,
+    restart_boundary_stop: bool = False,
     diagnostic: Callable[[str], Any] | None = None,
 ) -> str:
-    """Persist cancellation, then use async bounded claim finalization."""
+    """Persist cancellation before claim release; an observed restart boundary needs no user sentinel.
+
+    The default path retains the existing sentinel/legacy/failed semantics.
+    Only the server's observed safe-group stop supplies restart_boundary_stop.
+    """
 
     path = Path(job_file)
     root = governance_paths(jobs_root or path.parent).jobs_root
@@ -2396,7 +2401,7 @@ async def finalize_cancelled_job_claim_async(
     legacy_cancelled = (
         allow_legacy_cancelled and str(job.get("status") or "").strip().lower() == "cancelled"
     )
-    if sentinel_present or legacy_cancelled:
+    if restart_boundary_stop or sentinel_present or legacy_cancelled:
         status = "cancelled"
     else:
         status = "failed"

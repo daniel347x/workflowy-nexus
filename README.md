@@ -96,8 +96,35 @@ Windows and use `workflowy-mcp-shim` or an HTTP client from WSL. Native Linux,
 macOS and Windows remain supported, including Windows executables launched
 from a WSL shell. The test-only override is not a deployment flag and never
 skips the writer guard. `workflowy-mcp` still defaults to full stdio; the shim
-remains the separate client entry. No upgrade handshake is delivered by this
-guard/platform change.
+remains the separate client entry.
+
+A newly installed, replacement-capable native shim compares installed identity
+in the existing attach negotiation and automatically drains/replaces an older
+daemon from that shim's own installation. Admitted work finishes; long bulk
+jobs stop only at a safe file-group boundary. The drain bound is at least an
+hour and can only be lengthened: expiry cancels the restart attempt, not work,
+and the old daemon resumes serving. Older or unorderable shims warn and attach.
+An editable/dirty source identity cannot order same-version source releases.
+A Linux-process WSL shim, or a shim with different/missing host/OS affinity,
+warns and keeps forwarding; it never stops or locally spawns that peer. Use the
+Windows-side shim to upgrade a Windows daemon. A running old shim never fetches
+latest. There is no in-process full-server fallback and no forwarded-call replay.
+
+During a pause, new calls get typed `restarting`, `outcome:not_sent`, and
+`retry_after` (30 seconds while draining, 1 while exiting), with zero handler
+effects. An unsuccessful automatic upgrade is a typed `restart_failed` for that
+attach/call: after `drain_timeout`, retry the same upgraded shim once active work
+finishes; after `control_failed`, retry that attach (the old daemon still serves).
+After `exit_timeout` or `spawn_failed`, start the same upgraded installation on
+the daemon's native host with `workflowy-mcp --transport http` and check its log;
+never delete writer.lock or clear the uv cache as a restart remedy. With no
+reachable daemon, a native shim keeps its existing cold-start recovery regardless
+of any previously observed peer; a WSL-native shim returns `daemon_unavailable`
+and never launches a local full server.
+If a connection ends after forwarding, `upstream_outcome_unknown` is not retryable:
+"The connection ended after this call was forwarded; its outcome is unknown and
+the shim did not resend it. Read back the affected state before deciding whether
+to issue a new call."
 
 ## Claude Code large tool results
 
@@ -110,8 +137,11 @@ execution, results, or the server's existing read guards. Claude Code's native
 larger reads need explicit windows or artifacts.
 
 Deployment requires the pushed daemon code and a fresh client tool catalog.
-At an idle boundary, stop the connector/shim before the daemon and broker,
-clear the Windows uv cache, and restart the connector. Because `tools/list`
+Install/start the new native shim; N06 drains and replaces an older daemon
+automatically. The first pre-handshake activation is coordinated on Windows with
+Dan, upgrading shim and daemon together without a cache clear. Cache clearing is
+separate maintenance and still requires all users of that archive to have exited.
+Because `tools/list`
 changes, refresh/restart catalog-caching clients (including OpenCode when idle)
 and use a new Claude process. Verify every listed tool's serialized `_meta`,
 then test a real 200–350 KB `node.read` with `max_lines: 0`: inspect the actual

@@ -36,7 +36,7 @@ classifiers = [
     "Topic :: Text Processing :: Markup :: Markdown",
 ]
 dependencies = [
-    # MCP framework. Pinned to 3.0.0+ because src/workflowy_mcp/transforms.py
+    # MCP framework. N06 negotiation/middleware needs 4.0.5+; transforms.py
     # uses the fastmcp.server.transforms.Transform API (added in FastMCP 3.x)
     # to attach a Claude-Desktop-Windows compatibility shim that strips
     # `outputSchema` from tool definitions before serialization. See the bug
@@ -44,8 +44,10 @@ dependencies = [
     # JSON-Schema validator failure that this works around. On FastMCP 2.x
     # the shim silently no-ops (so the install still runs), but Claude
     # Desktop on Windows would then show "0 tools available" — hence the
-    # 3.0+ pin to make the working configuration the only configuration.
-    "fastmcp>=3.0.0",
+    # 4.0.5+ floor also retains that transform compatibility.
+    "fastmcp>=4.0.5",
+    # PEP 440 ordering of installed release identities (N06).
+    "packaging>=24.0",
     # HTTP client for the Workflowy REST API
     "httpx>=0.25.0",
     # Data models + settings loader
@@ -106,6 +108,7 @@ dev = [
     "ruff>=0.1.0",
     "python-dotenv>=1.0.0",  # Optional .env loading; gated behind WORKFLOWY_DEV_MODE
     "pytest-xdist>=3.8.0",
+    "hatchling",  # Actual offline wheel/sdist hook tests (N06).
 ]
 
 [project.urls]
@@ -178,6 +181,7 @@ packages = ["src/workflowy_mcp"]
 
 [tool.hatch.build.targets.sdist]
 include = [
+    "hatch_build.py",
     "src/workflowy_mcp/**/*.py",
     "nexus_map_codebase.py",
     "beacon_obtain_code_snippet.py",
@@ -189,6 +193,9 @@ include = [
     "README.md",
     "LICENSE",
 ]
+
+[tool.hatch.build.hooks.custom]
+path = "hatch_build.py"
 
 # ---------------------------------------------------------------------------
 # Tooling configuration (kept for parity with the source fork; not required

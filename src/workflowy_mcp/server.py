@@ -123,7 +123,7 @@ from .config import (
     get_windsurf_exe_candidates,
     setup_logging,
 )
-from . import server_bootstrap
+from . import server_bootstrap, daemon_lifecycle
 from .models import (
     NetworkError,
     NodeCreateRequest,
@@ -194,6 +194,7 @@ from .mutation_locks import (
     MUTATION_LOCK_STATE,
     MutationSerializationTimeoutError,
     mutation_node_locks,
+    registry_held_keys,
 )
 
 # Q4 (mutate_node_tags): the Workflowy-NODE tag mutation spec family --
@@ -465,6 +466,9 @@ _jobs: dict[str, dict[str, Any]] = {}
 # both public cancellation fronts can deliver task.cancel only after the
 # sentinel and cancelling presentation have been persisted.
 _carto_inprocess_tasks: dict[str, asyncio.Task[Any]] = {}
+# Restart-only safe-boundary requests for actual in-process bulk tasks. This
+# is not the user cancellation sentinel, job registry, or region authority.
+_inprocess_restart_stops: dict[asyncio.Task[Any], dict[str, Any]] = {}
 # @beacon-close[
 #   id=server@_jobs-registry,
 # ]
@@ -518,7 +522,7 @@ def get_client() -> WorkFlowyClient:
 #   id=coherence@ws-cache-boundary,
 #   slice_labels=ra-coherence,ra-workflowy-cache,mci-cache-seams,
 #   kind=ast,
-#   comment=S03 §7.2 WS-front classification decorator: a browser-initiated WS handler carrying @_ws_cache_boundary(label) is a cache-backed operation front — its whole body runs inside ONE journal-adoption operation boundary (one manifest head end-to-end). Cache-free WS actions carry no decorator and are recorded in tests/coherence_s03b_registry.json.,
+#   comment=WS cache fronts retain ONE journal-adoption boundary; lifecycle operation accounting surrounds adoption through final reset and reuses the admitted task token. No active full-server controller means unchanged pass-through.,
 # ]
 def _ws_cache_boundary(label: str):
     """Classify a browser-initiated WS handler as a cache-backed operation front.
@@ -529,6 +533,8 @@ def _ws_cache_boundary(label: str):
     isolated-context task; inline handlers establish it when the pump
     awaits them (the pump itself holds no boundary).  Cache-free WS
     actions are classified in the S03-B registry and carry no decorator.
+    Lifecycle accounting surrounds that same boundary, including final reset;
+    it adds no cache adoption, lock plane or second logical operation.
     """
 
     def _wrap(fn):
@@ -538,7 +544,7 @@ def _ws_cache_boundary(label: str):
         async def _inner(*args, **kwargs):
             from .coherence.operation_cache import cache_operation_boundary
 
-            async with cache_operation_boundary(get_client(), label):
+            async with daemon_lifecycle.operation_accounting(label), cache_operation_boundary(get_client(), label):
                 return await fn(*args, **kwargs)
 
         return _inner
@@ -1016,7 +1022,17 @@ def _nodes_export_refresh_task_done(task):
     # BaseException handoff cannot run in that case).
     if _nodes_export_refresh_task is task:
         from .coherence.operation_cache import create_isolated_context_task
-        create_isolated_context_task(_recover_nodes_export_refresh_task(task))
+        controller = daemon_lifecycle.active_lifecycle()
+        if controller is not None:
+            # L150HD: this known refresh action's real continuation spawn is
+            # one helper deeper. Its parent is still registered in this done
+            # callback; reserve recovery before that registration is released.
+            controller.spawn_admitted_child(
+                "nodes-export-refresh-finalization", _recover_nodes_export_refresh_task(task),
+                continuation_of=task,
+            )
+        else:
+            create_isolated_context_task(_recover_nodes_export_refresh_task(task))
 
 
 # @beacon[
@@ -1048,7 +1064,7 @@ async def _recover_nodes_export_refresh_task(task):
 #   role=⚡ _request_nodes_export_cache_refresh_async(reason: str),
 #   slice_labels=ra-workflowy-cache,
 #   kind=ast,
-#   comment=Coalesce reasons, fresh-fetch demand and fixed final obligations at one iteration cutoff; return scheduling/skip acknowledgment, never publication success.,
+#   comment=Coalesce reasons fresh-fetch demand and fixed final obligations at one cutoff; retain the actual refresh and its recovery handoff for drain through publication/finalization; acknowledgment is not publication success.,
 # ]
 async def _request_nodes_export_cache_refresh_async(
     reason: str,
@@ -1072,6 +1088,9 @@ async def _request_nodes_export_cache_refresh_async(
     The actual download/publish work is delegated to the account-scoped
     coherence refresh authority via the worker + client; this coordinator
     remains the event-loop scheduling/coalescing frontend only.
+    An active daemon controller retains the actual worker through its final
+    obligations; the done-callback recovery handoff is registered before that
+    lifetime is released. No controller means the original scheduling path.
     """
     global _nodes_export_refresh_task
     global _nodes_export_refresh_state
@@ -1161,6 +1180,9 @@ async def _request_nodes_export_cache_refresh_async(
             _nodes_export_refresh_idle_event.set()
             raise
         _nodes_export_refresh_task.add_done_callback(_nodes_export_refresh_task_done)
+        controller = daemon_lifecycle.active_lifecycle()
+        if controller is not None:
+            controller.track_background_task(_nodes_export_refresh_task, "nodes-export-refresh")
 
     log_event(
         f"Scheduled /nodes-export cache refresh (reason={clean_reason}, source={source})",
@@ -2296,12 +2318,6 @@ async def _sweep_carto_governance(trigger: str) -> None:
 # ]
 
 
-# @beacon[
-#   id=cache-refresh@_carto_jobs_watcher_loop,
-#   role=⚡ _carto_jobs_watcher_loop(),
-#   slice_labels=ra-workflowy-cache,ra-carto-jobs,
-#   kind=ast,
-# ]
 _CARTO_JOB_GC_INTERVAL_S = 600.0
 _carto_job_gc_last_started = float("-inf")
 _carto_job_gc_task: asyncio.Task | None = None
@@ -2342,13 +2358,27 @@ async def _run_carto_job_gc_pass() -> None:
         log_event(f"CARTO job GC pass failed: {e}", "CARTO")
 
 
+# @beacon[
+#   id=cache-refresh@_carto_jobs_watcher_loop,
+#   role=⚡ _carto_jobs_watcher_loop(),
+#   slice_labels=ra-workflowy-cache,ra-carto-jobs,
+#   kind=ast,
+#   comment=Accounts each already-started maintenance cycle through sweep/tracker/GC handoff; pauses new cycles during drain and starts none at EXITING; detached worker lifetimes remain outside daemon drain.,
+# ]
 async def _carto_jobs_watcher_loop() -> None:
-    """Poll detached CARTO job JSON state and aggregate completion events."""
+    """Poll detached state; join a started maintenance cycle, never start one at EXITING."""
     while True:
+        controller = daemon_lifecycle.active_lifecycle()
+        if controller is not None and controller.phase == "exiting":
+            return
+        if controller is not None and controller.phase == "draining":
+            await asyncio.sleep(1.0)
+            continue
         try:
-            await _sweep_carto_governance("watcher sweep")
-            await _refresh_carto_job_tracker_once()
-            _maybe_start_carto_job_gc()
+            async with daemon_lifecycle.operation_accounting("carto-watcher-maintenance"):
+                await _sweep_carto_governance("watcher sweep")
+                await _refresh_carto_job_tracker_once()
+                _maybe_start_carto_job_gc()
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
@@ -8833,7 +8863,8 @@ def _carto_list_jobs_poll(websocket) -> bool:
     Spawns ``_handle_carto_list_jobs`` unless a scan is already running or
     one started less than ``_CARTO_LIST_JOBS_MIN_SPACING_S`` ago; returns
     whether it spawned.  All state changes happen synchronously on the event
-    loop thread, so no lock is needed.
+    loop thread, so no lock is needed. An active lifecycle reserves the real
+    child through its send/finally; without one the original spawn is unchanged.
     """
     global _carto_list_jobs_in_flight, _carto_list_jobs_last_started
 
@@ -8846,7 +8877,11 @@ def _carto_list_jobs_poll(websocket) -> bool:
 
     _carto_list_jobs_in_flight = True
     _carto_list_jobs_last_started = now
-    create_isolated_context_task(_handle_carto_list_jobs(websocket))
+    controller = daemon_lifecycle.active_lifecycle()
+    if controller is None:
+        create_isolated_context_task(_handle_carto_list_jobs(websocket))
+    else:
+        controller.spawn_admitted_child("ws:carto_list_jobs:poll", _handle_carto_list_jobs(websocket))
     return True
 
 
@@ -9004,35 +9039,605 @@ async def _handle_carto_cancel_job(data: dict[str, Any], websocket) -> None:
             pass
 
 
+_WS_WORK_ACTIONS = frozenset({
+    "resolve_uuid_path", "list_anchors_for_widget", "refresh_nodes_export_cache",
+    "set_cache_refresh_skip", "save_nodes_export_cache", "open_node_in_windsurf",
+    "refresh_file_node", "refresh_folder_node", "bulk_apply_visible_nodes",
+    "generate_markdown_file", "materialize_markdown_file", "classify_bulk_materialize",
+    "bulk_materialize_markdown", "classify_bulk_f12p3", "bulk_generate_markdown",
+    "render_markdown_modal", "compile_slice_search", "f8_expansion_plan",
+    "render_slice_modal", "render_slice_row", "render_lightning_dom_capture",
+    "mutate_node_tags", "merge_slice_groups", "anchor_dock_update",
+    "carto_list_jobs", "carto_clear_job_history", "carto_cancel_job",
+})
+
+
+# @beacon[
+#   id=daemon-lifecycle@dispatch-ws-work,
+#   role=_dispatch_ws_work: the one admitted WebSocket work-dispatch body,
+#   slice_labels=nexus-loading-flow,nexus--daemon,live-dom,nexus--broker,
+#   kind=ast,
+#   comment=Reserves before dispatch and shields inline work; independently spawned handlers use the existing isolated-context helper through the controller handoff; drain refusals preserve correlation and reply-action exceptions without blocking Direction-A traffic.,
+# ]
+async def _dispatch_ws_work(data: dict[str, Any], websocket) -> None:
+    """Dispatch known work once; retain inline bodies and independent child publication."""
+    action = data.get("action")
+    controller = daemon_lifecycle.active_lifecycle()
+    try:
+        token = controller.admit_work(f"ws:{action}") if controller is not None else None
+    except daemon_lifecycle.RestartingError as exc:
+        result_action = "uuid_path_result" if action == "resolve_uuid_path" else f"{action}_result"
+        if action == "render_slice_row":
+            spec = data.get("render_spec")
+            focus = spec.get("focus") if isinstance(spec, dict) else None
+            if isinstance(focus, dict) and str(focus.get("mode") or "") == "rows":
+                result_action = "render_slice_modal_result"
+        await websocket.send(json.dumps({
+            "action": result_action, "success": False,
+            "error": str(exc), "error_code": "restarting",
+            **{key: value for key, value in exc.error.items() if key not in {"code", "message"}},
+            **{key: data[key] for key in ("request_id", "endpoint_id", "node_id", "target_uuid") if key in data},
+        }))
+        return
+
+    async def dispatch() -> None:
+        from .coherence.operation_cache import create_isolated_context_task
+
+        if controller is not None:
+            from functools import partial
+            # Bind the label once; each independent child is reserved
+            # while this dispatch's token is live. Without a controller
+            # the existing isolated-task seam is unchanged.
+            create_isolated_context_task = partial(controller.spawn_admitted_child, f"ws:{action}")
+
+        # Handle UUID path resolution requests (UUID Navigator + F2/F3
+        # hotkeys). TASK-dispatched (U1 ancestor-chain verb): the shared
+        # ancestor_path core renders dock.peek-vocabulary markers, whose
+        # Dock vocabulary the handler reads via a nested
+        # get_extension_settings Direction-A read — an inline await
+        # would deadlock this pump exactly like list_anchors_for_widget
+        # / compile_slice_search. The handler owns its shaped,
+        # correlated reply frames (and its @_ws_cache_boundary
+        # establishes the operation boundary inside the task), so the
+        # bare create_isolated_context_task form is the right spawn —
+        # the compile_slice_search precedent, not _spawn_ws_result_handler's
+        # generic failure frame.
+        if action == 'resolve_uuid_path':
+            target_uuid = data.get('target_uuid') or data.get('uuid')
+            format_mode = data.get('format', 'f3')  # Default to compact f3 mode
+            create_isolated_context_task(
+                _resolve_uuid_path_and_respond(target_uuid, websocket, format_mode)
+            )
+            return
+
+        # UUID Explorer anchor-list convenience button. TASK-dispatched
+        # because it delegates to list_anchors(), which does a nested
+        # get_extension_settings Direction-A read; inline await would
+        # deadlock this pump exactly like compile_slice_search.
+        if action == 'list_anchors_for_widget':
+            create_isolated_context_task(_handle_list_anchors_for_widget(data, websocket))
+            return
+
+        # Explicit cache refresh request from GLIMPSE client.
+        if action == 'refresh_nodes_export_cache':
+            try:
+                # S02 §8: widget/manual refreshes IGNORE the skip toggle.
+                await _request_nodes_export_cache_refresh_async(
+                    reason="manual websocket cache refresh",
+                    source="websocket:refresh_button",
+                    refresh_kind="widget",
+                )
+            except Exception as e:
+                log_event(
+                    f"Failed to schedule /nodes-export cache refresh from WebSocket request: {e}",
+                    "WS_HANDLER",
+                )
+                try:
+                    await websocket.send(
+                        json.dumps(
+                            {
+                                "action": "refresh_nodes_export_cache_result",
+                                "success": False,
+                                "error": str(e),
+                                "async_triggered": True,
+                            }
+                        )
+                    )
+                except Exception:
+                    # Best-effort only; don't crash handler
+                    pass
+            return
+
+        # Cache-refresh skip toggle: enable/disable bypass of pre+post
+        # cache refreshes for a bounded window (default 60s). Used to
+        # avoid serializing parallel F12+1 ops on non-overlapping files.
+        # State is persisted to a SHARED on-disk file (see
+        # _CACHE_REFRESH_SKIP_FILENAME / _set_cache_refresh_skip) so it
+        # is global across all MCP servers under broker routing.
+        if action == 'set_cache_refresh_skip':
+            try:
+                enabled = bool(data.get('enabled'))
+                duration_seconds = float(data.get('duration_seconds') or 60.0)
+                # Clamp duration to a sane range (1s to 1h).
+                if duration_seconds < 1.0:
+                    duration_seconds = 1.0
+                if duration_seconds > 3600.0:
+                    duration_seconds = 3600.0
+
+                # Persist to the SHARED on-disk deadline file so the
+                # toggle is global across all MCP servers (the broker
+                # may route this set on one server while the F12 work
+                # later runs on the primary). See module note on
+                # _CACHE_REFRESH_SKIP_FILENAME (Glitch 1 fix).
+                _set_cache_refresh_skip(enabled, duration_seconds)
+                if enabled:
+                    log_event(
+                        f"\U0001F6AB Cache-refresh skip toggle ENABLED for {duration_seconds:.0f}s (shared on-disk)",
+                        "CACHE_SYNC",
+                    )
+                else:
+                    log_event(
+                        "\u2705 Cache-refresh skip toggle DISABLED (shared on-disk)",
+                        "CACHE_SYNC",
+                    )
+
+                await websocket.send(json.dumps({
+                    "action": "set_cache_refresh_skip_result",
+                    "success": True,
+                    "enabled": enabled,
+                    "duration_seconds": duration_seconds if enabled else 0.0,
+                    "remaining_seconds": _cache_refresh_remaining_seconds(),
+                }))
+            except Exception as e:
+                log_event(
+                    f"set_cache_refresh_skip handler error: {e}",
+                    "WS_HANDLER",
+                )
+                try:
+                    await websocket.send(json.dumps({
+                        "action": "set_cache_refresh_skip_result",
+                        "success": False,
+                        "error": str(e),
+                    }))
+                except Exception:
+                    pass
+            return
+
+        # Explicit cache snapshot save request from GLIMPSE client (no API calls).
+        # S02 §11.1 (H5 adopted default): the surface is STRUCTURALLY
+        # REFUSED in transition mode — the client method returns the
+        # structured refusal and this handler propagates it verbatim.
+        if action == 'save_nodes_export_cache':
+            try:
+                client = get_client()
+                result = await client.save_nodes_export_cache()
+                await websocket.send(
+                    json.dumps(
+                        {
+                            "action": "save_nodes_export_cache_result",
+                            **result,
+                        }
+                    )
+                )
+                if result.get("success"):
+                    log_event(
+                        f"Saved /nodes-export cache snapshot via WebSocket request: {result.get('snapshot_path')}",
+                        "WS_HANDLER",
+                    )
+                elif result.get("error_kind") == "disabled_in_transition":
+                    log_event(
+                        "save_nodes_export_cache refused (S02 transition): publication is "
+                        "owned by the coherence refresh authority",
+                        "WS_HANDLER",
+                    )
+                else:
+                    log_event(
+                        f"save_nodes_export_cache reported failure: {result.get('error')}",
+                        "WS_HANDLER",
+                    )
+            except Exception as e:
+                log_event(
+                    f"Failed to save /nodes-export cache snapshot from WebSocket request: {e}",
+                    "WS_HANDLER",
+                )
+                try:
+                    await websocket.send(
+                        json.dumps(
+                            {
+                                "action": "save_nodes_export_cache_result",
+                                "success": False,
+                                "error": str(e),
+                            }
+                        )
+                    )
+                except Exception:
+                    # Best-effort only; don't crash handler
+                    pass
+            return
+
+        # F10-driven: open associated code file in WindSurf from the hovered node.
+        # TASK-DISPATCHED (U4, not inline): the handler awaits
+        # beacon_get_code_snippet and can fall into a
+        # refresh_file_node_beacons(dry_run=True) resolution — long
+        # enough that the inline await froze every other tab<->daemon
+        # frame. The spawn helper carries this clause's failure-frame
+        # semantics ({action, success:false, node_id, error}).
+        if action == 'open_node_in_windsurf':
+            create_isolated_context_task(
+                _spawn_ws_result_handler(
+                    _handle_open_node_in_windsurf, data, websocket,
+                    result_action="open_node_in_windsurf_result",
+                )
+            )
+            return
+
+        # F12-driven: refresh Cartographer FILE node in Workflowy from source.
+        # TASK-DISPATCHED (not inline): the handler awaits nodes-export
+        # cache quiescence (a whole /nodes-export download) via
+        # _start_carto_refresh_job, and an inline await here froze every
+        # other tab<->daemon frame for the download's duration. The spawn
+        # helper carries the inline clause's failure-frame semantics.
+        if action == 'refresh_file_node':
+            create_isolated_context_task(
+                _spawn_ws_result_handler(
+                    _handle_refresh_file_node, data, websocket,
+                    result_action="refresh_file_node_result",
+                )
+            )
+            return
+
+        # F12-driven: refresh Cartographer FOLDER subtree (multi-file sync).
+        # TASK-DISPATCHED (not inline) for the same reason as
+        # refresh_file_node above (the quiescence await in the chain).
+        if action == 'refresh_folder_node':
+            create_isolated_context_task(
+                _spawn_ws_result_handler(
+                    _handle_refresh_folder_node, data, websocket,
+                    result_action="refresh_folder_node_result",
+                )
+            )
+            return
+
+        # F12 popup: batch-apply Workflowy metadata (tags/comment/role)
+        # to eligible AST / beacon nodes under a FILE or FOLDER root, then
+        # refresh each touched file once.
+        #
+        # Cache-first source-of-truth (Dan, 2026-04-30):
+        # We deliberately IGNORE any visible_tree payload sent by the
+        # Chrome extension and instead force a cache refresh and
+        # synthesize the tree from /nodes-export. This eliminates the
+        # scroll/expansion-state confounding variable: the bulk apply
+        # operates on the entire FILE/FOLDER subtree as it exists in
+        # Workflowy, regardless of what the user has expanded in the
+        # GUI. The Chrome extension may continue to send a payload for
+        # backwards compatibility but it is no longer used.
+        #
+        # TASK-DISPATCHED (U4, not inline): the handler awaits ONE
+        # forced /nodes-export freshness read (_carto_select_snapshot:
+        # refresh request + quiescence wait — the original freeze
+        # class) before the governed bulk-job launch, so an inline
+        # await froze every other tab<->daemon frame for the whole
+        # download. The handler owns its complete failure envelope
+        # (whole-body try/except + guarded bulk_apply_visible_nodes_result
+        # frames), so the bare compile_slice_search-precedent spawn is
+        # semantics-preserving.
+        if action == "bulk_apply_visible_nodes":
+            create_isolated_context_task(
+                _handle_bulk_apply_visible_nodes(data, websocket)
+            )
+            return
+
+        # F12+3 single: TASK-DISPATCHED (U4, not inline) — the governed
+        # MARKDOWN_GENERATE launcher owns a PRE /nodes-export freshness
+        # read + admission before the detached spawn (the original
+        # freeze class). The handler owns its complete failure envelope
+        # (whole-body try/except + guarded generate_markdown_file_result
+        # frames), so the bare compile_slice_search-precedent spawn is
+        # semantics-preserving; the former inline net (log-only) could
+        # only fire on a leak the handler's envelope cannot produce.
+        if action == "generate_markdown_file":
+            create_isolated_context_task(
+                _handle_generate_markdown_file(data, websocket)
+            )
+            return
+
+        # F12+4: materialize a node's NOTE (raw Markdown blob) into a NEW
+        # on-disk Markdown FILE node, then auto-run F12+1 to map it.
+        # TASK-DISPATCHED (U4, not inline): the handler's chain includes
+        # the auto-F12+1 launch (freshness + admission awaits — the
+        # original freeze class) plus disk writes. Its envelope is
+        # SEGMENTED (escapes are possible), so the spawn helper carries
+        # this clause's generic failure frame verbatim.
+        if action == "materialize_markdown_file":
+            create_isolated_context_task(
+                _spawn_ws_result_handler(
+                    _handle_materialize_markdown_file, data, websocket,
+                    result_action="materialize_markdown_file_result",
+                )
+            )
+            return
+
+        # F12+4 BULK eligibility query: the FIRST server-queried F12
+        # menu-visibility check. The client asks (on popup-open) whether
+        # the F12+4 entry should appear for the hovered node and which
+        # bulk sub-options enable. The server walks the cache ancestor
+        # chain (zoom-proof) + the client's visible/hidden child booleans.
+        if action == 'classify_bulk_materialize':
+            try:
+                await _handle_classify_bulk_materialize(data, websocket)
+            except Exception as e:
+                log_event(f"classify_bulk_materialize handler error: {e}", "WS_HANDLER")
+                try:
+                    await websocket.send(json.dumps({
+                        "action": "classify_bulk_materialize_result",
+                        "success": False,
+                        "node_id": data.get('node_id'),
+                        "error": str(e),
+                    }))
+                except Exception:
+                    pass
+            return
+
+        # F12+4 BULK execution: explode every qualifying childless
+        # markdown-content leaf under the targeted node. walk_mode
+        # 'visible' uses the client visible_tree payload; 'all' walks
+        # the cache subtree incl. hidden children. Fires N independent
+        # detached F12+1 jobs (one widget status line each).
+        # TASK-DISPATCHED (U4, not inline): N per-leaf disk writes +
+        # N governed F12+1 launches (each with freshness/admission
+        # awaits — the bulk stall the tether names). Segmented
+        # envelope, so the spawn helper carries this clause's generic
+        # failure frame verbatim.
+        if action == 'bulk_materialize_markdown':
+            create_isolated_context_task(
+                _spawn_ws_result_handler(
+                    _handle_bulk_materialize_markdown, data, websocket,
+                    result_action="bulk_materialize_markdown_result",
+                )
+            )
+            return
+
+        # F12+3 BULK eligibility query: like the F12+4 bulk verdict but
+        # for F12+3 (Markdown regenerate). Decides whether the BULK
+        # F12+3 entry appears for the hovered node. The server walks
+        # the cache ancestor chain (zoom-proof); no child-visibility
+        # input is needed (F12+3 bulk has no availability submenu).
+        if action == 'classify_bulk_f12p3':
+            try:
+                await _handle_classify_bulk_f12p3(data, websocket)
+            except Exception as e:
+                log_event(f"classify_bulk_f12p3 handler error: {e}", "WS_HANDLER")
+                try:
+                    await websocket.send(json.dumps({
+                        "action": "classify_bulk_f12p3_result",
+                        "success": False,
+                        "node_id": data.get('node_id'),
+                        "error": str(e),
+                    }))
+                except Exception:
+                    pass
+            return
+
+        # F12+3 BULK execution: regenerate every Markdown FILE node
+        # under the targeted node. walk_mode 'visible' uses the client
+        # visible_tree payload; 'all' walks the cache subtree incl.
+        # hidden children. Fires N independent detached F12+3 jobs
+        # (one widget status line each).
+        # TASK-DISPATCHED (U4, not inline): ONE gesture-level
+        # /nodes-export freshness read (L9 GESTURE) plus N governed
+        # F12+3 launches — the bulk stall the tether names. Segmented
+        # envelope (the success tail's send is unguarded), so the
+        # spawn helper carries this clause's generic failure frame
+        # verbatim.
+        if action == 'bulk_generate_markdown':
+            create_isolated_context_task(
+                _spawn_ws_result_handler(
+                    _handle_bulk_generate_markdown, data, websocket,
+                    result_action="bulk_generate_markdown_result",
+                )
+            )
+            return
+
+        # Docked Markdown modal SERVER render: the browser sends its
+        # visible tree and the server composes the per-row Markdown
+        # STRING(s). mode 'snapshot' pre-renders all rows; 'single'
+        # renders one focus_leaf row's option-Y view. Rides the
+        # request_id correlation rail (client-minted) so the reply
+        # returns to the originating tab.
+        # TASK-DISPATCHED (U4, not inline): the heaviest handler on
+        # this pump — a large snapshot compose ran the whole
+        # tab<->daemon channel into the ground for its duration. The
+        # handler owns its shaped, correlated replies (request_id
+        # rail; whole-body try/except + guarded _reply failure frame
+        # byte-identical to the former inline net), so the bare
+        # compile_slice_search-precedent spawn fits — and its three
+        # SYNCHRONOUS compose_* calls run via asyncio.to_thread
+        # inside the task, so the compose CPU no longer monopolizes
+        # the event loop either (see the handler's NOTE-1 comment).
+        if action == 'render_markdown_modal':
+            create_isolated_context_task(
+                _handle_render_markdown_modal(data, websocket)
+            )
+            return
+
+        # Slice-group copy button: compile the Workflowy membership
+        # search string for a slice group, server-side (single
+        # compiler). This handler does a NESTED Direction-A
+        # get_slice_group_config round-trip back to the originating
+        # tab to read live settings, so it MUST run as a TASK — NOT
+        # inline await — or it would deadlock the websocket_handler
+        # pump (the nested reply can only be enqueued by THIS loop).
+        # This is the first member of the "browser-initiated handler
+        # that calls back to the browser" category (Option A); the
+        # future F8 expansion-plan handler will join it. The handler
+        # owns its own correlated reply (request_id), so fire-and-
+        # forget the task here.
+        if action == 'compile_slice_search':
+            create_isolated_context_task(_handle_compile_slice_search(data, websocket))
+            return
+
+        # F8-keypress expansion-plan handler. TASK-DISPATCHED (NOT
+        # awaited inline) for the SAME reason as compile_slice_search:
+        # it does a nested Direction-A get_slice_group_config read back
+        # to the originating tab, which awaits a frame the
+        # websocket_handler pump must read+enqueue -- awaiting it inline
+        # would deadlock the single pump. See _handle_f8_expansion_plan.
+        if action == 'f8_expansion_plan':
+            create_isolated_context_task(_handle_f8_expansion_plan(data, websocket))
+            return
+
+        # Apply-slice (Tier 1): render a slice group's docked-modal view
+        # from the CACHE-projected slice (complete by construction, no
+        # virtualized DOM / scroll dependency). TASK-DISPATCHED (NOT
+        # awaited inline) for the SAME reason as compile_slice_search /
+        # f8_expansion_plan: it does a nested Direction-A
+        # get_slice_group_config read back to the originating tab, which
+        # awaits a frame the websocket_handler pump must read+enqueue --
+        # awaiting it inline would deadlock the single pump. See
+        # _handle_render_slice_modal. The handler owns its own correlated
+        # reply (request_id), so fire-and-forget the task here.
+        if action == 'render_slice_modal':
+            create_isolated_context_task(_handle_render_slice_modal(data, websocket))
+            return
+
+        # Apply-slice PER-ROW on-demand render (the SINGLE / above-
+        # threshold path: a tree-view row click when the full snapshot
+        # was not pre-rendered). Reuses the SAME handler -- it detects
+        # row mode from data['row'] / action and renders only that
+        # occurrence (exact-triple-or-stale), replying
+        # render_slice_row_result. Task-dispatched for the same
+        # nested-read deadlock reason as render_slice_modal.
+        if action == 'render_slice_row':
+            create_isolated_context_task(_handle_render_slice_modal(data, websocket))
+            return
+
+        # SCOPED LIGHTNING ROD over a frozen DOM view (ap:LRSCOPE). The
+        # dock is showing an EPHEMERAL captured DOM tree and the user
+        # fired a Lightning Rod with the [Scoped] toggle ON, so the
+        # search is confined to that on-screen forest, NOT the whole
+        # cache root. The frame carries the captured_tree + the opaque
+        # lightning selection; the handler filters the forest with the
+        # SAME singular predicates (build_tag_predicate /
+        # build_search_predicate) via build_selected_subtree_from_forest
+        # and composes through the EXISTING _glimpse_dispatch_dom_capture
+        # machinery (kind='dom_capture' -- an EPHEMERAL, non-durable
+        # artifact that the client's provenance adapter must NEVER
+        # launder into a RenderProjectionSpec). Task-dispatched for
+        # uniformity with the sibling modal handlers (and so a future
+        # nested read cannot deadlock the pump). See
+        # _handle_render_lightning_dom_capture.
+        if action == 'render_lightning_dom_capture':
+            create_isolated_context_task(_handle_render_lightning_dom_capture(data, websocket))
+            return
+
+        # Q4 LIGHTNING ROD batch Workflowy tag mutation (the section-9
+        # wire contract). Browser-initiated correlated request: a
+        # (future) dock UI harvests node handles (UUID/[ap:CORE]) +
+        # add/remove/rename ops and fires this frame; the handler runs
+        # the SAME WorkflowyTagMutationSpec.from_wire grammar core +
+        # _lightning_rod_mutate_tags orchestrator the MCP boundary
+        # uses. TASK-DISPATCHED -- NOT for nested-read deadlock (there
+        # are NO nested Direction-A reads; tag mutation needs NO
+        # postfix/config reads -- a rename to add --expand is just
+        # text) but because a batch runs tens of seconds (~1 op/sec of
+        # get_node+update_node API work) and must not block the pump.
+        # Replies mutate_node_tags_result echoing request_id.
+        if action == 'mutate_node_tags':
+            create_isolated_context_task(_handle_mutate_node_tags(data, websocket))
+            return
+
+        # MergeSliceGroups (the section-9 wire contract). Browser-
+        # initiated correlated request: a (future) dock UI fires this
+        # frame; the handler runs the SAME MergeSliceGroupsSpec.from_wire
+        # grammar core + _merge_slice_groups orchestrator the MCP
+        # boundary uses, persists server-side (A9), and replies
+        # merge_slice_groups_result echoing request_id. TASK-DISPATCHED
+        # because a merge runs tens of seconds of ~1 op/sec mutations
+        # and must not block the pump.
+        if action == 'merge_slice_groups':
+            create_isolated_context_task(_handle_merge_slice_groups(data, websocket))
+            return
+
+        # AnchorDockUpdate (the section-9 wire contract). Browser-
+        # initiated correlated request: the Anchors modal's per-row
+        # star toggle fires this frame; the handler runs the SAME
+        # AnchorDockUpdateSpec.from_wire grammar shell + the ONE
+        # canonical _anchor_dock_update_impl seam the MCP
+        # anchor.dock.update tool uses, and replies
+        # anchor_dock_update_result echoing request_id. TASK-DISPATCHED
+        # -- REQUIRED, not for duration: _anchor_dock_update_impl ->
+        # _resolve_note_session_config issues a nested Direction-A
+        # get_extension_settings read, so an inline await could
+        # deadlock the single websocket pump (the
+        # _handle_list_anchors_for_widget precedent).
+        if action == 'anchor_dock_update':
+            create_isolated_context_task(_handle_anchor_dock_update(data, websocket))
+            return
+
+        # List CARTO_REFRESH jobs (for async F12 status in the GLIMPSE widget).
+        # NEVER inline (APPLY-Timeout fix, [ap:7125X0]): every tab polls
+        # this once a second; _carto_list_jobs_poll coalesces the polls
+        # and spawns ONE off-pump scan whose untargeted reply the broker
+        # broadcasts to every tab, so the pump goes straight back to
+        # reading frames (APPLY's nested config reply included).
+        if action == 'carto_list_jobs':
+            _carto_list_jobs_poll(websocket)
+            return
+
+        # Manual cleanup: clear terminal CARTO job history from the Workflowy widget.
+        # Preserves active jobs (queued/running/waiting/pending/cancelling) but
+        # removes failed / completed_with_warnings / completed / cancelled records
+        # plus their logs and per-job folders.
+        # TASK-DISPATCHED (U4, not inline): the sweep's disk I/O grows
+        # with the job history and must not hold the reader loop. The
+        # clause body was lifted VERBATIM into
+        # _handle_carto_clear_job_history (same frames, same guarded
+        # failure send; cache-free — no boundary, as before), so the
+        # bare spawn is semantics-preserving.
+        if action == 'carto_clear_job_history':
+            create_isolated_context_task(
+                _handle_carto_clear_job_history(data, websocket)
+            )
+            return
+
+        # CANCEL a claimed CARTO job through the same sentinel-first
+        # controller used by system.job.cancel.
+        # TASK-DISPATCHED (U4, not inline): the sentinel-first
+        # controller's cooperative claim/PID poll and
+        # terminate-to-kill escalation await well past a frame gap.
+        # The clause body was lifted VERBATIM into
+        # _handle_carto_cancel_job (same missing-job_id refusal, same
+        # result splat, same guarded failure send; cache-free — no
+        # boundary, as before), so the bare spawn is
+        # semantics-preserving.
+        if action == "carto_cancel_job":
+            create_isolated_context_task(
+                _handle_carto_cancel_job(data, websocket)
+            )
+            return
+
+    if controller is None:
+        await dispatch()
+    else:
+        await controller.run_admitted(token, dispatch())
+
+
 # @beacon[
 #   id=auto-beacon@websocket_handler-jsnk,
 #   role=websocket_handler,
 #   slice_labels=live-dom,nexus--broker,
 #   kind=ast,
+#   comment=Pumps handshake ping and Direction-A replies during drain; delegates known work once to the admitted dispatcher and keeps synchronous dirty notifications outside the work gate.,
 # ]
 async def websocket_handler(websocket):
-    """Handle WebSocket connections from Chrome extension.
-    
-    Uses message queue pattern to avoid recv() conflicts.
-    
-    Extension sends requests:
-    {"action": "extract_dom", "node_id": "uuid"}
-    
-    Extension receives responses with DOM tree data.
-    """
+    """Keep reply/control traffic flowing; dispatch admitted work in one helper."""
     global _ws_connection, _ws_message_queue
-
-    # S03 (H5): NEW-operation task spawns run through the isolated-context
-    # helper so a task-dispatched WS handler establishes its own operation
-    # boundary instead of pinning the pump's (absent) snapshot by accident.
-    from .coherence.operation_cache import create_isolated_context_task
 
     log_event(f"WebSocket client connected from {websocket.remote_address}", "WS_HANDLER")
     _ws_connection = websocket
-    _ws_message_queue = _WsRequestIdDemux()  # Fresh request-id demux for this connection
+    _ws_message_queue = _WsRequestIdDemux()
 
     try:
-        # Keep connection alive - wait for messages indefinitely
         async for message in websocket:
             try:
                 data = json.loads(message)
@@ -9040,200 +9645,21 @@ async def websocket_handler(websocket):
                 if action is not None and action != 'carto_list_jobs':
                     log_event(f"WebSocket message received: {action}", "WS_HANDLER")
 
-                # Broker handshake frames: never treat as a GLIMPSE response.
-                # When this handler runs over a broker CLIENT connection, the
-                # first inbound frame is the broker's hello_ack. Consume and
-                # ignore handshake frames explicitly so they are never queued
-                # into _ws_message_queue (where the GLIMPSE match-loop, seeing
-                # no request_id, would otherwise accept one as a legacy frame).
                 if action == 'hello' or data.get('type') in ('hello', 'hello_ack'):
                     continue
 
-                # Handle ping to keep connection alive
                 if action == 'ping':
                     await websocket.send(json.dumps({"action": "pong"}))
                     log_event("Sent pong response", "WS_HANDLER")
                     continue
 
-                # Handle UUID path resolution requests (UUID Navigator + F2/F3
-                # hotkeys). TASK-dispatched (U1 ancestor-chain verb): the shared
-                # ancestor_path core renders dock.peek-vocabulary markers, whose
-                # Dock vocabulary the handler reads via a nested
-                # get_extension_settings Direction-A read — an inline await
-                # would deadlock this pump exactly like list_anchors_for_widget
-                # / compile_slice_search. The handler owns its shaped,
-                # correlated reply frames (and its @_ws_cache_boundary
-                # establishes the operation boundary inside the task), so the
-                # bare create_isolated_context_task form is the right spawn —
-                # the compile_slice_search precedent, not _spawn_ws_result_handler's
-                # generic failure frame.
-                if action == 'resolve_uuid_path':
-                    target_uuid = data.get('target_uuid') or data.get('uuid')
-                    format_mode = data.get('format', 'f3')  # Default to compact f3 mode
-                    create_isolated_context_task(
-                        _resolve_uuid_path_and_respond(target_uuid, websocket, format_mode)
-                    )
-                    continue
-
-                # UUID Explorer anchor-list convenience button. TASK-dispatched
-                # because it delegates to list_anchors(), which does a nested
-                # get_extension_settings Direction-A read; inline await would
-                # deadlock this pump exactly like compile_slice_search.
-                if action == 'list_anchors_for_widget':
-                    create_isolated_context_task(_handle_list_anchors_for_widget(data, websocket))
-                    continue
-
-                # Explicit cache refresh request from GLIMPSE client.
-                if action == 'refresh_nodes_export_cache':
-                    try:
-                        # S02 §8: widget/manual refreshes IGNORE the skip toggle.
-                        await _request_nodes_export_cache_refresh_async(
-                            reason="manual websocket cache refresh",
-                            source="websocket:refresh_button",
-                            refresh_kind="widget",
-                        )
-                    except Exception as e:
-                        log_event(
-                            f"Failed to schedule /nodes-export cache refresh from WebSocket request: {e}",
-                            "WS_HANDLER",
-                        )
-                        try:
-                            await websocket.send(
-                                json.dumps(
-                                    {
-                                        "action": "refresh_nodes_export_cache_result",
-                                        "success": False,
-                                        "error": str(e),
-                                        "async_triggered": True,
-                                    }
-                                )
-                            )
-                        except Exception:
-                            # Best-effort only; don't crash handler
-                            pass
-                    continue
-
-                # Cache-refresh skip toggle: enable/disable bypass of pre+post
-                # cache refreshes for a bounded window (default 60s). Used to
-                # avoid serializing parallel F12+1 ops on non-overlapping files.
-                # State is persisted to a SHARED on-disk file (see
-                # _CACHE_REFRESH_SKIP_FILENAME / _set_cache_refresh_skip) so it
-                # is global across all MCP servers under broker routing.
-                if action == 'set_cache_refresh_skip':
-                    try:
-                        enabled = bool(data.get('enabled'))
-                        duration_seconds = float(data.get('duration_seconds') or 60.0)
-                        # Clamp duration to a sane range (1s to 1h).
-                        if duration_seconds < 1.0:
-                            duration_seconds = 1.0
-                        if duration_seconds > 3600.0:
-                            duration_seconds = 3600.0
-
-                        # Persist to the SHARED on-disk deadline file so the
-                        # toggle is global across all MCP servers (the broker
-                        # may route this set on one server while the F12 work
-                        # later runs on the primary). See module note on
-                        # _CACHE_REFRESH_SKIP_FILENAME (Glitch 1 fix).
-                        _set_cache_refresh_skip(enabled, duration_seconds)
-                        if enabled:
-                            log_event(
-                                f"\U0001F6AB Cache-refresh skip toggle ENABLED for {duration_seconds:.0f}s (shared on-disk)",
-                                "CACHE_SYNC",
-                            )
-                        else:
-                            log_event(
-                                "\u2705 Cache-refresh skip toggle DISABLED (shared on-disk)",
-                                "CACHE_SYNC",
-                            )
-
-                        await websocket.send(json.dumps({
-                            "action": "set_cache_refresh_skip_result",
-                            "success": True,
-                            "enabled": enabled,
-                            "duration_seconds": duration_seconds if enabled else 0.0,
-                            "remaining_seconds": _cache_refresh_remaining_seconds(),
-                        }))
-                    except Exception as e:
-                        log_event(
-                            f"set_cache_refresh_skip handler error: {e}",
-                            "WS_HANDLER",
-                        )
-                        try:
-                            await websocket.send(json.dumps({
-                                "action": "set_cache_refresh_skip_result",
-                                "success": False,
-                                "error": str(e),
-                            }))
-                        except Exception:
-                            pass
-                    continue
-
-                # Explicit cache snapshot save request from GLIMPSE client (no API calls).
-                # S02 §11.1 (H5 adopted default): the surface is STRUCTURALLY
-                # REFUSED in transition mode — the client method returns the
-                # structured refusal and this handler propagates it verbatim.
-                if action == 'save_nodes_export_cache':
-                    try:
-                        client = get_client()
-                        result = await client.save_nodes_export_cache()
-                        await websocket.send(
-                            json.dumps(
-                                {
-                                    "action": "save_nodes_export_cache_result",
-                                    **result,
-                                }
-                            )
-                        )
-                        if result.get("success"):
-                            log_event(
-                                f"Saved /nodes-export cache snapshot via WebSocket request: {result.get('snapshot_path')}",
-                                "WS_HANDLER",
-                            )
-                        elif result.get("error_kind") == "disabled_in_transition":
-                            log_event(
-                                "save_nodes_export_cache refused (S02 transition): publication is "
-                                "owned by the coherence refresh authority",
-                                "WS_HANDLER",
-                            )
-                        else:
-                            log_event(
-                                f"save_nodes_export_cache reported failure: {result.get('error')}",
-                                "WS_HANDLER",
-                            )
-                    except Exception as e:
-                        log_event(
-                            f"Failed to save /nodes-export cache snapshot from WebSocket request: {e}",
-                            "WS_HANDLER",
-                        )
-                        try:
-                            await websocket.send(
-                                json.dumps(
-                                    {
-                                        "action": "save_nodes_export_cache_result",
-                                        "success": False,
-                                        "error": str(e),
-                                    }
-                                )
-                            )
-                        except Exception:
-                            # Best-effort only; don't crash handler
-                            pass
-                    continue
-
-                # Optional: mutation notifications from Workflowy desktop
-                # (e.g., extension sends notify_node_mutated when a node changes).
+                # Dirty notifications are synchronous bookkeeping, not work.
                 if action == 'notify_node_mutated':
-                    # Preferred payload (v3.9.2+): "nodes" = [{"id": "...", "name": "..."}, ...]
-                    # Legacy payloads: "node_ids" (list[str]) or "node_id" (str).
                     nodes_payload = data.get('nodes') or []
                     node_ids = data.get('node_ids') or data.get('node_id') or []
                     if isinstance(node_ids, str):
                         node_ids = [node_ids]
-
                     named_entries: list[str] = []
-
-                    # If structured nodes are present, trust them and derive both
-                    # IDs and names from that payload for better logging.
                     if isinstance(nodes_payload, list) and nodes_payload:
                         node_ids = []
                         for entry in nodes_payload:
@@ -9249,9 +9675,7 @@ async def websocket_handler(websocket):
                             else:
                                 named_entries.append(str(nid))
                     else:
-                        # Fallback: no structured nodes payload; log bare IDs only.
                         named_entries = [str(nid) for nid in node_ids]
-
                     try:
                         client = get_client()
                         client._mark_nodes_export_dirty(node_ids)
@@ -9260,9 +9684,6 @@ async def websocket_handler(websocket):
                             + ", ".join(named_entries),
                             "WS_HANDLER",
                         )
-                        # NOTE: Cache refresh is LAZY - only triggered when UUID path is
-                        # requested AND the path intersects a dirty ID. This prevents rate
-                        # limiting from eager refreshes.
                     except Exception as e:
                         log_event(
                             f"Failed to mark /nodes-export cache dirty from WebSocket notification: {e}",
@@ -9270,365 +9691,8 @@ async def websocket_handler(websocket):
                         )
                     continue
 
-                # F10-driven: open associated code file in WindSurf from the hovered node.
-                # TASK-DISPATCHED (U4, not inline): the handler awaits
-                # beacon_get_code_snippet and can fall into a
-                # refresh_file_node_beacons(dry_run=True) resolution — long
-                # enough that the inline await froze every other tab<->daemon
-                # frame. The spawn helper carries this clause's failure-frame
-                # semantics ({action, success:false, node_id, error}).
-                if action == 'open_node_in_windsurf':
-                    create_isolated_context_task(
-                        _spawn_ws_result_handler(
-                            _handle_open_node_in_windsurf, data, websocket,
-                            result_action="open_node_in_windsurf_result",
-                        )
-                    )
-                    continue
-
-                # F12-driven: refresh Cartographer FILE node in Workflowy from source.
-                # TASK-DISPATCHED (not inline): the handler awaits nodes-export
-                # cache quiescence (a whole /nodes-export download) via
-                # _start_carto_refresh_job, and an inline await here froze every
-                # other tab<->daemon frame for the download's duration. The spawn
-                # helper carries the inline clause's failure-frame semantics.
-                if action == 'refresh_file_node':
-                    create_isolated_context_task(
-                        _spawn_ws_result_handler(
-                            _handle_refresh_file_node, data, websocket,
-                            result_action="refresh_file_node_result",
-                        )
-                    )
-                    continue
-
-                # F12-driven: refresh Cartographer FOLDER subtree (multi-file sync).
-                # TASK-DISPATCHED (not inline) for the same reason as
-                # refresh_file_node above (the quiescence await in the chain).
-                if action == 'refresh_folder_node':
-                    create_isolated_context_task(
-                        _spawn_ws_result_handler(
-                            _handle_refresh_folder_node, data, websocket,
-                            result_action="refresh_folder_node_result",
-                        )
-                    )
-                    continue
-
-                # F12 popup: batch-apply Workflowy metadata (tags/comment/role)
-                # to eligible AST / beacon nodes under a FILE or FOLDER root, then
-                # refresh each touched file once.
-                #
-                # Cache-first source-of-truth (Dan, 2026-04-30):
-                # We deliberately IGNORE any visible_tree payload sent by the
-                # Chrome extension and instead force a cache refresh and
-                # synthesize the tree from /nodes-export. This eliminates the
-                # scroll/expansion-state confounding variable: the bulk apply
-                # operates on the entire FILE/FOLDER subtree as it exists in
-                # Workflowy, regardless of what the user has expanded in the
-                # GUI. The Chrome extension may continue to send a payload for
-                # backwards compatibility but it is no longer used.
-                #
-                # TASK-DISPATCHED (U4, not inline): the handler awaits ONE
-                # forced /nodes-export freshness read (_carto_select_snapshot:
-                # refresh request + quiescence wait — the original freeze
-                # class) before the governed bulk-job launch, so an inline
-                # await froze every other tab<->daemon frame for the whole
-                # download. The handler owns its complete failure envelope
-                # (whole-body try/except + guarded bulk_apply_visible_nodes_result
-                # frames), so the bare compile_slice_search-precedent spawn is
-                # semantics-preserving.
-                if action == "bulk_apply_visible_nodes":
-                    create_isolated_context_task(
-                        _handle_bulk_apply_visible_nodes(data, websocket)
-                    )
-                    continue
-
-                # F12+3 single: TASK-DISPATCHED (U4, not inline) — the governed
-                # MARKDOWN_GENERATE launcher owns a PRE /nodes-export freshness
-                # read + admission before the detached spawn (the original
-                # freeze class). The handler owns its complete failure envelope
-                # (whole-body try/except + guarded generate_markdown_file_result
-                # frames), so the bare compile_slice_search-precedent spawn is
-                # semantics-preserving; the former inline net (log-only) could
-                # only fire on a leak the handler's envelope cannot produce.
-                if action == "generate_markdown_file":
-                    create_isolated_context_task(
-                        _handle_generate_markdown_file(data, websocket)
-                    )
-                    continue
-
-                # F12+4: materialize a node's NOTE (raw Markdown blob) into a NEW
-                # on-disk Markdown FILE node, then auto-run F12+1 to map it.
-                # TASK-DISPATCHED (U4, not inline): the handler's chain includes
-                # the auto-F12+1 launch (freshness + admission awaits — the
-                # original freeze class) plus disk writes. Its envelope is
-                # SEGMENTED (escapes are possible), so the spawn helper carries
-                # this clause's generic failure frame verbatim.
-                if action == "materialize_markdown_file":
-                    create_isolated_context_task(
-                        _spawn_ws_result_handler(
-                            _handle_materialize_markdown_file, data, websocket,
-                            result_action="materialize_markdown_file_result",
-                        )
-                    )
-                    continue
-
-                # F12+4 BULK eligibility query: the FIRST server-queried F12
-                # menu-visibility check. The client asks (on popup-open) whether
-                # the F12+4 entry should appear for the hovered node and which
-                # bulk sub-options enable. The server walks the cache ancestor
-                # chain (zoom-proof) + the client's visible/hidden child booleans.
-                if action == 'classify_bulk_materialize':
-                    try:
-                        await _handle_classify_bulk_materialize(data, websocket)
-                    except Exception as e:
-                        log_event(f"classify_bulk_materialize handler error: {e}", "WS_HANDLER")
-                        try:
-                            await websocket.send(json.dumps({
-                                "action": "classify_bulk_materialize_result",
-                                "success": False,
-                                "node_id": data.get('node_id'),
-                                "error": str(e),
-                            }))
-                        except Exception:
-                            pass
-                    continue
-
-                # F12+4 BULK execution: explode every qualifying childless
-                # markdown-content leaf under the targeted node. walk_mode
-                # 'visible' uses the client visible_tree payload; 'all' walks
-                # the cache subtree incl. hidden children. Fires N independent
-                # detached F12+1 jobs (one widget status line each).
-                # TASK-DISPATCHED (U4, not inline): N per-leaf disk writes +
-                # N governed F12+1 launches (each with freshness/admission
-                # awaits — the bulk stall the tether names). Segmented
-                # envelope, so the spawn helper carries this clause's generic
-                # failure frame verbatim.
-                if action == 'bulk_materialize_markdown':
-                    create_isolated_context_task(
-                        _spawn_ws_result_handler(
-                            _handle_bulk_materialize_markdown, data, websocket,
-                            result_action="bulk_materialize_markdown_result",
-                        )
-                    )
-                    continue
-
-                # F12+3 BULK eligibility query: like the F12+4 bulk verdict but
-                # for F12+3 (Markdown regenerate). Decides whether the BULK
-                # F12+3 entry appears for the hovered node. The server walks
-                # the cache ancestor chain (zoom-proof); no child-visibility
-                # input is needed (F12+3 bulk has no availability submenu).
-                if action == 'classify_bulk_f12p3':
-                    try:
-                        await _handle_classify_bulk_f12p3(data, websocket)
-                    except Exception as e:
-                        log_event(f"classify_bulk_f12p3 handler error: {e}", "WS_HANDLER")
-                        try:
-                            await websocket.send(json.dumps({
-                                "action": "classify_bulk_f12p3_result",
-                                "success": False,
-                                "node_id": data.get('node_id'),
-                                "error": str(e),
-                            }))
-                        except Exception:
-                            pass
-                    continue
-
-                # F12+3 BULK execution: regenerate every Markdown FILE node
-                # under the targeted node. walk_mode 'visible' uses the client
-                # visible_tree payload; 'all' walks the cache subtree incl.
-                # hidden children. Fires N independent detached F12+3 jobs
-                # (one widget status line each).
-                # TASK-DISPATCHED (U4, not inline): ONE gesture-level
-                # /nodes-export freshness read (L9 GESTURE) plus N governed
-                # F12+3 launches — the bulk stall the tether names. Segmented
-                # envelope (the success tail's send is unguarded), so the
-                # spawn helper carries this clause's generic failure frame
-                # verbatim.
-                if action == 'bulk_generate_markdown':
-                    create_isolated_context_task(
-                        _spawn_ws_result_handler(
-                            _handle_bulk_generate_markdown, data, websocket,
-                            result_action="bulk_generate_markdown_result",
-                        )
-                    )
-                    continue
-
-                # Docked Markdown modal SERVER render: the browser sends its
-                # visible tree and the server composes the per-row Markdown
-                # STRING(s). mode 'snapshot' pre-renders all rows; 'single'
-                # renders one focus_leaf row's option-Y view. Rides the
-                # request_id correlation rail (client-minted) so the reply
-                # returns to the originating tab.
-                # TASK-DISPATCHED (U4, not inline): the heaviest handler on
-                # this pump — a large snapshot compose ran the whole
-                # tab<->daemon channel into the ground for its duration. The
-                # handler owns its shaped, correlated replies (request_id
-                # rail; whole-body try/except + guarded _reply failure frame
-                # byte-identical to the former inline net), so the bare
-                # compile_slice_search-precedent spawn fits — and its three
-                # SYNCHRONOUS compose_* calls run via asyncio.to_thread
-                # inside the task, so the compose CPU no longer monopolizes
-                # the event loop either (see the handler's NOTE-1 comment).
-                if action == 'render_markdown_modal':
-                    create_isolated_context_task(
-                        _handle_render_markdown_modal(data, websocket)
-                    )
-                    continue
-
-                # Slice-group copy button: compile the Workflowy membership
-                # search string for a slice group, server-side (single
-                # compiler). This handler does a NESTED Direction-A
-                # get_slice_group_config round-trip back to the originating
-                # tab to read live settings, so it MUST run as a TASK — NOT
-                # inline await — or it would deadlock the websocket_handler
-                # pump (the nested reply can only be enqueued by THIS loop).
-                # This is the first member of the "browser-initiated handler
-                # that calls back to the browser" category (Option A); the
-                # future F8 expansion-plan handler will join it. The handler
-                # owns its own correlated reply (request_id), so fire-and-
-                # forget the task here.
-                if action == 'compile_slice_search':
-                    create_isolated_context_task(_handle_compile_slice_search(data, websocket))
-                    continue
-
-                # F8-keypress expansion-plan handler. TASK-DISPATCHED (NOT
-                # awaited inline) for the SAME reason as compile_slice_search:
-                # it does a nested Direction-A get_slice_group_config read back
-                # to the originating tab, which awaits a frame the
-                # websocket_handler pump must read+enqueue -- awaiting it inline
-                # would deadlock the single pump. See _handle_f8_expansion_plan.
-                if action == 'f8_expansion_plan':
-                    create_isolated_context_task(_handle_f8_expansion_plan(data, websocket))
-                    continue
-
-                # Apply-slice (Tier 1): render a slice group's docked-modal view
-                # from the CACHE-projected slice (complete by construction, no
-                # virtualized DOM / scroll dependency). TASK-DISPATCHED (NOT
-                # awaited inline) for the SAME reason as compile_slice_search /
-                # f8_expansion_plan: it does a nested Direction-A
-                # get_slice_group_config read back to the originating tab, which
-                # awaits a frame the websocket_handler pump must read+enqueue --
-                # awaiting it inline would deadlock the single pump. See
-                # _handle_render_slice_modal. The handler owns its own correlated
-                # reply (request_id), so fire-and-forget the task here.
-                if action == 'render_slice_modal':
-                    create_isolated_context_task(_handle_render_slice_modal(data, websocket))
-                    continue
-
-                # Apply-slice PER-ROW on-demand render (the SINGLE / above-
-                # threshold path: a tree-view row click when the full snapshot
-                # was not pre-rendered). Reuses the SAME handler -- it detects
-                # row mode from data['row'] / action and renders only that
-                # occurrence (exact-triple-or-stale), replying
-                # render_slice_row_result. Task-dispatched for the same
-                # nested-read deadlock reason as render_slice_modal.
-                if action == 'render_slice_row':
-                    create_isolated_context_task(_handle_render_slice_modal(data, websocket))
-                    continue
-
-                # SCOPED LIGHTNING ROD over a frozen DOM view (ap:LRSCOPE). The
-                # dock is showing an EPHEMERAL captured DOM tree and the user
-                # fired a Lightning Rod with the [Scoped] toggle ON, so the
-                # search is confined to that on-screen forest, NOT the whole
-                # cache root. The frame carries the captured_tree + the opaque
-                # lightning selection; the handler filters the forest with the
-                # SAME singular predicates (build_tag_predicate /
-                # build_search_predicate) via build_selected_subtree_from_forest
-                # and composes through the EXISTING _glimpse_dispatch_dom_capture
-                # machinery (kind='dom_capture' -- an EPHEMERAL, non-durable
-                # artifact that the client's provenance adapter must NEVER
-                # launder into a RenderProjectionSpec). Task-dispatched for
-                # uniformity with the sibling modal handlers (and so a future
-                # nested read cannot deadlock the pump). See
-                # _handle_render_lightning_dom_capture.
-                if action == 'render_lightning_dom_capture':
-                    create_isolated_context_task(_handle_render_lightning_dom_capture(data, websocket))
-                    continue
-
-                # Q4 LIGHTNING ROD batch Workflowy tag mutation (the section-9
-                # wire contract). Browser-initiated correlated request: a
-                # (future) dock UI harvests node handles (UUID/[ap:CORE]) +
-                # add/remove/rename ops and fires this frame; the handler runs
-                # the SAME WorkflowyTagMutationSpec.from_wire grammar core +
-                # _lightning_rod_mutate_tags orchestrator the MCP boundary
-                # uses. TASK-DISPATCHED -- NOT for nested-read deadlock (there
-                # are NO nested Direction-A reads; tag mutation needs NO
-                # postfix/config reads -- a rename to add --expand is just
-                # text) but because a batch runs tens of seconds (~1 op/sec of
-                # get_node+update_node API work) and must not block the pump.
-                # Replies mutate_node_tags_result echoing request_id.
-                if action == 'mutate_node_tags':
-                    create_isolated_context_task(_handle_mutate_node_tags(data, websocket))
-                    continue
-
-                # MergeSliceGroups (the section-9 wire contract). Browser-
-                # initiated correlated request: a (future) dock UI fires this
-                # frame; the handler runs the SAME MergeSliceGroupsSpec.from_wire
-                # grammar core + _merge_slice_groups orchestrator the MCP
-                # boundary uses, persists server-side (A9), and replies
-                # merge_slice_groups_result echoing request_id. TASK-DISPATCHED
-                # because a merge runs tens of seconds of ~1 op/sec mutations
-                # and must not block the pump.
-                if action == 'merge_slice_groups':
-                    create_isolated_context_task(_handle_merge_slice_groups(data, websocket))
-                    continue
-
-                # AnchorDockUpdate (the section-9 wire contract). Browser-
-                # initiated correlated request: the Anchors modal's per-row
-                # star toggle fires this frame; the handler runs the SAME
-                # AnchorDockUpdateSpec.from_wire grammar shell + the ONE
-                # canonical _anchor_dock_update_impl seam the MCP
-                # anchor.dock.update tool uses, and replies
-                # anchor_dock_update_result echoing request_id. TASK-DISPATCHED
-                # -- REQUIRED, not for duration: _anchor_dock_update_impl ->
-                # _resolve_note_session_config issues a nested Direction-A
-                # get_extension_settings read, so an inline await could
-                # deadlock the single websocket pump (the
-                # _handle_list_anchors_for_widget precedent).
-                if action == 'anchor_dock_update':
-                    create_isolated_context_task(_handle_anchor_dock_update(data, websocket))
-                    continue
-
-                # List CARTO_REFRESH jobs (for async F12 status in the GLIMPSE widget).
-                # NEVER inline (APPLY-Timeout fix, [ap:7125X0]): every tab polls
-                # this once a second; _carto_list_jobs_poll coalesces the polls
-                # and spawns ONE off-pump scan whose untargeted reply the broker
-                # broadcasts to every tab, so the pump goes straight back to
-                # reading frames (APPLY's nested config reply included).
-                if action == 'carto_list_jobs':
-                    _carto_list_jobs_poll(websocket)
-                    continue
-
-                # Manual cleanup: clear terminal CARTO job history from the Workflowy widget.
-                # Preserves active jobs (queued/running/waiting/pending/cancelling) but
-                # removes failed / completed_with_warnings / completed / cancelled records
-                # plus their logs and per-job folders.
-                # TASK-DISPATCHED (U4, not inline): the sweep's disk I/O grows
-                # with the job history and must not hold the reader loop. The
-                # clause body was lifted VERBATIM into
-                # _handle_carto_clear_job_history (same frames, same guarded
-                # failure send; cache-free — no boundary, as before), so the
-                # bare spawn is semantics-preserving.
-                if action == 'carto_clear_job_history':
-                    create_isolated_context_task(
-                        _handle_carto_clear_job_history(data, websocket)
-                    )
-                    continue
-
-                # CANCEL a claimed CARTO job through the same sentinel-first
-                # controller used by system.job.cancel.
-                # TASK-DISPATCHED (U4, not inline): the sentinel-first
-                # controller's cooperative claim/PID poll and
-                # terminate-to-kill escalation await well past a frame gap.
-                # The clause body was lifted VERBATIM into
-                # _handle_carto_cancel_job (same missing-job_id refusal, same
-                # result splat, same guarded failure send; cache-free — no
-                # boundary, as before), so the bare spawn is
-                # semantics-preserving.
-                if action == "carto_cancel_job":
-                    create_isolated_context_task(
-                        _handle_carto_cancel_job(data, websocket)
-                    )
+                if isinstance(action, str) and action in _WS_WORK_ACTIONS:
+                    await _dispatch_ws_work(data, websocket)
                     continue
 
                 # Put all other messages in queue for workflowy_glimpse() to consume
@@ -9874,16 +9938,54 @@ async def connect_to_broker():
         backoff = min(backoff_max, backoff * 2)
 
 
+def _node_locks_drain_busy() -> bool:
+    return bool(registry_held_keys())
+
+
+# @beacon[
+#   id=daemon-lifecycle@drain-snapshot,
+#   role=_daemon_drain_snapshot: callbacks over the existing in-process authorities,
+#   slice_labels=nexus-loading-flow,nexus--daemon,ra-carto-jobs,ra-workflowy-cache,
+#   kind=ast,
+#   comment=Reads actual generic/prepared/bulk tasks refresh/finalization and maintenance work; detached PIDs and unstarted durable terminal obligations are not daemon lifetimes and no job or region registry is copied.,
+# ]
+def _daemon_drain_snapshot() -> dict[str, bool]:
+    """Observe existing task authorities; registered controller work covers handoffs."""
+    def active(task):
+        return isinstance(task, asyncio.Task) and not task.done()
+    return {
+        "jobs": any(active(job.get("_task")) for job in _jobs.values()),
+        "carto_inprocess": any(active(task) for task in _carto_inprocess_tasks.values()),
+        "nodes_export_refresh": active(_nodes_export_refresh_task),
+        "refresh_finalization": bool(_carto_final_live_attempts),
+        "job_gc": active(_carto_job_gc_task),
+    }
+
+
+# @beacon[
+#   id=daemon-lifecycle@inprocess-boundary-stop,
+#   role=_request_inprocess_restart_stop: request only the existing bulk task's safe group stop,
+#   slice_labels=nexus-loading-flow,nexus--daemon,ra-carto-jobs,ra-workflowy-cache,
+#   kind=ast,
+#   comment=Sets an in-memory restart-only request for an actual registered bulk task; abandonment clears only unobserved requests and never changes the user sentinel cancels a task releases a region or concludes an intent.,
+# ]
+def _request_inprocess_restart_stop(restart_id: str | None, *, task: asyncio.Task | None = None) -> None:
+    """Ask for the next safe group boundary; None abandons only unobserved requests."""
+    for owner, state in list(_inprocess_restart_stops.items()):
+        if (task is None or owner is task) and not owner.done() and not state["observed"]:
+            state["restart_id"] = restart_id
+
+
 @asynccontextmanager
 # @beacon[
 #   id=auto-beacon@lifespan-30n8,
 #   role=⚡ lifespan(_app: FastMCP),
 #   slice_labels=ra-carto-jobs,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Refuses WSL and takes the lifetime account writer guard before tracker/client/recovery/broker startup; retains ownership through teardown until process death.,
+#   comment=Refuses WSL and takes the lifetime writer guard before startup; one named read-only lock observer and existing task probes supply the admission controller's drain checks; upgrade teardown joins admitted work before idle transport cleanup and client closure without unlocking.,
 # ]
 async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
-    """Guard the full server before startup; never unlock on lifespan teardown."""
+    """Guard startup; register one read-only lock observer and join safe upgrade work."""
     global _client, _rate_limiter, _ws_server_task, _carto_jobs_watch_task
     global _carto_jobs_tracker_initialized, _carto_job_states
     global _carto_active_cache_jobs, _carto_pending_terminal_cache_jobs
@@ -9958,53 +10060,60 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
     # Start WebSocket server in background task
     from .coherence.operation_cache import create_isolated_context_task
 
-    _ws_server_task = create_isolated_context_task(connect_to_broker())
-    log_event("WebSocket server task created", "LIFESPAN")
+    from .daemon import http_path
 
-    # Start detached CARTO job watcher (aggregates completion -> final cache refresh)
-    _carto_jobs_watch_task = create_isolated_context_task(_carto_jobs_watcher_loop())
-    log_event("Detached CARTO job watcher task created", "LIFESPAN")
-
-    yield
-
-    # Cleanup
-    log_event("Shutting down WorkFlowy MCP server", "LIFESPAN")
-
-    # Cancel detached CARTO job watcher
-    if _carto_jobs_watch_task:
-        _carto_jobs_watch_task.cancel()
+    controller = daemon_lifecycle.DaemonLifecycle(restart_path=http_path().rstrip("/") + "/_nexus/restart")
+    controller.register_drain_probe("node_locks", _node_locks_drain_busy)
+    controller.register_drain_probe("daemon_tasks", lambda: any(_daemon_drain_snapshot().values()))
+    daemon_lifecycle.set_active_lifecycle(controller)
+    try:
+        _ws_server_task = create_isolated_context_task(connect_to_broker())
+        log_event("WebSocket server task created", "LIFESPAN")
+        # Watcher/WS pumps are idle infrastructure, not admitted work. Their
+        # started bodies and independently scheduled continuations ARE counted.
+        _carto_jobs_watch_task = create_isolated_context_task(_carto_jobs_watcher_loop())
+        log_event("Detached CARTO job watcher task created", "LIFESPAN")
+        controller.start()
+        yield
+    finally:
         try:
-            await _carto_jobs_watch_task
-        except asyncio.CancelledError:
-            pass
-        log_event("Detached CARTO job watcher stopped", "LIFESPAN")
+            # Only automatic upgrade enters EXITING. No admitted task, refresh
+            # or finalizer is cancelled by that path; the ordinary cleanup
+            # below is retained for external/non-upgrade shutdowns.
+            if controller.phase == "exiting":
+                await controller.join_work()
+            log_event("Shutting down WorkFlowy MCP server", "LIFESPAN")
+            if _carto_jobs_watch_task:
+                _carto_jobs_watch_task.cancel()
+                try:
+                    await _carto_jobs_watch_task
+                except asyncio.CancelledError:
+                    pass
+                log_event("Detached CARTO job watcher stopped", "LIFESPAN")
 
-    # Final execution belongs to the daemon, not to the watcher task. Stop and
-    # reconcile it BEFORE closing the client or starting another lifespan in
-    # this process; reservations must not survive as a second live attempt.
-    refresh_task = _nodes_export_refresh_task
-    if refresh_task is not None:
-        if not refresh_task.done():
-            refresh_task.cancel()
-        try:
-            await refresh_task
-        except asyncio.CancelledError:
-            pass
-        await _recover_nodes_export_refresh_task(refresh_task)
+            refresh_task = _nodes_export_refresh_task
+            if refresh_task is not None:
+                if not refresh_task.done() and controller.phase != "exiting":
+                    refresh_task.cancel()
+                try:
+                    await refresh_task
+                except asyncio.CancelledError:
+                    pass
+                await _recover_nodes_export_refresh_task(refresh_task)
 
-    # Cancel WebSocket server
-    if _ws_server_task:
-        _ws_server_task.cancel()
-        try:
-            await _ws_server_task
-        except asyncio.CancelledError:
-            pass
-        log_event("WebSocket server stopped", "LIFESPAN")
-
-    if _client:
-        await _client.close()
-        _client = None
-    _rate_limiter = None
+            if _ws_server_task:
+                _ws_server_task.cancel()
+                try:
+                    await _ws_server_task
+                except asyncio.CancelledError:
+                    pass
+                log_event("WebSocket server stopped", "LIFESPAN")
+            if _client:
+                await _client.close()
+                _client = None
+            _rate_limiter = None
+        finally:
+            daemon_lifecycle.set_active_lifecycle(None)
 
 
 # The MCP-spec `instructions` channel: returned ONCE at initialize, outside the
@@ -10051,6 +10160,7 @@ mcp = FastMCP(
     version="1.0.1",
     instructions=_SERVER_INSTRUCTIONS,
     lifespan=lifespan,
+    middleware=[daemon_lifecycle.DaemonLifecycleMiddleware()],
 )
 
 
@@ -10397,12 +10507,19 @@ apply_params_schema_transform(mcp, PARAMS_SCHEMA_MODE)
 
 
 # In-memory job management for long-running operations (ETCH, NEXUS, etc.)
+# @beacon[
+#   id=daemon-lifecycle@background-job,
+#   role=_start_background_job: existing in-memory job front and admitted task handoff,
+#   slice_labels=nexus-loading-flow,nexus--daemon,ra-carto-jobs,
+#   kind=ast,
+#   comment=Keeps the existing job registry and cache/admission recheck; a live full-server controller reserves an independent child before launch returns and retains its result and finalization through drain.,
+# ]
 async def _start_background_job(
     kind: str,
     payload: dict[str, Any],
     coro_factory: Callable[[str], Awaitable[dict]],
 ) -> dict:
-    # Start a background job and return a lightweight handle.
+    """Launch one existing job; retain its actual task through result/finally for drain."""
     global _job_counter, _jobs
 
     async with _job_lock:
@@ -10432,7 +10549,7 @@ async def _start_background_job(
             # helper for the same reason).
             from .coherence.operation_cache import cache_operation_boundary
 
-            async with cache_operation_boundary(get_client(), f"job:{kind}"):
+            async with daemon_lifecycle.operation_accounting(f"job:{kind}"), cache_operation_boundary(get_client(), f"job:{kind}"):
                 # S04 §7.2/§8.3: async recheck inside the independently
                 # dispatched operation — a barrier raised after queueing
                 # terminates the job with zero mutations (never merely
@@ -10469,8 +10586,12 @@ async def _start_background_job(
 
     from .coherence.operation_cache import create_isolated_context_task
 
-    task = create_isolated_context_task(runner())
+    controller = daemon_lifecycle.active_lifecycle()
+    task = (controller.spawn_admitted_child(f"job:{kind}", runner())
+            if controller is not None else create_isolated_context_task(runner()))
     _jobs[job_id]["_task"] = task
+    if controller is not None:
+        controller.track_background_task(task, f"job:{kind}")
 
     return {
         "success": True,
@@ -10999,7 +11120,7 @@ async def _require_carto_launch_admission(operation: str) -> dict | None:
 #   id=carto-governance@server-refresh-wrapper,
 #   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Thin server compatibility wrapper over the dependency-light shared CARTO_REFRESH launch authority; supplies credentials, explicit snapshot freshness, and path/graph footprint resolution while preserving structured governance_cleanup_required launch failures unchanged; S03B Chain-3 (W1): wraps every prepared callback in ONE execution-site cache_operation_boundary (the isolated prepared task's only operation boundary, entered via prepared_runner after obtain_freshness); S04 Remediation Chain 2: the wrapped callback rechecks the shared require_coherence_mutation_admission authority AFTER boundary adoption + freshness, immediately before preparation side effects — refusal persists typed coherence_barrier_active diagnostics, finalizes the exact claim, and never spawns the worker.,
+#   comment=Delegates to the shared CARTO_REFRESH launch authority with freshness/footprint and existing typed refusal semantics; prepared callbacks retain ONE execution-site boundary and its post-adoption admission recheck; the task observer retains actual in-process preparation through finalization for daemon drain.,
 # ]
 async def _start_carto_refresh_job(
     root_uuid: str,
@@ -11017,7 +11138,7 @@ async def _start_carto_refresh_job(
     inherited_snapshot_path: str | None = None,
     freshness_disposition: str | None = None,
 ) -> dict:
-    """Compatibility wrapper preserving the historical launch result shape."""
+    """Preserve launch/result semantics and retain observed preparation tasks through finalization."""
     # S04 §7.2: hard-stop admission BEFORE any job artifact/freshness work.
     _coherence_refusal = await _require_carto_launch_admission(
         f"carto.refresh_launch:{mode}"
@@ -11054,6 +11175,9 @@ async def _start_carto_refresh_job(
             return
         _carto_inprocess_tasks[job_id] = task
         task.add_done_callback(lambda _done, jid=job_id: _carto_inprocess_tasks.pop(jid, None))
+        controller = daemon_lifecycle.active_lifecycle()
+        if controller is not None:
+            controller.track_background_task(task, f"carto-prepare:{job_id}")
 
     if preparation is not None:
         user_preparation = preparation
@@ -12284,11 +12408,12 @@ def _collect_bulk_visible_apply_groups(
 #   role=⚡ _run_carto_bulk_visible_apply_job(job_file: str, root_node, mode: str),
 #   slice_labels=ra-reconcile,ra-bulk-visible-apply,ra-carto-jobs,ra-logging,ra-workflowy-cache,carto-rev-markdown-full,nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=Async runner for F12+3 step [3] bulk-apply pre-pass. Awaits nodes-export cache quiescence only (the CARTO-global quiescence gate is retired; the owning region claim provides overlap safety), calls _collect_bulk_visible_apply_groups, then loops every candidate calling client.update_beacon_from_node + (per-file) refresh_file_node_beacons. PRIMARY SUSPECT for F12+3 timeout: serializes ~533 update_beacon_from_node calls + per-file refreshes; per-call cost is the multiplier.,
+#   comment=Runs the existing grouped bulk update and per-file refresh under its owning claim; a restart-only request is observed before batch work or at a file-group head only so the current group's effects/refresh finish and real summaries survive terminalization; no restart flag enters the inner send/governor cancellation callback.,
 # ]
 async def _run_carto_bulk_visible_apply_job(
     job_file: str, root_node: dict[str, Any], mode: str
 ) -> None:
+    """Complete each current file group; honor restart stop only at safe group heads."""
     client = get_client()
     job = _read_carto_job_payload(job_file) or {}
     log_file = job.get("logs_path")
@@ -12317,6 +12442,15 @@ async def _run_carto_bulk_visible_apply_job(
     progress.setdefault("nodes_deleted", 0)
 
     successful_file_refreshes = 0
+    restart_stopped = False
+
+    def restart_stop_requested() -> bool:
+        nonlocal restart_stopped
+        state = _inprocess_restart_stops.get(asyncio.current_task())
+        if state is not None and state["restart_id"] is not None:
+            state["observed"] = True
+            restart_stopped = True
+        return restart_stopped
 
     try:
         progress["current_phase"] = "waiting"
@@ -12333,7 +12467,7 @@ async def _run_carto_bulk_visible_apply_job(
             f"bulk visible apply post-carto preflight for {job.get('root_uuid')}",
         )
 
-        if _carto_job_cancel_requested(job_file):
+        if _carto_job_cancel_requested(job_file) or restart_stop_requested():
             job["status"] = "cancelling"
             progress["current_phase"] = "cancelling"
             job["cache_refresh_required"] = False
@@ -12398,7 +12532,7 @@ async def _run_carto_bulk_visible_apply_job(
 
         processed_files = 0
         for file_id, file_group in file_items:
-            if _carto_job_cancel_requested(job_file):
+            if _carto_job_cancel_requested(job_file) or restart_stop_requested():
                 job["status"] = "cancelling"
                 progress["current_phase"] = "cancelling"
                 _append_carto_job_log(
@@ -12516,7 +12650,7 @@ async def _run_carto_bulk_visible_apply_job(
             job["updated_at"] = datetime.utcnow().isoformat()
             _write_carto_job_payload(job_file, job)
 
-        if not _carto_job_cancel_requested(job_file):
+        if not _carto_job_cancel_requested(job_file) and not restart_stopped:
             progress["current_phase"] = "done"
             progress["current_file"] = None
             job["cache_refresh_required"] = successful_file_refreshes > 0
@@ -12547,7 +12681,7 @@ async def _run_carto_bulk_visible_apply_job(
 #   role=⚡ _start_carto_bulk_visible_apply_job(),
 #   slice_labels=ra-reconcile,ra-bulk-visible-apply,ra-carto-jobs,ra-logging,carto-rev-markdown-full,nexus--tags,beacon-writeback,
 #   kind=ast,
-#   comment=Entry point that allocates a CARTO_BULK_APPLY job JSON (under cartographer_jobs/) and schedules _run_carto_bulk_visible_apply_job. Called by _handle_generate_markdown_file step [3]. Logs all activity to <ts>_carto-bulk-apply-<file|folder>-<id>.{log,json}.,
+#   comment=Admits the existing in-process bulk claim and retains its task through finalization; only an observed restart safe-group stop supplies the finalizer's default-off restart_boundary_stop input; the user sentinel and mid-send cancellation callback stay separate.,
 # ]
 async def _start_carto_bulk_visible_apply_job(
     *,
@@ -12556,7 +12690,7 @@ async def _start_carto_bulk_visible_apply_job(
     visible_tree_payload: dict[str, Any],
     selected_snapshot: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """L10: admit an in-process BULK_APPLY region claim before scheduling."""
+    """Retain the existing BULK_APPLY claim/task; finalize an observed restart stop explicitly."""
     from uuid import uuid4
 
     # S04 §7.2: hard-stop admission BEFORE any job artifact/admission work.
@@ -12677,6 +12811,8 @@ async def _start_carto_bulk_visible_apply_job(
         )
         merge_write_carto_job_status(job_file, payload)
 
+        restart_stop = {"restart_id": None, "observed": False}
+
         async def runner() -> None:
             finalized = False
 
@@ -12689,7 +12825,7 @@ async def _start_carto_bulk_visible_apply_job(
                 from .coherence.operation_cache import cache_operation_boundary
 
                 with operation_cancel_scope(job_cancel):
-                    async with cache_operation_boundary(
+                    async with daemon_lifecycle.operation_accounting(f"carto-bulk-apply:{job_id}"), cache_operation_boundary(
                         get_client(), f"carto-bulk-apply:{job_id}"
                     ):
                         # S04 §7.2/§8.3: async recheck inside the dispatched
@@ -12702,21 +12838,23 @@ async def _start_carto_bulk_visible_apply_job(
                             operation=f"carto-bulk-apply:{job_id}",
                         )
                         await _run_carto_bulk_visible_apply_job(str(job_file), root_node, mode)
-                if job_cancel():
+                if job_cancel() or restart_stop["observed"]:
                     await finalize_cancelled_job_claim_async(
                         job_file,
                         str(claim["claim_id"]),
                         jobs_root=jobs,
                         diagnostic=lambda message: log_event(message, "CARTO"),
+                        **({"restart_boundary_stop": True} if restart_stop["observed"] else {}),
                     )
                     finalized = True
             except BaseException as exc:
-                if isinstance(exc, asyncio.CancelledError) or job_cancel():
+                if isinstance(exc, asyncio.CancelledError) or job_cancel() or restart_stop["observed"]:
                     await finalize_cancelled_job_claim_async(
                         job_file,
                         str(claim["claim_id"]),
                         jobs_root=jobs,
                         diagnostic=lambda message: log_event(message, "CARTO"),
+                        **({"restart_boundary_stop": True} if restart_stop["observed"] else {}),
                     )
                     finalized = True
                 else:
@@ -12767,12 +12905,20 @@ async def _start_carto_bulk_visible_apply_job(
                             _append_carto_job_log(log_file, f"ERROR: {fresh['error']}")
                 finally:
                     _carto_inprocess_tasks.pop(job_id, None)
+                    _inprocess_restart_stops.pop(asyncio.current_task(), None)
 
         try:
             from .coherence.operation_cache import create_isolated_context_task
 
-            task = create_isolated_context_task(runner())
+            controller = daemon_lifecycle.active_lifecycle()
+            task = (controller.spawn_admitted_child(f"carto-bulk-apply:{job_id}", runner())
+                    if controller is not None else create_isolated_context_task(runner()))
             _carto_inprocess_tasks[job_id] = task
+            if controller is not None:
+                _inprocess_restart_stops[task] = restart_stop
+                controller.register_job_boundary_stop(
+                    job_id, lambda restart_id: _request_inprocess_restart_stop(restart_id, task=task), task,
+                )
         except BaseException as exc:
             scheduling_error = f"Bulk apply scheduling failed: {exc}"
             payload["status"] = "failed"
@@ -16088,7 +16234,7 @@ async def _system_cache_refresh_impl() -> dict:
 #   role=⚡ nexus_ping(),
 #   slice_labels=nexus-loading-flow,
 #   kind=ast,
-#   comment=Pure-Python no-op MCP tool for venv/install validation. Proves package import + FastMCP tool registration + JSON-RPC dispatch all work end-to-end without touching any external system.,
+#   comment=Pure-Python health/install validation with the immutable startup source identity and current daemon phase; no per-ping metadata scan cache read refresh API call or WebSocket activity.,
 # ]
 async def _system_ping_impl() -> dict:
     """Lightweight liveness and install-validation check.
@@ -16102,8 +16248,8 @@ async def _system_ping_impl() -> dict:
     No external systems are touched:
       - No Workflowy API call.
       - No /nodes-export cache read or refresh.
-      - No filesystem access beyond resolving the loaded package's own
-        ``__file__`` path.
+      - No per-ping filesystem/installer scan beyond resolving the loaded
+        package's own ``__file__`` path; identity was captured at startup.
       - No WebSocket activity.
 
     Use cases:
@@ -16123,6 +16269,10 @@ async def _system_ping_impl() -> dict:
     from pathlib import Path as _Path
 
     import workflowy_mcp as _wfm_pkg
+    from .daemon_identity import installed_identity
+
+    identity = installed_identity()
+    controller = daemon_lifecycle.active_lifecycle()
 
     # Best-effort registered-tool count. FastMCP versions vary in how
     # tools are exposed on the instance; try a few known shapes and fall
@@ -16165,6 +16315,10 @@ async def _system_ping_impl() -> dict:
         "python_version": _sys.version.split()[0],
         "pid": _os.getpid(),
         "registered_tool_count": registered_tool_count,
+        "package_commit": identity.commit,
+        "package_commit_time": identity.commit_time,
+        "daemon": controller.metadata() if controller is not None else None,
+        "identity_warnings": [warning.payload() for warning in identity.warnings],
     }
 
 
@@ -42927,7 +43081,7 @@ _LIGHTNING_ROD_TOOL_DESCRIPTION = (
 #   id=coherence@mcp-operation-boundary,
 #   slice_labels=ra-coherence,ra-workflowy-cache,mci-cache-seams,
 #   kind=ast,
-#   comment=S03 §7.1 MCP-side boundary factory (twin of _ws_cache_boundary): injected into dispatch_operation by every family front; wraps only the handler invocation of cache_backed specs. Cache-free operations never touch it.,
+#   comment=MCP cache-backed handler boundary factory: lifecycle operation accounting spans the same ONE cache adoption through final reset and reuses this task's admitted token; cache-free specs never enter this factory and no active controller means pass-through.,
 # ]
 def _mcp_operation_boundary(canonical_name: str):
     """S03 §7.1: the ONE journal-adoption boundary per cache-backed public op.
@@ -42935,11 +43089,18 @@ def _mcp_operation_boundary(canonical_name: str):
     Injected into :func:`dispatch_operation` by every family front; the
     dispatch kernel wraps only the handler invocation of a ``cache_backed``
     spec in it.  Cache-free operations never touch this factory.
+    Lifetime accounting is outside the existing adoption/reset, not another
+    cache boundary or a new mutation/region authority.
     """
 
     from .coherence.operation_cache import cache_operation_boundary
 
-    return cache_operation_boundary(get_client(), canonical_name)
+    client = get_client()
+    @asynccontextmanager
+    async def accounted():
+        async with daemon_lifecycle.operation_accounting(canonical_name), cache_operation_boundary(client, canonical_name) as snapshot:
+            yield snapshot
+    return accounted()
 
 
 # @beacon[

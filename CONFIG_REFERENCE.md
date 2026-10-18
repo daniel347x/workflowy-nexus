@@ -93,7 +93,13 @@ A handful of fields can be overridden via environment variables at server startu
 | `WORKFLOWY_WS_PORT` | `websocket.port` |
 | `WORKFLOWY_WS_RECONNECT_DELAY_MS` | `timing.websocketReconnectDelayMs` |
 | `WORKFLOWY_CARTO_JOBS_POLL_INTERVAL_MS` | `timing.cartoJobsPollIntervalMs` |
+| `WORKFLOWY_MCP_DAEMON_DRAIN_TIMEOUT_S` | Seconds; default/floor 3600, lengthenable without an upper cap. Effective max with finite positive `WORKFLOWY_MCP_SHIM_CALL_TIMEOUT_S` and the requesting shim's call/drain bound. Invalid/short values warn and use the safe floor. Expiry cancels the restart attempt, never admitted work; the daemon resumes admitting. |
 | `WORKFLOWY_MCP_TEST_ALLOW_WSL_SERVER=1` | Test suite only: exact value `1` skips only the WSL full-server/broker refusal, never the writer guard or WSL classification. Not a deployment flag. |
+
+The existing shim call timeout remains 900 seconds by default (`0` disables it);
+the spawn timeout remains 90 seconds. Neither shortens the drain bound. Attach
+and control waits allow the effective drain bound plus two spawn budgets; the
+ordinary forwarded-call timeout keeps its existing meaning.
 
 ## Validation
 

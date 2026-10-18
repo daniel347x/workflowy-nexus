@@ -143,15 +143,19 @@ def test_exact_override_still_loses_to_real_held_guard():
 def test_wsl_shim_is_not_refused(monkeypatch):
     from workflowy_mcp import daemon, shim
     from fastmcp.server.providers import proxy
+    scenario = Scenario.create()
+    scenario.install_environment(monkeypatch)
     monkeypatch.delenv(bootstrap.TEST_ALLOW_WSL_ENV, raising=False)
     monkeypatch.setattr(bootstrap, "is_wsl", lambda **kw: True)
     calls = []
     class FakeProxy:
         def __init__(self, **kwargs):
+            self.middleware = kwargs.get("middleware", [])
             calls.append(("proxy", kwargs["identity"]))
         def run(self, **kwargs):
             calls.append(("serve", kwargs["transport"]))
     monkeypatch.setattr(daemon, "ensure_daemon_running", lambda: True)
+    monkeypatch.setattr(daemon, "is_daemon_listening", lambda: True)
     monkeypatch.setattr(daemon, "shared_token", lambda: "n06-fake-broker-token")
     monkeypatch.setattr(proxy, "FastMCPProxy", FakeProxy)
     shim.main()

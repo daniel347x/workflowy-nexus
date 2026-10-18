@@ -402,7 +402,7 @@ def test_websocket_handler_task_dispatches_refresh_through_spawn_helper(monkeypa
 
 
 def test_websocket_handler_source_has_no_inline_refresh_await():
-    """§6.4(a) / DoD 8, mechanically: inside websocket_handler the two handler
+    """§6.4(a) / DoD 8: in the one work dispatcher the two handler
     identifiers occur exactly once each, as the first argument of
     `_spawn_ws_result_handler(...)` which is the sole argument of
     `create_isolated_context_task(...)`; `await _handle_refresh_` is absent."""
@@ -410,6 +410,7 @@ def test_websocket_handler_source_has_no_inline_refresh_await():
 
     source = inspect.getsource(srv.websocket_handler)
     assert "await _handle_refresh_" not in source
+    source = inspect.getsource(srv._dispatch_ws_work)
     assert source.count("_handle_refresh_file_node") == 1
     assert source.count("_handle_refresh_folder_node") == 1
 
@@ -434,7 +435,7 @@ def test_websocket_handler_source_has_no_inline_refresh_await():
     # U4 (WS reader loop) extended the helper family with the four long
     # handlers whose inline failure frame was the SAME generic shape; the
     # map lock stays complete (every _spawn_ws_result_handler spawn inside
-    # websocket_handler, named with its result_action).
+    # _dispatch_ws_work, named with its result_action).
     assert helper_spawns == {
         "_handle_refresh_file_node": "refresh_file_node_result",
         "_handle_refresh_folder_node": "refresh_folder_node_result",

@@ -581,5 +581,44 @@ subprocess.Popen([sys.executable, "-c", code, str(root)])
         prefix + "def admit_carto_job_locked(): return asyncio.to_thread(lambda: registry_held_keys())",
     ):
         assert _held_consult_offenders([lock_def, ("workflowy_mcp/carto_job_governance.py", shape)])
+    # JZO30P: a second READ is only the named, synchronous, read-only N06
+    # observer, registered once by lifespan. It is never a second admission gate.
+    observer_source = prefix + '''
+def _node_locks_drain_busy() -> bool:
+    return bool(registry_held_keys())
+
+async def lifespan(app):
+    controller.register_drain_probe("node_locks", _node_locks_drain_busy)
+'''
+    registered = [lock_def, ("workflowy_mcp/carto_job_governance.py", valid),
+                  ("workflowy_mcp/server.py", observer_source)]
+    assert _held_consult_offenders(registered) == []
+    extra_callers = (
+        "def elsewhere(): return registry_held_keys()",
+        "from .mutation_locks import registry_held_keys as read_held\ndef elsewhere(): return read_held()",
+        "from . import mutation_locks as locks\ndef elsewhere(): return locks.registry_held_keys()",
+        'from . import mutation_locks as locks\nread_held = getattr(locks, "registry_held_keys")\ndef elsewhere(): return read_held()',
+        'from . import mutation_locks as locks\nlookup = getattr\nread_held = lookup(locks, "registry_held_keys")\ndef elsewhere(): return read_held()',
+        'import importlib\nlocks = importlib.import_module("workflowy_mcp.mutation_locks")\ndef elsewhere(): return getattr(locks, "registry_held_keys")()',
+        'from . import mutation_locks as locks\ndef elsewhere(field): return getattr(locks, field)()',
+        'def elsewhere(): return getattr(__import__("workflowy_mcp.mutation_locks", fromlist=["registry_held_keys"]), "registry_held_keys")()',
+        "def elsewhere(): return asyncio.to_thread(registry_held_keys)",
+        "async def elsewhere(): return await registry_held_keys()",
+        "def decide_admission(): return _node_locks_drain_busy()",
+        "from .server import _node_locks_drain_busy as busy\ndef decide_admission(): return busy()",
+    )
+    for extra in extra_callers:
+        assert _held_consult_offenders([*registered[:2], ("workflowy_mcp/server.py", observer_source + "\n" + extra)])
+    for changed in (
+        observer_source.replace('return bool(registry_held_keys())', 'return False'),
+        observer_source.replace('return bool(registry_held_keys())', 'region = mutation_node_locks("node")\n    return bool(registry_held_keys())'),
+        observer_source.replace('def _node_locks_drain_busy()', 'async def _node_locks_drain_busy()').replace('registry_held_keys())', 'await registry_held_keys())'),
+        observer_source + '\ndef _node_locks_drain_busy():\n    return bool(registry_held_keys())\n',
+        observer_source.replace('controller.register_drain_probe("node_locks", _node_locks_drain_busy)', 'pass'),
+        observer_source.replace('controller.register_drain_probe("node_locks", _node_locks_drain_busy)', 'controller.register_drain_probe("node_locks", _node_locks_drain_busy)\n    controller.register_drain_probe("node_locks", _node_locks_drain_busy)'),
+    ):
+        assert _held_consult_offenders([*registered[:2], ("workflowy_mcp/server.py", changed)])
+    second_admission = valid.replace("    return held", "    second = registry_held_keys()\n    return held")
+    assert _held_consult_offenders([lock_def, ("workflowy_mcp/carto_job_governance.py", second_admission), registered[2]])
     assert _retired_offenders_in(_source_pairs()) == []
     assert _held_consult_offenders(_source_pairs()) == []

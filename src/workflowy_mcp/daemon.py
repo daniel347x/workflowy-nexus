@@ -4,7 +4,7 @@
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=span,
 #   show_span=true,
-#   comment=The one Workflowy MCP execution domain as a standalone Streamable-HTTP listener; stdio shims and HTTP-native hosts both attach here,
+#   comment=One guarded HTTP execution domain with an owned non-cutting uvicorn runner; shims use their unchanged local installation and retry only an own guard-busy child within the spawn budget.,
 # ]
 """Single-daemon HTTP transport for the Workflowy MCP server.
 
@@ -38,10 +38,17 @@ supplied. The daemon binds ``0.0.0.0`` by default (so WSL can reach it at the
 Windows gateway IP, exactly like the broker) and relies on the bearer token
 for access control; set ``WORKFLOWY_MCP_HTTP_ALLOWED_HOSTS`` to opt into an
 explicit allow-list.
+
+The HTTP entry owns its uvicorn.Server rather than using FastMCP's timed
+shutdown runner. It preserves FastMCP's app and reference-counted lifespan;
+an active full-server lifecycle can request exit only after quiescence, with
+no graceful-shutdown task cut. A disappearing listener is not lock-release
+proof: cold-start retries observe only an own child's guard-busy exit.
 """
 
 from __future__ import annotations
 
+import asyncio
 import os
 import socket
 import subprocess
@@ -178,19 +185,21 @@ def _log(msg: str) -> None:
 #   role=ensure_daemon_running(): probe-or-spawn the detached singleton daemon (the broker pattern applied to the server),
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=Spawns `python -m workflowy_mcp --transport http` with the SAME interpreter/env (no second uv resolution; inherits WORKFLOWY_API_KEY / WORKFLOWY_NEXUS_CONFIG from the host blob); on Windows in its own visible console so the human sees it like the broker,
+#   comment=Spawns with the SAME interpreter argv env and console/session flags; retains only its own child and retries exit 75 with bounded 0.5-to-5-second backoff while probing for the winning listener; other exits are not relaunched.,
 # ]
 def ensure_daemon_running(*, wait: bool = True, timeout_s: float | None = None) -> bool:
     """Make sure the single HTTP daemon is up; spawn it detached if not.
 
     Returns True once the daemon accepts connections (or immediately if it
-    already did). Returns False if a spawn was attempted but the port never
-    answered within ``timeout_s`` (default 90 s -- a cold start loads the
-    ~30k-node cache and dials the broker).
+    already did). Returns False on spawn/other child-start failure, or if no
+    listener answered within ``timeout_s`` (default 90 s -- a cold start loads
+    the nodes cache and dials the broker).
 
-    Race-safe by construction: if two shims start at once and both spawn, the
-    loser's uvicorn fails to bind and exits; the shim only cares that *someone*
-    is listening.
+    Racing starts are decided by the lifetime writer guard before bootstrap.
+    A closed old port does not prove that guard has been released: observe
+    only our own child's exit 75, then retry with bounded backoff while still
+    probing for a winner. Readiness here is only TCP; the shim subsequently
+    negotiates and verifies the actual daemon identity before forwarding.
     """
     if is_daemon_listening():
         return True
@@ -203,56 +212,74 @@ def ensure_daemon_running(*, wait: bool = True, timeout_s: float | None = None) 
     env = dict(os.environ)
     env[TRANSPORT_ENV_VAR] = "http"
 
-    popen_kwargs: dict[str, Any] = {
-        "stdin": subprocess.DEVNULL,
-        "env": env,
-        "close_fds": True,
-    }
-    if sys.platform == "win32":
-        # Own console window (human-visible, closable == stop) + own process
-        # group so Ctrl+C in the host's window never reaches the daemon.
-        popen_kwargs["creationflags"] = (
-            getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        )
-        # Inherit stdout/stderr into the new console (do not redirect).
-    else:
-        # POSIX: detach into its own session; send output to the shared log dir.
-        popen_kwargs["start_new_session"] = True
-        out: Any = subprocess.DEVNULL
-        try:
-            from workflowy_mcp.broker_protocol import ensure_log_dir, log_dir
-
-            if ensure_log_dir() is not None:
-                out = open(os.path.join(log_dir(), "workflowy-mcp-daemon.log"), "a", encoding="utf-8")
-        except Exception:  # noqa: BLE001
-            out = subprocess.DEVNULL
-        popen_kwargs["stdout"] = out
-        popen_kwargs["stderr"] = subprocess.STDOUT if out is not subprocess.DEVNULL else subprocess.DEVNULL
-
-    _log(f"no daemon on {http_dial_host()}:{http_port()} -- spawning: {' '.join(cmd)}")
-    try:
-        subprocess.Popen(cmd, **popen_kwargs)
-    except Exception as exc:  # noqa: BLE001
-        _log(f"could not spawn daemon: {exc}")
-        return False
-    finally:
-        out_handle = popen_kwargs.get("stdout")
-        if hasattr(out_handle, "close"):
+    def spawn() -> subprocess.Popen | None:
+        # Reopen the same POSIX log destination for each own-child retry.
+        popen_kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "env": env,
+            "close_fds": True,
+        }
+        if sys.platform == "win32":
+            # Own console + process group; host Ctrl+C never reaches daemon.
+            popen_kwargs["creationflags"] = (
+                getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            )
+        else:
+            popen_kwargs["start_new_session"] = True
+            out: Any = subprocess.DEVNULL
             try:
-                out_handle.close()
-            except Exception:  # noqa: BLE001
-                pass
+                from workflowy_mcp.broker_protocol import ensure_log_dir, log_dir
 
+                if ensure_log_dir() is not None:
+                    out = open(os.path.join(log_dir(), "workflowy-mcp-daemon.log"), "a", encoding="utf-8")
+            except Exception:  # noqa: BLE001
+                out = subprocess.DEVNULL
+            popen_kwargs["stdout"] = out
+            popen_kwargs["stderr"] = subprocess.STDOUT if out is not subprocess.DEVNULL else subprocess.DEVNULL
+
+        _log(f"no daemon on {http_dial_host()}:{http_port()} -- spawning: {' '.join(cmd)}")
+        try:
+            return subprocess.Popen(cmd, **popen_kwargs)
+        except Exception as exc:  # noqa: BLE001
+            _log(f"could not spawn daemon ({type(exc).__name__})")
+            return None
+        finally:
+            out_handle = popen_kwargs.get("stdout")
+            if hasattr(out_handle, "close"):
+                try:
+                    out_handle.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    deadline = time.monotonic() + timeout
+    child = spawn()
+    if child is None:
+        return False
     if not wait:
         return True
 
-    deadline = time.monotonic() + timeout
+    delay, retry_at = 0.5, None
     while time.monotonic() < deadline:
         if is_daemon_listening():
             _log(f"daemon is up at {daemon_url()}")
             return True
-        time.sleep(0.5)
+        if child is not None:
+            code = child.poll()
+            if code == 75:
+                child = None
+                retry_at = time.monotonic() + delay
+                delay = min(delay * 2, 5.0)
+            elif code is not None:
+                _log(f"daemon child exited {code} before readiness; not relaunching")
+                return False
+        elif retry_at is not None and time.monotonic() >= retry_at:
+            child = spawn()
+            if child is None:
+                return False
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(0.5, remaining))
     _log(f"daemon did not start listening within {timeout:.0f}s")
     return False
 
@@ -262,14 +289,14 @@ def ensure_daemon_running(*, wait: bool = True, timeout_s: float | None = None) 
 #   role=run_http_daemon(): attach bearer auth and run the FastMCP app as the Streamable-HTTP daemon,
 #   slice_labels=nexus-loading-flow,nexus--daemon,
 #   kind=ast,
-#   comment=The transport switch itself: same `mcp` object server.py builds, same lifespan, different transport; auth is attached here so server.py construction is untouched,
+#   comment=Keeps shared-token acquisition and bearer auth at the existing entry then runs the same FastMCP app through the sole owned HTTP runner; no legacy mcp.run(http) path remains.,
 # ]
 def run_http_daemon(mcp: Any) -> None:
     """Run ``mcp`` (the server's FastMCP instance) as the HTTP daemon.
 
-    Blocks until the process exits. Everything about the server -- tools,
-    lifespan, broker membership, Cartographer watchers -- is unchanged; only
-    the transport differs.
+    Keep token acquisition at its unchanged pre-lifespan site. The owned
+    async runner retains the existing app and reference-counted lifespan,
+    while automatic restart can exit only after the controller drains work.
     """
     from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 
@@ -293,7 +320,51 @@ def run_http_daemon(mcp: Any) -> None:
         f"starting Streamable-HTTP daemon on {run_kwargs['host']}:{run_kwargs['port']}"
         f"{run_kwargs['path']} (clients dial {daemon_url()}; bearer token required)"
     )
-    mcp.run(transport="http", **run_kwargs)
+    asyncio.run(run_http_daemon_async(mcp, token=token, **run_kwargs))
+
+
+# @beacon[
+#   id=daemon@run-http-async,
+#   role=run_http_daemon_async: sole owned HTTP runner and safe-exit callback,
+#   slice_labels=nexus-loading-flow,nexus--daemon,
+#   kind=ast,
+#   comment=Mirrors FastMCP Host/Origin app setup and its reference-counted lifespan around uvicorn.serve; graceful shutdown has no timer cut and only the drained lifecycle coordinator requests should_exit.,
+# ]
+async def run_http_daemon_async(
+    mcp: Any, *, token: str, host: str, port: int, path: str,
+    allowed_hosts: list[str] | None = None, stateless_http: bool | None = None,
+) -> None:
+    """Serve the authenticated existing app, preserving FastMCP transport policy."""
+    import fastmcp
+    import uvicorn
+    from fastmcp.server.mixins.transport import _resolve_allowed_hosts_for_run
+    from fastmcp.utilities.logging import temporary_log_level
+
+    from .daemon_lifecycle import active_lifecycle, install_daemon_control_routes
+
+    protection = fastmcp.settings.http_host_origin_protection
+    resolved_hosts = _resolve_allowed_hosts_for_run(
+        host=host, host_origin_protection=protection, allowed_hosts=allowed_hosts,
+        configured_allowed_hosts=fastmcp.settings.http_allowed_hosts,
+    )
+    install_daemon_control_routes(mcp, token, path.rstrip("/") + "/_nexus/restart")
+    app = mcp.http_app(
+        path=path, transport="http", stateless_http=stateless_http,
+        host_origin_protection=protection, allowed_hosts=resolved_hosts,
+    )
+    with temporary_log_level(None):
+        async with mcp._lifespan_manager():
+            config = uvicorn.Config(
+                app, host=host, port=port, log_level=fastmcp.settings.log_level.lower(),
+                lifespan="on", timeout_graceful_shutdown=None, ws="websockets-sansio",
+            )
+            server = uvicorn.Server(config)
+            controller = active_lifecycle()
+            if controller is not None:
+                def request_exit() -> None:
+                    server.should_exit = True
+                controller.set_exit_callback(request_exit)
+            await server.serve()
 # @beacon-close[
 #   id=daemon@module,
 # ]

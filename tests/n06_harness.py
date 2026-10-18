@@ -1,4 +1,4 @@
-"""N06a isolated real-process entries; only external Workflowy/broker work is fake.
+"""N06 isolated real-process entries; only external Workflowy/broker work is fake.
 
 Faults are fixture arguments, never production environment settings. The
 optional N06_TEST_MUTATION variable is consumed only by these tests to obtain
@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -51,6 +53,10 @@ class Scenario:
         config = root / "fake.config.json"
         config.write_text(json.dumps({"schemaVersion": 1, "paths": {"cartographerJobsDir": str(root / "configured-jobs")}}), encoding="utf-8")
         env = {
+            # The SDK's stdio environment is a whitelist, not os.environ.copy.
+            # Pin child encoding too, including Windows redirected stderr logs.
+            "PYTHONUTF8": "1",
+            "PYTHONIOENCODING": "utf-8",
             "WORKFLOWY_MCP_TEST_RUNTIME_DIR": str(root / "runtime"),
             "WORKFLOWY_NEXUS_CONFIG": str(config),
             "WORKFLOWY_API_KEY": FAKE_KEY,
@@ -58,12 +64,17 @@ class Scenario:
             "WORKFLOWY_BROKER_TOKEN": "n06-fake-broker-token",
             "WORKFLOWY_BROKER_TOKEN_FILE": str(root / "never-read-token"),
             "WORKFLOWY_BROKER_HOST": "127.0.0.1",
+            "WORKFLOWY_BROKER_DIAL_HOST": "127.0.0.1",
             "WORKFLOWY_BROKER_PORT": str(ephemeral_port()),
             "WORKFLOWY_MCP_HTTP_HOST": "127.0.0.1",
             "WORKFLOWY_MCP_HTTP_PORT": str(ephemeral_port()),
             "WORKFLOWY_MCP_HTTP_PATH": "/mcp",
             "WORKFLOWY_MCP_HTTP_STATELESS": "1",
             "WORKFLOWY_MCP_HTTP_DIAL_HOST": "127.0.0.1",
+            "WORKFLOWY_MCP_BEARER": "n06-fake-broker-token",
+            "WORKFLOWY_MCP_SHIM_CALL_TIMEOUT_S": "900",
+            "WORKFLOWY_MCP_DAEMON_SPAWN_TIMEOUT_S": "90",
+            "WORKFLOWY_MCP_DAEMON_DRAIN_TIMEOUT_S": "3600",
             "WORKFLOWY_MCP_PROFILE": "consolidated",
             "WORKFLOWY_MCP_TEST_ALLOW_WSL_SERVER": "1",
             "WORKFLOWY_FILE_LOGGING": "0",
@@ -85,6 +96,68 @@ class Scenario:
 
     def environment(self, **updates: str) -> dict[str, str]:
         return {**self.env, **updates}
+
+    def install_environment(self, monkeypatch) -> None:
+        """Override inherited live endpoints/credentials before in-process N06 work."""
+        for name, value in self.env.items():
+            monkeypatch.setenv(name, value)
+        self.assert_endpoint()
+
+    def assert_endpoint(self) -> None:
+        """No N06 connect may use the exported Windows endpoint or live ports."""
+        from workflowy_mcp.daemon import daemon_url
+
+        port = int(self.env["WORKFLOWY_MCP_HTTP_PORT"])
+        assert port not in (8765, 8766)
+        assert daemon_url() == f"http://127.0.0.1:{port}/mcp"
+
+    def installation_overlay(self, name: str, *, commit: str, source_time: int) -> Path:
+        """Real package overlay/stamp, not a production fake-identity setting."""
+        source = Path(__file__).resolve().parents[1] / "src" / "workflowy_mcp"
+        overlay = self.lane("install-" + name)
+        shutil.copytree(source, overlay / "workflowy_mcp", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        (overlay / "workflowy_mcp" / "_build_identity.py").write_text(
+            f"SOURCE_IDENTITY_SCHEMA=1\nSOURCE_COMMIT={commit!r}\nSOURCE_COMMIT_TIME={source_time}\nSOURCE_IDENTITY_KIND='git'\n", encoding="utf-8",
+        )
+        distribution = overlay / "workflowy_nexus_mcp_tools-1.0.1.dist-info"
+        distribution.mkdir()
+        (distribution / "METADATA").write_text("Metadata-Version: 2.1\nName: workflowy-nexus-mcp-tools\nVersion: 1.0.1\n", encoding="utf-8")
+        (distribution / "direct_url.json").write_text("{}", encoding="utf-8")
+        (overlay / "sitecustomize.py").write_text(RESTART_BOOTSTRAP, encoding="utf-8")
+        if os.environ.get("N06_TEST_MUTATION") == "shim_cached_cold_veto":
+            shim_source = overlay / "workflowy_mcp" / "shim.py"
+            text = shim_source.read_text(encoding="utf-8")
+            old = "allow_spawn = not state.local_is_wsl\n"
+            assert text.count(old) == 1
+            shim_source.write_text(text.replace(old, "allow_spawn = not state.local_is_wsl and (state.instance_id is None or state.replacement_capable)\n"), encoding="utf-8")
+        return overlay
+
+    def overlay_environment(self, overlay: Path) -> dict[str, str]:
+        """Prefer the stamped package, then the checkout's unmodified root helpers.
+
+        sitecustomize runs before ``python -m`` adds the working directory.
+        Native editable installs do not refresh force-included root modules;
+        an overlay must not accidentally load those stale installed copies.
+        """
+        repo = Path(__file__).resolve().parents[1]
+        return self.environment(
+            PYTHONPATH=os.pathsep.join((str(overlay), str(repo / "tests"), str(repo))),
+            _N06_OVERLAY_LANE=str(self.lane("upgrade")),
+        )
+
+    def start_overlay(self, environment: dict[str, str]) -> subprocess.Popen[str]:
+        """Keep the actual package process handle on Windows as well as POSIX.
+
+        An exec trampoline cannot supply the same process-death evidence on
+        Windows. This child is the real package HTTP entry, not a new runner.
+        """
+        process = subprocess.Popen(
+            [sys.executable, "-m", "workflowy_mcp", "--transport", "http"],
+            env={**os.environ, **environment}, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, close_fds=True,
+        )
+        drain_output(process)
+        return process
 
     def start(self, name: str, entry: str = "http", *, fault: str = "", **updates: str) -> subprocess.Popen[str]:
         fault = fault or os.environ.get("N06_TEST_MUTATION", "")
@@ -170,6 +243,7 @@ def cleanup(process: subprocess.Popen[str]) -> None:
 # Executed only by the suite, with fake credentials and private runtime/home.
 CHILD = r'''
 import asyncio, ast, io, json, os, runpy, subprocess, sys, time
+started_at = time.perf_counter()
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -278,6 +352,7 @@ async def startup(self, *args, **kwargs):
     await real_startup(self, *args, **kwargs)
     if self.started:
         record("service")
+        (lane / "cold-start.json").write_text(json.dumps({"seconds": time.perf_counter() - started_at}), encoding="utf-8")
         ready()
 uvicorn.Server.startup = startup
 
@@ -294,6 +369,13 @@ def install(namespace):
         def __init__(self, config, **kw):
             record("client")
             self.config = config
+            snapshot = os.environ.get('_N06_SYNTHETIC_SNAPSHOT')
+            if snapshot:
+                from coherence_harness import make_boundary_capable
+                nodes = json.loads(Path(snapshot).read_text(encoding='utf-8'))['nodes']
+                make_boundary_capable(self, nodes=nodes)
+                record('cache-bootstrap')
+                (lane / 'node-count').write_text(str(len(self._cache_view_publisher.capture().nodes_by_id)), encoding='utf-8')
         async def close(self):
             record("client-close")
     namespace["WorkFlowyClient"] = FakeClient
@@ -375,4 +457,205 @@ else:
     from workflowy_mcp.__main__ import main
     main(["--transport", entry])
 record("returned")
+'''
+
+
+# Only test-overlay processes load this file. It changes external dependencies
+# and records real authorities; package entries/guard/lifecycle/runner/shim are
+# production code. No daemon identity is supplied through an environment flag.
+RESTART_BOOTSTRAP = r'''
+import asyncio, atexit, json, os, sys, time
+from pathlib import Path
+from workflowy_mcp import daemon, server_bootstrap
+# Every overlay child (including the shim before main) verifies its ACTUAL
+# configured endpoint before any probe, connection or listener is possible.
+assert daemon.http_dial_host() == '127.0.0.1'
+assert daemon.http_port() not in (8765, 8766)
+assert daemon.daemon_url() == f'http://127.0.0.1:{daemon.http_port()}/mcp'
+# Fixture-only platform inputs, independent of inherited WSL shell variables.
+server_bootstrap.is_wsl = lambda **kwargs: os.environ.get('_N06_SHIM_IS_WSL') == '1'
+if os.environ.get('_N06_SHIM_PLATFORM'):
+    from dataclasses import replace
+    from workflowy_mcp import daemon_identity
+    daemon_identity._snapshot = replace(daemon_identity.installed_identity(), platform=os.environ['_N06_SHIM_PLATFORM'])
+if '--transport' in sys.argv and 'http' in sys.argv:
+    server_bootstrap.is_wsl = lambda **kwargs: False
+    from workflowy_mcp import daemon, daemon_identity, daemon_lifecycle
+    lane = Path(os.environ['_N06_OVERLAY_LANE'])
+    assert daemon.http_dial_host() == '127.0.0.1'
+    assert daemon.http_port() not in (8765, 8766)
+    identity = daemon_identity.installed_identity()
+    if os.environ.get('_N06_DAEMON_PLATFORM'):
+        from dataclasses import replace
+        identity = replace(identity, platform=os.environ['_N06_DAEMON_PLATFORM'])
+        daemon_identity._snapshot = identity
+    suffix = identity.commit[0]
+    def record(kind, **fields):
+        with (lane / ('events-' + suffix)).open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps({'kind':kind, 'instance_id':identity.instance_id, **fields}) + '\n')
+    served = False
+    atexit.register(lambda: (lane / ('exited-' + suffix)).write_text('exited', encoding='utf-8') if served else None)
+    original_guard = server_bootstrap.acquire_single_writer_guard
+    def guard(config):
+        try:
+            held = original_guard(config)
+        except SystemExit as error:
+            if error.code == 75:
+                record('guard-busy')
+                (lane / 'guard-busy').write_text('busy', encoding='utf-8')
+            raise
+        record('guard', path=str(held.path))
+        return held
+    server_bootstrap.acquire_single_writer_guard = guard
+    original_request = daemon_lifecycle.DaemonLifecycle.request_restart
+    def request(self, body):
+        status, reply = original_request(self, body)
+        if reply.get('accepted'):
+            record('accepted', restart_id=reply['restart_id'])
+            (lane / 'draining').write_text(reply['restart_id'], encoding='utf-8')
+            if os.environ.get('N06_TEST_MUTATION') == 'restart_early_exit':
+                self._exit_callback()  # fixture-only neutralization of drain-before-exit
+        return status, reply
+    daemon_lifecycle.DaemonLifecycle.request_restart = request
+    import fastmcp, uvicorn
+    fastmcp.settings.show_server_banner = False
+    from coherence_harness import make_boundary_capable
+    from workflowy_mcp import server, broker_protocol, mutation_locks
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
+    broker_protocol.gc_logs = lambda: None
+    server.setup_logging = lambda config: None
+    class FakeClient:
+        def __init__(self, config, **kwargs):
+            self.config = config
+            make_boundary_capable(self, nodes=[{'id':'n06-node','nm':'fake','parent_id':None}])
+            record('bootstrap')
+        async def close(self):
+            record('client-close')
+    server.WorkFlowyClient = FakeClient
+    async def sweep(*args, **kwargs):
+        record('sweep')
+    server._sweep_carto_governance = sweep
+    async def idle():
+        await asyncio.Event().wait()
+    server.connect_to_broker = idle
+    if os.environ.get('_N06_HIDE_RESTART_METADATA') == '1':
+        from fastmcp.server.middleware import Middleware
+        class LegacyNegotiation(Middleware):
+            async def on_initialize(self, context, call_next):
+                result = await call_next(context)
+                return result.model_copy(update={'meta': {key:value for key,value in (result.meta or {}).items() if key != daemon_identity.DAEMON_META_KEY}})
+        # Fixture-only metadata-less peer; keep the real guard/runner/lifespan.
+        server.mcp.middleware.insert(0, LegacyNegotiation())
+    http_server = None
+    async def watcher():
+        deadline = time.monotonic() + 600
+        while not (lane / 'quit').exists():
+            if suffix == 'a' and (lane / 'crash').exists():
+                record('crash')
+                os._exit(73)  # fixture-only abrupt death, no finally/unlock
+            if suffix == 'a' and (lane / 'retire-old').exists():
+                break  # Fixture-only idle legacy daemon disappearance.
+            if time.monotonic() >= deadline:
+                raise RuntimeError('test cleanup barrier timed out')
+            await asyncio.sleep(0.02)
+        # Test cleanup only, not automatic replacement. Automatic exit is the
+        # untouched lifecycle/owned runner's actual coordinator callback.
+        if http_server is not None:
+            http_server.should_exit = True
+    server._carto_jobs_watcher_loop = watcher
+    original_setattr = uvicorn.Server.__setattr__
+    def setattr_server(self, name, value):
+        if name == 'should_exit' and value is True:
+            record('exit-request')
+            (lane / ('exit-request-' + suffix)).write_text('requested', encoding='utf-8')
+        original_setattr(self, name, value)
+    uvicorn.Server.__setattr__ = setattr_server
+    original_startup = uvicorn.Server.startup
+    async def startup(self, *args, **kwargs):
+        global http_server, served
+        await original_startup(self, *args, **kwargs)
+        http_server = self
+        if self.started:
+            served = True
+            public = daemon_lifecycle.active_lifecycle().metadata()
+            record('service', daemon=public, interpreter=sys.executable)
+            (lane / ('ready-' + suffix)).write_text(json.dumps(public), encoding='utf-8')
+    uvicorn.Server.startup = startup
+    if os.environ.get('_N06_HOLD_EXIT') == '1':
+        original_serve = uvicorn.Server.serve
+        async def serve(self, *args, **kwargs):
+            await original_serve(self, *args, **kwargs)
+            (lane / 'port-closed').write_text('closed; guard retained', encoding='utf-8')
+            deadline = time.monotonic() + 300
+            while not (lane / 'release-exit').exists():
+                if time.monotonic() >= deadline:
+                    raise RuntimeError('test guard gap barrier timed out')
+                await asyncio.sleep(0.02)
+        uvicorn.Server.serve = serve
+    @server.mcp.tool(name='n06_test_write')
+    async def write(value: str) -> dict:
+        async with cache_operation_boundary(server.get_client(), 'n06-test-write'):
+            async with mutation_locks.mutation_node_locks('n06-node'):
+                record('effect', value=value)
+                if value == 'held':
+                    (lane / 'effect-held').write_text('sent', encoding='utf-8')
+                    deadline = time.monotonic() + 300
+                    while not (lane / 'release-write').exists():
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError('test write barrier timed out')
+                        await asyncio.sleep(0.02)
+                record('publish', value=value)
+                return {'value':value, 'commit':identity.commit}
+else:
+    # Observe the public base connection seam, never replace negotiation or
+    # expose exception strings/headers. Useful for rare concurrent exit races.
+    from fastmcp.server.providers.proxy import ProxyClient
+    from uuid import uuid4
+    negotiation_log = Path(os.environ['_N06_OVERLAY_LANE']) / ('negotiations-' + uuid4().hex + '.jsonl')
+    original_enter = ProxyClient.__aenter__
+    async def observed_enter(self):
+        try:
+            return await original_enter(self)
+        except BaseException as error:
+            try:
+                pending, seen, types = [error], set(), []
+                while pending:
+                    current = pending.pop()
+                    if id(current) in seen:
+                        continue
+                    seen.add(id(current))
+                    types.append(type(current).__module__ + '.' + type(current).__name__)
+                    pending.extend(child for child in getattr(current, 'exceptions', ()) if isinstance(child, BaseException))
+                    pending.extend(child for child in (current.__cause__, current.__context__) if child is not None)
+                with negotiation_log.open('a', encoding='utf-8') as stream:
+                    stream.write(json.dumps({'exceptions': types, 'listening':daemon.is_daemon_listening()}) + '\n')
+            except Exception:
+                pass
+            raise
+    ProxyClient.__aenter__ = observed_enter
+    original_call = ProxyClient.call_tool_mcp
+    async def observed_call(self, *args, **kwargs):
+        try:
+            return await original_call(self, *args, **kwargs)
+        except BaseException as error:
+            # The production adapter intentionally emits only the honest
+            # unknown-outcome envelope. Keep original failure locations here,
+            # in the isolated fixture, without messages, headers or payloads.
+            pending, seen, failures = [error], set(), []
+            while pending:
+                current = pending.pop()
+                if id(current) in seen:
+                    continue
+                seen.add(id(current))
+                frames, trace = [], current.__traceback__
+                while trace is not None:
+                    frames.append({'function':trace.tb_frame.f_code.co_name,'line':trace.tb_lineno})
+                    trace = trace.tb_next
+                failures.append({'type':type(current).__module__+'.'+type(current).__name__,'frames':frames})
+                pending.extend(child for child in getattr(current, 'exceptions', ()) if isinstance(child, BaseException))
+                pending.extend(child for child in (current.__cause__, current.__context__) if child is not None)
+            with negotiation_log.open('a', encoding='utf-8') as stream:
+                stream.write(json.dumps({'forward_failure':failures}) + '\n')
+            raise
+    ProxyClient.call_tool_mcp = observed_call
 '''

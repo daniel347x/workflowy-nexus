@@ -325,4 +325,5 @@ def test_no_inline_scan_remains_in_the_reader_loop():
 
     source = inspect.getsource(srv.websocket_handler)
     assert "_scan_carto_job_files" not in source
+    source = inspect.getsource(srv._dispatch_ws_work)
     assert "_carto_list_jobs_poll(websocket)" in source
