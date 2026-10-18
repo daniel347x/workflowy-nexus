@@ -193,7 +193,7 @@ from .mutation_locks import (
     MutationSerializationTimeoutError,
     MutationSerializationConflictError,
     mutation_region_locks,
-    registry_held_keys,
+    registry_held_regions,
 )
 from .mutation_lease_governance import (
     MutationRegion, MutationRegionError, ReservedMutationParent,
@@ -9945,8 +9945,14 @@ async def connect_to_broker():
         backoff = min(backoff_max, backoff * 2)
 
 
+# @beacon[
+#   id=daemon-lifecycle@typed-region-drain-probe,
+#   slice_labels=mci-lock-plane,ra-carto-jobs,nexus--daemon,
+#   kind=ast,
+#   comment=The one registered synchronous read-only region drain observer; every actual typed hold counts including AP-core and special-parent-only holds with no ordinary work token; no admission consult or ownership decision.,
+# ]
 def _node_locks_drain_busy() -> bool:
-    return bool(registry_held_keys())
+    return bool(registry_held_regions().regions)
 
 
 # @beacon[

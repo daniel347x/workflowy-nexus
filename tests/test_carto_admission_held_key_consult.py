@@ -622,11 +622,11 @@ subprocess.Popen([sys.executable, "-c", code, str(root)])
         prefix + "def admit_carto_job_locked(): return asyncio.to_thread(lambda: registry_held_regions())",
     ):
         assert _held_consult_offenders([lock_def, ("workflowy_mcp/carto_job_governance.py", shape)])
-    # JZO30P: a second READ is only the named, synchronous, read-only N06
-    # observer, registered once by lifespan. It is never a second admission gate.
-    observer_source = "from .mutation_locks import registry_held_keys\n" + '''
+    # JZO30P / N07 CF37: the second READ is only the named synchronous typed
+    # drain observer, registered once by lifespan; never a second admission gate.
+    observer_source = "from .mutation_locks import registry_held_regions\n" + '''
 def _node_locks_drain_busy() -> bool:
-    return bool(registry_held_keys())
+    return bool(registry_held_regions().regions)
 
 async def lifespan(app):
     controller.register_drain_probe("node_locks", _node_locks_drain_busy)
@@ -653,10 +653,11 @@ async def lifespan(app):
         typed = extra.replace("registry_held_keys", "registry_held_regions")
         assert _held_consult_offenders([*registered[:2], ("workflowy_mcp/server.py", observer_source + "\n" + typed)])
     for changed in (
-        observer_source.replace('return bool(registry_held_keys())', 'return False'),
-        observer_source.replace('return bool(registry_held_keys())', 'region = mutation_node_locks("node")\n    return bool(registry_held_keys())'),
-        observer_source.replace('def _node_locks_drain_busy()', 'async def _node_locks_drain_busy()').replace('registry_held_keys())', 'await registry_held_keys())'),
-        observer_source + '\ndef _node_locks_drain_busy():\n    return bool(registry_held_keys())\n',
+        observer_source.replace('return bool(registry_held_regions().regions)', 'return False'),
+        observer_source.replace('return bool(registry_held_regions().regions)', 'region = mutation_node_locks("node")\n    return bool(registry_held_regions().regions)'),
+        observer_source.replace('def _node_locks_drain_busy()', 'async def _node_locks_drain_busy()').replace('registry_held_regions().regions)', 'await registry_held_regions().regions)'),
+        observer_source + '\ndef _node_locks_drain_busy():\n    return bool(registry_held_regions().regions)\n',
+        observer_source.replace('registry_held_regions', 'registry_held_keys').replace('().regions', '()'),
         observer_source.replace('controller.register_drain_probe("node_locks", _node_locks_drain_busy)', 'pass'),
         observer_source.replace('controller.register_drain_probe("node_locks", _node_locks_drain_busy)', 'controller.register_drain_probe("node_locks", _node_locks_drain_busy)\n    controller.register_drain_probe("node_locks", _node_locks_drain_busy)'),
     ):

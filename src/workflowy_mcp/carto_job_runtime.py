@@ -111,12 +111,12 @@ class CartoJobControl:
 
 @dataclass(eq=False)
 class CartoJobContext:
-    """One task's paths, progress and diagnostics; never read by a CPU worker."""
+    """One task's paths, job_control and diagnostics; never read by a CPU worker."""
 
     job_file: Path
     job_dir: Path
     log_file: Path | None
-    control: CartoJobControl
+    job_control: CartoJobControl
     progress: dict[str, Any] = field(default_factory=dict)
     warnings: list[Any] = field(default_factory=list)
     errors: list[Any] = field(default_factory=list)
@@ -148,7 +148,7 @@ _Result = TypeVar("_Result")
 #   id=carto-runtime@run-carto-cpu,
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=Runs data-only CPU or job-local disk work on the default thread executor in an empty Context; joins the exact future despite repeated waiter cancellation before observing a safe user stop; Python failures remain latched on the owning control and threads provide no native-crash isolation.,
+#   comment=Runs data-only CPU or job-local disk work on the default thread executor in an empty Context; loop-only job_control tracks the exact future joined despite repeated waiter cancellation before a safe user stop; Python failures remain latched and threads provide no native-crash isolation.,
 # ]
 async def run_carto_cpu(
     phase: str, function: Callable[..., _Result], *data_args: Any, **data_kwargs: Any,
@@ -158,13 +158,14 @@ async def run_carto_cpu(
     Callers pass plain/owned data or immutable view references, never a live
     client, publisher, registry, HTTP callback or mutable task table. The fresh
     empty worker Context cannot borrow an operation, grant or job control.
+    The context's job_control is loop-owned data, never an HTTP control callable.
     No task, pool, deadline, polling policy or background writer is created.
     A cooperative request does not stop a thread: it is observed only after
     that thread has finished. Restart stops remain the caller's group/phase
     boundary, not this user-cancellation return boundary.
     """
     context = current_carto_job_context()
-    control = context.control if context is not None else None
+    control = context.job_control if context is not None else None
     if control is not None:
         if asyncio.current_task() is not control.task:
             raise RuntimeError("Cartographer CPU work must be awaited by its owning task")

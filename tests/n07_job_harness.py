@@ -72,4 +72,4 @@ class ThreadGate:
 
 def job_context(path, control):
     from workflowy_mcp.carto_job_runtime import CartoJobContext
-    return CartoJobContext(path / "job.json", path, path / "job.log", control)
+    return CartoJobContext(path / "job.json", path, path / "job.log", job_control=control)

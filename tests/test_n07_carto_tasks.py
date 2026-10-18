@@ -48,7 +48,7 @@ async def test_runtime_scope_is_task_local_and_resets(scrubbed_runtime):
     assert runtime.current_carto_job_context() is None
     async def own(context, waits):
         assert runtime.current_carto_job_context() is None
-        context.control.task = asyncio.current_task()
+        context.job_control.task = asyncio.current_task()
         with runtime.carto_job_scope(context):
             assert runtime.current_carto_job_context() is context
             context.progress["own"] = str(context.job_dir)
@@ -124,3 +124,56 @@ async def test_runtime_cpu_latches_failure_before_broad_catch(scrubbed_runtime, 
         assert control.cpu_future is None
         assert await runtime.run_carto_cpu("subsequent-data", sum, (2, 3)) == 5
         assert control.cpu_failure == ("parse", failure), "later work erased the failure latch"
+
+
+@pytest.mark.parametrize("regime,requested,override,expected", [
+    ("standard", "symbol", None, "file"),
+    ("standard", "file", None, "file"),
+    ("standard", "folder", None, "folder"),
+    ("standard", "vault", None, "vault"),
+    ("standard", "inner-symbol", None, "inner-file"),
+    ("standard", "alias-note", None, "alias-note"),
+    ("standard", "alias-parent", None, "file"),
+    ("standard", "nontext-note", None, "file"),
+    ("standard", "symbol", "/n07-fixture/temporary.md", "symbol"),
+    ("standard", "symbol", "   ", "file"),
+    ("temp_override", "symbol", None, "symbol"),
+    ("persistent_new", "symbol", None, "symbol"),
+    ("standard", "missing", None, "missing"),
+    ("standard", "broken", None, "broken"),
+    ("standard", "cycle-a", None, "cycle-a"),
+])
+def test_refresh_root_resolver_preserves_bounded_existing_rules(
+    scrubbed_runtime, monkeypatch, regime, requested, override, expected,
+):
+    """Effective FILE root selection preserves H's pure, keyed ancestor rules."""
+    from types import MappingProxyType
+    from n05_region_harness import LookupOnlyMap, node_uuid
+    from workflowy_mcp.client import api_client_nexus as nexus
+
+    parents = {"vault": None, "folder": "vault", "file": "folder", "scope": "file",
+               "symbol": "scope", "inner-file": "file", "inner-symbol": "inner-file",
+               "alias-note": "file", "alias-parent": "file", "nontext-note": "file",
+               "broken": "missing", "cycle-a": "cycle-b", "cycle-b": "cycle-a"}
+    rows = {node_uuid(name): {"id": node_uuid(name), "note": "",
+                             "parent_id": node_uuid(parent) if parent else None}
+            for name, parent in parents.items()}
+    for name, note in {"vault": "Root: /n07-fixture", "folder": "Path: pkg",
+                       "file": "Path: module.py", "inner-file": "Path: nested.md"}.items():
+        rows[node_uuid(name)]["note"] = note
+    rows[node_uuid("alias-note")]["no"] = "Path: compact.py"
+    rows[node_uuid("alias-parent")]["parentId"] = rows[node_uuid("alias-parent")].pop("parent_id")
+    rows[node_uuid("nontext-note")]["note"] = 7
+    borrowed = LookupOnlyMap(MappingProxyType(rows))
+    def forbidden(*args, **kwargs):
+        raise AssertionError("pure root proof performed disk, client or path-resolution work")
+    with monkeypatch.context() as patch:
+        patch.setattr(nexus.os.path, "exists", forbidden)
+        patch.setattr(nexus.os.path, "isdir", forbidden)
+        patch.setattr(nexus, "resolve_cartographer_path_from_node", forbidden)
+        patch.setattr(nexus, "export_nodes_impl", forbidden)
+        actual = nexus._resolve_carto_refresh_root(
+            borrowed, node_uuid(requested), source_regime=regime, source_path_override=override,
+        )
+    assert actual == node_uuid(expected), "refresh selected the wrong effective graph root"
+    assert borrowed.lookups <= 4, "root proof was not bounded to the ancestor chain"

@@ -6611,6 +6611,43 @@ def repository_view_heading_kind(heading: str) -> str | None:
     return word or None
 
 
+# @beacon[
+#   id=carto-runtime@resolve-refresh-root,
+#   slice_labels=ra-carto-jobs,ra-reconcile,nexus-path-resolution-logic,
+#   kind=ast,
+#   comment=Pure bounded ancestor selector for FILE refresh execution and job-region proof; selects the first Path-bearing ancestor with legacy note/parent aliases and cycle or missing fallback; materialization and temporary overrides keep their original target and directory routing stays in the existing refresher.,
+# ]
+def _resolve_carto_refresh_root(
+    nodes_by_id: Mapping[str, Mapping[str, Any]], requested_root: str, *,
+    source_regime: str, source_path_override: str | None,
+) -> str:
+    """Return the effective full UUID without a cache walk, disk probe or I/O.
+
+    Callers supply already-resolved UUIDs. Preserve the existing first
+    ``Path:``-bearing ancestor rule, including compact export aliases and
+    requested-root fallback on a missing parent or a cycle. A materialized
+    target must be protected before preparation installs its own header;
+    never redirect that target into an older enclosing mapped FILE.
+    Directory classification/rerouting remains in the execution primitive.
+    """
+    requested_root = str(requested_root)
+    if source_regime in {"temp_override", "persistent_new"} or (source_path_override or "").strip():
+        return requested_root
+    current_id: str | None = requested_root
+    visited_ids: set[str] = set()
+    while current_id and current_id not in visited_ids:
+        visited_ids.add(current_id)
+        node = nodes_by_id.get(current_id)
+        if not node:
+            break
+        note = node.get("note") or node.get("no") or ""
+        if isinstance(note, str) and "Path:" in note:
+            return current_id
+        parent_id = node.get("parent_id") or node.get("parentId")
+        current_id = str(parent_id) if parent_id else None
+    return requested_root
+
+
 
 
 
@@ -15783,7 +15820,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ refresh_file_node_beacons(self, file_node_id: str),
     #   slice_labels=ra-reconcile,ra-logging,ra-carto-jobs,nexus--config,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Per-file F12+1 refresh implementation (both processes run THIS code). FAIL-CLOSED GUARDS (U5, spec [ap:HFYAG2]): (1) root-validity — raises NetworkError when the resolved source path does not exist, regardless of dry_run, including the unmounted case; a directory Path reroutes to refresh_folder_cartographer_sync which refuses on the same terms. (2b) delete threshold — its one live reconcile_tree call is armed with max_delete_threshold=governance.carto_reconcile_delete_threshold and the per-run force flag, so an emptied/truncated source file cannot delete the FILE node's whole symbol subtree without an explicit override. force is explicit per-run and never defaults True. FILE-NOTE HEADER FRESHNESS (Dan 2026): after a successful map_codebase, an ordinary eligible FILE root receives exactly ONE note-only header update BEFORE the child reconcile — the fresh LINE COUNT merged into the existing note by _merge_file_note_header (owned header only, suffix preserved, legacy Source-SHA1 dropped, deferred portability Path-segment migration rides the same merged write); source_path_override splits, saved MD_PATH dummy blocks, Root:/directory targets and dry runs never touch the note, and a missing/invalid fresh count fails the refresh loudly.,
+    #   comment=Shared per-file F12+1 primitive for daemon work and retained legacy workers; effective FILE selection delegates to the extracted pure job-region root resolver. FAIL-CLOSED GUARDS (U5, spec [ap:HFYAG2]): (1) root-validity — raises NetworkError when the resolved source path does not exist, regardless of dry_run, including the unmounted case; a directory Path reroutes to refresh_folder_cartographer_sync which refuses on the same terms. (2b) delete threshold — its one live reconcile_tree call is armed with max_delete_threshold=governance.carto_reconcile_delete_threshold and the per-run force flag, so an emptied/truncated source file cannot delete the FILE node's whole symbol subtree without an explicit override. force is explicit per-run and never defaults True. FILE-NOTE HEADER FRESHNESS (Dan 2026): after a successful map_codebase, an ordinary eligible FILE root receives exactly ONE note-only header update BEFORE the child reconcile — the fresh LINE COUNT merged into the existing note by _merge_file_note_header (owned header only, suffix preserved, legacy Source-SHA1 dropped, deferred portability Path-segment migration rides the same merged write); source_path_override splits, saved MD_PATH dummy blocks, Root:/directory targets and dry runs never touch the note, and a missing/invalid fresh count fails the refresh loudly.,
     # ]
     async def refresh_file_node_beacons(
         self,
@@ -15873,38 +15910,19 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         except Exception:
             nodes_by_id_cache = {}
 
-        if (
-            (not source_path_override)
-            and nodes_by_id_cache
-            and str(file_node_id) in nodes_by_id_cache
-        ):
-            current_id: str | None = str(file_node_id)
-            visited_ids: set[str] = set()
-            resolved_file_node_id: str | None = None
-
-            while current_id and current_id not in visited_ids:
-                visited_ids.add(current_id)
-                node = nodes_by_id_cache.get(current_id)
-                if not node:
-                    break
-
-                n_note = node.get("note") or node.get("no") or ""
-                if isinstance(n_note, str) and "Path:" in n_note:
-                    # This is the enclosing FILE node created by Cartographer.
-                    resolved_file_node_id = current_id
-                    break
-
-                parent_id_val = node.get("parent_id") or node.get("parentId")
-                current_id = str(parent_id_val) if parent_id_val else None
-
-            if resolved_file_node_id and resolved_file_node_id != file_node_id:
-                log_event(
-                    "refresh_file_node_beacons (incremental): resolved descendant UUID "
-                    f"{file_node_id} → FILE node {resolved_file_node_id}",
-                    "BEACON",
-                )
-                file_node_id = resolved_file_node_id
-                resolved_from_descendant = True
+        resolved_file_node_id = _resolve_carto_refresh_root(
+            nodes_by_id_cache, file_node_id,
+            source_regime="temp_override" if source_path_override else "standard",
+            source_path_override=source_path_override,
+        )
+        if resolved_file_node_id != str(file_node_id):
+            log_event(
+                "refresh_file_node_beacons (incremental): resolved descendant UUID "
+                f"{file_node_id} → FILE node {resolved_file_node_id}",
+                "BEACON",
+            )
+            file_node_id = resolved_file_node_id
+            resolved_from_descendant = True
 
         try:
             import importlib

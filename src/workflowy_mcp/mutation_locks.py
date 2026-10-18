@@ -605,7 +605,7 @@ def held_mutation_lock_keys() -> frozenset[str]:
 #   id=mutation-locks@registry-held-keys,
 #   slice_labels=mutation-serialization,mci-lock-plane,
 #   kind=ast,
-#   comment=Direct diagnostic UUID projection of actual typed registry entries without a view capture; N06's named drain observer uses it, not CARTO admission; AP/special-only holds are deliberately absent.,
+#   comment=Direct diagnostic UUID projection of actual typed registry entries without a view capture; neither production drain nor CARTO admission uses it and AP/special-only holds are deliberately absent.,
 # ]
 def registry_held_keys() -> frozenset[str]:
     return frozenset(r.key for hold in _LOCKS.holders.values() for r in hold.regions if _real_graph_region(r))

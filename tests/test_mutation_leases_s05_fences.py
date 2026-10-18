@@ -181,7 +181,7 @@ def _offenders_for(names=SEAMS):
 
 
 def _held_consult_offenders(pairs):
-    """One admission consult plus N06's exact read-only registered observer.
+    """One admission consult plus N06's exact read-only typed-region observer.
 
     Bounded static closure: imports, simple callable aliases, module attributes
     and constant getattr are followed. A reference escaping direct invocation
@@ -258,7 +258,7 @@ def _held_consult_offenders(pairs):
                 if n.name == observer_name:
                     origin = (rel, ".".join([*self.stack, n.name]))
                     observer_definitions.append(origin)
-                    expected = ast.parse("def probe():\n    return bool(registry_held_keys())\n").body[0]
+                    expected = ast.parse("def probe():\n    return bool(registry_held_regions().regions)\n").body[0]
                     if (origin != observer or isinstance(n, ast.AsyncFunctionDef) or n.decorator_list
                             or n.args.args or n.args.posonlyargs or n.args.kwonlyargs or n.args.vararg or n.args.kwarg
                             or [ast.dump(v) for v in n.body] != [ast.dump(v) for v in expected.body]):
@@ -333,7 +333,7 @@ def _held_consult_offenders(pairs):
                 escapes.append("held reader escapes direct synchronous invocation")
     if sorted(definitions) != [("workflowy_mcp/mutation_locks.py", name) for name in sorted(readers)]:
         escapes.append(f"definitions: {definitions}")
-    expected_calls = [("registry_held_regions", admission), *([("registry_held_keys", observer)] if has_server else [])]
+    expected_calls = [("registry_held_regions", admission), *([("registry_held_regions", observer)] if has_server else [])]
     if sorted(calls) != sorted(expected_calls):
         escapes.append(f"call origins: {calls}")
     if has_server and (observer_definitions != [observer] or registrations != [(observer[0], "lifespan")]):

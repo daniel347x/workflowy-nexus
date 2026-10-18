@@ -76,6 +76,41 @@ async def test_runtime_cpu_cooperative_cancel_joins_exact_disk_future(scrubbed_r
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["ap_core", "root_parent", "inbox_parent"])
+async def test_typed_only_hold_blocks_drain_without_work_token(scrubbed_runtime, monkeypatch, kind):
+    """D04: real typed holds alone keep the real N06 drain probe busy."""
+    from types import SimpleNamespace
+    from n05_region_harness import region_client
+    from workflowy_mcp import daemon_lifecycle as lifecycle, mutation_locks as locks, server
+    from workflowy_mcp import mutation_lease_governance as regions
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
+
+    monkeypatch.setenv(lifecycle.DRAIN_TIMEOUT_ENV, "3600")
+    monkeypatch.setenv(lifecycle._CALL_TIMEOUT_ENV, "0")
+    monkeypatch.setattr(locks, "_LOCKS", locks._RegionRegistry())
+    controller = lifecycle.DaemonLifecycle(identity=SimpleNamespace(warnings=()))
+    controller.register_drain_probe("node_locks", server._node_locks_drain_busy)
+    assert not controller._tokens and not controller._background and not controller._busy()
+    client = region_client(scrubbed_runtime)
+    def factory(snapshot):
+        if kind == "ap_core":
+            return (regions.build_region_ap_core("N07D04"),)
+        parent = (regions.ReservedMutationParent.ROOT if kind == "root_parent"
+                  else regions.ReservedMutationParent.INBOX)
+        return (regions.build_region_child_set(parent, cache_by_id=snapshot.nodes_by_id),)
+    async with cache_operation_boundary(client, "n07-typed-only-drain"):
+        async with locks.mutation_region_locks(
+            client=client, operation_label="n07-typed-only-drain", region_factory=factory,
+        ):
+            assert locks.registry_held_keys() == frozenset(), "fixture accidentally held an ordinary UUID"
+            assert not controller._tokens and not controller._background, "ordinary work masked the drain probe"
+            assert server._node_locks_drain_busy(), "typed-only hold disappeared from drain"
+            assert controller._busy(), "drain ignored its registered typed observer"
+        assert not server._node_locks_drain_busy() and not controller._busy()
+    assert not locks._LOCKS.holders and not locks._LOCKS.waiters
+
+
+@pytest.mark.asyncio
 async def test_runtime_repeated_waiter_cancellation_joins_original_future(scrubbed_runtime):
     gate = ThreadGate(scrubbed_runtime / "joined-after-cancel.txt")
     control = runtime.CartoJobControl()
