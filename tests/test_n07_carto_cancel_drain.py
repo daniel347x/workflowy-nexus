@@ -141,3 +141,49 @@ async def test_runtime_repeated_waiter_cancellation_joins_original_future(scrubb
     assert exited == [True] and gate.finished.is_set() and gate.path.exists()
     assert exact.done() and not exact.cancelled() and control.cpu_future is None
     assert runtime.current_carto_job_context() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["pending", "cooperative", "already-done"])
+async def test_registered_cancel_branch_ignores_terminal_json_and_pid(scrubbed_runtime, monkeypatch, case):
+    """D07 primitive: actual task completion, never presentation or claim absence."""
+    import json
+    from workflowy_mcp import carto_job_governance as gov
+    job_file = scrubbed_runtime / "job.json"
+    job_file.write_text(json.dumps({"id": "task-proof", "type": "CARTO_REFRESH",
+                                  "execution_model": "daemon_task", "status": "completed"}))
+    release = asyncio.Event()
+    task = asyncio.create_task(release.wait())
+    requested = []
+    def request_stop():
+        requested.append(True)
+        if case == "cooperative":
+            release.set()
+    def forbidden(*args, **kwargs):
+        raise AssertionError("registered task cancellation used claim/PID/process authority")
+    monkeypatch.setattr(gov, "_claim_candidates_for_job", forbidden)
+    async def yield_to_task(seconds):
+        await asyncio.sleep(0)
+    if case == "already-done":
+        release.set()
+        await task
+    try:
+        result = await gov.cancel_carto_job(
+            job_file, requested_by="n07-fixture", jobs_root=scrubbed_runtime,
+            task_cancel=request_stop, task_done=task.done,
+            cooperative_timeout_seconds=0 if case == "pending" else 5,
+            sleep_fn=yield_to_task, identity_reader=forbidden,
+        )
+        if case == "pending":
+            assert not task.done() and requested == [True]
+            assert result["outcome"] == "kill_refused_in_process_job"
+            assert result["status"] == "cancelling" and result["cancellation_requested"] is True
+            assert result["message"] == "Cancellation requested; the daemon task will stop at its next safe point. No process was killed. Poll system.job.status."
+        else:
+            assert task.done()
+            assert result["outcome"] == ("cooperative" if case == "cooperative" else "already_terminal")
+            assert requested == ([True] if case == "cooperative" else [])
+        assert gov.carto_cancel_requested(job_file) is (case != "already-done")
+    finally:
+        release.set()
+        await task

@@ -139,3 +139,97 @@ def task_core_environment(scrubbed_runtime, monkeypatch):
     monkeypatch.setattr(server, "finalize_cancelled_job_claim_async", cancel_finalize)
     return SimpleNamespace(path=scrubbed_runtime, server=server, client=client,
                            controller=controller, events=events, trace=trace)
+
+
+@pytest.fixture
+def claimed_task_environment(task_core_environment, monkeypatch):
+    """Actual admitted claims/finalizers plus the real task/region/lifecycle core.
+
+    Work transport remains test-owned. No server, socket, worker or client is
+    constructed; final-refresh tracking is explicitly outside this fixture.
+    """
+    from workflowy_mcp import carto_job_governance as gov
+    env = task_core_environment
+    server = env.server
+    jobs = env.client._write_governor.paths.jobs_root
+    jobs.mkdir()
+    monkeypatch.setattr(server, "_governance_jobs_root", lambda: jobs)
+    monkeypatch.setattr(server, "_get_carto_jobs_base_dir", lambda: str(jobs))
+    env.client._coherence_paths = lambda: None
+    env.jobs = jobs
+    async def selection(**kwargs):
+        env.trace("selection")
+        return {"snapshot_path": str(jobs / "diagnostic-only-base.json"),
+                "freshness_disposition": "performed",
+                "cache_by_id": env.client._cache_view_publisher.capture().nodes_by_id,
+                "snapshot_lineage": {"account_scope_id": "a" * 32}}
+    monkeypatch.setattr(server, "_carto_select_snapshot", selection)
+    async def noop(*args, **kwargs):
+        pass
+    monkeypatch.setattr(server, "_await_nodes_export_cache_quiescent", noop)
+    monkeypatch.setattr(server, "_refresh_carto_job_tracker_once", noop)
+    async def finalize(*args, **kwargs):
+        env.trace("real-finalize")
+        return await gov.finalize_claim_async(*args, **kwargs)
+    async def cancelled(*args, **kwargs):
+        env.trace("real-cancel-finalize")
+        return await gov.finalize_cancelled_job_claim_async(*args, **kwargs)
+    monkeypatch.setattr(server, "finalize_claim_async", finalize)
+    monkeypatch.setattr(server, "finalize_cancelled_job_claim_async", cancelled)
+    def forbidden(*args, **kwargs):
+        raise AssertionError("daemon task reached a worker env, snapshot bootstrap or spawner")
+    monkeypatch.setattr(server, "_spawn_governed_worker", forbidden)
+    monkeypatch.setattr(gov, "_spawn_governed_worker", forbidden)
+    monkeypatch.setattr(server, "_carto_account_scope_and_env", forbidden)
+    monkeypatch.setattr(server, "load_usable_nodes_export_snapshot", forbidden)
+    monkeypatch.setattr(gov, "load_usable_nodes_export_snapshot", forbidden)
+    return env
+
+
+def install_legacy_task_fixture(monkeypatch, *, jobs, account, client=None):
+    """Move legacy boundary/error fixtures onto the actual scheduler (71UWQD).
+
+    Those fixtures deliberately use non-UUID sample graphs and fake ALL work;
+    their real door holds a test-only AP-core token, not a fabricated graph
+    proof. Actual-root/transport coverage belongs to the N07 graph fixtures.
+    Existing boundary, failure, token/supervisor and reset assertions survive.
+    """
+    from types import SimpleNamespace
+    from coherence_harness import make_boundary_capable
+    from workflowy_mcp import carto_job_governance as gov, server
+    from workflowy_mcp.mutation_lease_governance import build_region_ap_core
+    from workflowy_mcp.mutation_locks import held_mutation_lock_regions
+    if client is None:
+        from coherence_harness import make_coherence_root
+        paths = make_coherence_root(jobs.parent / "legacy-task-boundary", account)
+        client = make_boundary_capable(SimpleNamespace(_write_governor=SimpleNamespace(
+            paths=SimpleNamespace(jobs_root=jobs, account_scope_id=account),
+        ), _coherence_paths=lambda: paths))
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    monkeypatch.setattr(server, "_carto_account_scope", lambda: account)
+    monkeypatch.setattr(server, "_governance_jobs_root", lambda: jobs)
+    monkeypatch.setattr(server, "_get_carto_jobs_base_dir", lambda: str(jobs))
+    monkeypatch.setattr(server, "_carto_job_regions", lambda spec, proof: (build_region_ap_core("N07LEG"),))
+    calls = []
+    async def fake_work(**kwargs):
+        assert held_mutation_lock_regions(), "legacy task fixture lost its actual grant"
+        calls.append({**kwargs, "live_claims": tuple(gov.governance_paths(jobs).claims_dir.glob("*.json"))})
+        return {"success": True}
+    monkeypatch.setattr(client, "refresh_file_node_beacons", fake_work, raising=False)
+    monkeypatch.setattr(client, "refresh_folder_cartographer_sync", fake_work, raising=False)
+    # Old tests spy on the governance authority; server's imported references
+    # must forward to those current spies rather than bypassing their seam.
+    async def finalize(*args, **kwargs):
+        return await gov.finalize_claim_async(*args, **kwargs)
+    async def cancel_finalize(*args, **kwargs):
+        return await gov.finalize_cancelled_job_claim_async(*args, **kwargs)
+    monkeypatch.setattr(server, "finalize_claim_async", finalize)
+    monkeypatch.setattr(server, "finalize_cancelled_job_claim_async", cancel_finalize)
+    tasks = []
+    async def schedule(spec):
+        result = await server._schedule_carto_job(spec)
+        task = server._carto_inprocess_tasks.get(spec.job_id)
+        if task is not None:
+            tasks.append(task)
+        return result
+    return SimpleNamespace(client=client, calls=calls, tasks=tasks, schedule=schedule)

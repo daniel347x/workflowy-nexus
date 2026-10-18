@@ -150,7 +150,8 @@ def _install_launch_mocks(
     adoption by data dependency rather than fixture arrangement."""
     monkeypatch.setattr(server, "get_client", lambda: client)
     monkeypatch.setattr(server, "_governance_jobs_root", lambda: str(jobs_root))
-    monkeypatch.setattr(server, "_carto_account_scope_and_env", lambda: (account, {}))
+    from n07_job_harness import install_legacy_task_fixture
+    fixture = install_legacy_task_fixture(monkeypatch, jobs=jobs_root, account=account, client=client)
 
     async def _freshness(*, reason: str, source: str):
         return {
@@ -166,14 +167,7 @@ def _install_launch_mocks(
 
     monkeypatch.setattr(server, "_carto_select_snapshot", freshness or _freshness)
 
-    spawned: list[dict] = []
-
-    async def _fake_spawn(**kwargs):
-        spawned.append(kwargs)
-        return {"success": True, "pid": 4242}
-
-    monkeypatch.setattr(gov, "_spawn_governed_worker", _fake_spawn)
-    return spawned
+    return fixture.calls  # actual in-task work replaces the former spawn lever
 
 
 def _footprint(tmp_path: Path):
@@ -454,12 +448,14 @@ def test_all_three_prepared_callbacks_route_through_the_wrapped_seam() -> None:
     assert callers.count("_start_carto_refresh_job") == 3  # the three production callbacks
     assert callers.count("launch_carto_refresh_job") == 1  # the seam's own forwarding call
     assert set(callers) == {"_start_carto_refresh_job", "launch_carto_refresh_job"}
-    # The seam wraps every callback in ONE execution-site boundary.
+    # N07 §9.4: the seam delegates; ONE boundary lives in the common job task.
     start = source.index("async def _start_carto_refresh_job(")
     end = source.index("async def _start_carto_markdown_generate_job(")
     seam_body = source[start:end]
-    assert "_mcp_operation_boundary(" in seam_body
-    assert "carto-prepare:" in seam_body
+    assert "schedule_job=_schedule_carto_job" in seam_body
+    runner = source[source.index("async def _run_carto_job("):source.index("async def _execute_carto_job(")]
+    assert 'cache_operation_boundary(get_client(), f"carto:{spec.job_id}")' in runner
+    assert 'f"carto.prepare:{spec.mode}"' in runner
 
 
 # ---------------------------------------------------------------------------
@@ -468,7 +464,7 @@ def test_all_three_prepared_callbacks_route_through_the_wrapped_seam() -> None:
 
 
 @async_test
-async def test_prepared_success_resets_and_leaves_claim_for_worker(tmp_path, monkeypatch):
+async def test_prepared_success_keeps_claim_and_grant_until_task_exit(tmp_path, monkeypatch):
     """W1.6a: success — the prepared task spawns the worker, leaves the
     claim live (the spawned worker owns it; NO finalization on this path),
     and resets the preparation context.  Chain-3 Round-2 (W2): the reset
@@ -486,28 +482,29 @@ async def test_prepared_success_resets_and_leaves_claim_for_worker(tmp_path, mon
     # exited — rather than only from this originating task.
     origin_task = asyncio.current_task()
     observed: dict = {}
-    installed_spawn = gov._spawn_governed_worker  # the recording double above
-
-    async def _spawn_observed(**kwargs):
-        observed["ctx"] = current_operation_cache(required=False)
-        observed["task"] = asyncio.current_task()
-        return await installed_spawn(**kwargs)
-
-    monkeypatch.setattr(gov, "_spawn_governed_worker", _spawn_observed)
+    real_run = server._run_carto_job
+    async def _run_observed(*args):
+        try:
+            return await real_run(*args)
+        finally:
+            observed["ctx"] = current_operation_cache(required=False)
+            observed["task"] = asyncio.current_task()
+    monkeypatch.setattr(server, "_run_carto_job", _run_observed)
 
     async def prepare(payload, selection):
         assert current_operation_cache(required=False) is not None
         return {"success": True, "operation": "probe"}
 
     await _launch_and_drain(prepare, tmp_path)
-    assert spawned, "the prepared task must proceed to the worker spawn"
+    assert spawned, "the prepared task must proceed to its in-task refresh"
     assert observed.get("task") is not None  # the spawn seam was reached
     assert observed["task"] is not origin_task  # observed inside the prepared task
     assert observed["ctx"] is None  # wrapper reset proven at its execution site
     assert current_operation_cache(required=False) is None
     # Success leaves the claim for the spawned worker (existing behavior).
     paths_gov = gov.governance_paths(jobs_root)
-    assert list(paths_gov.claims_dir.glob("*.lock.json")) != []
+    assert spawned[0]["live_claims"] != ()  # retained until the complete refresh
+    assert list(paths_gov.claims_dir.glob("*.lock.json")) == []  # actual task exit finalized
     # A subsequent operation adopts fresh — no leaked/stale context.
     async with cache_operation_boundary(client, "after") as after:
         assert after.view is not None
@@ -534,11 +531,18 @@ async def test_prepared_exception_resets_and_finalizes_failed(tmp_path, monkeypa
     real_finalize = gov.finalize_claim_async
 
     async def _finalize_observed(claim_id, finalize_jobs_root):
-        observed["ctx"] = current_operation_cache(required=False)
-        observed["task"] = asyncio.current_task()
+        observed["finalizer_ctx"] = current_operation_cache(required=False)
         return await real_finalize(claim_id, finalize_jobs_root)
 
     monkeypatch.setattr(gov, "finalize_claim_async", _finalize_observed)
+    real_run = server._run_carto_job
+    async def _run_observed(*args):
+        try:
+            return await real_run(*args)
+        finally:
+            observed["ctx"] = current_operation_cache(required=False)
+            observed["task"] = asyncio.current_task()
+    monkeypatch.setattr(server, "_run_carto_job", _run_observed)
 
     async def prepare(payload, selection):
         assert current_operation_cache(required=False) is not None
@@ -549,6 +553,7 @@ async def test_prepared_exception_resets_and_finalizes_failed(tmp_path, monkeypa
     assert observed.get("task") is not None  # the finalize seam was reached
     assert observed["task"] is not origin_task  # observed inside the prepared task
     assert observed["ctx"] is None  # wrapper reset proven at its execution site
+    assert observed["finalizer_ctx"] is not None  # finalizer stayed INSIDE the job boundary
     job = json.loads(Path(result["job_file"]).read_text(encoding="utf-8"))
     assert job["status"] == "failed"
     assert "preparation exploded" in str(job.get("error", ""))
@@ -581,13 +586,20 @@ async def test_prepared_cancellation_resets_and_finalizes_cancelled(tmp_path, mo
     real_finalize_cancelled = gov.finalize_cancelled_job_claim_async
 
     async def _finalize_cancelled_observed(job_file, claim_id, **kwargs):
-        observed["ctx"] = current_operation_cache(required=False)
-        observed["task"] = asyncio.current_task()
+        observed["finalizer_ctx"] = current_operation_cache(required=False)
         return await real_finalize_cancelled(job_file, claim_id, **kwargs)
 
     monkeypatch.setattr(
         gov, "finalize_cancelled_job_claim_async", _finalize_cancelled_observed
     )
+    real_run = server._run_carto_job
+    async def _run_observed(*args):
+        try:
+            return await real_run(*args)
+        finally:
+            observed["ctx"] = current_operation_cache(required=False)
+            observed["task"] = asyncio.current_task()
+    monkeypatch.setattr(server, "_run_carto_job", _run_observed)
 
     async def prepare(payload, selection):
         assert current_operation_cache(required=False) is not None
@@ -596,13 +608,17 @@ async def test_prepared_cancellation_resets_and_finalizes_cancelled(tmp_path, mo
         job_file = Path(payload["_job_file"])
         job_id = json.loads(job_file.read_text(encoding="utf-8"))["id"]
         gov.create_cancellation_sentinel(job_id, "test", jobs_root)
-        raise asyncio.CancelledError()
+        from workflowy_mcp.carto_job_runtime import current_carto_job_context
+        control = current_carto_job_context().job_control
+        control.request_user_cancel()
+        control.checkpoint("test-preparation")
 
     result, job_id = await _launch_and_drain(prepare, tmp_path)
     assert spawned == []
     assert observed.get("task") is not None  # the cancellation-finalize seam was reached
     assert observed["task"] is not origin_task  # observed inside the prepared task
     assert observed["ctx"] is None  # wrapper reset proven at its execution site
+    assert observed["finalizer_ctx"] is not None
     job = json.loads(Path(result["job_file"]).read_text(encoding="utf-8"))
     assert job["status"] == "cancelled"
     paths_gov = gov.governance_paths(jobs_root)

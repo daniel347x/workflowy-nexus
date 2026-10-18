@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import asyncio
+from contextlib import asynccontextmanager
 
 import pytest
 
@@ -236,31 +237,53 @@ async def test_forward_consult_typed_region_matrix(tmp_path, kind, claim_root):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["exact_node", "child_set", "subtree", "ap_core", "special"])
-async def test_reverse_claim_matrix(tmp_path, kind, monkeypatch):
+async def test_reverse_task_hold_matrix(tmp_path, kind, monkeypatch):
     client = region_client(tmp_path)
-    root = client._write_governor.paths.jobs_root
-    claim = _claim()
-    gov.write_claim(claim, root)
     monkeypatch.setattr(locks, "_long_lived_retry_after_seconds", lambda: 60.0)
+    monkeypatch.setattr(gov, "read_interactive_carto_claims", _fail)
     sent = []
-    async with cache_operation_boundary(client, "reverse"):
-        async def enter():
-            async with locks.mutation_region_locks(client=client, operation_label="reverse", region_factory=lambda snapshot: (_region(kind, snapshot.nodes_by_id),)):
-                sent.append(True)
-        if kind in ("ap_core", "special"):
-            await enter()
-            assert sent == [True]
-        else:
-            try:
+    ready, release = asyncio.Event(), asyncio.Event()
+    owner = []
+    async def hold():
+        async with cache_operation_boundary(client, "carto:reverse-job") as snapshot:
+            owner.append(snapshot.operation_id)
+            async with _carto_task_hold(client):
+                ready.set()
+                await release.wait()
+    task = create_isolated_context_task(hold())
+    try:
+        await asyncio.wait_for(ready.wait(), 10)
+        async with cache_operation_boundary(client, "reverse"):
+            async def enter():
+                async with locks.mutation_region_locks(client=client, operation_label="reverse", region_factory=lambda snapshot: (_region(kind, snapshot.nodes_by_id),)):
+                    sent.append(True)
+            if kind in ("ap_core", "special"):
                 await enter()
-            except locks.MutationSerializationConflictError as refusal:
-                assert refusal.reason == "carto_claim"
-                assert refusal.holder_id == claim["claim_id"]
-                assert refusal.retry_after == 60
+                assert sent == [True]
             else:
-                raise AssertionError("interactive graph claim was ignored")
-            assert sent == []
-            assert locks._LOCKS.waiters == []
+                try:
+                    await enter()
+                except locks.MutationSerializationConflictError as refusal:
+                    assert refusal.reason == "long_lived_holder"
+                    assert refusal.holder_id == owner[0]  # opaque operation id, not claim/job id
+                    assert refusal.retry_after == 60
+                else:
+                    raise AssertionError("interactive typed job hold was ignored")
+                assert sent == []
+                assert locks._LOCKS.waiters == []
+    finally:
+        release.set()
+        await task
+
+
+@asynccontextmanager
+async def _carto_task_hold(client):
+    async with locks.mutation_region_locks(
+        client=client, operation_label="carto:reverse-job",
+        region_factory=lambda s: (regions.build_region_subtree(node_uuid("a"), cache_by_id=s.nodes_by_id),),
+        hold_mode="long_lived", expected_duration_seconds=None,
+    ):
+        yield
 
 
 @pytest.mark.asyncio
@@ -299,35 +322,50 @@ async def test_edit_first_blocks_daemon_claim_between_probe_and_send(tmp_path, m
 
 
 @pytest.mark.asyncio
-async def test_daemon_admission_invalidates_before_next_mutation(tmp_path, monkeypatch):
+async def test_task_grant_precedes_first_effect_and_blocks_next_mutation(tmp_path, monkeypatch):
     client = region_client(tmp_path)
-    root = client._write_governor.paths.jobs_root
-    gov.governance_paths(root).claims_dir.mkdir(parents=True)
-    monkeypatch.setattr(gov, "_claim_directory_stamp", lambda path: (1, 2, 3))
-    assert gov.read_interactive_carto_claims(root) == ()
-    assert gov.admit_carto_job_locked(**_admission(root, "a", graph_cache()))["admitted"]
-    async with cache_operation_boundary(client, "after-launch"):
-        entered = False
-        try:
-            async with locks.mutation_region_locks(client=client, operation_label="after-launch", region_factory=lambda snapshot: (_region("exact_node", snapshot.nodes_by_id),)):
-                entered = True
-        except locks.MutationSerializationConflictError as refusal:
-            assert refusal.reason == "carto_claim"
-        assert not entered, "daemon admission invalidation was omitted"
+    ready, release = asyncio.Event(), asyncio.Event()
+    async def job():
+        async with cache_operation_boundary(client, "carto:ordered"):
+            async with _carto_task_hold(client):
+                assert locks.held_mutation_lock_regions(), "job effect preceded typed grant"
+                ready.set()  # first possible effect occurs only after the grant
+                await release.wait()
+    task = create_isolated_context_task(job())
+    try:
+        # Join a failed pre-effect assertion rather than hiding it in a wait timeout.
+        ready_task = asyncio.create_task(ready.wait())
+        await asyncio.wait({task, ready_task}, return_when=asyncio.FIRST_COMPLETED)
+        if task.done():
+            ready_task.cancel()
+            await asyncio.gather(ready_task, return_exceptions=True)
+            await task
+        await ready_task
+        async with cache_operation_boundary(client, "after-launch"):
+            entered = False
+            try:
+                async with locks.mutation_region_locks(client=client, operation_label="after-launch", region_factory=lambda snapshot: (_region("exact_node", snapshot.nodes_by_id),)):
+                    entered = True
+            except locks.MutationSerializationConflictError as refusal:
+                assert refusal.reason == "long_lived_holder"
+            assert not entered, "job effect preceded typed grant"
+    finally:
+        release.set()
+        await task
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["exact_node", "child_set", "subtree"])
-@pytest.mark.parametrize("mutation", ["reader", "predicate"])
-async def test_reverse_claim_neutralizations(tmp_path, monkeypatch, kind, mutation):
+@pytest.mark.parametrize("mutation", ["registry", "predicate"])
+async def test_reverse_task_hold_neutralizations(tmp_path, monkeypatch, kind, mutation):
     with monkeypatch.context() as patch:
-        if mutation == "reader":
-            patch.setattr(gov, "read_interactive_carto_claims", lambda jobs_root=None: ())
+        if mutation == "registry":
+            patch.setattr(locks, "_scan_region_blockers", lambda *args, **kwargs: ())
         else:
-            patch.setattr(locks, "mutation_regions_intersect_carto_claim", lambda *args, **kwargs: None)
-        with pytest.raises(AssertionError, match="interactive graph claim was ignored"):
-            await test_reverse_claim_matrix(tmp_path / "missing", kind, patch)
-    await test_reverse_claim_matrix(tmp_path / "restored", kind, monkeypatch)
+            patch.setattr(locks, "regions_intersect", lambda *args, **kwargs: False)
+        with pytest.raises(AssertionError, match="interactive typed job hold was ignored"):
+            await test_reverse_task_hold_matrix(tmp_path / "missing", kind, patch)
+    await test_reverse_task_hold_matrix(tmp_path / "restored", kind, monkeypatch)
 
 
 @pytest.mark.asyncio
@@ -341,12 +379,16 @@ async def test_forward_typed_reader_neutralization(tmp_path, monkeypatch, kind):
 
 
 @pytest.mark.asyncio
-async def test_daemon_invalidation_neutralization(tmp_path, monkeypatch):
+async def test_grant_before_first_effect_neutralization(tmp_path, monkeypatch):
+    import sys
+    @asynccontextmanager
+    async def missing_grant(client):
+        yield
     with monkeypatch.context() as patch:
-        patch.setattr(gov, "invalidate_interactive_carto_claims", lambda jobs_root=None: None)
-        with pytest.raises(AssertionError, match="daemon admission invalidation was omitted"):
-            await test_daemon_admission_invalidates_before_next_mutation(tmp_path / "missing", patch)
-    await test_daemon_admission_invalidates_before_next_mutation(tmp_path / "restored", monkeypatch)
+        patch.setattr(sys.modules[__name__], "_carto_task_hold", missing_grant)
+        with pytest.raises(AssertionError, match="job effect preceded typed grant"):
+            await test_task_grant_precedes_first_effect_and_blocks_next_mutation(tmp_path / "missing", patch)
+    await test_task_grant_precedes_first_effect_and_blocks_next_mutation(tmp_path / "restored", monkeypatch)
 
 
 @pytest.mark.asyncio
@@ -373,7 +415,8 @@ async def test_forward_w8_checks_all_real_keys_before_positive_overlap(tmp_path,
 
 
 @pytest.mark.asyncio
-async def test_worker_observation_limit_is_honest(tmp_path, monkeypatch):
+async def test_retained_watcher_publishes_observer_under_existing_lock(tmp_path, monkeypatch):
+    """N07 retires only the detached observation window, not this memo publisher."""
     from types import SimpleNamespace
     from contextlib import asynccontextmanager
     from workflowy_mcp import server
@@ -384,13 +427,6 @@ async def test_worker_observation_limit_is_honest(tmp_path, monkeypatch):
     monkeypatch.setattr(gov, "_claim_directory_stamp", lambda path: (1, 2, 3))
     assert gov.read_interactive_carto_claims(root) == ()
     claim = _claim()
-    # Raw external atomic publication is represented without invoking the
-    # daemon's invalidate callback. A fixed stamp is the ruled interim miss.
-    gov.claim_path_for(claim, root).write_text(json.dumps(claim), encoding="utf-8")
-    async with cache_operation_boundary(client, "permitted-worker-miss"):
-        async with locks.mutation_region_locks(client=client, operation_label="permitted-worker-miss",
-                region_factory=lambda s: (_region("exact_node", s.nodes_by_id),)):
-            pass  # NOT a claim of lifetime exclusion before N07
     inside = []
     @asynccontextmanager
     async def existing_sweep_lock(*args, **kwargs):
@@ -412,11 +448,7 @@ async def test_worker_observation_limit_is_honest(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "cleanup_carto_auxiliary_artifacts_locked", lambda *args, **kwargs: None)
     monkeypatch.setattr(gov, "publish_interactive_carto_claims", observed_publish)
     await server._sweep_carto_governance("existing-watcher-test")
-    async with cache_operation_boundary(client, "after-existing-watcher"):
-        with pytest.raises(locks.MutationSerializationConflictError):
-            async with locks.mutation_region_locks(client=client, operation_label="after-existing-watcher",
-                    region_factory=lambda s: (_region("exact_node", s.nodes_by_id),)):
-                raise AssertionError("watcher-fed claim was ignored")
+    assert [row["claim_id"] for row in gov.read_interactive_carto_claims(root)] == [claim["claim_id"]]
 
 
 @pytest.mark.asyncio
@@ -447,15 +479,12 @@ async def test_classifiable_claim_beside_debris_foreign_scope_and_warning(tmp_pa
     monkeypatch.setattr(gov, "classify_owner_liveness", _fail)
     entered = []
     with caplog.at_level("WARNING", logger=gov.LOGGER.name):
-        async with cache_operation_boundary(client, "debris-and-foreign"):
-            try:
-                async with locks.mutation_region_locks(client=client, operation_label="unknown-operation-label",
-                        region_factory=lambda s: (_region("exact_node", s.nodes_by_id),)):
-                    entered.append(True)
-            except (regions.MutationRegionError, locks.MutationSerializationConflictError) as exc:
-                raise AssertionError("unclassifiable debris refused ordinary graph work") from exc
+        try:
+            first = gov.read_interactive_carto_claims(root)
+            entered.append(True)
+        except (regions.MutationRegionError, locks.MutationSerializationConflictError) as exc:
+            raise AssertionError("unclassifiable debris refused ordinary graph work") from exc
         assert entered == [True]
-        first = gov.read_interactive_carto_claims(root)
         assert gov.read_interactive_carto_claims(root) is first
         warnings = [r.message for r in caplog.records if "interactive region test" in r.message]
         assert len(warnings) == 1 and str(debris) in warnings[0], "missing debris warning"
@@ -466,12 +495,9 @@ async def test_classifiable_claim_beside_debris_foreign_scope_and_warning(tmp_pa
         # future kind is an external additive footprint projection here.
         (paths.claims_dir / "future.lock.json").write_text(json.dumps(valid), encoding="utf-8")
         gov.invalidate_interactive_carto_claims(root)
-        async with cache_operation_boundary(client, "known-footprint-beside-debris"):
-            with pytest.raises(locks.MutationSerializationConflictError) as info:
-                async with locks.mutation_region_locks(client=client, operation_label="another-unregistered-label",
-                        region_factory=lambda s: (_region("subtree", s.nodes_by_id),)):
-                    raise AssertionError("classifiable neighboring claim was ignored")
-            assert info.value.reason == "carto_claim" and info.value.holder_id == valid["claim_id"]
+        observed = gov.read_interactive_carto_claims(root)
+        usable_here = [row for row in observed if "_problem" not in row and row["account_scope_id"] == ACCOUNT_A]
+        assert [row["claim_id"] for row in usable_here] == [valid["claim_id"]], "classifiable neighboring claim was ignored"
         assert debris.read_text() == debris_bytes and len(opened) == 5  #2 files then3 files, no duplicate hit scan
         warnings = [r.message for r in caplog.records if "interactive region test" in r.message]
         assert len(warnings) == 2  # one warning in EACH complete observation
@@ -482,13 +508,13 @@ async def test_classifiable_claim_beside_debris_foreign_scope_and_warning(tmp_pa
 async def test_debris_policy_neutralizations(tmp_path, monkeypatch, caplog, mutation):
     with monkeypatch.context() as patch:
         if mutation == "refuse_debris":
-            scan = locks._scan_region_blockers
-            def refuse(requested, **kwargs):
-                root = kwargs["state"].client._write_governor.paths.jobs_root
-                if any("_problem" in c for c in gov.read_interactive_carto_claims(root)):
+            read = gov.read_interactive_carto_claims
+            def refuse(root=None):
+                rows = read(root)
+                if any("_problem" in c for c in rows):
                     raise regions.MutationRegionError("test-mutant refusal of debris")
-                return scan(requested, **kwargs)
-            patch.setattr(locks, "_scan_region_blockers", refuse)
+                return rows
+            patch.setattr(gov, "read_interactive_carto_claims", refuse)
             marker = "unclassifiable debris refused ordinary graph work"
         else:
             patch.setattr(gov, "_warn_interactive_claim_problems", lambda claims: None)

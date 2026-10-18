@@ -1,35 +1,13 @@
-"""F12+3 Markdown Generate Pipeline (detached worker pipeline body).
+"""F12+3 Markdown generation inside one daemon-owned Cartographer task (N07).
 
-This module generates Markdown from a Workflowy subtree, writes it to disk,
-reapplies on-disk Markdown AST beacons, and launches a post-flight disk ->
-Workflowy refresh.
-
-ARCHITECTURE:
-    Originally (April 2026), this pipeline ran INLINE inside the MCP server's
-    WebSocket handler `_handle_generate_markdown_file`. That blocked the MCP
-    foreground event loop for 5-10 minutes per F12+3 invocation.
-
-    The fix (May 2026) was to extract the pipeline body into this module,
-    which runs inside a detached `weave_worker.py` subprocess (mode
-    `markdown_generate`). The MCP server's handler now just spawns the
-    subprocess and returns immediately, mirroring the proven F12+1 detached
-    worker pattern.
-
-PIPELINE PHASES:
-    [1] Pre-flight /nodes-export freshness.
-        Owned by the governed launch authority (PRE freshness + region-claim
-        admission) before this worker spawns; the worker never self-refreshes.
-
-    [2] Resolve file_path from the worker's warm /nodes-export mirror.
-
-    [5] Re-export the Workflowy subtree from the preflight-fresh mirror.
-
-    [6] Write beacon-free Markdown to disk via nexus_to_tokens.
-
-    [7] Reapply on-disk Markdown AST beacons via reapply_markdown_ast_beacons.
-
-    [8] Launch a detached post-flight CARTO_REFRESH (disk -> Workflowy).
-        This is fire-and-forget; F12+3 does not await it.
+The launcher owns PRE/GESTURE freshness; the common runner owns the current
+cache boundary and whole-life FILE grant. Phases2/5 resolve and export,6
+renders/writes,7 reapplies beacons,7.5 repairs duplicate ids, and8 awaits a
+disk-to-Workflowy refresh in the SAME parent task/grant. CPU/disk helpers take
+only owned data or immutable view references, never a client in a worker.
+Restart stops at phase boundaries; user cancellation never cuts a send.
+Retained legacy child-launch/adopter definitions below are for CUT-2B only.
+Threads are not native-parser crash isolation (see carto_job_runtime).
 """
 
 from __future__ import annotations
@@ -45,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from .carto_job_governance import carto_cancel_requested
+from .carto_job_runtime import run_carto_cpu
 
 
 # @beacon[
@@ -439,8 +418,99 @@ def _disambiguate_duplicate_beacon_ids_in_file(file_path: str) -> dict[str, Any]
 #   kind=ast,
 # ]
 def _job_cancelled(job_file: str) -> bool:
-    """Check durable sentinel authority before compatibility status state."""
+    """Use this daemon task's user probe; retain the legacy sentinel fallback."""
+    from .carto_job_runtime import current_carto_job_context
+    context = current_carto_job_context()
+    if context is not None:
+        return context.job_control.user_cancel_requested()
     return carto_cancel_requested(job_file)
+
+
+def _render_markdown_from_tree(root_node):
+    """Pure owned-tree rendering and validation, including lazy parser imports."""
+    project_root = Path(__file__).resolve().parent.parent.parent
+    if str(project_root) not in sys.path:
+        sys.path.insert(0, str(project_root))
+    markdown_roundtrip = importlib.import_module("markdown_roundtrip")
+    from markdown_it import MarkdownIt
+    frontmatter_text, root_for_render = markdown_roundtrip.detach_yaml_frontmatter_child(root_node)
+    raw_markdown = "\n".join(markdown_roundtrip.nexus_to_tokens(root_for_render, depth=0))
+    MarkdownIt("commonmark").parse(raw_markdown)
+    final_markdown = markdown_roundtrip.clean_html_entities(raw_markdown)
+    if frontmatter_text is not None:
+        frontmatter_clean = markdown_roundtrip.clean_html_entities(frontmatter_text).strip("\n")
+        body_clean = final_markdown.lstrip("\n")
+        final_markdown = f"---\n{frontmatter_clean}\n---\n\n{body_clean}"
+    return _normalize_markdown_eof(_strip_disallowed_markdown_control_chars(final_markdown)), root_for_render
+
+
+# @beacon[
+#   id=carto-runtime@write-generated-markdown,
+#   slice_labels=ra-carto-jobs,carto-rev-markdown-full,
+#   kind=ast,
+#   comment=One data-only joined disk phase for generation or materialization; preserves separate write beacon-reapply duplicate-id and EOF stages with explicit paths and legacy nonfatal diagnostics and never receives a client or task state.,
+# ]
+def _write_generated_markdown(path, text=None, *, operation="write", ensure_newline=False, root=None, log_file=None):
+    """One ordered disk phase on owned data; no client, task or HTTP callback.
+
+    Reapplication, deduplication and EOF remain distinct awaited phases. The
+    optional log closure owns only the explicit path and never task state.
+    """
+    if operation == "write":
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            if ensure_newline and not text.endswith("\n"):
+                handle.write("\n")
+        return None
+    if operation == "reapply":
+        markdown_roundtrip = importlib.import_module("markdown_roundtrip")
+        return markdown_roundtrip.reapply_markdown_ast_beacons(
+            path, root, log_callback=lambda message: _append_log(log_file, message),
+        )
+    if operation == "deduplicate":
+        try:
+            return _disambiguate_duplicate_beacon_ids_in_file(path)
+        except Exception as exc:
+            return {"changed": False, "error": str(exc)}
+    if operation == "eof":
+        try:
+            return _normalize_markdown_file_eof(path)
+        except Exception as exc:
+            return {"changed": False, "error": str(exc)}
+    raise ValueError(f"Unknown generated-Markdown disk phase {operation!r}")
+
+
+def _pipeline_checkpoint(phase: str) -> None:
+    from .carto_job_runtime import current_carto_job_context
+    context = current_carto_job_context()
+    if context is not None:
+        context.job_control.checkpoint(phase, restart_boundary=True)
+
+
+# @beacon[
+#   id=carto-runtime@phase8-inline,
+#   slice_labels=ra-carto-jobs,ra-reconcile,carto-rev-markdown-full,
+#   kind=ast,
+#   comment=Awaits the generated Markdown refresh in its parent task client snapshot and FILE grant after the phase boundary and hard-barrier recheck; no child claim row freshness request or independent cancellation lifetime and possible effects remain latched on the parent.,
+# ]
+async def _run_phase8_refresh_inline(client, *, job_context, root_uuid: str) -> dict[str, Any]:
+    """One complete FILE refresh; restart joins it, user probes stay cooperative."""
+    from .coherence.admission import require_coherence_mutation_admission
+    control = job_context.job_control if job_context is not None else None
+    if control is not None:
+        control.checkpoint("phase8-refresh", restart_boundary=True)
+    await require_coherence_mutation_admission(client._coherence_paths, operation="carto.phase8_refresh")
+    if control is not None:
+        control.may_have_workflowy_effects = True
+    result = await client.refresh_file_node_beacons(
+        file_node_id=str(root_uuid), dry_run=False,
+        cancel_callback=control.user_cancel_requested if control is not None else None,
+        carto_claim_id=job_context.claim_id if job_context is not None else None,
+    )
+    if control is not None:
+        control.checkpoint("phase8-complete", restart_boundary=True)
+    failed = isinstance(result, Mapping) and (result.get("success") is False or result.get("refresh_errors") or result.get("errors"))
+    return {"execution": "inline", "status": "failed" if failed else "completed", "result": result}
 
 
 # @beacon[
@@ -448,6 +518,7 @@ def _job_cancelled(job_file: str) -> bool:
 #   role=run_markdown_generate_pipeline,
 #   slice_labels=carto-rev-markdown-full,
 #   kind=ast,
+#   comment=Runs Markdown phases with task-local stop boundaries and awaited parent-owned phase8 under the common FILE grant; phase8 failure fails the parent and no child row continuation or false cache-relevance reset is emitted.,
 # ]
 async def run_markdown_generate_pipeline(
     *,
@@ -458,7 +529,7 @@ async def run_markdown_generate_pipeline(
     """Run the F12+3 Markdown generate pipeline.
 
     Args:
-        client: A WorkFlowyClient instance (worker's own, with warm cache).
+        client: The daemon's existing WorkFlowyClient and current task snapshot.
         root_uuid: Workflowy UUID of the file/subtree to generate Markdown for.
         job_file: Path to the CARTO job JSON file for status/progress updates.
 
@@ -496,6 +567,7 @@ async def run_markdown_generate_pipeline(
         # ====================================================================
         # PHASE [2]: Resolve path + export subtree from worker's warm cache.
         # ====================================================================
+        _pipeline_checkpoint("phase-2-resolve-path")
         _set_phase(
             job_file, job, log_file, "phase-2-resolve-path", "Resolving file path from cache"
         )
@@ -506,8 +578,15 @@ async def run_markdown_generate_pipeline(
             _extract_dummy_path_from_metadata_block,
         )
 
-        all_nodes = client._get_nodes_export_cache_nodes()
-        nodes_by_id = {str(n.get("id")): n for n in all_nodes if n.get("id")}
+        from .coherence.operation_cache import current_operation_cache
+        snapshot = current_operation_cache(required=False)
+        if snapshot is not None:
+            nodes_by_id = snapshot.nodes_by_id
+        else:
+            all_nodes = client._get_nodes_export_cache_nodes()
+            nodes_by_id = await run_carto_cpu(
+                "markdown-cache-index", lambda rows: {str(n.get("id")): n for n in rows if n.get("id")}, all_nodes,
+            )
 
         # F12+4 "saved generated file" regime (Dan, 2026): a node that lives
         # INSIDE a mapped Markdown file and was materialized with "keep the
@@ -557,6 +636,7 @@ async def run_markdown_generate_pipeline(
         if _job_cancelled(job_file):
             return _finish_cancelled(job_file, job, log_file)
 
+        _pipeline_checkpoint("phase-5-re-export")
         _set_phase(
             job_file,
             job,
@@ -570,7 +650,8 @@ async def run_markdown_generate_pipeline(
         if not flat_nodes:
             raise ValueError(f"Re-export returned empty nodes for {root_uuid}")
 
-        hierarchical_tree = client._build_hierarchy(flat_nodes, True)
+        from .client.api_client_nexus import _prepare_carto_file_tree
+        hierarchical_tree = await run_carto_cpu("markdown-hierarchy", _prepare_carto_file_tree, flat_nodes)
         if not hierarchical_tree:
             raise ValueError("Failed to rebuild hierarchical tree from preflight-fresh cache.")
         root_node = hierarchical_tree[0]
@@ -581,6 +662,7 @@ async def run_markdown_generate_pipeline(
         if _job_cancelled(job_file):
             return _finish_cancelled(job_file, job, log_file)
 
+        _pipeline_checkpoint("phase-6-write-markdown")
         _set_phase(
             job_file,
             job,
@@ -589,42 +671,11 @@ async def run_markdown_generate_pipeline(
             "Generating and writing Markdown to disk",
         )
 
-        # Locate markdown_roundtrip module. It lives at the project root
-        # (the pip-install or editable-install root), not inside src/. We walk
-        # up from this file's location to find it.
-        script_dir = Path(__file__).parent.resolve()  # .../src/workflowy_mcp/
-        src_dir = script_dir.parent  # .../src/
-        project_root = src_dir.parent  # project root (install root)
-        if str(project_root) not in sys.path:
-            sys.path.insert(0, str(project_root))
-
-        markdown_roundtrip = importlib.import_module("markdown_roundtrip")
-        from markdown_it import MarkdownIt
-
-        frontmatter_text, root_for_render = markdown_roundtrip.detach_yaml_frontmatter_child(
-            root_node
-        )
-
-        raw_markdown = "\n".join(markdown_roundtrip.nexus_to_tokens(root_for_render, depth=0))
-
-        # Parse once for validation (don't re-render through mdformat — see
-        # original handler comments about list-marker normalization).
-        md = MarkdownIt("commonmark")
-        _ = md.parse(raw_markdown)
-
-        final_markdown = markdown_roundtrip.clean_html_entities(raw_markdown)
-        if frontmatter_text is not None:
-            frontmatter_clean = markdown_roundtrip.clean_html_entities(frontmatter_text).strip("\n")
-            body_clean = final_markdown.lstrip("\n")
-            final_markdown = f"---\n{frontmatter_clean}\n---\n\n{body_clean}"
-
-        final_markdown = _strip_disallowed_markdown_control_chars(final_markdown)
-        final_markdown = _normalize_markdown_eof(final_markdown)
-
-        with open(file_path, "w", encoding="utf-8") as f:
-            f.write(final_markdown)
+        final_markdown, root_for_render = await run_carto_cpu("markdown-render", _render_markdown_from_tree, root_node)
+        await run_carto_cpu("markdown-write", _write_generated_markdown, file_path, final_markdown)
         _append_log(log_file, f"Wrote Markdown to {file_path} ({len(final_markdown)} chars)")
 
+        _pipeline_checkpoint("phase-7-reapply-beacons")
         _set_phase(
             job_file,
             job,
@@ -655,8 +706,9 @@ async def run_markdown_generate_pipeline(
             except Exception:  # noqa: BLE001
                 pass
 
-        beacon_results, beacon_warnings = markdown_roundtrip.reapply_markdown_ast_beacons(
-            file_path, root_for_render, log_callback=_phase7_log
+        beacon_results, beacon_warnings = await run_carto_cpu(
+            "markdown-reapply", _write_generated_markdown, file_path,
+            operation="reapply", root=root_for_render, log_file=log_file,
         )
         ast_beacon_count = len(beacon_results)
         # beacon_warnings is the phase-7 skip list; we ACCUMULATE any phase-7.5
@@ -680,8 +732,9 @@ async def run_markdown_generate_pipeline(
         # warning.md) but REPAIRS the regenerated file rather than only warning.
         # Non-fatal + best-effort: any failure is logged and surfaced as a
         # warning; it can never break the pipeline.
+        _pipeline_checkpoint("phase-7.5-deduplicate")
         try:
-            dedup = _disambiguate_duplicate_beacon_ids_in_file(file_path)
+            dedup = await run_carto_cpu("markdown-deduplicate", _write_generated_markdown, file_path, operation="deduplicate")
             if dedup.get("error"):
                 _append_log(
                     log_file,
@@ -762,7 +815,9 @@ async def run_markdown_generate_pipeline(
         # Markdown file after Phase 6's initial normalized write, so trim EOF
         # blank-line tails again here.
         try:
-            eof_norm = _normalize_markdown_file_eof(file_path)
+            eof_norm = await run_carto_cpu("markdown-eof", _write_generated_markdown, file_path, operation="eof")
+            if eof_norm.get("error"):
+                _append_log(log_file, f"WARNING: post-beacon EOF normalization failed: {eof_norm['error']}")
             if eof_norm.get("changed"):
                 _append_log(
                     log_file,
@@ -805,47 +860,23 @@ async def run_markdown_generate_pipeline(
         # ====================================================================
         # PHASE [8]: Post-flight file refresh (disk -> Workflowy).
         #
-        # We launch this as a SEPARATE detached CARTO_REFRESH job and do
-        # NOT await it. F12+3 is "complete" once the disk file is written;
-        # the post-refresh just keeps Workflowy's metadata in sync but
-        # isn't strictly part of the user's "generate markdown" intent.
-        #
-        # The widget will show this follow-up CARTO_REFRESH job in the
-        # active jobs list, so the user knows it's happening.
+        # Awaited inside the parent's task and long grant. There is no child
+        # claim/artifact/row and no second freshness or execution boundary.
         # ====================================================================
         _set_phase(
             job_file,
             job,
             log_file,
-            "phase-8-post-refresh",
-            "Launching detached post-flight file refresh",
+            "phase8-refresh",
+            "Refreshing the generated Markdown in this job; cancelling this job also stops phase 8.",
         )
-
-        # We can't import server.py functions here (we're in a worker
-        # subprocess, server.py isn't imported). Instead, we directly
-        # spawn a new weave_worker.py subprocess in carto_refresh mode.
-        # But: we need to be careful — we're already a worker subprocess.
-        # Spawning ANOTHER subprocess from inside us is fine, but the
-        # MCP server's watcher loop will track both jobs.
-        post_refresh_job_id = None
-        continuation_live = False
-        try:
-            phase8_result = await _launch_phase8_refresh_via_authority(
-                client=client,
-                parent_job=job,
-                root_uuid=root_uuid,
-                log_file=log_file,
-            )
-            if phase8_result.get("success"):
-                post_refresh_job_id = phase8_result.get("job_id")
-                continuation_live = True
-            else:
-                _append_log(
-                    log_file,
-                    f"WARNING: governed post-flight refresh launch failed: {phase8_result.get('error')}",
-                )
-        except Exception as e:
-            _append_log(log_file, f"WARNING: post-flight refresh launch failed: {e}")
+        from .carto_job_runtime import current_carto_job_context
+        phase8 = await _run_phase8_refresh_inline(
+            client, job_context=current_carto_job_context(), root_uuid=root_uuid,
+        )
+        result_summary["phase8"] = phase8
+        if phase8["status"] == "failed":
+            raise RuntimeError(f"Inline phase8 refresh failed: {phase8['result']}")
 
         # ====================================================================
         # SUCCESS  (or SUCCESS-WITH-WARNINGS)
@@ -864,18 +895,14 @@ async def run_markdown_generate_pipeline(
             job["status"] = "completed_with_warnings"
         else:
             job["status"] = "completed"
-        job["cache_refresh_required"] = (
-            False  # This job writes disk only; Phase [8] worker handles Workflowy mutations.
-        )
+        job["cache_refresh_required"] = True  # Inline phase8 may have written.
         result_summary["file_path"] = file_path
         result_summary["ast_beacons_reapplied"] = ast_beacon_count
         result_summary["ast_beacons_skipped"] = ast_beacon_warning_count
-        result_summary["post_refresh_job_id"] = post_refresh_job_id
         result_summary["message"] = (
             f"Generated markdown for {root_uuid} at {file_path} "
             f"(ast_beacons={ast_beacon_count}, "
-            f"skipped={ast_beacon_warning_count}, "
-            f"post_refresh_job_id={post_refresh_job_id!r})"
+            f"skipped={ast_beacon_warning_count}, phase8=inline)"
         )
         job["updated_at"] = _now_iso()
         _write_job_payload(job_file, job)
@@ -895,8 +922,8 @@ async def run_markdown_generate_pipeline(
             "file_path": file_path,
             "ast_beacons_reapplied": ast_beacon_count,
             "ast_beacons_skipped": ast_beacon_warning_count,
-            "post_refresh_job_id": post_refresh_job_id,
-            "continuation_live": continuation_live,
+            "phase8": phase8,
+            "warnings": beacon_warnings,
         }
 
     except Exception as e:
@@ -920,7 +947,8 @@ async def run_markdown_generate_pipeline(
 #   kind=ast,
 # ]
 def _finish_cancelled(job_file: str, job: dict[str, Any], log_file: str | None) -> dict[str, Any]:
-    """Record cooperative stop; the worker wrapper verifies and finalizes."""
+    """Observe a safe task stop; the common exit door owns finalization."""
+    _pipeline_checkpoint("markdown-cancelled")
     progress = job.setdefault("progress", {})
     progress["current_phase"] = "cancelling"
     job["status"] = "cancelling"
@@ -936,7 +964,7 @@ def _finish_cancelled(job_file: str, job: dict[str, Any], log_file: str | None) 
 #   role=_launch_phase8_refresh_via_authority,
 #   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-workflowy-cache,carto-rev-markdown-full,
 #   kind=ast,
-#   comment=Validated MARKDOWN_GENERATE phase-8 continuation: same-target co-claim through the shared authority, inherited parent snapshot, and no second freshness request.,
+#   comment=Retained legacy phase8 child authority and co-claim adopter for CUT-2B; no production pipeline caller remains and current daemon tasks await inline phase8 under their parent grant.,
 # ]
 async def _launch_phase8_refresh_via_authority(
     *,

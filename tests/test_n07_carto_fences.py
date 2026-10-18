@@ -41,3 +41,27 @@ def test_scheduler_registration_cannot_clear_unregistered_near_name_or_alias(sou
     assert any(v.kind == "unclassified_spawn" for v in violations), (
         "scheduler registration admitted an unregistered, near-name or aliased spawn"
     )
+
+
+@pytest.mark.parametrize("expression,marker", [
+    (None, None),
+    ("'carto_refresh'", "a production worker_mode launcher reappeared"),
+    ("'markdown_generate'", "a production worker_mode launcher reappeared"),
+    ("'enchanted'", "dead launch modes present"),
+    ("selected_mode", "worker_mode is not a literal"),
+])
+def test_zero_worker_mode_fence_keeps_all_literal_and_vocabulary_checks(tmp_path, monkeypatch, expression, marker):
+    """U3KYFS: exact existing oracle, not a second more-permissive scanner."""
+    import test_s06_worker_mode_cleanup as fence
+    source = tmp_path / "governance.py"
+    source.write_text("" if expression is None else f"spawn(worker_mode={expression})\n")
+    empty = tmp_path / "empty.py"
+    empty.write_text("")
+    monkeypatch.setattr(fence, "GOVERNANCE", source)
+    monkeypatch.setattr(fence, "SERVER", empty)
+    monkeypatch.setattr(fence, "PIPELINE", empty)
+    if marker is None:
+        fence.test_launch_command_inventory_contains_only_governed_modes()
+    else:
+        with pytest.raises(AssertionError, match=marker):
+            fence.test_launch_command_inventory_contains_only_governed_modes()

@@ -554,7 +554,7 @@ def test_real_bulk_task_finishes_current_group_then_finalizes_before_claim_relea
     footprint = gov.compute_footprint(target, "file", {node["id"]: node for node in nodes}, kind="file")
     monkeypatch.setattr(server, "_get_carto_jobs_base_dir", lambda: str(jobs))
     monkeypatch.setattr(server, "_governance_jobs_root", lambda: jobs)
-    monkeypatch.setattr(server, "_carto_account_scope_and_env", lambda: (scope, {}))
+    monkeypatch.setattr(server, "_carto_account_scope", lambda: scope)
     monkeypatch.setattr(server, "_build_bulk_visible_root_from_payload", lambda payload: {"id": "file"})
     monkeypatch.setattr(server, "_carto_footprint_from_selection", lambda **kwargs: footprint)
     monkeypatch.setattr(server, "_carto_inprocess_tasks", {})
@@ -593,6 +593,12 @@ def test_real_bulk_task_finishes_current_group_then_finalizes_before_claim_relea
             jobs_root=jobs, account_scope_id=scope,
         ))
         monkeypatch.setattr(server, "get_client", lambda: client)
+        # N07 common task grant covers the actual fake write funnel's UUID;
+        # legacy group labels remain display-only fixture identities.
+        from workflowy_mcp.mutation_lease_governance import build_region_subtree
+        monkeypatch.setattr(server, "_carto_job_regions", lambda spec, proof: (
+            build_region_subtree(lock_uuid, cache_by_id=proof.nodes_by_id),
+        ))
         async def effects(*, summary, file_name, cancel_check, **kwargs):
             async with mutation_locks.mutation_node_locks(lock_uuid, client=client):
                 order.append("write:" + file_name)
@@ -604,8 +610,10 @@ def test_real_bulk_task_finishes_current_group_then_finalizes_before_claim_relea
                 summary["node_updates"] += 1
                 return 1, False
         monkeypatch.setattr(server, "_bulk_apply_per_file_inner_loop", effects)
-        actual_finalizer = server.finalize_cancelled_job_claim_async
+        actual_finalizer = server._finalize_carto_task
         async def finalizer(*args, **kwargs):
+            if not args[1].restart_state["observed"]:
+                return await actual_finalizer(*args, **kwargs)
             order.append("finalizer:start")
             finalizing.set()
             try:
@@ -619,7 +627,7 @@ def test_real_bulk_task_finishes_current_group_then_finalizes_before_claim_relea
             result = await actual_finalizer(*args, **kwargs)
             order.append("finalizer:done")
             return result
-        monkeypatch.setattr(server, "finalize_cancelled_job_claim_async", finalizer)
+        monkeypatch.setattr(server, "_finalize_carto_task", finalizer)
         launched = await server._start_carto_bulk_visible_apply_job(
             root_uuid="file", mode="file", visible_tree_payload={}, selected_snapshot={"snapshot_path": str(snapshot)},
         )

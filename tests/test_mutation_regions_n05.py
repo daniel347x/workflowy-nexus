@@ -1270,7 +1270,8 @@ async def test_n05_acquisition_costs(tmp_path, monkeypatch, capsys):
                             assert len(samples) == 200
                             # CF33 §6.8 L282/L286 (conductor 7PDGNM): initial
                             # refresh_proof, first raw pass, post-grant check.
-                            assert all(c == {"captures": 3, "stats": 1, "scans": 0, "json_opens": 0,
+                            # N07 §6.9 / 7PDGNM: no interactive claim-directory observation.
+                            assert all(c == {"captures": 3, "stats": 0, "scans": 0, "json_opens": 0,
                                              "mutex": 0, "liveness": 0} for c in measured_counts)
                             assert len(set(measured_lookups)) == 1
                             cell_key = (count_regions, count_holders, count_claims)
@@ -1330,19 +1331,25 @@ async def test_inbox_unknown_claim_containment_is_one_refresh_remedy_cf24(tmp_pa
     from test_mutation_serialization import dispatch
     from workflowy_mcp import server, carto_job_governance as gov
     client, probe, ids = real_region_probe(tmp_path, monkeypatch)
+    ready, release = asyncio.Event(), asyncio.Event()
+    task = None
     try:
         moved = await dispatch(server.build_node_registry(), "move", {
             "node_handle": ids["source"], "parent_handle": "inbox", "position": "bottom",
         })
         assert moved["success"] is True
         view = client._cache_view_publisher.capture()
-        paths = client._write_governor.paths
-        claim = gov.build_claim(job_id="cf24-job", job_type="CARTO_REFRESH", dedupe_key="b" * 64,
-            account_scope_id=paths.account_scope_id,
-            footprint=gov.compute_footprint(None, ids["root"], view.nodes_by_id, kind="file"),
-            launcher="agent", parent_job_id=None, launcher_pid=1, pid=1, pid_create_time=1.0,
-            handoff_state="running", spawn_started_at=None, execution_owner="launcher")
-        gov.write_claim(claim, paths.jobs_root)
+        async def hold():
+            async with cache_operation_boundary(client, "carto:cf24-job"):
+                async with locks.mutation_region_locks(
+                    client=client, operation_label="carto:cf24-job",
+                    region_factory=lambda s: (regions.build_region_subtree(ids["root"], cache_by_id=s.nodes_by_id),),
+                    hold_mode="long_lived", expected_duration_seconds=None,
+                ):
+                    ready.set()
+                    await release.wait()
+        task = create_isolated_context_task(hold())
+        await asyncio.wait_for(ready.wait(), 10)
         before = len(probe.sends)
         refused = await dispatch(server.build_node_registry(), "edit", {"node_handle": ids["source"], "name": "After Inbox"})
         assert refused["error"]["code"] == "mutation_region_error"
@@ -1358,4 +1365,7 @@ async def test_inbox_unknown_claim_containment_is_one_refresh_remedy_cf24(tmp_pa
         assert retried["success"] is True and len(probe.sends) == before + 1, retried
         assert probe.violations == []
     finally:
+        release.set()
+        if task is not None:
+            await task
         await client.close()

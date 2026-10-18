@@ -532,6 +532,8 @@ def test_prepared_job_cleanup_failure_sets_actionable_failed_state_and_obligatio
     worker.write_text("# worker\n", encoding="utf-8")
     snapshot = _snapshot(tmp_path / "snapshot.json")
     tasks: list[asyncio.Task] = []
+    from n07_job_harness import install_legacy_task_fixture
+    fixture = install_legacy_task_fixture(monkeypatch, jobs=jobs, account=ACCOUNT)
 
     def fail_tombstone(*_args, **_kwargs):
         raise OSError("tombstone volume unavailable")
@@ -550,6 +552,7 @@ def test_prepared_job_cleanup_failure_sets_actionable_failed_state_and_obligatio
             account_scope_id=ACCOUNT,
             footprint_factory=lambda _selection: _footprint(tmp_path),
             jobs_root=jobs,
+            schedule_job=fixture.schedule,
             worker_script=worker,
             env={},
             preparation=lambda *_args: {"success": False, "operation": "noop"},
@@ -562,11 +565,12 @@ def test_prepared_job_cleanup_failure_sets_actionable_failed_state_and_obligatio
             task_factory=task_factory,
         )
         assert result["success"] is True
-        await tasks[0]
+        await fixture.tasks[0]
         job_file = next(jobs.glob("*.json"))
         payload = json.loads(job_file.read_text(encoding="utf-8"))
         assert payload["status"] == "failed"
-        assert "Governance cleanup required" in payload["error"]
+        # 71UWQD / N07 §6.1 L171: graph grant is released, retained claim/Q3 blocks.
+        assert "Governance claim cleanup failed; the retained claim still blocks claim/Q3 admission. The daemon task has stopped." in payload["error"]
         claim_files = list(gov.governance_paths(jobs).claims_dir.glob("*.json"))
         assert len(claim_files) == 1
         claim_id = gov.read_claim(claim_files[0])["claim_id"]
@@ -581,6 +585,8 @@ def test_prepared_scheduling_failure_surfaces_cleanup_and_keeps_claim(tmp_path, 
     jobs = tmp_path / "jobs"
     worker = tmp_path / "worker.py"
     worker.write_text("# worker\n", encoding="utf-8")
+    from n07_job_harness import install_legacy_task_fixture
+    fixture = install_legacy_task_fixture(monkeypatch, jobs=jobs, account=ACCOUNT)
 
     monkeypatch.setattr(
         gov,
@@ -589,9 +595,13 @@ def test_prepared_scheduling_failure_surfaces_cleanup_and_keeps_claim(tmp_path, 
     )
 
     async def scenario() -> None:
-        def fail_schedule(coro):
-            coro.close()
-            raise RuntimeError("task scheduler unavailable")
+        from workflowy_mcp.coherence.operation_cache import create_isolated_context_task as real_spawn
+        def fail_schedule(coro, **kwargs):
+            if coro.cr_code.co_name == "_run_carto_job":
+                coro.close()
+                raise RuntimeError("task scheduler unavailable")
+            return real_spawn(coro, **kwargs)  # the existing cleanup supervisor must still start
+        monkeypatch.setattr("workflowy_mcp.coherence.operation_cache.create_isolated_context_task", fail_schedule)
 
         result = await gov.launch_carto_refresh_job(
             root_uuid="file",
@@ -599,6 +609,7 @@ def test_prepared_scheduling_failure_surfaces_cleanup_and_keeps_claim(tmp_path, 
             account_scope_id=ACCOUNT,
             footprint_factory=lambda _selection: _footprint(tmp_path),
             jobs_root=jobs,
+            schedule_job=fixture.schedule,
             worker_script=worker,
             env={},
             preparation=lambda *_args: {"success": True},
@@ -609,7 +620,7 @@ def test_prepared_scheduling_failure_surfaces_cleanup_and_keeps_claim(tmp_path, 
         assert result["success"] is False
         assert result["error_kind"] == "governance_cleanup_required"
         assert "task scheduler unavailable" in result["error"]
-        assert "ownership remains blocking" in result["error"]
+        assert "the retained claim still blocks claim/Q3 admission" in result["error"]  # 71UWQD
         assert len(result["blocking_artifacts"]) == 1
         assert Path(result["blocking_artifacts"][0]).exists()
         assert gov.pending_cleanup_obligations()
@@ -631,7 +642,7 @@ def test_bulk_apply_cleanup_failure_overrides_clean_terminal_state(tmp_path, mon
 
     monkeypatch.setattr(server, "_get_carto_jobs_base_dir", lambda: str(jobs))
     monkeypatch.setattr(server, "_governance_jobs_root", lambda: jobs)
-    monkeypatch.setattr(server, "_carto_account_scope_and_env", lambda: (ACCOUNT, {}))
+    monkeypatch.setattr(server, "_carto_account_scope", lambda: ACCOUNT)
     monkeypatch.setattr(
         server, "_build_bulk_visible_root_from_payload", lambda _payload: {"id": "file"}
     )
@@ -659,11 +670,11 @@ def test_bulk_apply_cleanup_failure_overrides_clean_terminal_state(tmp_path, mon
 
     from coherence_harness import make_boundary_capable
 
-    monkeypatch.setattr(
-        server,
-        "get_client",
-        lambda: make_boundary_capable(SimpleNamespace(), nodes=[]),
-    )
+    from n07_job_harness import install_legacy_task_fixture
+    install_legacy_task_fixture(monkeypatch, jobs=jobs, account=ACCOUNT)
+    monkeypatch.setattr(server, "_collect_bulk_visible_apply_groups", lambda *args, **kwargs: (
+        {"file": {"file_node": {"id": "file"}, "nodes": [{"id": "candidate"}]}}, [], 0,
+    ))
     monkeypatch.setattr(
         gov,
         "write_tombstone_max_merge",
@@ -681,12 +692,12 @@ def test_bulk_apply_cleanup_failure_overrides_clean_terminal_state(tmp_path, mon
         await completed.wait()
         job_file = Path(result["carto_job_file"])
         await _wait_until(
-            lambda: "ownership remains blocking"
+            lambda: "the retained claim still blocks claim/Q3 admission"  # 71UWQD
             in str(json.loads(job_file.read_text(encoding="utf-8")).get("error") or "")
         )
         payload = json.loads(job_file.read_text(encoding="utf-8"))
         assert payload["status"] == "failed"
-        assert "Governance claim release failed" in payload["error"]
+        assert "Governance claim cleanup failed" in payload["error"]  # 71UWQD
         claim_files = list(gov.governance_paths(jobs).claims_dir.glob("*.json"))
         assert len(claim_files) == 1
         claim_id = gov.read_claim(claim_files[0])["claim_id"]

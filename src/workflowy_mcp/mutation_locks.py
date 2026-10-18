@@ -42,7 +42,7 @@ from .coherence.operation_cache import (
 from .models.config import ServerConfig
 from .mutation_lease_governance import (
     MutationRegion, MutationRegionError, ReservedMutationParent,
-    build_region_exact_node, mutation_regions_intersect_carto_claim,
+    build_region_exact_node,
     normalize_mutation_regions, region_display_key, regions_intersect,
 )
 
@@ -308,22 +308,6 @@ def _scan_region_blockers(regions, *, snapshot, state, exclude_token=None, waite
                 holder_id=holder_id, reason="long_lived_holder",
             )
         blockers.update(keys)
-    if any(_real_graph_region(r) for r in regions):
-        from .carto_job_governance import read_interactive_carto_claims
-        paths = state.client._write_governor.paths
-        for claim in read_interactive_carto_claims(paths.jobs_root):
-            if "_problem" in claim or claim["account_scope_id"] != paths.account_scope_id:
-                continue
-            overlap = mutation_regions_intersect_carto_claim(regions, claim, cache_by_id=snapshot.nodes_by_id, _chain_memo=chain_memo)
-            if overlap is not None:
-                advice = _long_lived_retry_after_seconds()
-                claim_id, job_id = claim["claim_id"], claim["job_id"]
-                raise MutationSerializationConflictError(
-                    f"Mutation region overlaps active Cartographer job '{job_id}' (claim '{claim_id}'); "
-                    f"no write was attempted. Retry after about {advice:g}s or check system.job.status.",
-                    retry_after=advice, contended_keys=[region_display_key(overlap)],
-                    holder_kind="carto_claim", holder_id=claim_id, reason="carto_claim",
-                )
     return tuple(sorted(blockers))
 
 
@@ -441,7 +425,7 @@ def _public_region_error(exc: MutationRegionError) -> MutationRegionError:
 #   role=mutation_region_locks: sole production ADOPT LOCK REVALIDATE door,
 #   slice_labels=mutation-serialization,mci-lock-plane,
 #   kind=ast,
-#   comment=Derives pure typed factories on current proof views before initial derivation and every raw blocker decision or wake; post-grant view-identity advance still rescans every holder and claim with at most one replacement under the original budget; only first execution admission installs and finally releases exact additions.,
+#   comment=Derives pure typed factories on current proof views before initial derivation and every raw blocker decision or wake; post-grant view-identity advance rescans actual typed holders with at most one replacement under the original budget; CARTO jobs use this same plane and no reverse claim consult remains; only first execution admission installs and finally releases exact additions.,
 # ]
 @asynccontextmanager
 async def mutation_region_locks(

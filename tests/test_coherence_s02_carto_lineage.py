@@ -353,7 +353,12 @@ async def test_launch_job_carries_lineage_metadata(tmp_path):
     )
 
     async def freshness():
-        return {"snapshot_path": snapshot_path, "freshness_disposition": "performed"}
+        return {"snapshot_path": snapshot_path, "freshness_disposition": "performed",
+                "snapshot_lineage": {"account_scope_id": ACCOUNT_A, "epoch_number": 1,
+                                     "epoch_id": "f" * 32, "incorporated_through_seq": 7}}
+
+    async def capture_task(spec):
+        return {"success": True, "pid": 4242, "detached": False}
 
     await gov.launch_carto_refresh_job(
         root_uuid="file",
@@ -363,6 +368,7 @@ async def test_launch_job_carries_lineage_metadata(tmp_path):
             tmp_path / "repo" / "a.py", "file", {"file": {"id": "file"}}, kind="file"
         ),
         jobs_root=jobs_root,
+        schedule_job=capture_task,
         worker_script=worker,
         env={},
         freshness_callback=freshness,
@@ -511,44 +517,34 @@ async def test_bulk_f12p3_gesture_performs_one_selection(tmp_path, monkeypatch):
 
 
 @async_test
-async def test_phase8_inherited_child_never_refreshes(tmp_path):
-    """§13.4: the phase-8 inherited child performs ZERO freshness requests."""
-    jobs_root = tmp_path / "jobs"
-    snapshot_dir = tmp_path / "snapshots"
-    snapshot_dir.mkdir(parents=True)
-    worker = tmp_path / "worker.py"
-    worker.write_text("# worker\n", encoding="utf-8")
-    snapshot_path = write_snapshot_candidate(
-        snapshot_dir / "20260101-000000-000000_pid1_nodes_export_snapshot.json",
-        {"nodes": [s02_node("a")]},
-        account_scope_id=ACCOUNT_A,
-        epoch_number=1,
-        epoch_id="f" * 32,
-        incorporated_through_seq=0,
-        publication_kind="full_refresh",
-    )
-
-    async def forbidden_freshness():
-        raise AssertionError("phase-8 child must never request freshness")
-
-    await gov.launch_carto_refresh_job(
-        root_uuid="file",
-        mode="file",
-        account_scope_id=ACCOUNT_A,
-        footprint_factory=lambda _selection: gov.compute_footprint(
-            tmp_path / "repo" / "a.py", "file", {"file": {"id": "file"}}, kind="file"
-        ),
-        jobs_root=jobs_root,
-        worker_script=worker,
-        env={},
-        freshness_callback=None,
-        inherited_snapshot_path=snapshot_path,
-        popen_factory=lambda *args, **kwargs: (_ for _ in ()).throw(
-            RuntimeError("stop after admission")
-        ),
-    )
-    job_files = list(jobs_root.glob("*.json"))
-    assert job_files
-    payload = json.loads(job_files[0].read_text(encoding="utf-8"))
-    assert payload.get("freshness_disposition") == "inherited_parent"
-    assert payload.get("snapshot_lineage", {}).get("epoch_id") == "f" * 32
+async def test_phase8_inline_inherits_parent_without_refresh(tmp_path, monkeypatch):
+    """N07 §9.4: parent pin/task/claim, ZERO new freshness or child artifact."""
+    from types import SimpleNamespace
+    from coherence_harness import make_boundary_capable, make_coherence_root
+    from workflowy_mcp.carto_job_runtime import CartoJobControl, CartoJobContext, carto_job_scope
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary, current_operation_cache
+    from workflowy_mcp.markdown_generate_pipeline import _run_phase8_refresh_inline
+    paths = make_coherence_root(tmp_path, ACCOUNT_A)
+    seen = []
+    async def refresh(**kwargs):
+        seen.append((asyncio.current_task(), current_operation_cache(), kwargs))
+        return {"success": True}
+    client = make_boundary_capable(SimpleNamespace(_coherence_paths=lambda: paths,
+                                                  refresh_file_node_beacons=refresh), nodes=[s02_node("file")])
+    def forbidden(*args, **kwargs):
+        raise AssertionError("inline phase8 requested freshness, a child or file bootstrap")
+    monkeypatch.setattr(server, "_carto_select_snapshot", forbidden)
+    monkeypatch.setattr(gov, "launch_carto_refresh_job", forbidden)
+    monkeypatch.setattr(gov, "load_usable_nodes_export_snapshot", forbidden)
+    control = CartoJobControl(task=asyncio.current_task())
+    context = CartoJobContext(tmp_path / "parent.json", tmp_path, None, control, claim_id="parent-claim")
+    with carto_job_scope(context):
+        async with cache_operation_boundary(client, "parent-markdown") as parent:
+            result = await _run_phase8_refresh_inline(client, job_context=context, root_uuid="file")
+            assert seen == [(asyncio.current_task(), parent, {"file_node_id": "file", "dry_run": False,
+                "cancel_callback": control.user_cancel_requested, "carto_claim_id": "parent-claim"})]
+            assert current_operation_cache() is parent
+    assert result["execution"] == "inline" and result["status"] == "completed"
+    assert control.may_have_workflowy_effects is True
+    assert not list(tmp_path.glob("*.json"))
+    assert "post_refresh_job_id" not in result and "continuation_live" not in result

@@ -133,7 +133,7 @@ def test_launch_command_inventory_contains_only_governed_modes() -> None:
             )
             modes_seen.add(str(node.value.value))
     assert modes_seen <= GOVERNED_MODES, f"dead launch modes present: {modes_seen}"
-    assert modes_seen == GOVERNED_MODES, f"a governed mode lost its launcher: {modes_seen}"
+    assert modes_seen == set(), f"a production worker_mode launcher reappeared: {modes_seen}"
 
     governance_source = GOVERNANCE.read_text(encoding="utf-8")
     assert '"--dry-run"' not in governance_source

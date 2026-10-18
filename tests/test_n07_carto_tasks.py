@@ -9,7 +9,7 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from n07_job_harness import job_context, scrubbed_runtime, task_core_environment
+from n07_job_harness import job_context, scrubbed_runtime, task_core_environment, claimed_task_environment
 from workflowy_mcp import carto_job_runtime as runtime
 
 
@@ -643,3 +643,135 @@ async def test_admission_adapters_borrow_pinned_override_and_adopted_maps(scrubb
                 assert (await forwarding["adopt_fn"]())["view"] is fresh_map
     finally:
         operation_cache._OPERATION_CACHE_SNAPSHOT.reset(token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("family", ["file", "folder", "prepared-ast", "markdown", "bulk"])
+async def test_claimed_public_launch_owns_task_grant_and_real_exit(claimed_task_environment, monkeypatch, family):
+    """Real admission/token finalizer, not the earlier core finalizer spies."""
+    from n05_region_harness import node_uuid
+    from workflowy_mcp import carto_job_governance as gov, markdown_generate_pipeline as pipeline
+    from workflowy_mcp.coherence.operation_cache import current_operation_cache
+    from workflowy_mcp.mutation_locks import held_mutation_lock_regions
+    env = claimed_task_environment
+    server = env.server
+    entered, release = asyncio.Event(), asyncio.Event()
+    seen = []
+    async def refresh(**kwargs):
+        context = runtime.current_carto_job_context()
+        env.trace("send")
+        claim_paths = tuple(gov.governance_paths(env.jobs).claims_dir.glob("*.json"))
+        assert len(claim_paths) == 1
+        claim = gov.read_claim(claim_paths[0])
+        assert claim["execution_owner"] == "launcher" and claim["handoff_state"] == "running"
+        assert claim["claim_id"] == context.claim_id
+        seen.append((asyncio.current_task(), current_operation_cache().operation_id,
+                     held_mutation_lock_regions(), context))
+        entered.set()
+        await release.wait()
+        env.trace("send-complete")
+        return {"success": True, "nodes_updated": 1}
+    env.client.refresh_file_node_beacons = refresh
+    env.client.refresh_folder_cartographer_sync = refresh
+    async def markdown(**kwargs):
+        context = runtime.current_carto_job_context()
+        phase8 = await pipeline._run_phase8_refresh_inline(env.client, job_context=context, root_uuid=kwargs["root_uuid"])
+        return {"success": phase8["status"] == "completed", "phase8": phase8}
+    monkeypatch.setattr(pipeline, "run_markdown_generate_pipeline", markdown)
+    async def inner(**kwargs):
+        env.trace("bulk-candidate")
+        kwargs["summary"]["node_updates"] += 1
+        return 1, False
+    monkeypatch.setattr(server, "_bulk_apply_per_file_inner_loop", inner)
+    prepared_called = []
+    async def prepare(payload, selection):
+        env.trace("prepare")
+        assert payload["name"] == payload["note"] == ""
+        assert runtime.current_carto_job_context().claim_id == payload["_claim_id"]
+        prepared_called.append(True)
+        return {"success": True}
+    file_id = node_uuid("file")
+    if family == "markdown":
+        ack = await server._start_carto_markdown_generate_job(file_id)
+    elif family == "bulk":
+        ack = await server._start_carto_bulk_visible_apply_job(
+            root_uuid=file_id, mode="file", visible_tree_payload={
+                "root": {"id": file_id, "name": "source.py", "note": "Path: source.py"},
+                "children": [{"id": node_uuid("symbol"), "name": "symbol #n07", "note": "AST_QUALNAME: symbol"}],
+            },
+        )
+    else:
+        fields = {}
+        root = node_uuid("folder") if family == "folder" else file_id
+        if family == "prepared-ast":
+            root = node_uuid("symbol")
+            fields = {"preparation": prepare, "frozen_payload": {"name": "", "note": ""},
+                      "initial_footprint": gov.compute_footprint(
+                          str(env.path / "fixture.py"), file_id,
+                          env.client._cache_view_publisher.capture().nodes_by_id, kind="file"),
+                      "preparation_input_digest": gov.derive_preparation_input_digest("ast_beacon_write", root, "", "")}
+        ack = await server._start_carto_refresh_job(root, "folder" if family == "folder" else "file", **fields)
+    assert ack["success"], ack
+    task = server._carto_inprocess_tasks[ack["job_id"]]
+    control = server._carto_job_controls[ack["job_id"]]
+    assert env.controller._job_stops[ack["job_id"]][1] is task
+    assert not entered.is_set(), "work ran before registration/ack"
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        assert len(server._carto_inprocess_tasks) == 1, "phase8 created a child task"
+        assert len(seen) == 1 and seen[0][0] is task
+        roots = {region.key for region in seen[0][2]}
+        assert roots == {node_uuid("folder") if family == "folder" else file_id}
+        assert bool(prepared_called) == (family == "prepared-ast")
+        assert not (env.jobs / "diagnostic-only-base.json").exists()
+    finally:
+        release.set()
+        await task
+        await asyncio.sleep(0)
+    assert control.terminal_result["status"] == "completed", control.terminal_result
+    assert control.terminal_result["detached"] is False
+    assert control.terminal_result["execution_model"] == "daemon_task"
+    assert control.terminal_result["cache_refresh_required"] is True
+    final = [event for event in env.events if event[0] == "real-finalize"]
+    assert len(final) == 1 and final[0][1] == seen[0][1] and final[0][2]
+    assert not tuple(gov.governance_paths(env.jobs).claims_dir.glob("*.json"))
+    assert not held_mutation_lock_regions()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,extra_key", [("mutation_region_error", "error_extra"), ("coherence_barrier_active", "coherence_admission")])
+async def test_task_returned_typed_failure_preserves_code_base_and_extras(task_core_environment, kind, extra_key):
+    env = task_core_environment
+    async def refresh(**kwargs):
+        return {"success": False, "error_kind": kind, "error": "unchanged typed base message",
+                extra_key: {"reason": "fixture-refusal", "recovery": "refresh"}}
+    env.client.refresh_file_node_beacons = refresh
+    spec = _region_spec(env.path)
+    await env.server._schedule_carto_job(spec)
+    control = env.server._carto_job_controls[spec.job_id]
+    await control.task
+    payload = control.terminal_result
+    assert payload["status"] == "failed"
+    assert payload["error_kind"] == kind and payload["error"] == "unchanged typed base message"
+    assert payload["error_extra"]["reason"] == "fixture-refusal"
+    assert payload["error_extra"]["job_id"] == spec.job_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requested", [False, True])
+async def test_task_helper_cancel_signal_is_observed_only_for_own_user_request(task_core_environment, requested):
+    from workflowy_mcp.models.errors import OperationCancelledError
+    env = task_core_environment
+    async def refresh(**kwargs):
+        if requested:
+            runtime.current_carto_job_context().job_control.request_user_cancel()
+        raise OperationCancelledError("fixture safe helper return")
+    env.client.refresh_file_node_beacons = refresh
+    spec = _region_spec(env.path)
+    await env.server._schedule_carto_job(spec)
+    control = env.server._carto_job_controls[spec.job_id]
+    await control.task
+    assert control.user_observed is requested
+    assert control.terminal_result["status"] == ("cancelled" if requested else "failed")
+    assert env.events[-1][0] == ("cancel-finalize" if requested else "finalize")
+    assert env.events[-1][2], "helper stop finalized after releasing its grant"

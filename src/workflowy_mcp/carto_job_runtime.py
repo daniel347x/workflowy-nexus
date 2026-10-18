@@ -42,6 +42,18 @@ def _thaw_job_data(value: Any) -> Any:
 
 
 @dataclass(frozen=True)
+class _FrozenJobPayload:
+    """Trusted result of the data-only freeze, not a cache or callback bundle."""
+
+    value: Any
+
+
+def _freeze_job_payload(value: Any) -> _FrozenJobPayload:
+    """Freeze proportional intent off-loop before installing loop-only callbacks."""
+    return _FrozenJobPayload(_freeze_job_data(value))
+
+
+@dataclass(frozen=True)
 class CartoJobSpec:
     """Frozen execution intent, not a second client/cache or ownership record.
 
@@ -59,6 +71,7 @@ class CartoJobSpec:
     root_uuid: str
     claim_id: str
     account_scope_id: str
+    claim_path: str | None = None
     source_regime: str = "standard"
     source_path_override: str | None = None
     delete_temp_file_after: bool = False
@@ -80,7 +93,8 @@ class CartoJobSpec:
         if self.log_file is not None:
             object.__setattr__(self, "log_file", Path(self.log_file))
         for name in ("selection_metadata", "preparation_payload", "visible_tree_payload", "bulk_groups"):
-            object.__setattr__(self, name, _freeze_job_data(getattr(self, name)))
+            value = getattr(self, name)
+            object.__setattr__(self, name, value.value if isinstance(value, _FrozenJobPayload) else _freeze_job_data(value))
 
 
 @dataclass(eq=False)
@@ -135,6 +149,7 @@ class CartoJobContext:
     job_dir: Path
     log_file: Path | None
     job_control: CartoJobControl
+    claim_id: str = ""
     progress: dict[str, Any] = field(default_factory=dict)
     warnings: list[Any] = field(default_factory=list)
     errors: list[Any] = field(default_factory=list)

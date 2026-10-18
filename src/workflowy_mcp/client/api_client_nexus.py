@@ -6648,6 +6648,11 @@ def _resolve_carto_refresh_root(
     return requested_root
 
 
+def _prepare_carto_file_tree(flat_nodes):
+    """Data-only hierarchy construction; the unchanged builder uses no client."""
+    return WorkFlowyClientEtch._build_hierarchy(None, flat_nodes, True)
+
+
 
 
 
