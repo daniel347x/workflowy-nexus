@@ -124,6 +124,7 @@ from .config import (
     setup_logging,
 )
 from . import server_bootstrap, daemon_lifecycle
+from .carto_job_runtime import CartoJobControl, CartoJobSpec
 from .models import (
     NetworkError,
     NodeCreateRequest,
@@ -470,6 +471,10 @@ _jobs: dict[str, dict[str, Any]] = {}
 # both public cancellation fronts can deliver task.cancel only after the
 # sentinel and cancelling presentation have been persisted.
 _carto_inprocess_tasks: dict[str, asyncio.Task[Any]] = {}
+# Controls belong to those actual tasks; operation association is diagnostic
+# only. Neither table is consulted to acquire or authorize a typed region.
+_carto_job_controls: dict[str, CartoJobControl] = {}
+_carto_operation_jobs: dict[str, str] = {}
 # Restart-only safe-boundary requests for actual in-process bulk tasks. This
 # is not the user cancellation sentinel, job registry, or region authority.
 _inprocess_restart_stops: dict[asyncio.Task[Any], dict[str, Any]] = {}
@@ -11041,19 +11046,21 @@ def _carto_admission_coherence_kwargs(
     """Head-currency + held-node-lock view kwargs for CARTO
     admission call sites, derived from the operation's pinned snapshot.
 
-    Returns an empty dict when no operation boundary is active (defensive /
-    launcher-internal paths behave exactly as before, except that held
-    keys with no view refuse that call). The
+    Retry advice is always the existing configured long-lived value, including
+    defensive callers without an operation boundary (whose held keys still
+    refuse without a proof view). The
     ``adopt_fn`` hook adopts the manifest head and re-derives the
     footprint from the freshly adopted view so the admission retry never
     proceeds on stale topology.
     """
 
     from .coherence.operation_cache import current_operation_cache
+    from .mutation_locks import _long_lived_retry_after_seconds
 
+    advice = _long_lived_retry_after_seconds()
     pinned = current_operation_cache(required=False)
     if pinned is None or not pinned.nodes_by_id:
-        return {}
+        return {"mutation_lease_retry_after_seconds": advice}
     basis_sequence = pinned.view.adopted_sequence
     basis_epoch_id = pinned.view.epoch_id
     view = dict(pinned.nodes_by_id)
@@ -11073,11 +11080,66 @@ def _carto_admission_coherence_kwargs(
         }
 
     return {
+        "mutation_lease_retry_after_seconds": advice,
         "footprint_basis_sequence": basis_sequence,
         "footprint_basis_epoch_id": basis_epoch_id,
         "live_mutation_lease_view": view,
         "adopt_fn": adopt_fn,
     }
+
+
+# @beacon[
+#   id=carto-runtime@job-regions,
+#   slice_labels=ra-carto-jobs,mci-lock-plane,
+#   kind=ast,
+#   comment=Derives the complete job footprint from the supplied proof using keyed typed builders and the shared effective-FILE selector; bulk freezes membership only and re-proves every actual FILE plus uncovered exact cache-patch target without trusting GUI containment or consulting ownership.,
+# ]
+def _carto_job_regions(spec: CartoJobSpec, snapshot) -> tuple[MutationRegion, ...]:
+    """Pure proof-time geometry; no cache scan, I/O or ownership observation.
+
+    Empty bulk membership has no graph effects and returns no additions. The
+    runner must skip the nonempty N05 door in that case, not invent an account
+    root. All other families hold one actual subtree through finalization.
+    """
+    from .client.api_client_nexus import _resolve_carto_refresh_root
+    from .mutation_lease_governance import normalize_mutation_regions
+
+    nodes = snapshot.nodes_by_id
+
+    def effective(root):
+        return _resolve_carto_refresh_root(
+            nodes, str(root), source_regime=spec.source_regime,
+            source_path_override=spec.source_path_override,
+        )
+
+    if spec.job_type != "CARTO_BULK_APPLY":
+        root = spec.root_uuid if spec.mode == "folder" else effective(spec.root_uuid)
+        return (build_region_subtree(root, cache_by_id=nodes),)
+
+    subtrees: dict[str, MutationRegion] = {}
+    candidates: dict[str, MutationRegion] = {}
+    for file_id, group in spec.bulk_groups.items():
+        root = effective(file_id)
+        region = build_region_subtree(root, cache_by_id=nodes)
+        subtrees[region.key] = region
+        for candidate in group.get("nodes") or ():
+            node_id = str(candidate["id"])
+            exact = build_region_exact_node(node_id, cache_by_id=nodes)
+            candidates[exact.key] = exact
+            root = effective(node_id)
+            record = nodes.get(root) or {}
+            note = record.get("note") or record.get("no") or ""
+            if isinstance(note, str) and "Path:" in note:
+                region = build_region_subtree(root, cache_by_id=nodes)
+                subtrees[region.key] = region
+
+    # Chains were derived by the typed builders from THIS proof. They are not
+    # retained across acquisitions or copied from GUI/job diagnostic metadata.
+    additions = [*subtrees.values(), *(
+        exact for exact in candidates.values()
+        if not any(root in exact.ancestor_chain for root in subtrees)
+    )]
+    return normalize_mutation_regions(additions) if additions else ()
 
 
 # @beacon[
@@ -13676,10 +13738,18 @@ def _mutation_refusal_extra(exc) -> dict[str, Any]:
     if isinstance(exc, MutationSerializationTimeoutError):
         return {"retry_after": exc.retry_after, "contended_keys": list(exc.contended_keys), "timeout_seconds": exc.timeout_seconds}
     if isinstance(exc, MutationSerializationConflictError):
-        return {
+        extra = {
             "retry_after": exc.retry_after, "contended_keys": list(exc.contended_keys),
             "holder_kind": exc.holder_kind, "holder_id": exc.holder_id, "reason": exc.reason,
         }
+        if exc.holder_kind == "long_lived":
+            job_id = _carto_operation_jobs.get(exc.holder_id)
+            if job_id is not None:
+                extra.update(
+                    holder_job_id=job_id,
+                    holder_message=f"Held by Cartographer job {job_id}; check system.job.status before retrying.",
+                )
+        return extra
     if isinstance(exc, MutationRegionError):
         extra = {"reason": exc.reason, "retry_after": exc.retry_after}
         if exc.region is not None:

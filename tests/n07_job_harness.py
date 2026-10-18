@@ -73,3 +73,20 @@ class ThreadGate:
 def job_context(path, control):
     from workflowy_mcp.carto_job_runtime import CartoJobContext
     return CartoJobContext(path / "job.json", path, path / "job.log", job_control=control)
+
+
+def job_region_geometry():
+    """Literal real/GUI disagreement; no production selector builds the oracle."""
+    from n05_region_harness import graph_cache, node_uuid
+
+    parents = {
+        "vault": None, "folder": "vault", "file": "folder", "symbol": "file",
+        "sibling": "file", "other-file": "folder", "moved-symbol": "other-file",
+        "outside": "vault", "unmapped": "outside", "unmapped-child": "unmapped",
+    }
+    rows = graph_cache(parents)
+    for label, note in (("folder", "Path: /n07-fixture/pkg"),
+                        ("file", "Path: source.py"),
+                        ("other-file", "Path: other.md")):
+        rows[node_uuid(label)]["note"] = note
+    return rows

@@ -204,7 +204,9 @@ _BASE_SUCCESS = {
 _BASE_ADMISSION = {
     "success": _BASE_SUCCESS,
     "active": {
-        "success": False, "error_kind": "overlap_conflict", "error": "Active owner 'job-x' overlaps 'file'.",
+        # N07 CF12 / [ap:BKP1Q5]: other branches and full equality stay frozen.
+        "success": False, "error_kind": "overlap_conflict", "retry_after": 60.0,
+        "error": "Active owner 'job-x' overlaps 'file'. Retry after about 60s; check system.job.status because the job may still be running.",
         "conflict": {**_BASE_CLAIM, "job_id": "job-x", "dedupe_key": "c" * 64,
                      "handoff_state": "running", "spawn_started_at": None},
     },

@@ -59,12 +59,16 @@ class CartoJobSpec:
     preparation_gate: Callable[..., Mapping[str, Any]] | None = None
     freshness_callback: Callable[..., Any] | None = None
     visible_tree_payload: Mapping[str, Any] | None = None
+    # Frozen membership from the existing off-loop bulk collector. Containment
+    # is deliberately NOT stored here: the region factory re-proves it against
+    # each current admission snapshot, never the GUI's parent relationships.
+    bulk_groups: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "job_file", Path(self.job_file))
         if self.log_file is not None:
             object.__setattr__(self, "log_file", Path(self.log_file))
-        for name in ("selection_metadata", "preparation_payload", "visible_tree_payload"):
+        for name in ("selection_metadata", "preparation_payload", "visible_tree_payload", "bulk_groups"):
             object.__setattr__(self, name, _freeze_job_data(getattr(self, name)))
 
 

@@ -3777,7 +3777,7 @@ def _validated_continuation_parent(
 #   role=admit_carto_job_locked,
 #   slice_labels=mci-lease-carto,
 #   kind=ast,
-#   comment=One synchronous typed held-region consult against the current view; head-currency, claim/Q3 overlap and cooldown gates remain.,
+#   comment=One synchronous typed held-region consult against the current view; selected CARTO claim conflicts read the existing tolerant long-lived advice accessor before that consult while typed conflicts retain the caller supplied advice; head-currency Q3 overlap and cooldown gates remain.,
 # ]
 def admit_carto_job_locked(
     *,
@@ -3878,7 +3878,15 @@ def admit_carto_job_locked(
                 "disk-authoritative refresh may overwrite current Workflowy edits. "
                 "Verify after terminal and retry; use F12+2 Bulk Apply for several nodes."
             )
-        raise AdmissionRefusal("overlap_conflict", message, conflict=dict(active))
+        advice = None
+        if active.get("job_id"):
+            from .mutation_locks import _long_lived_retry_after_seconds
+
+            advice = _long_lived_retry_after_seconds()
+            message += (
+                f" Retry after about {advice:g}s; check system.job.status because the job may still be running."
+            )
+        raise AdmissionRefusal("overlap_conflict", message, retry_after=advice, conflict=dict(active))
 
     # One synchronous typed consult; continuation co-claims never exempt it.
     from .mutation_locks import registry_held_regions
@@ -4626,7 +4634,7 @@ def _isolated_task_factory(coro: Any) -> Any:
 #   id=carto-governance@refresh-launch-authority,
 #   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Only CARTO_REFRESH detached-worker launch authority: exact negative gate, PRE/B0/INHERIT freshness, admission, prepared background task, structured launcher rollback with exact blocked-cleanup supervision, public governance_cleanup_required classification with blocking artifacts, universal finalize, and launcher-to-worker handoff; the prepared task terminalizes a coherence hard-stop refusal as typed coherence_barrier_active diagnostics + exact-token finalize with zero preparation side effects and no worker spawn (S04 Remediation Chain 2).,
+#   comment=Shared CARTO_REFRESH launch authority forwards the configured long-lived retry advice through both admission branches; retains exact negative gate PRE/B0/INHERIT freshness prepared background work and token-safe cleanup. Detached execution remains here until N07 common-scheduler conversion; a prepared hard-stop refusal terminalizes with typed diagnostics and zero preparation effects.,
 # ]
 async def launch_carto_refresh_job(
     *,
@@ -4660,6 +4668,7 @@ async def launch_carto_refresh_job(
     footprint_basis_epoch_id: str | None = None,
     live_mutation_lease_view: Mapping[str, Any] | None = None,
     adopt_fn: Callable[[], Any] | None = None,
+    mutation_lease_retry_after_seconds: float = 1.0,
 ) -> dict[str, Any]:
     """Admit and launch one CARTO_REFRESH worker; prepared work returns immediately."""
 
@@ -4775,6 +4784,7 @@ async def launch_carto_refresh_job(
                 footprint_basis_epoch_id=footprint_basis_epoch_id,
                 live_mutation_lease_view=live_mutation_lease_view,
                 adopt_fn=adopt_fn,
+                mutation_lease_retry_after_seconds=mutation_lease_retry_after_seconds,
             )
         except AdmissionRefusal as exc:
             return exc.to_result()
@@ -4832,6 +4842,7 @@ async def launch_carto_refresh_job(
             footprint_basis_epoch_id=footprint_basis_epoch_id,
             live_mutation_lease_view=live_mutation_lease_view,
             adopt_fn=adopt_fn,
+            mutation_lease_retry_after_seconds=mutation_lease_retry_after_seconds,
         )
     except AdmissionRefusal as exc:
         return exc.to_result()

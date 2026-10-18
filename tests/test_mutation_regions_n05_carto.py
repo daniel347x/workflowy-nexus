@@ -655,8 +655,9 @@ _NO_HOLDER_BASE = {
     "dedupe": {"success": True, "job_id": "existing", "pid": "<generated>", "detached": True, "deduplicated": True,
         "root_uuid": "4f908749-15f9-5602-ba99-d6b39f4a7c56", "job_file": None, "log_file": None, "freshness_disposition": None,
         "note": "Existing active governed job reused; no second preparation ran."},
-    "active": {"success": False, "error_kind": "overlap_conflict",
-        "error": "Active owner 'existing' overlaps '4f908749-15f9-5602-ba99-d6b39f4a7c56'.",
+    # N07 CF12 / [ap:BKP1Q5]: only this prescribed additive reply changed.
+    "active": {"success": False, "error_kind": "overlap_conflict", "retry_after": 60.0,
+        "error": "Active owner 'existing' overlaps '4f908749-15f9-5602-ba99-d6b39f4a7c56'. Retry after about 60s; check system.job.status because the job may still be running.",
         "conflict": {**_BASE_CLAIM, "job_id": "existing", "dedupe_key": "b" * 64, "handoff_state": "running", "spawn_started_at": None}},
     "cooldown": {"success": False, "error_kind": "cooldown_active", "retry_after": 60.,
         "error": "The target overlaps a recently-terminal CARTO region; retry after cooldown. For several node beacon edits, use F12+2 Bulk Apply.",
