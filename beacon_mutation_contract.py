@@ -34,7 +34,8 @@ Contents (all pure; no I/O):
   * ``BEACON_FIELD_KEYS`` + ``parse_beacon_field_lines`` -- THE ONE beacon
     field parser (key/value logic) shared by every per-language block parser
     in nexus_map_codebase and beacon_obtain_code_snippet; supports multi-line
-    (wrapped) field values.
+    (wrapped) field values. ``beacon_field_unknown_keys`` reports the
+    unknown-key lines it continues or ignores.
 """
 
 from __future__ import annotations
@@ -320,6 +321,28 @@ def parse_beacon_field_lines(texts: Any) -> dict[str, str]:
             parts.append(text)
     _flush()
     return fields
+
+
+# @beacon[
+#   id=auto-beacon@beacon_field_unknown_keys-ufk1,
+#   slice_labels=beacon-writeback,carto-fwd-source,
+#   kind=ast,
+#   comment=The field parser's silent decision, said out loud: the keys of lines that look like key=value but name no BEACON_FIELD_KEYS key, which parse_beacon_field_lines glues onto the previous field (or ignores before the first). Same start regex, same key set; pure. Called by the block parsers only when a diagnostics sink is passed.,
+# ]
+def beacon_field_unknown_keys(texts: Any) -> list[str]:
+    """Return, in input order, the key of every text that starts like a field
+    (``_BEACON_FIELD_START_RE``) but whose key is not in
+    ``BEACON_FIELD_KEYS``: the lines ``parse_beacon_field_lines`` treats as a
+    continuation of the previous field, or ignores before the first field."""
+    unknown: list[str] = []
+    for raw in texts or ():
+        text = (raw or "").strip()
+        if not text:
+            continue
+        m = _BEACON_FIELD_START_RE.match(text)
+        if m and m.group(1) not in BEACON_FIELD_KEYS:
+            unknown.append(m.group(1))
+    return unknown
 
 
 # ---------------------------------------------------------------------------

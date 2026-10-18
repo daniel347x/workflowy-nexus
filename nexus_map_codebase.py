@@ -28,6 +28,7 @@ from beacon_mutation_contract import (  # noqa: F401
     NODE_DECORATION_SYMBOLS,
     strip_leading_decoration_symbols,
     parse_beacon_field_lines,
+    beacon_field_unknown_keys,
 )
 from markdown_it import MarkdownIt
 import mdformat
@@ -803,6 +804,28 @@ def arbitrary_hash_markdown_lines_to_nexus_tree(
     return root_children
 
 
+def _beacon_block_diagnostic(
+    line: int,
+    end_line: Optional[int],
+    outcome: str,
+    fields: dict[str, str],
+    field_texts: list[str],
+) -> dict[str, Any]:
+    """One ``block`` diagnostics record: what a block parser decided about
+    the opener on ``line`` (``end_line`` is where its collection loop met
+    its ``]`` test, ``None`` when the input ran out first)."""
+    return {
+        "record": "block",
+        "line": line,
+        "end_line": end_line,
+        "outcome": outcome,
+        "kind_raw": fields.get("kind"),
+        "id": fields.get("id"),
+        "field_keys": sorted(fields),
+        "unknown_keys": beacon_field_unknown_keys(field_texts),
+    }
+
+
 # @beacon[
 #   id=carto-js-ts@parse_markdown_beacon_blocks,
 #   role=🔱 carto-js-ts,
@@ -817,8 +840,11 @@ def arbitrary_hash_markdown_lines_to_nexus_tree(
 #   role=parse_markdown_beacon_blocks,
 #   slice_labels=carto-fwd-markdown,
 #   kind=ast,
+#   comment=The Markdown/HTML-comment block parser (fence-aware, strict opener). Optional keyword-only diagnostics= list: it then also records each opener's outcome (kept / skipped_unknown_kind / skipped_empty_id) with its end line and field keys, each close candidate its second pass examines, and each close it matches; the return value never changes.,
 # ]
-def parse_markdown_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
+def parse_markdown_beacon_blocks(
+    lines: list[str], *, diagnostics: list | None = None
+) -> list[dict[str, Any]]:
     """Parse @beacon[...] HTML comment blocks from Markdown source.
 
     Expected form (we control this schema):
@@ -838,6 +864,12 @@ def parse_markdown_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
         id, role, slice_labels, kind, start_snippet, end_snippet,
         comment, comment_line, span_lineno_start, span_lineno_end,
         kind_explicit.
+
+    ``diagnostics``, when a list, receives the parser's own decisions in
+    discovery order: one ``block`` record per opener (outcome ``kept``,
+    ``skipped_unknown_kind`` or ``skipped_empty_id``), one ``close`` record
+    per close candidate the second pass examines, one ``close_match`` per
+    close it matches. The return value is the same with or without it.
     """
     beacons: list[dict[str, Any]] = []
     n = len(lines)
@@ -941,9 +973,11 @@ def parse_markdown_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                 elif t.startswith("//"):
                     t = t[2:].lstrip()
                 return t.startswith("]")
+            block_end_line = None
             while i < n:
                 block_lines.append(lines[i])
                 if _is_structural_beacon_close(lines[i]):
+                    block_end_line = i + 1
                     i += 1
                     break
                 i += 1
@@ -965,6 +999,10 @@ def parse_markdown_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
             kind_raw = fields.get("kind")
             kind = (kind_raw or "span").strip().lower() or "span"
             if kind not in {"ast", "span"}:
+                if diagnostics is not None:
+                    diagnostics.append(_beacon_block_diagnostic(
+                        comment_line, block_end_line, "skipped_unknown_kind", fields, field_texts,
+                    ))
                 continue
 
             show_span, show_span_explicit = _parse_show_span_fields(fields)
@@ -1033,6 +1071,10 @@ def parse_markdown_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                         "line %d (kind=%r, fields=%r)" % (comment_line, kind, fields),
                         file=sys.stderr,
                     )
+                if diagnostics is not None:
+                    diagnostics.append(_beacon_block_diagnostic(
+                        comment_line, block_end_line, "skipped_empty_id", fields, field_texts,
+                    ))
                 continue
 
             beacon = {
@@ -1051,6 +1093,10 @@ def parse_markdown_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                 "show_span_explicit": show_span_explicit,
             }
             beacons.append(beacon)
+            if diagnostics is not None:
+                diagnostics.append(_beacon_block_diagnostic(
+                    comment_line, block_end_line, "kept", fields, field_texts,
+                ))
         else:
             i += 1
 
@@ -1146,8 +1192,16 @@ def parse_markdown_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                         close_id = val.strip()
                         break
 
+                if diagnostics is not None:
+                    diagnostics.append(
+                        {"record": "close", "line": k - len(close_lines), "id": close_id}
+                    )
                 if close_id == b_id:
                     close_comment_line = k - len(close_lines)
+                    if diagnostics is not None:
+                        diagnostics.append(
+                            {"record": "close_match", "line": close_comment_line, "opener_line": comment_line}
+                        )
                     break
 
             k += 1
@@ -3913,8 +3967,11 @@ def _strip_beacon_meta_blocks_from_context(context_lines: list[str]) -> list[str
 #   role=parse_python_beacon_blocks,
 #   slice_labels=carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
+#   comment=The Python '#' block parser. Optional keyword-only diagnostics= list: it then also records each opener's outcome (kept / skipped_unknown_kind) with its end line and field keys, each close candidate its second pass examines, and each close it matches; the return value never changes.,
 # ]
-def parse_python_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
+def parse_python_beacon_blocks(
+    lines: list[str], *, diagnostics: list | None = None
+) -> list[dict[str, Any]]:
     """Parse @beacon[...] comment blocks from Python source lines.
 
     Expected form (we control this schema):
@@ -3931,6 +3988,12 @@ def parse_python_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
     Returns a list of dicts with keys:
         id, role, slice_labels, kind, start_snippet, end_snippet,
         comment_line, kind_explicit.
+
+    ``diagnostics``, when a list, receives the parser's own decisions in
+    discovery order: one ``block`` record per opener (outcome ``kept`` or
+    ``skipped_unknown_kind``), one ``close`` record per close candidate the
+    second pass examines, one ``close_match`` per close it matches. The
+    return value is the same with or without it.
     """
     beacons: list[dict[str, Any]] = []
 
@@ -3945,6 +4008,7 @@ def parse_python_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                 comment_line = i + 1  # 1-based
                 block_lines = [body]
                 i += 1
+                block_end_line = None
                 # Collect until a line containing ']' (inclusive)
                 while i < n:
                     next_line = lines[i].lstrip()
@@ -3956,6 +4020,7 @@ def parse_python_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                     # Close only when the metadata delimiter line begins with ']'.
                     # This avoids premature termination when a value contains a stray ']'.
                     if next_body.strip().startswith("]"):
+                        block_end_line = i + 1
                         i += 1
                         break
                     i += 1
@@ -3976,6 +4041,10 @@ def parse_python_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                 kind = (kind_raw or "span").strip().lower() or "span"
                 if kind not in {"ast", "span"}:
                     # Unknown/unsupported kind – skip silently for now
+                    if diagnostics is not None:
+                        diagnostics.append(_beacon_block_diagnostic(
+                            comment_line, block_end_line, "skipped_unknown_kind", fields, field_texts,
+                        ))
                     continue
 
                 show_span, show_span_explicit = _parse_show_span_fields(fields)
@@ -3994,6 +4063,10 @@ def parse_python_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                     "show_span_explicit": show_span_explicit,
                 }
                 beacons.append(beacon)
+                if diagnostics is not None:
+                    diagnostics.append(_beacon_block_diagnostic(
+                        comment_line, block_end_line, "kept", fields, field_texts,
+                    ))
                 continue
         i += 1
 
@@ -4064,9 +4137,17 @@ def parse_python_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                         close_id = val.strip()
                         break
 
+                if diagnostics is not None:
+                    diagnostics.append(
+                        {"record": "close", "line": k - len(close_lines), "id": close_id}
+                    )
                 if close_id == b_id:
                     # Line where @beacon-close[...] started
                     close_comment_line = k - len(close_lines)
+                    if diagnostics is not None:
+                        diagnostics.append(
+                            {"record": "close_match", "line": close_comment_line, "opener_line": comment_line}
+                        )
                     break
 
             k += 1
@@ -7368,18 +7449,26 @@ def _vue_compact_start_tag_text(raw: str) -> str:
 #   role=_vue_rebase_beacons,
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
+#   comment=Rebases a Vue section's parsed beacons (or, with keys=, the parser's diagnostics records) from section-local lines to .vue file lines.,
 # ]
-def _vue_rebase_beacons(beacons: list[dict[str, Any]], line_offset0: int) -> list[dict[str, Any]]:
+def _vue_rebase_beacons(
+    beacons: list[dict[str, Any]],
+    line_offset0: int,
+    *,
+    keys: Optional[tuple[str, ...]] = None,
+) -> list[dict[str, Any]]:
     """Return a shallow-copied beacon list with line numbers rebased to file lines.
 
     line_offset0 is 0-based file row of the first line in the section's raw_text.
+    ``keys`` names the line-number keys to rebase (default: the beacon dict's
+    ``comment_line`` / ``span_lineno_start`` / ``span_lineno_end``).
     """
     out: list[dict[str, Any]] = []
     for b in beacons or []:
         if not isinstance(b, dict):
             continue
         b2 = dict(b)
-        for k in ("comment_line", "span_lineno_start", "span_lineno_end"):
+        for k in (keys if keys is not None else ("comment_line", "span_lineno_start", "span_lineno_end")):
             v = b2.get(k)
             if isinstance(v, int) and v > 0:
                 b2[k] = v + line_offset0
@@ -7462,61 +7551,29 @@ def _parse_js_ts_outline_from_source(
         }]
 
 
+def _parse_vue_sfc_tree(source_bytes: bytes) -> Any:
+    """Parse a Vue SFC with tree-sitter and return its root node (raises on
+    failure; the caller decides what a failure becomes)."""
+    parser = Parser()
+    parser.language = get_language("vue")  # type: ignore[operator]
+    tree = parser.parse(source_bytes)
+    return tree.root_node
+
+
 # @beacon[
-#   id=auto-beacon@parse_vue_outline,
-#   role=ƒ parse_vue_outline(file_path: str),
-#   slice_labels=carto-js-ts,ra-snippet-range-ast-js-ts,carto-fwd-source,
+#   id=auto-beacon@_vue_sfc_sections-sfcs,
+#   slice_labels=carto-js-ts,carto-fwd-source,
 #   kind=ast,
+#   comment=THE Vue SFC section split: the top-level template / script / style elements of a parsed .vue file, in order, each as {type, start_tag, content_row0, raw_text}. Extracted from parse_vue_outline, which calls it with _parse_vue_sfc_tree's root; the beacon check calls the same pair.,
 # ]
-def parse_vue_outline(file_path: str) -> List[Dict[str, Any]]:
-    """Parse a Vue SFC (.vue) file into deterministic section subnodes.
+def _vue_sfc_sections(source_bytes: bytes, root: Any) -> list[dict[str, Any]]:
+    """Return the top-level SFC sections of a Vue file, in order of appearance.
 
-    Structure:
-      - ⦿ <template ...>  (span beacons only, MVP)
-      - ⦿ <script ...> / <script setup ...> (AST + span beacons)
-      - ⦿ <style ...> (span beacons only, MVP)
-
-    Script AST nodes are built by running the existing JS/TS outline builder
-    against the extracted script raw_text, then rebasing line numbers back
-    into the .vue file.
+    ``root`` is ``_parse_vue_sfc_tree(source_bytes)``. Each section is
+    ``{"type", "start_tag", "content_row0", "raw_text"}``: the element type,
+    the compacted start tag, the 0-based file row of the content's first line
+    and the content text.
     """
-    if not _HAVE_TREE_SITTER:
-        return [{
-            "name": _warn_name("⚠️ Vue parsing not available"),
-            "note": (
-                "Tree-sitter / tree_sitter_language_pack could not be imported. "
-                "Install 'tree_sitter' and 'tree_sitter-language-pack' "
-                "in the Windows Python environment to enable .vue Cartographer support."
-            ),
-            "children": [],
-        }]
-
-    try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            source_text = f.read()
-    except Exception as e:  # noqa: BLE001
-        return [{
-            "name": _warn_name("⚠️ Parse Error (VUE)"),
-            "note": f"failed_to_read_file: {e}",
-            "children": [],
-        }]
-
-    source_bytes = source_text.encode("utf-8")
-    file_lines = source_text.splitlines()
-
-    try:
-        parser = Parser()
-        parser.language = get_language("vue")  # type: ignore[operator]
-        tree = parser.parse(source_bytes)
-        root = tree.root_node
-    except Exception as e:  # pragma: no cover
-        return [{
-            "name": _warn_name("⚠️ Parse Error (VUE)"),
-            "note": str(e),
-            "children": [],
-        }]
-
-    # Collect top-level SFC blocks in order of appearance.
     blocks: list[dict[str, Any]] = []
     for ch in root.children:
         if ch.type not in {"template_element", "script_element", "style_element"}:
@@ -7557,6 +7614,98 @@ def parse_vue_outline(file_path: str) -> List[Dict[str, Any]]:
             "content_row0": content_row0,
             "raw_text": content_text,
         })
+    return blocks
+
+
+# @beacon[
+#   id=auto-beacon@_vue_section_beacons-sfcb,
+#   slice_labels=carto-js-ts,carto-fwd-source,
+#   kind=ast,
+#   comment=THE per-section beacon parse of a Vue SFC: template sections through the Markdown parser, script and style through the JS parser, rebased to file lines. Extracted from parse_vue_outline's three branches; an optional diagnostics= list receives the section parser's records, rebased the same way.,
+# ]
+def _vue_section_beacons(
+    section: dict[str, Any], *, diagnostics: list | None = None
+) -> list[dict[str, Any]]:
+    """Parse one ``_vue_sfc_sections`` section's beacon blocks with the parser
+    that section type uses and rebase them to file lines.
+
+    ``diagnostics``, when a list, receives the section parser's diagnostics
+    records with ``line`` / ``end_line`` / ``opener_line`` rebased to file
+    lines.
+    """
+    local_lines = str(section.get("raw_text") or "").splitlines()
+    content_row0 = int(section.get("content_row0") or 0)
+    section_type = section.get("type")
+    local_diagnostics: list | None = [] if diagnostics is not None else None
+    if section_type == "template_element":
+        beacons_local = parse_markdown_beacon_blocks(local_lines, diagnostics=local_diagnostics)
+    elif section_type in ("script_element", "style_element"):
+        beacons_local = parse_js_beacon_blocks(local_lines, diagnostics=local_diagnostics)
+    else:
+        raise ValueError(f"unknown Vue section type {section_type!r}")
+    if diagnostics is not None:
+        diagnostics.extend(
+            _vue_rebase_beacons(
+                local_diagnostics, content_row0, keys=("line", "end_line", "opener_line")
+            )
+        )
+    return _vue_rebase_beacons(beacons_local, content_row0)
+
+
+# @beacon[
+#   id=auto-beacon@parse_vue_outline,
+#   role=ƒ parse_vue_outline(file_path: str),
+#   slice_labels=carto-js-ts,ra-snippet-range-ast-js-ts,carto-fwd-source,
+#   kind=ast,
+#   comment=Builds a .vue file's section nodes (template / script / style). The section split is _vue_sfc_sections over _parse_vue_sfc_tree (only the tree-sitter parse becomes the Parse Error (VUE) node) and each section's beacons come from _vue_section_beacons: both extracted, shared with the beacon check.,
+# ]
+def parse_vue_outline(file_path: str) -> List[Dict[str, Any]]:
+    """Parse a Vue SFC (.vue) file into deterministic section subnodes.
+
+    Structure:
+      - ⦿ <template ...>  (span beacons only, MVP)
+      - ⦿ <script ...> / <script setup ...> (AST + span beacons)
+      - ⦿ <style ...> (span beacons only, MVP)
+
+    Script AST nodes are built by running the existing JS/TS outline builder
+    against the extracted script raw_text, then rebasing line numbers back
+    into the .vue file.
+    """
+    if not _HAVE_TREE_SITTER:
+        return [{
+            "name": _warn_name("⚠️ Vue parsing not available"),
+            "note": (
+                "Tree-sitter / tree_sitter_language_pack could not be imported. "
+                "Install 'tree_sitter' and 'tree_sitter-language-pack' "
+                "in the Windows Python environment to enable .vue Cartographer support."
+            ),
+            "children": [],
+        }]
+
+    try:
+        with open(file_path, "r", encoding="utf-8") as f:
+            source_text = f.read()
+    except Exception as e:  # noqa: BLE001
+        return [{
+            "name": _warn_name("⚠️ Parse Error (VUE)"),
+            "note": f"failed_to_read_file: {e}",
+            "children": [],
+        }]
+
+    source_bytes = source_text.encode("utf-8")
+    file_lines = source_text.splitlines()
+
+    try:
+        root = _parse_vue_sfc_tree(source_bytes)
+    except Exception as e:  # pragma: no cover
+        return [{
+            "name": _warn_name("⚠️ Parse Error (VUE)"),
+            "note": str(e),
+            "children": [],
+        }]
+
+    # Collect top-level SFC blocks in order of appearance.
+    blocks = _vue_sfc_sections(source_bytes, root)
 
     # Build section nodes.
     out_nodes: list[dict[str, Any]] = []
@@ -7587,9 +7736,7 @@ def parse_vue_outline(file_path: str) -> List[Dict[str, Any]]:
         if btype == "template_element":
             # Template: HTML-comment beacons (Markdown-style) as SPAN nodes.
             try:
-                local_lines = raw_text_str.splitlines()
-                beacons_local = parse_markdown_beacon_blocks(local_lines)
-                beacons_abs = _vue_rebase_beacons(beacons_local, content_row0)
+                beacons_abs = _vue_section_beacons(blk)
             except Exception:
                 beacons_abs = []
 
@@ -7646,8 +7793,7 @@ def parse_vue_outline(file_path: str) -> List[Dict[str, Any]]:
             # Attach JS/TS beacons inside this script block.
             try:
                 local_lines = raw_text_str.splitlines()
-                beacons_local = parse_js_beacon_blocks(local_lines)
-                beacons_abs = _vue_rebase_beacons(beacons_local, content_row0)
+                beacons_abs = _vue_section_beacons(blk)
                 apply_js_beacons(file_path, file_lines, outline_nodes, beacons_abs)
                 outline_nodes = group_outline_by_carto_markers(
                     lines=local_lines,
@@ -7667,9 +7813,7 @@ def parse_vue_outline(file_path: str) -> List[Dict[str, Any]]:
 
             # Style: CSS comment beacons (block-comment syntax) treated as span-only.
             try:
-                local_lines = raw_text_str.splitlines()
-                beacons_local = parse_js_beacon_blocks(local_lines)
-                beacons_abs = _vue_rebase_beacons(beacons_local, content_row0)
+                beacons_abs = _vue_section_beacons(blk)
             except Exception:
                 beacons_abs = []
 
@@ -8122,8 +8266,11 @@ def map_codebase(
 #   role=parse_sql_beacon_blocks,
 #   slice_labels=ra-reconcile,agent-kit-vendor,
 #   kind=ast,
+#   comment=The SQL '--' block parser. Optional keyword-only diagnostics= list: it then also records each opener's outcome (kept / skipped_unknown_kind) with its end line and field keys, each close candidate its second pass examines, and each close it matches; the return value never changes.,
 # ]
-def parse_sql_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
+def parse_sql_beacon_blocks(
+    lines: list[str], *, diagnostics: list | None = None
+) -> list[dict[str, Any]]:
     """Parse @beacon[...] comment blocks from SQL source lines.
 
     Syntax (mirrors Python/Markdown beacons):
@@ -8136,6 +8283,12 @@ def parse_sql_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
         -- ]
 
     All metadata fields are optional except id; defaults are applied later.
+
+    ``diagnostics``, when a list, receives the parser's own decisions in
+    discovery order: one ``block`` record per opener (outcome ``kept`` or
+    ``skipped_unknown_kind``), one ``close`` record per close candidate the
+    second pass examines, one ``close_match`` per close it matches. The
+    return value is the same with or without it.
     """
     beacons: list[dict[str, Any]] = []
     i = 0
@@ -8149,6 +8302,7 @@ def parse_sql_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                 comment_line = i + 1  # 1-based
                 block_lines = [body]
                 i += 1
+                block_end_line = None
                 # Collect until a line containing ']' (inclusive)
                 while i < n:
                     next_line = lines[i].lstrip()
@@ -8160,6 +8314,7 @@ def parse_sql_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                     # Close only when the metadata delimiter line begins with ']'.
                     # This avoids premature termination when a value contains a stray ']'.
                     if next_body.strip().startswith("]"):
+                        block_end_line = i + 1
                         i += 1
                         break
                     i += 1
@@ -8179,6 +8334,10 @@ def parse_sql_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                 kind = (fields.get("kind") or "span").strip().lower() or "span"
                 if kind not in {"ast", "span"}:
                     # Unknown/unsupported kind – skip silently for now
+                    if diagnostics is not None:
+                        diagnostics.append(_beacon_block_diagnostic(
+                            comment_line, block_end_line, "skipped_unknown_kind", fields, field_texts,
+                        ))
                     continue
 
                 show_span, show_span_explicit = _parse_show_span_fields(fields)
@@ -8196,6 +8355,10 @@ def parse_sql_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                     "show_span_explicit": show_span_explicit,
                 }
                 beacons.append(beacon)
+                if diagnostics is not None:
+                    diagnostics.append(_beacon_block_diagnostic(
+                        comment_line, block_end_line, "kept", fields, field_texts,
+                    ))
                 continue
         i += 1
 
@@ -8260,9 +8423,17 @@ def parse_sql_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                         close_id = cl.split("=", 1)[1].strip().strip(",").strip("]")
                         break
 
+                if diagnostics is not None:
+                    diagnostics.append(
+                        {"record": "close", "line": k - len(close_lines), "id": close_id}
+                    )
                 if close_id == b_id:
                     # Line where @beacon-close[...] started
                     close_comment_line = k - len(close_lines)
+                    if diagnostics is not None:
+                        diagnostics.append(
+                            {"record": "close_match", "line": close_comment_line, "opener_line": comment_line}
+                        )
                     break
 
             k += 1
@@ -8291,8 +8462,11 @@ def parse_sql_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
 #   role=parse_js_beacon_blocks,
 #   slice_labels=carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
+#   comment=The JS/TS block parser (// and /* */ forms; also Vue script and style sections). Optional keyword-only diagnostics= list: it then also records each opener's outcome (kept / skipped_unknown_kind) with its end line and field keys, each close candidate its second pass examines, and each close it matches; the return value never changes.,
 # ]
-def parse_js_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
+def parse_js_beacon_blocks(
+    lines: list[str], *, diagnostics: list | None = None
+) -> list[dict[str, Any]]:
     """Parse @beacon[...] comment blocks from JS/TS source lines.
 
     Supported forms (we control this schema):
@@ -8316,6 +8490,12 @@ def parse_js_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
     Returns a list of dicts with keys:
         id, role, slice_labels, kind, start_snippet, end_snippet,
         comment, comment_line, kind_explicit.
+
+    ``diagnostics``, when a list, receives the parser's own decisions in
+    discovery order: one ``block`` record per opener (outcome ``kept`` or
+    ``skipped_unknown_kind``), one ``close`` record per close candidate the
+    second pass examines, one ``close_match`` per close it matches. The
+    return value is the same with or without it.
     """
     beacons: list[dict[str, Any]] = []
     n = len(lines)
@@ -8355,9 +8535,11 @@ def parse_js_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
             # stray ']' -- e.g. a JS/TS role= carrying a type annotation like
             # 'foo(x: Array<T>[])' or 'List[str]'. (Dan, June 2026 -- mirrors
             # the Markdown/Python/SQL bracketed-value fix.)
+            block_end_line = None
             while i < n:
                 block_lines.append(lines[i])
                 if _strip_js_comment_sugar(lines[i]).strip().startswith("]"):
+                    block_end_line = i + 1
                     i += 1
                     break
                 i += 1
@@ -8380,6 +8562,10 @@ def parse_js_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
             kind_raw = fields.get("kind")
             kind = (kind_raw or "span").strip().lower() or "span"
             if kind not in {"ast", "span"}:
+                if diagnostics is not None:
+                    diagnostics.append(_beacon_block_diagnostic(
+                        comment_line, block_end_line, "skipped_unknown_kind", fields, field_texts,
+                    ))
                 continue
 
             show_span, show_span_explicit = _parse_show_span_fields(fields)
@@ -8398,6 +8584,10 @@ def parse_js_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                 "show_span_explicit": show_span_explicit,
             }
             beacons.append(beacon)
+            if diagnostics is not None:
+                diagnostics.append(_beacon_block_diagnostic(
+                    comment_line, block_end_line, "kept", fields, field_texts,
+                ))
         else:
             i += 1
 
@@ -8458,9 +8648,17 @@ def parse_js_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                         close_id = val.strip()
                         break
 
+                if diagnostics is not None:
+                    diagnostics.append(
+                        {"record": "close", "line": k - len(close_lines), "id": close_id}
+                    )
                 if close_id == b_id:
                     # Line where @beacon-close[...] started
                     close_comment_line = k - len(close_lines)
+                    if diagnostics is not None:
+                        diagnostics.append(
+                            {"record": "close_match", "line": close_comment_line, "opener_line": comment_line}
+                        )
                     break
 
             k += 1
@@ -8489,8 +8687,11 @@ def parse_js_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
 #   role=parse_sh_beacon_blocks,
 #   slice_labels=carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
+#   comment=The shell '#' block parser. Optional keyword-only diagnostics= list: it then also records each opener's outcome (kept / skipped_unknown_kind) with its end line and field keys, each close candidate its second pass examines, and each close it matches; the return value never changes.,
 # ]
-def parse_sh_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
+def parse_sh_beacon_blocks(
+    lines: list[str], *, diagnostics: list | None = None
+) -> list[dict[str, Any]]:
     """Parse @beacon[...] blocks from shell scripts using '#'-style comments.
 
     Syntax mirrors the Python beacon form but is language-agnostic:
@@ -8501,6 +8702,12 @@ def parse_sh_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
         #   slice_labels=TAG1,TAG2,   # optional
         #   kind=span,                # optional, defaults to span
         # ]
+
+    ``diagnostics``, when a list, receives the parser's own decisions in
+    discovery order: one ``block`` record per opener (outcome ``kept`` or
+    ``skipped_unknown_kind``), one ``close`` record per close candidate the
+    second pass examines, one ``close_match`` per close it matches. The
+    return value is the same with or without it.
     """
     beacons: list[dict[str, Any]] = []
     i = 0
@@ -8514,6 +8721,7 @@ def parse_sh_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                 comment_line = i + 1
                 block_lines = [body]
                 i += 1
+                block_end_line = None
                 while i < n:
                     next_line = lines[i].lstrip()
                     if next_line.startswith("#"):
@@ -8524,6 +8732,7 @@ def parse_sh_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                     # Close only when the metadata delimiter line begins with ']'.
                     # This avoids premature termination when a value contains a stray ']'.
                     if next_body.strip().startswith("]"):
+                        block_end_line = i + 1
                         i += 1
                         break
                     i += 1
@@ -8541,6 +8750,10 @@ def parse_sh_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
 
                 kind = (fields.get("kind") or "span").strip().lower() or "span"
                 if kind not in {"ast", "span"}:
+                    if diagnostics is not None:
+                        diagnostics.append(_beacon_block_diagnostic(
+                            comment_line, block_end_line, "skipped_unknown_kind", fields, field_texts,
+                        ))
                     continue
 
                 show_span, show_span_explicit = _parse_show_span_fields(fields)
@@ -8558,6 +8771,10 @@ def parse_sh_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                     "show_span_explicit": show_span_explicit,
                 }
                 beacons.append(beacon)
+                if diagnostics is not None:
+                    diagnostics.append(_beacon_block_diagnostic(
+                        comment_line, block_end_line, "kept", fields, field_texts,
+                    ))
                 continue
         i += 1
 
@@ -8622,8 +8839,16 @@ def parse_sh_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                         close_id = cl.split("=", 1)[1].strip().strip(",").strip("]")
                         break
 
+                if diagnostics is not None:
+                    diagnostics.append(
+                        {"record": "close", "line": k - len(close_lines), "id": close_id}
+                    )
                 if close_id == b_id:
                     close_comment_line = k - len(close_lines)
+                    if diagnostics is not None:
+                        diagnostics.append(
+                            {"record": "close_match", "line": close_comment_line, "opener_line": comment_line}
+                        )
                     break
 
             k += 1
@@ -8649,8 +8874,11 @@ def parse_sh_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
 #   role=parse_yaml_beacon_blocks,
 #   slice_labels=carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
+#   comment=The YAML '#' block parser. Optional keyword-only diagnostics= list: it then also records each opener's outcome (kept / skipped_unknown_kind) with its end line and field keys, each close candidate its second pass examines, and each close it matches; the return value never changes.,
 # ]
-def parse_yaml_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
+def parse_yaml_beacon_blocks(
+    lines: list[str], *, diagnostics: list | None = None
+) -> list[dict[str, Any]]:
     """Parse @beacon[...] blocks from YAML/Helm using '#'-style comments.
 
     Syntax mirrors the Python beacon form but is language-agnostic:
@@ -8661,6 +8889,12 @@ def parse_yaml_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
         #   slice_labels=TAG1,TAG2,   # optional
         #   kind=span,                # optional, defaults to span
         # ]
+
+    ``diagnostics``, when a list, receives the parser's own decisions in
+    discovery order: one ``block`` record per opener (outcome ``kept`` or
+    ``skipped_unknown_kind``), one ``close`` record per close candidate the
+    second pass examines, one ``close_match`` per close it matches. The
+    return value is the same with or without it.
     """
     beacons: list[dict[str, Any]] = []
     i = 0
@@ -8674,6 +8908,7 @@ def parse_yaml_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                 comment_line = i + 1
                 block_lines = [body]
                 i += 1
+                block_end_line = None
                 while i < n:
                     next_line = lines[i].lstrip()
                     if next_line.startswith("#"):
@@ -8684,6 +8919,7 @@ def parse_yaml_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                     # Close only on the STRUCTURAL ']' delimiter line, not on a
                     # stray ']' inside a role=/comment= value. (Dan, June 2026.)
                     if next_body.strip().startswith("]"):
+                        block_end_line = i + 1
                         i += 1
                         break
                     i += 1
@@ -8701,6 +8937,10 @@ def parse_yaml_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
 
                 kind = (fields.get("kind") or "span").strip().lower() or "span"
                 if kind not in {"ast", "span"}:
+                    if diagnostics is not None:
+                        diagnostics.append(_beacon_block_diagnostic(
+                            comment_line, block_end_line, "skipped_unknown_kind", fields, field_texts,
+                        ))
                     continue
 
                 show_span, show_span_explicit = _parse_show_span_fields(fields)
@@ -8718,6 +8958,10 @@ def parse_yaml_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                     "show_span_explicit": show_span_explicit,
                 }
                 beacons.append(beacon)
+                if diagnostics is not None:
+                    diagnostics.append(_beacon_block_diagnostic(
+                        comment_line, block_end_line, "kept", fields, field_texts,
+                    ))
                 continue
         i += 1
 
@@ -8782,8 +9026,16 @@ def parse_yaml_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                         close_id = cl.split("=", 1)[1].strip().strip(",").strip("]")
                         break
 
+                if diagnostics is not None:
+                    diagnostics.append(
+                        {"record": "close", "line": k - len(close_lines), "id": close_id}
+                    )
                 if close_id == b_id:
                     close_comment_line = k - len(close_lines)
+                    if diagnostics is not None:
+                        diagnostics.append(
+                            {"record": "close_match", "line": close_comment_line, "opener_line": comment_line}
+                        )
                     break
 
             k += 1
@@ -9213,6 +9465,7 @@ def _extract_sh_beacon_context(
 #   role=_prepend_duplicate_beacon_id_warning_nodes,
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
+#   comment=Prepends one 🚨 warning node per duplicated beacon id at the top of a file's children; the duplicate rule itself is _duplicate_beacon_ids (extracted, shared with the beacon check).,
 # ]
 def _prepend_duplicate_beacon_id_warning_nodes(
     children: List[Dict[str, Any]],
@@ -9225,23 +9478,16 @@ def _prepend_duplicate_beacon_id_warning_nodes(
     `@beacon[` opener where `@beacon-close[` was intended) cause ambiguous
     id-based matching during F12 refresh.
     We emit an explicit disk-derived diagnostic warning node so the user sees
-    the problem at the top of the file subtree.
+    the problem at the top of the file subtree. The duplicate rule is
+    ``_duplicate_beacon_ids``.
     """
     if not beacons:
         return
-    seen_beacon_ids: set[str] = set()
-    duplicate_beacon_ids: set[str] = set()
-    for b in beacons:
-        bid = (b.get("id") or "").strip()
-        if not bid:
-            continue
-        if bid in seen_beacon_ids:
-            duplicate_beacon_ids.add(bid)
-        seen_beacon_ids.add(bid)
+    duplicate_beacon_ids = _duplicate_beacon_ids(beacons)
     if not duplicate_beacon_ids:
         return
     warning_nodes: List[Dict[str, Any]] = []
-    for dup_id in sorted(duplicate_beacon_ids):
+    for dup_id in duplicate_beacon_ids:
         warning_nodes.append(
             {
                 "name": f"🚨 Duplicate beacon ID ({language}): {dup_id}",
@@ -9260,6 +9506,27 @@ def _prepend_duplicate_beacon_id_warning_nodes(
         )
     # Insert at the TOP so it is immediately visible in Workflowy.
     children[:0] = warning_nodes
+
+
+# @beacon[
+#   id=auto-beacon@_duplicate_beacon_ids-dupi,
+#   slice_labels=carto-fwd-source,
+#   kind=ast,
+#   comment=THE duplicate-id rule of one file: the non-empty stripped ids seen two or more times among the parsed blocks, sorted. Extracted from the refresh's duplicate warning builder, which calls it; the beacon check calls the same function.,
+# ]
+def _duplicate_beacon_ids(beacons: list[dict[str, Any]]) -> list[str]:
+    """Return ``sorted()`` of the non-empty stripped beacon ids that occur two
+    or more times in ``beacons`` (each listed once)."""
+    seen_beacon_ids: set[str] = set()
+    duplicate_beacon_ids: set[str] = set()
+    for b in beacons:
+        bid = (b.get("id") or "").strip()
+        if not bid:
+            continue
+        if bid in seen_beacon_ids:
+            duplicate_beacon_ids.add(bid)
+        seen_beacon_ids.add(bid)
+    return sorted(duplicate_beacon_ids)
 # @beacon[
 #   id=auto-beacon@apply_sh_beacons-chdk,
 #   role=apply_sh_beacons,
@@ -10498,39 +10765,50 @@ def _generate_auto_beacon_hash() -> str:
 #   role=_parse_disk_beacons_for_language(language, source_path),
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=PURE disk read+beacon-parse for the Lightning Rod mutation plan seam (SPEC v5 §5 step 4). Returns (lines, beacons) for any of the 7 beacon languages. The Markdown control-char sanitize is IN-MEMORY ONLY here (zero preliminary writes, §7) and parse_markdown_structure (which may rewrite its input) is NEVER called from this path. Vue files are parsed with BOTH the JS parser (script // + style /* */ forms) and the Markdown parser (template <!-- --> form) so id-cardinality checks see every beacon in the file.,
+#   comment=PURE disk read+beacon-parse for the Lightning Rod mutation plan seam (SPEC v5 §5 step 4). Returns (lines, beacons) for any of the 7 beacon languages. The Markdown control-char sanitize is IN-MEMORY ONLY here (zero preliminary writes, §7); parse_markdown_structure is not called on this path. Vue files are parsed with BOTH the JS parser (script // + style /* */ forms) and the Markdown parser (template <!-- --> form) so id-cardinality checks see every beacon in the file. Optional keyword-only diagnostics= list is forwarded to the one parser called; refused for Vue (a whole-file Vue parse sees template blocks twice: use _vue_section_beacons).,
 # ]
-def _parse_disk_beacons_for_language(language: str, source_path: str) -> tuple[list[str], list[dict]]:
+def _parse_disk_beacons_for_language(
+    language: str, source_path: str, *, diagnostics: list | None = None
+) -> tuple[list[str], list[dict]]:
     """Read + parse a file's beacon blocks PURELY (no writes, no mutating parsers).
 
     Returns ``(lines, beacons)``. The Markdown control-char sanitize is
     IN-MEMORY ONLY on this path (SPEC v5 §7 zero-preliminary-writes), and
-    ``parse_markdown_structure`` (which may rewrite its input) is NEVER
-    called here.
+    ``parse_markdown_structure`` is not called here.
+
+    ``diagnostics``, when a list, is passed to the language's block parser.
+    A Vue file is parsed whole by two parsers here, so a sink is refused for
+    ``vue`` with ``ValueError``: per-block facts of a Vue file come from
+    ``_vue_section_beacons``.
     """
+    if language == "vue" and diagnostics is not None:
+        raise ValueError(
+            "_parse_disk_beacons_for_language('vue') parses the whole file with two "
+            "parsers; take per-block diagnostics from _vue_section_beacons"
+        )
     if language == "markdown":
         with open(source_path, "r", encoding="utf-8") as f:
             raw_text = f.read()
         safe_text = _strip_disallowed_markdown_control_chars(raw_text)
         lines = _markdown_source_lines(safe_text)
-        return lines, parse_markdown_beacon_blocks(lines)
+        return lines, parse_markdown_beacon_blocks(lines, diagnostics=diagnostics)
     with open(source_path, "r", encoding="utf-8") as f:
         lines = f.read().splitlines()
     if language == "python":
-        return lines, parse_python_beacon_blocks(lines)
+        return lines, parse_python_beacon_blocks(lines, diagnostics=diagnostics)
     if language == "js_ts":
-        return lines, parse_js_beacon_blocks(lines)
+        return lines, parse_js_beacon_blocks(lines, diagnostics=diagnostics)
     if language == "vue":
         # Script beacons (// style) + style blocks (/* */ style) via the JS
         # parser; template beacons (<!-- --> style) via the Markdown parser,
         # so id-cardinality checks see every beacon in the file.
         return lines, parse_js_beacon_blocks(lines) + parse_markdown_beacon_blocks(lines)
     if language == "sql":
-        return lines, parse_sql_beacon_blocks(lines)
+        return lines, parse_sql_beacon_blocks(lines, diagnostics=diagnostics)
     if language == "shell":
-        return lines, parse_sh_beacon_blocks(lines)
+        return lines, parse_sh_beacon_blocks(lines, diagnostics=diagnostics)
     if language == "yaml":
-        return lines, parse_yaml_beacon_blocks(lines)
+        return lines, parse_yaml_beacon_blocks(lines, diagnostics=diagnostics)
     raise ValueError(f"unknown beacon language {language!r}")
 
 
@@ -10690,13 +10968,15 @@ def _python_decorator_line_ranges(
 #   role=_find_anchor_matched_beacons(language, lines, beacons, target_idx0),
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=Shared physical-block anchor matcher for preflight/JIT identity reconciliation and legacy writer idempotency. Python gaps may cross only AST-owned decorator syntax ranges (including stacked/multiline/parenthesized decorators); beacons before, between, or after decorators retain their identity. All other gap rules and cardinality checks stay unchanged: unrelated code is never crossed, and a block embedded inside a decorator expression is not a leading beacon.,
+#   comment=Shared physical-block anchor matcher for preflight/JIT identity reconciliation and legacy writer idempotency. Python gaps may cross only AST-owned decorator syntax ranges (including stacked/multiline/parenthesized decorators); beacons before, between, or after decorators retain their identity. All other gap rules and cardinality checks stay unchanged: unrelated code is never crossed, and a block embedded inside a decorator expression is not a leading beacon. Optional keyword-only decorator_ranges_by_definition= takes the whole-file decorator index precomputed once for the same lines (a whole-file check then parses once, not once per target).,
 # ]
 def _find_anchor_matched_beacons(
     language: str,
     lines: list[str],
     beacons: list[dict],
     target_idx0: int,
+    *,
+    decorator_ranges_by_definition: Optional[dict[int, list[tuple[int, int]]]] = None,
 ) -> list[tuple[dict, int, int]]:
     """Return ``[(beacon, start_idx, end_idx), ...]`` anchored to the target.
 
@@ -10704,9 +10984,17 @@ def _find_anchor_matched_beacons(
     Only Python gains decorator-aware reachability, from this SAME source
     snapshot. Do not just move the target to the first decorator: existing
     writers also place valid beacon blocks after/between decorators.
+
+    ``decorator_ranges_by_definition``, when given, must be
+    ``_python_decorator_ranges_by_definition(lines)`` for the same ``lines``;
+    it replaces the per-call whole-file decorator parse.
     """
     decorator_ranges = (
-        _python_decorator_line_ranges(lines, target_idx0)
+        (
+            decorator_ranges_by_definition.get(target_idx0, [])
+            if decorator_ranges_by_definition is not None
+            else _python_decorator_line_ranges(lines, target_idx0)
+        )
         if language == "python" and beacons else []
     )
     decorator_lines = {
@@ -10743,7 +11031,7 @@ def _find_anchor_matched_beacons(
 #   role=_resolve_anchor_target_line(language, source_path, lines, ast_qualname, md_path, occurrence),
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=Resolve a node's anchor target to a 0-based line (AST def line via the PURE outline builders; Markdown heading via _find_markdown_heading_insert_idx with the occurrence ordinal). Returns (idx0, ambiguous): (None, False) = unresolvable (exact-ID identity branch), (None, True) = ambiguous outline match (fail closed). Never writes; never calls a mutating parser.,
+#   comment=Resolve a node's anchor target to a 0-based line (AST def line via the PURE outline builders; Markdown heading via _find_markdown_heading_insert_idx with the occurrence ordinal). Returns (idx0, ambiguous): (None, False) = unresolvable (exact-ID identity branch), (None, True) = ambiguous outline match (fail closed). Never writes; never calls a mutating parser. Optional keyword-only outline= takes the file's already-built outline in place of re-parsing it per target.,
 # ]
 def _resolve_anchor_target_line(
     language: str,
@@ -10752,26 +11040,34 @@ def _resolve_anchor_target_line(
     ast_qualname: Optional[str],
     md_path: Optional[list[str]],
     occurrence: Optional[int],
+    *,
+    outline: Optional[list[dict[str, Any]]] = None,
 ) -> tuple[Optional[int], bool]:
     """Return ``(target_idx0, ambiguous)`` -- the 0-based line of this node's
     anchor target (AST def line / Markdown heading line), or ``None`` when
-    unresolvable. ``ambiguous=True`` means MULTIPLE outline matches."""
+    unresolvable. ``ambiguous=True`` means MULTIPLE outline matches.
+
+    ``outline``, when given, must be the outline the language's builder
+    returns for ``source_path`` (``parse_file_outline`` /
+    ``parse_js_ts_outline`` / ``parse_vue_outline``); it is used in place of
+    building it here."""
     if language == "markdown":
         idx = _find_markdown_heading_insert_idx(lines, md_path or [], occurrence)
         return (idx, False) if isinstance(idx, int) and idx >= 0 else (None, False)
     if not ast_qualname:
         return None, False
-    try:
-        if language == "python":
-            outline = parse_file_outline(source_path)
-        elif language == "js_ts":
-            outline = parse_js_ts_outline(source_path)
-        elif language == "vue":
-            outline = parse_vue_outline(source_path)
-        else:
+    if outline is None:
+        try:
+            if language == "python":
+                outline = parse_file_outline(source_path)
+            elif language == "js_ts":
+                outline = parse_js_ts_outline(source_path)
+            elif language == "vue":
+                outline = parse_vue_outline(source_path)
+            else:
+                return None, False
+        except Exception:
             return None, False
-    except Exception:
-        return None, False
     matches = [
         n
         for n in _iter_ast_outline_nodes(outline or [])

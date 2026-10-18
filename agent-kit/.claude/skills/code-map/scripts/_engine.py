@@ -151,6 +151,18 @@ def parse_beacon_field_lines(texts: Any) -> dict[str, str]:
     return fields
 
 
+def beacon_field_unknown_keys(texts: Any) -> list[str]:
+    unknown: list[str] = []
+    for raw in texts or ():
+        text = (raw or "").strip()
+        if not text:
+            continue
+        m = _BEACON_FIELD_START_RE.match(text)
+        if m and m.group(1) not in BEACON_FIELD_KEYS:
+            unknown.append(m.group(1))
+    return unknown
+
+
 def _kept_conflict_warning(existing: Optional[str], requested: str, source: str) -> str:
     return (
         f"existing {source} comment {existing!r} kept; requested comment "
@@ -299,6 +311,25 @@ EMOJI_CONST = "💎"
 
 
 TRIDENT = "🔱"
+
+
+def _beacon_block_diagnostic(
+    line: int,
+    end_line: Optional[int],
+    outcome: str,
+    fields: dict[str, str],
+    field_texts: list[str],
+) -> dict[str, Any]:
+    return {
+        "record": "block",
+        "line": line,
+        "end_line": end_line,
+        "outcome": outcome,
+        "kind_raw": fields.get("kind"),
+        "id": fields.get("id"),
+        "field_keys": sorted(fields),
+        "unknown_keys": beacon_field_unknown_keys(field_texts),
+    }
 
 
 def normalize_for_match(s: str) -> str:
@@ -480,7 +511,9 @@ def _strip_beacon_meta_blocks_from_context(context_lines: list[str]) -> list[str
     return out
 
 
-def parse_python_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
+def parse_python_beacon_blocks(
+    lines: list[str], *, diagnostics: list | None = None
+) -> list[dict[str, Any]]:
     beacons: list[dict[str, Any]] = []
 
     i = 0
@@ -494,6 +527,7 @@ def parse_python_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                 comment_line = i + 1
                 block_lines = [body]
                 i += 1
+                block_end_line = None
                 while i < n:
                     next_line = lines[i].lstrip()
                     if next_line.startswith("#"):
@@ -502,6 +536,7 @@ def parse_python_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                         next_body = next_line
                     block_lines.append(next_body)
                     if next_body.strip().startswith("]"):
+                        block_end_line = i + 1
                         i += 1
                         break
                     i += 1
@@ -518,6 +553,10 @@ def parse_python_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                 kind_raw = fields.get("kind")
                 kind = (kind_raw or "span").strip().lower() or "span"
                 if kind not in {"ast", "span"}:
+                    if diagnostics is not None:
+                        diagnostics.append(_beacon_block_diagnostic(
+                            comment_line, block_end_line, "skipped_unknown_kind", fields, field_texts,
+                        ))
                     continue
 
                 show_span, show_span_explicit = _parse_show_span_fields(fields)
@@ -536,6 +575,10 @@ def parse_python_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                     "show_span_explicit": show_span_explicit,
                 }
                 beacons.append(beacon)
+                if diagnostics is not None:
+                    diagnostics.append(_beacon_block_diagnostic(
+                        comment_line, block_end_line, "kept", fields, field_texts,
+                    ))
                 continue
         i += 1
 
@@ -598,8 +641,16 @@ def parse_python_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                         close_id = val.strip()
                         break
 
+                if diagnostics is not None:
+                    diagnostics.append(
+                        {"record": "close", "line": k - len(close_lines), "id": close_id}
+                    )
                 if close_id == b_id:
                     close_comment_line = k - len(close_lines)
+                    if diagnostics is not None:
+                        diagnostics.append(
+                            {"record": "close_match", "line": close_comment_line, "opener_line": comment_line}
+                        )
                     break
 
             k += 1
@@ -2137,7 +2188,9 @@ def parse_js_ts_outline_core(file_path: str) -> tuple[List[Dict[str, Any]], List
     return outline_nodes, ctx.lines
 
 
-def parse_sql_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
+def parse_sql_beacon_blocks(
+    lines: list[str], *, diagnostics: list | None = None
+) -> list[dict[str, Any]]:
     beacons: list[dict[str, Any]] = []
     i = 0
     n = len(lines)
@@ -2150,6 +2203,7 @@ def parse_sql_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                 comment_line = i + 1
                 block_lines = [body]
                 i += 1
+                block_end_line = None
                 while i < n:
                     next_line = lines[i].lstrip()
                     if next_line.startswith("--"):
@@ -2158,6 +2212,7 @@ def parse_sql_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                         next_body = next_line
                     block_lines.append(next_body)
                     if next_body.strip().startswith("]"):
+                        block_end_line = i + 1
                         i += 1
                         break
                     i += 1
@@ -2173,6 +2228,10 @@ def parse_sql_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
 
                 kind = (fields.get("kind") or "span").strip().lower() or "span"
                 if kind not in {"ast", "span"}:
+                    if diagnostics is not None:
+                        diagnostics.append(_beacon_block_diagnostic(
+                            comment_line, block_end_line, "skipped_unknown_kind", fields, field_texts,
+                        ))
                     continue
 
                 show_span, show_span_explicit = _parse_show_span_fields(fields)
@@ -2190,6 +2249,10 @@ def parse_sql_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                     "show_span_explicit": show_span_explicit,
                 }
                 beacons.append(beacon)
+                if diagnostics is not None:
+                    diagnostics.append(_beacon_block_diagnostic(
+                        comment_line, block_end_line, "kept", fields, field_texts,
+                    ))
                 continue
         i += 1
 
@@ -2249,8 +2312,16 @@ def parse_sql_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                         close_id = cl.split("=", 1)[1].strip().strip(",").strip("]")
                         break
 
+                if diagnostics is not None:
+                    diagnostics.append(
+                        {"record": "close", "line": k - len(close_lines), "id": close_id}
+                    )
                 if close_id == b_id:
                     close_comment_line = k - len(close_lines)
+                    if diagnostics is not None:
+                        diagnostics.append(
+                            {"record": "close_match", "line": close_comment_line, "opener_line": comment_line}
+                        )
                     break
 
             k += 1
@@ -2265,7 +2336,9 @@ def parse_sql_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
     return beacons
 
 
-def parse_js_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
+def parse_js_beacon_blocks(
+    lines: list[str], *, diagnostics: list | None = None
+) -> list[dict[str, Any]]:
     beacons: list[dict[str, Any]] = []
     n = len(lines)
     i = 0
@@ -2290,9 +2363,11 @@ def parse_js_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
             comment_line = i + 1
             block_lines = [line]
             i += 1
+            block_end_line = None
             while i < n:
                 block_lines.append(lines[i])
                 if _strip_js_comment_sugar(lines[i]).strip().startswith("]"):
+                    block_end_line = i + 1
                     i += 1
                     break
                 i += 1
@@ -2312,6 +2387,10 @@ def parse_js_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
             kind_raw = fields.get("kind")
             kind = (kind_raw or "span").strip().lower() or "span"
             if kind not in {"ast", "span"}:
+                if diagnostics is not None:
+                    diagnostics.append(_beacon_block_diagnostic(
+                        comment_line, block_end_line, "skipped_unknown_kind", fields, field_texts,
+                    ))
                 continue
 
             show_span, show_span_explicit = _parse_show_span_fields(fields)
@@ -2330,6 +2409,10 @@ def parse_js_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                 "show_span_explicit": show_span_explicit,
             }
             beacons.append(beacon)
+            if diagnostics is not None:
+                diagnostics.append(_beacon_block_diagnostic(
+                    comment_line, block_end_line, "kept", fields, field_texts,
+                ))
         else:
             i += 1
 
@@ -2385,8 +2468,16 @@ def parse_js_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                         close_id = val.strip()
                         break
 
+                if diagnostics is not None:
+                    diagnostics.append(
+                        {"record": "close", "line": k - len(close_lines), "id": close_id}
+                    )
                 if close_id == b_id:
                     close_comment_line = k - len(close_lines)
+                    if diagnostics is not None:
+                        diagnostics.append(
+                            {"record": "close_match", "line": close_comment_line, "opener_line": comment_line}
+                        )
                     break
 
             k += 1
@@ -2401,7 +2492,9 @@ def parse_js_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
     return beacons
 
 
-def parse_sh_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
+def parse_sh_beacon_blocks(
+    lines: list[str], *, diagnostics: list | None = None
+) -> list[dict[str, Any]]:
     beacons: list[dict[str, Any]] = []
     i = 0
     n = len(lines)
@@ -2414,6 +2507,7 @@ def parse_sh_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                 comment_line = i + 1
                 block_lines = [body]
                 i += 1
+                block_end_line = None
                 while i < n:
                     next_line = lines[i].lstrip()
                     if next_line.startswith("#"):
@@ -2422,6 +2516,7 @@ def parse_sh_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                         next_body = next_line
                     block_lines.append(next_body)
                     if next_body.strip().startswith("]"):
+                        block_end_line = i + 1
                         i += 1
                         break
                     i += 1
@@ -2437,6 +2532,10 @@ def parse_sh_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
 
                 kind = (fields.get("kind") or "span").strip().lower() or "span"
                 if kind not in {"ast", "span"}:
+                    if diagnostics is not None:
+                        diagnostics.append(_beacon_block_diagnostic(
+                            comment_line, block_end_line, "skipped_unknown_kind", fields, field_texts,
+                        ))
                     continue
 
                 show_span, show_span_explicit = _parse_show_span_fields(fields)
@@ -2454,6 +2553,10 @@ def parse_sh_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                     "show_span_explicit": show_span_explicit,
                 }
                 beacons.append(beacon)
+                if diagnostics is not None:
+                    diagnostics.append(_beacon_block_diagnostic(
+                        comment_line, block_end_line, "kept", fields, field_texts,
+                    ))
                 continue
         i += 1
 
@@ -2513,8 +2616,16 @@ def parse_sh_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                         close_id = cl.split("=", 1)[1].strip().strip(",").strip("]")
                         break
 
+                if diagnostics is not None:
+                    diagnostics.append(
+                        {"record": "close", "line": k - len(close_lines), "id": close_id}
+                    )
                 if close_id == b_id:
                     close_comment_line = k - len(close_lines)
+                    if diagnostics is not None:
+                        diagnostics.append(
+                            {"record": "close_match", "line": close_comment_line, "opener_line": comment_line}
+                        )
                     break
 
             k += 1
@@ -2529,7 +2640,9 @@ def parse_sh_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
     return beacons
 
 
-def parse_yaml_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
+def parse_yaml_beacon_blocks(
+    lines: list[str], *, diagnostics: list | None = None
+) -> list[dict[str, Any]]:
     beacons: list[dict[str, Any]] = []
     i = 0
     n = len(lines)
@@ -2542,6 +2655,7 @@ def parse_yaml_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                 comment_line = i + 1
                 block_lines = [body]
                 i += 1
+                block_end_line = None
                 while i < n:
                     next_line = lines[i].lstrip()
                     if next_line.startswith("#"):
@@ -2550,6 +2664,7 @@ def parse_yaml_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                         next_body = next_line
                     block_lines.append(next_body)
                     if next_body.strip().startswith("]"):
+                        block_end_line = i + 1
                         i += 1
                         break
                     i += 1
@@ -2565,6 +2680,10 @@ def parse_yaml_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
 
                 kind = (fields.get("kind") or "span").strip().lower() or "span"
                 if kind not in {"ast", "span"}:
+                    if diagnostics is not None:
+                        diagnostics.append(_beacon_block_diagnostic(
+                            comment_line, block_end_line, "skipped_unknown_kind", fields, field_texts,
+                        ))
                     continue
 
                 show_span, show_span_explicit = _parse_show_span_fields(fields)
@@ -2582,6 +2701,10 @@ def parse_yaml_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                     "show_span_explicit": show_span_explicit,
                 }
                 beacons.append(beacon)
+                if diagnostics is not None:
+                    diagnostics.append(_beacon_block_diagnostic(
+                        comment_line, block_end_line, "kept", fields, field_texts,
+                    ))
                 continue
         i += 1
 
@@ -2641,8 +2764,16 @@ def parse_yaml_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                         close_id = cl.split("=", 1)[1].strip().strip(",").strip("]")
                         break
 
+                if diagnostics is not None:
+                    diagnostics.append(
+                        {"record": "close", "line": k - len(close_lines), "id": close_id}
+                    )
                 if close_id == b_id:
                     close_comment_line = k - len(close_lines)
+                    if diagnostics is not None:
+                        diagnostics.append(
+                            {"record": "close_match", "line": close_comment_line, "opener_line": comment_line}
+                        )
                     break
 
             k += 1
@@ -2961,19 +3092,11 @@ def _prepend_duplicate_beacon_id_warning_nodes(
 ) -> None:
     if not beacons:
         return
-    seen_beacon_ids: set[str] = set()
-    duplicate_beacon_ids: set[str] = set()
-    for b in beacons:
-        bid = (b.get("id") or "").strip()
-        if not bid:
-            continue
-        if bid in seen_beacon_ids:
-            duplicate_beacon_ids.add(bid)
-        seen_beacon_ids.add(bid)
+    duplicate_beacon_ids = _duplicate_beacon_ids(beacons)
     if not duplicate_beacon_ids:
         return
     warning_nodes: List[Dict[str, Any]] = []
-    for dup_id in sorted(duplicate_beacon_ids):
+    for dup_id in duplicate_beacon_ids:
         warning_nodes.append(
             {
                 "name": f"🚨 Duplicate beacon ID ({language}): {dup_id}",
@@ -2991,6 +3114,19 @@ def _prepend_duplicate_beacon_id_warning_nodes(
             }
         )
     children[:0] = warning_nodes
+
+
+def _duplicate_beacon_ids(beacons: list[dict[str, Any]]) -> list[str]:
+    seen_beacon_ids: set[str] = set()
+    duplicate_beacon_ids: set[str] = set()
+    for b in beacons:
+        bid = (b.get("id") or "").strip()
+        if not bid:
+            continue
+        if bid in seen_beacon_ids:
+            duplicate_beacon_ids.add(bid)
+        seen_beacon_ids.add(bid)
+    return sorted(duplicate_beacon_ids)
 
 
 def apply_sh_beacons(
