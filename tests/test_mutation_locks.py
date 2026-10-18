@@ -1,7 +1,7 @@
 """U01 helper unit tests — mutation_locks.py (spec [ap:XKQQUO] §9 tests 1–7).
 
 Pure in-process asyncio against the real module: registry, idle GC, sorted
-multi-key acquisition, held-set re-entrancy, the bounded-wait typed refusal
+all-or-none region acquisition, held-set re-entrancy, the bounded-wait typed refusal
 (+ its make_error envelope and the domain_error_codes declaration), both
 cancellation kill points, and the two diagnostic readers under concurrency.
 Plus the config knob (§5) and the §6.7 finalizer branch (unit assertion).
@@ -10,11 +10,14 @@ No Workflowy, no network, no real client.
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
 
 from workflowy_mcp import mutation_locks as ml
+from coherence_harness import make_boundary_capable
+from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
 from workflowy_mcp.mutation_locks import (
     MUTATION_LOCK_STATE,
     MutationSerializationTimeoutError,
@@ -35,11 +38,32 @@ def _clean_state(monkeypatch):
     Each test body runs under its own ``asyncio.run`` so no lock object ever
     crosses event loops and no ContextVar state leaks between tests.
     """
-    ml._LOCKS.clear()
+    monkeypatch.setattr(ml, "_LOCKS", ml._RegionRegistry())
     token = MUTATION_LOCK_STATE.set(None)
     yield
     MUTATION_LOCK_STATE.reset(token)
-    ml._LOCKS.clear()
+    assert not ml._LOCKS.holders and not ml._LOCKS.waiters
+
+
+@pytest.fixture
+def lock_client(tmp_path):
+    """The delegate now requires a real publisher boundary and private claims."""
+    client = SimpleNamespace(
+        api_key="u01-fake-key-never-connect",
+        _write_governor=SimpleNamespace(paths=SimpleNamespace(
+            jobs_root=tmp_path / "u01-jobs", account_scope_id="a" * 32,
+        )),
+    )
+    return make_boundary_capable(client, nodes=[
+        {"id": key, "name": key[:8], "parent_id": None} for key in (A, B, C)
+    ])
+
+
+@asynccontextmanager
+async def _locks(client, *keys):
+    async with cache_operation_boundary(client, "u01-delegate"):
+        async with mutation_node_locks(*keys, client=client) as grant:
+            yield grant
 
 
 # ---------------------------------------------------------------------------
@@ -47,15 +71,15 @@ def _clean_state(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_uncontended_acquire_release_and_grant_scoping():
+def test_uncontended_acquire_release_and_grant_scoping(lock_client):
     async def main():
-        async with mutation_node_locks(A) as grant:
+        async with _locks(lock_client, A) as grant:
             assert grant.waited_seconds == 0.0
             assert grant.waited_on == []
             assert registry_held_keys() == frozenset({A})
             assert held_mutation_lock_keys() == frozenset({A})
             # nested acquisition: A is a held no-op, B is new
-            async with mutation_node_locks(A, B) as inner:
+            async with _locks(lock_client, A, B) as inner:
                 assert registry_held_keys() == frozenset({A, B})
                 assert inner.waited_seconds == 0.0
             # the inner grant released ONLY its own key (B); A survives
@@ -63,7 +87,7 @@ def test_uncontended_acquire_release_and_grant_scoping():
             assert held_mutation_lock_keys() == frozenset({A})
         assert registry_held_keys() == frozenset()
         assert held_mutation_lock_keys() == frozenset()
-        assert ml._LOCKS == {}  # idle GC deleted every entry
+        assert not ml._LOCKS.holders and not ml._LOCKS.waiters
         state = MUTATION_LOCK_STATE.get()
         assert state is not None and state.waits == []  # never contended
 
@@ -75,21 +99,21 @@ def test_uncontended_acquire_release_and_grant_scoping():
 # ---------------------------------------------------------------------------
 
 
-def test_idle_entries_garbage_collected():
+def test_idle_entries_garbage_collected(lock_client):
     async def main():
-        assert ml._LOCKS == {}
-        async with mutation_node_locks(A, B):
-            assert set(ml._LOCKS) == {A, B}
-        assert ml._LOCKS == {}
+        assert not ml._LOCKS.holders and not ml._LOCKS.waiters
+        async with _locks(lock_client, A, B):
+            assert registry_held_keys() == {A, B}
+        assert not ml._LOCKS.holders and not ml._LOCKS.waiters
         # a fresh acquisition after GC works on a brand-new entry
-        async with mutation_node_locks(A):
-            assert A in ml._LOCKS
-        assert ml._LOCKS == {}
+        async with _locks(lock_client, A):
+            assert A in registry_held_keys()
+        assert not ml._LOCKS.holders and not ml._LOCKS.waiters
 
     asyncio.run(main())
 
 
-def test_waiter_racing_release_is_never_stranded():
+def test_waiter_racing_release_is_never_stranded(lock_client):
     """Forced interleaving: the holder releases while a waiter is registered.
 
     The waiter's reference is counted synchronously BEFORE it awaits, so the
@@ -102,7 +126,7 @@ def test_waiter_racing_release_is_never_stranded():
         progress = []
 
         async def holder():
-            async with mutation_node_locks(A):
+            async with _locks(lock_client, A):
                 release.set()
                 await asyncio.sleep(0.05)
             progress.append("holder-released")
@@ -110,49 +134,49 @@ def test_waiter_racing_release_is_never_stranded():
         async def waiter():
             await release.wait()
             await asyncio.sleep(0)  # ensure the holder is inside its hold
-            entry = ml._LOCKS.get(A)
-            assert entry is not None and entry.lock.locked()
-            async with mutation_node_locks(A) as grant:
-                # the entry was NEVER deleted out from under this waiter
-                assert A in ml._LOCKS
+            assert A in registry_held_keys()
+            async with _locks(lock_client, A) as grant:
+                # The registered wait survives the old holder's removal.
+                assert A in registry_held_keys()
                 assert grant.waited_seconds > 0
                 progress.append("waiter-acquired")
 
         await asyncio.gather(holder(), waiter())
         assert progress == ["holder-released", "waiter-acquired"]
-        assert ml._LOCKS == {}
+        assert not ml._LOCKS.holders and not ml._LOCKS.waiters
 
     asyncio.run(main())
 
 
-def test_registered_waiter_blocks_idle_gc_between_release_and_wake():
-    """Between the holder's release and the waiter's wake the entry lives."""
+def test_registered_waiter_blocks_idle_gc_between_release_and_wake(lock_client):
+    """Release removes the hold, never the live waiter's registration (N05 §9.4)."""
 
     async def main():
         release = asyncio.Event()
 
         async def holder():
-            async with mutation_node_locks(A):
+            async with _locks(lock_client, A):
                 await release.wait()
 
         async def waiter():
-            async with mutation_node_locks(A):
+            async with _locks(lock_client, A):
                 pass
 
         th = asyncio.create_task(holder())
         await asyncio.sleep(0.01)
         tw = asyncio.create_task(waiter())
         await asyncio.sleep(0.02)
-        entry = ml._LOCKS[A]
-        assert entry.waiters == 1 and entry.lock.locked()
+        assert len(ml._LOCKS.waiters) == 1 and A in registry_held_keys()
         release.set()  # holder releases; the waiter is granted but not resumed
         await asyncio.sleep(0)  # one tick: the release is processed
-        assert A in ml._LOCKS  # never deleted under the live waiter
+        assert A in registry_held_keys() or any(
+            region.key == A for waiter in ml._LOCKS.waiters for region in waiter.regions
+        )  # an actual holder OR the registered waiter survives; no scalar tombstone
         await th
         await tw
         for _ in range(3):
             await asyncio.sleep(0)
-        assert ml._LOCKS == {}
+        assert not ml._LOCKS.holders and not ml._LOCKS.waiters
 
     asyncio.run(main())
 
@@ -162,46 +186,45 @@ def test_registered_waiter_blocks_idle_gc_between_release_and_wake():
 # ---------------------------------------------------------------------------
 
 
-def test_multi_key_acquisition_sorted_and_deduped():
+def test_multi_key_acquisition_sorted_and_deduped(lock_client):
     async def main():
         from workflowy_mcp.coherence.operation_cache import create_isolated_context_task
 
-        assert ml._LOCKS == {}
-        async with mutation_node_locks(C, A, C, B) as grant:
-            # registry insertion order == acquisition order == sorted+deduped
-            assert list(ml._LOCKS.keys()) == [A, B, C]
+        assert not ml._LOCKS.holders and not ml._LOCKS.waiters
+        async with _locks(lock_client, C, A, C, B) as grant:
+            # The one complete hold has canonical sorted/deduped region order.
+            assert [region.key for region in grant.regions] == [A, B, C]
             assert grant.waited_seconds == 0.0 and grant.waited_on == []
-        assert ml._LOCKS == {}
+        assert not ml._LOCKS.holders and not ml._LOCKS.waiters
 
-        # contended multi-key: keys are taken in sorted order — while B is
-        # held elsewhere, A is already held and C is NOT yet attempted.
+        # N05 §9.4: a blocked complete-set request holds no partial A or C.
         # (Both tasks spawn ISOLATED: main acquired earlier in this test, and
         # a plain create_task would share main's held set — §6.5 same-op
         # inheritance, which these two separate operations must not have.)
         release = asyncio.Event()
 
         async def hold_b():
-            async with mutation_node_locks(B):
+            async with _locks(lock_client, B):
                 await release.wait()
 
         th = create_isolated_context_task(hold_b())
         await asyncio.sleep(0.01)
 
         async def acquire_all():
-            async with mutation_node_locks(C, A, B):
+            async with _locks(lock_client, C, A, B):
                 return "done"
 
         t = create_isolated_context_task(acquire_all())
         await asyncio.sleep(0.02)
         held = registry_held_keys()
-        assert A in held and B in held
-        assert C not in held  # sorted order: the acquisition waits AT B
+        assert A not in held and B in held
+        assert C not in held  # no subset of the blocked request is installed
         release.set()
         assert await asyncio.wait_for(t, 5) == "done"
         await th
         for _ in range(3):
             await asyncio.sleep(0)
-        assert ml._LOCKS == {}
+        assert not ml._LOCKS.holders and not ml._LOCKS.waiters
 
     asyncio.run(main())
 
@@ -211,11 +234,11 @@ def test_multi_key_acquisition_sorted_and_deduped():
 # ---------------------------------------------------------------------------
 
 
-def test_nested_acquisition_of_held_keys_is_a_noop_grant():
+def test_nested_acquisition_of_held_keys_is_a_noop_grant(lock_client):
     async def main():
         from workflowy_mcp.coherence.operation_cache import create_isolated_context_task
 
-        async with mutation_node_locks(A, B):
+        async with _locks(lock_client, A, B):
             # a queued external contender (a NEW operation — spawned through
             # create_isolated_context_task so it does NOT share this task's
             # held set) makes a non-reentrant nested acquisition deadlock —
@@ -224,46 +247,46 @@ def test_nested_acquisition_of_held_keys_is_a_noop_grant():
 
             async def contender():
                 queued.set()
-                async with mutation_node_locks(A):
+                async with _locks(lock_client, A):
                     pass
 
             tc = create_isolated_context_task(contender())
             await queued.wait()
             await asyncio.sleep(0.01)  # the contender is now waiting on A
-            assert ml._LOCKS[A].waiters == 1
-            async with mutation_node_locks(A, B) as inner:
+            assert len(ml._LOCKS.waiters) == 1
+            async with _locks(lock_client, A, B) as inner:
                 assert inner.waited_seconds == 0.0
                 assert inner.waited_on == []
-                assert inner.acquired == []  # released NOTHING on exit
+                assert inner.token is None  # released NOTHING on exit
             assert registry_held_keys() == frozenset({A, B})
             # the contender is still queued — the no-op changed nothing
-            assert ml._LOCKS[A].waiters == 1
+            assert len(ml._LOCKS.waiters) == 1
         # let the contender finish once we release
         await asyncio.wait_for(tc, 5)
         for _ in range(3):
             await asyncio.sleep(0)
-        assert ml._LOCKS == {}
+        assert not ml._LOCKS.holders and not ml._LOCKS.waiters
 
     asyncio.run(main())
 
 
-def test_same_operation_subtask_shares_the_held_set():
+def test_same_operation_subtask_shares_the_held_set(lock_client):
     """Plain create_task copies the context by reference (§6.5): a subtask of
     the SAME operation inherits the held set and no-ops on those keys."""
 
     async def main():
-        async with mutation_node_locks(A):
+        async with _locks(lock_client, A):
             result = {}
 
             async def subtask():
                 result["held"] = held_mutation_lock_keys()
-                async with mutation_node_locks(A) as grant:
-                    result["noop"] = grant.acquired == []
+                async with _locks(lock_client, A) as grant:
+                    result["noop"] = grant.token is None
 
             await asyncio.create_task(subtask())
             assert result["held"] == frozenset({A})
             assert result["noop"] is True
-        assert ml._LOCKS == {}
+        assert not ml._LOCKS.holders and not ml._LOCKS.waiters
 
     asyncio.run(main())
 
@@ -273,7 +296,7 @@ def test_same_operation_subtask_shares_the_held_set():
 # ---------------------------------------------------------------------------
 
 
-def test_timeout_typed_refusal(monkeypatch):
+def test_timeout_typed_refusal(monkeypatch, lock_client):
     monkeypatch.setattr(ml, "_acquire_timeout_seconds", lambda: 0.05)
     monkeypatch.setattr(ml, "_governor_interval_seconds", lambda: 1.5)
 
@@ -281,7 +304,7 @@ def test_timeout_typed_refusal(monkeypatch):
         release = asyncio.Event()
 
         async def holder():
-            async with mutation_node_locks(A):
+            async with _locks(lock_client, A):
                 await release.wait()
 
         th = asyncio.create_task(holder())
@@ -289,7 +312,7 @@ def test_timeout_typed_refusal(monkeypatch):
         loop = asyncio.get_running_loop()
         t0 = loop.time()
         with pytest.raises(MutationSerializationTimeoutError) as ei:
-            async with mutation_node_locks(A):
+            async with _locks(lock_client, A):
                 raise AssertionError("must never be granted")
         dt = loop.time() - t0
         exc = ei.value
@@ -302,12 +325,12 @@ def test_timeout_typed_refusal(monkeypatch):
         assert dt < 1.0  # refused at the knob — never queued (I3)
         # registry consistent: the holder still holds; nothing phantom
         assert registry_held_keys() == frozenset({A})
-        assert ml._LOCKS[A].waiters == 0
+        assert ml._LOCKS.waiters == []
         release.set()
         await th
         for _ in range(3):
             await asyncio.sleep(0)
-        assert ml._LOCKS == {}
+        assert not ml._LOCKS.holders and not ml._LOCKS.waiters
         return exc
 
     exc = asyncio.run(main())
@@ -344,7 +367,7 @@ def test_timeout_typed_refusal(monkeypatch):
         )
 
 
-def test_timeout_budget_bounds_the_whole_multi_key_acquisition(monkeypatch):
+def test_timeout_budget_bounds_the_whole_multi_key_acquisition(monkeypatch, lock_client):
     """P4: no call waits longer than the knob — the deadline spans every key
     of ONE acquisition, not each key separately."""
     monkeypatch.setattr(ml, "_acquire_timeout_seconds", lambda: 0.1)
@@ -353,7 +376,7 @@ def test_timeout_budget_bounds_the_whole_multi_key_acquisition(monkeypatch):
         release = asyncio.Event()
 
         async def holder():
-            async with mutation_node_locks(C):
+            async with _locks(lock_client, C):
                 await release.wait()
 
         th = asyncio.create_task(holder())
@@ -361,26 +384,25 @@ def test_timeout_budget_bounds_the_whole_multi_key_acquisition(monkeypatch):
         loop = asyncio.get_running_loop()
         t0 = loop.time()
         with pytest.raises(MutationSerializationTimeoutError) as ei:
-            # A and B acquire instantly; the budget is spent waiting at C
-            async with mutation_node_locks(A, B, C):
+            # A/B remain unowned; the complete request's budget is spent at C.
+            async with _locks(lock_client, A, B, C):
                 raise AssertionError("must never be granted")
         dt = loop.time() - t0
         assert dt < 1.0
         assert ei.value.contended_keys == [C[:8]]
-        # the partial acquisition (A, B) was released — nothing leaked
+        # No partial A/B acquisition was ever installed — nothing leaked.
         assert registry_held_keys() == frozenset({C})
         release.set()
         await th
         for _ in range(3):
             await asyncio.sleep(0)
-        assert ml._LOCKS == {}
+        assert not ml._LOCKS.holders and not ml._LOCKS.waiters
 
     asyncio.run(main())
 
 
 def test_every_affected_verb_declares_the_timeout_code():
-    """DoD 4 sweep: every §6.3 verb whose seam can raise the refusal declares
-    the code; read-only/config verbs do not."""
+    """N05 §9.4: all three plane codes, on exactly the affected mutation verbs."""
     from workflowy_mcp import server
 
     expected = {
@@ -402,7 +424,8 @@ def test_every_affected_verb_declares_the_timeout_code():
     for family, verbs in expected.items():
         for verb in verbs:
             spec = registries[family].resolve(verb)
-            assert "mutation_serialization_timeout" in spec.domain_error_codes, (
+            assert {"mutation_serialization_timeout", "mutation_serialization_conflict",
+                    "mutation_region_error"} <= set(spec.domain_error_codes), (
                 f"{family}.{verb} is missing the declaration"
             )
     for family, verb in (
@@ -412,7 +435,8 @@ def test_every_affected_verb_declares_the_timeout_code():
         ("slice_group", "create"), ("slice_group", "update"), ("slice_group", "delete"),
     ):
         spec = registries[family].resolve(verb)
-        assert "mutation_serialization_timeout" not in spec.domain_error_codes, (
+        assert not {"mutation_serialization_timeout", "mutation_serialization_conflict",
+                    "mutation_region_error"}.intersection(spec.domain_error_codes), (
             f"{family}.{verb} must NOT declare the code"
         )
 
@@ -422,12 +446,12 @@ def test_every_affected_verb_declares_the_timeout_code():
 # ---------------------------------------------------------------------------
 
 
-def test_cancellation_mid_wait_propagates_unregisters_and_leaves_registry_clean():
+def test_cancellation_mid_wait_propagates_unregisters_and_leaves_registry_clean(lock_client):
     async def main():
         release = asyncio.Event()
 
         async def holder():
-            async with mutation_node_locks(A):
+            async with _locks(lock_client, A):
                 await release.wait()
 
         th = asyncio.create_task(holder())
@@ -436,41 +460,40 @@ def test_cancellation_mid_wait_propagates_unregisters_and_leaves_registry_clean(
         acquired = asyncio.Event()
 
         async def waiter():
-            async with mutation_node_locks(A):
+            async with _locks(lock_client, A):
                 acquired.set()
 
         tw = asyncio.create_task(waiter())
         await asyncio.sleep(0.02)
         assert not acquired.is_set()
-        assert ml._LOCKS[A].waiters == 1  # registered before awaiting
+        assert len(ml._LOCKS.waiters) == 1  # registered before awaiting
         tw.cancel()
         with pytest.raises(asyncio.CancelledError):
             await tw
         for _ in range(3):
             await asyncio.sleep(0)
-        entry = ml._LOCKS[A]
-        assert entry.waiters == 0  # unregistered by the cancellation
-        assert entry.lock.locked() and entry.holder is not None  # holder intact
+        assert ml._LOCKS.waiters == []  # unregistered by the cancellation
+        assert len(ml._LOCKS.holders) == 1  # holder intact
         assert registry_held_keys() == frozenset({A})
         # the holder releases cleanly and the key is immediately reusable
         release.set()
         await th
         for _ in range(3):
             await asyncio.sleep(0)
-        assert ml._LOCKS == {}
-        async with mutation_node_locks(A):
+        assert not ml._LOCKS.holders and not ml._LOCKS.waiters
+        async with _locks(lock_client, A):
             assert registry_held_keys() == frozenset({A})
-        assert ml._LOCKS == {}
+        assert not ml._LOCKS.holders and not ml._LOCKS.waiters
 
     asyncio.run(main())
 
 
-def test_cancellation_mid_hold_releases_every_key():
+def test_cancellation_mid_hold_releases_every_key(lock_client):
     async def main():
         started = asyncio.Event()
 
         async def hold():
-            async with mutation_node_locks(A, B):
+            async with _locks(lock_client, A, B):
                 started.set()
                 await asyncio.sleep(30)
 
@@ -481,14 +504,14 @@ def test_cancellation_mid_hold_releases_every_key():
         with pytest.raises(asyncio.CancelledError):
             await t
         assert registry_held_keys() == frozenset()
-        assert ml._LOCKS == {}
+        assert not ml._LOCKS.holders and not ml._LOCKS.waiters
         # both keys are immediately reusable by a fresh task
         async def reuse():
-            async with mutation_node_locks(A, B):
+            async with _locks(lock_client, A, B):
                 assert registry_held_keys() == frozenset({A, B})
 
         await asyncio.create_task(reuse())
-        assert ml._LOCKS == {}
+        assert not ml._LOCKS.holders and not ml._LOCKS.waiters
 
     asyncio.run(main())
 
@@ -498,7 +521,7 @@ def test_cancellation_mid_hold_releases_every_key():
 # ---------------------------------------------------------------------------
 
 
-def test_diagnostic_readers_reflect_reality_under_concurrency():
+def test_diagnostic_readers_reflect_reality_under_concurrency(lock_client):
     async def main():
         t1_in = asyncio.Event()
         proceed = asyncio.Event()
@@ -506,7 +529,7 @@ def test_diagnostic_readers_reflect_reality_under_concurrency():
         seen: dict[str, object] = {}
 
         async def first():
-            async with mutation_node_locks(A):
+            async with _locks(lock_client, A):
                 seen["t1_held"] = held_mutation_lock_keys()
                 t1_in.set()
                 await proceed.wait()
@@ -515,7 +538,7 @@ def test_diagnostic_readers_reflect_reality_under_concurrency():
 
         async def second():
             await t1_in.wait()
-            async with mutation_node_locks(B):
+            async with _locks(lock_client, B):
                 seen["t2_held"] = held_mutation_lock_keys()
                 seen["t2_registry"] = registry_held_keys()
                 proceed.set()
@@ -529,7 +552,7 @@ def test_diagnostic_readers_reflect_reality_under_concurrency():
         # … while registry_* shows EVERY task's holds (the §6.9 exposure point)
         assert seen["t2_registry"] == frozenset({A, B})
         assert seen["t1_registry"] == frozenset({A, B})
-        assert ml._LOCKS == {}
+        assert not ml._LOCKS.holders and not ml._LOCKS.waiters
 
     asyncio.run(main())
 
@@ -589,7 +612,7 @@ def test_runtime_knob_reader_follows_config(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_finalizer_serialization_field_present_iff_contended():
+def test_finalizer_serialization_field_present_iff_contended(lock_client):
     from workflowy_mcp import server
 
     mutation_spec = SimpleNamespace(
@@ -605,12 +628,12 @@ def test_finalizer_serialization_field_present_iff_contended():
 
         # contended: the dict result gains the top-level field
         async def holder():
-            async with mutation_node_locks(A):
+            async with _locks(lock_client, A):
                 await asyncio.sleep(0.05)
 
         th = asyncio.create_task(holder())
         await asyncio.sleep(0.01)
-        async with mutation_node_locks(A):
+        async with _locks(lock_client, A):
             pass  # waits ~0.04s → one wait event on this task's record
         out = server._mcp_operation_result_finalizer(mutation_spec, {"success": True})
         ser = out["serialization"]

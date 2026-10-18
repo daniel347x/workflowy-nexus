@@ -21,6 +21,7 @@ import html
 import json
 import re
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -28,7 +29,7 @@ from coherence_harness import make_boundary_capable, make_coherence_root
 from workflowy_mcp import mutation_locks as ml
 from workflowy_mcp import server
 from workflowy_mcp.client import api_client_core
-from workflowy_mcp.coherence.operation_cache import create_isolated_context_task
+from workflowy_mcp.coherence.operation_cache import cache_operation_boundary, create_isolated_context_task
 from workflowy_mcp.mcp_api_registry import dispatch_operation
 from workflowy_mcp.models.node import WorkFlowyNode
 from workflowy_mcp.models.requests import NodeUpdateRequest
@@ -172,7 +173,7 @@ class YieldingFakeServer:
         self.counter += 1
         return f"c0c0c0c0-{self.counter:04x}-4c0c-8c0c-c0c0c0c0c0c0"
 
-    async def workflowy_etch(self, parent_id, nodes, nodes_file=None):
+    async def workflowy_etch(self, parent_id, nodes, nodes_file=None, *, fresh_root_hold=None):
         await asyncio.sleep(0)
         self.probes.append((parent_id, "etch", frozenset(registry_held_keys()), frozenset(held_mutation_lock_keys())))
         stats = {"created": 0, "errors": [], "roots": []}
@@ -218,12 +219,16 @@ def setup_env(monkeypatch, tmp_path, nodes):
     paths = make_coherence_root(tmp_path)
     monkeypatch.setattr(server, "_admission_coherence_paths", lambda: paths)
     client = make_boundary_capable(object.__new__(server.WorkFlowyClient), nodes=nodes)
+    client.api_key = "u01-fake-key-never-connect"
+    client._write_governor = SimpleNamespace(paths=SimpleNamespace(
+        jobs_root=tmp_path / "cartographer_jobs", account_scope_id="a" * 32,
+    ))
     fake = YieldingFakeServer(nodes)
     for name in FAKED:
         setattr(client, name, AsyncMock(side_effect=getattr(fake, name)))
     monkeypatch.setattr(server, "get_client", lambda: client)
     monkeypatch.setattr(server, "_rate_limiter", None)
-    ml._LOCKS.clear()
+    monkeypatch.setattr(ml, "_LOCKS", ml._RegionRegistry())
     return client, fake, paths
 
 
@@ -249,14 +254,27 @@ def report_header(result):
 
 
 @asynccontextmanager
-async def _null_locks(*uuids):
+async def _null_locks(*args, **kwargs):
     """The mutation-check monkeypatch: a null context manager (§9 test 8)."""
     yield None
 
 
 def nullify_locks(monkeypatch):
-    monkeypatch.setattr(server, "mutation_node_locks", _null_locks)
-    monkeypatch.setattr(api_client_core, "mutation_node_locks", _null_locks)
+    monkeypatch.setattr(server, "mutation_region_locks", _null_locks)
+    monkeypatch.setattr(api_client_core, "mutation_region_locks", _null_locks)
+
+
+@asynccontextmanager
+async def _locks(client, *keys):
+    """The exact-node compatibility form has the same mandatory boundary."""
+    async with cache_operation_boundary(client, "u01-squatter"):
+        async with mutation_node_locks(*keys, client=client) as grant:
+            yield grant
+
+
+async def _primitive(client, coroutine):
+    async with cache_operation_boundary(client, "u01-primitive"):
+        return await coroutine
 
 
 # ---------------------------------------------------------------------------
@@ -310,11 +328,11 @@ def test_incident_three_concurrent_edits_all_land(monkeypatch, tmp_path):
     )
     solo_header = report_header(solo)
     assert "serialization" not in solo_header
-    assert ml._LOCKS == {}  # registry never grows without bound
+    assert not ml._LOCKS.holders and not ml._LOCKS.waiters
 
 
 def test_incident_without_locks_loses_writes(monkeypatch, tmp_path):
-    """THE MUTATION CHECK, in-suite (§9 test 8): with mutation_node_locks
+    """THE MUTATION CHECK, in-suite (§9 test 8): with mutation_region_locks
     monkeypatched to a null context manager, the SAME scenario loses writes —
     proving the test above would FAIL against pre-fix code. No production
     kill-switch; monkeypatching only."""
@@ -426,8 +444,8 @@ def test_tag_add_and_remove_concurrent_both_land(monkeypatch, tmp_path):
 
     async def main():
         return await asyncio.gather(
-            client.workflowy_add_tag(NODE, "#t1"),
-            client.workflowy_remove_tag(NODE, "#t0"),
+            _primitive(client, client.workflowy_add_tag(NODE, "#t1")),
+            _primitive(client, client.workflowy_remove_tag(NODE, "#t0")),
         )
 
     r_add, r_remove = asyncio.run(main())
@@ -447,8 +465,8 @@ def test_tag_add_and_remove_without_locks_loses_one(monkeypatch, tmp_path):
 
     async def main():
         return await asyncio.gather(
-            client.workflowy_add_tag(NODE, "#t1"),
-            client.workflowy_remove_tag(NODE, "#t0"),
+            _primitive(client, client.workflowy_add_tag(NODE, "#t1")),
+            _primitive(client, client.workflowy_remove_tag(NODE, "#t0")),
         )
 
     asyncio.run(main())
@@ -512,7 +530,7 @@ def test_assign_id_and_tag_add_concurrent_both_land(monkeypatch, tmp_path):
         return await asyncio.gather(
             dispatch(server.build_anchor_registry(), "point.assign_id",
                      {"node_handle": NODE, "ap_id": "auto"}),
-            client.workflowy_add_tag(NODE, "#t1"),
+            _primitive(client, client.workflowy_add_tag(NODE, "#t1")),
         )
 
     r_assign, r_tag = asyncio.run(main())
@@ -534,7 +552,7 @@ def test_assign_id_and_tag_add_without_locks_loses_the_tag(monkeypatch, tmp_path
         return await asyncio.gather(
             dispatch(server.build_anchor_registry(), "point.assign_id",
                      {"node_handle": NODE, "ap_id": "auto"}),
-            client.workflowy_add_tag(NODE, "#t1"),
+            _primitive(client, client.workflowy_add_tag(NODE, "#t1")),
         )
 
     asyncio.run(main())
@@ -704,7 +722,7 @@ def test_promote_overlapping_items_per_item_keys_and_reentrancy(monkeypatch, tmp
     assert "Curation dock" in rows[ITEM1]["trail_line"]
     # trail writes landed on both items (2 governed writes per MOVE item)
     assert len(fake.moves) == 2 and len(fake.posts) == 2
-    assert ml._LOCKS == {}  # every per-item hold released
+    assert not ml._LOCKS.holders and not ml._LOCKS.waiters
 
 
 def test_promote_derivative_holds_only_the_destination(monkeypatch, tmp_path):
@@ -732,7 +750,7 @@ def test_promote_derivative_holds_only_the_destination(monkeypatch, tmp_path):
     assert len(fake.creates) >= 1
     copied = [u for u, _payload in fake.creates]
     assert any(fake.state[u]["parent_id"] == DEST for u in copied)
-    assert ml._LOCKS == {}
+    assert not ml._LOCKS.holders and not ml._LOCKS.waiters
 
 
 # ---------------------------------------------------------------------------
@@ -776,7 +794,7 @@ def test_batch_mid_item_failure_records_and_continues_locks_released(monkeypatch
     for uuid, phase, registry_held, task_held in fake.probes:
         assert task_held == frozenset({uuid}), (uuid, phase, task_held)
         assert registry_held == frozenset({uuid}), (uuid, phase, registry_held)
-    assert ml._LOCKS == {}  # released per item
+    assert not ml._LOCKS.holders and not ml._LOCKS.waiters
 
 
 def test_batch_per_item_timeout_recorded_on_item_and_batch_continues(monkeypatch, tmp_path):
@@ -791,7 +809,7 @@ def test_batch_per_item_timeout_recorded_on_item_and_batch_continues(monkeypatch
 
         async def squatter():
             # a DIFFERENT operation holding NODE_B's key across the batch
-            async with mutation_node_locks(NODE_B):
+            async with _locks(client, NODE_B):
                 await release.wait()
 
         th = create_isolated_context_task(squatter())
@@ -818,7 +836,7 @@ def test_batch_per_item_timeout_recorded_on_item_and_batch_continues(monkeypatch
     assert not any(u == NODE_B for u, _ in fake.posts)
     # the committed items that waited say so per row; NODE_A/NODE_C did not
     assert "serialization" not in rows[0] and "serialization" not in rows[2]
-    assert ml._LOCKS == {}
+    assert not ml._LOCKS.holders and not ml._LOCKS.waiters
 
 
 # ---------------------------------------------------------------------------
@@ -840,7 +858,7 @@ def test_dispatch_timeout_produces_the_typed_envelope_end_to_end(monkeypatch, tm
         release = asyncio.Event()
 
         async def squatter():
-            async with mutation_node_locks(NODE):
+            async with _locks(client, NODE):
                 await release.wait()
 
         th = create_isolated_context_task(squatter())
@@ -866,7 +884,7 @@ def test_dispatch_timeout_produces_the_typed_envelope_end_to_end(monkeypatch, tm
     assert "budget" in err["message"] or "timed out" in err["message"]
     # ZERO writes, ZERO reads of the note — refused BEFORE the live read
     assert fake.posts == [] and fake.gets == []
-    assert ml._LOCKS == {}
+    assert not ml._LOCKS.holders and not ml._LOCKS.waiters
 
 
 # ---------------------------------------------------------------------------
@@ -896,7 +914,7 @@ def test_ws_tag_front_inherits_per_item_locks(monkeypatch, tmp_path):
         release = asyncio.Event()
 
         async def squatter():
-            async with mutation_node_locks(NODE_B):
+            async with _locks(client, NODE_B):
                 await asyncio.sleep(0.15)
                 release.set()
 
@@ -940,7 +958,7 @@ def test_ws_tag_front_inherits_per_item_locks(monkeypatch, tmp_path):
     assert "serialization" not in rows[NODE_A]
     assert reply["serialization"]["waited_on"] == [NODE_B[:8]]
     assert reply["serialization"]["waited_seconds"] > 0
-    assert ml._LOCKS == {}
+    assert not ml._LOCKS.holders and not ml._LOCKS.waiters
 
 
 def test_ws_tag_front_uncontended_reply_has_no_serialization(monkeypatch, tmp_path):
@@ -974,15 +992,16 @@ def test_ws_tag_front_uncontended_reply_has_no_serialization(monkeypatch, tmp_pa
 # ---------------------------------------------------------------------------
 
 
-def test_create_isolated_context_task_clears_the_held_set(monkeypatch):
+def test_create_isolated_context_task_clears_the_held_set(monkeypatch, tmp_path):
     """§6.5's MUST-MODIFY regression: a NEW-operation spawn starts with an
     empty held set — it does NOT inherit its submitter's keys (and therefore
     genuinely waits for them instead of skipping the acquisition), while a
     same-operation subtask (plain create_task) legitimately shares them."""
     monkeypatch.setattr(ml, "_acquire_timeout_seconds", lambda: 0.05)
+    client, _fake, _paths = setup_env(monkeypatch, tmp_path, _batch_nodes())
 
     async def main():
-        async with mutation_node_locks(NODE_A):
+        async with _locks(client, NODE_A):
             # same-operation subtask: shares the held set (intended §6.5)
             inherit = {}
 
@@ -1000,7 +1019,7 @@ def test_create_isolated_context_task_clears_the_held_set(monkeypatch):
             async def isolated_child():
                 fresh["held"] = held_mutation_lock_keys()
                 fresh["state"] = MUTATION_LOCK_STATE.get()
-                async with mutation_node_locks(NODE_B):
+                async with _locks(client, NODE_B):
                     fresh["own"] = held_mutation_lock_keys()
 
             await create_isolated_context_task(isolated_child())
@@ -1013,7 +1032,7 @@ def test_create_isolated_context_task_clears_the_held_set(monkeypatch):
             # bounded refusal while the submitter holds the key
             async def grab_held_key():
                 try:
-                    async with mutation_node_locks(NODE_A):
+                    async with _locks(client, NODE_A):
                         return "acquired-without-waiting"  # the §6.5 bug
                 except MutationSerializationTimeoutError:
                     return "refused-after-waiting"
@@ -1022,4 +1041,4 @@ def test_create_isolated_context_task_clears_the_held_set(monkeypatch):
             assert verdict == "refused-after-waiting"
 
     asyncio.run(main())
-    assert ml._LOCKS == {}
+    assert not ml._LOCKS.holders and not ml._LOCKS.waiters

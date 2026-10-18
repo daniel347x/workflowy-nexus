@@ -28,6 +28,8 @@ Resolution order (first match wins):
 | `websocket` | object | no | GLIMPSE WebSocket server settings (currently hardcoded to localhost:8765 on the server side; this section is reserved for future configurability). |
 | `timing` | object | no | Polling/reconnect intervals for the Chrome extension client. |
 | `retention` | object | no | How long completed CARTO job artifacts are kept on disk. |
+| `mutationLockAcquireTimeoutSeconds` | float | no | Default 60.0, positive; the single total typed-region acquisition wait budget. Lengthen it for longer contention; it is not a hold-duration limit. |
+| `mutationLockLongLivedRetryAfterSeconds` | float | no | Default 60.0, positive; retry advice when a long-lived holder or CARTO claim has no usable completion estimate. It never expires, releases or kills a holder. |
 
 ### `paths`
 
@@ -84,6 +86,8 @@ A handful of fields can be overridden via environment variables at server startu
 | `WORKFLOWY_API_URL` | API base URL |
 | `WORKFLOWY_TIMEOUT` | Request timeout in seconds |
 | `WORKFLOWY_MAX_RETRIES` | Max retry attempts |
+| `MUTATION_LOCK_ACQUIRE_TIMEOUT_SECONDS` | `mutationLockAcquireTimeoutSeconds` |
+| `MUTATION_LOCK_LONG_LIVED_RETRY_AFTER_SECONDS` | `mutationLockLongLivedRetryAfterSeconds` |
 | `DEBUG` | Debug mode (truthy: `1`, `true`, `yes`, `on`) |
 | `LOG_LEVEL` | Log level (`DEBUG`, `INFO`, `WARN`, `ERROR`) |
 | `NEXUS_RUNS_BASE` | `paths.nexusRunsBase` |

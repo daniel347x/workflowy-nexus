@@ -186,15 +186,19 @@ from .lightning_rod_search import (
 )
 from .lightning_rod_mutation_spec import LightningRodMutationSpec
 
-# U01 same-node mutation sequencing (spec [ap:XKQQUO]): the per-node keyed
-# lock helper acquired at every §6.3 mutating seam, the typed bounded-wait
-# refusal mapped by _mcp_exception_mapper, and the per-task lock-state
-# ContextVar whose wait record feeds the §6.7 `serialization` honesty field.
+# N05: one typed-region door for interactive write windows; the retained key
+# reader is ONLY N06's pure drain observer. Wait accounting keeps U01's wire shape.
 from .mutation_locks import (
     MUTATION_LOCK_STATE,
     MutationSerializationTimeoutError,
-    mutation_node_locks,
+    MutationSerializationConflictError,
+    mutation_region_locks,
     registry_held_keys,
+)
+from .mutation_lease_governance import (
+    MutationRegion, MutationRegionError, ReservedMutationParent,
+    build_region_ap_core, build_region_child_set, build_region_exact_node,
+    build_region_subtree, mutation_parent_identity, normalize_ap_core,
 )
 
 # Q4 (mutate_node_tags): the Workflowy-NODE tag mutation spec family --
@@ -2284,10 +2288,12 @@ async def _finish_carto_final_batch(obligations, token, **outcome):
 #   id=carto-governance@server-sweep-triggers,
 #   slice_labels=carto-governance,ra-carto-jobs,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Watcher and startup trigger adapter for the single A1 governance sweep; supplies configured grace/cooldown values, loud diagnostics, and claim-aware terminal/orphan auxiliary cleanup without introducing a parallel lifecycle loop.,
+#   comment=Watcher and startup adapter for the existing governance sweep; publishes its claim-footprint observation within the same locked span for interactive region tests and retains configured grace/cooldown diagnostics and auxiliary cleanup without another scan or lifecycle loop.,
 # ]
 async def _sweep_carto_governance(trigger: str) -> None:
-    """Invoke the one substantive governance sweep for a named server trigger."""
+    """Run the existing sweep and publish its interim claim observation."""
+
+    from .carto_job_governance import publish_interactive_carto_claims
 
     config = get_server_config()
 
@@ -2299,13 +2305,14 @@ async def _sweep_carto_governance(trigger: str) -> None:
         paths.admission_mutex,
         timeout_seconds=config.governance.mutex_wait_seconds,
     ):
-        sweep_region_governance_locked(
+        sweep = sweep_region_governance_locked(
             paths.jobs_root,
             cooldown_seconds=config.admission.cooldown_seconds,
             start_grace_seconds=config.admission.start_grace_seconds,
             spawn_grace_seconds=config.admission.spawn_grace_seconds,
             diagnostic=diagnostic,
         )
+        publish_interactive_carto_claims(sweep, jobs_root=paths.jobs_root)
         cleanup_carto_auxiliary_artifacts_locked(
             paths.jobs_root,
             orphan_grace_seconds=config.admission.orphan_grace_seconds,
@@ -13627,10 +13634,8 @@ def _render_note_unified_diff(before: str, after: str, *, context_lines: int = 3
 
 
 # ---------------------------------------------------------------------------
-# U01 same-node mutation sequencing (spec [ap:XKQQUO]) — seam-side helpers.
-# The mechanism lives in mutation_locks.py; these three read its per-task
-# state through the public MUTATION_LOCK_STATE ContextVar (§6.7) or derive a
-# lock key from the pinned operation cache (§6.3's ruled parent keys).
+# Typed-region seam helpers. Ownership lives only in mutation_locks.py; these
+# readers retain U01's wait-report shape and factories use their explicit proof.
 # ---------------------------------------------------------------------------
 
 
@@ -13660,30 +13665,130 @@ def _mutation_wait_mark() -> int:
     return len(state.waits) if state is not None else 0
 
 
-def _pinned_parent_id_for_lock(node_id: str) -> str | None:
-    """U01 §6.3 ruled parent keys: the node's parent_id in the pinned cache.
+def _mutation_refusal_extra(exc) -> dict[str, Any]:
+    """One closed plane-error formatter for MCP, per-item, WS and legacy fronts."""
+    if isinstance(exc, MutationSerializationTimeoutError):
+        return {"retry_after": exc.retry_after, "contended_keys": list(exc.contended_keys), "timeout_seconds": exc.timeout_seconds}
+    if isinstance(exc, MutationSerializationConflictError):
+        return {
+            "retry_after": exc.retry_after, "contended_keys": list(exc.contended_keys),
+            "holder_kind": exc.holder_kind, "holder_id": exc.holder_id, "reason": exc.reason,
+        }
+    if isinstance(exc, MutationRegionError):
+        extra = {"reason": exc.reason, "retry_after": exc.retry_after}
+        if exc.region is not None:
+            extra["region"] = exc.region.to_dict() if isinstance(exc.region, MutationRegion) else exc.region
+        return extra
+    raise TypeError("not a typed mutation-plane refusal")
 
-    An IDENTITY read from the pinned operation snapshot (never a live GET,
-    never content): ``node.complete``/``uncomplete``/``delete`` add the parent
-    key when it is present so an etch/capture under that parent serializes
-    cleanly against its move/delete, and ``node.move``'s old-parent key is
-    this same derivation (A2/A8). ``None`` when no boundary/pin is active or
-    the node is absent from it — the ruled "node alone otherwise" branch.
-    """
-    try:
+
+def _pinned_parent_id_for_lock(node_id: str, *, snapshot=None):
+    """Current-proof parent identity; only a known null parent means ROOT."""
+    if snapshot is None:
         from .coherence.operation_cache import current_operation_cache
+        snapshot = current_operation_cache(required=True)
+    return mutation_parent_identity(node_id, cache_by_id=snapshot.nodes_by_id)
 
-        snapshot = current_operation_cache(required=False)
-        if snapshot is None:
-            return None
-        node = snapshot.view.nodes_by_id.get(str(node_id))
-        if not isinstance(node, Mapping):
-            return None
-        parent = node.get("parent_id") if "parent_id" in node else node.get("parentId")
-        parent = str(parent).strip() if parent is not None else ""
-        return parent or None
-    except Exception:  # noqa: BLE001 — identity best-effort; node-alone keys
-        return None
+
+def _mutation_parent_regions(parent, *, snapshot, known_inbox_uuid=None) -> tuple[MutationRegion, ...]:
+    """Child list plus an already-authoritative Inbox alias, never a title guess."""
+    regions = (build_region_child_set(parent, cache_by_id=snapshot.nodes_by_id),)
+    if parent is ReservedMutationParent.INBOX and known_inbox_uuid is not None:
+        from .mutation_lease_governance import _lookup_region_node
+        if _lookup_region_node(known_inbox_uuid, snapshot.nodes_by_id) is not None:
+            regions += (build_region_child_set(known_inbox_uuid, cache_by_id=snapshot.nodes_by_id),)
+    return regions
+
+
+async def _resolve_mutation_region_handle(handle, *, label, role="handle", mutator=False):
+    """Required boundary resolution; archive provenance precedes typed misses.
+
+    General optional resolvers stay unchanged. A missing full UUID needs one
+    cache refresh; a non-UUID miss needs resolution, never a raw lock key.
+    """
+    from .archive_context import ArchivedNodeReadOnlyError
+    from .mutation_lease_governance import _validate_uuid_text
+    from .mutation_locks import _public_region_error
+
+    resolver = _resolve_mutator_node_id if mutator else _resolve_generic_node_handle
+    try:
+        resolved = await resolver(handle, label=label, required=True, role=role)
+    except ArchivedNodeReadOnlyError:
+        raise
+    except RuntimeError as exc:
+        try:
+            key = _validate_uuid_text(handle, "region key")
+        except MutationRegionError:
+            error = MutationRegionError(str(exc), reason="malformed_region")
+        else:
+            error = MutationRegionError(str(exc), reason="unresolvable_region", region=key)
+        raise _public_region_error(error) from exc
+    try:
+        return _validate_uuid_text(resolved, "resolved region key")
+    except MutationRegionError as exc:
+        raise _public_region_error(exc) from exc
+
+
+def _explicit_ap_cores_from_payload(payload, *, exclude=()) -> tuple[str, ...]:
+    """Peek literal names with the shared ETCH parser; its failure remains ETCH's.
+
+    This never repairs/allocates a core or validates a second payload dialect.
+    The unchanged client preflight reports malformed forests with zero writes.
+    """
+    from .client.api_client_etch import parse_etch_nodes_payload
+
+    forest, _strategy, error = parse_etch_nodes_payload(payload)
+    if error or not isinstance(forest, list):
+        return ()
+    excluded = {normalize_ap_core(core) for core in exclude}
+    cores: set[str] = set()
+    stack = list(forest)
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict):
+            continue  # The existing whole-forest preflight rejects this node.
+        core = _anchor_leading_ap_core(node.get("name"))
+        if core is not None:
+            cores.add(normalize_ap_core(core))
+        children = node.get("children")
+        if isinstance(children, list):
+            stack.extend(children)
+    return tuple(sorted(cores - excluded))
+
+
+def _prepare_anchor_capture_payload(nodes, note_file, content, name):
+    """Freeze capture's selected source once, retaining the same provenance."""
+    from .client.api_client_nexus import _node_payload_from_content, _node_payload_from_note_file
+
+    note_meta = content_meta = path_record = None
+    if note_file is not None:
+        payload, note_meta = _node_payload_from_note_file(note_file, name_override=name)
+        path_record = note_meta.pop("path_record", None)
+    elif content is not None:
+        payload, content_meta = _node_payload_from_content(name, content)
+    else:
+        payload = nodes
+    return payload, note_meta, content_meta, path_record
+
+
+def _read_etch_job_payload(nodes, nodes_file):
+    """Execution-time file selection once; preserve the client's object-with-nodes rule."""
+    if not nodes_file:
+        return nodes, None
+    try:
+        _resolution, file_text = read_tool_text_file(
+            nodes_file, param="nodes_file", context="workflowy_etch"
+        )
+        try:
+            parsed = json.loads(file_text)
+        except json.JSONDecodeError:
+            parsed = None
+        return (parsed["nodes"] if isinstance(parsed, dict) and "nodes" in parsed else file_text), None
+    except Exception as exc:
+        return None, {
+            "success": False, "nodes_created": 0, "root_node_ids": [],
+            "errors": [f"Failed to read nodes_file '{nodes_file}': {exc}"],
+        }
 
 
 # @beacon[
@@ -14047,7 +14152,7 @@ _NOTE_EDIT_ITEM_ALIASES = {"oldText": "search", "newText": "replace"}
 #   id=server@_node_edit_core,
 #   slice_labels=nexus-core-v1,nexus--tags,node-ops,
 #   kind=ast,
-#   comment=Shared async core behind workflowy_edit_node / node.edit AND the narrow internal protected-region channels. Every name write is composed from ONE live GET snapshot (memoized _fetch_current_node; note search/replace and opt-in whole-note return_diff reuse the SAME node, so a name+note combo costs one read + one write) via the pure _compose_protected_name policy -- supplied trailing #tags or a new/changed leading [ap:] handle raise ProtectedNameViolation (loud, zero mutation); existing tags/AP-ID auto-preserve, and a rename also preserves the ordinary title's leading emoji run (Z8Q0PF+LITF2F: you need not pass an emoji; a supplied run wins explicitly; _replace_leading_emoji=True hands the run to the supplied title wholesale). Internal callers get exactly ONE narrow channel, never a generic infrastructure bypass: anchor.dock.update passes _tag_transform; anchor.point.assign_id passes _assign_ap_core; anchor.point.remove_id passes _remove_ap_id; the node emoji verbs (update_emoji / prepend_emoji / append_emoji) pass _leading_emoji_mutation; anchor.point.touch passes _touch (a content-preserving modifiedAt advance: echo the live layoutMode with zero text bytes on the wire, or fall back to an identity name recomposition when no echoable layoutMode exists; never composes text itself; returns the UNREDACTED post-write node so the caller can verify preservation); all may inject _current_node to reuse their own live read.,
+#   comment=One exact-node typed region spans the memoized live read through update return; protected-name composition preserves AP tags and leading emoji with narrow Dock ID emoji and touch channels; note edits/diffs share that same snapshot and covered nested callers reuse _current_node without another fetch or execution repin.,
 # ]
 async def _node_edit_core(
     node_id: str,
@@ -14069,7 +14174,7 @@ async def _node_edit_core(
     _touch: bool = False,
     _current_node=None,
 ) -> WorkFlowyNode | str:
-    """Shared edit core: protected-name composition + the note edit machinery.
+    """Shared edit core: exact-node ownership, protected names and note edits.
 
     replace_all is a call-level Boolean default; each validated note_edits
     entry may explicitly override it, including false. All flags are checked
@@ -14315,13 +14420,13 @@ async def _node_edit_core(
     # BEFORE mutating -- see _resolve_mutator_node_id. Fails loudly on
     # ambiguous/unresolved rather than posting a raw id to a zero-tolerance
     # endpoint.
-    node_id = await _resolve_mutator_node_id(node_id, label="workflowy_edit_node")
-    # U01 §6.2/§6.3 seam: {node} — acquired AFTER handle resolution and
-    # BEFORE the first live _fetch_current_node() below, held through the
-    # final update_node write. Every caller that already holds the key (the
-    # emoji front, dock.update, assign_id/remove_id, touch, extract, promote
-    # — every _current_node injector) makes this a no-op grant (§6.5).
-    async with mutation_node_locks(node_id):
+    node_id = await _resolve_mutation_region_handle(node_id, label="workflowy_edit_node", mutator=True)
+    # One exact region before the first live read through update return;
+    # covered nested callers keep their supplied live snapshot and outer token.
+    async with mutation_region_locks(
+        client=client, operation_label="node.edit",
+        region_factory=lambda snapshot: (build_region_exact_node(node_id, cache_by_id=snapshot.nodes_by_id),),
+    ):
 
         # --- TOUCH channel (anchor.point.touch): choose the content-preserving
         # mechanism from the live node and route it through the EXISTING fields
@@ -14597,7 +14702,7 @@ def _touch_identity_tag_transform(tags: list[str]) -> list[str]:
 #   id=server@_node_mutate_leading_emoji_impl,
 #   slice_labels=nexus-core-v1,nexus--mcp-api,node-ops,
 #   kind=ast,
-#   comment=THE ONE substantive implementation behind the three node leading-emoji verbs (update_emoji replace/remove, prepend_emoji before the run, append_emoji after the run). Resolves the node handle, performs one authoritative live read, composes the request through _compose_protected_name's typed narrow LeadingEmojiMutation channel, returns a true zero-write no-op when unchanged (reachable in practice only from update_emoji -- the insert verbs always change the name), and otherwise injects the SAME snapshot into _node_edit_core for one write. Only the leading emoji run of the ordinary name section is affected; AP-ID, legacy decoration before AP, ordinary title, middle/right emojis, trailing tags, and descendants are preserved. The three thin verb delegates below stay beaconless on purpose (curate, don't carpet-bomb) -- they remain Cartographer AST-mapped and symbol-resolvable under this parent.,
+#   comment=All three leading-emoji verbs hold exact_node before their one authoritative live read and covered inner edit; LeadingEmojiMutation preserves AP title and trailing tags, unchanged replacement is a zero-write no-op and the injected snapshot is never fetched twice.,
 # ]
 async def _node_mutate_leading_emoji_impl(
     node_handle: str,
@@ -14605,19 +14710,20 @@ async def _node_mutate_leading_emoji_impl(
     *,
     mode: Literal["replace", "prepend", "append"],
 ) -> dict:
-    """One read + one write behind all three node leading-emoji verbs."""
+    """One exact-node region spans the live read and covered inner edit."""
 
     verb = {
         "replace": "update_emoji",
         "prepend": "prepend_emoji",
         "append": "append_emoji",
     }[mode]
-    resolved = await _resolve_mutator_node_id(
-        node_handle, label=f"node.{verb} (node_handle)"
+    resolved = await _resolve_mutation_region_handle(
+        node_handle, label=f"node.{verb} (node_handle)", mutator=True,
     )
-    # U01 §6.3 seam: {node} — after resolution, before the ONE authoritative
-    # live read below; _node_edit_core's own acquisition then no-ops (§6.5).
-    async with mutation_node_locks(resolved):
+    async with mutation_region_locks(
+        client=get_client(), operation_label=f"node.{verb}",
+        region_factory=lambda snapshot: (build_region_exact_node(resolved, cache_by_id=snapshot.nodes_by_id),),
+    ):
         client = get_client()
         if _rate_limiter:
             await _rate_limiter.acquire()
@@ -14700,7 +14806,7 @@ async def _node_append_emoji_impl(node_handle: str, emoji: str) -> dict:
 #   id=server@_node_note_concat_impl,
 #   slice_labels=node-ops,
 #   kind=ast,
-#   comment=THE ONE substantive implementation behind the two node note-concat verbs (append_note / prepend_note, [ap:MZOKZ1]): an agent whose note is too big for one tool call writes it in parts -- point.capture the first part, then append/prepend the rest one part per call, no sentinel and no search string. Resolves the mutator handle, performs ONE authoritative live read + wire-to-semantic decode through _read_live_node_note (newline-normalized to pure LF exactly as the note search-and-replace path does), concatenates the non-empty text with the EXPLICIT separator (default '\n'; skipped when the existing note is empty -- there is nothing to separate), and writes once through _node_edit_core(note=..., _current_node=<the same live node>) so the whole verb is one read + one governed write. Byte-exact on the semantic domain; no diff (the point is size); AP-ID, title and trailing tags are untouched (a note-only request composes no name). Empty text is a loud ValueError, never a silent no-op. No mapped-node refusal: parity with node.edit, which refuses none (checked at e5a86ce). The two thin verb delegates below stay one-line re-fronts (curate, don't carpet-bomb).,
+#   comment=Append/prepend note text under one exact-node typed region before the live read through the covered injected-snapshot edit; preserve LF decoding explicit-separator and empty-note semantics, with no search sentinel or name/tag rewrite and no extra GET.,
 # ]
 async def _node_note_concat_impl(
     node_handle: str,
@@ -14709,7 +14815,7 @@ async def _node_note_concat_impl(
     *,
     position: Literal["append", "prepend"],
 ) -> dict:
-    """One read + one write behind node.append_note / node.prepend_note."""
+    """One exact-node region spans note read, concatenation and covered edit."""
 
     if not isinstance(text, str) or text == "":
         raise ValueError(
@@ -14723,12 +14829,13 @@ async def _node_note_concat_impl(
         )
 
     verb = "append_note" if position == "append" else "prepend_note"
-    resolved = await _resolve_mutator_node_id(
-        node_handle, label=f"node.{verb} (node_handle)"
+    resolved = await _resolve_mutation_region_handle(
+        node_handle, label=f"node.{verb} (node_handle)", mutator=True,
     )
-    # U01 §6.3 seam: {node} — after resolution, before the ONE authoritative
-    # live read below; _node_edit_core's own acquisition then no-ops (§6.5).
-    async with mutation_node_locks(resolved):
+    async with mutation_region_locks(
+        client=get_client(), operation_label=f"node.{verb}",
+        region_factory=lambda snapshot: (build_region_exact_node(resolved, cache_by_id=snapshot.nodes_by_id),),
+    ):
         node, old_note = await _read_live_node_note(resolved)
         # Same pure-LF normalization the note search-and-replace path applies
         # to its working text after the wire->semantic decode.
@@ -15702,9 +15809,10 @@ async def list_nodes(
 #   role=delete_node,
 #   slice_labels=nexus-core-v1,node-ops,
 #   kind=ast,
+#   comment=Delete holds subtree(target) and the proof-current former parent's child list through the existing governed cascade; no atomic-API exception to descendant exclusion.,
 # ]
 async def _node_delete_impl(node_id: str) -> dict:
-    """Delete a WorkFlowy node and all its children.
+    """Delete under subtree(target) plus its current former-parent child list.
 
     Args:
         node_id: The ID of the node to delete
@@ -15714,12 +15822,14 @@ async def _node_delete_impl(node_id: str) -> dict:
     """
     client = get_client()
 
-    node_id = await _resolve_mutator_node_id(node_id, label="workflowy_delete_node")
-    # U01 §6.3 seam: {node, parent-if-known} — the ruled parent key (A8) lets
-    # an etch/capture under the same parent serialize cleanly against this
-    # delete. No subtree keys: the cascade is ONE atomic API call (H5).
-    _delete_parent_key = _pinned_parent_id_for_lock(node_id)
-    async with mutation_node_locks(*[k for k in (node_id, _delete_parent_key) if k]):
+    node_id = await _resolve_mutation_region_handle(node_id, label="workflowy_delete_node", mutator=True)
+    async with mutation_region_locks(
+        client=client, operation_label="node.delete",
+        region_factory=lambda snapshot: (
+            build_region_subtree(node_id, cache_by_id=snapshot.nodes_by_id),
+            *_mutation_parent_regions(_pinned_parent_id_for_lock(node_id, snapshot=snapshot), snapshot=snapshot),
+        ),
+    ):
 
         if _rate_limiter:
             await _rate_limiter.acquire()
@@ -15739,10 +15849,10 @@ async def _node_delete_impl(node_id: str) -> dict:
 #   id=node-children@set-completion,
 #   slice_labels=nexus--mcp-api,nexus-core-v1,node-ops,
 #   kind=ast,
-#   comment=Shared complete/uncomplete front: existing resolver, limiter and client mutation authority unchanged; source child count comes from the current operation snapshot BEFORE mutation. Returns compact scalar metadata, never a note or nested child payload. No extra live GET, cache publication or new write channel.,
+#   comment=Complete/uncomplete holds only exact_node(target); the informational pinned child count stays inside the hold and the existing governed mutation and compact acknowledgement remain unchanged.,
 # ]
 async def _node_set_completion_impl(node_id: str, *, completed: bool) -> dict[str, Any]:
-    """Change completion through the existing client and report source children.
+    """Change completion under exact-node ownership and report source children.
 
     child_count includes ALL direct children in the pinned operation cache;
     null means the node was absent, not zero. This acknowledgement is not a
@@ -15753,12 +15863,11 @@ async def _node_set_completion_impl(node_id: str, *, completed: bool) -> dict[st
 
     client = get_client()
     label = "workflowy_complete_node" if completed else "workflowy_uncomplete_node"
-    node_id = await _resolve_mutator_node_id(node_id, label=label)
-    # U01 §6.3 seam: {node, parent-if-known} (the ruled parent keys, A8). The
-    # child_count snapshot below is an informational pin read; it rides
-    # inside the hold. No subtree keys (H5).
-    _completion_parent_key = _pinned_parent_id_for_lock(node_id)
-    async with mutation_node_locks(*[k for k in (node_id, _completion_parent_key) if k]):
+    node_id = await _resolve_mutation_region_handle(node_id, label=label, mutator=True)
+    async with mutation_region_locks(
+        client=client, operation_label=label,
+        region_factory=lambda snapshot: (build_region_exact_node(node_id, cache_by_id=snapshot.nodes_by_id),),
+    ):
         child_count = build_direct_child_counts(current_operation_cache().view.nodes_by_id).get(node_id)
         if _rate_limiter:
             await _rate_limiter.acquire()
@@ -15844,13 +15953,14 @@ async def _node_uncomplete_impl(node_id: str) -> dict[str, Any]:
 #   role=⚡ move_node(node_id: str, parent_id, position: str),
 #   slice_labels=nexus-core-v1,node-ops,
 #   kind=ast,
+#   comment=Required target/destination resolution precedes exact_node(target) plus proof-current old/new child-list ownership; root and Inbox retain wire sentinels and MOVE deliberately commutes with capture under the moved node.,
 # ]
 async def _node_move_impl(
     node_id: str,
     parent_id: str | None = None,
     position: str = "top",
 ) -> bool:
-    """Move a node to a new parent.
+    """Move under exact target plus both current parent child-list regions.
     
     Args:
         node_id: The ID of the node to move
@@ -15862,35 +15972,28 @@ async def _node_move_impl(
     """
     client = get_client()
 
-    # BOTH handles resolve through the universal resolver. node_id is REQUIRED
-    # (must pin a unique node). parent_id is OPTIONAL: None/'' means root. The
-    # Workflowy API's reserved ``inbox`` destination is recognized BEFORE any
-    # node/AP-ID/symbol resolution and passes through untouched; otherwise the
-    # optional resolver adopts a real node handle or preserves an unresolved
-    # special key. Ambiguity still raises.
-    node_id = await _resolve_mutator_node_id(node_id, label="workflowy_move_node (node_id)")
-    if isinstance(parent_id, str) and parent_id.strip().lower() == "inbox":
+    node_id = await _resolve_mutation_region_handle(
+        node_id, label="workflowy_move_node (node_id)", mutator=True,
+    )
+    if parent_id is None or (isinstance(parent_id, str) and not parent_id.strip()):
+        destination = ReservedMutationParent.ROOT
+    elif isinstance(parent_id, str) and parent_id.strip().lower() == "inbox":
         parent_id = "inbox"
+        destination = ReservedMutationParent.INBOX
     else:
-        parent_id = await _resolve_mutator_node_id(
+        parent_id = await _resolve_mutation_region_handle(
             parent_id,
             label="workflowy_move_node (parent_id)",
-            required=False,
-            role="parent",
+            role="parent", mutator=True,
         )
-    # U01 §6.3 seam: {node, old-parent, new-parent} sorted (the helper sorts
-    # and dedupes). Old-parent = the node's parent_id in the pinned cache
-    # (node + new-parent alone if absent — A8); None / root / 'inbox'
-    # destinations contribute no key. Never descendants — the subtree
-    # travels as ONE unit in the API (H5).
-    _move_old_parent_key = _pinned_parent_id_for_lock(node_id)
-    _move_new_parent_key = (
-        parent_id
-        if isinstance(parent_id, str) and parent_id.strip() and parent_id != "inbox"
-        else None
-    )
-    async with mutation_node_locks(
-        *[k for k in (node_id, _move_old_parent_key, _move_new_parent_key) if k]
+        destination = parent_id
+    async with mutation_region_locks(
+        client=client, operation_label="node.move",
+        region_factory=lambda snapshot: (
+            build_region_exact_node(node_id, cache_by_id=snapshot.nodes_by_id),
+            *_mutation_parent_regions(_pinned_parent_id_for_lock(node_id, snapshot=snapshot), snapshot=snapshot),
+            *_mutation_parent_regions(destination, snapshot=snapshot),
+        ),
     ):
 
         if _rate_limiter:
@@ -20310,13 +20413,14 @@ async def _lightning_rod_mutate_tags(*, spec) -> dict:
                 res = await client.workflowy_remove_tag(uid, list(op.tags))
             else:  # rename
                 res = await client.workflowy_rename_tag(uid, str(op.old_tag), str(op.new_tag))
-        except MutationSerializationTimeoutError as exc:
+        except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError) as exc:
             # CF-04: a per-item bounded-wait refusal is recorded ON that item —
             # timed out BEFORE any write (never write_outcome_unknown), and the
             # batch CONTINUES (I7).
-            rows.append(_row(op, uuid=uid, status="error",
-                             error=f"{op.operation} refused: {exc}",
-                             error_kind=MutationSerializationTimeoutError.code))
+            row = _row(op, uuid=uid, status="error",
+                       error=f"{op.operation} refused: {exc}", error_kind=exc.code)
+            row.update(error_code=exc.code, retry_after=exc.retry_after, extra=_mutation_refusal_extra(exc))
+            rows.append(row)
             commit_failures += 1
             continue
         except Exception as e:  # noqa: BLE001
@@ -21294,7 +21398,7 @@ async def _handle_anchor_dock_update(data: dict[str, Any], websocket) -> None:
         ):
             result = {**result, "serialization": serialization}
         await _reply(result)
-    except MutationSerializationTimeoutError as exc:
+    except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError) as exc:
         # U01 §6.6/A4 on the wire: the typed bounded-wait refusal keeps its
         # code + recovery extra (the WS analogue of the make_error envelope;
         # the coherence refusal branch above is the pattern).
@@ -21303,11 +21407,7 @@ async def _handle_anchor_dock_update(data: dict[str, Any], websocket) -> None:
                 "success": False,
                 "error": str(exc),
                 "error_code": exc.code,
-                "extra": {
-                    "retry_after": exc.retry_after,
-                    "contended_keys": list(exc.contended_keys),
-                    "timeout_seconds": exc.timeout_seconds,
-                },
+                "extra": _mutation_refusal_extra(exc),
             }
         )
     except ProtectedNameViolation as exc:
@@ -28610,7 +28710,7 @@ async def list_canonical_tags(target_tab: str | None = None) -> dict:
 #   id=note-sessions@tool_create_note_session,
 #   slice_labels=nexus--tags,nexus--anchors,
 #   kind=ast,
-#   comment=MCP tool wrapper: resolve default parent + anchor tag(s) from the target tab when not passed, then delegate to client.create_note_session (single ETCH). Fails loudly with no silent root fallback. local=True -> resolve the FIRST configured local postfix (via _local_anchor_postfixes_from_reply) and pass it as local_postfix so the anchor tag becomes base--local (a LOCAL anchor: hidden from list_anchors but still a descendants boundary). Exposed publicly as 'create_anchor' with exposed kwarg anchor_tag (internals still say note_session / session_tags).,
+#   comment=Maintained legacy create: resolve explicit or configured parent inside an existing/reused cache boundary, then hold its child list plus an authored leading AP core through create_note_session; local/tag policy and successful replies stay unchanged.,
 # ]
 async def create_anchor(
     description: str,
@@ -28621,7 +28721,7 @@ async def create_anchor(
     local: bool = False,
     target_tab: str | None = None,
 ) -> dict:
-    """Create a single anchor node.
+    """Create one legacy anchor under parent-child-list/literal-core ownership.
 
     Args:
         description: Short/medium topic phrase -> becomes the node NAME. Must
@@ -28649,15 +28749,6 @@ async def create_anchor(
         # Resolve parent: explicit arg wins; else the configured default; else
         # fail loudly (NEVER silently fall back to a root).
         resolved_parent = (parent_uuid or "").strip() or (default_parent or "").strip()
-        # When the parent came from the EXPLICIT arg, resolve it as a generic
-        # node handle (UUID / unique prefix / [ap:CORE] AP-ID; NO symbol) so an
-        # anchor can be created under a specific anchor POINT by its AP-ID, not
-        # just a raw UUID. The configured DEFAULT parent is already a canonical
-        # UUID from live config, so we only resolve the user-supplied value.
-        if (parent_uuid or "").strip():
-            resolved_parent = await _resolve_generic_node_handle(
-                resolved_parent, label="create_anchor (parent_uuid)", role="parent"
-            )
         if not resolved_parent:
             return {
                 "success": False,
@@ -28713,15 +28804,27 @@ async def create_anchor(
         # Normalize a lone string to a one-element list before passing down.
         if isinstance(extra_tags, str):
             extra_tags = [extra_tags]
-        result = await client.create_note_session(
-            parent_uuid=resolved_parent,
-            description=description,
-            detail=detail,
-            session_tags=session_tags,
-            extra_tags=list(extra_tags or []),
-            local_postfix=local_postfix,
-        )
+        from .coherence.operation_cache import cache_operation_boundary
+        async with cache_operation_boundary(client, "create_anchor"):
+            resolved_parent = await _resolve_mutation_region_handle(
+                resolved_parent, label="create_anchor (parent_uuid)", role="parent",
+            )
+            explicit_cores = _explicit_ap_cores_from_payload([{"name": description}])
+            async with mutation_region_locks(
+                client=client, operation_label="create_anchor",
+                region_factory=lambda snapshot: (
+                    *_mutation_parent_regions(resolved_parent, snapshot=snapshot),
+                    *(build_region_ap_core(core) for core in explicit_cores),
+                ),
+            ):
+                result = await client.create_note_session(
+                    parent_uuid=resolved_parent, description=description, detail=detail,
+                    session_tags=session_tags, extra_tags=list(extra_tags or []),
+                    local_postfix=local_postfix,
+                )
         return result
+    except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError) as exc:
+        return {"success": False, "error": str(exc), "error_code": exc.code, "extra": _mutation_refusal_extra(exc)}
     except Exception as e:
         return {"success": False, "error": str(e)}
 
@@ -28753,7 +28856,7 @@ async def create_anchor(
 #   id=note-sessions@tool_update_note_session,
 #   slice_labels=nexus--tags,nexus--anchors,
 #   kind=ast,
-#   comment=MCP tool wrapper: resolve live anchor tags from the target tab, guard the 'note session' terminology rule, then delegate to client.update_note_session (rename base name preserving tags / replace note; mapped-subtree advisory surfaced for the agent to report). Exposed publicly as 'update_anchor' (internals still say note_session).,
+#   comment=Maintained legacy update: resolve target in a reused/explicit boundary and hold exact_node before client.update_note_session's live RMW through its return; protected names tags terminology and mapped advisory remain the client's authority.,
 # ]
 async def update_anchor(
     node_id: str,
@@ -28761,7 +28864,7 @@ async def update_anchor(
     detail: str | None = None,
     target_tab: str | None = None,
 ) -> dict:
-    """Rename and/or re-describe an existing anchor.
+    """Rename/re-describe a legacy anchor under exact-node live-RMW ownership.
 
     Args:
         node_id: The anchor node's UUID (from list_anchors).
@@ -28789,18 +28892,21 @@ async def update_anchor(
         note_session_tags, _global_tags, _default_parent, _reply = (
             await _resolve_note_session_config(target_tab)
         )
-        result = await client.update_note_session(
-            node_id=node_id,
-            note_session_tags=note_session_tags,
-            description=description,
-            detail=detail,
-            # LOCAL anchors must be editable exactly like global ones: pass the
-            # FULL configured attribute vocabulary (via the ONE shared
-            # aggregator) so the anchor-hood guard recognizes #wfy-ns--local
-            # and #wfy-ns--fav as anchor tags.
-            **_anchor_postfix_kwargs_from_reply(_reply),
-        )
+        from .coherence.operation_cache import cache_operation_boundary
+        async with cache_operation_boundary(client, "update_anchor"):
+            resolved = await _resolve_mutation_region_handle(node_id, label="update_anchor (node_id)")
+            async with mutation_region_locks(
+                client=client, operation_label="update_anchor",
+                region_factory=lambda snapshot: (build_region_exact_node(resolved, cache_by_id=snapshot.nodes_by_id),),
+            ):
+                result = await client.update_note_session(
+                    node_id=resolved, note_session_tags=note_session_tags,
+                    description=description, detail=detail,
+                    **_anchor_postfix_kwargs_from_reply(_reply),
+                )
         return result
+    except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError) as exc:
+        return {"success": False, "error": str(exc), "error_code": exc.code, "extra": _mutation_refusal_extra(exc)}
     except Exception as e:
         return {"success": False, "error": str(e)}
 
@@ -28852,7 +28958,7 @@ async def update_anchor(
 #   role=⚡ add_to_anchor(parent_uuid: str, nodes, tags, target_tab, note_file, content, name),
 #   slice_labels=nexus--anchors,
 #   kind=ast,
-#   comment=MCP tool wrapper: validate the EXACTLY-ONE payload contract (nodes XOR note_file XOR content; loud on both/neither/all; checked FIRST, before any live config read), then delegate to client.add_to_anchor (placement-guarded ETCH). The guard (folder + non-Markdown-file rejection) is the only value-add over workflowy_etch; dialect-neutral capture primitive for anchors. note_file: absolute-path UTF-8 text file -> exactly ONE node (file stem = name, raw text = note). content: raw string with required name= -> exactly ONE node (name = NAME, content = NOTE). name: optional override with note_file (skips stem as name).,
+#   comment=Maintained legacy capture: validate XOR first, freeze the selected source/provenance once, resolve parent and hold child_set plus literal cores across guarded capture and fresh-root tags; pass the same-plane subtree hook for recursive fresh creates and preserve successful legacy replies.,
 # ]
 async def add_to_anchor(
     parent_uuid: str,
@@ -28863,7 +28969,7 @@ async def add_to_anchor(
     content: str | None = None,
     name: str | None = None,
 ) -> dict:
-    """Capture node(s) under an anchor, guarded against bad placement.
+    """Capture under typed parent/literal-core ownership, preserving legacy policy.
 
     Args:
         parent_uuid: UUID of the anchor (or any node) to capture under.
@@ -29001,16 +29107,39 @@ async def add_to_anchor(
                     postfixes.get("deprecated"),
                 ) if w
             ]
-        return await client.add_to_anchor(
-            parent_uuid=parent_uuid,
-            nodes=nodes,
-            tags=want_tags,
-            note_file=note_file,
-            content=content,
-            name=name,
-            auto_expand_postfix=auto_expand_postfix,
-            postfix_words=postfix_words,
+        payload, note_meta, content_meta, path_record = _prepare_anchor_capture_payload(
+            nodes, note_file, content, name,
         )
+        explicit_cores = _explicit_ap_cores_from_payload(payload)
+        from .coherence.operation_cache import cache_operation_boundary
+        async with cache_operation_boundary(client, "add_to_anchor"):
+            resolved_parent = await _resolve_mutation_region_handle(
+                parent_uuid, label="add_to_anchor (parent_uuid)", role="parent",
+            )
+            async with mutation_region_locks(
+                client=client, operation_label="add_to_anchor",
+                region_factory=lambda snapshot: (
+                    *_mutation_parent_regions(resolved_parent, snapshot=snapshot),
+                    *(build_region_ap_core(core) for core in explicit_cores),
+                ),
+            ):
+                result = await client.add_to_anchor(
+                    parent_uuid=resolved_parent, nodes=payload, tags=want_tags,
+                    auto_expand_postfix=auto_expand_postfix, postfix_words=postfix_words,
+                    fresh_root_hold=lambda root: mutation_region_locks(
+                        client=client, operation_label="add_to_anchor:fresh-root",
+                        region_factory=lambda snapshot: (build_region_subtree(root, cache_by_id=snapshot.nodes_by_id),),
+                    ),
+                )
+                if isinstance(result, dict) and note_meta is not None:
+                    result.setdefault("_source", {})["note_file"] = note_meta
+                if isinstance(result, dict) and content_meta is not None:
+                    result.setdefault("_source", {})["content"] = content_meta
+                if isinstance(result, dict) and path_record is not None:
+                    result["path_record"] = path_record
+                return result
+    except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError) as exc:
+        return {"success": False, "error": str(exc), "error_code": exc.code, "extra": _mutation_refusal_extra(exc)}
     except Exception as e:
         return {"success": False, "error": str(e)}
 
@@ -29985,13 +30114,16 @@ async def lightning_rod(
 #   role=⚡ etch(parent_id: str, nodes, nodes_file),
 #   slice_labels=nexus-core-v1,node-ops,
 #   kind=ast,
+#   comment=Freeze the actual ETCH source before child_set(parent) plus caller-literal AP cores; one same-plane subtree hold protects recursion beneath each newly created top-level root with children; generated derivative cores remain allocator-owned.,
 # ]
 async def _node_etch_sync_impl(
     parent_id: str,
     nodes: list[dict] | str | None = None,
     nodes_file: str | None = None,
+    *,
+    _explicit_ap_cores: tuple[str, ...] | None = None,
 ) -> dict:
-    """Create multiple nodes from JSON structure.
+    """Create under C(parent)+literal cores, with fresh-root recursion holds.
 
     ETCH command - append-only node creation (no UUIDs, no updates/moves,
     no deletes, no same-name skipping). It creates exactly the requested
@@ -30015,95 +30147,79 @@ async def _node_etch_sync_impl(
     # would be a footgun. Ambiguous/unresolved raises; the raw
     # client.workflowy_etch stays exact-UUID-only. (add_to_anchor already does
     # this for its guarded-capture parent; this brings raw ETCH to parity.)
-    parent_id = await _resolve_generic_node_handle(
+    parent_id = await _resolve_mutation_region_handle(
         parent_id, label="workflowy_etch", role="parent"
     )
-    # U01 §6.3 seam: {parent} — after resolution; the whole forest create
-    # (ONE governed client.workflowy_etch operation) runs under the parent's
-    # key. The ASYNC path acquires inside the job body instead, never in the
-    # submitting call (§6.3).
-    async with mutation_node_locks(parent_id):
-
-        # Resolve nodes source: direct value or file-based
-        payload_nodes: list[dict] | str | None = nodes
-        used_nodes_file = False
-        path_resolution = None
-
-        if nodes_file:
-            try:
-                # The ONE host-aware read shape (§13 row 4): resolution precedes
-                # the open; a refusal lands in the established error dict (§6.7)
-                # with zero side effects.
-                path_resolution, payload_nodes = read_tool_text_file(
-                    nodes_file, param="nodes_file", context="node.etch"
-                )
-                used_nodes_file = True
-            except Exception as e:
-                return {
-                    "success": False,
-                    "nodes_created": 0,
-                    "root_node_ids": [],
-                    "api_calls": 0,
-                    "retries": 0,
-                    "rate_limit_hits": 0,
-                    "errors": [
-                        f"Failed to read nodes_file '{nodes_file}': {str(e)}",
-                        "Hint: Ensure the path is correct and accessible from the MCP server",
-                    ],
-                }
-        elif isinstance(payload_nodes, str):
-            # Agent convenience: if 'nodes' looks like a real JSON file path, try it as such.
-            candidate = payload_nodes.strip()
-            # §13 row 5: the candidate passes the ONE resolver FIRST — a
-            # ToolPathError means the string is NOT a path, so the fallback is
-            # skipped SILENTLY and the string proceeds to JSON parsing exactly as
-            # today. Only a SUCCESSFUL resolution may reach the existence probe
-            # and the .json check, and the open() is on the RESOLVED string.
-            try:
-                candidate_resolution = resolve_tool_path(
-                    candidate, param="nodes", context="node.etch", direction="read"
-                )
-            except ToolPathError:
-                candidate_resolution = None
-            if (
-                candidate_resolution is not None
-                and os.path.exists(candidate_resolution.resolved)
-                and candidate_resolution.resolved.lower().endswith(".json")
-            ):
-                try:
-                    with open(candidate_resolution.resolved, "r", encoding="utf-8") as f:
-                        payload_nodes = f.read()
-                    used_nodes_file = True
-                    nodes_file = candidate
-                    path_resolution = candidate_resolution
-                    log_event(
-                        f"workflowy_etch: treating 'nodes' string as nodes_file path -> {candidate}",
-                        "ETCH",
-                    )
-                except Exception as e:
-                    # Fall back to treating it as JSON; let the ETCH parser report a clear error
-                    log_event(
-                        f"workflowy_etch: failed to read candidate nodes file '{candidate}': {e}",
-                        "ETCH",
-                    )
-
-        if payload_nodes is None:
+    # Resolve/read the source ONCE before deriving literal cores. Keep the
+    # existing sync file/error rules and pass these same bytes to the client.
+    payload_nodes: list[dict] | str | None = nodes
+    used_nodes_file = False
+    path_resolution = None
+    if nodes_file:
+        try:
+            path_resolution, payload_nodes = read_tool_text_file(
+                nodes_file, param="nodes_file", context="node.etch"
+            )
+            used_nodes_file = True
+        except Exception as e:
             return {
-                "success": False,
-                "nodes_created": 0,
-                "root_node_ids": [],
-                "api_calls": 0,
-                "retries": 0,
-                "rate_limit_hits": 0,
+                "success": False, "nodes_created": 0, "root_node_ids": [],
+                "api_calls": 0, "retries": 0, "rate_limit_hits": 0,
                 "errors": [
-                    "Missing ETCH payload: provide either 'nodes' (list or stringified JSON) or 'nodes_file' (path to JSON file)",
+                    f"Failed to read nodes_file '{nodes_file}': {str(e)}",
+                    "Hint: Ensure the path is correct and accessible from the MCP server",
                 ],
             }
-
-        # Rate limiter handled within workflowy_etch method due to recursive operations
-
+    elif isinstance(payload_nodes, str):
+        candidate = payload_nodes.strip()
         try:
-            result = await client.workflowy_etch(parent_id, payload_nodes)
+            candidate_resolution = resolve_tool_path(
+                candidate, param="nodes", context="node.etch", direction="read"
+            )
+        except ToolPathError:
+            candidate_resolution = None
+        if (
+            candidate_resolution is not None
+            and os.path.exists(candidate_resolution.resolved)
+            and candidate_resolution.resolved.lower().endswith(".json")
+        ):
+            try:
+                with open(candidate_resolution.resolved, "r", encoding="utf-8") as f:
+                    payload_nodes = f.read()
+                used_nodes_file = True
+                nodes_file = candidate
+                path_resolution = candidate_resolution
+                log_event(
+                    f"workflowy_etch: treating 'nodes' string as nodes_file path -> {candidate}", "ETCH",
+                )
+            except Exception as e:
+                log_event(f"workflowy_etch: failed to read candidate nodes file '{candidate}': {e}", "ETCH")
+    if payload_nodes is None:
+        return {
+            "success": False, "nodes_created": 0, "root_node_ids": [],
+            "api_calls": 0, "retries": 0, "rate_limit_hits": 0,
+            "errors": ["Missing ETCH payload: provide either 'nodes' (list or stringified JSON) or 'nodes_file' (path to JSON file)"],
+        }
+
+    explicit_cores = (
+        _explicit_ap_cores_from_payload(payload_nodes)
+        if _explicit_ap_cores is None else _explicit_ap_cores
+    )
+    async with mutation_region_locks(
+        client=client, operation_label="node.etch",
+        region_factory=lambda snapshot: (
+            *_mutation_parent_regions(parent_id, snapshot=snapshot),
+            *(build_region_ap_core(core) for core in explicit_cores),
+        ),
+    ):
+        try:
+            result = await client.workflowy_etch(
+                parent_id, payload_nodes,
+                fresh_root_hold=lambda root: mutation_region_locks(
+                    client=client, operation_label="node.etch:fresh-root",
+                    region_factory=lambda snapshot: (build_region_subtree(root, cache_by_id=snapshot.nodes_by_id),),
+                ),
+            )
             # Annotate result to show where nodes came from (helps debugging real-world agent usage)
             if used_nodes_file:
                 # P3 argument echo: _source.nodes_file carries the REQUESTED
@@ -30134,20 +30250,21 @@ async def _node_etch_sync_impl(
 #   role=⚡ etch_async(parent_id: str, nodes, nodes_file),
 #   slice_labels=nexus-core-v1,node-ops,
 #   kind=ast,
+#   comment=Submit without a hold and retain the resolved file in the job-input record; the isolated job reads and freezes it once at execution before child_set(parent) plus literal cores and fresh-root recursion holds, then forwards bytes rather than a second client file read.,
 # ]
 async def _node_etch_async_impl(
     parent_id: str,
     nodes: list[dict] | str | None = None,
     nodes_file: str | None = None,
 ) -> dict:
-    """Start ETCH as a background job and return a job_id."""
+    """Start ETCH; the job freezes file bytes before regions and fresh recursion."""
     client = get_client()
 
     # Keep the async path on the same role-named parent-handle contract as the
     # synchronous ETCH path: UUID exact -> unique prefix -> [ap:CORE], with no
     # source-symbol fallback. Resolution happens before a job is created so an
     # invalid parent cannot enqueue doomed background work.
-    parent_id = await _resolve_generic_node_handle(
+    parent_id = await _resolve_mutation_region_handle(
         parent_id, label="workflowy_etch_async", role="parent"
     )
 
@@ -30167,12 +30284,11 @@ async def _node_etch_async_impl(
                 "success": False,
                 "error": f"Failed to read nodes_file '{nodes_file}': {str(e)}",
             }
-        # §13 row 4: forward the RESOLVED string to the client — whose own
-        # read_tool_text_file re-resolution is then the identity pass-through
-        # (translated: false) on every host — and record it in the job
-        # payload: the ONE named exception to the requested-echo rule (P3),
-        # because the payload's nodes_file is the job-INPUT record, the
-        # argument the client actually opens.
+        # §13 row 4: retain the RESOLVED string in the job-INPUT record, the
+        # named exception to the requested-echo rule (P3). The server's job
+        # execution reader re-resolves it as an identity pass-through and
+        # freezes those bytes before proving the explicit-core set. The
+        # client receives that payload, never a nodes_file to read again.
         nodes_file = path_resolution.resolved
     elif isinstance(payload_nodes, str):
         # Agent convenience: if 'nodes' looks like a real JSON file path, try it as such.
@@ -30215,26 +30331,32 @@ async def _node_etch_async_impl(
         }
 
     async def run_etch(job_id: str) -> dict:  # job_id reserved for future logging
-        # U01 §6.3: the async etch acquires {parent} INSIDE the job body —
-        # never in the submitting call. The job is a NEW operation spawned
-        # through create_isolated_context_task, so it starts with an empty
-        # held set (§6.5) and takes its own key here.
-        async with mutation_node_locks(parent_id):
-            # Forward both the resolved payload_nodes and the optional nodes_file
-            # into the client. workflowy_etch itself knows how to handle:
-            #   - list[dict] (already-parsed nodes)
-            #   - stringified JSON
-            #   - nodes_file path (object-with-nodes or raw string)
+        # The job has its own existing boundary. File bytes are selected once
+        # here, not re-read by the client after the core set has been proved.
+        execution_nodes, read_error = _read_etch_job_payload(payload_nodes, nodes_file)
+        if read_error is not None:
+            return read_error
+        explicit_cores = _explicit_ap_cores_from_payload(execution_nodes)
+        async with mutation_region_locks(
+            client=client, operation_label="node.etch:async",
+            region_factory=lambda snapshot: (
+                *_mutation_parent_regions(parent_id, snapshot=snapshot),
+                *(build_region_ap_core(core) for core in explicit_cores),
+            ),
+        ):
             return await client.workflowy_etch(
                 parent_id=parent_id,
-                nodes=payload_nodes,
-                nodes_file=nodes_file,
+                nodes=execution_nodes,
+                fresh_root_hold=lambda root: mutation_region_locks(
+                    client=client, operation_label="node.etch:async:fresh-root",
+                    region_factory=lambda snapshot: (build_region_subtree(root, cache_by_id=snapshot.nodes_by_id),),
+                ),
             )
 
     payload = {
         "parent_id": parent_id,
         # The RESOLVED string when a nodes_file was consumed (the argument
-        # the client actually opens — §13 row 4); None otherwise.
+        # the job's execution reader opens — §13 row 4); None otherwise.
         "nodes_file": nodes_file,
     }
 
@@ -31589,7 +31711,7 @@ def build_node_registry() -> OperationRegistry:
             handler=_edit,
             param_aliases={"node_id": "node_handle"},
             aliases=("edit.node",),
-            domain_error_codes=("tags_in_name_rejected", "ap_id_mutation_rejected", "mutation_serialization_timeout"),
+            domain_error_codes=("tags_in_name_rejected", "ap_id_mutation_rejected", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
     registry.register(
@@ -31626,7 +31748,7 @@ def build_node_registry() -> OperationRegistry:
             related=("node.edit", "anchor.point.assign_id", "anchor.point.remove_id"),
             handler=_update_emoji,
             param_aliases={"node_id": "node_handle"},
-            domain_error_codes=("invalid_emoji_value", "mutation_serialization_timeout"),
+            domain_error_codes=("invalid_emoji_value", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
     registry.register(
@@ -31665,7 +31787,7 @@ def build_node_registry() -> OperationRegistry:
             related=("node.update_emoji", "node.append_emoji", "node.edit"),
             handler=_prepend_emoji,
             param_aliases={"node_id": "node_handle"},
-            domain_error_codes=("invalid_emoji_value", "mutation_serialization_timeout"),
+            domain_error_codes=("invalid_emoji_value", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
     registry.register(
@@ -31704,7 +31826,7 @@ def build_node_registry() -> OperationRegistry:
             related=("node.update_emoji", "node.prepend_emoji", "node.edit"),
             handler=_append_emoji,
             param_aliases={"node_id": "node_handle"},
-            domain_error_codes=("invalid_emoji_value", "mutation_serialization_timeout"),
+            domain_error_codes=("invalid_emoji_value", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
     registry.register(
@@ -31764,7 +31886,7 @@ def build_node_registry() -> OperationRegistry:
             related=("node.prepend_note", "node.edit", "anchor.point.capture"),
             handler=_append_note,
             param_aliases={"node_id": "node_handle"},
-            domain_error_codes=("mutation_serialization_timeout",),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
     registry.register(
@@ -31822,7 +31944,7 @@ def build_node_registry() -> OperationRegistry:
             related=("node.append_note", "node.edit", "anchor.point.capture"),
             handler=_prepend_note,
             param_aliases={"node_id": "node_handle"},
-            domain_error_codes=("mutation_serialization_timeout",),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
     registry.register(
@@ -31874,7 +31996,7 @@ def build_node_registry() -> OperationRegistry:
                 "parent_id": "parent_handle",
                 "parent_uuid": "parent_handle",
             },
-            domain_error_codes=("mutation_serialization_timeout",),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
     registry.register(
@@ -31904,7 +32026,7 @@ def build_node_registry() -> OperationRegistry:
                 "parent_id": "parent_handle",
                 "parent_uuid": "parent_handle",
             },
-            domain_error_codes=("mutation_serialization_timeout",),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
     for verb, summary, handler in (
@@ -31938,7 +32060,7 @@ def build_node_registry() -> OperationRegistry:
                 related=("node.read",),
                 handler=handler,
                 param_aliases={"node_id": "node_handle"},
-                domain_error_codes=("mutation_serialization_timeout",),
+                domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
             )
         )
     registry.register(
@@ -33236,7 +33358,7 @@ def build_tag_registry() -> OperationRegistry:
             related=("tag.remove", "tag.batch"),
             handler=_add,
             param_aliases={"node_id": "node_handle", "tag": "tags"},
-            domain_error_codes=("mutation_serialization_timeout",),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
     registry.register(
@@ -33261,7 +33383,7 @@ def build_tag_registry() -> OperationRegistry:
             related=("tag.add", "tag.batch"),
             handler=_remove,
             param_aliases={"node_id": "node_handle", "tag": "tags"},
-            domain_error_codes=("mutation_serialization_timeout",),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
     registry.register(
@@ -33287,7 +33409,7 @@ def build_tag_registry() -> OperationRegistry:
             related=("tag.add", "tag.remove"),
             handler=_rename,
             param_aliases={"node_id": "node_handle"},
-            domain_error_codes=("mutation_serialization_timeout",),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
     registry.register(
@@ -33314,7 +33436,7 @@ def build_tag_registry() -> OperationRegistry:
             examples=({"call": {"verb": "batch", "params": {"operations": [{"handle": "UUID", "operation": "add", "tags": ["topic-a"]}]}}},),
             related=("tag.add", "tag.remove", "tag.rename"),
             handler=_batch,
-            domain_error_codes=("mutation_serialization_timeout",),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
     purge_codes = (
@@ -33349,7 +33471,7 @@ def build_tag_registry() -> OperationRegistry:
             examples=({"call":{"verb":"purge.apply","params":{"family":"topic-a","root_handle":"UUID","fingerprint":"sha256"}}},),
             related=("tag.purge.preview",), handler=_purge_apply,
             param_aliases={"root_uuid":"root_handle"},
-            domain_error_codes=purge_codes + ("mutation_serialization_timeout",),
+            domain_error_codes=purge_codes + ("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
     return registry
@@ -34092,7 +34214,7 @@ async def _anchor_dock_list_impl(
 #   role=⚡ _anchor_dock_create_impl(topic, description, parent_handle, local, extra_tags, target_tab, favorite),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Dock-create front: description is OPTIONAL (VBIKIZ) and defaults to empty -- the registry (not this impl) owns the name=topic / note=description aliases via param_aliases. Creates via client.create_note_session, so no tag-write path exists.,
+#   comment=Resolve explicit or configured parent and hold its child list plus any authored leading AP core through client.create_note_session; description stays optional and the existing single-create tag/config authority is unchanged.,
 # ]
 async def _anchor_dock_create_impl(
     topic: str,
@@ -34104,7 +34226,7 @@ async def _anchor_dock_create_impl(
     *,
     favorite: bool = False,
 ) -> dict:
-    """Create one node and promote it immediately into an Anchor Dock."""
+    """Create a Dock under parent-child-list plus authored-core ownership."""
 
     client = get_client()
     cfg_tags, _global_tags, default_parent, reply = (
@@ -34112,23 +34234,21 @@ async def _anchor_dock_create_impl(
     )
     postfix_kwargs = _anchor_postfix_kwargs_from_reply(reply)
     resolved_parent = str(parent_handle or "").strip() or str(default_parent or "").strip()
-    if parent_handle is not None and str(parent_handle).strip():
-        resolved_parent = await _resolve_generic_node_handle(
-            str(parent_handle),
-            label="anchor.dock.create (parent_handle)",
-            role="parent",
-        )
     if not resolved_parent:
         raise RuntimeError(
             "No parent_handle was supplied and no default Anchor Dock parent is configured."
         )
-    # U01 §6.3/A5 seam: dock.create's own {parent} key — the client-layer
-    # create_note_session path does NOT flow through _node_etch_sync_impl and
-    # has no separate tag write (the Dock tags are composed into the NAME).
-    # The new node's UUID is fresh and needs no key. Key = the resolved
-    # parent on the explicit-handle path; the configured default parent on
-    # the default path (an exact Dock UUID in practice).
-    async with mutation_node_locks(resolved_parent):
+    resolved_parent = await _resolve_mutation_region_handle(
+        resolved_parent, label="anchor.dock.create (parent_handle)", role="parent",
+    )
+    explicit_cores = _explicit_ap_cores_from_payload([{"name": topic}])
+    async with mutation_region_locks(
+        client=client, operation_label="anchor.dock.create",
+        region_factory=lambda snapshot: (
+            *_mutation_parent_regions(resolved_parent, snapshot=snapshot),
+            *(build_region_ap_core(core) for core in explicit_cores),
+        ),
+    ):
         session_tags = list(cfg_tags[:1])
         if not session_tags:
             raise RuntimeError("No Anchor Dock tag is configured on the target tab.")
@@ -34160,7 +34280,7 @@ async def _anchor_dock_create_impl(
 #   role=⚡ _anchor_dock_update_impl(dock_handle, topic, description, local, target_tab, favorite, families),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Atomic Dock update front. All name work goes through _node_edit_core + the ONE protected-name composer from ONE live GET snapshot (title, AP-ID, and the tag list the attribute transform rewrites never mix cache/live). Topic follows the public protected-name rules (supplied tags/AP changes rejected) and preserves the Dock's existing leading emoji run (Z8Q0PF+LITF2F: the caller need not pass an emoji; a supplied topic run wins explicitly; replace_emoji=True hands the run to the supplied topic wholesale -- its run replaces the existing one, its absence clears it; the SAME composed name is computed for the no-op/name_changed verdict and the write, so the two composer calls can never disagree); explicit local/favorite attribute writes are the ONLY tag rewrite, delivered via the narrow _tag_transform channel as a per-FAMILY set/unset-ONE-attribute transform (I6/I7): for each targeted family it removes ONLY that family's proper tags and re-inserts one canonical tag per remaining attribute (fixed order local, favorite; existing words preserved; bare base when the last attribute is unset -- Dock identity is never deleted), leaving every other family's tags, every --deprecated tag, every unknown-postfix tag and every unrelated tag byte-for-byte in place. NEVER canonicalises to base_tags[0] (the old family-switch bug). families= names the family to write when the node carries more than one (dock_families_ambiguous otherwise; a family without a proper tag on the node is dock_family_not_on_node; --deprecated-only does not count as present). Zero writes on any validation error. One live GET, at most one write.,
+#   comment=Exact-node ownership precedes the one live Dock GET through a covered inner edit; the protected-name composer preserves AP tags and emoji, local/favorite transforms change only the selected family's attributes, ambiguity refuses before writes and the same snapshot determines both verdict and write.,
 # ]
 async def _anchor_dock_update_impl(
     dock_handle: str,
@@ -34173,7 +34293,7 @@ async def _anchor_dock_update_impl(
     families: str | list[str] | None = None,
     replace_emoji: bool = False,
 ) -> dict:
-    """Update a Dock, setting/unsetting ONE attribute per family in one write.
+    """Update a Dock under exact ownership before its one live snapshot.
 
     ``local`` / ``favorite`` set (True) or unset (False) exactly ONE attribute
     each; every other attribute, every other family's tags, every
@@ -34236,12 +34356,13 @@ async def _anchor_dock_update_impl(
         await _resolve_note_session_config(target_tab)
     )
     postfix_kwargs = _anchor_postfix_kwargs_from_reply(reply)
-    resolved = await _resolve_generic_node_handle(
+    resolved = await _resolve_mutation_region_handle(
         dock_handle, label="anchor.dock.update (dock_handle)"
     )
-    # U01 §6.3 seam: {node} — after resolution, before the ONE authoritative
-    # live GET below; _node_edit_core's acquisition then no-ops (§6.5).
-    async with mutation_node_locks(resolved):
+    async with mutation_region_locks(
+        client=get_client(), operation_label="anchor.dock.update",
+        region_factory=lambda snapshot: (build_region_exact_node(resolved, cache_by_id=snapshot.nodes_by_id),),
+    ):
         nodes_by_id = _anchor_cache_by_id()
         node = nodes_by_id.get(resolved)
         if not node:
@@ -35223,7 +35344,7 @@ async def _anchor_dock_render_impl(
 #   role=⚡ _anchor_point_capture_impl(parent_handle, nodes, tags, target_tab, note_file, content, name, ap_id),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Canonical Anchor Point capture front. Preserves all guarded add_to_anchor payload/tag behavior and optionally reserves plus injects a collision-checked AP-ID before the one ETCH, preventing post-create partial state.,
+#   comment=Freeze the selected payload and derive literal cores before auto injection; hold child_set(resolved parent) plus explicit cores through guarded capture and tags, with same-plane subtree(new root) recursion holds and exact-node fresh-root tagging; existing AP reserve/finish order is unchanged.,
 # ]
 async def _anchor_point_capture_impl(
     parent_handle: str,
@@ -35235,13 +35356,9 @@ async def _anchor_point_capture_impl(
     name: str | None = None,
     ap_id: str | None = None,
 ) -> dict:
-    """Capture under any safe parent, optionally injecting an AP-ID pre-ETCH."""
+    """Capture under C(parent)+explicit cores, with fresh recursion/tag windows."""
 
     from .client.api_client_etch import parse_etch_nodes_payload
-    from .client.api_client_nexus import (
-        _node_payload_from_content,
-        _node_payload_from_note_file,
-    )
 
     supplied = sum(value is not None for value in (nodes, note_file, content))
     if supplied != 1:
@@ -35260,23 +35377,12 @@ async def _anchor_point_capture_impl(
             "content requires name.",
         )
 
-    note_meta: dict[str, Any] | None = None
-    content_meta: dict[str, Any] | None = None
-    note_path_record: dict[str, Any] | None = None
-    payload: list[dict] | str
-    if note_file is not None:
-        payload, note_meta = _node_payload_from_note_file(
-            note_file, name_override=name
-        )
-        # §6.6/§13 row 3: the path_record rides meta out of the reader and
-        # surfaces as the ack's ONE top-level key; `_source.note_file` keeps
-        # exactly its established provenance fields (P3: its `path` echoes the
-        # REQUESTED string byte-identically).
-        note_path_record = note_meta.pop("path_record", None)
-    elif content is not None:
-        payload, content_meta = _node_payload_from_content(name, content)
-    else:
-        payload = nodes  # type: ignore[assignment]
+    payload, note_meta, content_meta, note_path_record = _prepare_anchor_capture_payload(
+        nodes, note_file, content, name,
+    )
+    explicit_cores = _explicit_ap_cores_from_payload(payload)
+    if ap_id is not None and str(ap_id).strip().lower() != "auto":
+        explicit_cores = tuple(sorted({*explicit_cores, normalize_ap_core(ap_id)}))
 
     reserved_core: str | None = None
     if ap_id is not None:
@@ -35341,28 +35447,27 @@ async def _anchor_point_capture_impl(
 
     committed = False
     try:
-        # U01 §6.3 seam: capture's own {parent} key. The impl resolves the
-        # parent FIRST to learn the exact UUID (add_to_anchor re-resolves
-        # internally — an identity pin read — and still owns every refusal
-        # surface: a resolution failure here falls back to the raw handle as
-        # the key, so the client's established guard produces the identical
-        # error with zero writes either way). The AP-ID reservation ledger
-        # above is unchanged and outside this lock's scope (§6.3).
-        try:
-            _capture_parent_key = await _resolve_generic_node_handle(
-                parent_handle,
-                label="anchor.point.capture (parent_handle)",
-                role="parent",
-            )
-        except Exception:  # noqa: BLE001 — best-effort key discovery
-            _capture_parent_key = str(parent_handle or "")
-        async with mutation_node_locks(_capture_parent_key):
-            result = await get_client().add_to_anchor(
-                parent_uuid=parent_handle,
+        client = get_client()
+        resolved_parent = await _resolve_mutation_region_handle(
+            parent_handle, label="anchor.point.capture (parent_handle)", role="parent",
+        )
+        async with mutation_region_locks(
+            client=client, operation_label="anchor.point.capture",
+            region_factory=lambda snapshot: (
+                *_mutation_parent_regions(resolved_parent, snapshot=snapshot),
+                *(build_region_ap_core(core) for core in explicit_cores),
+            ),
+        ):
+            result = await client.add_to_anchor(
+                parent_uuid=resolved_parent,
                 nodes=payload,
                 tags=want_tags,
                 auto_expand_postfix=auto_expand_postfix,
                 postfix_words=postfix_words,
+                fresh_root_hold=lambda root: mutation_region_locks(
+                    client=client, operation_label="anchor.point.capture:fresh-root",
+                    region_factory=lambda snapshot: (build_region_subtree(root, cache_by_id=snapshot.nodes_by_id),),
+                ),
             )
             if isinstance(result, dict) and note_meta is not None:
                 result.setdefault("_source", {})["note_file"] = note_meta
@@ -35387,7 +35492,7 @@ async def _anchor_point_capture_impl(
 #   id=mcp-api@anchor-point-extract,
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=MOVE-only single/batch note-range extraction. ONE live source snapshot and the shared note_lines planner; captures run in document order through _anchor_point_capture_impl, EVERY success/root-id acknowledgement is checked before ONE whole-note _node_edit_core call with the original snapshot injected. No direct cache edits or parallel mutation transport. Failure ledger distinguishes source-not-written from an uncertain update outcome and preserves typed coherence refusals.,
+#   comment=Resolve both handles with no fallback and hold exact(source) plus destination child_set and every explicit range core before the ONE live note read; covered captures precede the ONE injected-snapshot source edit and existing partial/uncertain ledgers are retained.,
 # ]
 async def _anchor_point_extract_impl(
     node_handle: str, parent_handle: str, *,
@@ -35396,7 +35501,7 @@ async def _anchor_point_extract_impl(
     ap_id: str | None = "auto", tags: list[str] | str | None = None,
     target_tab: str | None = None,
 ) -> dict[str, Any]:
-    """Compose existing capture/edit authorities, never a new write channel.
+    """Hold source exact, destination child list and explicit range cores.
 
     Range identities are 1-based inclusive against ONE fresh source note.
     Capture verification is the capture authority's explicit success flag plus
@@ -35409,28 +35514,28 @@ async def _anchor_point_extract_impl(
     batch, normalized = normalize_extract_ranges(
         start_line=start_line, end_line=end_line, name=name, ranges=ranges, ap_id=ap_id,
     )
-    # U01 §6.3 seam: {source, destination parent} sorted (the helper sorts
-    # and dedupes), acquired BEFORE the ONE live source snapshot below.
-    # Resolution here is best-effort KEY DISCOVERY: _node_read_impl (source)
-    # and the captures' client guard (parent) still own their established
-    # refusal surfaces — a resolution failure falls back to the raw handle
-    # as the key, with zero writes either way. Inner captures ({parent}) and
-    # the final _node_edit_core ({source}) are no-op grants (§6.5).
-    try:
-        _extract_source_key = await _resolve_generic_node_handle(
-            node_handle, label="anchor.point.extract (node_handle)"
-        )
-    except Exception:  # noqa: BLE001 — best-effort; the read owns refusal
-        _extract_source_key = str(node_handle or "")
-    try:
-        _extract_parent_key = await _resolve_generic_node_handle(
-            parent_handle, label="anchor.point.extract (parent_handle)"
-        )
-    except Exception:  # noqa: BLE001 — best-effort; the capture owns refusal
-        _extract_parent_key = str(parent_handle or "")
-    async with mutation_node_locks(_extract_source_key, _extract_parent_key):
+    resolved_source = await _resolve_mutation_region_handle(
+        node_handle, label="anchor.point.extract (node_handle)",
+    )
+    resolved_parent = await _resolve_mutation_region_handle(
+        parent_handle, label="anchor.point.extract (parent_handle)", role="parent",
+    )
+    explicit_cores = set(_explicit_ap_cores_from_payload([{"name": item["name"]} for item in normalized]))
+    explicit_cores.update(
+        normalize_ap_core(item["ap_id"]) for item in normalized
+        if item["ap_id"] is not None and str(item["ap_id"]).strip().lower() != "auto"
+    )
+    explicit_cores = tuple(sorted(explicit_cores))
+    async with mutation_region_locks(
+        client=get_client(), operation_label="anchor.point.extract",
+        region_factory=lambda snapshot: (
+            build_region_exact_node(resolved_source, cache_by_id=snapshot.nodes_by_id),
+            *_mutation_parent_regions(resolved_parent, snapshot=snapshot),
+            *(build_region_ap_core(core) for core in explicit_cores),
+        ),
+    ):
         # This already uses the generic UUID/prefix/AP-ID resolver and ONE live GET.
-        current = await _node_read_impl(node_handle, as_raw_node=False)
+        current = await _node_read_impl(resolved_source, as_raw_node=False)
         source_id = str(current.id)
         planned, replacement, counts = plan_note_extraction(
             _note_wire_to_semantic(current.note or ""), normalized,
@@ -35491,7 +35596,7 @@ async def _anchor_point_extract_impl(
         for item, row in zip(planned, rows):
             try:
                 result = await _anchor_point_capture_impl(
-                    parent_handle, content=item["content"], name=item["name"],
+                    resolved_parent, content=item["content"], name=item["name"],
                     ap_id=item["ap_id"], tags=tags, target_tab=target_tab,
                 )
             except Exception as exc:
@@ -35548,23 +35653,25 @@ async def _anchor_point_extract_impl(
 #   role=⚡ _anchor_point_assign_id_impl(node_handle, ap_id),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Assign a collision-checked AP-ID to an existing point via the narrow _assign_ap_core channel of _node_edit_core -- the composer's assign leg preserves the existing title and trailing tags automatically (no more raw prefix-string splice). Existing IDs are never replaced; a process-local lock plus reservation ledger closes same-server allocation races.,
+#   comment=Hold exact(target) and an explicitly requested AP core before live read; auto allocation adds no core region and existing reserve/finish order stays inside the hold; the covered edit preserves title and tags through the narrow assignment channel.,
 # ]
 async def _anchor_point_assign_id_impl(
     node_handle: str,
     ap_id: str = "auto",
 ) -> dict:
-    """Assign one collision-checked AP-ID with a single atomic name update."""
+    """Assign under E(target)+explicit A(core), leaving auto reservation unchanged."""
 
-    resolved = await _resolve_generic_node_handle(
+    resolved = await _resolve_mutation_region_handle(
         node_handle, label="anchor.point.assign_id (node_handle)"
     )
-    # U01 §6.3/A1 seam: {node} — immediately after resolution and BEFORE the
-    # live _node_read_impl snapshot below. The reservation (under its own
-    # _ANCHOR_AP_ID_ALLOCATION_LOCK) and the final
-    # _node_edit_core(_current_node=node) run inside the hold; the core's
-    # acquisition no-ops (§6.5).
-    async with mutation_node_locks(resolved):
+    explicit_core = normalize_ap_core(ap_id) if str(ap_id).strip().lower() != "auto" else None
+    async with mutation_region_locks(
+        client=get_client(), operation_label="anchor.point.assign_id",
+        region_factory=lambda snapshot: (
+            build_region_exact_node(resolved, cache_by_id=snapshot.nodes_by_id),
+            *((build_region_ap_core(explicit_core),) if explicit_core is not None else ()),
+        ),
+    ):
         node = await _node_read_impl(resolved, as_raw_node=False)
         current_name = str(getattr(node, "name", "") or "")
         existing = _anchor_leading_ap_core(current_name)
@@ -35607,21 +35714,22 @@ async def _anchor_point_assign_id_impl(
 #   role=⚡ _anchor_point_remove_id_impl(node_handle),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=Dedicated idempotent AP-ID removal path. Resolves the node handle before mutation (so the AP-ID itself may be used to target the node), performs one live structured read, then delegates through _node_edit_core's narrow _remove_ap_id channel using that SAME snapshot. The pure composer removes only the leading AP token while preserving leading decoration, ordinary title, trailing tags, and one-layer entity semantics. Returns the removed handle + a loud citation-invalidation warning; an AP-less node is a true no-op with zero write. The removed core is deliberately NOT released from the process-local allocation ledger -- immediate same-process reuse would make old citations resolve to the wrong node.,
+#   comment=Exact-node ownership spans AP-handle resolution's subsequent one live read and covered _remove_ap_id edit; preserve title decoration tags and entity semantics, keep AP-less no-op and citation warning, and never release the removed core for immediate reuse.,
 # ]
 async def _anchor_point_remove_id_impl(node_handle: str) -> dict:
-    """Remove one leading AP-ID while preserving every other NAME region.
+    """Remove one leading AP-ID under exact-node ownership before live read.
 
     Removal invalidates existing citations to the AP-ID. The operation is
     idempotent: an AP-less node returns ``no_op=True`` without an API write.
     """
 
-    resolved = await _resolve_generic_node_handle(
+    resolved = await _resolve_mutation_region_handle(
         node_handle, label="anchor.point.remove_id (node_handle)"
     )
-    # U01 §6.3 seam: {node} — after resolution, before the live structured
-    # read below; the core's acquisition no-ops (§6.5).
-    async with mutation_node_locks(resolved):
+    async with mutation_region_locks(
+        client=get_client(), operation_label="anchor.point.remove_id",
+        region_factory=lambda snapshot: (build_region_exact_node(resolved, cache_by_id=snapshot.nodes_by_id),),
+    ):
         # A live structured read is authoritative and also allows the caller to
         # target the node BY the AP-ID being removed: resolution completes first,
         # then this exact node snapshot is injected into the shared edit core.
@@ -35873,7 +35981,7 @@ def _touch_order_ok(
 #   role=⚡ _anchor_point_touch_impl(handles, allow_docks, target_tab),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=anchor.point.touch: ordered batch, content-preserving modifiedAt advance so a chosen working set surfaces FIRST in dock.peek recent_by='modified'. handles[0] = highest priority = newest afterwards, achieved by touching in REVERSE input order, one governed write per item (~1 s each) through _node_edit_core's narrow _touch channel (layoutMode echo, name-identity fallback; never composes text). Preflight: duplicate handles (literal or same resolved UUID) = batch REFUSE, zero writes; unresolvable / not-in-cache / mapped (non-'unmapped' _classify_node_map_state -- disk is truth) / Anchor Dock (unless allow_docks) = per-item SKIP, batch continues. Execution: live GET before, write, verify content fingerprint unchanged and modifiedAt strictly increasing (one re-touch after a short sleep on a tie); an unknown write outcome, a content change or a non-advancing timestamp STOPS the batch (remaining rows not_run, never re-sent). Complete ledger in INPUT order + summary with order_established; success only when every row touched; partial_success on mixed outcomes.,
+#   comment=Reverse-order content-preserving touches acquire exact_node per item before GET through verified covered edits; no batch union or execution repin, all three pre-send plane refusals continue on their item with retry metadata, and uncertain writes/content or timestamp failures retain the existing stop rules.,
 # ]
 async def _anchor_point_touch_impl(
     handles: list[str],
@@ -35881,7 +35989,7 @@ async def _anchor_point_touch_impl(
     allow_docks: bool = False,
     target_tab: str | None = None,
 ) -> dict[str, Any]:
-    """Touch an ordered working set so it leads a newest-modified peek.
+    """Touch per-item exact-node regions before live reads, in reverse order.
 
     Returns the complete ledger (one row per input handle, input order) or,
     for a mid-batch typed coherence refusal, the universal error envelope
@@ -36097,7 +36205,10 @@ async def _anchor_point_touch_impl(
         # acquisition no-ops (§6.5). §6.7: this item's waits ride its row.
         wait_mark = _mutation_wait_mark()
         try:
-            async with mutation_node_locks(row["uuid"]):
+            async with mutation_region_locks(
+                client=get_client(), operation_label="anchor.point.touch:item",
+                region_factory=lambda snapshot: (build_region_exact_node(row["uuid"], cache_by_id=snapshot.nodes_by_id),),
+            ):
                 # Live GET: authoritative pre-write snapshot (timestamp + mechanism +
                 # the preservation fingerprint). Injected into the write so the touch
                 # costs ONE governed POST (+ update_node's own post-write GET).
@@ -36123,6 +36234,8 @@ async def _anchor_point_touch_impl(
                     spec = ANCHOR_REGISTRY.resolve("point.touch")
                     mapped_refusal = _mcp_exception_mapper(spec, exc)
                     break
+                except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError):
+                    raise  # This nested admission made no write; the item catch continues.
                 except Exception as exc:  # noqa: BLE001 -- outcome UNKNOWN: never re-send
                     row["status"] = "failed"
                     row["reason"] = "write_outcome_unknown"
@@ -36151,6 +36264,8 @@ async def _anchor_point_touch_impl(
                         spec = ANCHOR_REGISTRY.resolve("point.touch")
                         mapped_refusal = _mcp_exception_mapper(spec, exc)
                         break
+                    except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError):
+                        raise
                     except Exception as exc:  # noqa: BLE001
                         row["status"] = "failed"
                         row["reason"] = "write_outcome_unknown"
@@ -36204,12 +36319,15 @@ async def _anchor_point_touch_impl(
                 row["order_verified"] = False
                 row["reason"] = "tie_unresolved"
                 last_after = after_ts
-        except MutationSerializationTimeoutError as exc:
+        except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError) as exc:
             # CF-04: recorded ON the item as timed-out-before-any-write —
             # never write_outcome_unknown, and it never stops the batch (I7).
             row["status"] = "failed"
-            row["reason"] = "mutation_serialization_timeout"
+            row["reason"] = exc.code
             row["detail"] = str(exc)
+            row["error_code"] = exc.code
+            row["retry_after"] = exc.retry_after
+            row["extra"] = _mutation_refusal_extra(exc)
             continue
         finally:
             _item_serialization = _mutation_serialization_field(since=wait_mark)
@@ -36626,7 +36744,7 @@ def _promote_layout_mode(node: Mapping[str, Any]) -> str | None:
 #   role=⚡ _anchor_point_promote_impl(items, handles, destination, tags, mode, children, include_completed, target_tab),
 #   slice_labels=nexus--mcp-api,nexus--anchors,
 #   kind=ast,
-#   comment=anchor.point.promote: the curation pass made atomic -- batch move-with-provenance (mode: move, default) and promote-as-COPY (mode: derivative). Two grammars (items=[{handle, destination, tags?, mode?, children?}] | handles=[...] + destination + tags? + mode? + children?) normalized by the pure normalize_promote_items before any I/O. Per item: resolve handle + destination through the generic resolver against ONE pinned cache map; origin = nearest ancestor Anchor Dock (global or local; else the immediate parent) via nearest_anchor_dock_ancestor; STRUCTURAL mapped-node refusal on source AND destination (_classify_node_map_state != 'unmapped' -- stricter than capture's guard, Markdown included) plus the first-line Cartographer-metadata content check (delegated to the ONE managed-metadata registry, managed_metadata.py). Batch grammar modelled on beacon.tags.ensure: per-item SKIP (unresolvable, not in cache, mapped) continues; batch REFUSE with zero writes (malformed, duplicate handles literal or same resolved UUID, destination inside the source's own subtree); STOP on any ambiguous post-send outcome (remaining rows not_run, nothing re-sent). MOVE = _node_move_impl(src, dest, 'bottom') + ONE _node_edit_core(note=trail+old, _tag_transform=add, _current_node=live) = 2 governed writes; the trail line '↩ moved from <origin> (<uuid8>) · <date>' is plain text, newest on top. MANAGED METADATA ([ap:BNNUZ4]): a note carrying a recognised managed block (program_interface YAML, estate payloads, manifests, snapshot/ledger names, … -- detect_trail_skip_metadata over the registry) STILL moves/copies but writes NO trail line: the move path skips the trail write (tags-only edit when tags are wanted, zero second writes otherwise; trail_written stays false) and the derivative path bakes no '↩ derived from' line; the row's info field names the kind and row["trail_line"] keeps the would-be line for provenance. DERIVATIVE = ONE subtree ETCH (_node_etch_sync_impl) built from the pinned cache with a fresh AP core reserved for the root and every AP-bearing descendant BEFORE the create (zero transient duplicate AP-IDs), decoded wire text, the '↩ derived from … · source [ap:X] <uuid8>' line baked into the root note and the tags into the root name; completed descendants skipped unless include_completed (then re-completed after the create via list_nodes + complete_node); children:false copies the root alone; the source is never written. ARCHIVED SOURCE (U2, Axiom 6/G8): a derivative's source may be an archived node -- the one sanctioned copy that reads archived content: move skips it with the §5.2.1 + how-to-copy story (reason archived_node, archive provenance on the row), derivative copies the archive file's VERBATIM records via ArchiveStore.verbatim_subtree_records (original names/parents/priorities, no 📦, no marker; text served verbatim, never re-decoded, E7), mints fresh AP-IDs, names the ARCHIVE as the trail-line origin ('↩ derived from archive "name" (basename, exported date) · date · source <uuid8>'), never installs an overlay, never touches the file; an archived DESTINATION refuses with §5.2.3 as a skipped row. Ledger in input order + summary; success only when every row landed; partial_success on mixed outcomes.,
+#   comment=Per-item move owns exact(source) plus proof-current former/destination child lists; derivative owns C(destination) and excludes generated copy cores from explicit requests. Preserve stable content/archive plans provenance and managed-metadata policy; ETCH holds fresh-root recursion subtrees and re-completion alone additionally holds subtree(acknowledged copy root). No batch union; plane refusals continue per item while uncertain writes still stop.,
 # ]
 async def _anchor_point_promote_impl(
     *,
@@ -36639,7 +36757,12 @@ async def _anchor_point_promote_impl(
     include_completed: bool = False,
     target_tab: str | None = None,
 ) -> dict[str, Any]:
-    """Promote (move-with-provenance) or derive (copy with fresh AP-IDs) a batch.
+    """Promote with current per-item regions, never a batch-wide ownership set.
+
+    MOVE owns exact(source) and both proof-current parent child lists.
+    Derivative owns C(destination); generated cores stay allocator-owned.
+    ETCH protects fresh-root recursion (VA5ZZO), and only a requested
+    re-completion phase additionally owns S(acknowledged copy root) (HG2R5B).
 
     Returns the complete ledger (one row per input item, input order) or, for
     a mid-batch typed coherence refusal, the universal error envelope with
@@ -36951,6 +37074,8 @@ async def _anchor_point_promote_impl(
             stopped, stop_reason = True, "coherence_barrier_active"
             mapped_refusal = _mcp_exception_mapper(ANCHOR_REGISTRY.resolve("point.promote"), exc)
             return
+        except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError):
+            raise
         except Exception as exc:  # noqa: BLE001 -- outcome UNKNOWN: never re-send
             row["status"], row["reason"] = "failed", "write_outcome_unknown"
             row["detail"] = (
@@ -37003,6 +37128,8 @@ async def _anchor_point_promote_impl(
                 stopped, stop_reason = True, "coherence_barrier_active"
                 mapped_refusal = _mcp_exception_mapper(ANCHOR_REGISTRY.resolve("point.promote"), exc)
                 return
+            except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError):
+                raise
             except Exception as exc:  # noqa: BLE001 -- outcome UNKNOWN: never re-send
                 row["status"], row["reason"] = "failed", "write_outcome_unknown"
                 row["detail"] = (
@@ -37273,12 +37400,14 @@ async def _anchor_point_promote_impl(
                     ) if item["children"] else 0
             try:
                 row["writes"] = int(row.get("writes") or 0) + len(plan)
-                result = await _node_etch_sync_impl(dest, nodes=[root_payload])
+                result = await _node_etch_sync_impl(dest, nodes=[root_payload], _explicit_ap_cores=())
             except CoherenceBarrierActiveError as exc:
                 row["status"], row["reason"], row["detail"] = "failed", "coherence_barrier_active", str(exc)
                 stopped, stop_reason = True, "coherence_barrier_active"
                 mapped_refusal = _mcp_exception_mapper(ANCHOR_REGISTRY.resolve("point.promote"), exc)
                 return
+            except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError):
+                raise
             except Exception as exc:  # noqa: BLE001 -- outcome UNKNOWN: never re-send
                 row["status"], row["reason"] = "failed", "write_outcome_unknown"
                 row["detail"] = (
@@ -37302,14 +37431,23 @@ async def _anchor_point_promote_impl(
                 )
                 return
             row["tags_applied"] = want
-            if include_completed:
+            if include_completed and any(entry["completed"] for entry in plan):
                 try:
-                    await _recomplete_copies(row, root_ids[0], plan)
+                    # The acknowledged root is fresh; one same-plane subtree
+                    # covers every direct complete_node call, for this phase only.
+                    copy_root = root_ids[0]
+                    async with mutation_region_locks(
+                        client=client, operation_label="anchor.point.promote:recomplete",
+                        region_factory=lambda snapshot: (build_region_subtree(copy_root, cache_by_id=snapshot.nodes_by_id),),
+                    ):
+                        await _recomplete_copies(row, copy_root, plan)
                 except CoherenceBarrierActiveError as exc:
                     row["status"], row["reason"], row["detail"] = "failed", "coherence_barrier_active", str(exc)
                     stopped, stop_reason = True, "coherence_barrier_active"
                     mapped_refusal = _mcp_exception_mapper(ANCHOR_REGISTRY.resolve("point.promote"), exc)
                     return
+                except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError):
+                    raise
                 except Exception as exc:  # noqa: BLE001 -- a completion write's outcome is unknown
                     row["status"], row["reason"] = "failed", "write_outcome_unknown"
                     row["detail"] = (
@@ -37328,42 +37466,36 @@ async def _anchor_point_promote_impl(
             break
         if row["status"] != "eligible":
             continue
-        # U01 §6.3/A2 seam: per-item keys, acquired before the item's first
-        # write. MOVE → {node, immediate parent (the node's parent_id in the
-        # pinned cache — the same old-parent _node_move_impl derives; node +
-        # destination alone if absent), destination} sorted; DERIVATIVE →
-        # {destination}. `origin` (the nearest Dock ancestor) is trail text,
-        # NEVER a key — it is not written. The MOVE set is a superset of the
-        # inner move's {node, old-parent, new-parent} and of the inner edit's
-        # {node}; the destination covers the inner etch's {parent} — every
-        # inner acquisition is a no-op grant (§6.5).
-        if row["mode"] == "derivative":
-            item_keys = [str(item["dest_uuid"])]
-        else:
-            item_keys = [str(row["uuid"]), str(item["dest_uuid"])]
-            cached_src = nodes_by_id.get(str(row["uuid"]))
-            if isinstance(cached_src, Mapping):
-                immediate_parent = (
-                    cached_src.get("parent_id")
-                    if "parent_id" in cached_src
-                    else cached_src.get("parentId")
-                )
-                if immediate_parent:
-                    item_keys.append(str(immediate_parent))
+        # The pinned map above is a stable CONTENT plan, never the parentage
+        # proof. Every item factory derives its old parent from its argument.
+        def item_regions(snapshot):
+            destination_regions = _mutation_parent_regions(str(item["dest_uuid"]), snapshot=snapshot)
+            if row["mode"] == "derivative":
+                return destination_regions
+            return (
+                build_region_exact_node(str(row["uuid"]), cache_by_id=snapshot.nodes_by_id),
+                *_mutation_parent_regions(_pinned_parent_id_for_lock(str(row["uuid"]), snapshot=snapshot), snapshot=snapshot),
+                *destination_regions,
+            )
         # §6.7 per-item wait attribution (snapshot around the item's writes).
         wait_mark = _mutation_wait_mark()
         try:
             try:
-                async with mutation_node_locks(*item_keys):
+                async with mutation_region_locks(
+                    client=client, operation_label="anchor.point.promote:item", region_factory=item_regions,
+                ):
                     if row["mode"] == "derivative":
                         await _run_derivative(row, item)
                     else:
                         await _run_move(row, item)
-            except MutationSerializationTimeoutError as exc:
+            except (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError) as exc:
                 # CF-04: recorded ON the item as timed-out-before-any-write —
                 # never write_outcome_unknown, and it never stops the batch (I7).
-                row["status"], row["reason"] = "failed", "mutation_serialization_timeout"
+                row["status"], row["reason"] = "failed", exc.code
                 row["detail"] = str(exc)
+                row["error_code"] = exc.code
+                row["retry_after"] = exc.retry_after
+                row["extra"] = _mutation_refusal_extra(exc)
                 continue
         finally:
             item_serialization = _mutation_serialization_field(since=wait_mark)
@@ -37856,7 +37988,7 @@ def build_anchor_registry() -> OperationRegistry:
             examples=({"call":{"verb":"dock.create","params":{"topic":"Project notes","description":"Working context."}}},{"call":{"verb":"dock.create","params":{"topic":"Manager-Session-086","local":True}}},),
             related=("anchor.dock.promote",), handler=_create,
             param_aliases={"parent_uuid":"parent_handle","name":"topic","note":"description"},
-            domain_error_codes=("mutation_serialization_timeout",),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         ),
         OperationSpec(
             family="anchor", verb="dock.update",
@@ -37868,7 +38000,7 @@ def build_anchor_registry() -> OperationRegistry:
             examples=({"call":{"verb":"dock.update","params":{"dock_handle":"UUID","local":True}}},{"call":{"verb":"dock.update","params":{"dock_handle":"UUID","favorite":True}}},),
             related=("anchor.dock.demote","anchor.point.assign_id","anchor.point.remove_id"), handler=_update,
             param_aliases={"node_id":"dock_handle","name":"topic","note":"description"},
-            domain_error_codes=("tags_in_name_rejected","ap_id_mutation_rejected","dock_families_ambiguous","dock_family_not_on_node", "mutation_serialization_timeout"),
+            domain_error_codes=("tags_in_name_rejected","ap_id_mutation_rejected","dock_families_ambiguous","dock_family_not_on_node", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         ),
         OperationSpec(
             family="anchor", verb="dock.promote",
@@ -37880,7 +38012,7 @@ def build_anchor_registry() -> OperationRegistry:
             examples=({"call":{"verb":"dock.promote","params":{"node_handle":"UUID"}}},),
             related=("anchor.dock.demote",), handler=_promote,
             param_aliases={"node_id":"node_handle"},
-            domain_error_codes=("mutation_serialization_timeout",),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         ),
         OperationSpec(
             family="anchor", verb="dock.demote",
@@ -37891,7 +38023,7 @@ def build_anchor_registry() -> OperationRegistry:
             returns={"description":"Idempotent acknowledgement; use node.delete only for destructive deletion."},
             examples=({"call":{"verb":"dock.demote","params":{"dock_handle":"UUID"}}},),
             related=("anchor.dock.promote","node.delete"), handler=_demote,
-            domain_error_codes=("mutation_serialization_timeout",),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         ),
         OperationSpec(
             family="anchor", verb="dock.get_description",
@@ -38029,7 +38161,7 @@ def build_anchor_registry() -> OperationRegistry:
             examples=({"call":{"verb":"point.capture","params":{"parent_handle":"UUID","content":"Body","name":"Point","ap_id":"auto"}}},),
             related=("anchor.point.assign_id",), handler=_capture,
             param_aliases={"parent_uuid":"parent_handle"},
-            domain_error_codes=("ap_id_collision","ap_id_allocation_exhausted", "mutation_serialization_timeout"),
+            domain_error_codes=("ap_id_collision","ap_id_allocation_exhausted", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         ),
         OperationSpec(
             family="anchor", verb="point.extract",
@@ -38089,7 +38221,7 @@ def build_anchor_registry() -> OperationRegistry:
             ),
             related=("node.search", "node.read", "node.edit", "anchor.point.capture"),
             handler=_extract,
-            domain_error_codes=("invalid_parameter_value", "line_range_out_of_bounds", "partial_failure_source_unchanged", "partial_failure_source_unknown", "mutation_serialization_timeout"),
+            domain_error_codes=("invalid_parameter_value", "line_range_out_of_bounds", "partial_failure_source_unchanged", "partial_failure_source_unknown", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         ),
         OperationSpec(
             family="anchor", verb="point.assign_id",
@@ -38101,7 +38233,7 @@ def build_anchor_registry() -> OperationRegistry:
             examples=({"call":{"verb":"point.assign_id","params":{"node_handle":"UUID","ap_id":"auto"}}},),
             related=("anchor.point.remove_id","anchor.point.resolve"), handler=_assign,
             param_aliases={"node_id":"node_handle"},
-            domain_error_codes=("ap_id_exists","ap_id_collision","ap_id_allocation_exhausted", "mutation_serialization_timeout"),
+            domain_error_codes=("ap_id_exists","ap_id_collision","ap_id_allocation_exhausted", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         ),
         OperationSpec(
             family="anchor", verb="point.remove_id",
@@ -38113,7 +38245,7 @@ def build_anchor_registry() -> OperationRegistry:
             examples=({"call":{"verb":"point.remove_id","params":{"node_handle":"[ap:K7M2QF]"}}},),
             related=("anchor.point.assign_id","anchor.point.resolve"), handler=_remove_id,
             param_aliases={"node_id":"node_handle"},
-            domain_error_codes=("mutation_serialization_timeout",),
+            domain_error_codes=("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         ),
         OperationSpec(
             family="anchor", verb="point.resolve",
@@ -38251,7 +38383,7 @@ def build_anchor_registry() -> OperationRegistry:
             ),
             related=("anchor.dock.peek", "anchor.point.resolve", "node.edit"),
             handler=_touch,
-            domain_error_codes=("duplicate_handles", "invalid_parameter_value", "mutation_serialization_timeout"),
+            domain_error_codes=("duplicate_handles", "invalid_parameter_value", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         ),
         OperationSpec(
             family="anchor", verb="point.promote",
@@ -38351,7 +38483,7 @@ def build_anchor_registry() -> OperationRegistry:
             ),
             related=("anchor.point.capture", "anchor.dock.peek", "node.move", "node.search", "tag.batch"),
             handler=_promote_points,
-            domain_error_codes=("duplicate_handles", "invalid_parameter_value", "promote_cycle_refused", "mutation_serialization_timeout"),
+            domain_error_codes=("duplicate_handles", "invalid_parameter_value", "promote_cycle_refused", "mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         ),
         OperationSpec(
             family="anchor", verb="search",
@@ -40262,7 +40394,7 @@ def build_slice_group_registry() -> OperationRegistry:
             returns={"description":"Job envelope or standardized acknowledgement with complete plan, Q4 ledger, verification, and T1/T2 identity reports."},
             examples=({"call":{"verb":"merge.persist","params":{"lens":{"kind":"merge","operation":"union","inputs":[{"kind":"group","group_handle":"A"},{"kind":"group","group_handle":"B"}]},"tag":"combined"}}},),
             related=("slice_group.merge.render","slice_group.purge.preview"), handler=_merge_persist,
-            domain_error_codes=merge_persist_codes + ("mutation_serialization_timeout",),
+            domain_error_codes=merge_persist_codes + ("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
     group_purge_codes = (
@@ -40298,7 +40430,7 @@ def build_slice_group_registry() -> OperationRegistry:
             examples=({"call":{"verb":"purge.apply","params":{"group_handle":"Architecture","fingerprint":"sha256"}}},),
             related=("slice_group.purge.preview","slice_group.delete"), handler=_group_purge_apply,
             param_aliases={"group_id":"group_handle","name":"group_handle"},
-            domain_error_codes=group_purge_codes + ("mutation_serialization_timeout",),
+            domain_error_codes=group_purge_codes + ("mutation_serialization_timeout", "mutation_serialization_conflict", "mutation_region_error"),
         )
     )
     return registry
@@ -43429,17 +43561,13 @@ def _mcp_exception_mapper(spec: Any, exc: BaseException) -> Any:
     # Consumers read error.code and error.extra.retry_after; the code is
     # declared in every affected verb's domain_error_codes (an undeclared
     # code would raise OperationSpecError right here — the mechanical check).
-    if isinstance(exc, MutationSerializationTimeoutError):
+    if isinstance(exc, (MutationSerializationTimeoutError, MutationSerializationConflictError, MutationRegionError)):
         return make_error(
             family=spec.family,
             operation=spec.canonical_name,
-            code=MutationSerializationTimeoutError.code,
+            code=exc.code,
             message=str(exc),
-            extra={
-                "retry_after": exc.retry_after,
-                "contended_keys": list(exc.contended_keys),
-                "timeout_seconds": exc.timeout_seconds,
-            },
+            extra=_mutation_refusal_extra(exc),
             operation_spec=spec,
         )
     # Archive Reads U2 (§4.7.3): the archive read-only refusal rides the

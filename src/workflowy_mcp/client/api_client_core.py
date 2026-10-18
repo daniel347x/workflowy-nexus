@@ -53,7 +53,8 @@ from ..models.errors import AccountWriteBlockedError
 # primitives below own their whole live-read → compose → write window under
 # the {node} key — the client-primitive seam (NOT the transport: update_node
 # itself stays unlocked; the read it must serialize with lives above it).
-from ..mutation_locks import mutation_node_locks
+from ..mutation_locks import mutation_region_locks
+from ..mutation_lease_governance import build_region_exact_node
 
 # Rate limit protection: delay between API operations (seconds)
 # Workflowy's rate limits are generous but undefined.
@@ -3047,7 +3048,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
     #   role=⚡ workflowy_add_tag(self, node_id: str, tag, max_retries: int),
     #   slice_labels=nexus-core-v1,ra-workflowy-cache,nexus--tags,
     #   kind=ast,
-    #   comment=Append one or more #tags to the trailing tag region of a node's NAME field. Idempotent (skips tags already present at the trailing end). Operates only on the NAME field; never touches the note or BEACON metadata. Reuses update_node so cache patching + retry/backoff behavior is inherited for free.,
+    #   comment=Append trailing name tags under one exact-node typed region before the live GET through update return; idempotent and note/beacon preserving; batch purge merge WS and fresh capture tags inherit this same plane per item.,
     # ]
     async def workflowy_add_tag(
         self,
@@ -3055,7 +3056,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         tag: "str | list[str]",
         max_retries: int = 10,
     ) -> dict[str, Any]:
-        """Append one or more ``#tags`` to the trailing tag region of a node's NAME.
+        """Append trailing name tags with exact-node ownership across live RMW.
 
         Idempotency semantics:
           - Tags already present in the trailing tag region are SKIPPED
@@ -3133,7 +3134,10 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         # front inherit it per item). The legacy _tag_*_impl fronts take
         # _rate_limiter BEFORE calling in, so only pacing runs outside this
         # hold (§6.2/A8) — pacing waits are sized into the acquire budget.
-        async with mutation_node_locks(node_id):
+        async with mutation_region_locks(
+            client=self, operation_label="tag.add",
+            region_factory=lambda snapshot: (build_region_exact_node(node_id, cache_by_id=snapshot.nodes_by_id),),
+        ):
             current_node = await self.get_node(node_id, max_retries=max_retries)
             # Raw wire form -> semantic (ONE non-cascading entity layer) BEFORE
             # the merge, so update_node's single encode re-encodes exactly once
@@ -3203,7 +3207,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
     #   role=⚡ workflowy_remove_tag(self, node_id: str, tag, max_retries: int),
     #   slice_labels=nexus-core-v1,ra-workflowy-cache,nexus--tags,
     #   kind=ast,
-    #   comment=Remove one or more #tags from the trailing tag region of a node's NAME field. Idempotent (silently no-op on tags that aren't present). Operates only on the NAME field; never touches the note or BEACON metadata. Reuses update_node so cache patching + retry/backoff behavior is inherited for free.,
+    #   comment=Remove trailing name tags under one exact-node typed region spanning live read compose and update return; missing tags no-op and all note/beacon bytes stay untouched; inherited fronts acquire per item.,
     # ]
     async def workflowy_remove_tag(
         self,
@@ -3211,7 +3215,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         tag: "str | list[str]",
         max_retries: int = 10,
     ) -> dict[str, Any]:
-        """Remove one or more ``#tags`` from the trailing tag region of a node's NAME.
+        """Remove trailing name tags with exact-node ownership across live RMW.
 
         Idempotency semantics:
           - Tags not present in the trailing tag region are SILENTLY
@@ -3276,7 +3280,10 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         # front inherit it per item). The legacy _tag_*_impl fronts take
         # _rate_limiter BEFORE calling in, so only pacing runs outside this
         # hold (§6.2/A8) — pacing waits are sized into the acquire budget.
-        async with mutation_node_locks(node_id):
+        async with mutation_region_locks(
+            client=self, operation_label="tag.remove",
+            region_factory=lambda snapshot: (build_region_exact_node(node_id, cache_by_id=snapshot.nodes_by_id),),
+        ):
             current_node = await self.get_node(node_id, max_retries=max_retries)
             # Raw wire form -> semantic (ONE non-cascading entity layer) BEFORE
             # the merge; see _semantic_name_for_tag_merge.
@@ -3345,7 +3352,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
     #   role=WorkFlowyClientCore.workflowy_rename_tag,
     #   slice_labels=nexus-core-v1,ra-workflowy-cache,nexus--tags,
     #   kind=ast,
-    #   comment=Rename a single #tag (old_tag -> new_tag) in the trailing tag region of a node's NAME field, for THIS node only (not a document-wide rename). Idempotent + sanity-checked: no-op when old absent or old==new; collapses multiple old occurrences to one; when new already present, just removes old (never duplicates new); preserves position of the first old occurrence and byte-for-byte base text. Operates only on the NAME field; never touches the note or BEACON metadata. Reuses update_node so cache patching + retry/backoff are inherited.,
+    #   comment=Rename one trailing name tag under an exact-node typed region before live GET through update return; preserve base and note bytes and first-occurrence position while collapsing duplicates; inherited fronts acquire per item.,
     # ]
     async def workflowy_rename_tag(
         self,
@@ -3354,7 +3361,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         new_tag: str,
         max_retries: int = 10,
     ) -> dict[str, Any]:
-        """Rename a single ``#tag`` (``old_tag`` -> ``new_tag``) on ONE node.
+        """Rename a trailing name tag with exact-node ownership across live RMW.
 
         This is the per-node sibling of :meth:`workflowy_add_tag` and
         :meth:`workflowy_remove_tag`. It renames the tag in the trailing
@@ -3430,7 +3437,10 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         # front inherit it per item). The legacy _tag_*_impl fronts take
         # _rate_limiter BEFORE calling in, so only pacing runs outside this
         # hold (§6.2/A8) — pacing waits are sized into the acquire budget.
-        async with mutation_node_locks(node_id):
+        async with mutation_region_locks(
+            client=self, operation_label="tag.rename",
+            region_factory=lambda snapshot: (build_region_exact_node(node_id, cache_by_id=snapshot.nodes_by_id),),
+        ):
             current_node = await self.get_node(node_id, max_retries=max_retries)
             # Raw wire form -> semantic (ONE non-cascading entity layer) BEFORE
             # the merge; see _semantic_name_for_tag_merge.

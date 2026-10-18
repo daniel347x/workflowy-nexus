@@ -22,11 +22,19 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from workflowy_mcp import server  # noqa: E402
 from workflowy_mcp.models.node import WorkFlowyNode  # noqa: E402
+from test_mutation_regions_n05_fences import legacy_region_fronts
+
+
+@pytest.fixture(autouse=True)
+def _region_boundary(monkeypatch, tmp_path):
+    legacy_region_fronts(monkeypatch, tmp_path,
+        nodes=[{"id": "11111111-1111-4111-8111-111111111111", "parent_id": None}],
+        entries=("_node_edit_core",))
 
 
 def _fake_node(name="Title", note=""):
     """A real WorkFlowyNode so model_copy/model_dump behave genuinely."""
-    return WorkFlowyNode(id="uuid-1", name=name, note=note)
+    return WorkFlowyNode(id="11111111-1111-4111-8111-111111111111", name=name, note=note)
 
 
 def _parse_edit_report(report: str) -> tuple[dict, str]:
@@ -50,7 +58,7 @@ def _patch_boundary(monkeypatch, client):
     monkeypatch.setattr(server, "get_client", lambda: client)
     monkeypatch.setattr(server, "_rate_limiter", None)
 
-    async def _resolve(node_id, *, label, required=True):
+    async def _resolve(node_id, *, label, required=True, role=None):
         return node_id
 
     monkeypatch.setattr(server, "_resolve_mutator_node_id", _resolve)
@@ -95,7 +103,7 @@ def test_search_replace_first_occurrence_only(monkeypatch):
     client.update_node = AsyncMock(return_value=updated)
     _patch_boundary(monkeypatch, client)
 
-    result = asyncio.run(server.edit_node("uuid-1", note_search="foo", note_replace="bar"))
+    result = asyncio.run(server.edit_node("11111111-1111-4111-8111-111111111111", note_search="foo", note_replace="bar"))
 
     # The WRITE carries the full edited note; the RESPONSE is a compact diff report.
     request = client.update_node.call_args[0][1]
@@ -104,7 +112,7 @@ def test_search_replace_first_occurrence_only(monkeypatch):
     assert metadata["success"] is True
     assert metadata["no_op"] is False
     assert metadata["note_changed"] is True
-    assert metadata["node_id"] == "uuid-1"
+    assert metadata["node_id"] == "11111111-1111-4111-8111-111111111111"
     assert metadata["edits_applied"] == 1
     assert metadata["edits_noop"] == 0
     assert metadata["edit_results"] == [{"ordinal": 0, "matched": True, "index": 0}]
@@ -125,7 +133,7 @@ def test_search_replace_no_match_is_noop(monkeypatch):
     client.update_node = AsyncMock()
     _patch_boundary(monkeypatch, client)
 
-    result = asyncio.run(server.edit_node("uuid-1", note_search="absent", note_replace="x"))
+    result = asyncio.run(server.edit_node("11111111-1111-4111-8111-111111111111", note_search="absent", note_replace="x"))
 
     # No match AND nothing else to write -> a true no-op (NO API write), empty diff.
     client.update_node.assert_not_called()
@@ -147,7 +155,7 @@ def test_search_replace_matches_across_crlf_lf(monkeypatch):
     client.update_node = AsyncMock(return_value=updated)
     _patch_boundary(monkeypatch, client)
 
-    asyncio.run(server.edit_node("uuid-1", note_search="alpha\nbeta", note_replace="gamma"))
+    asyncio.run(server.edit_node("11111111-1111-4111-8111-111111111111", note_search="alpha\nbeta", note_replace="gamma"))
 
     request = client.update_node.call_args[0][1]
     assert request.note == "gamma"
@@ -163,7 +171,7 @@ def test_search_replace_final_note_is_always_pure_lf(monkeypatch):
     _patch_boundary(monkeypatch, client)
 
     asyncio.run(
-        server.edit_node("uuid-1", note_search="middle", note_replace="new\r\nlines")
+        server.edit_node("11111111-1111-4111-8111-111111111111", note_search="middle", note_replace="new\r\nlines")
     )
 
     request = client.update_node.call_args[0][1]
@@ -179,7 +187,7 @@ def test_search_replace_delete_default(monkeypatch):
     client.update_node = AsyncMock(return_value=updated)
     _patch_boundary(monkeypatch, client)
 
-    asyncio.run(server.edit_node("uuid-1", note_search=" THIS"))
+    asyncio.run(server.edit_node("11111111-1111-4111-8111-111111111111", note_search=" THIS"))
 
     request = client.update_node.call_args[0][1]
     assert request.note == "remove part"
@@ -201,13 +209,13 @@ def test_search_prefetch_reports_rate_limit(monkeypatch):
     monkeypatch.setattr(server, "get_client", lambda: client)
     monkeypatch.setattr(server, "_rate_limiter", limiter)
 
-    async def _resolve(node_id, *, label, required=True):
+    async def _resolve(node_id, *, label, required=True, role=None):
         return node_id
 
     monkeypatch.setattr(server, "_resolve_mutator_node_id", _resolve)
 
     with pytest.raises(RateLimitError):
-        asyncio.run(server.edit_node("uuid-1", note_search="a", note_replace="b"))
+        asyncio.run(server.edit_node("11111111-1111-4111-8111-111111111111", note_search="a", note_replace="b"))
 
     limiter.on_rate_limit.assert_called_once_with(30)
 
@@ -221,7 +229,7 @@ def test_get_node_as_raw_note(monkeypatch):
     client.get_node = AsyncMock(return_value=node)
     _patch_boundary(monkeypatch, client)
 
-    out = asyncio.run(server.read_node("uuid-1", as_raw_node=True))
+    out = asyncio.run(server.read_node("11111111-1111-4111-8111-111111111111", as_raw_node=True))
 
     assert out == "[name: not editable] My Title\n\nline one\nline two"
 
@@ -236,7 +244,7 @@ def test_get_node_as_raw_note_decodes_one_layer(monkeypatch):
     client.get_node = AsyncMock(return_value=node)
     _patch_boundary(monkeypatch, client)
 
-    out = asyncio.run(server.read_node("uuid-1", as_raw_node=True))
+    out = asyncio.run(server.read_node("11111111-1111-4111-8111-111111111111", as_raw_node=True))
 
     assert out == (
         "[name: not editable] Title\n\n"
@@ -267,7 +275,7 @@ def test_search_replace_semantic_round_trip_byte_identical(monkeypatch):
 
     asyncio.run(
         server.edit_node(
-            "uuid-1", note_search="UNIQUE_TOKEN", note_replace="REPLACED & <done>"
+            "11111111-1111-4111-8111-111111111111", note_search="UNIQUE_TOKEN", note_replace="REPLACED & <done>"
         )
     )
 
@@ -305,7 +313,7 @@ def test_search_replace_unwraps_auto_links(monkeypatch):
     _patch_boundary(monkeypatch, client)
 
     asyncio.run(
-        server.edit_node("uuid-1", note_search="UNIQUE_TOKEN", note_replace="REPLACED")
+        server.edit_node("11111111-1111-4111-8111-111111111111", note_search="UNIQUE_TOKEN", note_replace="REPLACED")
     )
 
     request = client.update_node.call_args[0][1]
@@ -324,7 +332,7 @@ def test_named_links_are_not_unwrapped(monkeypatch):
     _patch_boundary(monkeypatch, client)
 
     asyncio.run(
-        server.edit_node("uuid-1", note_search="UNIQUE_TOKEN", note_replace="REPLACED")
+        server.edit_node("11111111-1111-4111-8111-111111111111", note_search="UNIQUE_TOKEN", note_replace="REPLACED")
     )
 
     request = client.update_node.call_args[0][1]
@@ -349,7 +357,7 @@ def test_encoded_anchor_source_not_unwrapped(monkeypatch):
     _patch_boundary(monkeypatch, client)
 
     asyncio.run(
-        server.edit_node("uuid-1", note_search="UNIQUE_TOKEN", note_replace="REPLACED")
+        server.edit_node("11111111-1111-4111-8111-111111111111", note_search="UNIQUE_TOKEN", note_replace="REPLACED")
     )
 
     request = client.update_node.call_args[0][1]
@@ -367,7 +375,7 @@ def test_get_node_as_raw_note_preserves_encoded_anchor_source(monkeypatch):
     client.get_node = AsyncMock(return_value=node)
     _patch_boundary(monkeypatch, client)
 
-    out = asyncio.run(server.read_node("uuid-1", as_raw_node=True))
+    out = asyncio.run(server.read_node("11111111-1111-4111-8111-111111111111", as_raw_node=True))
 
     assert out == (
         "[name: not editable] Title\n\n"
@@ -388,7 +396,7 @@ def test_get_node_as_raw_note_unwraps_autolink(monkeypatch):
     client.get_node = AsyncMock(return_value=node)
     _patch_boundary(monkeypatch, client)
 
-    out = asyncio.run(server.read_node("uuid-1", as_raw_node=True))
+    out = asyncio.run(server.read_node("11111111-1111-4111-8111-111111111111", as_raw_node=True))
 
     assert out == (
         "[name: not editable] Title\n\n"
@@ -461,7 +469,7 @@ def test_note_edits_sequential_chained_edits(monkeypatch):
 
     result = asyncio.run(
         server.edit_node(
-            "uuid-1",
+            "11111111-1111-4111-8111-111111111111",
             note_edits=[
                 {"search": "foo", "replace": "foobar"},
                 {"search": "foobar", "replace": "BAZ"},  # matches text edit 1 inserted
@@ -500,7 +508,7 @@ def test_note_edits_all_miss_is_noop(monkeypatch):
 
     result = asyncio.run(
         server.edit_node(
-            "uuid-1",
+            "11111111-1111-4111-8111-111111111111",
             note_edits=[{"search": "nope"}, {"search": "nada", "replace": "x"}],
         )
     )
@@ -525,7 +533,7 @@ def test_note_edits_replace_default_is_deletion(monkeypatch):
     client.update_node = AsyncMock(return_value=updated)
     _patch_boundary(monkeypatch, client)
 
-    result = asyncio.run(server.edit_node("uuid-1", note_edits=[{"search": "X"}]))
+    result = asyncio.run(server.edit_node("11111111-1111-4111-8111-111111111111", note_edits=[{"search": "X"}]))
 
     request = client.update_node.call_args[0][1]
     assert request.note == "ab"
@@ -545,7 +553,7 @@ def test_note_edits_accepts_json_string(monkeypatch):
     _patch_boundary(monkeypatch, client)
 
     payload = json.dumps([{"search": "foo", "replace": "bar"}])
-    result = asyncio.run(server.edit_node("uuid-1", note_edits=payload))
+    result = asyncio.run(server.edit_node("11111111-1111-4111-8111-111111111111", note_edits=payload))
 
     request = client.update_node.call_args[0][1]
     assert request.note == "bar baz"
@@ -565,7 +573,7 @@ def test_note_edits_crlf_normalized_per_item(monkeypatch):
 
     asyncio.run(
         server.edit_node(
-            "uuid-1",
+            "11111111-1111-4111-8111-111111111111",
             note_edits=[{"search": "alpha\nbeta", "replace": "one\r\ntwo"}],
         )
     )
@@ -583,7 +591,7 @@ def test_note_edits_first_occurrence_only_per_edit(monkeypatch):
     client.update_node = AsyncMock(return_value=updated)
     _patch_boundary(monkeypatch, client)
 
-    asyncio.run(server.edit_node("uuid-1", note_edits=[{"search": "foo", "replace": "bar"}]))
+    asyncio.run(server.edit_node("11111111-1111-4111-8111-111111111111", note_edits=[{"search": "foo", "replace": "bar"}]))
 
     request = client.update_node.call_args[0][1]
     assert request.note == "bar and foo"
@@ -604,7 +612,7 @@ def test_note_edits_accepts_oldtext_newtext_aliases(monkeypatch):
 
     result = asyncio.run(
         server.edit_node(
-            "uuid-1",
+            "11111111-1111-4111-8111-111111111111",
             note_edits=[{"oldText": "foo", "newText": "foobar"}],
         )
     )
@@ -631,7 +639,7 @@ def test_note_edits_accepts_mixed_alias_and_canonical_keys(monkeypatch):
 
     asyncio.run(
         server.edit_node(
-            "uuid-1",
+            "11111111-1111-4111-8111-111111111111",
             note_edits=[
                 {"oldText": "foo", "replace": "FOO"},   # alias + canonical, mixed
                 {"search": "bar", "newText": "BAR"},    # canonical + alias, mixed
@@ -658,7 +666,7 @@ def test_note_edits_alias_canonical_conflict_different_values_rejected(monkeypat
     ):
         asyncio.run(
             server.edit_node(
-                "uuid-1",
+                "11111111-1111-4111-8111-111111111111",
                 note_edits=[{"search": "foo", "oldText": "bar", "replace": "x"}],
             )
         )
@@ -680,7 +688,7 @@ def test_note_edits_alias_canonical_identical_values_accepted(monkeypatch):
 
     asyncio.run(
         server.edit_node(
-            "uuid-1",
+            "11111111-1111-4111-8111-111111111111",
             note_edits=[{"search": "foo", "oldText": "foo", "newText": "FOO"}],
         )
     )
@@ -700,7 +708,7 @@ def test_note_edits_accepts_json_string_with_alias_keys(monkeypatch):
 
     asyncio.run(
         server.edit_node(
-            "uuid-1",
+            "11111111-1111-4111-8111-111111111111",
             note_edits=json.dumps([{"oldText": "baz", "newText": "qux"}]),
         )
     )
@@ -722,7 +730,7 @@ def test_search_replace_allows_name_combination(monkeypatch):
     _patch_boundary(monkeypatch, client)
 
     result = asyncio.run(
-        server.edit_node("uuid-1", name="New title", note_search="foo", note_replace="bar")
+        server.edit_node("11111111-1111-4111-8111-111111111111", name="New title", note_search="foo", note_replace="bar")
     )
 
     client.get_node.assert_called_once()
@@ -747,7 +755,7 @@ def test_search_replace_miss_still_writes_name(monkeypatch):
     _patch_boundary(monkeypatch, client)
 
     result = asyncio.run(
-        server.edit_node("uuid-1", name="New title", note_search="absent", note_replace="x")
+        server.edit_node("11111111-1111-4111-8111-111111111111", name="New title", note_search="absent", note_replace="x")
     )
 
     client.update_node.assert_called_once()
@@ -772,7 +780,7 @@ def test_note_edits_allows_name_and_layout_combination(monkeypatch):
 
     result = asyncio.run(
         server.edit_node(
-            "uuid-1",
+            "11111111-1111-4111-8111-111111111111",
             name="New title",
             layout_mode="h1",
             note_edits=[{"search": "foo", "replace": "baz"}, {"search": "absent"}],
@@ -803,7 +811,7 @@ def test_note_edits_all_miss_with_name_still_writes(monkeypatch):
 
     result = asyncio.run(
         server.edit_node(
-            "uuid-1",
+            "11111111-1111-4111-8111-111111111111",
             name="New title",
             note_edits=[{"search": "nope"}, {"search": "nada", "replace": "x"}],
         )
@@ -834,7 +842,7 @@ def test_diff_report_shows_change_but_write_carries_full_note(monkeypatch):
     _patch_boundary(monkeypatch, client)
 
     result = asyncio.run(
-        server.edit_node("uuid-1", note_search="UNIQUE", note_replace="REPLACED")
+        server.edit_node("11111111-1111-4111-8111-111111111111", note_search="UNIQUE", note_replace="REPLACED")
     )
 
     # The WRITE still carries the full edited note.
@@ -862,7 +870,7 @@ def test_read_node_default_is_raw(monkeypatch):
     client.get_node = AsyncMock(return_value=node)
     _patch_boundary(monkeypatch, client)
 
-    out = asyncio.run(server.read_node("uuid-1"))
+    out = asyncio.run(server.read_node("11111111-1111-4111-8111-111111111111"))
 
     assert out == "[name: not editable] Doc\n\nline one\nline two"
 
@@ -874,7 +882,7 @@ def test_read_node_structured_when_not_raw(monkeypatch):
     client.get_node = AsyncMock(return_value=node)
     _patch_boundary(monkeypatch, client)
 
-    out = asyncio.run(server.read_node("uuid-1", as_raw_node=False))
+    out = asyncio.run(server.read_node("11111111-1111-4111-8111-111111111111", as_raw_node=False))
 
     assert out is node
     assert out.note == "body"
@@ -890,7 +898,7 @@ def test_edit_node_diff_empty_on_identical_replace(monkeypatch):
     client.update_node = AsyncMock(return_value=updated)
     _patch_boundary(monkeypatch, client)
 
-    result = asyncio.run(server.edit_node("uuid-1", note_search="foo", note_replace="foo"))
+    result = asyncio.run(server.edit_node("11111111-1111-4111-8111-111111111111", note_search="foo", note_replace="foo"))
 
     client.update_node.assert_called_once()  # a write DID occur
     metadata, diff = _parse_edit_report(result)
@@ -1007,7 +1015,7 @@ def test_nbsp_entity_incident_succeeds_first_call_and_reports_tier(monkeypatch):
 
     result = asyncio.run(
         server.edit_node(
-            "uuid-1",
+            "11111111-1111-4111-8111-111111111111",
             note_search="  Retrieve old wording",
             note_replace="  Retrieve new wording",
         )
@@ -1033,7 +1041,7 @@ def test_multi_edit_inherits_space_fold_authority(monkeypatch):
 
     result = asyncio.run(
         server.edit_node(
-            "uuid-1",
+            "11111111-1111-4111-8111-111111111111",
             note_edits=[
                 {"search": "A B", "replace": "first"},
                 {"search": "C D", "replace": "second"},
@@ -1055,7 +1063,7 @@ def test_zero_width_miss_returns_copyable_exact_retry(monkeypatch):
     _patch_boundary(monkeypatch, client)
 
     result = asyncio.run(
-        server.edit_node("uuid-1", note_search="alphabeta", note_replace="gamma")
+        server.edit_node("11111111-1111-4111-8111-111111111111", note_search="alphabeta", note_replace="gamma")
     )
     client.update_node.assert_not_called()  # diagnostic only, never fuzzy mutation
     metadata, diff = _parse_edit_report(result)
@@ -1141,7 +1149,7 @@ def test_edit_node_diff_chunks_are_newline_separated(monkeypatch):
     client.update_node = AsyncMock(return_value=updated)
     _patch_boundary(monkeypatch, client)
 
-    result = asyncio.run(server.edit_node("uuid-1", note_search="old text", note_replace="new text"))
+    result = asyncio.run(server.edit_node("11111111-1111-4111-8111-111111111111", note_search="old text", note_replace="new text"))
 
     _metadata, diff = _parse_edit_report(result)
     lines = diff.splitlines()

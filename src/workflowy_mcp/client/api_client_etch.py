@@ -790,12 +790,15 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
     #   role=WorkFlowyClientEtch.workflowy_etch,
     #   slice_labels=nexus-core-v1,node-ops,
     #   kind=ast,
+    #   comment=Append-only validated forest creation; optional server-supplied fresh_root_hold surrounds recursion below each acknowledged top-level root with children; default None preserves existing client behavior and no CRUD funnel acquires a region.,
     # ]
     async def workflowy_etch(
         self,
         parent_id: str,
         nodes: list[dict[str, Any]] | str,
         nodes_file: str | None = None,
+        *,
+        fresh_root_hold=None,
     ) -> dict[str, Any]:
         """Create multiple nodes from JSON structure (ETCH command).
 
@@ -808,7 +811,11 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
                   "nodes" key, that value is used.
                 - Else, the entire file content is treated as a JSON
                   string to be parsed the same way as the "nodes" string
-                  parameter (including autofix strategies).
+                   parameter (including autofix strategies).
+            fresh_root_hold: Optional async context-manager factory taking a
+                freshly created top-level root UUID. Enter it before its first
+                child create and exit after that root's recursion on every path.
+                Leaf roots need none; None preserves the existing client path.
         """
         import asyncio
 
@@ -1037,8 +1044,8 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
         nodes_to_create = nodes
 
         # Create tree recursively
-        async def create_tree(parent_id: str, nodes: list[dict[str, Any]]) -> list[str]:
-            """Recursively create node tree."""
+        async def create_tree(parent_id: str, nodes: list[dict[str, Any]], *, top_level=True) -> list[str]:
+            """Create the tree; the optional hook protects only fresh-root recursion."""
             created_ids = []
             
             for node_data in nodes:
@@ -1063,7 +1070,11 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
                         
                         # Recursively create children
                         if 'children' in node_data and node_data['children']:
-                            await create_tree(node.id, node_data['children'])
+                            if top_level and fresh_root_hold is not None:
+                                async with fresh_root_hold(node.id):
+                                    await create_tree(node.id, node_data['children'], top_level=False)
+                            else:
+                                await create_tree(node.id, node_data['children'], top_level=False)
                 
                 except Exception as e:
                     error_msg = f"Failed to create '{node_data.get('name', 'unknown')}': {str(e)}"

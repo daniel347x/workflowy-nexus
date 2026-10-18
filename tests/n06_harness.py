@@ -527,7 +527,11 @@ if '--transport' in sys.argv and 'http' in sys.argv:
     class FakeClient:
         def __init__(self, config, **kwargs):
             self.config = config
-            make_boundary_capable(self, nodes=[{'id':'n06-node','nm':'fake','parent_id':None}])
+            from types import SimpleNamespace
+            self.api_key = 'n06-fake-key-never-connect'
+            self._write_governor = SimpleNamespace(paths=SimpleNamespace(
+                jobs_root=lane / 'n06-private-claims', account_scope_id='e' * 32))
+            make_boundary_capable(self, nodes=[{'id':'06060606-0000-4000-8000-000000000003','nm':'fake','parent_id':None}])
             record('bootstrap')
         async def close(self):
             record('client-close')
@@ -595,7 +599,7 @@ if '--transport' in sys.argv and 'http' in sys.argv:
     @server.mcp.tool(name='n06_test_write')
     async def write(value: str) -> dict:
         async with cache_operation_boundary(server.get_client(), 'n06-test-write'):
-            async with mutation_locks.mutation_node_locks('n06-node'):
+            async with mutation_locks.mutation_node_locks('06060606-0000-4000-8000-000000000003', client=server.get_client()):
                 record('effect', value=value)
                 if value == 'held':
                     (lane / 'effect-held').write_text('sent', encoding='utf-8')

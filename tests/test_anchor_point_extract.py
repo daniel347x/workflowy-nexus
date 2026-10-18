@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from coherence_harness import make_boundary_capable, make_coherence_root, s04_raise_barrier
+from n05_region_harness import isolate_claim_scope
 from workflowy_mcp import server
 from workflowy_mcp.coherence.admission import mutation_admission_class
 from workflowy_mcp.coherence.errors import CacheViewError
@@ -52,6 +53,7 @@ def setup(monkeypatch, tmp_path, note=NOTE):
         {"id": SOURCE, "name": NAME, "note": "stale", "parent_id": None, "completed": True},
         {"id": PARENT, "name": "[ap:DEST] Destination", "parent_id": None},
     ])
+    isolate_claim_scope(client, tmp_path)
     current = WorkFlowyNode(id=SOURCE, name=NAME, note=html.escape(note))
     client.get_node = AsyncMock(return_value=current)
     events = []

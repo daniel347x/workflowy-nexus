@@ -28,7 +28,8 @@ _HOLD_MODES _RELEASE_DISPOSITIONS _HEX_32_RE _REFERENCE_COLLECTION_MUTEX_TIMEOUT
 LEASE_OWNER_DIED_AFTER_SEND MUTATION_LEASE_SCHEMA_VERSION MUTATION_LEASE_PHASES
 _apply_barrier_required_equivalence _refresh_claim_lease_token_coverage
 """.split())
-KEEP = set("""LOGGER _REGION_KINDS _REGION_KIND_ORDER _PERSISTED_CORE_RE MutationRegionError
+KEEP = set("""LOGGER _REGION_KINDS _REGION_KIND_ORDER _PERSISTED_CORE_RE _UUID_TEXT_RE MutationRegionError
+ReservedMutationParent _lookup_region_node _RegionLookupView mutation_parent_identity region_display_key
 _validate_uuid_text normalize_ap_core rehydrate_ancestor_chain MutationRegion build_region_exact_node
 build_region_child_set build_region_subtree build_region_ap_core normalize_mutation_regions _chain_for
 regions_intersect regions_conflict_details mutation_regions_intersect_carto_claim _COVERAGE_WARNED_KEYS
@@ -157,15 +158,20 @@ def _retired_offenders_in(pairs, *, tests=False):
 
 
 def _offenders_in(pairs, names=SEAMS):
-    """Absolute zero-call fence, including aliases and calls in operation_cache."""
+    """Only N05's named orchestrator may call W4, including import aliases."""
     offenders = []
     for rel, text in pairs:
         tree = ast.parse(text)
         aliases = {a.asname or a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)
                    for a in n.names if a.name in names}
+        allowed = set()
+        if rel == "workflowy_mcp/mutation_locks.py" and names == SEAMS:
+            for definition in tree.body:
+                if isinstance(definition, ast.AsyncFunctionDef) and definition.name == "mutation_region_locks":
+                    allowed.update(ast.walk(definition))
         for call in (n for n in ast.walk(tree) if isinstance(n, ast.Call)):
             name = call.func.id if isinstance(call.func, ast.Name) else getattr(call.func, "attr", "")
-            if name in names | aliases:
+            if name in names | aliases and call not in allowed:
                 offenders.append(f"{rel}:{call.lineno} ({name})")
     return offenders
 
@@ -185,6 +191,7 @@ def _held_consult_offenders(pairs):
     """
     pairs = list(pairs)
     definitions, calls, escapes = [], [], []
+    readers = {"registry_held_keys", "registry_held_regions"}
     observer_name = "_node_locks_drain_busy"
     observer_definitions, registrations = [], []
     admission = ("workflowy_mcp/carto_job_governance.py", "admit_carto_job_locked")
@@ -194,7 +201,7 @@ def _held_consult_offenders(pairs):
         tree = ast.parse(text)
         parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
         module = rel.removesuffix(".py").replace("/", ".")
-        aliases = {"registry_held_keys": "registry_held_keys", observer_name: observer_name}
+        aliases = {name: name for name in readers | {observer_name}}
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for item in node.names:
@@ -229,7 +236,7 @@ def _held_consult_offenders(pairs):
             changed = False
             for node in ast.walk(tree):
                 if isinstance(node, ast.Assign) and (
-                    terminal(node.value) in {"registry_held_keys", observer_name}
+                    terminal(node.value) in readers | {observer_name}
                     or target(node.value) in {"getattr", "__import__", "importlib.import_module", "workflowy_mcp.mutation_locks", "workflowy_mcp.server"}
                 ):
                     for lhs in node.targets:
@@ -246,7 +253,7 @@ def _held_consult_offenders(pairs):
                 self.stack = []
 
             def visit_FunctionDef(self, n):
-                if n.name == "registry_held_keys":
+                if n.name in readers:
                     definitions.append((rel, ".".join([*self.stack, n.name])))
                 if n.name == observer_name:
                     origin = (rel, ".".join([*self.stack, n.name]))
@@ -282,12 +289,12 @@ def _held_consult_offenders(pairs):
                 if (target(n.func) == "getattr" and n.args and target(n.args[0]) == "workflowy_mcp.mutation_locks"
                         and (len(n.args) < 2 or not isinstance(n.args[1], ast.Constant) or not isinstance(n.args[1].value, str))):
                     escapes.append("unresolved held-state lookup")
-                if name == "registry_held_keys":
-                    calls.append(origin)
-                    if target(n.func) != "workflowy_mcp.mutation_locks.registry_held_keys":
+                if name in readers:
+                    calls.append((name, origin))
+                    if target(n.func) != "workflowy_mcp.mutation_locks." + name:
                         escapes.append("foreign or unresolved held-state reader")
                 if name in {"to_thread", "run_in_executor"} and any(
-                    terminal(x) in {"registry_held_keys", observer_name} for arg in n.args for x in ast.walk(arg)
+                    terminal(x) in readers | {observer_name} for arg in n.args for x in ast.walk(arg)
                 ):
                     escapes.append("off-thread consult")
                 if name == "register_drain_probe" and n.args and isinstance(n.args[0], ast.Constant) and n.args[0].value == "node_locks":
@@ -307,7 +314,7 @@ def _held_consult_offenders(pairs):
             if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
                 continue
             name = terminal(node)
-            if name not in {"registry_held_keys", observer_name}:
+            if name not in readers | {observer_name}:
                 continue
             parent = parents.get(node)
             if name == observer_name:
@@ -324,9 +331,9 @@ def _held_consult_offenders(pairs):
                 pass  # Its eventual aliases are followed, not exempted callers.
             else:
                 escapes.append("held reader escapes direct synchronous invocation")
-    if definitions != [("workflowy_mcp/mutation_locks.py", "registry_held_keys")]:
+    if sorted(definitions) != [("workflowy_mcp/mutation_locks.py", name) for name in sorted(readers)]:
         escapes.append(f"definitions: {definitions}")
-    expected_calls = [admission, *([observer] if has_server else [])]
+    expected_calls = [("registry_held_regions", admission), *([("registry_held_keys", observer)] if has_server else [])]
     if sorted(calls) != sorted(expected_calls):
         escapes.append(f"call origins: {calls}")
     if has_server and (observer_definitions != [observer] or registrations != [(observer[0], "lifespan")]):

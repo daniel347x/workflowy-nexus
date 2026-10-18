@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from coherence_harness import make_boundary_capable, make_coherence_root, s04_raise_barrier
+from n05_region_harness import isolate_claim_scope
 
 from workflowy_mcp import server
 from workflowy_mcp.client import api_client_nexus as nx
@@ -33,6 +34,7 @@ def setup(monkeypatch, tmp_path, before="old note"):
         {"id": ROOT, "name": "[ap:DIFF01] STALE #cache", "note": "STALE CACHE NOTE", "parent_id": None, "priority": 10},
         {"id": CHILD, "name": "Keep child", "note": "child body", "parent_id": ROOT},
     ])
+    isolate_claim_scope(client, tmp_path)
     current = WorkFlowyNode(id=ROOT, name=NAME, note=html.escape(before) if before is not None else None)
     client.get_node = AsyncMock(return_value=current)
     client.update_node = AsyncMock(return_value=WorkFlowyNode(id=ROOT, name=NAME, note="updated"))

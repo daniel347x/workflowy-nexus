@@ -539,19 +539,22 @@ def test_promote_uses_shared_placement_guard(monkeypatch):
         asyncio.run(server._anchor_dock_promote_impl("N"))
 
 
-def test_update_locality_canonicalizes_all_dock_forms_in_one_write(monkeypatch):
+def test_update_locality_canonicalizes_all_dock_forms_in_one_write(monkeypatch, tmp_path):
+    from test_mutation_regions_n05_fences import legacy_region_fronts
+    key = "dddddddd-1111-4111-8111-111111111111"
+    legacy_region_fronts(monkeypatch, tmp_path, nodes=[{"id": key, "parent_id": None}], entries=("_anchor_dock_update_impl",))
     config = (["wfy-ns"], [], None, {"note_session_local_postfixes": ["local"]})
     monkeypatch.setattr(server, "_resolve_note_session_config", lambda _tab: _async_value(config))
-    monkeypatch.setattr(server, "_resolve_generic_node_handle", lambda value, **_kw: _async_value(value))
+    monkeypatch.setattr(server, "_resolve_generic_node_handle", lambda value, **_kw: _async_value(key))
     monkeypatch.setattr(
         server,
         "_anchor_cache_by_id",
-        lambda: {"D": {"id": "D", "name": "Topic #wfy-ns #other #wfy-ns--local"}},
+        lambda: {key: {"id": key, "name": "Topic #wfy-ns #other #wfy-ns--local"}},
     )
     monkeypatch.setattr(server, "_classify_node_map_state", lambda *_a: {"state": "unmapped"})
     monkeypatch.setattr(server, "_rate_limiter", None)
 
-    async def _resolve(node_id, *, label, required=True):
+    async def _resolve(node_id, *, label, required=True, role=None):
         return node_id
 
     monkeypatch.setattr(server, "_resolve_mutator_node_id", _resolve)
@@ -561,9 +564,9 @@ def test_update_locality_canonicalizes_all_dock_forms_in_one_write(monkeypatch):
     # and writes through _node_edit_core reusing that same live snapshot.
     client = MagicMock()
     client.get_node = AsyncMock(
-        return_value=WorkFlowyNode(id="D", name="Topic #wfy-ns #other #wfy-ns--local")
+        return_value=WorkFlowyNode(id=key, name="Topic #wfy-ns #other #wfy-ns--local")
     )
-    client.update_node = AsyncMock(return_value=WorkFlowyNode(id="D"))
+    client.update_node = AsyncMock(return_value=WorkFlowyNode(id=key))
     monkeypatch.setattr(server, "get_client", lambda: client)
 
     result = asyncio.run(server._anchor_dock_update_impl("D", local=True))
@@ -576,7 +579,7 @@ def test_update_locality_canonicalizes_all_dock_forms_in_one_write(monkeypatch):
     assert client.get_node.await_count == 1
 
     client.get_node = AsyncMock(
-        return_value=WorkFlowyNode(id="D", name="Topic #wfy-ns #other")
+        return_value=WorkFlowyNode(id=key, name="Topic #wfy-ns #other")
     )
     client.update_node.reset_mock()
     unchanged = asyncio.run(server._anchor_dock_update_impl("D", topic="Topic", local=None))
@@ -584,29 +587,32 @@ def test_update_locality_canonicalizes_all_dock_forms_in_one_write(monkeypatch):
     client.update_node.assert_not_called()
 
 
-def test_update_description_only_never_recomposes_or_misreports_the_name(monkeypatch):
+def test_update_description_only_never_recomposes_or_misreports_the_name(monkeypatch, tmp_path):
+    from test_mutation_regions_n05_fences import legacy_region_fronts
+    key = "dddddddd-1111-4111-8111-111111111111"
+    legacy_region_fronts(monkeypatch, tmp_path, nodes=[{"id": key, "parent_id": None}], entries=("_anchor_dock_update_impl",))
     # Post-audit fix: a description-only update must not recompose the name
     # (canonical re-join would drop the trident here) nor report a rename
     # that the name=None write never performs.
     config = (["wfy-ns"], [], None, {"note_session_local_postfixes": ["local"]})
     monkeypatch.setattr(server, "_resolve_note_session_config", lambda _tab: _async_value(config))
-    monkeypatch.setattr(server, "_resolve_generic_node_handle", lambda value, **_kw: _async_value(value))
+    monkeypatch.setattr(server, "_resolve_generic_node_handle", lambda value, **_kw: _async_value(key))
     monkeypatch.setattr(
         server,
         "_anchor_cache_by_id",
-        lambda: {"D": {"id": "D", "name": "Topic 🔱 #wfy-ns"}},
+        lambda: {key: {"id": key, "name": "Topic 🔱 #wfy-ns"}},
     )
     monkeypatch.setattr(server, "_classify_node_map_state", lambda *_a: {"state": "unmapped"})
     monkeypatch.setattr(server, "_rate_limiter", None)
 
-    async def _resolve(node_id, *, label, required=True):
+    async def _resolve(node_id, *, label, required=True, role=None):
         return node_id
 
     monkeypatch.setattr(server, "_resolve_mutator_node_id", _resolve)
 
     client = MagicMock()
-    client.get_node = AsyncMock(return_value=WorkFlowyNode(id="D", name="Topic 🔱 #wfy-ns"))
-    client.update_node = AsyncMock(return_value=WorkFlowyNode(id="D"))
+    client.get_node = AsyncMock(return_value=WorkFlowyNode(id=key, name="Topic 🔱 #wfy-ns"))
+    client.update_node = AsyncMock(return_value=WorkFlowyNode(id=key))
     monkeypatch.setattr(server, "get_client", lambda: client)
 
     result = asyncio.run(server._anchor_dock_update_impl("D", description="new note"))
@@ -708,13 +714,18 @@ def test_generate_reserve_and_release_close_in_process_ap_id_races(monkeypatch):
     asyncio.run(server._anchor_finish_ap_reservation("ABC123", committed=False))
 
 
-def test_assign_id_refuses_existing_preserves_name_and_releases_failed_reservation(monkeypatch):
+def test_assign_id_refuses_existing_preserves_name_and_releases_failed_reservation(monkeypatch, tmp_path):
+    from test_mutation_regions_n05_fences import legacy_region_fronts
+    key = "11111111-1111-4111-8111-111111111111"
+    legacy_region_fronts(monkeypatch, tmp_path, nodes=[{"id": key, "parent_id": None}], entries=("_anchor_point_assign_id_impl",))
     _stub_identity_proof(monkeypatch)
-    monkeypatch.setattr(server, "_resolve_generic_node_handle", lambda value, **_kw: _async_value("N"))
+    monkeypatch.setattr(server, "_resolve_generic_node_handle", lambda value, **_kw: _async_value(key))
     monkeypatch.setattr(server, "_anchor_cache_by_id", lambda: {})
     monkeypatch.setattr(server, "generate_ap_core", lambda _check, tries=8: "NEW123")
     server._ANCHOR_AP_ID_RESERVED_CORES.clear()
     server._ANCHOR_AP_ID_ALLOCATED_CORES.clear()
+    client = MagicMock()
+    monkeypatch.setattr(server, "get_client", lambda: client)
 
     monkeypatch.setattr(server, "_node_read_impl", lambda *_a, **_kw: _async_value(SimpleNamespace(name="[ap:OLD123] Name #tag")))
     with pytest.raises(server._AnchorOperationError) as existing:
@@ -723,7 +734,7 @@ def test_assign_id_refuses_existing_preserves_name_and_releases_failed_reservati
 
     monkeypatch.setattr(server, "_node_read_impl", lambda *_a, **_kw: _async_value(SimpleNamespace(name="Name  #tag")))
 
-    async def _resolve(node_id, *, label, required=True):
+    async def _resolve(node_id, *, label, required=True, role=None):
         return node_id
 
     monkeypatch.setattr(server, "_resolve_mutator_node_id", _resolve)
@@ -734,7 +745,7 @@ def test_assign_id_refuses_existing_preserves_name_and_releases_failed_reservati
     # by the composer: 'Name  #tag' -> '[ap:NEW123] Name #tag').
     client = MagicMock()
     client.get_node = AsyncMock()
-    client.update_node = AsyncMock(return_value=WorkFlowyNode(id="N"))
+    client.update_node = AsyncMock(return_value=WorkFlowyNode(id=key))
     monkeypatch.setattr(server, "get_client", lambda: client)
 
     result = asyncio.run(server._anchor_point_assign_id_impl("N"))
@@ -755,16 +766,19 @@ def test_assign_id_refuses_existing_preserves_name_and_releases_failed_reservati
     assert "NEW123" not in server._ANCHOR_AP_ID_RESERVED_CORES
 
 
-def test_remove_id_is_idempotent_and_preserves_decoration_title_tags(monkeypatch):
+def test_remove_id_is_idempotent_and_preserves_decoration_title_tags(monkeypatch, tmp_path):
+    from test_mutation_regions_n05_fences import legacy_region_fronts
+    key = "11111111-1111-4111-8111-111111111111"
+    legacy_region_fronts(monkeypatch, tmp_path, nodes=[{"id": key, "parent_id": None}], entries=("_anchor_point_remove_id_impl",))
     _stub_identity_proof(monkeypatch)
     monkeypatch.setattr(
         server,
         "_resolve_generic_node_handle",
-        lambda value, **_kw: _async_value("N"),
+        lambda value, **_kw: _async_value(key),
     )
     monkeypatch.setattr(server, "_rate_limiter", None)
 
-    async def _resolve(node_id, *, label, required=True):
+    async def _resolve(node_id, *, label, required=True, role=None):
         return node_id
 
     monkeypatch.setattr(server, "_resolve_mutator_node_id", _resolve)
@@ -772,7 +786,7 @@ def test_remove_id_is_idempotent_and_preserves_decoration_title_tags(monkeypatch
     # AP-present path: one structured live read, injected into the core; no
     # second GET. Only the leading AP token disappears. Decoration/title/tags
     # survive and the allocated-core ledger is deliberately retained.
-    node = WorkFlowyNode(id="N", name="🔱 [ap:ABC123] Name #tag")
+    node = WorkFlowyNode(id=key, name="🔱 [ap:ABC123] Name #tag")
     monkeypatch.setattr(
         server,
         "_node_read_impl",
@@ -781,7 +795,7 @@ def test_remove_id_is_idempotent_and_preserves_decoration_title_tags(monkeypatch
     server._ANCHOR_AP_ID_ALLOCATED_CORES.clear()
     client = MagicMock()
     client.get_node = AsyncMock()
-    client.update_node = AsyncMock(return_value=WorkFlowyNode(id="N"))
+    client.update_node = AsyncMock(return_value=WorkFlowyNode(id=key))
     monkeypatch.setattr(server, "get_client", lambda: client)
 
     result = asyncio.run(server._anchor_point_remove_id_impl("[ap:ABC123]"))
@@ -799,7 +813,7 @@ def test_remove_id_is_idempotent_and_preserves_decoration_title_tags(monkeypatch
 
     # AP-absent path: true no-op, preserving the exact name and issuing zero
     # writes (including no canonical tag/trident normalization).
-    no_ap = WorkFlowyNode(id="N", name="⚡ Name 🔱 #tag")
+    no_ap = WorkFlowyNode(id=key, name="⚡ Name 🔱 #tag")
     monkeypatch.setattr(
         server,
         "_node_read_impl",
@@ -814,7 +828,11 @@ def test_remove_id_is_idempotent_and_preserves_decoration_title_tags(monkeypatch
     client.update_node.assert_not_called()
 
 
-def test_capture_ap_id_policy_is_pre_etch_atomic_and_single_root_only(monkeypatch):
+def test_capture_ap_id_policy_is_pre_etch_atomic_and_single_root_only(monkeypatch, tmp_path):
+    from test_mutation_regions_n05_fences import legacy_region_fronts
+    key = "22222222-2222-4222-8222-222222222222"
+    legacy_region_fronts(monkeypatch, tmp_path, nodes=[{"id": key, "parent_id": None}], entries=("_anchor_point_capture_impl",))
+    monkeypatch.setattr(server, "_resolve_generic_node_handle", lambda value, **_kw: _async_value(key))
     _stub_identity_proof(monkeypatch)
     class Client:
         def __init__(self):

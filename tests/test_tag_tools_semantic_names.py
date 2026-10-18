@@ -44,6 +44,11 @@ from workflowy_mcp.client.api_client_core import (  # noqa: E402
     _semantic_name_for_tag_merge,
 )
 from workflowy_mcp.models import WorkFlowyNode  # noqa: E402
+from coherence_harness import make_boundary_capable
+from n05_region_harness import isolate_claim_scope
+from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
+
+NODE = "11111111-1111-4111-8111-111111111111"
 
 
 class _WireStore:
@@ -75,9 +80,19 @@ class _WireStore:
         client.update_node = _update_node  # type: ignore[assignment]
 
 
-def _make_client(store: _WireStore) -> WorkFlowyClientNexus:
+def _make_client(store: _WireStore, tmp_path) -> WorkFlowyClientNexus:
     c = WorkFlowyClientNexus.__new__(WorkFlowyClientNexus)
     store.install(c)
+    make_boundary_capable(c, nodes=[{"id": NODE, "parent_id": None}])
+    isolate_claim_scope(c, tmp_path)
+    for name in ("workflowy_add_tag", "workflowy_remove_tag", "workflowy_rename_tag"):
+        primitive = getattr(c, name)
+
+        async def within_boundary(*args, __primitive=primitive, **kwargs):
+            async with cache_operation_boundary(c, "semantic-tag-fixture"):
+                return await __primitive(*args, **kwargs)
+
+        setattr(c, name, within_boundary)
     return c
 
 
@@ -117,11 +132,11 @@ def test_helper_leaves_non_alphabet_sequences_untouched():
 # ---------------------------------------------------------------------------
 
 
-def test_add_tag_decodes_ampersand_once_no_double_encode():
+def test_add_tag_decodes_ampersand_once_no_double_encode(tmp_path):
     store = _WireStore("A &amp; B #old")
-    c = _make_client(store)
+    c = _make_client(store, tmp_path)
 
-    result = _run(c.workflowy_add_tag("n1", "#new"))
+    result = _run(c.workflowy_add_tag(NODE, "#new"))
 
     # The merge operated on SEMANTIC text...
     assert store.update_calls == ["A & B #old #new"]
@@ -135,22 +150,22 @@ def test_add_tag_decodes_ampersand_once_no_double_encode():
     assert result["no_op"] is False
 
 
-def test_add_tag_twice_never_compounds_layers():
+def test_add_tag_twice_never_compounds_layers(tmp_path):
     store = _WireStore("A &amp; B #old")
-    c = _make_client(store)
+    c = _make_client(store, tmp_path)
 
-    _run(c.workflowy_add_tag("n1", "#two"))
+    _run(c.workflowy_add_tag(NODE, "#two"))
     assert store.wire_name == "A &amp; B #old #two"
 
-    _run(c.workflowy_add_tag("n1", "#three"))
+    _run(c.workflowy_add_tag(NODE, "#three"))
     assert store.wire_name == "A &amp; B #old #two #three"
 
 
-def test_add_tag_literal_entity_text_stays_literal():
+def test_add_tag_literal_entity_text_stays_literal(tmp_path):
     store = _WireStore("Literal &amp;lt; token #tag")
-    c = _make_client(store)
+    c = _make_client(store, tmp_path)
 
-    result = _run(c.workflowy_add_tag("n1", "#tag2"))
+    result = _run(c.workflowy_add_tag(NODE, "#tag2"))
 
     # Semantic form keeps the literal '&lt;' (cascade would have made '<').
     assert store.update_calls == ["Literal &lt; token #tag #tag2"]
@@ -159,44 +174,44 @@ def test_add_tag_literal_entity_text_stays_literal():
     assert result["new_name"] == "Literal &lt; token #tag #tag2"
 
 
-def test_add_tag_angle_bracket_roundtrip():
+def test_add_tag_angle_bracket_roundtrip(tmp_path):
     store = _WireStore("3 &lt; 5 #tag")
-    c = _make_client(store)
+    c = _make_client(store, tmp_path)
 
-    _run(c.workflowy_add_tag("n1", "#x"))
+    _run(c.workflowy_add_tag(NODE, "#x"))
 
     assert store.update_calls == ["3 < 5 #tag #x"]
     assert store.wire_name == "3 &lt; 5 #tag #x"
 
 
-def test_add_tag_whitelisted_markup_preserved_inner_decoded_once():
+def test_add_tag_whitelisted_markup_preserved_inner_decoded_once(tmp_path):
     store = _WireStore("<b>A &amp; B</b> #tag")
-    c = _make_client(store)
+    c = _make_client(store, tmp_path)
 
-    _run(c.workflowy_add_tag("n1", "#x"))
+    _run(c.workflowy_add_tag(NODE, "#x"))
 
     # Outer formatting tags survive byte-for-byte; inner '&' decodes once.
     assert store.update_calls == ["<b>A & B</b> #tag #x"]
     assert store.wire_name == "<b>A &amp; B</b> #tag #x"
 
 
-def test_add_tag_pill_markup_normalized_to_bare_tag():
+def test_add_tag_pill_markup_normalized_to_bare_tag(tmp_path):
     # Workflowy may expose a rendered tag as '#<u>old</u>'; the merge
     # canonicalizes it to the bare '#old' form (Workflowy re-pills on
     # display). Locked here as INTENTIONAL, not a defect.
     store = _WireStore("A #<u>old</u>")
-    c = _make_client(store)
+    c = _make_client(store, tmp_path)
 
-    _run(c.workflowy_add_tag("n1", "#new"))
+    _run(c.workflowy_add_tag(NODE, "#new"))
 
     assert store.update_calls == ["A #old #new"]
 
 
-def test_add_tag_noop_when_present_no_write_semantic_response():
+def test_add_tag_noop_when_present_no_write_semantic_response(tmp_path):
     store = _WireStore("A &amp; B #x")
-    c = _make_client(store)
+    c = _make_client(store, tmp_path)
 
-    result = _run(c.workflowy_add_tag("n1", "#x"))
+    result = _run(c.workflowy_add_tag(NODE, "#x"))
 
     assert store.update_calls == []  # no API write at all
     assert result["no_op"] is True
@@ -205,13 +220,13 @@ def test_add_tag_noop_when_present_no_write_semantic_response():
     assert result["tags_already_present"] == ["#x"]
 
 
-def test_add_tag_entity_bearing_tag_detected_as_present():
+def test_add_tag_entity_bearing_tag_detected_as_present(tmp_path):
     # The decode applies to the trailing TAG region too, so idempotency
     # detection sees the semantic form of an entity-bearing tag.
     store = _WireStore("T #a&amp;b")
-    c = _make_client(store)
+    c = _make_client(store, tmp_path)
 
-    result = _run(c.workflowy_add_tag("n1", "#a&b"))
+    result = _run(c.workflowy_add_tag(NODE, "#a&b"))
 
     assert store.update_calls == []
     assert result["no_op"] is True
@@ -223,11 +238,11 @@ def test_add_tag_entity_bearing_tag_detected_as_present():
 # ---------------------------------------------------------------------------
 
 
-def test_remove_tag_entity_roundtrip():
+def test_remove_tag_entity_roundtrip(tmp_path):
     store = _WireStore("A &amp; B #x #y")
-    c = _make_client(store)
+    c = _make_client(store, tmp_path)
 
-    result = _run(c.workflowy_remove_tag("n1", "#y"))
+    result = _run(c.workflowy_remove_tag(NODE, "#y"))
 
     assert store.update_calls == ["A & B #x"]
     assert store.wire_name == "A &amp; B #x"
@@ -237,11 +252,11 @@ def test_remove_tag_entity_roundtrip():
     assert result["no_op"] is False
 
 
-def test_remove_tag_absent_tag_no_write():
+def test_remove_tag_absent_tag_no_write(tmp_path):
     store = _WireStore("A &amp; B #x")
-    c = _make_client(store)
+    c = _make_client(store, tmp_path)
 
-    result = _run(c.workflowy_remove_tag("n1", "#zzz"))
+    result = _run(c.workflowy_remove_tag(NODE, "#zzz"))
 
     assert store.update_calls == []
     assert result["no_op"] is True
@@ -254,11 +269,11 @@ def test_remove_tag_absent_tag_no_write():
 # ---------------------------------------------------------------------------
 
 
-def test_rename_tag_entity_roundtrip():
+def test_rename_tag_entity_roundtrip(tmp_path):
     store = _WireStore("A &amp; B #x")
-    c = _make_client(store)
+    c = _make_client(store, tmp_path)
 
-    result = _run(c.workflowy_rename_tag("n1", "#x", "#z"))
+    result = _run(c.workflowy_rename_tag(NODE, "#x", "#z"))
 
     assert store.update_calls == ["A & B #z"]
     assert store.wire_name == "A &amp; B #z"
@@ -268,12 +283,12 @@ def test_rename_tag_entity_roundtrip():
     assert result["no_op"] is False
 
 
-def test_rename_tag_then_add_never_compounds():
+def test_rename_tag_then_add_never_compounds(tmp_path):
     store = _WireStore("A &amp; B #x")
-    c = _make_client(store)
+    c = _make_client(store, tmp_path)
 
-    _run(c.workflowy_rename_tag("n1", "#x", "#z"))
+    _run(c.workflowy_rename_tag(NODE, "#x", "#z"))
     assert store.wire_name == "A &amp; B #z"
 
-    _run(c.workflowy_add_tag("n1", "#more"))
+    _run(c.workflowy_add_tag(NODE, "#more"))
     assert store.wire_name == "A &amp; B #z #more"

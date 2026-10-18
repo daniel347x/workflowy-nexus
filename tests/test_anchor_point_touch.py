@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from coherence_harness import make_boundary_capable, make_coherence_root, s04_raise_barrier
+from n05_region_harness import isolate_claim_scope
 from workflowy_mcp import server
 from workflowy_mcp.mcp_api_registry import dispatch_operation, validate_params
 from workflowy_mcp.models.node import WorkFlowyNode
@@ -109,6 +110,7 @@ def setup(monkeypatch, tmp_path, *, nodes=None, **server_kwargs):
     paths = make_coherence_root(tmp_path)
     monkeypatch.setattr(server, "_admission_coherence_paths", lambda: paths)
     client = make_boundary_capable(object.__new__(server.WorkFlowyClient), nodes=nodes)
+    isolate_claim_scope(client, tmp_path)
     fake = FakeServer(nodes, **server_kwargs)
     client.get_node = AsyncMock(side_effect=fake.get_node)
     client.update_node = AsyncMock(side_effect=fake.update_node)
@@ -528,10 +530,11 @@ def test_registry_describe_examples_and_top_level_description_teach_the_order():
                   "mapped_node_refused", "anchor_dock_refused", "HIGHER-priority",
                   "sealed program evidence"):
         assert token in returns, token
-    # U01 (spec [ap:XKQQUO] §5/DoD 4): the bounded-wait refusal code is declared
-    # on every affected mutation verb — the ONE vocabulary addition.
+    # U01 added the timeout code; N05 ([ap:4UUBNV] §6.8) adds the conflict
+    # and region codes on every affected mutation verb ([ap:ZU7ZWM]).
     assert set(spec.domain_error_codes) == {
         "duplicate_handles", "invalid_parameter_value", "mutation_serialization_timeout",
+        "mutation_serialization_conflict", "mutation_region_error",
     }
     index_line = next(line for line in registry.index_lines() if line.startswith("point.touch"))
     assert "workflowy_mutation" in index_line

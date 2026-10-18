@@ -40,9 +40,17 @@ from workflowy_mcp.client.api_client_nexus import (  # noqa: E402
     _compose_protected_name,
 )
 from workflowy_mcp.models.node import WorkFlowyNode  # noqa: E402
+from test_mutation_regions_n05_fences import legacy_region_fronts
 
 
-def _fake_node(node_id="uuid-1", name="Title", note=""):
+@pytest.fixture(autouse=True)
+def _region_boundary(monkeypatch, tmp_path):
+    legacy_region_fronts(monkeypatch, tmp_path,
+        nodes=[{"id": "11111111-1111-4111-8111-111111111111", "parent_id": None}],
+        entries=("_node_edit_core", "_node_mutate_leading_emoji_impl"))
+
+
+def _fake_node(node_id="11111111-1111-4111-8111-111111111111", name="Title", note=""):
     """A real WorkFlowyNode so model_copy/model_dump behave genuinely."""
     return WorkFlowyNode(id=node_id, name=name, note=note)
 
@@ -52,7 +60,7 @@ def _patch_boundary(monkeypatch, client):
     monkeypatch.setattr(server, "get_client", lambda: client)
     monkeypatch.setattr(server, "_rate_limiter", None)
 
-    async def _resolve(node_id, *, label, required=True):
+    async def _resolve(node_id, *, label, required=True, role=None):
         return node_id
 
     monkeypatch.setattr(server, "_resolve_mutator_node_id", _resolve)
@@ -360,7 +368,7 @@ def test_edit_name_with_tags_fails_loudly_with_zero_write(monkeypatch):
     _patch_boundary(monkeypatch, client)
 
     with pytest.raises(ProtectedNameViolation) as exc:
-        asyncio.run(server.edit_node("uuid-1", name="New #bar"))
+        asyncio.run(server.edit_node("11111111-1111-4111-8111-111111111111", name="New #bar"))
     assert exc.value.code == "tags_in_name_rejected"
     client.update_node.assert_not_called()
 
@@ -371,7 +379,7 @@ def test_edit_name_preserves_existing_tags_and_trident_drops(monkeypatch):
     client.update_node = AsyncMock(return_value=_fake_node(name="New title #foo"))
     _patch_boundary(monkeypatch, client)
 
-    asyncio.run(server.edit_node("uuid-1", name="New title"))
+    asyncio.run(server.edit_node("11111111-1111-4111-8111-111111111111", name="New title"))
     request = client.update_node.call_args[0][1]
     assert request.name == "New title #foo"
     client.get_node.assert_awaited_once()
@@ -383,7 +391,7 @@ def test_edit_name_plus_note_search_uses_one_live_get_and_one_write(monkeypatch)
     client.update_node = AsyncMock(return_value=_fake_node())
     _patch_boundary(monkeypatch, client)
 
-    asyncio.run(server.edit_node("uuid-1", name="New", note_search="alpha", note_replace="gamma"))
+    asyncio.run(server.edit_node("11111111-1111-4111-8111-111111111111", name="New", note_search="alpha", note_replace="gamma"))
     assert client.get_node.await_count == 1
     request = client.update_node.call_args[0][1]
     assert request.name == "New #foo"
@@ -398,7 +406,7 @@ def test_edit_name_plus_note_edits_uses_one_live_get_and_one_write(monkeypatch):
 
     asyncio.run(
         server.edit_node(
-            "uuid-1",
+            "11111111-1111-4111-8111-111111111111",
             name="New",
             note_edits=[{"search": "alpha", "replace": "gamma"}],
         )
@@ -418,7 +426,7 @@ def test_plain_note_only_edit_fetches_once_for_the_default_diff(monkeypatch):
     client.update_node = AsyncMock(return_value=_fake_node())
     _patch_boundary(monkeypatch, client)
 
-    result = asyncio.run(server.edit_node("uuid-1", note="brand new note"))
+    result = asyncio.run(server.edit_node("11111111-1111-4111-8111-111111111111", note="brand new note"))
     client.get_node.assert_awaited_once()
     client.update_node.assert_awaited_once()
     assert isinstance(result, str) and result.startswith("{")
@@ -432,7 +440,7 @@ def test_plain_note_only_edit_with_return_diff_false_fetches_nothing(monkeypatch
     client.update_node = AsyncMock(return_value=_fake_node())
     _patch_boundary(monkeypatch, client)
 
-    result = asyncio.run(server._node_edit_impl("uuid-1", note="brand new note", return_diff=False))
+    result = asyncio.run(server._node_edit_impl("11111111-1111-4111-8111-111111111111", note="brand new note", return_diff=False))
     client.get_node.assert_not_called()
     client.update_node.assert_awaited_once()
     assert isinstance(result, dict)
@@ -444,7 +452,7 @@ def test_layout_only_edit_does_not_fetch_for_name_protection(monkeypatch):
     client.update_node = AsyncMock(return_value=_fake_node())
     _patch_boundary(monkeypatch, client)
 
-    asyncio.run(server.edit_node("uuid-1", layout_mode="h1"))
+    asyncio.run(server.edit_node("11111111-1111-4111-8111-111111111111", layout_mode="h1"))
     client.get_node.assert_not_called()
     client.update_node.assert_awaited_once()
 
@@ -457,7 +465,7 @@ def test_wire_form_current_name_is_decoded_once_never_double_encoded(monkeypatch
     client.update_node = AsyncMock(return_value=_fake_node())
     _patch_boundary(monkeypatch, client)
 
-    asyncio.run(server._node_edit_core("uuid-1", _tag_transform=lambda tags: tags))
+    asyncio.run(server._node_edit_core("11111111-1111-4111-8111-111111111111", _tag_transform=lambda tags: tags))
     request = client.update_node.call_args[0][1]
     assert request.name == "AT&T Dock #wfy-ns"
 
@@ -469,7 +477,7 @@ def test_core_assign_channel_with_injected_snapshot_skips_get(monkeypatch):
     client.update_node = AsyncMock(return_value=_fake_node())
     _patch_boundary(monkeypatch, client)
 
-    asyncio.run(server._node_edit_core("uuid-1", _assign_ap_core="NEW123", _current_node=node))
+    asyncio.run(server._node_edit_core("11111111-1111-4111-8111-111111111111", _assign_ap_core="NEW123", _current_node=node))
     request = client.update_node.call_args[0][1]
     assert request.name == "[ap:NEW123] Name #tag"
     client.get_node.assert_not_called()
@@ -482,7 +490,7 @@ def test_core_remove_channel_with_injected_snapshot_skips_get(monkeypatch):
     client.update_node = AsyncMock(return_value=_fake_node())
     _patch_boundary(monkeypatch, client)
 
-    asyncio.run(server._node_edit_core("uuid-1", _remove_ap_id=True, _current_node=node))
+    asyncio.run(server._node_edit_core("11111111-1111-4111-8111-111111111111", _remove_ap_id=True, _current_node=node))
     request = client.update_node.call_args[0][1]
     assert request.name == "🔱 Name #tag"
     client.get_node.assert_not_called()
@@ -716,7 +724,7 @@ def test_update_emoji_impl_uses_one_read_one_write_and_preserves_regions(monkeyp
     client.update_node = AsyncMock(return_value=_fake_node())
     _patch_boundary(monkeypatch, client)
 
-    result = asyncio.run(server._node_update_emoji_impl("uuid-1", "✅"))
+    result = asyncio.run(server._node_update_emoji_impl("11111111-1111-4111-8111-111111111111", "✅"))
     assert client.get_node.await_count == 1
     assert client.update_node.await_count == 1
     request = client.update_node.call_args[0][1]
@@ -733,7 +741,7 @@ def test_update_emoji_impl_same_run_is_zero_write_noop(monkeypatch):
     client.update_node = AsyncMock()
     _patch_boundary(monkeypatch, client)
 
-    result = asyncio.run(server._node_update_emoji_impl("uuid-1", "✅"))
+    result = asyncio.run(server._node_update_emoji_impl("11111111-1111-4111-8111-111111111111", "✅"))
     assert client.get_node.await_count == 1
     client.update_node.assert_not_called()
     assert result["no_op"] is True
@@ -747,7 +755,7 @@ def test_update_emoji_impl_blank_without_existing_run_is_exact_zero_write(monkey
     client.update_node = AsyncMock()
     _patch_boundary(monkeypatch, client)
 
-    result = asyncio.run(server._node_update_emoji_impl("uuid-1", ""))
+    result = asyncio.run(server._node_update_emoji_impl("11111111-1111-4111-8111-111111111111", ""))
     assert client.get_node.await_count == 1
     client.update_node.assert_not_called()
     assert result["no_op"] is True
@@ -762,7 +770,7 @@ def test_update_emoji_impl_invalid_value_is_zero_write(monkeypatch):
     _patch_boundary(monkeypatch, client)
 
     with pytest.raises(ProtectedNameViolation) as exc:
-        asyncio.run(server._node_update_emoji_impl("uuid-1", "✅ done"))
+        asyncio.run(server._node_update_emoji_impl("11111111-1111-4111-8111-111111111111", "✅ done"))
     assert exc.value.code == "invalid_emoji_value"
     client.update_node.assert_not_called()
 
@@ -774,7 +782,7 @@ def test_prepend_emoji_impl_one_read_one_write_and_reports_added(monkeypatch):
     client.update_node = AsyncMock(return_value=_fake_node())
     _patch_boundary(monkeypatch, client)
 
-    result = asyncio.run(server._node_prepend_emoji_impl("uuid-1", "✅"))
+    result = asyncio.run(server._node_prepend_emoji_impl("11111111-1111-4111-8111-111111111111", "✅"))
     assert client.get_node.await_count == 1
     assert client.update_node.await_count == 1
     request = client.update_node.call_args[0][1]
@@ -792,7 +800,7 @@ def test_append_emoji_impl_one_read_one_write_and_reports_added(monkeypatch):
     client.update_node = AsyncMock(return_value=_fake_node())
     _patch_boundary(monkeypatch, client)
 
-    result = asyncio.run(server._node_append_emoji_impl("uuid-1", "✅"))
+    result = asyncio.run(server._node_append_emoji_impl("11111111-1111-4111-8111-111111111111", "✅"))
     assert client.get_node.await_count == 1
     assert client.update_node.await_count == 1
     request = client.update_node.call_args[0][1]
@@ -812,7 +820,7 @@ def test_insert_emoji_impl_blank_is_zero_write_loud_error(monkeypatch):
         _patch_boundary(monkeypatch, client)
 
         with pytest.raises(ProtectedNameViolation) as exc:
-            asyncio.run(impl("uuid-1", ""))
+            asyncio.run(impl("11111111-1111-4111-8111-111111111111", ""))
         assert exc.value.code == "invalid_emoji_value"
         client.update_node.assert_not_called()
 
@@ -1011,7 +1019,7 @@ def test_edit_name_preserves_existing_leading_emoji(monkeypatch):
     client.update_node = AsyncMock(return_value=_fake_node())
     _patch_boundary(monkeypatch, client)
 
-    asyncio.run(server.edit_node("uuid-1", name="New"))
+    asyncio.run(server.edit_node("11111111-1111-4111-8111-111111111111", name="New"))
     request = client.update_node.call_args[0][1]
     assert request.name == "[ap:K7M2QF] 📋 New #foo"
     client.get_node.assert_awaited_once()
@@ -1023,7 +1031,7 @@ def test_edit_impl_accepts_replace_emoji_and_clears_run(monkeypatch):
     client.update_node = AsyncMock(return_value=_fake_node())
     _patch_boundary(monkeypatch, client)
 
-    asyncio.run(server._node_edit_impl("uuid-1", name="New", replace_emoji=True))
+    asyncio.run(server._node_edit_impl("11111111-1111-4111-8111-111111111111", name="New", replace_emoji=True))
     request = client.update_node.call_args[0][1]
     assert request.name == "New"
 

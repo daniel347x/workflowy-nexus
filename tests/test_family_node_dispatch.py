@@ -451,13 +451,14 @@ def test_node_registry_metadata_examples_and_fastmcp_registration():
     }.isdisjoint(names)
 
 
-def test_node_move_reserved_inbox_bypasses_handle_resolution(monkeypatch):
+def test_node_move_reserved_inbox_bypasses_handle_resolution(monkeypatch, tmp_path):
     resolver_calls = []
     move_calls = []
+    resolved_node = "11111111-1111-4111-8111-111111111111"
 
-    async def resolve(value, *, label, required=True):
+    async def resolve(value, *, label, required=True, role=None):
         resolver_calls.append((value, label, required))
-        return "RESOLVED-NODE"
+        return resolved_node
 
     class Client:
         async def move_node(self, node_id, parent_id, position):
@@ -465,11 +466,20 @@ def test_node_move_reserved_inbox_bypasses_handle_resolution(monkeypatch):
             return True
 
     monkeypatch.setattr(server, "_resolve_mutator_node_id", resolve)
-    monkeypatch.setattr(server, "get_client", lambda: Client())
+    from coherence_harness import make_boundary_capable
+    from n05_region_harness import isolate_claim_scope
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
+    client = make_boundary_capable(Client(), nodes=[{"id": resolved_node, "parent_id": None}])
+    isolate_claim_scope(client, tmp_path)
+    monkeypatch.setattr(server, "get_client", lambda: client)
     monkeypatch.setattr(server, "_rate_limiter", None)
 
-    assert asyncio.run(server._node_move_impl("N", "INBOX", "bottom")) is True
+    async def move():
+        async with cache_operation_boundary(client, "inbox-fixture"):
+            return await server._node_move_impl("N", "INBOX", "bottom")
+
+    assert asyncio.run(move()) is True
     assert resolver_calls == [
         ("N", "workflowy_move_node (node_id)", True),
     ]
-    assert move_calls == [("RESOLVED-NODE", "inbox", "bottom")]
+    assert move_calls == [(resolved_node, "inbox", "bottom")]

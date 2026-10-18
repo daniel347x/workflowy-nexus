@@ -28,6 +28,7 @@ from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
@@ -1305,11 +1306,158 @@ def write_claim(
     validated = validate_claim(claim)
     path = claim_path_for(validated, jobs_root)
     atomic_writer(path, validated)
+    invalidate_interactive_carto_claims(jobs_root)
     return path
 
 
 def read_claim(path: str | os.PathLike[str]) -> dict[str, Any]:
     return validate_claim(_read_json(Path(path)))
+
+
+@dataclass(frozen=True)
+class _InteractiveClaimSnapshot:
+    """Complete read-only observation, never ownership or a liveness proof."""
+
+    claims: tuple[Mapping[str, Any], ...]
+    stamp: tuple[int, int, int] | None
+
+
+_INTERACTIVE_CLAIM_CACHE: dict[str, _InteractiveClaimSnapshot] = {}
+
+
+def _interactive_claim_paths(jobs_root=None) -> tuple[str, GovernancePaths]:
+    # Lexically canonical absolute paths require no filesystem probes. The
+    # actual root is the client's existing governor authority, not a guess.
+    root = Path(os.path.normcase(os.path.abspath(get_jobs_root(jobs_root))))
+    return str(root), governance_paths(root)
+
+
+def _claim_directory_stamp(path: Path) -> tuple[int, int, int] | None:
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_dev, stat.st_ino, stat.st_mtime_ns
+
+
+def _project_interactive_claim(payload: Any, path: Path) -> Mapping[str, Any]:
+    """Narrow footprint projection, independent of job-kind/schema metadata."""
+    from .mutation_lease_governance import MutationRegionError, _validate_uuid_text
+
+    problem = None
+    if not isinstance(payload, Mapping):
+        problem = "unreadable_or_non_object"
+    else:
+        account = payload.get("account_scope_id")
+        try:
+            root = _validate_uuid_text(payload.get("root_uuid"), "claim root_uuid")
+        except MutationRegionError:
+            problem = "unusable_root"
+        if not isinstance(account, str) or not _HEX_32_RE.fullmatch(account):
+            problem = "unusable_account"
+    if problem is not None:
+        return MappingProxyType({"_path": str(path), "_problem": problem})
+    return MappingProxyType({
+        "account_scope_id": account, "root_uuid": root,
+        "claim_id": str(payload.get("claim_id") or path.stem),
+        "job_id": str(payload.get("job_id") or path.stem), "_path": str(path),
+    })
+
+
+def _warn_interactive_claim_problems(claims: tuple[Mapping[str, Any], ...]) -> None:
+    for claim in claims:
+        if "_problem" in claim:
+            LOGGER.warning(
+                "Unclassifiable Cartographer claim artifact skipped by the interactive "
+                "region test: %s; Cartographer admission still refuses it until it is "
+                "inspected or removed.", claim["_path"],
+            )
+
+
+# @beacon[
+#   id=carto-governance@read-interactive-claims,
+#   role=read_interactive_carto_claims: interim read-only overlap observation,
+#   slice_labels=mci-lease-carto,mci-lock-plane,
+#   kind=ast,
+#   comment=Observes sorted claim footprints on a stamp change or invalidation; a warm hit costs one directory stat and no scan JSON mutex or liveness check; unclassifiable debris warns once per observation and is skipped until N07 retires this test and CUT-2B removes the memo.,
+# ]
+def read_interactive_carto_claims(jobs_root=None) -> tuple[Mapping[str, Any], ...]:
+    """Observe live claims without a sweep, mutex, job scan or status oracle.
+
+    A changing directory is observed once, not retried. That observation is
+    returned but not cached as stable; forked-worker read-to-send races remain
+    an explicit interim limitation until N07. This memo never owns a claim.
+    """
+    key, paths = _interactive_claim_paths(jobs_root)
+    try:
+        stamp = _claim_directory_stamp(paths.claims_dir)
+    except OSError:
+        claims = (_project_interactive_claim(None, paths.claims_dir),)
+        _warn_interactive_claim_problems(claims)
+        _INTERACTIVE_CLAIM_CACHE.pop(key, None)
+        return claims
+    existing = _INTERACTIVE_CLAIM_CACHE.get(key)
+    if existing is not None and existing.stamp == stamp:
+        return existing.claims
+    observed = []
+    if stamp is not None:
+        for path in sorted(paths.claims_dir.glob("*.lock.json")):
+            try:
+                payload = _read_json(path)
+            except FileNotFoundError:
+                continue
+            except Exception:
+                payload = None
+            observed.append(_project_interactive_claim(payload, path))
+    claims = tuple(observed)
+    _warn_interactive_claim_problems(claims)
+    try:
+        unchanged = _claim_directory_stamp(paths.claims_dir) == stamp
+    except OSError:
+        unchanged = False
+    if unchanged:
+        _INTERACTIVE_CLAIM_CACHE[key] = _InteractiveClaimSnapshot(claims, stamp)
+    else:
+        _INTERACTIVE_CLAIM_CACHE.pop(key, None)
+    return claims
+
+
+def invalidate_interactive_carto_claims(jobs_root=None) -> None:
+    key, _paths = _interactive_claim_paths(jobs_root)
+    _INTERACTIVE_CLAIM_CACHE.pop(key, None)
+
+
+def publish_interactive_carto_claims(sweep: SweepResult, *, jobs_root=None) -> None:
+    """Publish only the existing event-loop sweep's claim projection.
+
+    Known unclassifiable claim paths are projected too: an unknown schema or
+    job label may still carry a usable footprint. No Q3/tombstone broadening,
+    directory enumeration or additional sweep is performed here.
+    """
+    key, paths = _interactive_claim_paths(jobs_root)
+    observed = [
+        _project_interactive_claim(claim, claim_path_for(claim, paths.jobs_root))
+        for claim in sweep.live_claims
+    ]
+    for artifact in sorted(set(sweep.unclassifiable_artifacts)):
+        path = Path(os.path.normcase(os.path.abspath(artifact)))
+        if path.parent != paths.claims_dir or not path.name.endswith(".lock.json"):
+            continue
+        try:
+            payload = _read_json(path)
+        except FileNotFoundError:
+            continue
+        except Exception:
+            payload = None
+        observed.append(_project_interactive_claim(payload, path))
+    claims = tuple(observed)
+    _warn_interactive_claim_problems(claims)
+    try:
+        stamp = _claim_directory_stamp(paths.claims_dir)
+    except OSError:
+        _INTERACTIVE_CLAIM_CACHE.pop(key, None)
+    else:
+        _INTERACTIVE_CLAIM_CACHE[key] = _InteractiveClaimSnapshot(claims, stamp)
 
 
 def build_tombstone_from_claim(
@@ -1850,6 +1998,7 @@ def _finalize_claim_locked_outcome(
             "no claim or tombstone was changed."
         )
         report(message)
+        invalidate_interactive_carto_claims(jobs_root)
         return CleanupAttemptResult("already_absent", (), message)
     if len(matches) != 1 or unreadable:
         artifact_paths = tuple([str(path) for path, _claim in matches] + unreadable)
@@ -1870,6 +2019,7 @@ def _finalize_claim_locked_outcome(
     try:
         current = read_claim(claim_path)
     except FileNotFoundError:
+        invalidate_interactive_carto_claims(jobs_root)
         return CleanupAttemptResult("already_absent", artifact_paths)
     except Exception as exc:
         message = f"finalize_claim could not re-read '{claim_path}': {exc}"
@@ -1899,6 +2049,7 @@ def _finalize_claim_locked_outcome(
         # be released on the stale snapshot's authority.
         latest = read_claim(claim_path)
     except FileNotFoundError:
+        invalidate_interactive_carto_claims(jobs_root)
         return CleanupAttemptResult("already_absent", artifact_paths)
     except Exception as exc:
         message = f"finalize_claim could not re-read before delete '{claim_path}': {exc}"
@@ -1915,11 +2066,13 @@ def _finalize_claim_locked_outcome(
     try:
         remover(claim_path)
     except FileNotFoundError:
+        invalidate_interactive_carto_claims(jobs_root)
         return CleanupAttemptResult("already_absent", artifact_paths)
     except Exception as exc:
         message = f"finalize_claim could not delete '{claim_path}': {exc}"
         report(message, error=True)
         return CleanupAttemptResult("blocked", artifact_paths, message)
+    invalidate_interactive_carto_claims(jobs_root)
     return CleanupAttemptResult("released", artifact_paths)
 
 
@@ -3624,7 +3777,7 @@ def _validated_continuation_parent(
 #   role=admit_carto_job_locked,
 #   slice_labels=mci-lease-carto,
 #   kind=ast,
-#   comment=Cartographer admission with one synchronous held-node-lock consult against the current view; head-currency, claim/Q3 overlap and cooldown gates remain.,
+#   comment=One synchronous typed held-region consult against the current view; head-currency, claim/Q3 overlap and cooldown gates remain.,
 # ]
 def admit_carto_job_locked(
     *,
@@ -3649,9 +3802,9 @@ def admit_carto_job_locked(
 ) -> dict[str, Any]:
     """Run the complete admission decision while admission.mutex is held.
 
-    CUT-1: one synchronous consult of the process-local held-node-lock
-    snapshot rehydrates every key against the caller's current adopted view.
-    This is admission-time protection only, with no lifetime hold. The kept
+    One synchronous typed held-region consult rehydrates every real key
+    against the holders' single publisher-current view, not an older caller
+    pin. This remains an admission decision, with no job lifetime hold. The kept
     head-currency gate refuses a footprint whose topology basis predates the
     current manifest head (the caller then adopts + re-derives + retries).
     """
@@ -3727,17 +3880,23 @@ def admit_carto_job_locked(
             )
         raise AdmissionRefusal("overlap_conflict", message, conflict=dict(active))
 
-    # Admission-time only; continuation co-claims do not exempt held keys.
-    from .mutation_locks import registry_held_keys
+    # One synchronous typed consult; continuation co-claims never exempt it.
+    from .mutation_locks import registry_held_regions
 
-    held = registry_held_keys()
-    if held:
+    held = registry_held_regions()
+    if held.regions:
         from .mutation_lease_governance import (
             MutationRegionError,
-            build_region_exact_node,
+            ReservedMutationParent,
             mutation_regions_intersect_carto_claim,
+            rehydrate_ancestor_chain,
+            region_display_key,
         )
 
+        regions = tuple(r for r in held.regions if r.kind != "ap_core" and not isinstance(r.key, ReservedMutationParent))
+    else:
+        regions = ()
+    if regions:
         if live_mutation_lease_view is None:
             raise AdmissionRefusal(
                 "governance_state_unclassifiable",
@@ -3745,16 +3904,28 @@ def admit_carto_job_locked(
                 "for chain rehydration; refusing to admit on unproved topology. "
                 "Retry with a current admission view.",
             )
-        regions = []
-        for key in sorted(held):
+        if not held.authority_consistent or held.view is None:
+            raise AdmissionRefusal(
+                "governance_state_unclassifiable",
+                "Held mutation regions have no single current cache authority; retry with the daemon's current admission view.",
+            )
+        current_view = held.view.nodes_by_id
+        candidate_display = normalized_footprint.get("path") or normalized_footprint["root_uuid"]
+        for region in regions:
+            key, display = region.key, region_display_key(region)
             try:
-                regions.append(build_region_exact_node(key, cache_by_id=live_mutation_lease_view))
+                rehydrate_ancestor_chain(key, current_view)
             except MutationRegionError:
+                message = (
+                    f"Held mutation lock '{display}' cannot be placed in the current "
+                    f"admission view for CARTO candidate '{candidate_display}'; retry shortly (refuse, never queue)."
+                    if region.kind == "exact_node" else
+                    f"Held mutation region '{region.kind}:{display}' cannot be placed in the current admission view "
+                    f"for CARTO candidate '{candidate_display}'; retry shortly (refuse, never queue)."
+                )
                 raise AdmissionRefusal(
                     "overlap_conflict",
-                    f"Held mutation lock '{key[:8]}' cannot be placed in the current "
-                    f"admission view for CARTO candidate '{normalized_footprint.get('path') or normalized_footprint['root_uuid']}'; "
-                    "retry shortly (refuse, never queue).",
+                    message,
                     retry_after=float(mutation_lease_retry_after_seconds),
                     conflict={
                         "owner_kind": "mutation_lock", "node_id": key, "region": None,
@@ -3762,17 +3933,21 @@ def admit_carto_job_locked(
                     },
                 )
         region = mutation_regions_intersect_carto_claim(
-            regions, candidate, cache_by_id=live_mutation_lease_view
+            regions, candidate, cache_by_id=current_view
         )
         if region is not None:
+            display = region_display_key(region)
+            message = (
+                f"Active mutation lock '{display}' overlaps CARTO candidate '{candidate_display}'; retry shortly (refuse, never queue)."
+                if region.kind == "exact_node" else
+                f"Active mutation region '{region.kind}:{display}' overlaps CARTO candidate '{candidate_display}'; retry shortly (refuse, never queue)."
+            )
             raise AdmissionRefusal(
                 "overlap_conflict",
-                f"Active mutation lock '{region.node_uuid[:8]}' overlaps CARTO candidate "
-                f"'{normalized_footprint.get('path') or normalized_footprint['root_uuid']}'; "
-                "retry shortly (refuse, never queue).",
+                message,
                 retry_after=float(mutation_lease_retry_after_seconds),
                 conflict={
-                    "owner_kind": "mutation_lock", "node_id": region.node_uuid,
+                    "owner_kind": "mutation_lock", "node_id": region.key,
                     "region": region.to_dict(),
                 },
             )

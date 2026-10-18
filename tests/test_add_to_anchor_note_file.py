@@ -29,6 +29,7 @@ including the note_file normalization -- runs unmodified.
 import asyncio
 import os
 import sys
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -41,6 +42,9 @@ from workflowy_mcp import server  # noqa: E402
 from workflowy_mcp.client import api_client_nexus as nx  # noqa: E402
 from workflowy_mcp.client.api_client_nexus import WorkFlowyClientNexus  # noqa: E402
 from workflowy_mcp.models import NetworkError  # noqa: E402
+from coherence_harness import make_boundary_capable
+from n05_region_harness import isolate_claim_scope
+from workflowy_mcp.tool_path_resolution import resolve_tool_path
 
 _PARENT = "aaaaaaaa-1111-2222-3333-444444444444"
 
@@ -281,19 +285,30 @@ def _server_tool_fn():
     return fn if callable(fn) else tool
 
 
-def test_server_wrapper_forwards_note_file_verbatim(monkeypatch):
-    fake = _RecordingAnchorClient()
+def test_server_wrapper_forwards_note_file_verbatim(monkeypatch, tmp_path):
+    # [ap:MJ8II8]: the exact frozen payload replaces the raw-file snapshot.
+    path = tmp_path / "note.md"
+    path.write_text("# Heading\n\nBody", encoding="utf-8")
+    fake = make_boundary_capable(_RecordingAnchorClient(), nodes=[{"id": _PARENT, "parent_id": None}])
+    isolate_claim_scope(fake, tmp_path)
     monkeypatch.setattr(server, "get_client", lambda: fake)
+    monkeypatch.setattr(server, "_resolve_generic_node_handle", AsyncMock(return_value=_PARENT))
+    reader = Mock(wraps=nx._read_note_file_text)
+    monkeypatch.setattr(nx, "_read_note_file_text", reader)
     res = _run(_server_tool_fn()(
         parent_uuid=_PARENT,
-        note_file="E:\\tmp\\note.md",
+        note_file=str(path),
     ))
-    assert res == {"success": True}
+    assert res == {"success": True, "_source": {"note_file": {
+        "path": str(path), "node_name": "note", "note_chars": len("# Heading\n\nBody"),
+        "ap_id_transformed": False, "name_override": False,
+    }}, "path_record": resolve_tool_path(str(path), param="note_file", context="add_to_anchor", direction="read").as_dict()}
     assert len(fake.calls) == 1
     kw = fake.calls[0]
-    assert kw["note_file"] == "E:\\tmp\\note.md"
-    assert kw["nodes"] is None
+    assert kw["nodes"] == [{"name": "note", "note": "# Heading\n\nBody"}]
+    assert not {"note_file", "name", "content"}.intersection(kw)
     assert kw["parent_uuid"] == _PARENT
+    reader.assert_called_once_with(str(path), context="add_to_anchor")
 
 
 def test_server_wrapper_rejects_both_and_neither_before_delegation(monkeypatch):

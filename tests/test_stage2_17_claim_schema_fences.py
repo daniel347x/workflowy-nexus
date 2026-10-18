@@ -137,9 +137,10 @@ async def mid_operation_readmit(client, snapshot):
 #   role=test_rebase_seam_fence_catches_injected_production_bypass,
 #   slice_labels=mci-harness-tests,
 #   kind=ast,
+#   comment=Planted mid-operation W4 bypasses still fail outside mutation_region_locks; only that named orchestrator in mutation_locks.py may use the retained seams.,
 # ]
 def test_rebase_seam_fence_catches_injected_production_bypass():
-    """Every call rejects, even inside operation_cache; definitions are clean."""
+    """Non-orchestrator calls reject even inside operation_cache; definitions are clean."""
     for rel in ("workflowy_mcp/server.py", "workflowy_mcp/new.py", "workflowy_mcp/coherence/operation_cache.py"):
         offenders = _offenders_in([(rel, _PROHIBITED_REBASE_SHAPE)])
         assert any("rebase_during_admission" in hit for hit in offenders)

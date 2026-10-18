@@ -277,18 +277,25 @@ class ServerConfig(BaseSettings):
         3, description="Maximum retry attempts", alias="WORKFLOWY_MAX_RETRIES"
     )
 
-    # U01 same-node mutation sequencing (spec [ap:XKQQUO] §5/§6.6): the
-    # bounded wait for per-node mutation-lock acquisition. On expiry the call
-    # fails typed (mutation_serialization_timeout with retry_after) — refuse,
-    # never queue (I3). Sized above p99(hold) × realistic contention depth.
+    # One lengthenable budget for the whole typed-region acquisition and its
+    # one replacement, never a hold-duration limit or an ownership expiry.
     mutation_lock_acquire_timeout_seconds: float = Field(
         60.0,
         description=(
-            "Bounded wait in seconds for per-node mutation lock acquisition "
-            "(same-node mutation sequencing); a contended acquisition that "
-            "exceeds it fails typed and retryable"
+            "Single total typed-region acquisition wait budget in seconds, "
+            "including one re-acquisition; lengthenable and never a hold-duration "
+            "limit. Exhaustion refuses the call with typed retry guidance"
         ),
         alias="mutationLockAcquireTimeoutSeconds",
+        gt=0,
+    )
+    mutation_lock_long_lived_retry_after_seconds: float = Field(
+        60.0,
+        description=(
+            "Positive retry advice when a declared long-lived holder or live CARTO "
+            "claim has no useful completion estimate; never expires, releases or kills a holder"
+        ),
+        alias="mutationLockLongLivedRetryAfterSeconds",
         gt=0,
     )
 

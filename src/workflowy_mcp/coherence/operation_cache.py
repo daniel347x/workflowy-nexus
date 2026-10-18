@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import inspect
 import secrets
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, contextmanager
@@ -213,7 +214,7 @@ async def capture_operation_cache(
 
 
 # ---------------------------------------------------------------------------
-# Dormant admission-phase seams (§12.4) — zero production calls; retained for N05
+# Admission proof seams — only the typed-region orchestrator may call them
 # ---------------------------------------------------------------------------
 
 
@@ -222,24 +223,47 @@ async def capture_operation_cache(
 #   role=establish_admission_snapshot,
 #   slice_labels=mci-cache-rebase,
 #   kind=ast,
+#   comment=Returns the existing same-authority operation boundary without adoption or suspension; the typed-region orchestrator is the sole production caller.,
 # ]
 async def establish_admission_snapshot(
     client: Any, label: str, *, cancel_check: Any = None
 ) -> OperationCacheSnapshot:
-    """S05 §12.4: capture + SET the task-local snapshot WITHOUT a reset hook.
+    """Reuse the existing same-authority boundary, without another adoption.
 
-    Dormant with zero production calls after CUT-1; retained for N05 to
-    decide reuse or deletion. This seam leaves the snapshot active rather
-    than resetting it on boundary exit. A snapshot for the SAME cache
-    authority is returned unchanged, with no second adoption.
+    Region admission is not a second boundary. ``cancel_check`` is retained
+    for the stable seam signature; unchanged-view admission does not run it.
     """
 
     existing = _OPERATION_CACHE_SNAPSHOT.get()
     if existing is not None and existing.owner is _authority_identity(client):
         return existing
-    snapshot = await capture_operation_cache(client, label, cancel_check=cancel_check)
-    _OPERATION_CACHE_SNAPSHOT.set(snapshot)
-    return snapshot
+    raise CacheViewError("typed-region admission requires an existing same-authority operation boundary")
+
+
+def _capture_current_admission_snapshot(
+    client: Any, basis: OperationCacheSnapshot,
+) -> OperationCacheSnapshot:
+    """Capture publisher-current topology without adoption or a cache copy.
+
+    Boundary status, operation identity and archive context belong to the
+    existing boundary, not to a new live manifest/barrier read.
+    """
+    if basis.owner is not _authority_identity(client):
+        raise CacheViewError("admission proof belongs to a different cache authority")
+    welded = getattr(client, "_capture_view_and_dirty", None)
+    if callable(welded):
+        view, dirty_ids = welded()
+    else:
+        publisher = _authority_identity(client)
+        if not isinstance(publisher, CacheViewPublisher):
+            raise CacheViewError("admission proof requires a cache publisher")
+        view, dirty_ids = publisher.capture(), frozenset()
+    if is_unpopulated_view(view):
+        raise CoherenceStateMissingError("admission view is unpopulated; run system.cache.refresh before retrying")
+    return replace(
+        basis, view=view, nodes_export=view.nodes_export, nodes_by_id=view.nodes_by_id,
+        dirty_ids=frozenset(dirty_ids),
+    )
 
 
 # @beacon[
@@ -247,38 +271,38 @@ async def establish_admission_snapshot(
 #   role=rebase_during_admission,
 #   slice_labels=mci-cache-rebase,
 #   kind=ast,
+#   comment=Captures publisher-current proof topology or installs the exact already-proved snapshot; nested and later per-item admissions are proof-only without repinning execution or re-adopting.,
 # ]
 async def rebase_during_admission(
-    client: Any, label: str, *, cancel_check: Any = None
+    client: Any, label: str, *, snapshot: OperationCacheSnapshot | None = None,
+    install: bool = True, cancel_check: Any = None,
 ) -> OperationCacheSnapshot:
-    """S05 §12.4 / W2: the ONE narrow admission-phase rebase seam (A1/A1b).
+    """Rebase ownership proof without silently importing execution content.
 
-    Dormant with zero production calls after CUT-1; retained for N05 to
-    decide reuse or deletion, not a general mid-operation adoption API.
-    Re-adopts the manifest head ONCE and replaces the active task-local
-    admission snapshot with a same-operation-id snapshot carrying the fresh
-    view, dirty set, owner, captured boundary status and archive context.
+    The first top-level region admission may install its exact proved view.
+    Nested/later admissions request ``install=False``. Supplied proofs are
+    validated and reused byte-for-byte, never recaptured after validation.
     """
 
-    snapshot = _OPERATION_CACHE_SNAPSHOT.get()
-    if snapshot is None:
+    basis = _OPERATION_CACHE_SNAPSHOT.get()
+    if basis is None or basis.owner is not _authority_identity(client):
         raise CacheViewError(
             "rebase_during_admission requires an active admission-phase "
             "operation snapshot in this task"
         )
-    fresh = await capture_operation_cache(client, label, cancel_check=cancel_check)
-    rebased = OperationCacheSnapshot(
-        operation_id=snapshot.operation_id,
-        label=snapshot.label,
-        view=fresh.view,
-        nodes_export=fresh.nodes_export,
-        nodes_by_id=fresh.nodes_by_id,
-        dirty_ids=fresh.dirty_ids,
-        owner=snapshot.owner,
-        boundary_status=fresh.boundary_status,
-        archive=snapshot.archive,
-    )
-    _OPERATION_CACHE_SNAPSHOT.set(rebased)
+    if snapshot is None:
+        if cancel_check is not None:
+            checked = cancel_check()
+            if inspect.isawaitable(checked):
+                await checked
+        # A yielding cancellation check always precedes the fresh capture.
+        rebased = _capture_current_admission_snapshot(client, basis)
+    else:
+        if snapshot.operation_id != basis.operation_id or snapshot.owner is not basis.owner:
+            raise CacheViewError("admission snapshot is not a proof for this operation/cache authority")
+        rebased = snapshot
+    if install:
+        _OPERATION_CACHE_SNAPSHOT.set(rebased)
     return rebased
 
 
@@ -286,7 +310,7 @@ async def rebase_during_admission(
 #   id=coherence@operation-boundary,
 #   slice_labels=ra-coherence,ra-workflowy-cache,mci-cache-boundary,
 #   kind=ast,
-#   comment=S03 operation-boundary authority (§7): one adoption per cache-backed operation via a ContextVar snapshot; nested reuse; cancellation-safe set/reset; create_isolated_context_task clears the snapshot for NEW-operation spawns (asyncio.create_task copies context by default); publish_local_cache_view COW bridge with task-scoped read-your-writes overlay (§6.3/W1). The admission-phase seams establish_admission_snapshot / rebase_during_admission are dormant with zero production calls after CUT-1, retained for N05.,
+#   comment=One adoption per cache-backed boundary with nested reuse and cancellation-safe reset; the typed-region orchestrator may finalize the first execution admission then uses proof-only snapshots for nested and later per-item admissions; isolated new operations clear both ContextVars and the existing COW bridge retains read-your-writes.,
 # ]
 @asynccontextmanager
 async def cache_operation_boundary(

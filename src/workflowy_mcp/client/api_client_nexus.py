@@ -13221,7 +13221,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ add_to_anchor(self, parent_uuid: str, nodes, tags, note_file, content, name),
     #   slice_labels=ra-workflowy-cache,nexus-path-resolution-logic,
     #   kind=ast,
-    #   comment=Guarded capture wrapper around workflowy_etch: etch one or many nodes under an anchor (parent_uuid) AFTER the shared placement guard (_anchor_target_guard_error) confirms the target is not a FOLDER and not a NON-Markdown mapped file. Fails CLOSED on an uncached parent. Surfaces a mapped_subtree F12+3 advisory when the parent is a Markdown file / inside Markdown. This is the ONLY value-add over calling workflowy_etch directly (the guard); dialect-neutral by design (the anchor's dialect -- todo/note/brainstorm/etc -- is unknown at call time). THREE payload forms, EXACTLY ONE required (loud on both/neither -- deliberately unlike workflowy_etch's nodes_file, which silently WINS over inline nodes): `nodes` (an ETCH forest) XOR `note_file` (an absolute-path UTF-8 text file -> exactly ONE node: file STEM = NAME, raw text = NOTE, normalized at the edge via _node_payload_from_note_file so the funnel is untouched; filename-embedded #tags REJECTED -- tags must go through tags=; a leading '[ap_CORE]' filename handle is canonicalized to '[ap:CORE]') XOR `content` (a raw string -- write_file-parity -- with REQUIRED `name`; normalized at the edge via _node_payload_from_content into ONE node: name = NAME verbatim, content = NOTE verbatim; a trailing #tag in name is ALLOWED since it is directly authored). OPTIONAL `name` with note_file: overrides the stem as the node name (stem-derived tag-region check + AP-ID transform SKIPPED).,
+    #   comment=Guarded nodes/note_file/content capture keeps placement XOR naming provenance and fresh-root tag policy; the optional default-None fresh_root_hold is forwarded unchanged to ETCH's recursion hook and this intermediate method acquires nothing itself.,
     # ]
     async def add_to_anchor(
         self,
@@ -13234,8 +13234,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         name: str | None = None,
         auto_expand_postfix: str | None = None,
         postfix_words: list[str] | None = None,
+        fresh_root_hold=None,
     ) -> dict[str, Any]:
         """Etch node(s) under an anchor, guarded against bad placement.
+
+        ``fresh_root_hold`` is a default-None pure pass-through to ETCH's
+        fresh top-level recursion hook; this wrapper acquires nothing itself.
 
         Thin guarded wrapper over ``workflowy_etch``. It classifies
         ``parent_uuid`` against the Cartographer file/folder map (live, via the
@@ -13410,7 +13414,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             _parsed_forest if isinstance(_parsed_forest, list) else None
         )
 
-        result = await self.workflowy_etch(parent_uuid, nodes)
+        result = await self.workflowy_etch(
+            parent_uuid, nodes,
+            **({"fresh_root_hold": fresh_root_hold} if fresh_root_hold is not None else {}),
+        )
         if isinstance(result, dict) and _note_file_meta is not None:
             # I5/§5: the ONE path_record is a uniform TOP-LEVEL key on every
             # ack that consumed a path; `_source.note_file` keeps exactly its

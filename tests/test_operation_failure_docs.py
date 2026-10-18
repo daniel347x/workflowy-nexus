@@ -251,6 +251,8 @@ def test_real_nested_validators_keep_diagnostic_and_get_full_docs(monkeypatch, t
     client = make_boundary_capable(object.__new__(server.WorkFlowyClient), nodes=[
         {"id": PARENT, "name": "Parent", "note": "unchanged", "parent_id": None},
     ])
+    from n05_region_harness import isolate_claim_scope
+    isolate_claim_scope(client, tmp_path)
     client._log_to_file = lambda *a, **k: None
     client.get_node = AsyncMock(side_effect=AssertionError("no live GET"))
     client.create_node = AsyncMock(side_effect=AssertionError("no create"))

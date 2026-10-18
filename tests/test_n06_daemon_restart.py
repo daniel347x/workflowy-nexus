@@ -302,7 +302,8 @@ def test_actual_governor_wait_send_and_publication_stay_in_the_same_admitted_ope
     class FakeClient:
         pass
     client = FakeClient()
-    make_boundary_capable(client, nodes=[{"id": "n06-governed", "nm": "fake", "parent_id": None}])
+    lock_uuid = "06060606-0000-4000-8000-000000000001"
+    make_boundary_capable(client, nodes=[{"id": lock_uuid, "nm": "fake", "parent_id": None}])
     monkeypatch.setattr(server, "_client", client)
 
     async def run():
@@ -311,6 +312,8 @@ def test_actual_governor_wait_send_and_publication_stay_in_the_same_admitted_ope
         sent, publish = asyncio.Event(), asyncio.Event()
         clock = Clock()
         governor = CartoWriteGovernor(account_scope_id="e" * 32, jobs_root=isolated_controller_environment.root / "governor", clock=clock)
+        client._write_governor = governor
+        client.api_key = "n06-fake-key-never-connect"
         ctl = controller(exit_callback=lambda: exits.append("exit"))
         lifecycle.set_active_lifecycle(ctl)
         ctl.register_drain_probe("node_locks", server._node_locks_drain_busy)
@@ -326,7 +329,7 @@ def test_actual_governor_wait_send_and_publication_stay_in_the_same_admitted_ope
             async with server._mcp_operation_boundary("n06-governed"):
                 ticket = await governor.acquire_write_slot("n06-governed", sleep_fn=ticket_sleep)
                 assert ticket.slot_at == clock.now
-                async with mutation_locks.mutation_node_locks("n06-governed"):
+                async with mutation_locks.mutation_node_locks(lock_uuid, client=client):
                     effects.append("sent")
                     sent.set()
                     await publish.wait()
@@ -580,10 +583,18 @@ def test_real_bulk_task_finishes_current_group_then_finalizes_before_claim_relea
             async def refresh_file_node_beacons(self, **kwargs):
                 order.append("refresh:" + kwargs["file_node_id"])
                 return {"success": True, "nodes_updated": 1}
-        client = make_boundary_capable(FakeClient(), nodes=nodes)
+        lock_uuid = "06060606-0000-4000-8000-000000000002"
+        client = make_boundary_capable(FakeClient(), nodes=[
+            *nodes, {"id": lock_uuid, "name": "drain-probe", "parent_id": None},
+        ])
+        from types import SimpleNamespace
+        client.api_key = FAKE_KEY
+        client._write_governor = SimpleNamespace(paths=SimpleNamespace(
+            jobs_root=jobs, account_scope_id=scope,
+        ))
         monkeypatch.setattr(server, "get_client", lambda: client)
         async def effects(*, summary, file_name, cancel_check, **kwargs):
-            async with mutation_locks.mutation_node_locks("n06-test-node"):
+            async with mutation_locks.mutation_node_locks(lock_uuid, client=client):
                 order.append("write:" + file_name)
                 started.set()
                 await finish_write.wait()
