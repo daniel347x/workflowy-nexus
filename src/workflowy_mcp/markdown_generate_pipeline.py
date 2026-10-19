@@ -41,6 +41,7 @@ def _now_iso() -> str:
 #   role=_read_job_payload,
 #   slice_labels=carto-rev-markdown-full,
 #   kind=ast,
+#   comment=Reads one explicit legacy or daemon job artifact; daemon callers invoke it only through the joined data phase.,
 # ]
 def _read_job_payload(job_file: str) -> dict[str, Any]:
     """Read the CARTO job JSON from disk."""
@@ -53,6 +54,7 @@ def _read_job_payload(job_file: str) -> dict[str, Any]:
 #   role=_write_job_payload,
 #   slice_labels=carto-rev-markdown-full,
 #   kind=ast,
+#   comment=Retains the guarded atomic best-effort status merge; daemon callers pass an owned value snapshot through a joined artifact phase rather than a live task context.,
 # ]
 def _write_job_payload(job_file: str, payload: dict[str, Any]) -> None:
     """Write the CARTO job JSON to disk (best-effort).
@@ -84,6 +86,7 @@ def _write_job_payload(job_file: str, payload: dict[str, Any]) -> None:
 #   role=_append_log,
 #   slice_labels=carto-rev-markdown-full,
 #   kind=ast,
+#   comment=Appends one explicit-path best-effort timestamped log line; daemon pipeline calls join the data writer and never send a loop callback into a worker.,
 # ]
 def _append_log(log_file: str | None, message: str) -> None:
     """Append a timestamped line to the job log file (best-effort)."""
@@ -101,20 +104,120 @@ def _append_log(log_file: str | None, message: str) -> None:
 #   role=_set_phase,
 #   slice_labels=carto-rev-markdown-full,
 #   kind=ast,
+#   comment=Updates only the owning task phase and timestamp before joining status then log artifacts in their original order.,
 # ]
-def _set_phase(
+async def _set_phase(
     job_file: str,
     job: dict[str, Any],
     log_file: str | None,
     phase: str,
     message: str,
 ) -> None:
-    """Update job's current_phase and write a log line."""
+    """Update loop-owned phase state, then join its ordered artifact writes."""
     progress = job.setdefault("progress", {})
     progress["current_phase"] = phase
     job["updated_at"] = _now_iso()
-    _write_job_payload(job_file, job)
-    _append_log(log_file, f"[phase={phase}] {message}")
+    await _persist_markdown_job(job_file, job)
+    await _log_markdown_job(log_file, f"[phase={phase}] {message}")
+
+
+def _markdown_job_snapshot(job):
+    """Detach fixed-shape loop state; owned result lists cannot change while joined."""
+    return {**job, "progress": dict(job.get("progress") or {}),
+            "result_summary": dict(job.get("result_summary") or {})}
+
+
+# @beacon[
+#   id=carto-runtime@markdown-job-artifact,
+#   slice_labels=ra-carto-jobs,carto-rev-markdown-full,
+#   kind=ast,
+#   comment=Reads or serializes explicit Markdown job artifacts and best-effort logs from owned value snapshots off-loop; phase counters and arbitrary callbacks stay in the owning task and every disk future is joined in order.,
+# ]
+def _markdown_job_artifact(operation, path, value=None):
+    """Data-only artifact work; never receives a task, client or callback."""
+    if operation == "read":
+        return _read_job_payload(path)
+    if operation == "status":
+        return _write_job_payload(path, value)
+    if operation == "log":
+        return _append_log(path, value)
+    raise ValueError(f"Unknown Markdown artifact operation: {operation}")
+
+
+async def _persist_markdown_job(job_file, job):
+    await run_carto_cpu("markdown-artifact:status", _markdown_job_artifact,
+                        "status", job_file, _markdown_job_snapshot(job))
+
+
+async def _log_markdown_job(log_file, message):
+    await run_carto_cpu("markdown-artifact:log", _markdown_job_artifact,
+                        "log", log_file, message)
+
+
+def _markdown_warning_artifact(operation, log_file, file_path, warnings, dedup=None):
+    """Own warning-list traversal/formatting and ordered best-effort disk output."""
+    warnings = list(warnings)
+    if operation == "deduplicate":
+        try:
+            if dedup.get("error"):
+                _append_log(log_file, f"WARNING: duplicate-beacon-id disambiguation could not run: {dedup.get('error')}")
+                warnings.append({
+                    "type": "duplicate_beacon_id_disambiguation_failed",
+                    "name": os.path.basename(file_path), "error": str(dedup.get("error")),
+                    "md_path": None, "operation": None,
+                })
+            elif dedup.get("changed"):
+                renamed_count = int(dedup.get("renamed_count") or 0)
+                dup_groups = dedup.get("duplicates") or []
+                _append_log(log_file,
+                    f"WARNING: repaired {renamed_count} duplicate beacon id(s) "
+                    f"in {os.path.basename(file_path)} across {len(dup_groups)} "
+                    f"id group(s) (rewrote all-but-first with a --dupN postfix). "
+                    f"This file was carrying an intra-file duplicate beacon id "
+                    f"that would make F12+1 non-idempotent; the duplicates have "
+                    f"been disambiguated on disk.")
+                for group in dup_groups:
+                    try:
+                        renamed_to = ", ".join(str(row.get("to")) for row in (group.get("renamed") or []))
+                        _append_log(log_file,
+                            f"  duplicate-id repair: id={group.get('beacon_id')!r} "
+                            f"appeared {group.get('count')}x -> renamed extras to: {renamed_to}")
+                    except Exception:
+                        pass
+                for group in dup_groups:
+                    warnings.append({
+                        "type": "duplicate_beacon_id_repaired", "name": os.path.basename(file_path),
+                        "error": (
+                            f"Beacon id {group.get('beacon_id')!r} appeared "
+                            f"{group.get('count')} times in the regenerated file; "
+                            f"disambiguated the extras with a --dupN postfix so "
+                            f"F12+1 stays idempotent. NOTE: the Workflowy nodes "
+                            f"still share this id and will re-introduce the "
+                            f"duplicate on the next F12+3 until their notes are "
+                            f"given distinct ids."
+                        ),
+                        "beacon_id": group.get("beacon_id"), "renamed": group.get("renamed"),
+                        "md_path": None, "operation": "disambiguated_duplicate_beacon_id",
+                    })
+        except Exception as exc:
+            _append_log(log_file, f"WARNING: duplicate-beacon-id disambiguation raised unexpectedly: {exc}")
+        return warnings
+    if operation == "summary":
+        _append_log(log_file,
+            f"WARNING: {len(warnings)} phase-7/7.5 warning(s) "
+            f"(per-beacon skips and/or duplicate-beacon-id repairs). "
+            f"Run will be marked completed_with_warnings.")
+        for warning in warnings:
+            try:
+                md_path = warning.get("md_path")
+                md_path_str = " / ".join(md_path) if isinstance(md_path, list) else "<none>"
+                _append_log(log_file,
+                    f"  WARNING beacon-skip: name={warning.get('name')!r} "
+                    f"error={warning.get('error')!r} md_path={md_path_str}")
+            except Exception:
+                pass
+        return warnings
+    raise ValueError(f"Unknown Markdown warning operation: {operation}")
 
 
 _MARKDOWN_DISALLOWED_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
@@ -518,7 +621,7 @@ async def _run_phase8_refresh_inline(client, *, job_context, root_uuid: str) -> 
 #   role=run_markdown_generate_pipeline,
 #   slice_labels=carto-rev-markdown-full,
 #   kind=ast,
-#   comment=Runs Markdown phases with task-local stop boundaries and awaited parent-owned phase8 under the common FILE grant; phase8 failure fails the parent and no child row continuation or false cache-relevance reset is emitted.,
+#   comment=Runs Markdown phases with joined explicit-path artifacts and task-local phase state; pure rendering warning formatting and disk work stay off-loop while phase8 awaits in the parent FILE grant and phase8 failure fails the parent without a child lifetime.,
 # ]
 async def run_markdown_generate_pipeline(
     *,
@@ -538,7 +641,7 @@ async def run_markdown_generate_pipeline(
         also updated to reflect the final state.
     """
     # Initial job state.
-    job = _read_job_payload(job_file)
+    job = await run_carto_cpu("markdown-artifact:read", _markdown_job_artifact, "read", job_file)
     job["_job_file"] = str(job_file)
     log_file = job.get("logs_path")
 
@@ -553,22 +656,22 @@ async def run_markdown_generate_pipeline(
     progress.setdefault("nodes_deleted", 0)
     result_summary = job.setdefault("result_summary", {})
     result_summary.setdefault("errors", [])
-    _write_job_payload(job_file, job)
-    _append_log(
+    await _persist_markdown_job(job_file, job)
+    await _log_markdown_job(
         log_file,
         f"Starting F12+3 markdown generate pipeline for root_uuid={root_uuid}",
     )
 
     try:
         if _job_cancelled(job_file):
-            _append_log(log_file, "Cancellation observed before pipeline started.")
-            return _finish_cancelled(job_file, job, log_file)
+            await _log_markdown_job(log_file, "Cancellation observed before pipeline started.")
+            return await _finish_cancelled(job_file, job, log_file)
 
         # ====================================================================
-        # PHASE [2]: Resolve path + export subtree from worker's warm cache.
+        # PHASE [2]: Resolve path from this task's current immutable view.
         # ====================================================================
         _pipeline_checkpoint("phase-2-resolve-path")
-        _set_phase(
+        await _set_phase(
             job_file, job, log_file, "phase-2-resolve-path", "Resolving file path from cache"
         )
 
@@ -609,7 +712,7 @@ async def run_markdown_generate_pipeline(
         if dummy_saved_path:
             # Absolute by contract; used verbatim. No ancestor-chain resolution.
             file_path = dummy_saved_path
-            _append_log(
+            await _log_markdown_job(
                 log_file,
                 f"Resolved file_path via F12+4 dummy-block (saved-generated-file "
                 f"regime; no ancestor resolution): {file_path}",
@@ -620,7 +723,7 @@ async def run_markdown_generate_pipeline(
                 nodes_by_id=nodes_by_id,
             )
             file_path = str(resolved.get("abs_path") or "")
-            _append_log(log_file, f"Resolved file_path: {file_path}")
+            await _log_markdown_job(log_file, f"Resolved file_path: {file_path}")
         if not file_path:
             raise ValueError(f"Could not resolve absolute path for node {root_uuid}")
 
@@ -628,16 +731,16 @@ async def run_markdown_generate_pipeline(
         # PHASE [5]: Re-export from the preflight-fresh cache.
         # ====================================================================
         # The governed launcher owns admission (the region claim) and the
-        # mandatory /nodes-export freshness before spawning this worker. The
-        # worker consumes that warm-started snapshot and does not perform a
+        # mandatory freshness before scheduling this task. This task consumes
+        # its current immutable view and does not perform a
         # second refresh.
         # If the snapshot is missing or malformed, export_nodes/_build_hierarchy
         # will fail closed below rather than continuing with unknown state.
         if _job_cancelled(job_file):
-            return _finish_cancelled(job_file, job, log_file)
+            return await _finish_cancelled(job_file, job, log_file)
 
         _pipeline_checkpoint("phase-5-re-export")
-        _set_phase(
+        await _set_phase(
             job_file,
             job,
             log_file,
@@ -660,10 +763,10 @@ async def run_markdown_generate_pipeline(
         # PHASES [6] + [7]: Markdown generation + on-disk beacon reapplication.
         # ====================================================================
         if _job_cancelled(job_file):
-            return _finish_cancelled(job_file, job, log_file)
+            return await _finish_cancelled(job_file, job, log_file)
 
         _pipeline_checkpoint("phase-6-write-markdown")
-        _set_phase(
+        await _set_phase(
             job_file,
             job,
             log_file,
@@ -673,10 +776,10 @@ async def run_markdown_generate_pipeline(
 
         final_markdown, root_for_render = await run_carto_cpu("markdown-render", _render_markdown_from_tree, root_node)
         await run_carto_cpu("markdown-write", _write_generated_markdown, file_path, final_markdown)
-        _append_log(log_file, f"Wrote Markdown to {file_path} ({len(final_markdown)} chars)")
+        await _log_markdown_job(log_file, f"Wrote Markdown to {file_path} ({len(final_markdown)} chars)")
 
         _pipeline_checkpoint("phase-7-reapply-beacons")
-        _set_phase(
+        await _set_phase(
             job_file,
             job,
             log_file,
@@ -714,8 +817,8 @@ async def run_markdown_generate_pipeline(
         # beacon_warnings is the phase-7 skip list; we ACCUMULATE any phase-7.5
         # duplicate-beacon-id repairs into the SAME list (below) so a single
         # warning-count / completed_with_warnings decision covers both.
-        beacon_warnings = list(beacon_warnings)
-        _append_log(log_file, f"Reapplied {ast_beacon_count} AST beacons on disk")
+        beacon_warnings = await run_carto_cpu("markdown-warning-copy", list, beacon_warnings)
+        await _log_markdown_job(log_file, f"Reapplied {ast_beacon_count} AST beacons on disk")
 
         # ====================================================================
         # PHASE [7.5]: Duplicate-beacon-id disambiguation (idempotency guard).
@@ -735,75 +838,14 @@ async def run_markdown_generate_pipeline(
         _pipeline_checkpoint("phase-7.5-deduplicate")
         try:
             dedup = await run_carto_cpu("markdown-deduplicate", _write_generated_markdown, file_path, operation="deduplicate")
-            if dedup.get("error"):
-                _append_log(
-                    log_file,
-                    f"WARNING: duplicate-beacon-id disambiguation could not run: "
-                    f"{dedup.get('error')}",
-                )
-                beacon_warnings.append(
-                    {
-                        "type": "duplicate_beacon_id_disambiguation_failed",
-                        "name": os.path.basename(file_path),
-                        "error": str(dedup.get("error")),
-                        "md_path": None,
-                        "operation": None,
-                    }
-                )
-            elif dedup.get("changed"):
-                renamed_count = int(dedup.get("renamed_count") or 0)
-                dup_groups = dedup.get("duplicates") or []
-                _append_log(
-                    log_file,
-                    f"WARNING: repaired {renamed_count} duplicate beacon id(s) "
-                    f"in {os.path.basename(file_path)} across {len(dup_groups)} "
-                    f"id group(s) (rewrote all-but-first with a --dupN postfix). "
-                    f"This file was carrying an intra-file duplicate beacon id "
-                    f"that would make F12+1 non-idempotent; the duplicates have "
-                    f"been disambiguated on disk.",
-                )
-                for g in dup_groups:
-                    try:
-                        renamed_to = ", ".join(str(r.get("to")) for r in (g.get("renamed") or []))
-                        _append_log(
-                            log_file,
-                            f"  duplicate-id repair: id={g.get('beacon_id')!r} "
-                            f"appeared {g.get('count')}x -> renamed extras to: "
-                            f"{renamed_to}",
-                        )
-                    except Exception:  # noqa: BLE001
-                        pass
-                # One structured warning per repaired id group so the widget /
-                # log surface the repair as completed_with_warnings (the user
-                # should know the source-of-truth Workflowy nodes STILL share
-                # the id, and will re-corrupt on the next F12+3 unless fixed).
-                for g in dup_groups:
-                    beacon_warnings.append(
-                        {
-                            "type": "duplicate_beacon_id_repaired",
-                            "name": os.path.basename(file_path),
-                            "error": (
-                                f"Beacon id {g.get('beacon_id')!r} appeared "
-                                f"{g.get('count')} times in the regenerated file; "
-                                f"disambiguated the extras with a --dupN postfix so "
-                                f"F12+1 stays idempotent. NOTE: the Workflowy nodes "
-                                f"still share this id and will re-introduce the "
-                                f"duplicate on the next F12+3 until their notes are "
-                                f"given distinct ids."
-                            ),
-                            "beacon_id": g.get("beacon_id"),
-                            "renamed": g.get("renamed"),
-                            "md_path": None,
-                            "operation": "disambiguated_duplicate_beacon_id",
-                        }
-                    )
-            else:
-                # Clean file (the common case): nothing to log.
-                pass
+            beacon_warnings = await run_carto_cpu(
+                "markdown-warning-repairs", _markdown_warning_artifact,
+                "deduplicate", log_file, file_path, beacon_warnings, dedup,
+            )
         except Exception as e:  # noqa: BLE001
             # Defensive: the helper is already fail-soft, but never let this
             # guard's own wiring break the pipeline.
-            _append_log(
+            await _log_markdown_job(
                 log_file,
                 f"WARNING: duplicate-beacon-id disambiguation raised unexpectedly: {e}",
             )
@@ -817,9 +859,9 @@ async def run_markdown_generate_pipeline(
         try:
             eof_norm = await run_carto_cpu("markdown-eof", _write_generated_markdown, file_path, operation="eof")
             if eof_norm.get("error"):
-                _append_log(log_file, f"WARNING: post-beacon EOF normalization failed: {eof_norm['error']}")
+                await _log_markdown_job(log_file, f"WARNING: post-beacon EOF normalization failed: {eof_norm['error']}")
             if eof_norm.get("changed"):
-                _append_log(
+                await _log_markdown_job(
                     log_file,
                     "Post-beacon EOF normalization trimmed trailing blank lines "
                     f"(delta_chars={eof_norm.get('delta_chars')}, "
@@ -827,32 +869,17 @@ async def run_markdown_generate_pipeline(
                     f"after={eof_norm.get('after_chars')})",
                 )
         except Exception as e:  # noqa: BLE001
-            _append_log(log_file, f"WARNING: post-beacon EOF normalization failed: {e}")
+            await _log_markdown_job(log_file, f"WARNING: post-beacon EOF normalization failed: {e}")
 
         if ast_beacon_warning_count:
-            _append_log(
-                log_file,
-                f"WARNING: {ast_beacon_warning_count} phase-7/7.5 warning(s) "
-                f"(per-beacon skips and/or duplicate-beacon-id repairs). "
-                f"Run will be marked completed_with_warnings.",
+            beacon_warnings = await run_carto_cpu(
+                "markdown-warning-summary", _markdown_warning_artifact,
+                "summary", log_file, file_path, beacon_warnings,
             )
-            for w in beacon_warnings:
-                try:
-                    md_path_repr = w.get("md_path")
-                    md_path_str = (
-                        " / ".join(md_path_repr) if isinstance(md_path_repr, list) else "<none>"
-                    )
-                    _append_log(
-                        log_file,
-                        f"  WARNING beacon-skip: name={w.get('name')!r} "
-                        f"error={w.get('error')!r} md_path={md_path_str}",
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
             # Surface warnings into job JSON so the watcher / widget /
             # post-mortem inspection can find them without scraping the log.
             try:
-                job["warnings"] = list(beacon_warnings)
+                job["warnings"] = beacon_warnings
                 job["warning_count"] = ast_beacon_warning_count
             except Exception:  # noqa: BLE001
                 pass
@@ -863,7 +890,7 @@ async def run_markdown_generate_pipeline(
         # Awaited inside the parent's task and long grant. There is no child
         # claim/artifact/row and no second freshness or execution boundary.
         # ====================================================================
-        _set_phase(
+        await _set_phase(
             job_file,
             job,
             log_file,
@@ -905,16 +932,16 @@ async def run_markdown_generate_pipeline(
             f"skipped={ast_beacon_warning_count}, phase8=inline)"
         )
         job["updated_at"] = _now_iso()
-        _write_job_payload(job_file, job)
+        await _persist_markdown_job(job_file, job)
         if ast_beacon_warning_count > 0:
-            _append_log(
+            await _log_markdown_job(
                 log_file,
                 f"F12+3 pipeline completed WITH WARNINGS "
                 f"({ast_beacon_warning_count} beacon(s) skipped, "
                 f"{ast_beacon_count} written successfully).",
             )
         else:
-            _append_log(log_file, "F12+3 pipeline completed successfully.")
+            await _log_markdown_job(log_file, "F12+3 pipeline completed successfully.")
 
         return {
             "success": True,
@@ -930,13 +957,13 @@ async def run_markdown_generate_pipeline(
         import traceback
 
         tb = traceback.format_exc()
-        _append_log(log_file, f"ERROR: F12+3 pipeline failed: {e}\n{tb}")
+        await _log_markdown_job(log_file, f"ERROR: F12+3 pipeline failed: {e}\n{tb}")
         progress["current_phase"] = "failed"
         job["status"] = "failed"
         job["error"] = str(e)
         result_summary.setdefault("errors", []).append(str(e))
         job["updated_at"] = _now_iso()
-        _write_job_payload(job_file, job)
+        await _persist_markdown_job(job_file, job)
         return {"success": False, "error": str(e)}
 
 
@@ -945,8 +972,9 @@ async def run_markdown_generate_pipeline(
 #   role=_finish_cancelled,
 #   slice_labels=carto-rev-markdown-full,
 #   kind=ast,
+#   comment=Observes the owning safe checkpoint then joins legacy cancellation presentation artifacts; the common daemon exit remains the only task finalizer.,
 # ]
-def _finish_cancelled(job_file: str, job: dict[str, Any], log_file: str | None) -> dict[str, Any]:
+async def _finish_cancelled(job_file: str, job: dict[str, Any], log_file: str | None) -> dict[str, Any]:
     """Observe a safe task stop; the common exit door owns finalization."""
     _pipeline_checkpoint("markdown-cancelled")
     progress = job.setdefault("progress", {})
@@ -954,8 +982,8 @@ def _finish_cancelled(job_file: str, job: dict[str, Any], log_file: str | None) 
     job["status"] = "cancelling"
     job["cache_refresh_required"] = False
     job["updated_at"] = _now_iso()
-    _write_job_payload(job_file, job)
-    _append_log(log_file, "Pipeline stopped for cancellation; finalization pending.")
+    await _persist_markdown_job(job_file, job)
+    await _log_markdown_job(log_file, "Pipeline stopped for cancellation; finalization pending.")
     return {"success": False, "cancelled": True}
 
 

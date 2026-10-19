@@ -1252,6 +1252,205 @@ async def test_bulk_candidate_decisions_are_data_work_with_original_loop_order(t
     assert control.cpu_failure is None and control.cpu_future is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["clean", "warnings", "dedup-error", "render-error", "phase8-error", "broken-log"])
+async def test_markdown_pipeline_artifacts_are_joined_data_and_keep_phase_order(task_core_environment, monkeypatch, outcome):
+    from workflowy_mcp import markdown_generate_pipeline as pipeline
+    from workflowy_mcp.client import api_client_nexus as nexus
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary, current_operation_cache
+    from workflowy_mcp.mutation_locks import mutation_region_locks, held_mutation_lock_regions, MUTATION_LOCK_STATE
+    from workflowy_mcp.mutation_lease_governance import build_region_subtree
+    from n05_region_harness import node_uuid
+    env, owner, loop_thread = task_core_environment, asyncio.current_task(), threading.get_ident()
+    output, path, log = env.path / "generated.md", env.path / "markdown.json", env.path / "markdown.log"
+    if outcome == "broken-log":
+        log.mkdir()
+    path.write_text(json.dumps({"id": "markdown", "status": "preparing", "logs_path": str(log),
+                                "progress": {}, "result_summary": {}}))
+    events, artifacts, writes, plans = [], [], [], []
+    originals = (pipeline._markdown_job_artifact, pipeline._write_generated_markdown,
+                 pipeline._render_markdown_from_tree, pipeline._markdown_warning_artifact)
+    def worker():
+        assert threading.get_ident() != loop_thread, "Markdown data phase ran on loop"
+        assert runtime.current_carto_job_context() is None and current_operation_cache(required=False) is None
+        assert MUTATION_LOCK_STATE.get() is None
+    def artifact(operation, target, value=None):
+        worker()
+        artifacts.append(operation)
+        if operation == "status":
+            assert value is not plans[-1] and value["progress"] is not plans[-1]["progress"]
+            assert value["result_summary"] is not plans[-1]["result_summary"]
+            writes.append(value["progress"]["current_phase"])
+        return originals[0](operation, target, value)
+    original_phase = pipeline._set_phase
+    async def phase(*args):
+        assert asyncio.current_task() is owner and held_mutation_lock_regions()
+        plans.append(args[1])
+        events.append(args[3])
+        return await original_phase(*args)
+    # Capture the initial status snapshot too, without making it a worker-owned task dict.
+    original_snapshot = pipeline._markdown_job_snapshot
+    def snapshot(job):
+        assert asyncio.current_task() is owner
+        if not plans or plans[-1] is not job:
+            plans.append(job)
+        return original_snapshot(job)
+    def render(root):
+        worker()
+        if outcome == "render-error":
+            raise ValueError("fixture renderer failed")
+        return originals[2](root)
+    def disk(target, text=None, **kwargs):
+        worker()
+        operation = kwargs.get("operation", "write")
+        events.append(operation)
+        if operation == "reapply":
+            return ([{"success": True}], [{"name": "Skipped", "error": "fixture skip", "md_path": ["A", "B"]}]
+                    if outcome == "warnings" else [])
+        if operation == "deduplicate" and outcome == "warnings":
+            return {"changed": True, "renamed_count": 1,
+                    "duplicates": [{"beacon_id": "md@same", "count": 2, "renamed": [{"to": "md@same--dup2"}]}]}
+        if operation == "deduplicate" and outcome == "dedup-error":
+            return {"changed": False, "error": "fixture dedup unavailable"}
+        return originals[1](target, text, **kwargs)
+    def warning(*args):
+        worker()
+        return originals[3](*args)
+    async def exported(**kwargs):
+        assert asyncio.current_task() is owner and current_operation_cache().operation_id == operation_id
+        return {"nodes": [{"id": node_uuid("file"), "name": "file", "parent_id": None},
+                          {"id": node_uuid("symbol"), "name": "Heading", "note": "Body", "parent_id": node_uuid("file")}]}
+    async def inline(client, **kwargs):
+        assert asyncio.current_task() is owner and held_mutation_lock_regions()
+        assert current_operation_cache().operation_id == operation_id and output.read_text().endswith("\n")
+        assert json.loads(path.read_text())["progress"]["current_phase"] == "phase8-refresh"
+        events.append("inline")
+        return {"status": "failed" if outcome == "phase8-error" else "completed", "result": {"success": outcome != "phase8-error"}}
+    monkeypatch.setattr(pipeline, "_markdown_job_artifact", artifact)
+    monkeypatch.setattr(pipeline, "_markdown_job_snapshot", snapshot)
+    monkeypatch.setattr(pipeline, "_set_phase", phase)
+    monkeypatch.setattr(pipeline, "_render_markdown_from_tree", render)
+    monkeypatch.setattr(pipeline, "_write_generated_markdown", disk)
+    monkeypatch.setattr(pipeline, "_markdown_warning_artifact", warning)
+    monkeypatch.setattr(pipeline, "_run_phase8_refresh_inline", inline)
+    monkeypatch.setattr(nexus, "resolve_cartographer_path_from_node", lambda **kwargs: {"abs_path": str(output)})
+    env.client.export_nodes = exported
+    control = runtime.CartoJobControl(task=owner)
+    with runtime.carto_job_scope(job_context(env.path, control)):
+        async with cache_operation_boundary(env.client, "markdown-artifacts") as proof:
+            operation_id = proof.operation_id
+            async with mutation_region_locks(client=env.client, operation_label="markdown-artifacts",
+                region_factory=lambda view: (build_region_subtree(node_uuid("file"), cache_by_id=view.nodes_by_id),),
+                hold_mode="long_lived", expected_duration_seconds=None):
+                result = await pipeline.run_markdown_generate_pipeline(client=env.client, root_uuid=node_uuid("file"), job_file=str(path))
+    stored = json.loads(path.read_text())
+    assert artifacts[0] == "read" and artifacts.count("status") == (5 if outcome == "render-error" else 7)
+    assert writes[:2] == ["starting", "phase-2-resolve-path"]
+    assert result["success"] is (outcome not in {"render-error", "phase8-error"})
+    assert stored["status"] == ("failed" if not result["success"] else "completed_with_warnings" if outcome in {"warnings", "dedup-error"} else "completed")
+    if outcome != "render-error":
+        assert events == ["phase-2-resolve-path", "phase-5-re-export", "phase-6-write-markdown", "write",
+                          "phase-7-reapply-beacons", "reapply", "deduplicate", "eof", "phase8-refresh", "inline"]
+        assert output.read_text() == "# Heading\n\nBody\n"
+    if outcome == "warnings":
+        assert stored["warning_count"] == 2 and result["ast_beacons_skipped"] == 2
+        assert stored["warnings"][1]["operation"] == "disambiguated_duplicate_beacon_id"
+        text = log.read_text()
+        assert text.index("Reapplied 1") < text.index("WARNING: repaired 1") < text.index("WARNING: 2 phase") < text.index("[phase=phase8-refresh]")
+        assert "renamed extras to: md@same--dup2" in text and "md_path=A / B" in text
+    elif outcome == "dedup-error":
+        assert stored["warning_count"] == 1 and stored["warnings"][0]["type"] == "duplicate_beacon_id_disambiguation_failed"
+    if outcome == "render-error":
+        assert control.cpu_failure[0] == "markdown-render" and stored["error"] == "fixture renderer failed"
+    else:
+        assert control.cpu_failure is None
+    assert control.cpu_future is None and runtime.current_carto_job_context() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["read", "status", "log", "warning-repairs", "warning-summary"])
+async def test_markdown_artifact_boundary_witness_rejects_inline_work(task_core_environment, monkeypatch, target):
+    """Execute the exact integrated witness with one data boundary neutralized."""
+    from workflowy_mcp import markdown_generate_pipeline as pipeline
+    original = pipeline.run_carto_cpu
+    async def inline(phase, function, *args, **kwargs):
+        selected = (phase == f"markdown-artifact:{target}" if target in {"read", "status", "log"}
+                    else phase == f"markdown-{target}")
+        if selected:
+            return function(*args, **kwargs)
+        return await original(phase, function, *args, **kwargs)
+    monkeypatch.setattr(pipeline, "run_carto_cpu", inline)
+    with pytest.raises(AssertionError):
+        await test_markdown_pipeline_artifacts_are_joined_data_and_keep_phase_order(
+            task_core_environment, monkeypatch, "warnings",
+        )
+
+
+@pytest.mark.asyncio
+async def test_markdown_status_future_is_joined_and_disjoint_job_state_stays_local(task_core_environment, monkeypatch):
+    from workflowy_mcp import markdown_generate_pipeline as pipeline
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary, current_operation_cache
+    from workflowy_mcp.mutation_locks import mutation_region_locks, held_mutation_lock_regions
+    from workflowy_mcp.mutation_lease_governance import build_region_subtree
+    from n05_region_harness import node_uuid
+    env, loop_thread = task_core_environment, threading.get_ident()
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    original = pipeline._markdown_job_artifact
+    states, controls = {}, {}
+    def artifact(operation, path, value=None):
+        assert threading.get_ident() != loop_thread and runtime.current_carto_job_context() is None
+        assert current_operation_cache(required=False) is None
+        if operation == "status" and value["id"] == "first":
+            entered.set()
+            assert release.wait(10), "fixture did not release Markdown status write"
+            try:
+                return original(operation, path, value)
+            finally:
+                finished.set()
+        return original(operation, path, value)
+    monkeypatch.setattr(pipeline, "_markdown_job_artifact", artifact)
+    async def run(label, root):
+        path, log = env.path / f"{label}.json", env.path / f"{label}.log"
+        control = controls[label] = runtime.CartoJobControl(task=asyncio.current_task())
+        job = {"id": label, "status": "running", "progress": {}, "result_summary": {"errors": []},
+               "warnings": [{"name": label}] * 1000}
+        try:
+            with runtime.carto_job_scope(job_context(env.path / label, control)):
+                async with cache_operation_boundary(env.client, label):
+                    async with mutation_region_locks(client=env.client, operation_label=label,
+                        region_factory=lambda proof: (build_region_subtree(node_uuid(root), cache_by_id=proof.nodes_by_id),),
+                        hold_mode="long_lived", expected_duration_seconds=None):
+                        states[label] = (asyncio.current_task(), held_mutation_lock_regions())
+                        await pipeline._set_phase(str(path), job, str(log), "working", label)
+                        job["status"] = "completed"
+                        await pipeline._persist_markdown_job(str(path), job)
+            return job
+        finally:
+            if label == "first":
+                assert finished.is_set(), "Markdown job released its grant with a live disk future"
+            assert control.cpu_future is None and runtime.current_carto_job_context() is None
+    first = asyncio.create_task(run("first", "file"))
+    try:
+        assert await asyncio.wait_for(asyncio.to_thread(entered.wait, 10), 11)
+        controls["first"].request_user_cancel()
+        second = await run("second", "other-file")
+        assert second["status"] == "completed" and not first.done()
+        assert states["first"][1] and states["second"][1] and not finished.is_set()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert controls["first"].user_observed and not controls["second"].user_observed
+        for label, status in (("first", "running"), ("second", "completed")):
+            stored = json.loads((env.path / f"{label}.json").read_text())
+            assert stored["id"] == label and stored["status"] == status
+            assert all(row["name"] == label for row in stored["warnings"])
+        assert not (env.path / "first.log").exists()
+        assert "[phase=working] second" in (env.path / "second.log").read_text()
+    finally:
+        release.set()
+        await asyncio.gather(first, return_exceptions=True)
+
+
 def test_runtime_spec_freezes_intent_without_copying_view(scrubbed_runtime):
     from n05_region_harness import LookupOnlyMap
     selection = {"snapshot_lineage": {"epoch_id": "selected"}}
