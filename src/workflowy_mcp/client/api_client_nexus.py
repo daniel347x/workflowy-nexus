@@ -7359,7 +7359,8 @@ class _CartoFolderDiskState:
 
     # @beacon[
     #   id=auto-beacon@refresh_folder_cartographer_sync._discover_nexusignore_sources-g9d4,
-    #   slice_labels=ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
+    #   role=_CartoFolderDiskState._discover_nexusignore_sources,
+    #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
     #   kind=ast,
     #   comment=Discovers ordered ancestor ignore-file paths inside the exclusively owned off-loop folder disk phase; never reads a task client or cache.,
     # ]
@@ -7383,6 +7384,7 @@ class _CartoFolderDiskState:
 
     # @beacon[
     #   id=auto-beacon@refresh_folder_cartographer_sync._read_ignore_lines_best_effort-w6p1,
+    #   role=_CartoFolderDiskState._read_ignore_lines_best_effort,
     #   slice_labels=ra-carto-jobs,ra-reconcile,nexus--config,
     #   kind=ast,
     #   comment=Retains ordered BOM UTF-8 and UTF-16 decoding attempts for ignore files off-loop; decoding failure remains diagnostic-only.,
@@ -7403,7 +7405,8 @@ class _CartoFolderDiskState:
 
     # @beacon[
     #   id=auto-beacon@refresh_folder_cartographer_sync._load_nexusignore_patterns-7m1p,
-    #   slice_labels=ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
+    #   role=_CartoFolderDiskState._load_nexusignore_patterns,
+    #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
     #   kind=ast,
     #   comment=Reads and deduplicates segment versus slash patterns in owned folder disk state off-loop and records the existing source-mtime observations; no shared job state.,
     # ]
@@ -7469,7 +7472,8 @@ class _CartoFolderDiskState:
 
     # @beacon[
     #   id=auto-beacon@refresh_folder_cartographer_sync._safe_relpath-v3c2,
-    #   slice_labels=ra-carto-jobs,ra-reconcile,nexus-path-resolution-logic,
+    #   role=_CartoFolderDiskState._safe_relpath,
+    #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
     #   kind=ast,
     #   comment=Computes the unchanged in-tree commonpath relpath check on owned disk-phase inputs off-loop.,
     # ]
@@ -7484,7 +7488,8 @@ class _CartoFolderDiskState:
 
     # @beacon[
     #   id=auto-beacon@refresh_folder_cartographer_sync._match_segment-2f4q,
-    #   slice_labels=ra-carto-jobs,ra-reconcile,
+    #   role=_CartoFolderDiskState._match_segment,
+    #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,
     #   kind=ast,
     #   comment=Matches existing no-slash ignore patterns in the off-loop owned disk state; __pycache__ remains unconditional.,
     # ]
@@ -7497,7 +7502,8 @@ class _CartoFolderDiskState:
 
     # @beacon[
     #   id=auto-beacon@refresh_folder_cartographer_sync._match_path-5h8n,
-    #   slice_labels=ra-carto-jobs,ra-reconcile,
+    #   role=_CartoFolderDiskState._match_path,
+    #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,
     #   kind=ast,
     #   comment=Retains anchored and unanchored slash-pattern matching off-loop without changing pattern precedence or reason strings.,
     # ]
@@ -7511,7 +7517,8 @@ class _CartoFolderDiskState:
 
     # @beacon[
     #   id=auto-beacon@refresh_folder_cartographer_sync.is_ignored_path-0r7k,
-    #   slice_labels=ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
+    #   role=_CartoFolderDiskState.is_ignored_path,
+    #   slice_labels=ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,
     #   kind=ast,
     #   comment=Returns the original segment-before-path ignore decision and reason from owned off-loop disk state; explicit task probes never enter this matcher.,
     # ]
