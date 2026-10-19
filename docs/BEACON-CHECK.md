@@ -92,7 +92,7 @@ file), `code`, `severity`, `view`, `authority`, `beacon_id`, a one-sentence
 | `file_unreadable` | error | file | the strict UTF-8 read the writer and mapper share | the file cannot be read or decoded; neither the mapper nor the writer can use it | re-save the file as UTF-8 (the row's `detail.exception` names the bad bytes) |
 | `file_missing` | warning | file | `resolve_cartographer_path_from_node` | the map lists this FILE node but nothing is on disk at its path (folder checks) | restore the file, or run one `beacon.map.refresh` over its folder so the map stops listing it |
 | `mapper_parse_error` | error | mapper | `_is_cartographer_parse_error_sentinel` over `map_codebase` | Cartographer's outline builder failed: no beacon in the file (or in that Vue section) reaches the map | fix the syntax error the row's `detail` names, then check again |
-| `unterminated_block` | error | parser | `parse_*_beacon_blocks` | no closing `]` line: the parser reads to the end of the file and every later beacon in it is invisible | add the closing line (the comment prefix, then `]` alone) directly after the block's last field |
+| `unterminated_block` | error | parser | `parse_*_beacon_blocks` → `scan_beacon_structure` | no structural closing bracket: this record is bounded at the next marker, non-comment line, wrapper/section end or EOF; later independent blocks remain visible | restore the delimiter at the intended boundary; inspect recorded body/field-end candidates when the boundary is ambiguous |
 | `unknown_kind` | error | parser | `parse_*_beacon_blocks` | `kind=` is neither `ast` nor `span`: the block is skipped and does not exist for Cartographer or the writers | set `kind=ast` or `kind=span` |
 | `missing_id` | error | parser | `parse_*_beacon_blocks` | the block has no id: Markdown drops it; other languages map it under a fallback name the writer cannot address | add an `id=` line, unique in the file |
 | `unknown_field_key` | warning | parser | `parse_beacon_field_lines` / `beacon_field_unknown_keys` | a line starting with a `key=` outside the beacon field keys is glued onto the previous field (or ignored before the first) | correct the misspelled key; if the line is a deliberately wrapped value, leave it |
@@ -100,12 +100,12 @@ file), `code`, `severity`, `view`, `authority`, `beacon_id`, a one-sentence
 | `duplicate_id` | error | mapper | `_duplicate_beacon_ids` | two or more blocks share this id: the refresh adds a 🚨 warning node and the writer refuses with `ambiguous_beacon_id` | give each block its own id |
 | `block_not_mapped` | error | mapper | `map_codebase` + `parse_cartographer_note_for_preview` | no mapped node carries this block's id: Cartographer drops it silently | put a `kind=ast` block directly above the symbol it tags; in SQL, shell and YAML use `kind=span`; a `.markdown` or `.bash` file is mapped as a plain file |
 | `two_blocks_one_symbol` | error | mapper | `map_codebase` + `parse_cartographer_note_for_preview` | one mapped node carries two or more beacon records | merge the blocks into one (labels comma-separated) |
-| `kind_changed_by_mapper` | warning | mapper | `map_codebase` (`apply_markdown_beacons` demotion) | an explicit `kind=` maps as the other kind: a Markdown `ast` block with no later heading becomes a span | put the block directly above its heading, or say `kind=span`; first check that the block ends on its own `-->` (see T2.4 below) |
+| `kind_changed_by_mapper` | warning | mapper | `map_codebase` (`apply_markdown_beacons` demotion) | an explicit `kind=` maps as the other kind: a Markdown `ast` block with no later heading becomes a span | put the block above its intended heading, or say `kind=span`; missing-wrapper ownership is a separate structural finding, not permission to consume later headings |
 | `no_slice_labels` | warning | mapper | the mapped record's `slice_labels:` | the beacon maps with no label: it is in no slice | add `slice_labels=` with the Slice Catalog tag it belongs to |
 | `slice_labels_derived` | info | mapper | the mapped record vs the parsed block | `slice_labels` is absent; the mapper derived the tag from `role` or the id prefix | write the label explicitly |
-| `span_without_close` | info | parser | `parse_*_beacon_blocks` second pass | an open-only span: legitimate per the grammar; it runs to the end of the file | add the close block with the span's id where it should end, or leave it if it is meant to run to the end |
-| `orphan_close` | info | parser | `parse_*_beacon_blocks` second pass | a close candidate the parser examined and matched to no span opener; inert for the mapper and the writers | beside a `span_without_close`, correct the close's id to the opener's; otherwise delete the stray close, or reword the line that mentions the close marker |
-| `block_end_mismatch` | error | writer | `_beacon_block_extent_for_language` vs the parser's end | the writer's block extent is missing or ends elsewhere: `tags.ensure`/`remove` refuse or rewrite the wrong lines | make the closing line exactly `]` after the comment prefix (no trailing comma or space, no `*/` on it); in Markdown, keep `-->` out of the block's fields and comment |
+| `span_without_close` | info | parser | `scan_beacon_structure` exact pairing | a legal open-only span runs to file EOF, or its actual Vue section end; an empty paired span is still closed | add an exact-id close where it should end, or leave the open-only span |
+| `orphan_close` | info | parser | `scan_beacon_structure` exact pairing | a structural close with no eligible exact-id opener in its section; closes above opens and adjacent closes are all examined | beside a `span_without_close`, correct the close's id; a marker mentioned in ordinary prose/code is not a close |
+| `block_end_mismatch` | error | writer | `_beacon_block_extent_for_language` → structural records | a legacy whole-line writer has no complete unambiguous owned extent; incomplete and mixed-wrapper metadata still have bounded read/field geometry | restore missing delimiters only at an unambiguous boundary, or use a field/subrange-capable writer when available; canonical comma/space terminators and complete dedicated inline wrappers are accepted |
 | `writer_anchor_mismatch` | error | writer | `_find_anchor_matched_beacons` vs the mapper's attachment | Cartographer attaches this block to a symbol, but the writer's anchor rule does not reach it: `tags.ensure` on that symbol refuses with `beacon_identity_conflict` | if an ordinary line sits between the block's last line and the symbol, move it above the beacon block or delete it; if the block has lost its closing `]` and runs into the next block (T2.11), restore the `]` |
 | `writer_anchor_ambiguous` | error | writer | `_find_anchor_matched_beacons` | two or more blocks anchor this symbol for the writer: `ambiguous_beacon_anchor` | keep one block per symbol |
 | `writer_target_ambiguous` | error | writer | `_resolve_anchor_target_line` | the symbol's qualified name names several outline nodes (a property getter and setter, two same-named functions): `ambiguous_beacon_anchor` | tag a uniquely named symbol, or rename one of the twins |
@@ -114,74 +114,50 @@ file), `code`, `severity`, `view`, `authority`, `beacon_id`, a one-sentence
 
 **A close-id typo shows as two rows together:** `span_without_close` on the
 opener and `orphan_close` on the close (MasterSpec R3). Both rows are info;
-list them with `min_severity: "info"`. The exception: when the mistyped close
-sits on the line directly after another close block, the parser's pass never
-examines it (T2.10), so only `span_without_close` appears.
+list them with `min_severity: "info"`. Adjacent closes are examined too.
 
 ## What a quiet result does not prove
 
-The check reports what the shared functions decide; where they are blind, so
-is the check. These are the tolerated gaps.
+The six parsers now project one structural scanner. Openers must begin an
+actual comment body; Python strings/docstrings, JS strings/templates, SQL
+quotes, shell heredocs, YAML scalars and Markdown fences are not live blocks.
+Actual comments inside nested JS template expressions remain live. Lexer or
+outline failure is not a prerequisite that rejects every beacon in a file:
+uncertainty is local and only bytes requiring that uncertain ownership are
+withheld from destructive use.
 
-- **T2.1 · Beacon syntax inside strings, docstrings and test fixtures** is
-  reported exactly as Cartographer sees it, because the Python and JS parsers
-  are not string-aware, so the rows are true to its parse. Such rows are
-  recognised by their line, which falls inside a string literal, a docstring
-  or a test fixture, and typically by their code: `unknown_kind` from a quoted
-  `kind=ast|span`, `missing_id`, `block_not_mapped`, or an `unterminated_block`
-  that reads to the end of the file. Leave such a row when it is a deliberate
-  example whose effect stays inside it. Reword the example so the parser no
-  longer opens a block when its effect reaches real beacons, as an
-  `unterminated_block` does by hiding every later beacon in the file. NEXUS
-  itself is the outlier: at the time of writing, 20 of its 24 default-listed
-  errors are fixture or docstring text (for example
-  `tests/js/test_saved_tabs_drive_ui.js:1548`, a `missing_id` and an
-  `unterminated_block`); the 4 real ones are `f8_slice_policy.py` lines 1 and
-  764, `transforms.py` line 1 and `server.py` line 25197.
-- **T2.2 · Duplicates:** `duplicate_id` says how many of the id's blocks reached
-  the map (`detail.mapped_records`), not which copy Cartographer dropped.
-- **T2.3 · A second Markdown block on a heading** shows as `block_not_mapped`,
-  not `two_blocks_one_symbol`; `writer_anchor_ambiguous` still fires when both
-  blocks sit on the heading.
-- **T2.4 · Block ends:** a writer extent that runs past the parser's end
-  without crossing another block is reported as `block_end_mismatch`. A
-  Markdown block with text between its `]` and its `-->` is not reported.
-  **And a Markdown block that lost its closing `-->`, with a stray `-->` later
-  in the file (a prose arrow, an HTML comment, a mermaid edge), passes at the
-  default severity:** a `kind=ast` block shows only a `kind_changed_by_mapper`
-  warning that names no cause, a `kind=span` block shows nothing. Meanwhile
-  Cartographer drops the headings in between, and the tag writer's extent
-  covers them, so a `tags.ensure` or `tags.remove` on that block would rewrite
-  or delete them (recoverable from git). Before writing to a Markdown block,
-  make sure it ends on its own `-->`; treat an unexplained
-  `kind_changed_by_mapper` there as this case until shown otherwise.
-- **T2.5 · Writer view on updates only:** the writer codes are evaluated on
-  symbols Cartographer decorated; what the writer would do when creating a new
-  block is not simulated.
-- **T2.6 · Markdown writer targets** are the mapper's heading lines.
-- **T2.7 · An empty span** (its close on the very next line) reads as
-  `span_without_close`.
-- **T2.8 · Vue:** template and style blocks are outside the tag writer's
-  capability (`operation_not_supported_for_target`), so no writer-view code is
-  reported for them; their parser and mapper codes still are.
-- **T2.9 · Stderr:** Cartographer's `[NEXUS MAP] Using .nexusignore …` line is
-  printed once per checked file, as on any refresh.
-- **T2.10 · Close candidates:** the parsers' close test is a substring test. A
-  code or prose line that mentions the close marker inside a span, before its
-  real close, can end that span there for Cartographer and the tag writer
-  alike, and the check does not report it (removing that span's last label
-  would delete everything from the mention to the real close). Otherwise, when
-  the parser's pass examines such a line, it is an `orphan_close` info row. A
-  close that no opener's pass examines is not reported: one above every span
-  opener, one after the matching close of every span opener above it, one
-  inside the lines a pass collected from an earlier candidate, or one on the
-  line directly after another close block. When that leaves an opener
-  unmatched, `span_without_close` reports the opener.
-- **T2.11 · A block that lost its closing `]`** runs into the next block's `]`
-  and takes the next block's id; the swallowed id is not named. The rows land
-  on the damaged block's first line (typically `writer_anchor_mismatch`,
-  `block_end_mismatch` or `unknown_field_key`); with no later block it is
-  `unterminated_block`.
+Incomplete records keep their own bounded fields and diagnostics. They never
+steal the next block's id/labels. Brackets in values are not terminators;
+one-line fields and comma/space terminators are accepted. Exact-id closes are
+scanned once, including orphan/adjacent closes, distinct nested/interleaved
+spans and empty spans. Ambiguous same-id relations do not authorize deletion.
+Complete mixed C/JSDoc/HTML comments expose metadata subranges, not ownership
+of surrounding ordinary text. A missing HTML wrapper cannot own later
+headings or a distant prose/mermaid arrow. Context slurps use these same
+recorded ranges; malformed metadata cannot consume following human context.
+
+Remaining limits are separate from that structural contract:
+
+- `duplicate_id` still counts mapped copies, not the full physical-selection
+  policy being delivered by the later writer-selection unit. Legacy private
+  writer selectors (notably Vue's lost-bracket path) are not all migrated yet.
+- A second Markdown block on a heading can show as `block_not_mapped`, not
+  `two_blocks_one_symbol`. Markdown writer targets remain heading lines.
+- The check's writer view tests updates on mapped symbols, not every possible
+  create operation. A structural record's field/subrange ownership is not a
+  claim that every legacy writer already uses byte-local splices.
+- The legacy line serializer can still drop a BOM when its first row is
+  removed, normalize line endings, and escape C0 characters outside the
+  intended edit. Byte-preserving commits belong to the later commit unit;
+  the source snapshot/scanner does not silently repair these writer paths.
+- Vue template/style tag deltas remain outside the existing script-only
+  writer capability (`operation_not_supported_for_target`). Their parser and
+  mapper views are section-local and template records are counted once.
+- Ignore-file logging on stderr remains unchanged.
+- The public check still has its existing 22 code names. Richer structural
+  findings and updated daemon `describe`/legacy finding messages are deferred
+  to the findings/integration work; old prose about swallowing later blocks
+  or substring closes is not the current shared parser's behavior.
 
 And what it does not cover at all:
 
@@ -215,8 +191,11 @@ only from the parse view; CRLF, CR and LF are physical line boundaries, while
 Unicode separators inside strings remain characters. Directory mapping
 contains an unreadable or failed source entry and continues its siblings,
 retaining a diagnostic node for that entry. This does not yet join the
-check's separate reads (T3.3), change protected refresh reconciliation, or
-replace the block grammar described in the gaps above.
+check's separate reads (T3.3) or change protected refresh reconciliation.
+Protected file/folder refresh, terminal-state aggregation, F12+2 warning
+propagation and F12+3 preparation/publication hooks remain deferred to U09's
+integration manifest and work package J at rebase. A pure mapper component
+passing tests does not mean those joined gestures have been deployed.
 
 ## Relation to map.refresh and tags.ensure
 

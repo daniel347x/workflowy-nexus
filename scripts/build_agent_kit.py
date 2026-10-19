@@ -65,10 +65,11 @@ RENAMES = [
 STRING_REWRITES = [
     {
         "id": "W1",
-        "symbol": "_strip_beacon_meta_blocks_from_context",
+        "symbol": "_context_directive_lines",
         "old": (
-            '        if not in_meta and norm.startswith("@carto-group"):\n'
-            "            continue\n"
+            '    for index, norm in enumerate(cleaned):\n'
+            '        if norm.startswith("@carto-group"):\n'
+            '            result[index] = ""\n'
         ),
         "new": "",
     },

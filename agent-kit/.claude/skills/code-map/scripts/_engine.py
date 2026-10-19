@@ -719,6 +719,9 @@ def _beacon_comment_rows(snapshot: SourceSnapshot, language: str, start: int, en
             raw = " " * column_start + snapshot.raw_bytes[left:right].decode("utf-8")
         stripped = raw.lstrip()
         column = len(raw) - len(stripped)
+        if language == "context":
+            prefix = next((p for p in ("//", "--", "#", "*") if stripped.startswith(p)), None)
+            wrapped = (("<!--", "-->", "html") if stripped.startswith("<!--") else ("/*", "*/", "c"))
         offset = snapshot.byte_offset(index + 1, column)
         while literal_index < len(literals) and literals[literal_index]["end"] <= offset:
             literal_index += 1
@@ -727,7 +730,7 @@ def _beacon_comment_rows(snapshot: SourceSnapshot, language: str, start: int, en
             continue
         fm = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", raw) if language == "markdown" else None
         if active is not None:
-            fresh = stripped.startswith(("<!--",)) if language == "markdown" else stripped.startswith("/*")
+            fresh = stripped.startswith(("<!--", "/*")) if language == "context" else stripped.startswith(("<!--",)) if language == "markdown" else stripped.startswith("/*")
             line_marker = prefix and stripped.startswith(prefix) and _beacon_marker(stripped[len(prefix):].lstrip())
             boundary = (language == "markdown" and not active["end_hint"]
                         and (fm or re.match(r"^ {0,3}#{1,6}\s", raw)))
@@ -786,7 +789,7 @@ def _beacon_comment_rows(snapshot: SourceSnapshot, language: str, start: int, en
                 active = None
             continue
         if prefix and stripped.startswith(prefix):
-            cut = len(stripped) - len(stripped.lstrip(prefix[0])) if prefix in {"#", "--"} else 2
+            cut = len(stripped) - len(stripped.lstrip(prefix[0])) if prefix in {"#", "--"} else len(prefix)
             column += cut
             body = raw[column:]
             column += len(body) - len(body.lstrip())
@@ -794,8 +797,48 @@ def _beacon_comment_rows(snapshot: SourceSnapshot, language: str, start: int, en
                          "form": "line", "wrapper": None})
         else:
             rows.append({"line": index + 1, "text": stripped, "column": column,
-                         "form": None, "wrapper": None})
+                         "form": ("line" if language == "context" and
+                                  (_beacon_marker(stripped) or stripped.startswith("]") or
+                                   parse_beacon_field_lines([stripped])) else None), "wrapper": None})
     return rows
+
+
+def beacon_context_lines(snapshot: SourceSnapshot, records: list[dict], *, release_incomplete_wrappers=False) -> list[str]:
+    ranges = []
+    for record in records:
+        if record["complete"]:
+            owned = (record["wrapper_range"] if record["wrapper_dedicated"] and record["wrapper_range"]
+                     else (record["opener_range"][0], record["read_end"]))
+            ranges.append(owned)
+        else:
+            ranges.append(record["opener_range"])
+            ranges.extend(o["byte_range"] for o in record["occurrences"] if o.get("byte_range"))
+            if record["bracket_range"]:
+                ranges.append(record["bracket_range"])
+            if release_incomplete_wrappers and record["wrapper_open_range"] and not record["wrapper_range"]:
+                ranges.append(record["wrapper_open_range"])
+    ranges.sort()
+    result, range_index = [], 0
+    for line, raw in enumerate(snapshot.physical_lines, 1):
+        start = snapshot.byte_offsets[line - 1]
+        end = snapshot.byte_offset(line, len(raw))
+        while range_index < len(ranges) and ranges[range_index][1] <= start:
+            range_index += 1
+        cursor, parts = start, []
+        current = range_index
+        while current < len(ranges) and ranges[current][0] < end:
+            a, b = ranges[current]
+            current += 1
+            a, b = max(start, a), min(end, b)
+            if b <= cursor:
+                continue
+            a = max(a, cursor)
+            parts.append(snapshot.raw_bytes[cursor:a].decode("utf-8"))
+            parts.append(" " * len(snapshot.raw_bytes[a:b].decode("utf-8")))
+            cursor = b
+        parts.append(snapshot.raw_bytes[cursor:end].decode("utf-8"))
+        result.append("".join(parts))
+    return result
 
 
 def _beacon_record(snapshot: SourceSnapshot, rows: list[dict], index: int, section: dict) -> tuple[dict, int]:
@@ -1697,43 +1740,90 @@ def _beacon_show_span(beacon: dict[str, Any]) -> tuple[bool, bool]:
 def _strip_beacon_meta_blocks_from_context(context_lines: list[str]) -> list[str]:
     if not context_lines:
         return []
-
-    def _normalize_meta_line(raw: str) -> str:
-        s = (raw or "").strip()
-        if s.startswith("#"):
-            s = s.lstrip("#").lstrip()
-        if s.startswith("--"):
-            s = s[2:].lstrip()
-        if s.startswith("//"):
-            s = s[2:].lstrip()
-        if s.startswith("*"):
-            s = s.lstrip("*").lstrip()
-        return s
-
-    def _is_meta_block_end(norm: str) -> bool:
-        return norm.strip().startswith("]")
-
+    snapshot = _source_line_view(context_lines)
+    records = scan_beacon_structure(snapshot, "context")
+    stripped = beacon_context_lines(snapshot, records)
+    directives = _context_directive_lines([v.strip().lstrip("#*/- ") for v in stripped])
     out: list[str] = []
-    in_meta = False
-
-    for raw in context_lines:
-        norm = _normalize_meta_line(raw)
-
-
-        if not in_meta and (norm.startswith("@beacon[") or norm.startswith("@beacon" + "-close[")):
-            if "]" in norm:
-                continue
-            in_meta = True
-            continue
-
-        if in_meta:
-            if _is_meta_block_end(norm):
-                in_meta = False
-            continue
-
-        out.append(raw)
-
+    for raw, visible, directive in zip(context_lines, stripped, directives):
+        if directive and visible.strip().strip("#*/- "):
+            out.append(raw if visible == raw.rstrip("\r\n") else visible.strip())
     return out
+
+
+def _context_directive_lines(cleaned):
+    result = list(cleaned)
+    return result
+
+
+def _beacon_context_view(lines: list[str], language: str, records=None):
+    snapshot = _source_line_view(lines)
+    records = _scan_source_beacons(snapshot, language) if records is None else records
+    visible = beacon_context_lines(snapshot, records, release_incomplete_wrappers=language == "markdown")
+    if language in {"js", "js_ts"}:
+        mask, _ = _build_js_comment_mask(lines)
+        _, cleaned = _build_js_comment_mask(visible)
+        return records, mask, _context_directive_lines(cleaned)
+    mask, cleaned = [False] * len(lines), [""] * len(lines)
+    if language == "markdown":
+        rows = _beacon_comment_rows(snapshot, language, 1, len(lines))
+        visible_rows = _beacon_comment_rows(_source_line_view(visible), language, 1, len(lines))
+        for original, row in zip(rows, visible_rows):
+            if row["form"] or (original["form"] and not visible[row["line"] - 1].strip()):
+                index = row["line"] - 1
+                mask[index] = True
+                cleaned[index] = visible[index][row["column"]:row["column"] + len(row["text"])].strip()
+        return records, mask, _context_directive_lines(cleaned)
+    ranges = [r for r in source_lexical_evidence(snapshot, language) if r["certainty"] == "comment"]
+    range_index = 0
+    for index, raw in enumerate(snapshot.physical_lines):
+        left, right = snapshot.byte_offsets[index], snapshot.byte_offset(index + 1, len(raw))
+        parts = []
+        while range_index < len(ranges) and ranges[range_index]["end"] <= left:
+            range_index += 1
+        current = range_index
+        while current < len(ranges) and ranges[current]["start"] < right:
+            region = ranges[current]
+            current += 1
+            a, b = max(left, region["start"]), min(right, region["end"])
+            if a >= b or (region["start"] >= left and snapshot.raw_bytes[left:a].strip()):
+                continue
+            mask[index] = True
+            ca, cb = len(snapshot.raw_bytes[left:a].decode("utf-8")), len(snapshot.raw_bytes[left:b].decode("utf-8"))
+            body = visible[index][ca:cb].lstrip()
+            prefix = snapshot.raw_bytes[region["start"]:region["start"] + 2]
+            if a == region["start"]:
+                body = body[2:].lstrip() if prefix in {b"--", b"/*"} else body[1:].lstrip()
+                if language == "python":
+                    body = body.lstrip("#").lstrip()
+            if prefix == b"/*" and body.endswith("*/"):
+                body = body[:-2].strip()
+            if language in {"sh", "shell", "yaml"} and not body.strip("# "):
+                body = ""
+            parts.append(body)
+        cleaned[index] = " ".join(parts)
+    return records, mask, _context_directive_lines(cleaned)
+
+
+def _collect_beacon_context(lines, comment_line, records, mask, cleaned, *, stop_at_pair=True):
+    context = []
+    for step, first in ((-1, comment_line - 1), (1, comment_line)):
+        j = first
+        while 1 <= j <= len(lines):
+            if step > 0 and stop_at_pair and any(r.get("opener_line") == comment_line and r["line"] == j for r in records):
+                break
+            if not lines[j - 1].strip():
+                j += step
+                continue
+            if not mask[j - 1]:
+                break
+            if cleaned[j - 1].strip():
+                if step < 0:
+                    context.insert(0, cleaned[j - 1])
+                else:
+                    context.append(cleaned[j - 1])
+            j += step
+    return context
 
 
 def parse_python_beacon_blocks(
@@ -1791,7 +1881,8 @@ def apply_python_beacons(
     *,
     decorator_ranges_by_definition: Optional[dict[int, list[tuple[int, int]]]] = None,
 ) -> None:
-    beacons = parse_python_beacon_blocks(lines)
+    records = _scan_source_beacons(_source_line_view(lines), "python")
+    beacons = _parse_structural_beacons("python", lines, records=records)
     if not beacons:
         return
     _prepend_duplicate_beacon_id_warning_nodes(outline_nodes, beacons, language="PY")
@@ -1807,33 +1898,16 @@ def apply_python_beacons(
         for idx in range(start, end + 1)
     }
 
+    _, context_mask, context_cleaned = _beacon_context_view(lines, "python", records)
     triple_spans: List[tuple[int, int]] = []
-    in_block = False
-    quote_type: Optional[str] = None
-    start_line_q: Optional[int] = None
-
-    for idx, raw in enumerate(lines, start=1):
-        if not in_block:
-            if '"""' in raw or "'''" in raw:
-                dq_index = raw.find('"""') if '"""' in raw else -1
-                sq_index = raw.find("'''") if "'''" in raw else -1
-                if dq_index != -1 and (sq_index == -1 or dq_index <= sq_index):
-                    q = '"""'
-                else:
-                    q = "'''"
-                count = raw.count(q)
-                if count >= 2:
-                    triple_spans.append((idx, idx))
-                else:
-                    in_block = True
-                    quote_type = q
-                    start_line_q = idx
-        else:
-            if quote_type and quote_type in raw:
-                triple_spans.append((start_line_q or idx, idx))
-                in_block = False
-                quote_type = None
-                start_line_q = None
+    context_snapshot = _source_line_view(lines)
+    for region in source_lexical_evidence(context_snapshot, "python"):
+        raw = context_snapshot.raw_bytes[region["start"]:region["end"]].decode("utf-8")
+        if region["certainty"] == "literal" and re.match(r'''(?i:[rubf]*)(?:"""|\x27\x27\x27)''', raw):
+            owned_lines = [i + 1 for i in range(len(lines)) if context_snapshot.byte_offsets[i] < region["end"]
+                           and context_snapshot.byte_offsets[i + 1] > region["start"]]
+            if owned_lines:
+                triple_spans.append((owned_lines[0], owned_lines[-1]))
 
     def _find_triple_span_for_line(line_no: int) -> Optional[tuple[int, int]]:
         for s, e in triple_spans:
@@ -1891,20 +1965,6 @@ def apply_python_beacons(
         context: List[str] = []
         seen_spans: set[tuple[int, int]] = set()
 
-        j = comment_line
-        block_end = comment_line
-        while j <= len(lines):
-            raw = lines[j - 1]
-            stripped = raw.lstrip()
-            if stripped.startswith("#"):
-                body = stripped.lstrip("#").lstrip()
-            else:
-                body = stripped
-            if body.strip().startswith("]"):
-                block_end = j
-                break
-            j += 1
-
         j = comment_line - 1
         while j >= 1:
             raw = lines[j - 1]
@@ -1912,11 +1972,11 @@ def apply_python_beacons(
             if not stripped:
                 j -= 1
                 continue
-            if decor_start is not None and decor_start <= j <= block_end:
+            if decor_start is not None and decor_start <= j <= comment_line:
                 j -= 1
                 continue
-            if stripped.startswith("#"):
-                body = stripped.lstrip("#").lstrip()
+            if context_mask[j - 1]:
+                body = context_cleaned[j - 1]
                 if body:
                     context.insert(0, body)
                 j -= 1
@@ -1934,43 +1994,17 @@ def apply_python_beacons(
                 continue
             break
 
-        j = block_end + 1
+        j = comment_line
         while j <= len(lines):
+            if any(r.get("opener_line") == comment_line and r["line"] == j for r in records):
+                break
             raw = lines[j - 1]
             stripped = raw.lstrip()
             if not stripped:
                 j += 1
                 continue
-            if stripped.startswith("#"):
-                body = stripped.lstrip("#").lstrip()
-                if body.startswith("@beacon["):
-                    j += 1
-                    while j <= len(lines):
-                        nxt = lines[j - 1].lstrip()
-                        nb = nxt.lstrip("#").lstrip() if nxt.startswith("#") else nxt
-                        if nb.strip().startswith("]"):
-                            j += 1
-                            break
-                        j += 1
-                    continue
-                if body.startswith("@beacon-close["):
-                    close_id: Optional[str] = None
-                    j += 1
-                    while j <= len(lines):
-                        nxt = lines[j - 1].lstrip()
-                        nb = nxt.lstrip("#").lstrip() if nxt.startswith("#") else nxt
-                        nb_strip = nb.strip()
-                        if nb_strip.startswith("id=") and close_id is None:
-                            close_id = nb_strip.split("=", 1)[1].strip().strip(",").strip("]")
-                        if nb_strip.startswith("]"):
-                            break
-                        j += 1
-                    if beacon_id and close_id and close_id != beacon_id:
-                        j += 1
-                        continue
-                    break
-                if body.startswith("@beacon"):
-                    break
+            if context_mask[j - 1]:
+                body = context_cleaned[j - 1]
                 if body:
                     context.append(body)
                 j += 1
@@ -1987,7 +2021,7 @@ def apply_python_beacons(
                 break
             break
 
-        return _strip_beacon_meta_blocks_from_context(context)
+        return context
 
     for beacon in beacons:
         kind = beacon.get("kind")
@@ -2328,6 +2362,8 @@ def parse_file_outline_core(
     tree = ast.parse(snapshot.normalized_text, filename=file_path)
     lines = list(snapshot.physical_lines)
     decorator_ranges_by_definition = _python_decorator_ranges_by_definition(lines, tree=tree)
+    context_records = _scan_source_beacons(_source_line_view(lines), "python")
+    _, context_mask, context_cleaned = _beacon_context_view(lines, "python", context_records)
 
     def _extract_ast_comment_context(start_lineno: int, decor_start: Optional[int]) -> list[str]:
         context: list[str] = []
@@ -2341,8 +2377,8 @@ def parse_file_outline_core(
             if decor_start is not None and decor_start <= j < start_lineno:
                 j -= 1
                 continue
-            if stripped.startswith("#"):
-                body = stripped.lstrip("#").lstrip()
+            if context_mask[j - 1]:
+                body = context_cleaned[j - 1]
                 if body:
                     context.insert(0, body)
                 j -= 1
@@ -2356,15 +2392,15 @@ def parse_file_outline_core(
             if not stripped:
                 j += 1
                 continue
-            if stripped.startswith("#"):
-                body = stripped.lstrip("#").lstrip()
+            if context_mask[j - 1]:
+                body = context_cleaned[j - 1]
                 if body:
                     context.append(body)
                 j += 1
                 continue
             break
 
-        return _strip_beacon_meta_blocks_from_context(context)
+        return context
 
     priority_counter = [100]
 
@@ -2592,7 +2628,10 @@ def _extract_js_ast_comment_context(
     n: int,
     comment_mask: list[bool],
     cleaned_comments: list[str],
+    *, records=None,
 ) -> list[str]:
+    if records is None:
+        records, comment_mask, cleaned_comments = _beacon_context_view(lines, "js_ts")
     ctx: list[str] = []
 
     j = start_line - 1
@@ -2628,7 +2667,7 @@ def _extract_js_ast_comment_context(
             continue
         break
 
-    return _strip_beacon_meta_blocks_from_context(ctx)
+    return ctx
 
 
 def _js_collapse_signature_ws(text: str | None) -> str:
@@ -2750,6 +2789,7 @@ class JsTsOutlineContext:
     n: int
     comment_mask: list[bool]
     cleaned_comments: list[str]
+    beacon_records: list[dict] = field(default_factory=list)
     line_offset0: int = 0
     qual_prefix: Optional[str] = None
     priority_counter: list[int] = field(default_factory=lambda: [100])
@@ -2782,7 +2822,7 @@ class JsTsOutlineContext:
         root = tree.root_node
         lines = physical_source_lines(source_text)
         n = len(lines)
-        comment_mask, cleaned_comments = _build_js_comment_mask(lines)
+        beacon_records, comment_mask, cleaned_comments = _beacon_context_view(lines, "js_ts")
         return cls(
             file_path=file_path,
             source_text=source_text,
@@ -2793,6 +2833,7 @@ class JsTsOutlineContext:
             n=n,
             comment_mask=comment_mask,
             cleaned_comments=cleaned_comments,
+            beacon_records=beacon_records,
             line_offset0=line_offset0,
             qual_prefix=qual_prefix,
         )
@@ -2825,6 +2866,7 @@ class JsTsOutlineContext:
                 self.n,
                 self.comment_mask,
                 self.cleaned_comments,
+                records=self.beacon_records,
             )
             if ctx_comments:
                 note_lines.append("")
@@ -3434,120 +3476,11 @@ def _extract_sql_beacon_context(
     lines: list[str],
     comment_line: int,
     beacon_id: Optional[str] = None,
+    *,
+    records: list | None = None,
 ) -> List[str]:
-    context: List[str] = []
-
-    n = len(lines)
-    def _sql_body(raw_line: str) -> str:
-        s = raw_line.lstrip()
-        if s.startswith("--"):
-            return s[2:].lstrip()
-        return s
-    def _is_meta_block_end(body: str) -> bool:
-        return body.strip().startswith("]")
-
-    comment_mask: list[bool] = [False] * n
-    cleaned: list[str] = ["" for _ in range(n)]
-    in_block = False
-
-    for idx, raw in enumerate(lines, start=1):
-        stripped = raw.lstrip()
-        if not stripped:
-            continue
-        if "@beacon" in stripped:
-            continue
-
-        is_comment = False
-        text = ""
-
-        if not in_block:
-            if stripped.startswith("--"):
-                is_comment = True
-                text = stripped[2:].lstrip()
-            elif "/*" in stripped:
-                is_comment = True
-                in_block = True
-                after = stripped.split("/*", 1)[1]
-                if "*/" in after:
-                    before_close, _ = after.split("*/", 1)
-                    text = before_close.strip()
-                    in_block = False
-                else:
-                    text = after.strip()
-        else:
-            is_comment = True
-            if "*/" in stripped:
-                before_close, _ = stripped.split("*/", 1)
-                text = before_close.strip()
-                in_block = False
-            else:
-                text = stripped
-
-        if is_comment:
-            comment_mask[idx - 1] = True
-            cleaned[idx - 1] = text
-
-    j = comment_line
-    block_end = comment_line
-    while j <= n:
-        body = _sql_body(lines[j - 1])
-        if _is_meta_block_end(body):
-            block_end = j
-            break
-        j += 1
-
-    j = comment_line - 1
-    while j >= 1:
-        raw = lines[j - 1]
-        if not raw.strip():
-            j -= 1
-            continue
-        if comment_mask[j - 1]:
-            if cleaned[j - 1]:
-                context.insert(0, cleaned[j - 1])
-            j -= 1
-            continue
-        break
-
-    j = block_end + 1
-    while j <= n:
-        raw = lines[j - 1]
-        if not raw.strip():
-            j += 1
-            continue
-        body = _sql_body(raw)
-        if body.startswith("@beacon["):
-            j += 1
-            while j <= n:
-                inner_body = _sql_body(lines[j - 1])
-                if _is_meta_block_end(inner_body):
-                    j += 1
-                    break
-                j += 1
-            continue
-        if body.startswith("@beacon-close["):
-            close_id: Optional[str] = None
-            j += 1
-            while j <= n:
-                inner_body = _sql_body(lines[j - 1]).strip()
-                if inner_body.startswith("id=") and close_id is None:
-                    close_id = inner_body.split("=", 1)[1].strip()
-                    close_id = close_id.rstrip(",").rstrip("]").strip()
-                if _is_meta_block_end(inner_body):
-                    j += 1
-                    break
-                j += 1
-            if beacon_id and close_id and close_id != beacon_id:
-                continue
-            break
-        if comment_mask[j - 1]:
-            if cleaned[j - 1]:
-                context.append(cleaned[j - 1])
-            j += 1
-            continue
-        break
-
-    return _strip_beacon_meta_blocks_from_context(context)
+    records, mask, cleaned = _beacon_context_view(lines, "sql", records=records)
+    return _collect_beacon_context(lines, comment_line, records, mask, cleaned)
 
 
 def apply_sql_beacons(
@@ -3560,6 +3493,8 @@ def apply_sql_beacons(
 
     n = len(lines)
     _prepend_duplicate_beacon_id_warning_nodes(file_children, beacons, language="SQL")
+
+    records = _scan_source_beacons(_source_line_view(lines), "sql")
 
     for beacon in beacons:
         if beacon.get("kind") != "span":
@@ -3587,6 +3522,7 @@ def apply_sql_beacons(
             lines,
             beacon.get("comment_line") or 0,
             beacon_id=b_id,
+            records=records,
         )
         comment = strip_leading_decoration_symbols(beacon.get("comment"))
 
@@ -3637,93 +3573,11 @@ def _extract_sh_beacon_context(
     lines: list[str],
     comment_line: int,
     beacon_id: Optional[str] = None,
+    *,
+    records: list | None = None,
 ) -> List[str]:
-    n = len(lines)
-    context: List[str] = []
-    def _strip_hash_prefix(raw_line: str) -> str:
-        s = raw_line.lstrip()
-        if s.startswith("#"):
-            return s[1:].lstrip()
-        return s
-    def _is_meta_block_end(body: str) -> bool:
-        return body.strip().startswith("]")
-    open_end = comment_line
-
-    j = comment_line
-    while 1 <= j <= n:
-        body = _strip_hash_prefix(lines[j - 1])
-        if _is_meta_block_end(body):
-            open_end = j
-            break
-        j += 1
-
-    j = comment_line - 1
-    while j >= 1:
-        raw = lines[j - 1]
-        if not raw.strip():
-            j -= 1
-            continue
-        stripped = raw.lstrip()
-        if not stripped.startswith("#"):
-            break
-        body = _strip_hash_prefix(raw)
-        if not body:
-            j -= 1
-            continue
-        if body.startswith("@beacon") or _is_meta_block_end(body):
-            break
-        if set(body.strip()) <= {"#"}:
-            j -= 1
-            continue
-        context.insert(0, body)
-        j -= 1
-
-    j = open_end + 1
-    while j <= n:
-        raw = lines[j - 1]
-        if not raw.strip():
-            j += 1
-            continue
-        stripped = raw.lstrip()
-        if not stripped.startswith("#"):
-            break
-        body = _strip_hash_prefix(raw)
-        if not body:
-            j += 1
-            continue
-        if body.startswith("@beacon["):
-            j += 1
-            while j <= n:
-                inner_body = _strip_hash_prefix(lines[j - 1])
-                if _is_meta_block_end(inner_body):
-                    j += 1
-                    break
-                j += 1
-            continue
-        if body.startswith("@beacon-close["):
-            close_id: Optional[str] = None
-            j += 1
-            while j <= n:
-                inner_body = _strip_hash_prefix(lines[j - 1]).strip()
-                if inner_body.startswith("id=") and close_id is None:
-                    close_id = inner_body.split("=", 1)[1].strip()
-                    close_id = close_id.rstrip(",").rstrip("]").strip()
-                if _is_meta_block_end(inner_body):
-                    j += 1
-                    break
-                j += 1
-            if beacon_id and close_id and close_id != beacon_id:
-                continue
-            break
-        if body.startswith("@beacon"):
-            break
-        if set(body.strip()) <= {"#"}:
-            j += 1
-            continue
-        context.append(body)
-        j += 1
-
-    return _strip_beacon_meta_blocks_from_context(context)
+    records, mask, cleaned = _beacon_context_view(lines, "shell", records=records)
+    return _collect_beacon_context(lines, comment_line, records, mask, cleaned)
 
 
 def _prepend_duplicate_beacon_id_warning_nodes(
@@ -3782,6 +3636,8 @@ def apply_sh_beacons(
     n = len(lines)
     _prepend_duplicate_beacon_id_warning_nodes(file_children, beacons, language="SH")
 
+    records = _scan_source_beacons(_source_line_view(lines), "shell")
+
     for beacon in beacons:
         if beacon.get("kind") != "span":
             continue
@@ -3808,6 +3664,7 @@ def apply_sh_beacons(
             lines,
             beacon.get("comment_line") or 0,
             beacon_id=b_id,
+            records=records,
         )
         comment = strip_leading_decoration_symbols(beacon.get("comment"))
 
@@ -3858,93 +3715,11 @@ def _extract_yaml_beacon_context(
     lines: list[str],
     comment_line: int,
     beacon_id: Optional[str] = None,
+    *,
+    records: list | None = None,
 ) -> List[str]:
-    n = len(lines)
-    context: List[str] = []
-    def _strip_hash_prefix(raw_line: str) -> str:
-        s = raw_line.lstrip()
-        if s.startswith("#"):
-            return s[1:].lstrip()
-        return s
-    def _is_meta_block_end(body: str) -> bool:
-        return body.strip().startswith("]")
-    open_end = comment_line
-
-    j = comment_line
-    while 1 <= j <= n:
-        body = _strip_hash_prefix(lines[j - 1])
-        if _is_meta_block_end(body):
-            open_end = j
-            break
-        j += 1
-
-    j = comment_line - 1
-    while j >= 1:
-        raw = lines[j - 1]
-        if not raw.strip():
-            j -= 1
-            continue
-        stripped = raw.lstrip()
-        if not stripped.startswith("#"):
-            break
-        body = _strip_hash_prefix(raw)
-        if not body:
-            j -= 1
-            continue
-        if body.startswith("@beacon") or _is_meta_block_end(body):
-            break
-        if set(body.strip()) <= {"#"}:
-            j -= 1
-            continue
-        context.insert(0, body)
-        j -= 1
-
-    j = open_end + 1
-    while j <= n:
-        raw = lines[j - 1]
-        if not raw.strip():
-            j += 1
-            continue
-        stripped = raw.lstrip()
-        if not stripped.startswith("#"):
-            break
-        body = _strip_hash_prefix(raw)
-        if not body:
-            j += 1
-            continue
-        if body.startswith("@beacon["):
-            j += 1
-            while j <= n:
-                inner_body = _strip_hash_prefix(lines[j - 1])
-                if _is_meta_block_end(inner_body):
-                    j += 1
-                    break
-                j += 1
-            continue
-        if body.startswith("@beacon-close["):
-            close_id: Optional[str] = None
-            j += 1
-            while j <= n:
-                inner_body = _strip_hash_prefix(lines[j - 1]).strip()
-                if inner_body.startswith("id=") and close_id is None:
-                    close_id = inner_body.split("=", 1)[1].strip()
-                    close_id = close_id.rstrip(",").rstrip("]").strip()
-                if _is_meta_block_end(inner_body):
-                    j += 1
-                    break
-                j += 1
-            if beacon_id and close_id and close_id != beacon_id:
-                continue
-            break
-        if body.startswith("@beacon"):
-            break
-        if set(body.strip()) <= {"#"}:
-            j += 1
-            continue
-        context.append(body)
-        j += 1
-
-    return _strip_beacon_meta_blocks_from_context(context)
+    records, mask, cleaned = _beacon_context_view(lines, "yaml", records=records)
+    return _collect_beacon_context(lines, comment_line, records, mask, cleaned)
 
 
 def apply_yaml_beacons(
@@ -3957,6 +3732,8 @@ def apply_yaml_beacons(
 
     n = len(lines)
     _prepend_duplicate_beacon_id_warning_nodes(file_children, beacons, language="YAML")
+
+    records = _scan_source_beacons(_source_line_view(lines), "yaml")
 
     for beacon in beacons:
         if beacon.get("kind") != "span":
@@ -3984,6 +3761,7 @@ def apply_yaml_beacons(
             lines,
             beacon.get("comment_line") or 0,
             beacon_id=b_id,
+            records=records,
         )
         comment = strip_leading_decoration_symbols(beacon.get("comment"))
 
@@ -4043,6 +3821,7 @@ def apply_js_beacons(
     ast_nodes = list(_iter_ast_outline_nodes(outline_nodes))
 
     n = len(lines)
+    context_records, context_mask, context_cleaned = _beacon_context_view(lines, "js_ts")
     if report_duplicates:
         _prepend_duplicate_beacon_id_warning_nodes(outline_nodes, beacons, language="JS/TS")
 
@@ -4090,94 +3869,7 @@ def apply_js_beacons(
         siblings.insert(insert_at, child_node)
 
     def _extract_js_beacon_context(comment_line: int) -> List[str]:
-        context: List[str] = []
-
-        comment_mask: list[bool] = [False] * n
-        cleaned: list[str] = ["" for _ in range(n)]
-        in_block = False
-
-        for idx, raw in enumerate(lines, start=1):
-            stripped = raw.lstrip()
-            if not stripped:
-                continue
-
-            is_comment = False
-            text = ""
-
-            if not in_block:
-                if stripped.startswith("//"):
-                    is_comment = True
-                    text = stripped[2:].lstrip()
-                elif "/*" in stripped:
-                    is_comment = True
-                    in_block = True
-                    after = stripped.split("/*", 1)[1]
-                    if "*/" in after:
-                        before_close, _ = after.split("*/", 1)
-                        text = before_close.strip()
-                        in_block = False
-                    else:
-                        text = after.strip()
-            else:
-                is_comment = True
-                if "*/" in stripped:
-                    before_close, _ = stripped.split("*/", 1)
-                    text = before_close.strip()
-                    in_block = False
-                else:
-                    text = stripped
-
-            if is_comment:
-                comment_mask[idx - 1] = True
-                cleaned[idx - 1] = text
-
-        j = comment_line
-        block_end = comment_line
-        while j <= n:
-            raw = lines[j - 1]
-            body = raw.lstrip()
-            if body.startswith("//"):
-                body = body[2:].lstrip()
-            if body.startswith("/*"):
-                body = body[2:].lstrip()
-            if body.startswith("*/"):
-                body = body[2:].lstrip()
-            if body.startswith("*"):
-                body = body[1:].lstrip()
-            if body.rstrip().endswith("*/"):
-                body = body.rstrip()[:-2].rstrip()
-            if body.strip().startswith("]"):
-                block_end = j
-                break
-            j += 1
-
-        j = comment_line - 1
-        while j >= 1:
-            raw = lines[j - 1]
-            if not raw.strip():
-                j -= 1
-                continue
-            if comment_mask[j - 1]:
-                if cleaned[j - 1]:
-                    context.insert(0, cleaned[j - 1])
-                j -= 1
-                continue
-            break
-
-        j = block_end + 1
-        while j <= n:
-            raw = lines[j - 1]
-            if not raw.strip():
-                j += 1
-                continue
-            if comment_mask[j - 1]:
-                if cleaned[j - 1]:
-                    context.append(cleaned[j - 1])
-                j += 1
-                continue
-            break
-
-        return _strip_beacon_meta_blocks_from_context(context)
+        return _collect_beacon_context(lines, comment_line, context_records, context_mask, context_cleaned, stop_at_pair=False)
 
     for beacon in beacons:
         kind = beacon.get("kind")

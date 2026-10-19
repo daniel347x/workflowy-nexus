@@ -33,7 +33,7 @@ from beacon_mutation_contract import (  # noqa: F401
 )
 from beacon_source import (SourceSnapshot, physical_source_lines, read_source_snapshot, source_snapshot_from_bytes,
                            _source_line_view, scan_beacon_structure, source_lexical_evidence,
-                           js_lexical_evidence)
+                           js_lexical_evidence, beacon_context_lines, _beacon_comment_rows)
 from markdown_it import MarkdownIt
 import mdformat
 
@@ -960,16 +960,18 @@ def parse_markdown_beacon_blocks(
 #   role=_extract_markdown_beacon_context,
 #   slice_labels=carto-fwd-markdown,
 #   kind=ast,
+#   comment=Optional Markdown comment slurp uses the original source structural records and metadata subranges; remains disabled by default so section HTML comments are not duplicated into notes.,
 # ]
 def _extract_markdown_beacon_context(
     lines: list[str],
     comment_line: int,
     enabled: bool = False,
+    *, records=None,
 ) -> List[str]:
     """Extract nearby HTML comment lines (non-beacon) around a Markdown beacon.
 
-    We look above and below the beacon's comment_line for HTML comments
-    (<!-- ... -->) that do not contain @beacon[. Blank lines are skipped.
+    When enabled, original-source records remove only metadata before nearby
+    HTML comment bodies are selected. No private marker/end rule is used.
 
     DISABLED BY DEFAULT (Dan, May 2026)
     -----------------------------------
@@ -986,46 +988,13 @@ def _extract_markdown_beacon_context(
     or ``read_text_snippet`` on the heading's beacon UUID. Only the
     duplicate copy in the Workflowy note is suppressed.
 
-    The full above/below traversal logic is preserved below the early
-    return so a future caller can opt back in by passing ``enabled=True``
-    if a use case for Markdown comment slurping ever emerges.
+    A caller can opt in with ``enabled=True`` without changing the grammar.
     """
     if not enabled:
         return []
 
-    context: List[str] = []
-
-    # Above
-    j = comment_line - 1
-    while j >= 1:
-        stripped = lines[j - 1].strip()
-        if not stripped:
-            j -= 1
-            continue
-        if stripped.startswith("<!--") and "@beacon[" not in stripped:
-            # Skip pure sentinel lines like "<!--" and "-->", but keep
-            # single-line comments that actually contain text.
-            if stripped != "<!--" and stripped != "-->":
-                context.insert(0, stripped)
-            j -= 1
-            continue
-        break
-
-    # Below
-    j = comment_line + 1
-    while j <= len(lines):
-        stripped = lines[j - 1].strip()
-        if not stripped:
-            j += 1
-            continue
-        if stripped.startswith("<!--") and "@beacon[" not in stripped:
-            if stripped != "<!--" and stripped != "-->":
-                context.append(stripped)
-            j += 1
-            continue
-        break
-
-    return _strip_beacon_meta_blocks_from_context(context)
+    records, mask, cleaned = _beacon_context_view(lines, "markdown", records)
+    return _collect_beacon_context(lines, comment_line, records, mask, cleaned)
 
 
 # @beacon[
@@ -1042,12 +1011,13 @@ def _extract_markdown_beacon_context(
 #   role=ƒ apply_markdown_beacons(lines: list[str], root_children, beacons),
 #   slice_labels=nexus-md-header-path,ra-snippet-range-ast-md,ra-reconcile,carto-js-ts-beacons,carto-fwd-markdown,
 #   kind=ast,
-#   comment=Attach Markdown beacons under headings or decorate headings directly. Writes BEACON (MD AST) blocks into Workflowy heading notes — ANY field-ordering or whitespace difference between cache and on-disk reapply triggers spurious UPDATE in node_data_equal. F12+3 phase 8 reads, this writes (during F12 ingest path).,
+#   comment=Attaches Markdown beacons under headings or decorates headings directly; implicit promotion and optional comment context consume shared metadata records instead of private bracket/wrapper scans, preserving note metadata ordering.,
 # ]
 def apply_markdown_beacons(
     lines: list[str],
     root_children: List[Dict[str, Any]],
     beacons: list[dict[str, Any]],
+    *, records=None,
 ) -> None:
     """Attach Markdown beacons under headings or decorate headings directly.
 
@@ -1061,11 +1031,13 @@ def apply_markdown_beacons(
       - For beacons where ``kind`` is *not* explicitly set and the first
         non-blank, non-HTML-comment line after the beacon block is a heading
         (e.g. a line starting with one or more ``#`` followed by a space),
-        we auto-upgrade ``kind`` from ``span`` to ``ast``.
+         we auto-upgrade ``kind`` from ``span`` to ``ast`` using the recorded
+         metadata/comment view, never searching for a later bracket.
     """
     if not beacons or not root_children:
         return
     _prepend_duplicate_beacon_id_warning_nodes(root_children, beacons, language="MD")
+    records, context_mask, _ = _beacon_context_view(lines, "markdown", records)
 
     # Normalize kind and optionally auto-promote some span beacons to AST
     # based on their position relative to the next heading.
@@ -1083,47 +1055,17 @@ def apply_markdown_beacons(
         comment_line = beacon.get("comment_line") or 0
         if not isinstance(comment_line, int) or comment_line <= 0:
             continue
-        # Find end of the @beacon[...] block (the STRUCTURAL closing ']'
-        # line, NOT merely the first line containing a ']' -- role=/comment=
-        # values can legitimately contain ']'; see parse_markdown_beacon_blocks
-        # for the full explanation of the bracketed-heading bug, Dan June 2026).
-        def _is_structural_beacon_close_promote(raw_line: str) -> bool:
-            t = raw_line.strip()
-            if t.startswith("<!--"):
-                t = t[4:].lstrip()
-            if t.startswith("#"):
-                t = t.lstrip("#").lstrip()
-            elif t.startswith("//"):
-                t = t[2:].lstrip()
-            return t.startswith("]")
-        block_end = comment_line
-        k = comment_line
-        while k <= len(lines):
-            if _is_structural_beacon_close_promote(lines[k - 1]):
-                block_end = k
-                # If the very next line closes the same HTML comment block,
-                # treat that "-->" line as part of the beacon block so that
-                # auto-promotion starts scanning AFTER the entire comment.
-                if block_end < len(lines) and "-->" in lines[block_end]:
-                    block_end += 1
-                break
-            k += 1
-        j = block_end + 1
-        in_html_comment = False
+        record = next((r for r in records if r["marker"] == "open" and r["line"] == comment_line), None)
+        if record is None:
+            continue
+        j = record["read_end_line"] + 1
         while j <= len(lines):
             raw = lines[j - 1]
             stripped = raw.strip()
             if not stripped:
                 j += 1
                 continue
-            # Track and skip non-beacon HTML comment blocks (multi-line), so
-            # we only consider real content lines when deciding whether to
-            # auto-promote this beacon to an AST beacon.
-            if not in_html_comment and "<!--" in raw and "@beacon[" not in raw:
-                in_html_comment = True
-            if in_html_comment:
-                if "-->" in raw:
-                    in_html_comment = False
+            if context_mask[j - 1]:
                 j += 1
                 continue
             # First significant line after the beacon block: if it's a
@@ -1242,7 +1184,7 @@ def apply_markdown_beacons(
         owner["name"] = name
 
         context_lines = _extract_markdown_beacon_context(
-            lines, beacon.get("comment_line") or 0
+            lines, beacon.get("comment_line") or 0, records=records
         )
         comment = strip_leading_decoration_symbols(beacon.get("comment"))
 
@@ -1381,7 +1323,7 @@ def apply_markdown_beacons(
             name = f"{name} {tag_suffix}"
 
         context_lines = _extract_markdown_beacon_context(
-            lines, beacon.get("comment_line") or 0
+            lines, beacon.get("comment_line") or 0, records=records
         )
         comment = strip_leading_decoration_symbols(beacon.get("comment"))
 
@@ -1789,7 +1731,7 @@ def _markdown_source_lines(text: str | None) -> list[str]:
 #   role=parse_markdown_structure(file_path: str),
 #   slice_labels=nexus-md-header-path,ra-snippet-range-ast-md,ra-reconcile,carto-fwd-markdown,nexus--md-preview,
 #   kind=ast,
-#   comment=Parses Markdown from one source snapshot or a single binary read; physical-line coordinates and a BOM-free parse view feed headings and beacons without changing disk bytes. Parse failures remain diagnostic nodes.,
+#   comment=Parses Markdown from one snapshot with physical-line coordinates and shared beacon records; incomplete unowned HTML wrappers are blanked only in the heading parse view so later headings survive, while original note/source bytes remain untouched.,
 # ]
 def parse_markdown_structure(
     file_path: str, *, snapshot: SourceSnapshot | None = None, diagnostics: list | None = None,
@@ -1800,7 +1742,9 @@ def parse_markdown_structure(
     in-memory parse buffer, and mdformat is globally disabled. The preserved
     ``IGNORE_MDFORMAT`` frontmatter flag is currently a compatibility no-op.
     A supplied snapshot is never reopened. Document order supplies priorities and the markdown-it token stream is
-    converted into the hierarchical NEXUS tree.
+    converted into the hierarchical NEXUS tree. Recorded incomplete HTML
+    wrapper openers are released only in the heading parse buffer, not on
+    disk or in source-note bodies; they cannot swallow later headings.
     """
     try:
         # STEP 1: All source views belong to the same binary observation.
@@ -1848,7 +1792,15 @@ def parse_markdown_structure(
             )
 
         lines = _markdown_source_lines(full_content_for_parse)
-        md_beacons = parse_markdown_beacon_blocks(lines)
+        beacon_snapshot = _source_line_view(lines)
+        md_records = _scan_source_beacons(beacon_snapshot, "markdown")
+        md_beacons = _parse_structural_beacons("markdown", lines, records=md_records)
+        unowned_wrappers = [r for r in md_records if not r["complete"] and r["wrapper_open_range"] and not r["wrapper_range"]]
+        heading_content = full_content_for_parse
+        if unowned_wrappers:
+            projected = beacon_context_lines(beacon_snapshot, unowned_wrappers, release_incomplete_wrappers=True)
+            heading_content = "\n".join(projected) + ("\n" if full_content_for_parse.endswith("\n") else "")
+        _, heading_body = _split_frontmatter_if_any(heading_content)
 
         # STEP 2: Parse ONLY the body with markdown-it-py to avoid misinterpreting frontmatter.
         #
@@ -1864,7 +1816,7 @@ def parse_markdown_structure(
             # Fail loudly enough to be visible in the parse-error node rather
             # than silently falling back to the 6-hash CommonMark rule.
             raise
-        tokens = md.parse(body_for_parse)
+        tokens = md.parse(heading_body)
 
         if DEBUG_MD_BEACONS:
             print("[MD-TOKENS-BEGIN]")
@@ -1928,7 +1880,7 @@ def parse_markdown_structure(
             })
 
         if md_beacons:
-            apply_markdown_beacons(lines, root_children, md_beacons)
+            apply_markdown_beacons(lines, root_children, md_beacons, records=md_records)
         return root_children
         
     except Exception as e:
@@ -3595,88 +3547,115 @@ def _extract_show_span_from_note(note: str | None) -> Optional[bool]:
 # @beacon[
 #   id=carto-js-ts@_strip_beacon_meta_blocks_from_context-m8k3,
 #   role=ƒ _strip_beacon_meta_blocks_from_context(context_lines: list[str]),
-#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,nexus-md-header-path,carto-fwd-source,
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,ra-reconcile,nexus-md-header-path,carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
-#   comment=Strip normalized beacon metadata blocks from context; construct the close-marker test without a literal marker so older span writers cannot mistake this code for a closer.,
+#   comment=Legacy normalized-context adapter delegates metadata geometry to the shared bounded scanner; preserves unowned prose after malformed blocks and filters virtual-group directives without a private end rule.,
 # ]
 def _strip_beacon_meta_blocks_from_context(context_lines: list[str]) -> list[str]:
-    """Remove literal @beacon[...] / @beacon-close[...] metadata blocks from context.
+    """Strip a legacy, already-normalized context view through the one scanner.
 
-    Delimiter-block based and language-agnostic.
-
-    We strip sequences starting with a line whose *normalized* text starts with:
-      - '@beacon[' or '@beacon-close['
-
-    ...and continue stripping until the metadata terminator line, defined as a
-    line whose normalized text *starts with* ']'.
-
-    Using "starts with" (not equality) matches the more robust parsing style used
-    elsewhere in this file (prevents edge cases around whitespace / trailing
-    commas / minor formatting).
-
-    Works for AST beacons as well (which typically have only the single
-    @beacon[...] block).
+    Structured callers use their original source records instead. Unprefixed
+    prose in this view is not source-comment evidence and is never swallowed
+    by an incomplete metadata block.
     """
     if not context_lines:
         return []
-
-    # @beacon[
-    #   id=auto-beacon@_strip_beacon_meta_blocks_from_context._normalize_meta_line-i6i7,
-    #   role=_strip_beacon_meta_blocks_from_context._normalize_meta_line,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _normalize_meta_line(raw: str) -> str:
-        s = (raw or "").strip()
-        # Defensive: if a comment prefix somehow survives into context_lines,
-        # strip common single-line comment sugars.
-        if s.startswith("#"):
-            s = s.lstrip("#").lstrip()
-        if s.startswith("--"):
-            s = s[2:].lstrip()
-        if s.startswith("//"):
-            s = s[2:].lstrip()
-        if s.startswith("*"):
-            s = s.lstrip("*").lstrip()
-        return s
-
-    # @beacon[
-    #   id=auto-beacon@_strip_beacon_meta_blocks_from_context._is_meta_block_end-bjdx,
-    #   role=_strip_beacon_meta_blocks_from_context._is_meta_block_end,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _is_meta_block_end(norm: str) -> bool:
-        # Close delimiter is a line that begins with ']'.
-        # We intentionally do NOT use substring matching.
-        return norm.strip().startswith("]")
-
+    snapshot = _source_line_view(context_lines)
+    records = scan_beacon_structure(snapshot, "context")
+    stripped = beacon_context_lines(snapshot, records)
+    directives = _context_directive_lines([v.strip().lstrip("#*/- ") for v in stripped])
     out: list[str] = []
-    in_meta = False
-
-    for raw in context_lines:
-        norm = _normalize_meta_line(raw)
-
-        if not in_meta and norm.startswith("@carto-group"):
-            # Cartographer virtual-group markers are structural directives, not
-            # user-authored context comments for the following function/class.
-            continue
-
-        if not in_meta and (norm.startswith("@beacon[") or norm.startswith("@beacon" + "-close[")):
-            # Single-line meta blocks (rare) or start of a multi-line block.
-            if "]" in norm:
-                continue
-            in_meta = True
-            continue
-
-        if in_meta:
-            if _is_meta_block_end(norm):
-                in_meta = False
-            continue
-
-        out.append(raw)
-
+    for raw, visible, directive in zip(context_lines, stripped, directives):
+        if directive and visible.strip().strip("#*/- "):
+            out.append(raw if visible == raw.rstrip("\r\n") else visible.strip())
     return out
+
+
+def _context_directive_lines(cleaned):
+    """Retain the existing virtual-group context policy, not beacon grammar."""
+    result = list(cleaned)
+    for index, norm in enumerate(cleaned):
+        if norm.startswith("@carto-group"):
+            result[index] = ""
+    return result
+
+
+# @beacon[
+#   id=beacon-source@_beacon_context_view,
+#   slice_labels=carto-fwd-source,agent-kit-vendor,
+#   kind=ast,
+#   comment=Builds comment context from supplied structural records and shared lexical comment evidence; subtracts recorded metadata ranges without reinterpreting delimiters or ids and keeps mixed-wrapper prose and malformed-tail context.,
+# ]
+def _beacon_context_view(lines: list[str], language: str, records=None):
+    """Return records, original comment mask and metadata-free comment bodies."""
+    snapshot = _source_line_view(lines)
+    records = _scan_source_beacons(snapshot, language) if records is None else records
+    visible = beacon_context_lines(snapshot, records, release_incomplete_wrappers=language == "markdown")
+    if language in {"js", "js_ts"}:
+        mask, _ = _build_js_comment_mask(lines)
+        _, cleaned = _build_js_comment_mask(visible)
+        return records, mask, _context_directive_lines(cleaned)
+    mask, cleaned = [False] * len(lines), [""] * len(lines)
+    if language == "markdown":
+        rows = _beacon_comment_rows(snapshot, language, 1, len(lines))
+        visible_rows = _beacon_comment_rows(_source_line_view(visible), language, 1, len(lines))
+        for original, row in zip(rows, visible_rows):
+            if row["form"] or (original["form"] and not visible[row["line"] - 1].strip()):
+                index = row["line"] - 1
+                mask[index] = True
+                cleaned[index] = visible[index][row["column"]:row["column"] + len(row["text"])].strip()
+        return records, mask, _context_directive_lines(cleaned)
+    ranges = [r for r in source_lexical_evidence(snapshot, language) if r["certainty"] == "comment"]
+    range_index = 0
+    for index, raw in enumerate(snapshot.physical_lines):
+        left, right = snapshot.byte_offsets[index], snapshot.byte_offset(index + 1, len(raw))
+        parts = []
+        while range_index < len(ranges) and ranges[range_index]["end"] <= left:
+            range_index += 1
+        current = range_index
+        while current < len(ranges) and ranges[current]["start"] < right:
+            region = ranges[current]
+            current += 1
+            a, b = max(left, region["start"]), min(right, region["end"])
+            if a >= b or (region["start"] >= left and snapshot.raw_bytes[left:a].strip()):
+                continue
+            mask[index] = True
+            ca, cb = len(snapshot.raw_bytes[left:a].decode("utf-8")), len(snapshot.raw_bytes[left:b].decode("utf-8"))
+            body = visible[index][ca:cb].lstrip()
+            prefix = snapshot.raw_bytes[region["start"]:region["start"] + 2]
+            if a == region["start"]:
+                body = body[2:].lstrip() if prefix in {b"--", b"/*"} else body[1:].lstrip()
+                if language == "python":
+                    body = body.lstrip("#").lstrip()
+            if prefix == b"/*" and body.endswith("*/"):
+                body = body[:-2].strip()
+            if language in {"sh", "shell", "yaml"} and not body.strip("# "):
+                body = ""
+            parts.append(body)
+        cleaned[index] = " ".join(parts)
+    return records, mask, _context_directive_lines(cleaned)
+
+
+def _collect_beacon_context(lines, comment_line, records, mask, cleaned, *, stop_at_pair=True):
+    """Collect neighbouring comments; only a recorded pair can stop a slurp."""
+    context = []
+    for step, first in ((-1, comment_line - 1), (1, comment_line)):
+        j = first
+        while 1 <= j <= len(lines):
+            if step > 0 and stop_at_pair and any(r.get("opener_line") == comment_line and r["line"] == j for r in records):
+                break
+            if not lines[j - 1].strip():
+                j += step
+                continue
+            if not mask[j - 1]:
+                break
+            if cleaned[j - 1].strip():
+                if step < 0:
+                    context.insert(0, cleaned[j - 1])
+                else:
+                    context.append(cleaned[j - 1])
+            j += step
+    return context
 
 
 # @beacon-close[
@@ -4531,7 +4510,7 @@ def _find_enclosing_ast_node_for_line(
 #   role=apply_python_beacons,
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
-#   comment=Forward Python beacon attachment consumes the shared AST-owned decorator syntax index, including multiline/parenthesized forms; ordinary-comment, explicit-span, and legacy-snippet attachment policies remain forward-specific.,
+#   comment=Attaches Python beacons with shared bounded records for metadata/context and lexical triple-string evidence; the AST-owned decorator index and existing attachment policy remain forward-specific, without private block-end or close-id scans.,
 # ]
 def apply_python_beacons(
     file_path: str,
@@ -4556,14 +4535,14 @@ def apply_python_beacons(
          AST node for that line.
 
     Comment context:
-    - For both AST and SPAN beacons, we capture nearby Python comments and
-      triple-quoted blocks (treated as комментарий-like) above and below the
-      beacon block and append them into the beacon note for Workflowy.
+    - Nearby comments and lexical triple-string ranges are slurped using the
+      scanner's metadata projection and pair relations, never private ends.
     """
     # IMPORTANT: do not bail out just because the Python AST outline is empty.
     # File-level SPAN beacons are still valid for AST-less modules such as
     # package __init__.py files that only contain imports/re-exports/constants.
-    beacons = parse_python_beacon_blocks(lines)
+    records = _scan_source_beacons(_source_line_view(lines), "python")
+    beacons = _parse_structural_beacons("python", lines, records=records)
     if not beacons:
         return
     # Warn early if there are duplicate beacon IDs in the file.
@@ -4584,35 +4563,18 @@ def apply_python_beacons(
         for idx in range(start, end + 1)
     }
 
-    # Precompute triple-quoted spans so we can treat them as comment-like.
+    # Context uses the same lexical evidence as structural parsing. A quoted
+    # delimiter in a comment cannot invent a triple-string span.
+    _, context_mask, context_cleaned = _beacon_context_view(lines, "python", records)
     triple_spans: List[tuple[int, int]] = []
-    in_block = False
-    quote_type: Optional[str] = None
-    start_line_q: Optional[int] = None
-
-    for idx, raw in enumerate(lines, start=1):
-        if not in_block:
-            if '"""' in raw or "'''" in raw:
-                # Prefer the first occurrence on the line
-                dq_index = raw.find('"""') if '"""' in raw else -1
-                sq_index = raw.find("'''") if "'''" in raw else -1
-                if dq_index != -1 and (sq_index == -1 or dq_index <= sq_index):
-                    q = '"""'
-                else:
-                    q = "'''"
-                count = raw.count(q)
-                if count >= 2:
-                    triple_spans.append((idx, idx))
-                else:
-                    in_block = True
-                    quote_type = q
-                    start_line_q = idx
-        else:
-            if quote_type and quote_type in raw:
-                triple_spans.append((start_line_q or idx, idx))
-                in_block = False
-                quote_type = None
-                start_line_q = None
+    context_snapshot = _source_line_view(lines)
+    for region in source_lexical_evidence(context_snapshot, "python"):
+        raw = context_snapshot.raw_bytes[region["start"]:region["end"]].decode("utf-8")
+        if region["certainty"] == "literal" and re.match(r'''(?i:[rubf]*)(?:"""|\x27\x27\x27)''', raw):
+            owned_lines = [i + 1 for i in range(len(lines)) if context_snapshot.byte_offsets[i] < region["end"]
+                           and context_snapshot.byte_offsets[i + 1] > region["start"]]
+            if owned_lines:
+                triple_spans.append((owned_lines[0], owned_lines[-1]))
 
     # @beacon[
     #   id=auto-beacon@apply_python_beacons._find_triple_span_for_line-3dh3,
@@ -4703,39 +4665,16 @@ def apply_python_beacons(
     #   role=ƒ _extract_python_beacon_context(comment_line: int, decor_start: Optional[int], beacon_id: Optional[str]),
     #   slice_labels=carto-js-ts,ra-snippet-range-span-beacon,carto-fwd-source,
     #   kind=ast,
+    #   comment=Slurps projected ordinary Python comments and lexical triple strings; recorded pair relations stop only this span, while damaged neighbouring metadata never swallows following context.,
     # ]
     def _extract_python_beacon_context(
         comment_line: int,
         decor_start: Optional[int] = None,
         beacon_id: Optional[str] = None,
     ) -> List[str]:
-        """Extract nearby comment-like lines around a Python beacon.
-
-        Includes:
-        - # comments above/below the beacon block (stripped of leading '#')
-        - triple-quoted blocks (triple quotes) treated as comment-like
-
-        Skips:
-        - blank lines
-        - decorator lines starting with '@'
-        """
+        """Collect comments/triple strings using recorded metadata and pairs."""
         context: List[str] = []
         seen_spans: set[tuple[int, int]] = set()
-
-        # Determine end of the beacon metadata block
-        j = comment_line
-        block_end = comment_line
-        while j <= len(lines):
-            raw = lines[j - 1]
-            stripped = raw.lstrip()
-            if stripped.startswith("#"):
-                body = stripped.lstrip("#").lstrip()
-            else:
-                body = stripped
-            if body.strip().startswith("]"):
-                block_end = j
-                break
-            j += 1
 
         # Above: walk past decorators to reach true leading comments, and
         # skip any decorator region attached to the enclosing AST node
@@ -4747,11 +4686,11 @@ def apply_python_beacons(
             if not stripped:
                 j -= 1
                 continue
-            if decor_start is not None and decor_start <= j <= block_end:
+            if decor_start is not None and decor_start <= j <= comment_line:
                 j -= 1
                 continue
-            if stripped.startswith("#"):
-                body = stripped.lstrip("#").lstrip()
+            if context_mask[j - 1]:
+                body = context_cleaned[j - 1]
                 if body:
                     context.insert(0, body)
                 j -= 1
@@ -4776,48 +4715,17 @@ def apply_python_beacons(
             break
 
         # Below
-        j = block_end + 1
+        j = comment_line
         while j <= len(lines):
+            if any(r.get("opener_line") == comment_line and r["line"] == j for r in records):
+                break
             raw = lines[j - 1]
             stripped = raw.lstrip()
             if not stripped:
                 j += 1
                 continue
-            if stripped.startswith("#"):
-                body = stripped.lstrip("#").lstrip()
-                # Never include beacon delimiter blocks as "context comments".
-                # Also support overlapping span beacons by only stopping on a
-                # matching @beacon-close id (when beacon_id is provided).
-                if body.startswith("@beacon["):
-                    # Skip nested opener metadata block.
-                    j += 1
-                    while j <= len(lines):
-                        nxt = lines[j - 1].lstrip()
-                        nb = nxt.lstrip("#").lstrip() if nxt.startswith("#") else nxt
-                        if nb.strip().startswith("]"):
-                            j += 1
-                            break
-                        j += 1
-                    continue
-                if body.startswith("@beacon-close["):
-                    close_id: Optional[str] = None
-                    j += 1
-                    while j <= len(lines):
-                        nxt = lines[j - 1].lstrip()
-                        nb = nxt.lstrip("#").lstrip() if nxt.startswith("#") else nxt
-                        nb_strip = nb.strip()
-                        if nb_strip.startswith("id=") and close_id is None:
-                            close_id = nb_strip.split("=", 1)[1].strip().strip(",").strip("]")
-                        if nb_strip.startswith("]"):
-                            break
-                        j += 1
-                    # Ignore close blocks for other beacon ids (supports overlap).
-                    if beacon_id and close_id and close_id != beacon_id:
-                        j += 1
-                        continue
-                    break
-                if body.startswith("@beacon"):
-                    break
+            if context_mask[j - 1]:
+                body = context_cleaned[j - 1]
                 if body:
                     context.append(body)
                 j += 1
@@ -4834,7 +4742,7 @@ def apply_python_beacons(
                 break
             break
 
-        return _strip_beacon_meta_blocks_from_context(context)
+        return context
 
     # Pre-pass: for snippet-less beacons (AST or SPAN), compute an anchor
     # lineno (the next significant line after the metadata block).
@@ -5237,7 +5145,7 @@ def _dedupe_python_const_ast_qualnames(outline_nodes: list[dict[str, Any]]) -> N
 #   id=agent-kit@parse_file_outline_core,
 #   slice_labels=agent-kit-vendor,
 #   kind=ast,
-#   comment=Ungrouped Python outline from a supplied snapshot or one binary read: BOM-free normalized AST input and shared physical lines drive beacon attachment; errors propagate to the public wrapper.,
+#   comment=Ungrouped Python outline from a snapshot or one binary read: BOM-free normalized AST input, physical rows and recorded metadata context drive beacon attachment; errors propagate to the public wrapper.,
 # ]
 def parse_file_outline_core(
     file_path: str, *, snapshot: SourceSnapshot | None = None,
@@ -5251,14 +5159,18 @@ def parse_file_outline_core(
     tree = ast.parse(snapshot.normalized_text, filename=file_path)
     lines = list(snapshot.physical_lines)
     decorator_ranges_by_definition = _python_decorator_ranges_by_definition(lines, tree=tree)
+    context_records = _scan_source_beacons(_source_line_view(lines), "python")
+    _, context_mask, context_cleaned = _beacon_context_view(lines, "python", context_records)
 
     # @beacon[
     #   id=auto-beacon@parse_file_outline._extract_ast_comment_context-h4xx,
     #   role=parse_file_outline._extract_ast_comment_context,
     #   slice_labels=carto-fwd-source,
     #   kind=ast,
+    #   comment=Collects Python AST-adjacent comments from the source-record context projection, crossing only owned decorators; no normalized-text rescan can swallow human context after damaged metadata.,
     # ]
     def _extract_ast_comment_context(start_lineno: int, decor_start: Optional[int]) -> list[str]:
+        """Collect AST comments after subtracting recorded metadata ranges."""
         context: list[str] = []
         # Above: skip decorator region between decor_start and the AST node.
         j = start_lineno - 1
@@ -5274,8 +5186,8 @@ def parse_file_outline_core(
                 # truly lead the AST node.
                 j -= 1
                 continue
-            if stripped.startswith("#"):
-                body = stripped.lstrip("#").lstrip()
+            if context_mask[j - 1]:
+                body = context_cleaned[j - 1]
                 if body:
                     context.insert(0, body)
                 j -= 1
@@ -5290,15 +5202,15 @@ def parse_file_outline_core(
             if not stripped:
                 j += 1
                 continue
-            if stripped.startswith("#"):
-                body = stripped.lstrip("#").lstrip()
+            if context_mask[j - 1]:
+                body = context_cleaned[j - 1]
                 if body:
                     context.append(body)
                 j += 1
                 continue
             break
 
-        return _strip_beacon_meta_blocks_from_context(context)
+        return context
 
     priority_counter = [100]  # Mutable list to share across recursion
 
@@ -5657,6 +5569,7 @@ def _build_js_comment_mask(src_lines: list[str]) -> tuple[list[bool], list[str]]
 #   role=_extract_js_ast_comment_context,
 #   slice_labels=carto-js-ts,ra-snippet-range-ast-js-ts,carto-fwd-source,
 #   kind=ast,
+#   comment=Collects AST-adjacent JS/TS comment bodies already projected from structural records; legacy callers obtain the same source-record projection, never a normalized private end scan.,
 # ]
 def _extract_js_ast_comment_context(
     start_line: int,
@@ -5664,6 +5577,7 @@ def _extract_js_ast_comment_context(
     n: int,
     comment_mask: list[bool],
     cleaned_comments: list[str],
+    *, records=None,
 ) -> list[str]:
     """Extract contiguous JS/TS comments around a JS/TS AST node line.
 
@@ -5687,25 +5601,13 @@ def _extract_js_ast_comment_context(
         cleaned_comments: Per-line cleaned comment text (from
             ``_build_js_comment_mask``).
 
-    Returns: List of cleaned comment lines (top-to-bottom relative to file
-    order) with beacon delimiter blocks stripped as whole units via
-    ``_strip_beacon_meta_blocks_from_context``.
-
-    NOTE: we intentionally do NOT filter out '@beacon[' / '@beacon-close['
-    lines here. They are collected into ctx alongside any other comments and
-    then stripped as a whole delimiter block via
-    ``_strip_beacon_meta_blocks_from_context(...)`` at return time. This
-    mirrors ``_extract_js_beacon_context`` and avoids the previous bug where
-    an AST node sitting directly under a @beacon[...] block with no other
-    comments would surface the beacon block itself as 'context comments'.
-
-    Lifted to module level in May 2026 (companion to the earlier lift of
-    ``_build_js_comment_mask``) so both JS/TS outline builders share a
-    single source of truth for AST-context comment extraction. The two
-    enclosing functions previously each carried a near-duplicate nested
-    copy; the bug-fix earlier in this same session had to be applied twice
-    and is exactly the class of risk this lift eliminates.
+    ``records`` accompanies a caller's already-projected comment bodies.
+    Legacy mask/body callers get the identical source-record projection here.
+    Metadata is removed before selection, so a truncated selection cannot
+    change a block's extent or consume following human comments.
     """
+    if records is None:
+        records, comment_mask, cleaned_comments = _beacon_context_view(lines, "js_ts")
     ctx: list[str] = []
 
     # Above: walk upward through contiguous comment lines, skipping
@@ -5744,7 +5646,7 @@ def _extract_js_ast_comment_context(
             continue
         break
 
-    return _strip_beacon_meta_blocks_from_context(ctx)
+    return ctx
 
 
 # ---------------------------------------------------------------------------
@@ -6136,14 +6038,15 @@ def _js_body_node(fn_node: Any) -> Any:
 #   role=JsTsOutlineContext,
 #   slice_labels=carto-js-ts,ra-snippet-range-ast-js-ts,carto-fwd-source,
 #   kind=ast,
-#   comment=Per-parse JS/TS context from one physical-line source view: path construction delegates through a snapshot and text construction normalizes only CRLF/CR; one walker shares Vue offsets and priorities.,
+#   comment=Per-parse JS/TS context from one physical-line source view: one recorded metadata projection supplies every AST comment slurp, text construction normalizes only CRLF/CR, and the walker shares Vue offsets and priorities.,
 # ]
 @dataclass
 class JsTsOutlineContext:
     """Per-parse JS/TS outline context shared by both outline builders.
 
     Constructed once per outline-builder invocation from the snapshot parse
-    view (or an extracted section of it). The same context
+    view (or an extracted section), including one recorded metadata/comment
+    projection reused by all AST note builders. The same context
     object is threaded unchanged through every recursive call into
     ``_js_walk``; only ``qual_prefix`` (the recursive ancestry) and
     ``scope_state`` (per-scope mutable parser state) vary by recursion.
@@ -6175,6 +6078,7 @@ class JsTsOutlineContext:
     n: int
     comment_mask: list[bool]
     cleaned_comments: list[str]
+    beacon_records: list[dict] = field(default_factory=list)
     line_offset0: int = 0
     qual_prefix: Optional[str] = None
     priority_counter: list[int] = field(default_factory=lambda: [100])
@@ -6203,7 +6107,8 @@ class JsTsOutlineContext:
         """Build a context from a whole-file parse view or extracted Vue text.
 
         CRLF/CR become LF for tree-sitter row coordinates, and only physical
-        newlines split ``lines``. BOM removal belongs to the file snapshot;
+        newlines split ``lines``. One source-record projection strips context
+        metadata before any node selects adjacent comments. BOM removal belongs to the file snapshot;
         an interior BOM in an extracted section remains ordinary source data.
 
         ``source_text`` is the extracted ``<script>`` block content,
@@ -6221,7 +6126,7 @@ class JsTsOutlineContext:
         root = tree.root_node
         lines = physical_source_lines(source_text)
         n = len(lines)
-        comment_mask, cleaned_comments = _build_js_comment_mask(lines)
+        beacon_records, comment_mask, cleaned_comments = _beacon_context_view(lines, "js_ts")
         return cls(
             file_path=file_path,
             source_text=source_text,
@@ -6232,6 +6137,7 @@ class JsTsOutlineContext:
             n=n,
             comment_mask=comment_mask,
             cleaned_comments=cleaned_comments,
+            beacon_records=beacon_records,
             line_offset0=line_offset0,
             qual_prefix=qual_prefix,
         )
@@ -6281,7 +6187,8 @@ class JsTsOutlineContext:
         provided, appends a ``---`` separator and the docstring. If
         ``start_line_local`` is provided, slurps adjacent JS/TS comments
         from the local source view (uses ``self.lines`` / ``self.n`` /
-        ``self.comment_mask`` / ``self.cleaned_comments``) and appends
+        ``self.comment_mask`` / metadata-projected ``self.cleaned_comments``
+        and their ``self.beacon_records``) and appends
         them under a ``CONTEXT COMMENTS (JS/TS):`` block.
 
         Note: ``start_line_local`` is intentionally the LOCAL line (used
@@ -6301,6 +6208,7 @@ class JsTsOutlineContext:
                 self.n,
                 self.comment_mask,
                 self.cleaned_comments,
+                records=self.beacon_records,
             )
             if ctx_comments:
                 note_lines.append("")
@@ -7934,161 +7842,27 @@ def parse_yaml_beacon_blocks(
 #   role=ƒ _extract_sql_beacon_context(lines: list[str], comment_line: int, beacon_id: Optional[str]),
 #   slice_labels=ra-reconcile,ra-reconcile,carto-fwd-source,
 #   kind=ast,
+#   comment=Thin delegate to the shared context view/collector: SQL comment masking, recorded metadata ranges and the paired close all come from one structural scan, and beacon_id is kept for call compatibility only, never as a pairing grammar.,
 # ]
 def _extract_sql_beacon_context(
     lines: list[str],
     comment_line: int,
     beacon_id: Optional[str] = None,
+    *,
+    records: list | None = None,
 ) -> List[str]:
-    """Extract nearby SQL comments (non-beacon) around a SQL beacon.
-    This populates the "CONTEXT COMMENTS (SQL)" section of Workflowy notes.
+    """Extract nearby SQL comments (non-beacon) around a SQL span beacon.
 
-    Includes:
-    - Lines that are part of a line comment starting with '--'
-    - Lines that are part of a block comment /* ... */ above/below the beacon
-      (we treat the entire contiguous comment region as context).
-
-    Excludes:
-    - Any @beacon[...] / @beacon-close[...] delimiter blocks (and their metadata lines).
-    Close-block semantics:
-    - When encountering a @beacon-close block, treat it as the terminator ONLY if
-      its id matches `beacon_id` (supports overlapping/nested span beacons).
+    Thin delegate to the shared comment view and collector. The SQL comment
+    mask/cleaning (``--`` lines and ``/* ... */`` regions), the recorded
+    metadata ranges and the paired close all come from the same structural
+    records as the beacon scan: no private close scan, id grammar or metadata
+    stripping remains here. ``beacon_id`` is kept only for positional call
+    compatibility. Supplying ``records`` (one scan for a whole file) avoids
+    rescanning structure per beacon.
     """
-    context: List[str] = []
-
-    n = len(lines)
-    # @beacon[
-    #   id=auto-beacon@_extract_sql_beacon_context._sql_body-lr4m,
-    #   role=ƒ _sql_body(raw_line: str),
-    #   slice_labels=ra-reconcile,carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _sql_body(raw_line: str) -> str:
-        s = raw_line.lstrip()
-        if s.startswith("--"):
-            return s[2:].lstrip()
-        return s
-    # @beacon[
-    #   id=auto-beacon@_extract_sql_beacon_context._is_meta_block_end-y1eq,
-    #   role=ƒ _is_meta_block_end(body: str),
-    #   slice_labels=ra-reconcile,carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _is_meta_block_end(body: str) -> bool:
-        return body.strip().startswith("]")
-
-    # Precompute which lines are comment-like and a cleaned text version.
-    # For block comments we treat every line between /* and */ (inclusive)
-    # as comment-like, so that interior lines are visible in CONTEXT COMMENTS.
-    comment_mask: list[bool] = [False] * n
-    cleaned: list[str] = ["" for _ in range(n)]
-    in_block = False
-
-    for idx, raw in enumerate(lines, start=1):
-        stripped = raw.lstrip()
-        if not stripped:
-            continue
-        # Do not treat beacon delimiter blocks as human context.
-        if "@beacon" in stripped:
-            continue
-
-        is_comment = False
-        text = ""
-
-        if not in_block:
-            if stripped.startswith("--"):
-                is_comment = True
-                text = stripped[2:].lstrip()
-            elif "/*" in stripped:
-                is_comment = True
-                in_block = True
-                after = stripped.split("/*", 1)[1]
-                if "*/" in after:
-                    before_close, _ = after.split("*/", 1)
-                    text = before_close.strip()
-                    in_block = False
-                else:
-                    text = after.strip()
-        else:
-            # Inside a /* ... */ block
-            is_comment = True
-            if "*/" in stripped:
-                before_close, _ = stripped.split("*/", 1)
-                text = before_close.strip()
-                in_block = False
-            else:
-                text = stripped
-
-        if is_comment:
-            comment_mask[idx - 1] = True
-            cleaned[idx - 1] = text
-
-    # Determine end of the beacon metadata block (similar to parse_sql_beacon_blocks)
-    j = comment_line
-    block_end = comment_line
-    while j <= n:
-        body = _sql_body(lines[j - 1])
-        if _is_meta_block_end(body):
-            block_end = j
-            break
-        j += 1
-
-    # Above
-    j = comment_line - 1
-    while j >= 1:
-        raw = lines[j - 1]
-        if not raw.strip():
-            j -= 1
-            continue
-        if comment_mask[j - 1]:
-            if cleaned[j - 1]:
-                context.insert(0, cleaned[j - 1])
-            j -= 1
-            continue
-        break
-
-    # Below
-    j = block_end + 1
-    while j <= n:
-        raw = lines[j - 1]
-        if not raw.strip():
-            j += 1
-            continue
-        body = _sql_body(raw)
-        # Skip nested beacon opener blocks entirely.
-        if body.startswith("@beacon["):
-            j += 1
-            while j <= n:
-                inner_body = _sql_body(lines[j - 1])
-                if _is_meta_block_end(inner_body):
-                    j += 1
-                    break
-                j += 1
-            continue
-        # Stop at a matching close block; ignore close blocks for other beacon ids.
-        if body.startswith("@beacon-close["):
-            close_id: Optional[str] = None
-            j += 1
-            while j <= n:
-                inner_body = _sql_body(lines[j - 1]).strip()
-                if inner_body.startswith("id=") and close_id is None:
-                    close_id = inner_body.split("=", 1)[1].strip()
-                    close_id = close_id.rstrip(",").rstrip("]").strip()
-                if _is_meta_block_end(inner_body):
-                    j += 1
-                    break
-                j += 1
-            if beacon_id and close_id and close_id != beacon_id:
-                continue
-            break
-        if comment_mask[j - 1]:
-            if cleaned[j - 1]:
-                context.append(cleaned[j - 1])
-            j += 1
-            continue
-        break
-
-    return _strip_beacon_meta_blocks_from_context(context)
+    records, mask, cleaned = _beacon_context_view(lines, "sql", records=records)
+    return _collect_beacon_context(lines, comment_line, records, mask, cleaned)
 
 
 # @beacon[
@@ -8105,6 +7879,7 @@ def _extract_sql_beacon_context(
 #   role=apply_sql_beacons,
 #   slice_labels=carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
+#   comment=Attaches SQL span nodes; one shared structural scan per file feeds every span beacon's context helper, so no per-beacon rescan and no private close/id grammar.,
 # ]
 def apply_sql_beacons(
     lines: list[str],
@@ -8115,13 +7890,16 @@ def apply_sql_beacons(
 
     For now, SQL beacons are purely location-centric annotations on the file.
     We do not compute or store explicit line ranges; future tools can re-scan
-    the file to recover spans if needed.
+    the file to recover spans if needed. One shared structural scan per file
+    supplies the context records for every span node.
     """
     if not beacons:
         return
 
     n = len(lines)
     _prepend_duplicate_beacon_id_warning_nodes(file_children, beacons, language="SQL")
+
+    records = _scan_source_beacons(_source_line_view(lines), "sql")
 
     for beacon in beacons:
         if beacon.get("kind") != "span":
@@ -8150,6 +7928,7 @@ def apply_sql_beacons(
             lines,
             beacon.get("comment_line") or 0,
             beacon_id=b_id,
+            records=records,
         )
         comment = strip_leading_decoration_symbols(beacon.get("comment"))
 
@@ -8203,132 +7982,27 @@ def apply_sql_beacons(
 #   role=ƒ _extract_sh_beacon_context(lines: list[str], comment_line: int, beacon_id: Optional[str]),
 #   slice_labels=ra-reconcile,ra-reconcile,carto-fwd-source,
 #   kind=ast,
+#   comment=Thin delegate to the shared context view/collector: shell '#' comment masking, recorded metadata ranges and the paired close all come from one structural scan, and beacon_id is kept for call compatibility only, never as a pairing grammar.,
 # ]
 def _extract_sh_beacon_context(
     lines: list[str],
     comment_line: int,
     beacon_id: Optional[str] = None,
+    *,
+    records: list | None = None,
 ) -> List[str]:
     """Extract nearby shell comments (non-beacon) around a shell @beacon block.
-    This populates the "CONTEXT COMMENTS (SH)" section of Workflowy notes.
-    Rules:
-    - Never include any @beacon[...] / @beacon-close[...] delimiter blocks (or their metadata lines).
-    - When encountering a @beacon-close block, treat it as the terminator ONLY if its id matches
-      `beacon_id` (supports overlapping/nested span beacons).
 
-    - Skip empty comment bodies and hash-only separators (e.g. "###").
+    Thin delegate to the shared comment view and collector. The shell '#'
+    comment mask/cleaning, the recorded metadata ranges and the paired close
+    all come from the same structural records as the beacon scan: no private
+    close scan, id grammar, hash-prefix stripping or metadata stripping
+    remains here. ``beacon_id`` is kept only for positional call
+    compatibility. Supplying ``records`` (one scan for a whole file) avoids
+    rescanning structure per beacon.
     """
-    n = len(lines)
-    context: List[str] = []
-    # @beacon[
-    #   id=auto-beacon@_extract_sh_beacon_context._strip_hash_prefix-89ha,
-    #   role=ƒ _strip_hash_prefix(raw_line: str),
-    #   slice_labels=ra-reconcile,carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _strip_hash_prefix(raw_line: str) -> str:
-        s = raw_line.lstrip()
-        if s.startswith("#"):
-            # Remove only ONE leading '#'. This avoids turning '###' into ''
-            # (which produced blank lines in the extracted context).
-            return s[1:].lstrip()
-        return s
-    # @beacon[
-    #   id=auto-beacon@_extract_sh_beacon_context._is_meta_block_end-lxa3,
-    #   role=ƒ _is_meta_block_end(body: str),
-    #   slice_labels=ra-reconcile,carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _is_meta_block_end(body: str) -> bool:
-        # Close delimiter is a line that begins with ']'.
-        # We intentionally do NOT use substring matching to avoid false positives.
-        return body.strip().startswith("]")
-    # Locate the end of the opener metadata block so we can start scanning below it.
-    open_end = comment_line
-
-    j = comment_line
-    while 1 <= j <= n:
-        body = _strip_hash_prefix(lines[j - 1])
-        if _is_meta_block_end(body):
-            open_end = j
-            break
-        j += 1
-
-    # ABOVE: collect contiguous comment bodies above the opener.
-    j = comment_line - 1
-    while j >= 1:
-        raw = lines[j - 1]
-        if not raw.strip():
-            j -= 1
-            continue
-        stripped = raw.lstrip()
-        if not stripped.startswith("#"):
-            break
-        body = _strip_hash_prefix(raw)
-        if not body:
-            j -= 1
-            continue
-        if body.startswith("@beacon") or _is_meta_block_end(body):
-            break
-        if set(body.strip()) <= {"#"}:
-            j -= 1
-            continue
-        context.insert(0, body)
-        j -= 1
-
-    # BELOW: collect contiguous comment bodies below the opener until we hit
-    # a non-comment line or a matching @beacon-close block.
-    j = open_end + 1
-    while j <= n:
-        raw = lines[j - 1]
-        if not raw.strip():
-            j += 1
-            continue
-        stripped = raw.lstrip()
-        if not stripped.startswith("#"):
-            break
-        body = _strip_hash_prefix(raw)
-        if not body:
-            j += 1
-            continue
-        # Skip nested opener blocks entirely (do not treat as a terminator).
-        if body.startswith("@beacon["):
-            j += 1
-            while j <= n:
-                inner_body = _strip_hash_prefix(lines[j - 1])
-                if _is_meta_block_end(inner_body):
-                    j += 1
-                    break
-                j += 1
-            continue
-        # Stop at a matching close block; ignore close blocks for other beacon ids.
-        if body.startswith("@beacon-close["):
-            close_id: Optional[str] = None
-            j += 1
-            while j <= n:
-                inner_body = _strip_hash_prefix(lines[j - 1]).strip()
-                if inner_body.startswith("id=") and close_id is None:
-                    close_id = inner_body.split("=", 1)[1].strip()
-                    # Drop common trailing punctuation
-                    close_id = close_id.rstrip(",").rstrip("]").strip()
-                if _is_meta_block_end(inner_body):
-                    j += 1
-                    break
-                j += 1
-            # Only stop when the close id matches this beacon id.
-            if beacon_id and close_id and close_id != beacon_id:
-                continue
-            break
-        # Any other beacon marker terminates the context region.
-        if body.startswith("@beacon"):
-            break
-        if set(body.strip()) <= {"#"}:
-            j += 1
-            continue
-        context.append(body)
-        j += 1
-
-    return _strip_beacon_meta_blocks_from_context(context)
+    records, mask, cleaned = _beacon_context_view(lines, "shell", records=records)
+    return _collect_beacon_context(lines, comment_line, records, mask, cleaned)
 
 
 # @beacon[
@@ -8411,6 +8085,7 @@ def _duplicate_beacon_ids(beacons: list[dict[str, Any]]) -> list[str]:
 #   role=apply_sh_beacons,
 #   slice_labels=carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
+#   comment=Attaches shell span nodes; one shared structural scan per file feeds every span beacon's context helper, so no per-beacon rescan and no private close/id grammar.,
 # ]
 def apply_sh_beacons(
     lines: list[str],
@@ -8420,13 +8095,16 @@ def apply_sh_beacons(
     """Attach shell span beacons as child nodes under the file node.
 
     Behavior mirrors SQL: purely location-centric annotations; explicit spans
-    are left to snippet tools.
+    are left to snippet tools. One shared structural scan per file supplies
+    the context records for every span node.
     """
     if not beacons:
         return
 
     n = len(lines)
     _prepend_duplicate_beacon_id_warning_nodes(file_children, beacons, language="SH")
+
+    records = _scan_source_beacons(_source_line_view(lines), "shell")
 
     for beacon in beacons:
         if beacon.get("kind") != "span":
@@ -8454,6 +8132,7 @@ def apply_sh_beacons(
             lines,
             beacon.get("comment_line") or 0,
             beacon_id=b_id,
+            records=records,
         )
         comment = strip_leading_decoration_symbols(beacon.get("comment"))
 
@@ -8512,119 +8191,28 @@ def apply_sh_beacons(
 #   role=_extract_yaml_beacon_context,
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
+#   comment=Thin delegate to the shared context view/collector: YAML '#' comment masking, recorded metadata ranges and the paired close all come from one structural scan, and beacon_id is kept for call compatibility only, never as a pairing grammar.,
 # ]
 def _extract_yaml_beacon_context(
     lines: list[str],
     comment_line: int,
     beacon_id: Optional[str] = None,
+    *,
+    records: list | None = None,
 ) -> List[str]:
     """Extract nearby YAML comments (non-beacon) around a YAML @beacon block.
-    Mirrors _extract_sh_beacon_context semantics:
-    - Exclude @beacon[...] / @beacon-close[...] delimiter blocks and their metadata.
 
-    - Stop at a matching @beacon-close (id match when beacon_id is provided).
-    - Skip empty/hash-only separator lines.
+    Thin delegate to the shared comment view and collector (the semantics
+    formerly mirrored from ``_extract_sh_beacon_context``). The YAML '#'
+    comment mask/cleaning, the recorded metadata ranges and the paired close
+    all come from the same structural records as the beacon scan: no private
+    close scan, id grammar, hash-prefix stripping or metadata stripping
+    remains here. ``beacon_id`` is kept only for positional call
+    compatibility. Supplying ``records`` (one scan for a whole file) avoids
+    rescanning structure per beacon.
     """
-    n = len(lines)
-    context: List[str] = []
-    # @beacon[
-    #   id=auto-beacon@_extract_yaml_beacon_context._strip_hash_prefix-5iy9,
-    #   role=ƒ _strip_hash_prefix(raw_line: str),
-    #   slice_labels=ra-reconcile,carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _strip_hash_prefix(raw_line: str) -> str:
-        s = raw_line.lstrip()
-        if s.startswith("#"):
-            return s[1:].lstrip()
-        return s
-    # @beacon[
-    #   id=auto-beacon@_extract_yaml_beacon_context._is_meta_block_end-c8x6,
-    #   role=ƒ _is_meta_block_end(body: str),
-    #   slice_labels=ra-reconcile,carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _is_meta_block_end(body: str) -> bool:
-        return body.strip().startswith("]")
-    open_end = comment_line
-
-    j = comment_line
-    while 1 <= j <= n:
-        body = _strip_hash_prefix(lines[j - 1])
-        if _is_meta_block_end(body):
-            open_end = j
-            break
-        j += 1
-
-    # Above
-    j = comment_line - 1
-    while j >= 1:
-        raw = lines[j - 1]
-        if not raw.strip():
-            j -= 1
-            continue
-        stripped = raw.lstrip()
-        if not stripped.startswith("#"):
-            break
-        body = _strip_hash_prefix(raw)
-        if not body:
-            j -= 1
-            continue
-        if body.startswith("@beacon") or _is_meta_block_end(body):
-            break
-        if set(body.strip()) <= {"#"}:
-            j -= 1
-            continue
-        context.insert(0, body)
-        j -= 1
-
-    # Below
-    j = open_end + 1
-    while j <= n:
-        raw = lines[j - 1]
-        if not raw.strip():
-            j += 1
-            continue
-        stripped = raw.lstrip()
-        if not stripped.startswith("#"):
-            break
-        body = _strip_hash_prefix(raw)
-        if not body:
-            j += 1
-            continue
-        if body.startswith("@beacon["):
-            j += 1
-            while j <= n:
-                inner_body = _strip_hash_prefix(lines[j - 1])
-                if _is_meta_block_end(inner_body):
-                    j += 1
-                    break
-                j += 1
-            continue
-        if body.startswith("@beacon-close["):
-            close_id: Optional[str] = None
-            j += 1
-            while j <= n:
-                inner_body = _strip_hash_prefix(lines[j - 1]).strip()
-                if inner_body.startswith("id=") and close_id is None:
-                    close_id = inner_body.split("=", 1)[1].strip()
-                    close_id = close_id.rstrip(",").rstrip("]").strip()
-                if _is_meta_block_end(inner_body):
-                    j += 1
-                    break
-                j += 1
-            if beacon_id and close_id and close_id != beacon_id:
-                continue
-            break
-        if body.startswith("@beacon"):
-            break
-        if set(body.strip()) <= {"#"}:
-            j += 1
-            continue
-        context.append(body)
-        j += 1
-
-    return _strip_beacon_meta_blocks_from_context(context)
+    records, mask, cleaned = _beacon_context_view(lines, "yaml", records=records)
+    return _collect_beacon_context(lines, comment_line, records, mask, cleaned)
 
 
 # @beacon[
@@ -8640,6 +8228,7 @@ def _extract_yaml_beacon_context(
 #   role=apply_yaml_beacons,
 #   slice_labels=carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
+#   comment=Attaches YAML span nodes; one shared structural scan per file feeds every span beacon's context helper, so no per-beacon rescan and no private close/id grammar.,
 # ]
 def apply_yaml_beacons(
     lines: list[str],
@@ -8648,14 +8237,17 @@ def apply_yaml_beacons(
 ) -> None:
     """Attach YAML span beacons as child nodes under the file node.
 
-    Behavior mirrors SQL/SH: purely location-centric annotations; explicit spans
-    are left to snippet tools.
+    Behavior mirrors SQL/SH: purely location-centric annotations; explicit
+    spans are left to snippet tools. One shared structural scan per file
+    supplies the context records for every span node.
     """
     if not beacons:
         return
 
     n = len(lines)
     _prepend_duplicate_beacon_id_warning_nodes(file_children, beacons, language="YAML")
+
+    records = _scan_source_beacons(_source_line_view(lines), "yaml")
 
     for beacon in beacons:
         if beacon.get("kind") != "span":
@@ -8683,6 +8275,7 @@ def apply_yaml_beacons(
             lines,
             beacon.get("comment_line") or 0,
             beacon_id=b_id,
+            records=records,
         )
         comment = strip_leading_decoration_symbols(beacon.get("comment"))
 
@@ -8744,7 +8337,7 @@ def apply_yaml_beacons(
 #   role=apply_js_beacons,
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
-#   comment=Attaches JS/TS AST and span beacons using existing context rules; ordinary callers report duplicates here, while Vue delegates that one aggregation to its whole-SFC parent.,
+#   comment=Attaches JS/TS AST and span beacons with recorded metadata context projection instead of private end scans; ordinary callers report duplicates here, while Vue delegates one aggregation to its SFC parent.,
 # ]
 def apply_js_beacons(
     file_path: str,
@@ -8753,7 +8346,7 @@ def apply_js_beacons(
     beacons: list[dict[str, Any]],
     *, report_duplicates: bool = True,
 ) -> None:
-    """Attach beacons; an SFC parent may own the single duplicate aggregation."""
+    """Attach beacons with shared context geometry and optional SFC aggregation."""
     if not beacons:
         return
 
@@ -8762,6 +8355,7 @@ def apply_js_beacons(
     ast_nodes = list(_iter_ast_outline_nodes(outline_nodes))
 
     n = len(lines)
+    context_records, context_mask, context_cleaned = _beacon_context_view(lines, "js_ts")
     if report_duplicates:
         _prepend_duplicate_beacon_id_warning_nodes(outline_nodes, beacons, language="JS/TS")
 
@@ -8837,117 +8431,11 @@ def apply_js_beacons(
     #   role=apply_js_beacons._extract_js_beacon_context,
     #   slice_labels=carto-fwd-source,
     #   kind=ast,
+    #   comment=Collects JS/TS span-adjacent comments from recorded metadata ranges and shared lexical evidence, retaining ordinary mixed-comment bytes without a private delimiter or close scan.,
     # ]
     def _extract_js_beacon_context(comment_line: int) -> List[str]:
-        """Extract nearby JS/TS comments (non-beacon) around a JS/TS beacon.
-
-        Includes:
-        - Lines that are part of a '//' line comment
-        - Lines that are part of a block comment /* ... */ above/below the beacon
-
-        Skips:
-        - blank lines
-        - @beacon[...] / @beacon-close[...] metadata delimiter blocks (stripped
-          as whole blocks via _strip_beacon_meta_blocks_from_context, not by a
-          naive per-line '@beacon' substring check)
-        """
-        context: List[str] = []
-
-        # Precompute which lines are comment-like and a cleaned text version.
-        # For block comments we treat every line between /* and */ (inclusive)
-        # as comment-like, so that interior lines are visible in CONTEXT COMMENTS.
-        comment_mask: list[bool] = [False] * n
-        cleaned: list[str] = ["" for _ in range(n)]
-        in_block = False
-
-        for idx, raw in enumerate(lines, start=1):
-            stripped = raw.lstrip()
-            if not stripped:
-                continue
-            # NOTE: we intentionally do NOT skip '@beacon' lines here.
-            # We collect them into context and later strip the entire
-            # delimiter block via _strip_beacon_meta_blocks_from_context(...).
-
-            is_comment = False
-            text = ""
-
-            if not in_block:
-                if stripped.startswith("//"):
-                    is_comment = True
-                    text = stripped[2:].lstrip()
-                elif "/*" in stripped:
-                    is_comment = True
-                    in_block = True
-                    after = stripped.split("/*", 1)[1]
-                    if "*/" in after:
-                        before_close, _ = after.split("*/", 1)
-                        text = before_close.strip()
-                        in_block = False
-                    else:
-                        text = after.strip()
-            else:
-                is_comment = True
-                if "*/" in stripped:
-                    before_close, _ = stripped.split("*/", 1)
-                    text = before_close.strip()
-                    in_block = False
-                else:
-                    text = stripped
-
-            if is_comment:
-                comment_mask[idx - 1] = True
-                cleaned[idx - 1] = text
-
-        # Find end of beacon block (first line containing ']')
-        j = comment_line
-        block_end = comment_line
-        while j <= n:
-            raw = lines[j - 1]
-            body = raw.lstrip()
-            if body.startswith("//"):
-                body = body[2:].lstrip()
-            if body.startswith("/*"):
-                body = body[2:].lstrip()
-            if body.startswith("*/"):
-                body = body[2:].lstrip()
-            if body.startswith("*"):
-                body = body[1:].lstrip()
-            if body.rstrip().endswith("*/"):
-                body = body.rstrip()[:-2].rstrip()
-            if body.strip().startswith("]"):
-                block_end = j
-                break
-            j += 1
-
-        # Above
-        j = comment_line - 1
-        while j >= 1:
-            raw = lines[j - 1]
-            if not raw.strip():
-                j -= 1
-                continue
-            if comment_mask[j - 1]:
-                if cleaned[j - 1]:
-                    context.insert(0, cleaned[j - 1])
-                j -= 1
-                continue
-            break
-
-        # Below
-        j = block_end + 1
-        while j <= n:
-            raw = lines[j - 1]
-            if not raw.strip():
-                j += 1
-                continue
-            if comment_mask[j - 1]:
-                if cleaned[j - 1]:
-                    context.append(cleaned[j - 1])
-                j += 1
-                continue
-            break
-
-        return _strip_beacon_meta_blocks_from_context(context)
+        """Preserve JS adjacency policy after subtracting recorded metadata."""
+        return _collect_beacon_context(lines, comment_line, context_records, context_mask, context_cleaned, stop_at_pair=False)
 
     # Pre-pass: for snippet-less beacons (span OR ast), compute anchor lineno.
     # For span beacons, we *sometimes* auto-upgrade to AST when anchor is a
@@ -9648,7 +9136,7 @@ def _generate_auto_beacon_hash() -> str:
 #   role=_parse_disk_beacons_for_language(language, source_path),
 #   slice_labels=beacon-writeback,
 #   kind=ast,
-#   comment=PURE disk read+beacon-parse for the Lightning Rod mutation plan seam (SPEC v5 §5 step 4). Returns (lines, beacons) for any of the 7 beacon languages. The Markdown control-char sanitize is IN-MEMORY ONLY here (zero preliminary writes, §7); parse_markdown_structure is not called on this path. A Vue file is observed once and parsed through the ONE section route (one SFC split, one scan per actual section), so each block is counted once with absolute original-byte geometry; optional keyword-only diagnostics= is forwarded to every section's projection.,
+#   comment=PURE disk-plan read from one binary snapshot: all seven languages share physical CRLF/CR/LF rows, BOM-free parsing and original-byte structural records; Vue splits/scans each actual section once. The legacy writer row view keeps its BOM and Markdown control sanitation remains in memory only.,
 # ]
 def _parse_disk_beacons_for_language(
     language: str, source_path: str, *, diagnostics: list | None = None
@@ -9662,7 +9150,7 @@ def _parse_disk_beacons_for_language(
     ``diagnostics``, when a list, is passed to the language's block parser;
     for ``vue`` it receives each section's projected block/close records.
 
-    A Vue file is read once in binary mode: the parse view is the source
+    Every file is read once in binary mode: the parse view is the source
     snapshot and ``lines`` is the writer's physical text view, in which a
     leading BOM stays a character of row 1 so a later same-bytes write keeps
     it. Each actual SFC section is scanned once by ``_vue_section_beacons``
@@ -9670,17 +9158,15 @@ def _parse_disk_beacons_for_language(
     counted twice and no beacon record crosses a section. An SFC split
     failure propagates as a typed error: callers refuse the file, item-local.
     """
+    if language not in {"python", "js_ts", "markdown", "sql", "shell", "yaml", "vue"}:
+        raise ValueError(f"unknown beacon language {language!r}")
+    snapshot = read_source_snapshot(source_path)
+    lines = list(snapshot.physical_lines)
     if language == "markdown":
-        with open(source_path, "r", encoding="utf-8") as f:
-            raw_text = f.read()
-        safe_text = _strip_disallowed_markdown_control_chars(raw_text)
-        lines = _markdown_source_lines(safe_text)
-        return lines, parse_markdown_beacon_blocks(lines, diagnostics=diagnostics)
+        lines = _markdown_source_lines(_strip_disallowed_markdown_control_chars(snapshot.parse_text))
+    if snapshot.had_bom and lines:
+        lines[0] = "\ufeff" + lines[0]
     if language == "vue":
-        snapshot = read_source_snapshot(source_path)
-        lines = list(snapshot.physical_lines)
-        if snapshot.had_bom and lines:
-            lines[0] = "\ufeff" + lines[0]
         beacons: list[dict] = []
         for section, records in _vue_section_records(snapshot):
             beacons.extend(_parse_structural_beacons(
@@ -9688,19 +9174,7 @@ def _parse_disk_beacons_for_language(
                 diagnostics=diagnostics, records=records, snapshot=snapshot,
             ))
         return lines, beacons
-    with open(source_path, "r", encoding="utf-8") as f:
-        lines = f.read().splitlines()
-    if language == "python":
-        return lines, parse_python_beacon_blocks(lines, diagnostics=diagnostics)
-    if language == "js_ts":
-        return lines, parse_js_beacon_blocks(lines, diagnostics=diagnostics)
-    if language == "sql":
-        return lines, parse_sql_beacon_blocks(lines, diagnostics=diagnostics)
-    if language == "shell":
-        return lines, parse_sh_beacon_blocks(lines, diagnostics=diagnostics)
-    if language == "yaml":
-        return lines, parse_yaml_beacon_blocks(lines, diagnostics=diagnostics)
-    raise ValueError(f"unknown beacon language {language!r}")
+    return lines, _parse_structural_beacons(language, lines, diagnostics, snapshot=snapshot)
 
 
 # @beacon[

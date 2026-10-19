@@ -421,7 +421,7 @@ def _beacon_inline_bracket(text: str) -> int | None:
 #   id=beacon-source@_beacon_comment_rows,
 #   slice_labels=carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
-#   comment=Builds physical comment-body geometry with original columns and C/HTML wrapper ownership; subtracts lexical literal evidence before wrapper detection, excludes Markdown fences and clips actual section byte bounds.,
+#   comment=Builds physical comment-body geometry with original columns and C/HTML wrapper ownership; subtracts lexical evidence, excludes Markdown fences and clips sections; normalized legacy context uses the same marker/field authority and leaves unprefixed prose unowned.,
 # ]
 def _beacon_comment_rows(snapshot: SourceSnapshot, language: str, start: int, end: int, evidence=(), byte_start=None, byte_end=None) -> list[dict]:
     """Comment evidence/ownership only; marker and field grammar live elsewhere.
@@ -429,6 +429,8 @@ def _beacon_comment_rows(snapshot: SourceSnapshot, language: str, start: int, en
     Lexical literals cannot open a wrapper or supply structural rows. Markdown
     fences exclude examples here. Incomplete wrappers stop locally at
     a new wrapper, a heading/fence, or a new independently prefixed marker.
+    The legacy ``context`` view accepts already stripped comment bodies;
+    unprefixed prose is not promoted to a comment or a field continuation.
     """
     rows = []
     lines = snapshot.physical_lines
@@ -452,6 +454,9 @@ def _beacon_comment_rows(snapshot: SourceSnapshot, language: str, start: int, en
             raw = " " * column_start + snapshot.raw_bytes[left:right].decode("utf-8")
         stripped = raw.lstrip()
         column = len(raw) - len(stripped)
+        if language == "context":
+            prefix = next((p for p in ("//", "--", "#", "*") if stripped.startswith(p)), None)
+            wrapped = (("<!--", "-->", "html") if stripped.startswith("<!--") else ("/*", "*/", "c"))
         offset = snapshot.byte_offset(index + 1, column)
         while literal_index < len(literals) and literals[literal_index]["end"] <= offset:
             literal_index += 1
@@ -462,7 +467,7 @@ def _beacon_comment_rows(snapshot: SourceSnapshot, language: str, start: int, en
         if active is not None:
             # A new wrapper or definite line-comment marker is not owned by
             # a previous missing wrapper. Reprocess it as a fresh region.
-            fresh = stripped.startswith(("<!--",)) if language == "markdown" else stripped.startswith("/*")
+            fresh = stripped.startswith(("<!--", "/*")) if language == "context" else stripped.startswith(("<!--",)) if language == "markdown" else stripped.startswith("/*")
             line_marker = prefix and stripped.startswith(prefix) and _beacon_marker(stripped[len(prefix):].lstrip())
             boundary = (language == "markdown" and not active["end_hint"]
                         and (fm or re.match(r"^ {0,3}#{1,6}\s", raw)))
@@ -522,7 +527,7 @@ def _beacon_comment_rows(snapshot: SourceSnapshot, language: str, start: int, en
             continue
         if prefix and stripped.startswith(prefix):
             # Preserve the established '#'/'-' run sugar and exactly '//'.
-            cut = len(stripped) - len(stripped.lstrip(prefix[0])) if prefix in {"#", "--"} else 2
+            cut = len(stripped) - len(stripped.lstrip(prefix[0])) if prefix in {"#", "--"} else len(prefix)
             column += cut
             body = raw[column:]
             column += len(body) - len(body.lstrip())
@@ -530,8 +535,63 @@ def _beacon_comment_rows(snapshot: SourceSnapshot, language: str, start: int, en
                          "form": "line", "wrapper": None})
         else:
             rows.append({"line": index + 1, "text": stripped, "column": column,
-                         "form": None, "wrapper": None})
+                         "form": ("line" if language == "context" and
+                                  (_beacon_marker(stripped) or stripped.startswith("]") or
+                                   parse_beacon_field_lines([stripped])) else None), "wrapper": None})
     return rows
+
+
+# @beacon[
+#   id=beacon-source@beacon_context_lines,
+#   slice_labels=carto-fwd-source,agent-kit-vendor,
+#   kind=ast,
+#   comment=Projects recorded metadata ranges out of a source view without changing physical rows; mixed wrappers keep ordinary bytes and incomplete tails keep prose/unknown continuations. An optional Markdown parse projection releases an unowned wrapper opener without repairing disk.,
+# ]
+def beacon_context_lines(snapshot: SourceSnapshot, records: list[dict], *, release_incomplete_wrappers=False) -> list[str]:
+    """Blank recorded metadata bytes while retaining all physical coordinates.
+
+    Complete dedicated wrappers are metadata; mixed wrappers keep their shell.
+    An incomplete record's continuation is evidence, not proof that following
+    human prose is metadata. Only its marker and recognized field occurrences
+    are removed. A Markdown outline may also blank an unowned wrapper opener
+    so the HTML parser cannot hide following headings. This is a read
+    projection, never a write ownership or delimiter-repair decision.
+    """
+    ranges = []
+    for record in records:
+        if record["complete"]:
+            owned = (record["wrapper_range"] if record["wrapper_dedicated"] and record["wrapper_range"]
+                     else (record["opener_range"][0], record["read_end"]))
+            ranges.append(owned)
+        else:
+            ranges.append(record["opener_range"])
+            ranges.extend(o["byte_range"] for o in record["occurrences"] if o.get("byte_range"))
+            if record["bracket_range"]:
+                ranges.append(record["bracket_range"])
+            if release_incomplete_wrappers and record["wrapper_open_range"] and not record["wrapper_range"]:
+                ranges.append(record["wrapper_open_range"])
+    ranges.sort()
+    result, range_index = [], 0
+    for line, raw in enumerate(snapshot.physical_lines, 1):
+        start = snapshot.byte_offsets[line - 1]
+        end = snapshot.byte_offset(line, len(raw))
+        while range_index < len(ranges) and ranges[range_index][1] <= start:
+            range_index += 1
+        cursor, parts = start, []
+        current = range_index
+        while current < len(ranges) and ranges[current][0] < end:
+            a, b = ranges[current]
+            current += 1
+            a, b = max(start, a), min(end, b)
+            if b <= cursor:
+                continue
+            a = max(a, cursor)
+            parts.append(snapshot.raw_bytes[cursor:a].decode("utf-8"))
+            parts.append(" " * len(snapshot.raw_bytes[a:b].decode("utf-8")))
+            cursor = b
+        parts.append(snapshot.raw_bytes[cursor:end].decode("utf-8"))
+        result.append("".join(parts))
+    return result
 
 
 # @beacon[

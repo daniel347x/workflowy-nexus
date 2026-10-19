@@ -60314,7 +60314,8 @@
       "test": "test_map_codebase_equals_base",
       "case": "corpus:nexus_map_codebase.py",
       "old_result": "9c8a80a5efde704c08d00bd80547cf7240a7a79c3a82cf935af45de9b99fee13",
-      "new_result": "ab4c8c351ceafe57dc3d2d9c24e1c200baa20e36a3b3eb64bc1a5b1c14327716",
+      "new_result": "9065bfb6d1144135582ac644628eee79a896204d640a9145ec53b62a2aa1c673",
+      "additional_clause": "U01 §6.9: recorded context removes only the malformed marker at corpus row 934, retaining its unowned explanatory tail 'detection idiom used in the second pass below.' in parse_markdown_beacon_blocks._is_structural_beacon_close's context. The normalized private stripper formerly swallowed that tail. No id/label/kind/comment change.",
       "clause": "U01 §6.7 exact pairing — placement geometry of the §6.7-repaired spans: the corpus copy's nmcv1@file-core mapped span node now carries orig_lineno_start_unused/orig_lineno_end_unused = 62 instead of the base opener line 55 — the first physical row after the opener's closing ']' (line 61) — because the span pairs its real exact-id close block (lines 14300-14302)."
     },
     {
@@ -60335,14 +60336,16 @@
       "test": "test_map_codebase_equals_base",
       "case": "fixture:diag_js",
       "old_result": "61b64496eeae9a784ad980b6a6a9682cff740282e7bfa7afa95fd55f81807cf2",
-      "new_result": "390e6a6bb9c07f5d3c93b0af05e8d620f1de352b6ffdc599bb069d9fef27816f",
+      "new_result": "379b2121c622cf7b76d5361c09bcfd664bb2eecb74f8077691e21944e7c72a81",
+      "additional_clause": "U01 §6.9: source-record context retains 'trailing comment' above const z after malformed metadata; the normalized private stripper previously swallowed it.",
       "clause": "U01 §6.7 exact pairing: dg@span_ok's SPAN TEXT now runs through the code row that mentions '@beacon-close[' (line 31) and the row after, to the real close — 'const x = 1;\\nconst mention = \"@beacon-close[\";\\nconst y = 2;' — where the base ended before the mention row; a row mentioning the marker is not a structural close."
     },
     {
       "test": "test_map_codebase_equals_base",
       "case": "fixture:diag_md",
       "old_result": "ff90ce7a11f2a66e36b15dde10cfaf73a09cf3520848bb65f5853e42aba8914a",
-      "new_result": "85a53f3df6fec88b1062c891e72178dafb9988a82d263c942003314f1106576b",
+      "new_result": "c49f896231dfd116ed8e1394484af4560b6d7bad29b8056d840a6ecc11367c42",
+      "additional_clause": "U01 §6.5/§6.9: the read-only heading projection releases dg@open's missing HTML wrapper at EOF. The Keys heading retains the original trailing source rows '<!--', '@beacon[', '  id=dg@open,', '  kind=ast,', 'trailing text', rather than silently hiding them as an unterminated HTML token. Disk and source-note bytes are not repaired.",
       "clause": "U01 §6.7 exact pairing + §6.2/§6.5 Markdown dedicated wrapper scope: dg@span_ok's SPAN TEXT drops the opener's '-->' wrapper row and runs on through the prose mention row to the real close — 'Text one.\\n```text\\n@beacon-close[\\n  id=dg@span_ok,\\n]\\n```\\nProse mentions @beacon-close[ here.\\nText two.'"
     },
     {
@@ -60363,7 +60366,8 @@
       "test": "test_map_codebase_equals_base",
       "case": "fixture:diag_sql",
       "old_result": "c428652f7e4f2a0b47900b8aa4126a8e68debd01727846bb1d7f3417998d26ee",
-      "new_result": "38186c68f55f8b3388eef45270757aa5e6b5b10702fc3232b91127cf626f75b8",
+      "new_result": "e9ddd0ff7e351960e69784b6dcd4624bcd422a2509b9af15ae0e60b5723aa3e5",
+      "additional_clause": "U01 §6.9: source-record context removes leaked 'id=dg@span_ok,' and ']' from dg@span_typo's note; an earlier close's fields are metadata, not human context.",
       "clause": "U01 §6.7 exact pairing: dg@span_ok's SPAN TEXT now runs through the code row that mentions '@beacon-close[' (line 27) and the row after, to the real close — 'SELECT 2;\\nSELECT '@beacon-close[';\\nSELECT 3;' — where the base ended before the mention row; a row mentioning the marker is not a structural close."
     },
     {
