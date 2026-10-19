@@ -40,6 +40,15 @@ carry `disk_write_failed`. Neither rolls back an earlier item. An uncooperative
 save strictly between final hash and replace remains the bounded T2 race, not
 an OS atomic compare-and-replace guarantee.
 
+Tag deltas select current AST/heading attachments before considering duplicate
+ids. Independently anchored copies remain writable; exact-id-only ambiguity
+returns candidates on the plan/preflight seams (batch-ledger projection is a
+separate integration surface). Executable operands pin the physical section, opener byte,
+block hash and source anchor, so two copies are not a disk-target collision.
+Incomplete claimed blocks are retained as extent evidence, never treated as
+permission to create beside them. Detached orphans are reported and preserved
+without blocking a genuine create.
+
 ## Comment conflicts (2R4E1P)
 
 A different existing beacon comment is a WARNING, never an error, and never a
@@ -92,9 +101,9 @@ With exactly one failed item the parenthesized detail names its symbol,
 `error_kind`, and a bounded reason; with several it lists the distinct
 failure kinds. `detail.summary` keeps the counts.
 
-`beacon_identity_conflict` errors name their deterministic remedy: run ONE
-`beacon.map.refresh` (F12+1) over the containing file to resync the disk
-anchors and the map, then retry the item.
+`beacon_identity_conflict` means the cached identity does not identify the
+current physical target. Inspect the returned candidate/anchor evidence; a
+refresh is not a required step and does not itself resolve a swapped identity.
 
 ## Reading the existing result
 
@@ -128,8 +137,9 @@ to its outcome dict is unchanged except that a noop outcome now also carries
 the plan's `comment_outcome`/`comment_warning` (the kept-conflict warning
 must reach the batch row). The [ap:LPC157] residue adds the `atomic` opt-in
 (normalizer → orchestrator veto before lease acquisition), the top-level
-`summary_line`, and the `beacon_identity_conflict` remedy sentence in
-`_compute_beacon_write_plan`. Registry text advertises the new policy. No other
+`summary_line`. Physical selection and delta edit planning live in the shared
+pure mapper module; `_compute_beacon_write_plan` projects their evidence.
+Registry text advertises the partial-success policy. No other
 batch operation adopts it implicitly:
 `tag.batch`, merge/purge, node edits, F12 pipelines, and governance retain their
 own contracts.

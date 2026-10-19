@@ -22,8 +22,10 @@ def records(rows, language, bom=False, ending="\n"):
 
 
 def delete(path, language, bid):
+    from beacon_plan_fixture import physical_operand
     return nmc._execute_beacon_write_plan(language=language, file_path=str(path), name="", note="", write_intent=object(),
-        write_plan=SimpleNamespace(success=True, planned_operation="delete", beacon_id=bid, intended_slice_labels=()))
+        write_plan=SimpleNamespace(success=True, planned_operation="delete", beacon_id=bid, intended_slice_labels=(),
+                                   **physical_operand(path, language, bid)))
 
 
 @pytest.mark.parametrize("form", ["c", "jsdoc", "html"])
@@ -66,7 +68,7 @@ def test_mixed_wrapper_refusal_preserves_bytes_mtime_and_safe_neighbour(tmp_path
     path.write_bytes(raw)
     stamp = path.stat().st_mtime_ns
     result = delete(path, language, "mixed")
-    assert result["error_kind"] == "plan_mismatch" and result["operation"] == "noop"
+    assert result["error_kind"] == "beacon_extent_unreadable" and result["operation"] == "noop"
     assert (path.read_bytes(), path.stat().st_mtime_ns) == (raw, stamp)
     assert delete(path, language, "safe")["operation"] == "deleted_beacon"
     assert path.read_bytes() == ("\n".join(rows[:8] + rows[9:]) + "\n").encode()
@@ -120,7 +122,7 @@ def test_vue_style_and_inline_ownership_refuse_locally_and_script_deletes(tmp_pa
     lines, beacons = nmc._parse_disk_beacons_for_language("vue", str(path))
     assert [b["id"] for b in beacons] == ["inline", "style", "bad", "safe"]
     assert nmc._vue_beacon_section_for_extent(lines, 2) == "style"
-    for bid, error in [("inline", "plan_mismatch"), ("style", "operation_not_supported_for_target"), ("bad", "plan_mismatch")]:
+    for bid, error in [("inline", "operation_not_supported_for_target"), ("style", "operation_not_supported_for_target"), ("bad", "beacon_extent_unreadable")]:
         assert delete(path, "vue", bid)["error_kind"] == error
         assert (path.read_bytes(), path.stat().st_mtime_ns) == (raw, stamp)
     assert delete(path, "vue", "safe")["operation"] == "deleted_beacon"

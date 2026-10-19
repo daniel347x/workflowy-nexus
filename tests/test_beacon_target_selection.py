@@ -11,6 +11,7 @@ import re
 import pytest
 
 import nexus_map_codebase as nmc
+from beacon_selection_layouts import RECON_LAYOUTS
 from beacon_mutation_contract import BeaconCommentIntent
 from workflowy_mcp.client import api_client_nexus as acn
 from workflowy_mcp.lightning_rod_mutation_spec import BeaconMutationOperation
@@ -97,6 +98,109 @@ def test_attachment_index_and_mapper_writer_agree(tmp_path, case, language, rows
         note_ids = set(re.findall(r"^id: (.+)$", anchor["node"].get("note", ""), re.M))
         assert note_ids == {b["id"] for b, _a, _b in matches}
     assert path.read_bytes() == before and path.stat().st_mtime_ns == mtime
+
+
+# These are intent/selection expectations, not a generated mapping golden.
+# Unlisted targets have an independently attached current beacon and update.
+RECON_OUTCOMES = {
+    "py_p00_base.py": {"g": "create"},
+    "py_p07_string_between.py": {"f": "create"},
+    "py_p08a_atbeacon_call.py": {"f": "create"},
+    "py_p08b_atbeacon_const.py": {"f": "create"},
+    "py_p09_code_between.py": {"f": "create"},
+    "py_p12_reordered.py": {"f": "beacon_identity_conflict"},
+    "py_p15_span_directly_above.py": {"f": "create"},
+    "py_p17_property.py": {"C.x": "create"},
+    "py_p18_overload.py": {"f": "create"},
+    "py_p20_redefined.py": {"f": "ambiguous_beacon_anchor"},
+    "py_p23_block_in_deco_expr.py": {"f": "create"},
+    "py_p24_eof.py": {"f": "create"},
+    "py_p28_cf19_no_id_code.py": {"f": "create"},
+    "js_j00_base.js": {"g": "create"},
+    "js_j05_span_above.js": {"f": "create"},
+    "js_j07_getset.js": {"C.x": "create"},
+    "js_j11_code_between.js": {"f": "create"},
+    "md_m00_base.md": {"Section B": "create"},
+    "md_m04_ast_no_heading_after.md": {"Section A": "create"},
+    "md_m05_implicit_prose.md": {"Section A": "create"},
+    "md_m06_heading_renamed.md": {"Section Alpha": "no_beacon_anchor_for_node"},
+    "md_m07_heading_moved.md": {"Section A": "beacon_identity_conflict"},
+    "md_m08_dup_headings.md": {"Notes": "ambiguous_beacon_anchor"},
+    "md_m10_fence_hash.md": {"Section A": "create"},
+    "tw_py_cond_else.py": {"f#2": "ambiguous_beacon_anchor"},
+    "tw_py_getter_block_setter_tag.py": {"C.x#2": "create"},
+    "tw_py_redef_second_tag.py": {"f#2": "ambiguous_beacon_anchor"},
+    "tw_js_get_block_set_tag.js": {"C.x#2": "create"},
+    "case2_adopt_span.py": {"ƒ f()": "create"},
+}
+
+
+@pytest.mark.parametrize("fixture,language,specs,rows", RECON_LAYOUTS, ids=[c[0] for c in RECON_LAYOUTS])
+@pytest.mark.parametrize("mode", ["ensure_beacons", "remove_beacon_tags"])
+def test_recon_selection_matrix_on_plan_path(tmp_path, fixture, language, specs, rows, mode):
+    """All 66 exact inputs, both deltas, physical locality and a safe batch neighbour.
+
+    Field preservation/legacy/rehydrate assertions belong to the later concern
+    migrations; this matrix pins selection and U02 publication only.
+    """
+    path = tmp_path / fixture
+    safe_rows = (block(bid="safe@u03") + ["def u03_safe():", "    pass"] if language == "python" else
+                 block("//", bid="safe@u03") + ["function u03_safe() {}"] if language == "js_ts" else
+                 [r.replace("b@target", "safe@u03") for r in MD] + ["# U03 Safe"])
+    pristine = ("\n".join(rows + [""] + safe_rows) + "\n").encode()
+    for spec in specs:
+        if isinstance(spec, dict) and "remove_targets" in spec:
+            continue
+        path.write_bytes(pristine)
+        cache = cache_for_nodes(path, language)
+        target_spec = spec["t"] if isinstance(spec, dict) else spec
+        match = re.match(r"^(.*?)(?:#(\d+))?$", target_spec)
+        desired, ordinal = match[1], int(match[2] or 1)
+        lookup = desired.removeprefix("ƒ ").removesuffix("()")
+        matches = []
+        for key, node in cache.items():
+            if key == "file":
+                continue
+            md_path = nmc._extract_md_path_from_note(node["note"]) or []
+            if (nmc._extract_ast_qualname_from_note(node["note"]) == lookup or
+                    md_path and md_path[-1].lstrip("# ") == desired):
+                matches.append(key)
+        assert len(matches) >= ordinal, (fixture, target_spec, cache)
+        key = matches[ordinal - 1]
+        if isinstance(spec, dict):
+            cache[key]["note"] = spec["note"]
+        if fixture == "case2_adopt.py":
+            cache[key]["note"] = "AST_QUALNAME: f\n---\n"
+        plan = delta_plan(cache, key, mode, ("new",) if mode == "ensure_beacons" else ("lab", "glab", "other"))
+        expected = RECON_OUTCOMES.get(fixture, {}).get(target_spec, "update")
+        if mode == "remove_beacon_tags":
+            expected = {"update": "delete", "create": "noop"}.get(expected, expected)
+        before, mtime = path.read_bytes(), path.stat().st_mtime_ns
+        if expected not in {"update", "delete", "create", "noop"}:
+            assert not plan.success and plan.error_kind == expected, (fixture, target_spec, plan)
+            assert plan.candidates
+            assert path.read_bytes() == before and path.stat().st_mtime_ns == mtime
+            safe = next(k for k, n in cache.items() if k != "file" and "safe@u03" in n["note"])
+            good = delta_plan(cache, safe)
+            assert commit_plan(path, good, cache[safe]["note"]).get("success")
+            boundary = before.index(("# @beacon[" if language == "python" else "// @beacon[" if language == "js_ts" else "<!--").encode(), len(("\n".join(rows) + "\n").encode()))
+            assert path.read_bytes()[:boundary] == before[:boundary]
+            continue
+        assert plan.success and plan.planned_operation == expected, (fixture, target_spec, plan)
+        if expected == "noop":
+            assert path.read_bytes() == before and path.stat().st_mtime_ns == mtime
+            continue
+        result = commit_plan(path, plan, cache[key]["note"])
+        assert result.get("success"), (fixture, target_spec, result)
+        after = path.read_bytes()
+        from test_beacon_byte_edits import assert_outside_edits_identical
+        assert_outside_edits_identical(before, after, result)
+        if expected != "create":
+            snapshot = nmc.source_snapshot_from_bytes(before, str(path))
+            record = next(r for r in nmc._beacon_edit_records(snapshot, language)
+                          if r["opener_range"][0] == plan.physical_witness["opener_start_byte"])
+            assert all(snapshot.byte_offsets[record["line_extent"][0]] <= e["start_byte"] <= e["end_byte"] <= snapshot.byte_offsets[record["line_extent"][1] + 1]
+                       for e in result["edited_ranges"])
 
 
 @pytest.mark.parametrize("language,prefix,header", [("python", "#", ["def target():", "    pass"]),
@@ -200,3 +304,229 @@ def test_missing_wrapper_lexical_tail_cannot_cross_code_to_safe_neighbour(tmp_pa
     split = before.index(b"/* @beacon[", 1)
     assert path.read_bytes()[:split] == before[:split]
     assert b"slice_labels=old,new," in path.read_bytes()[split:]
+
+
+def cache_for_nodes(path, language):
+    snapshot = nmc.read_source_snapshot(path)
+    cache = {"file": {"id": "file", "note": f"Path: {path}"}}
+    tree = outline(snapshot, language)
+    if isinstance(tree, dict):
+        tree = tree.get("children", [])
+    nodes = []
+    def walk(children):
+        for node in children:
+            if node.get("ast_qualname") or node.get("_md_heading_line"):
+                nodes.append(node)
+            walk(node.get("children") or [])
+    walk(tree)
+    nodes.sort(key=lambda n: n.get("_md_heading_line") or n.get("orig_lineno_start_unused"))
+    for i, node in enumerate(nodes):
+        cache[str(i)] = {"id": str(i), "name": node["name"], "note": node["note"],
+                         "parent_id": "file", "priority": i * 100}
+    return cache
+
+
+def delta_plan(cache, node_id, mode="ensure_beacons", tags=("new",)):
+    op = BeaconMutationOperation(input_index=0, handle=node_id, tags=tags, comment=BeaconCommentIntent.preserve())
+    return acn._compute_beacon_write_plan(cache, node_id, op, mode, include_fingerprint=True)
+
+
+def commit_plan(path, plan, note):
+    helper = getattr(nmc, acn._BEACON_LANGUAGE_HELPER_NAME[plan.language])
+    return helper(str(path), plan.intended_name, note, write_intent=plan.write_intent, write_plan=plan)
+
+
+@pytest.mark.parametrize("language,suffix,rows", [
+    ("python", ".py", block(bid="copy") + ["def alpha():", "    pass", ""] + block(bid="copy") + ["def beta():", "    pass"]),
+    ("js_ts", ".ts", block("//", bid="copy") + ["function alpha() {}", ""] + block("//", bid="copy") + ["function beta() {}"]),
+    ("markdown", ".md", [r.replace("b@target", "copy") for r in MD] + ["# Alpha", ""] + [r.replace("b@target", "copy") for r in MD] + ["# Beta"]),
+    ("vue", ".vue", ["<script>"] + block("//", bid="copy") + ["function alpha() {}", ""] + block("//", bid="copy") + ["function beta() {}", "</script>"]),
+])
+@pytest.mark.parametrize("mode,tags", [("ensure_beacons", ("new",)), ("remove_beacon_tags", ("old",))])
+def test_anchored_duplicate_plan_and_commit_changes_only_second(tmp_path, language, suffix, rows, mode, tags):
+    """004d1ba refuses at pre-anchor cardinality; commit also reselects by count."""
+    path = tmp_path / ("copies" + suffix)
+    path.write_bytes(("\r\n".join(rows) + "\r\n").encode())
+    before, mtime = path.read_bytes(), path.stat().st_mtime_ns
+    cache = cache_for_nodes(path, language)
+    alpha, beta = ("0", "1")
+    first, second = delta_plan(cache, alpha, mode, tags), delta_plan(cache, beta, mode, tags)
+    assert first.success and second.success, (first.error, second.error)
+    assert first.target_key != second.target_key
+    assert second.physical_witness["opener_start_byte"] > first.physical_witness["opener_start_byte"]
+    assert second.diagnostics[0]["type"] == "duplicate_id"
+    assert path.read_bytes() == before and path.stat().st_mtime_ns == mtime
+    snapshot = nmc.read_source_snapshot(path)
+    record = next(r for r in nmc._beacon_edit_records(snapshot, language)
+                  if r["opener_range"][0] == second.physical_witness["opener_start_byte"])
+    a, b = record["line_extent"]
+    left, right = snapshot.byte_offsets[a], snapshot.byte_offsets[b + 1]
+    result = commit_plan(path, second, cache[beta]["note"])
+    assert result.get("success"), result
+    after = path.read_bytes()
+    assert after[:left] == before[:left]
+    assert after.endswith(before[right:])
+    if mode == "remove_beacon_tags":
+        assert after == before[:left] + before[right:]
+    else:
+        assert after == before[:left] + before[left:right].replace(b"slice_labels=old,", b"slice_labels=old,new,") + before[right:]
+
+
+@pytest.mark.parametrize("rows", [
+    ["class C:", "    @property", "    def x(self):", "        return 1"] + ["    " + s for s in block(bid="setter")] + ["    @x.setter", "    def x(self, value):", "        pass"],
+    ["if flag:", "    def f(a):", "        pass", "else:"] + ["    " + s for s in block(bid="else")] + ["    def f(b, c):", "        pass"],
+    ["def f(a):", "    pass"] + block(bid="second") + ["def f(a, b):", "    pass"],
+])
+def test_identifiable_twin_writes_and_current_signature_witness_creates(tmp_path, rows):
+    """Unique note id picks the attached twin; signature/count/order picks its bare sibling."""
+    path = tmp_path / "twins.py"
+    path.write_bytes(("\n".join(rows + [""] + block(bid="safe") + ["def safe():", "    pass"]) + "\n").encode())
+    cache = cache_for_nodes(path, "python")
+    twins = [key for key, n in cache.items() if key != "file" and nmc._extract_ast_qualname_from_note(n["note"]) in {"C.x", "f"}]
+    bare, attached = twins
+    before = path.read_bytes()
+    plan = delta_plan(cache, attached)
+    assert plan.success and plan.planned_operation == "update", plan.error
+    assert commit_plan(path, plan, cache[attached]["note"]).get("success")
+    assert path.read_bytes() == before.replace(b"slice_labels=old,", b"slice_labels=old,new,", 1)
+    create = delta_plan(cache, bare)
+    assert create.success and create.planned_operation == "create", create.error
+    old = path.read_bytes()
+    assert commit_plan(path, create, cache[bare]["note"]).get("success")
+    assert old[old.index(b"# @beacon["):] in path.read_bytes()
+
+
+def test_stale_twin_signature_order_returns_candidates_and_safe_neighbour_commits(tmp_path):
+    rows = ["def f(a):", "    pass", "def f(b, c):", "    pass", ""] + block(bid="safe") + ["def safe():", "    pass"]
+    path = tmp_path / "stale.py"
+    path.write_bytes(("\n".join(rows) + "\n").encode())
+    cache = cache_for_nodes(path, "python")
+    path.write_bytes(("\n".join(rows[2:4] + rows[:2] + rows[4:]) + "\n").encode())
+    before, mtime = path.read_bytes(), path.stat().st_mtime_ns
+    bad = delta_plan(cache, "0")
+    assert not bad.success and bad.error_kind == "ambiguous_beacon_anchor"
+    assert {c["line"] for c in bad.candidates if c.get("id") is None} == {1, 3}
+    assert path.read_bytes() == before and path.stat().st_mtime_ns == mtime
+    good = delta_plan(cache, "2")
+    assert commit_plan(path, good, cache["2"]["note"]).get("success")
+    assert path.read_bytes() == before.replace(b"slice_labels=old,", b"slice_labels=old,new,")
+
+
+def test_duplicate_id_twins_use_matching_source_signature_order(tmp_path):
+    path = tmp_path / "twin_copies.py"
+    indented = ["    " + row for row in block(bid="copy")]
+    rows = ["class C:"] + indented + ["    @property", "    def x(self):", "        return 1", ""] + indented + ["    @x.setter", "    def x(self, value):", "        pass"]
+    path.write_bytes(("\n".join(rows) + "\n").encode())
+    before = path.read_bytes()
+    cache = cache_for_nodes(path, "python")
+    getter, setter = delta_plan(cache, "1"), delta_plan(cache, "2")
+    assert getter.success and setter.success, (getter.error, setter.error)
+    assert getter.target_key != setter.target_key
+    assert setter.physical_witness["anchor"]["header"] == "    def x(self, value):"
+    assert commit_plan(path, setter, cache["2"]["note"]).get("success")
+    split = before.index(b"    # @beacon[", before.index(b"    # @beacon[") + 1)
+    assert path.read_bytes() == before[:split] + before[split:].replace(b"slice_labels=old,", b"slice_labels=old,new,")
+
+
+def test_ordinal_and_old_line_do_not_disambiguate_identical_twins(tmp_path):
+    rows = ["def f():", "    return 1", "def f():", "    return 2", ""] + block(bid="safe") + ["def safe():", "    pass"]
+    path = tmp_path / "identical.py"
+    path.write_bytes(("\n".join(rows) + "\n").encode())
+    snapshot = nmc.read_source_snapshot(path)
+    target = {"language": "python", "ast_qualname": "f", "operation": "delta_ensure",
+              "twin_witness": {"ordinal": 2, "line": 3}}
+    selection = nmc.select_beacon_block_for_node(snapshot, nmc._beacon_selection_structures(snapshot, "python"), target)
+    assert selection["status"] == "candidates"
+    # A source-backed witness under this exact observation is sufficient.
+    target["twin_witness"].update(ast_qualname="f", count=2, source_sha256=snapshot.sha256,
+                                  source_headers=["def f():", "def f():"])
+    selected = nmc.select_beacon_block_for_node(snapshot, nmc._beacon_selection_structures(snapshot, "python"), target)
+    assert selected["status"] == "create" and selected["anchor"]["line"] == 3
+    cache = cache_for_nodes(path, "python")
+    assert commit_plan(path, delta_plan(cache, "2"), cache["2"]["note"]).get("success")
+
+
+def test_pinned_markdown_twin_witness_belongs_to_its_heading_path(tmp_path):
+    path = tmp_path / "md_twins.md"
+    rows = ["# Doc", "", "## Notes", "", "one", "", "## Notes", "", "two", ""] + [r.replace("b@target", "safe") for r in MD] + ["# Safe"]
+    path.write_bytes(("\n".join(rows) + "\n").encode())
+    before, mtime = path.read_bytes(), path.stat().st_mtime_ns
+    snapshot = nmc.read_source_snapshot(path)
+    structures = nmc._beacon_selection_structures(snapshot, "markdown")
+    witness = {"source_sha256": snapshot.sha256, "md_path": ["# Other", "## Notes"],
+               "count": 2, "ordinal": 2, "source_headers": ["## Notes", "## Notes"]}
+    target = {"language": "markdown", "md_path": ["# Doc", "## Notes"], "operation": "delta_ensure", "twin_witness": witness}
+    refused = nmc.select_beacon_block_for_node(snapshot, structures, target)
+    assert refused["status"] == "candidates" and len(refused["anchor_candidates"]) == 2
+    witness["md_path"] = target["md_path"]
+    selected = nmc.select_beacon_block_for_node(snapshot, structures, target)
+    assert selected["status"] == "create" and selected["anchor"]["line"] == 7
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == (before, mtime)
+    cache = cache_for_nodes(path, "markdown")
+    safe = next(k for k, n in cache.items() if k != "file" and "id: safe" in n["note"])
+    assert commit_plan(path, delta_plan(cache, safe), cache[safe]["note"]).get("success")
+
+
+@pytest.mark.parametrize("terminator", [None, "# ],"])
+def test_incomplete_claim_is_selected_not_absent_and_neighbour_is_writable(tmp_path, terminator):
+    rows = ["# @beacon[", "# id=damaged,", "# slice_labels=old,", "# kind=ast,"]
+    if terminator:
+        rows.append(terminator)
+    rows += ["def f():", "    pass", ""] + block(bid="safe") + ["def safe():", "    pass"]
+    path = tmp_path / "incomplete.py"
+    path.write_bytes(("\n".join(rows) + "\n").encode())
+    cache = cache_for_nodes(path, "python")
+    cache["0"]["note"] = "AST_QUALNAME: f\nBEACON (AST)\nid: damaged\nkind: ast\n---\n"
+    before, mtime = path.read_bytes(), path.stat().st_mtime_ns
+    snapshot = nmc.read_source_snapshot(path)
+    selection = nmc.select_beacon_block_for_node(snapshot, nmc._beacon_selection_structures(snapshot, "python"),
+        {"language": "python", "ast_qualname": "f", "note_beacon_id": "damaged", "operation": "delta_ensure"})
+    assert selection["status"] == "selected"
+    plan = delta_plan(cache, "0")
+    if terminator is None:
+        assert not selection["block"]["record"]["complete"]
+        assert selection["block"]["record"]["write_ranges"] is None
+        assert not plan.success and plan.error_kind == "beacon_extent_unreadable"
+    else:
+        # U01 already accepts canonical ],; x_no_later_bracket must update
+        # that physical block, not create beside the old tuple adapter's miss.
+        assert selection["block"]["record"]["complete"]
+        assert plan.success and plan.planned_operation == "update"
+    assert path.read_bytes() == before and path.stat().st_mtime_ns == mtime
+    good = delta_plan(cache, "1")
+    assert commit_plan(path, good, cache["1"]["note"]).get("success")
+    split = before.index(b"# @beacon[", 1)
+    assert path.read_bytes() == before[:split] + before[split:].replace(b"slice_labels=old,", b"slice_labels=old,new,")
+
+
+def test_unmapped_orphan_reports_candidates_but_does_not_block_create(tmp_path):
+    rows = block(bid="orphan") + ['print("real code")', "def f():", "    pass"]
+    path = tmp_path / "orphan.py"
+    path.write_bytes(("\n".join(rows) + "\n").encode())
+    before = path.read_bytes()
+    cache = cache_for_nodes(path, "python")
+    # Even a stale note naming the orphan cannot turn it into an attachment.
+    cache["0"]["note"] += "\nBEACON (AST)\nid: orphan\nkind: ast\n"
+    plan = delta_plan(cache, "0")
+    assert plan.success and plan.planned_operation == "create", plan.error
+    assert plan.diagnostics[0]["type"] == "detached_candidates"
+    assert plan.diagnostics[0]["candidates"][0]["id"] == "orphan"
+    assert commit_plan(path, plan, cache["0"]["note"]).get("success")
+    split = before.index(b"def f")
+    assert path.read_bytes().startswith(before[:split]) and path.read_bytes().endswith(before[split:])
+
+
+def test_planner_returns_the_single_u02_edit_plan_without_io(tmp_path):
+    rows = block() + ["def target():", "    pass"]
+    path = tmp_path / "pure.py"
+    path.write_bytes(("\r\n".join(rows) + "\r\n").encode())
+    before, mtime = path.read_bytes(), path.stat().st_mtime_ns
+    snapshot = nmc.read_source_snapshot(path)
+    selection = nmc.select_beacon_block_for_node(snapshot, nmc._beacon_selection_structures(snapshot, "python"),
+        {"language": "python", "ast_qualname": "target", "note_beacon_id": "b@target", "operation": "delta_ensure"})
+    mutation = nmc.plan_beacon_node_mutation(snapshot, selection, {"kind": "delta_ensure", "tags": ["new"]})
+    from beacon_edits import BeaconEditPlan, verify_beacon_edit_plan
+    assert isinstance(mutation["edit_plan"], BeaconEditPlan)
+    proof = verify_beacon_edit_plan(mutation["edit_plan"], scanner=nmc._beacon_edit_records)
+    assert proof["success"], proof
+    assert path.read_bytes() == before and path.stat().st_mtime_ns == mtime

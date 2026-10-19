@@ -363,6 +363,7 @@ class LightningRodMutationSpec:
 #   role=BeaconWritePlan,
 #   slice_labels=beacon-writeback,
 #   kind=ast,
+#   comment=Executable beacon operand with physical section/opener/hash/anchor witness and candidate evidence; target_key claims one physical block rather than every block sharing its id.,
 # ]
 class BeaconWritePlan:
     """The executable per-item commit operand (§5 step 11).
@@ -374,13 +375,12 @@ class BeaconWritePlan:
 
     ``write_intent`` is the AUTHORITATIVE intent, populated at plan
     construction (commit never reverse-engineers intent from outcomes).
-    ``occurrence`` is the Markdown same-name-sibling ordinal (from
-    ``_compute_same_name_sibling_ordinal``; None for non-Markdown or unique
-    headings), computed from the cache at plan time. ``target_key`` is
-    ``(canonical source_path, resolved beacon_id)`` for an existing-beacon
-    plan or ``(canonical source_path, occurrence-resolved anchor identity)``
-    for a create plan; canonical = os.path.realpath + platform
-    case-normalization (so aliases/symlinks cannot defeat uniqueness).
+    ``occurrence`` retains the cached Markdown ordinal for compatibility;
+    alone it is not physical identity. ``target_key`` retains its canonical
+    path and id/anchor prefix and adds the physical section, opener byte,
+    block hash and anchor descriptor. Distinct anchored copies do not collide;
+    two claims on the same physical block still do. ``physical_witness`` is
+    revalidated by the executor, never replaced by an id-count lookup.
     ``source_sha256`` is the fingerprint of the CURRENT RAW BYTES at plan
     time (§7's CAS domain). Any conflict/unsupported/unresolvable target ->
     ``success=False`` with ``error``/``error_kind``; nothing is written.
@@ -415,6 +415,10 @@ class BeaconWritePlan:
     # comment_outcome == 'kept_existing_conflict' -- a fill-mode comment
     # conflict is a WARNING (labels still ensured), never a plan failure.
     comment_warning: Optional[str] = None
+    physical_witness: Optional[dict] = None
+    selection_target: Optional[dict] = None
+    candidates: tuple = ()
+    diagnostics: tuple = ()
 
     def to_dict(self) -> dict:
         return {
@@ -439,4 +443,8 @@ class BeaconWritePlan:
             "error": self.error,
             "error_kind": self.error_kind,
             "comment_warning": self.comment_warning,
+            "physical_witness": self.physical_witness,
+            "selection_target": self.selection_target,
+            "candidates": list(self.candidates),
+            "diagnostics": list(self.diagnostics),
         }

@@ -399,17 +399,17 @@ def test_plan_removal_matches_labels_exactly_no_family_cascade(tmp_path):
     assert plan.planned_operation == "noop"  # `a` present; `a-b` untouched
 
 
-def test_plan_identity_conflict_error_names_the_map_refresh_remedy(tmp_path):
-    # [ap:LPC157] residue: the error names its deterministic remedy (one
-    # beacon.map.refresh / F12+1 over the containing file, then retry).
+def test_plan_identity_conflict_returns_evidence_not_a_refresh_requirement(tmp_path):
+    # U03: refreshing cannot resolve a physical identity conflict for the user.
     p = tmp_path / "q.sql"
     p.write_text("SELECT 1;\n", encoding="utf-8")
     cache = _cache(p, node_note=SQL_BEACON_NOTE)
     plan = _plan(cache, ["new"])
     assert not plan.success
     assert plan.error_kind == "beacon_identity_conflict"
-    assert "beacon.map.refresh" in plan.error
-    assert "retry this item" in plan.error
+    assert "cached identity" in plan.error
+    assert "beacon.map.refresh" not in plan.error
+    assert plan.to_dict()["candidates"] == []
 
 
 def test_plan_sql_ensure_create_unsupported(tmp_path):
@@ -482,15 +482,16 @@ def test_plan_md_duplicate_siblings_resolve_their_own_beacons(tmp_path):
     assert p.read_bytes() == before
 
 
-def test_plan_md_wrong_id_for_occurrence_is_identity_conflict(tmp_path):
+def test_plan_md_unique_attached_id_beats_an_unbacked_occurrence(tmp_path):
     p = tmp_path / "doc.md"
     p.write_text(MD_TWO_BAYS, encoding="utf-8")
     # The FIRST '## Dump Bay' sibling but the note carries bay-2's id.
     cache = _two_bay_cache(p, _md_note("bay-2"), target_priority=50)
     # ordinal: priorities 50 (target), 100 (sibling) -> target is occurrence 1
     plan = _plan(cache, ["new"])
-    assert not plan.success
-    assert plan.error_kind == "beacon_identity_conflict"
+    assert plan.success, plan.error
+    assert plan.beacon_id == "bay-2"
+    assert plan.physical_witness["anchor"]["line"] == 23
 
 
 def test_plan_md_create_reuses_note_carried_id(tmp_path):

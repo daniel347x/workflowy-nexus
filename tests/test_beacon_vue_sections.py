@@ -466,12 +466,14 @@ def test_plan_seam_answers_the_template_capability_truthfully(tmp_path):
     template_path = _write(tmp_path, "tpl.vue", rows)
     template_before = open(template_path, "rb").read()
     template_stamp = Path(template_path).stat().st_mtime_ns
+    from beacon_plan_fixture import physical_operand
     result = nmc._execute_beacon_write_plan(
         language="vue", file_path=template_path, name="tpl@one", note="",
         write_intent=object(),
         write_plan=SimpleNamespace(
             success=True, planned_operation="delete", beacon_id="tpl@one",
             intended_slice_labels=(), source_path=template_path,
+            **physical_operand(template_path, "vue", "tpl@one"),
         ),
     )
     assert result.get("operation") == "noop"
@@ -486,6 +488,7 @@ def test_plan_seam_answers_the_template_capability_truthfully(tmp_path):
         write_plan=SimpleNamespace(
             success=True, planned_operation="delete", beacon_id="script@ok",
             intended_slice_labels=(), source_path=script_path,
+            **physical_operand(script_path, "vue", "script@ok"),
         ),
     )
     assert result.get("operation") == "deleted_beacon", result

@@ -334,10 +334,11 @@ def test_independent_planned_delete_keeps_damaged_neighbour_and_real_code(tmp_pa
     damaged = next(b for b in beacons if b["id"] == "bad")
     assert nmc._beacon_block_extent_for_language(language, lines, damaged) is None
     assert (path.read_bytes(), path.stat().st_mtime_ns) == (raw, stamp)
+    from beacon_plan_fixture import physical_operand
     result = nmc._execute_beacon_write_plan(language=language, file_path=str(path), name="good", note="",
                                            write_intent=object(), write_plan=SimpleNamespace(
                                                success=True, planned_operation="delete", beacon_id="good",
-                                               intended_slice_labels=()))
+                                               intended_slice_labels=(), **physical_operand(path, language, "good")))
     assert result.get("operation") == "deleted_beacon", result
     assert path.read_bytes() == ("\n".join(before + body) + "\n").encode()
 

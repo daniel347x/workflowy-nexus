@@ -1571,6 +1571,41 @@ def test_pipeline_disk_target_collision_aborts_complete_ledger(tmp_path, monkeyp
     assert p.read_bytes() == before  # zero mutations
 
 
+@pytest.mark.parametrize("case", ["anchored_copies", "exact_id_ambiguous", "stale_swap"])
+def test_physical_selection_batch_continues_without_false_id_collisions(tmp_path, monkeypatch, case):
+    """U03: distinct physical copies commit; ambiguous/conflicting item alone skips."""
+    def rows(bid, name):
+        return ["# @beacon[", f"#   id={bid},", "#   slice_labels=old,", "#   kind=ast,", "# ]",
+                f"def {name}():", "    pass", ""]
+    ids = ["same", "same", "safe"] if case != "stale_swap" else ["a", "b", "safe"]
+    path = tmp_path / "batch.py"
+    source = rows(ids[0], "alpha") + rows(ids[1], "beta") + rows(ids[2], "safe")
+    before = ("\n".join(source) + "\n").encode()
+    path.write_bytes(before)
+    entries = []
+    from uuid import NAMESPACE_URL, uuid5
+    identities = {name: str(uuid5(NAMESPACE_URL, str(path) + name)) for name in ("alpha", "beta", "safe")}
+    for name, bid in zip(identities, ids):
+        note = f"AST_QUALNAME: {name}\nBEACON (AST)\nid: {bid}\nkind: ast\n---\n"
+        if case == "exact_id_ambiguous" and name == "alpha":
+            note = "BEACON (SPAN)\nid: same\nkind: span\n---\n"
+        if case == "stale_swap" and name == "alpha":
+            note = note.replace("id: a", "id: b")
+        entries.append((identities[name], name, note))
+    client = _PipelineClient(nodes=_pipeline_nodes(path, entries), candidates=identities)
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    _observe_batch_lease_boundary(monkeypatch)
+    result = _run(client, _spec_for("ensure_beacons", operations=[{"symbol": n, "tags": ["new"]} for n in identities]))
+    statuses = [r["status"] for r in result["results"]]
+    assert statuses == (["committed"] * 3 if case == "anchored_copies" else ["error", "committed", "committed"]), result
+    if case != "anchored_copies":
+        assert result["results"][0]["error_kind"] == ("ambiguous_beacon_id" if case == "exact_id_ambiguous" else "beacon_identity_conflict")
+        split = before.index(b"# @beacon[", 1)
+        assert path.read_bytes() == before[:split] + before[split:].replace(b"slice_labels=old,", b"slice_labels=old,new,")
+    else:
+        assert path.read_bytes() == before.replace(b"slice_labels=old,", b"slice_labels=old,new,")
+
+
 def test_pipeline_commit_failure_row_reports_disk_unchanged(tmp_path, monkeypatch):
     p = tmp_path / "m.py"
     p.write_text("def foo():\n    return 1\n", encoding="utf-8")

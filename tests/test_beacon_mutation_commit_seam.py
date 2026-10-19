@@ -13,6 +13,7 @@ import hashlib
 import os
 import sys
 from types import SimpleNamespace
+import pytest
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _SRC = os.path.join(_REPO_ROOT, "src")
@@ -46,6 +47,13 @@ def _intent(comment=None):
 def _plan_for(path, *, op, beacon_id=None, labels=(), resolved_comment=None, comment=None, occurrence=None, sha=None):
     if sha is None:
         sha = hashlib.sha256(open(path, "rb").read()).hexdigest()
+    language = acn._BEACON_LANGUAGE_BY_EXT[path.suffix]
+    snapshot = nmc.read_source_snapshot(path)
+    target = {"language": language, "operation": "delta_ensure", "note_beacon_id": beacon_id}
+    if op == "create":
+        target.update(md_path=["# Doc", "## Target"] if language == "markdown" else None,
+                      ast_qualname="foo" if language != "markdown" else None, occurrence=occurrence)
+    selection = nmc.select_beacon_block_for_node(snapshot, nmc._beacon_selection_structures(snapshot, language), target)
     return BeaconWritePlan(
         success=True,
         planned_operation=op,
@@ -65,6 +73,8 @@ def _plan_for(path, *, op, beacon_id=None, labels=(), resolved_comment=None, com
         resolved_comment=resolved_comment,
         intended_slice_labels=tuple(labels),
         source_sha256=sha,
+        selection_target=target,
+        physical_witness=selection["physical_witness"],
     )
 
 
@@ -113,6 +123,50 @@ def test_planned_target_missing_is_plan_mismatch(tmp_path):
     assert res.get("success") is not True
     assert res.get("error_kind") == "plan_mismatch"
     assert p.read_bytes() == before
+
+
+@pytest.mark.parametrize("component", ["section", "opener_start_byte", "block_hash", "anchor"])
+def test_executor_revalidates_every_physical_witness_component(tmp_path, component):
+    from dataclasses import replace
+    p = tmp_path / "physical.py"
+    p.write_bytes(PY_SPAN_BEACONED.encode() + PY_SPAN_BEACONED.replace("span-1", "safe").encode())
+    before, mtime = p.read_bytes(), p.stat().st_mtime_ns
+    plan = _plan_for(p, op="update", beacon_id="span-1", labels=("new",))
+    witness = dict(plan.physical_witness)
+    witness[component] = {"moved": True} if component in {"section", "anchor"} else -1 if component == "opener_start_byte" else "0" * 64
+    bad = replace(plan, physical_witness=witness)
+    result = nmc.update_beacon_from_node_python(str(p), "foo", "note", write_intent=bad.write_intent, write_plan=bad)
+    assert result.get("error_kind") == "plan_mismatch", result
+    assert (p.read_bytes(), p.stat().st_mtime_ns) == (before, mtime)
+    good = _plan_for(p, op="update", beacon_id="safe", labels=("new",))
+    result = nmc.update_beacon_from_node_python(str(p), "foo", "note", write_intent=good.write_intent, write_plan=good)
+    assert result.get("success"), result
+    split = before.index(b"# @beacon[", 1)
+    assert p.read_bytes() == before[:split] + before[split:].replace(b"slice_labels=old,", b"slice_labels=new,")
+
+
+def test_executor_consumes_physical_copy_not_id_cardinality(tmp_path):
+    """Existing executor witness: 004d1ba ignores the physical operand and refuses two ids."""
+    rows = ["# @beacon[", "#   id=copy,", "#   slice_labels=old,", "#   kind=ast,", "# ]"]
+    p = tmp_path / "copies.py"
+    p.write_bytes(("\n".join(rows + ["def alpha():", "    pass", ""] + rows + ["def beta():", "    pass"]) + "\n").encode())
+    before = p.read_bytes()
+    snapshot = nmc.read_source_snapshot(p)
+    record = nmc._beacon_edit_records(snapshot, "python")[1]
+    line = list(snapshot.physical_lines).index("def beta():") + 1
+    owner = record["opener_range"][0]
+    witness = {"section": dict(record.get("section") or {}), "opener_start_byte": owner,
+               "block_hash": hashlib.sha256(before[owner:record["read_end"]]).hexdigest(),
+               "anchor": {"line": line, "outline_line": line, "ast_qualname": "beta", "md_path": None,
+                          "header": "def beta():", "decorator_ranges": []}}
+    intent = _intent()
+    plan = SimpleNamespace(success=True, planned_operation="update", source_path=str(p), source_sha256=snapshot.sha256,
+        intended_slice_labels=("old", "new"), resolved_comment=None, beacon_id="copy", physical_witness=witness,
+        selection_target={"language": "python", "ast_qualname": "beta", "note_beacon_id": "copy", "operation": "delta_ensure"})
+    result = nmc.update_beacon_from_node_python(str(p), "beta", "AST_QUALNAME: beta\n", write_intent=intent, write_plan=plan)
+    assert result.get("success"), result
+    boundary = snapshot.byte_offsets[record["line_extent"][0]]
+    assert p.read_bytes() == before[:boundary] + before[boundary:].replace(b"slice_labels=old,", b"slice_labels=old,new,")
 
 
 def test_plan_commit_never_reaches_global_sanitizer(tmp_path, monkeypatch):

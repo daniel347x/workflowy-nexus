@@ -207,9 +207,11 @@ def test_executor_parses_precheck_snapshot_not_disk_parser(tmp_path, monkeypatch
     def stale_parser(*_args, **_kwargs):
         raise AssertionError("executor reopened its source to parse")
     monkeypatch.setattr(nmc, "_parse_disk_beacons_for_language", stale_parser)
+    from beacon_plan_fixture import physical_operand
     result = nmc._execute_beacon_write_plan(language="python", file_path=str(path), name="target", note="",
         write_intent=None, write_plan=SimpleNamespace(success=True, planned_operation="update", source_path=str(path),
-            source_sha256=plan.source_sha256, intended_slice_labels=("new",), resolved_comment=None, beacon_id="target"))
+            source_sha256=plan.source_sha256, intended_slice_labels=("new",), resolved_comment=None, beacon_id="target",
+            **physical_operand(path, "python", "target")))
     assert result.get("success"), result
 
 

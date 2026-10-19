@@ -18,10 +18,16 @@ import nexus_map_codebase as nmc
 
 def execute(path, operation, *, language="python", bid="target", labels=("new",), note=""):
     intent = bmc.BeaconWriteIntent(comment=bmc.BeaconCommentIntent.preserve(), source="test")
+    snapshot = nmc.read_source_snapshot(path)
+    target = {"language": language, "operation": "delta_ensure", "note_beacon_id": bid}
+    if operation == "create":
+        target.update(ast_qualname=nmc._extract_ast_qualname_from_note(note), md_path=nmc._extract_md_path_from_note(note))
+    selection = nmc.select_beacon_block_for_node(snapshot, nmc._beacon_selection_structures(snapshot, language), target)
     plan = SimpleNamespace(success=True, planned_operation=operation, source_path=str(path),
                            source_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
                            intended_slice_labels=labels, resolved_comment=None,
-                           beacon_id=bid, occurrence=None)
+                           beacon_id=bid, occurrence=None, selection_target=target,
+                           physical_witness=selection["physical_witness"])
     return nmc._execute_beacon_write_plan(language=language, file_path=str(path), name="Target #new",
                                          note=note, write_intent=intent, write_plan=plan)
 
@@ -294,14 +300,13 @@ def test_code_crossing_candidate_refuses_only_item_and_safe_neighbour_commits(tm
     path.write_bytes(("\n".join(block("python", kind="ast")) + "\nreal_code()\n" +
                       "\n".join(block("python", "safe", kind="ast")) + "\nsafe_code()\n").encode())
     raw, mtime = path.read_bytes(), path.stat().st_mtime_ns
-    original = nmc._beacon_block_extent_for_language
+    original = nmc.source_line_edit
 
-    def crossing(language, lines, selected):
-        a, b = original(language, lines, selected)
-        return a, b + 1
+    def crossing(snapshot, start, stop, rows, owner):
+        return original(snapshot, start, stop + 1, rows, owner)
 
     with monkeypatch.context() as patch:
-        patch.setattr(nmc, "_beacon_block_extent_for_language", crossing)
+        patch.setattr(nmc, "source_line_edit", crossing)
         failed = execute(path, "delete")
     assert failed.get("error_kind") == "plan_mismatch", failed
     assert failed["evidence"]["expected"] != failed["evidence"]["actual"]
@@ -501,8 +506,13 @@ def test_unselected_paired_close_cannot_lose_attachment_but_incomplete_close_may
     path.write_bytes(raw)
     before = path.read_bytes(), path.stat().st_mtime_ns
     # Simulate an incorrect candidate that forgets a uniquely paired close.
+    original = nmc.commit_beacon_edit_plan
+    def forget_close(plan, **kwargs):
+        from dataclasses import replace
+        return original(replace(plan, edits=plan.edits[:1], target_witness=plan.target_witness[:1],
+                                intended_state=plan.intended_state[:1]), **kwargs)
     with monkeypatch.context() as patch:
-        patch.setattr(nmc, "_find_beacon_close_block_extent", lambda *_a, **_k: None)
+        patch.setattr(nmc, "commit_beacon_edit_plan", forget_close)
         failed = execute(path, "delete")
     assert failed.get("error_kind") == "plan_mismatch", failed
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before

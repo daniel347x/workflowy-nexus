@@ -291,11 +291,13 @@ def test_final_label_delete_preserves_marker_mentions(
     writer = getattr(nmc, "update_beacon_from_node_" + language)
     kwargs = {}
     if planned:
+        from beacon_plan_fixture import physical_operand
         kwargs = {
             "write_intent": object(),
             "write_plan": SimpleNamespace(
                 success=True, planned_operation="delete", beacon_id="span-1",
                 intended_slice_labels=(),
+                **physical_operand(path, language, "span-1"),
             ),
         }
     result = writer(str(path), "source", "BEACON (AST)\nid: span-1\nkind: span\n---\n", **kwargs)

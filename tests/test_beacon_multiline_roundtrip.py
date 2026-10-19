@@ -59,6 +59,10 @@ def _intent(comment=None):
 def _plan_for(path, *, op, beacon_id=None, labels=(), resolved_comment=None, comment=None, occurrence=None, sha=None):
     if sha is None:
         sha = hashlib.sha256(open(path, "rb").read()).hexdigest()
+    language = {".py": "python", ".js": "js_ts", ".md": "markdown", ".vue": "vue"}[path.suffix]
+    snapshot = nmc.read_source_snapshot(path)
+    target = {"language": language, "operation": "delta_ensure", "note_beacon_id": beacon_id}
+    selection = nmc.select_beacon_block_for_node(snapshot, nmc._beacon_selection_structures(snapshot, language), target)
     return BeaconWritePlan(
         success=True,
         planned_operation=op,
@@ -78,6 +82,8 @@ def _plan_for(path, *, op, beacon_id=None, labels=(), resolved_comment=None, com
         resolved_comment=resolved_comment,
         intended_slice_labels=tuple(labels),
         source_sha256=sha,
+        selection_target=target,
+        physical_witness=selection["physical_witness"],
     )
 
 

@@ -67,12 +67,13 @@ def test_python_uncertain_tail_never_disables_a_definite_neighbour(tmp_path):
     path = tmp_path / "source.py"
     path.write_bytes(snapshot.raw_bytes)
     stamp = path.stat().st_mtime_ns
+    from beacon_plan_fixture import physical_operand
     refused = nmc._execute_beacon_write_plan(language="python", file_path=str(path), name="maybe", note="",
-        write_intent=object(), write_plan=SimpleNamespace(success=True, planned_operation="delete", beacon_id="maybe", intended_slice_labels=()))
-    assert refused.get("error_kind") == "plan_mismatch"
+        write_intent=object(), write_plan=SimpleNamespace(success=True, planned_operation="delete", beacon_id="maybe", intended_slice_labels=(), **physical_operand(path, "python", "maybe")))
+    assert refused.get("error_kind") == "beacon_extent_unreadable"
     assert (path.read_bytes(), path.stat().st_mtime_ns) == (snapshot.raw_bytes, stamp)
     result = nmc._execute_beacon_write_plan(language="python", file_path=str(path), name="safe", note="",
-        write_intent=object(), write_plan=SimpleNamespace(success=True, planned_operation="delete", beacon_id="safe", intended_slice_labels=()))
+        write_intent=object(), write_plan=SimpleNamespace(success=True, planned_operation="delete", beacon_id="safe", intended_slice_labels=(), **physical_operand(path, "python", "safe")))
     assert result.get("operation") == "deleted_beacon", result
     assert path.read_bytes() == ('example = """\n' + "\n".join(block("#", "maybe")) + "\n").encode()
 

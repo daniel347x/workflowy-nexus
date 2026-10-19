@@ -161,8 +161,12 @@ def test_decorator_support_preserves_identity_safety(tmp_path, source, qualname,
     path.write_text(source, encoding="utf-8")
     before = path.read_bytes()
     plan = _plan(_cache(path, qualname), mode=mode)
-    assert not plan.success
-    assert plan.error_kind == error_kind
+    if error_kind == "ambiguous_beacon_id":
+        assert plan.success, plan.error
+        assert plan.diagnostics[0]["type"] == "duplicate_id"
+    else:
+        assert not plan.success
+        assert plan.error_kind == error_kind
     assert path.read_bytes() == before
 
 
@@ -172,8 +176,8 @@ def test_decorator_gap_does_not_accept_beacon_inside_expression(tmp_path):
     path.write_text(source, encoding="utf-8")
     before = path.read_bytes()
     plan = _plan(_cache(path, "target"))
-    assert not plan.success
-    assert plan.error_kind == "beacon_identity_conflict"
+    assert plan.success and plan.planned_operation == "create", plan.error
+    assert plan.diagnostics[0]["type"] == "detached_candidates"
     assert path.read_bytes() == before
 
 
