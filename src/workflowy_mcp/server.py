@@ -4743,7 +4743,7 @@ def _collect_bulk_f12p3_markdown_file_nodes(
 #   role=⚡ _handle_bulk_generate_markdown(data, websocket),
 #   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-full,ra-carto-jobs,
 #   kind=ast,
-#   comment=Bulk F12+3 retains one gesture selection then joins cache-tree projection and pure Markdown collection off-loop; independent per-file daemon tasks consume that shared live basis and own FILE grants through inline phase8 without a worker or second freshness request.,
+#   comment=Bulk F12+3 retains one gesture selection then joins cache-tree collection and aggregate reply serialization off-loop; independent daemon tasks consume the shared live basis and own FILE grants through inline phase8 without a worker or second freshness request.,
 # ]
 @_ws_cache_boundary("ws:bulk_generate_markdown")
 async def _handle_bulk_generate_markdown(data: dict[str, Any], websocket) -> None:
@@ -4867,7 +4867,7 @@ async def _handle_bulk_generate_markdown(data: dict[str, Any], websocket) -> Non
         "WS_HANDLER",
     )
     await websocket.send(
-        json.dumps(
+        await run_carto_cpu("bulk-markdown:reply", _serialize_carto_bulk_reply,
             {
                 "action": "bulk_generate_markdown_result",
                 "success": True,
@@ -8317,6 +8317,63 @@ def _build_carto_cache_subtree(all_nodes, root_uuid):
 
 
 # @beacon[
+#   id=carto-runtime@materialize-intent-index,
+#   slice_labels=ra-carto-jobs,carto-rev-markdown-materialize,
+#   kind=ast,
+#   comment=Builds the original bulk materialization cache index and overlays owned visible name/note values off-loop; preserves cached parent aliases and fills only missing parents without changing the real job-region proof or touching a client publisher registry or send.,
+# ]
+def _build_carto_materialize_index(all_nodes, walk_root):
+    cache_by_id = {
+        str(node["id"]): dict(node)
+        for node in all_nodes
+        if isinstance(node, dict) and node.get("id")
+    }
+
+    def overlay(node: Mapping[str, Any], parent: str | None = None) -> None:
+        if not node.get("id"):
+            return
+        nid = str(node["id"])
+        merged = dict(cache_by_id.get(nid) or {"id": nid})
+        for key in ("name", "note"):
+            if key in node:
+                merged[key] = node.get(key)
+        if parent and not (merged.get("parent_id") or merged.get("parentId")):
+            merged["parent_id"] = parent
+        cache_by_id[nid] = merged
+        for child in node.get("children") or []:
+            if isinstance(child, Mapping):
+                overlay(child, nid)
+
+    overlay(walk_root)
+    return cache_by_id
+
+
+def _carto_materialize_target(node_id, cache_by_id, default_folder):
+    from .client.api_client_nexus import resolve_new_markdown_dir_from_ancestors
+    try:
+        target = resolve_new_markdown_dir_from_ancestors(
+            node_id=node_id, nodes_by_id=cache_by_id, default_folder=default_folder,
+        )
+    except Exception as exc:
+        return {"error": str(exc)}
+    target_dir = str(target.get("target_dir") or "")
+    return {"target": target, "target_dir": target_dir,
+            "exists": bool(target_dir) and os.path.isdir(target_dir)}
+
+
+def _carto_materialize_note_values(raw_note):
+    body = _strip_leading_cartographer_metadata_block(raw_note)
+    present = bool(body.strip())
+    return present, _inject_leading_text_heading_if_needed(body) if present else ""
+
+
+def _serialize_carto_bulk_reply(payload, *, materialize=False):
+    if materialize:
+        payload = {**payload, "errors": [row for row in payload["results"] if not row.get("success")]}
+    return json.dumps(payload)
+
+
+# @beacon[
 #   id=carto-rev-mat@_assign_collision_safe_md_filenames，,
 #   role=ƒ _assign_collision_safe_md_filenames(leaves, target_dir, nodes_by_id),
 #   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,
@@ -8390,7 +8447,7 @@ def _assign_collision_safe_md_filenames(
 #   role=⚡ _handle_bulk_materialize_markdown(data, websocket),
 #   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,ra-carto-jobs,
 #   kind=ast,
-#   comment=Bulk materialization joins its cache-tree and qualifying-leaf collection off-loop then retains collision-safe independent prepared tasks; original-target grants cover joined output then loop-side note/cache effects and refresh without a worker or parent coordinator.,
+#   comment=Bulk materialization joins tree leaf index target filename note/digest and aggregate reply data phases off-loop around independent admissions; unchanged original-target grants cover joined output then loop note/cache effects and refresh without a worker or parent coordinator.,
 # ]
 @_ws_cache_boundary("ws:bulk_materialize_markdown")
 async def _handle_bulk_materialize_markdown(data: dict[str, Any], websocket) -> None:
@@ -8465,54 +8522,28 @@ async def _handle_bulk_materialize_markdown(data: dict[str, Any], websocket) -> 
         return
 
     all_nodes = client._get_nodes_export_cache_nodes() or []
-    cache_by_id = {
-        str(node["id"]): dict(node)
-        for node in all_nodes
-        if isinstance(node, dict) and node.get("id")
-    }
-
-    def overlay(node: Mapping[str, Any], parent: str | None = None) -> None:
-        if not node.get("id"):
-            return
-        nid = str(node["id"])
-        merged = dict(cache_by_id.get(nid) or {"id": nid})
-        for key in ("name", "note"):
-            if key in node:
-                merged[key] = node.get(key)
-        if parent and not (merged.get("parent_id") or merged.get("parentId")):
-            merged["parent_id"] = parent
-        cache_by_id[nid] = merged
-        for child in node.get("children") or []:
-            if isinstance(child, Mapping):
-                overlay(child, nid)
-
-    overlay(walk_root)
+    cache_by_id = await run_carto_cpu("bulk-materialize:index", _build_carto_materialize_index, all_nodes, walk_root)
 
     from .client.api_client_nexus import (
         _F12P4_DUMMY_BLOCK_COMMENT,
-        resolve_new_markdown_dir_from_ancestors,
     )
 
-    try:
-        target = resolve_new_markdown_dir_from_ancestors(
-            node_id=str(leaves[0]["id"]),
-            nodes_by_id=cache_by_id,
-            default_folder=(data.get("default_markdown_folder") or None),
-        )
-    except Exception as exc:  # noqa: BLE001
+    target_result = await run_carto_cpu("bulk-materialize:target", _carto_materialize_target,
+        str(leaves[0]["id"]), cache_by_id, data.get("default_markdown_folder") or None)
+    if "error" in target_result:
         await websocket.send(
             json.dumps(
                 {
                     "action": "bulk_materialize_markdown_result",
                     "success": False,
                     "node_id": node_id,
-                    "error": str(exc),
+                    "error": target_result["error"],
                 }
             )
         )
         return
-    target_dir = str(target.get("target_dir") or "")
-    if not target_dir or not os.path.isdir(target_dir):
+    target, target_dir = target_result["target"], target_result["target_dir"]
+    if not target_result["exists"]:
         await websocket.send(
             json.dumps(
                 {
@@ -8524,7 +8555,7 @@ async def _handle_bulk_materialize_markdown(data: dict[str, Any], websocket) -> 
             )
         )
         return
-    _assign_collision_safe_md_filenames(
+    await run_carto_cpu("bulk-materialize:names", _assign_collision_safe_md_filenames,
         leaves=leaves,
         target_dir=target_dir,
         nodes_by_id=cache_by_id,
@@ -8539,13 +8570,12 @@ async def _handle_bulk_materialize_markdown(data: dict[str, Any], websocket) -> 
         abs_path = str(leaf["abs_path"])
         filename = str(leaf["filename"])
         raw_note = str(leaf.get("note") or "")
-        body = _strip_leading_cartographer_metadata_block(raw_note)
-        if not body.strip():
+        has_body, note_to_write = await run_carto_cpu("bulk-materialize:note", _carto_materialize_note_values, raw_note)
+        if not has_body:
             results.append(
                 {"id": lid, "success": False, "error": "empty body after metadata strip"}
             )
             continue
-        note_to_write = _inject_leading_text_heading_if_needed(body)
         if is_temporary:
             source_regime = "temp_override"
             footprint_path = None
@@ -8571,7 +8601,7 @@ async def _handle_bulk_materialize_markdown(data: dict[str, Any], websocket) -> 
         except Exception as exc:  # noqa: BLE001
             results.append({"id": lid, "success": False, "error": str(exc)})
             continue
-        digest = derive_preparation_input_digest(
+        digest = await run_carto_cpu("bulk-materialize:digest", derive_preparation_input_digest,
             "materialize", lid, raw_note, persist_files, abs_path, new_note
         )
 
@@ -8643,7 +8673,7 @@ async def _handle_bulk_materialize_markdown(data: dict[str, Any], websocket) -> 
         results.append(entry)
 
     await websocket.send(
-        json.dumps(
+        await run_carto_cpu("bulk-materialize:reply", _serialize_carto_bulk_reply,
             {
                 "action": "bulk_materialize_markdown_result",
                 "success": True,
@@ -8654,8 +8684,7 @@ async def _handle_bulk_materialize_markdown(data: dict[str, Any], websocket) -> 
                 "leaf_count": len(leaves),
                 "launched": launched,
                 "results": results,
-                "errors": [row for row in results if not row.get("success")],
-            }
+            }, materialize=True,
         )
     )
 

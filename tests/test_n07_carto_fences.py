@@ -110,11 +110,18 @@ def _check_bulk_tree_data_definition(definition):
     arguments, calls = {
         "_build_carto_cache_subtree": (("all_nodes", "root_uuid"), {"str", "_build"}),
         "_collect_carto_bulk_nodes": (("root", "kind"), {"_collect_bulk_f12p3_markdown_file_nodes", "_collect_bulk_materialize_leaves"}),
+        "_build_carto_materialize_index": (("all_nodes", "walk_root"), {"str", "dict", "isinstance", "overlay"}),
     }[definition.name]
     assert isinstance(definition, ast.FunctionDef), "bulk data phase became an async client wrapper"
     assert tuple(argument.arg for argument in definition.args.args) == arguments, "bulk data phase accepts an authority or callback"
+    bound = {node.id for node in ast.walk(definition) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)}
+    bound.update(node.arg for node in ast.walk(definition) if isinstance(node, ast.arg))
+    bound.update(node.name for node in ast.walk(definition) if isinstance(node, ast.FunctionDef))
+    allowed_loads = bound | calls | {"str", "dict", "list", "int", "Any", "Mapping"}
     for node in ast.walk(definition):
-        assert not isinstance(node, (ast.Import, ast.ImportFrom, ast.Await)), "bulk data phase gained an implicit authority"
+        assert not isinstance(node, (ast.Import, ast.ImportFrom, ast.Await, ast.Global, ast.Nonlocal)), "bulk data phase gained an implicit authority"
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            assert node.id in allowed_loads, "bulk data phase captures implicit client cache or task-table state"
         if isinstance(node, ast.Attribute):
             assert node.attr in {"get", "setdefault", "append"}, "bulk data phase reaches client publisher registry or executor state"
         if isinstance(node, ast.Call):
@@ -124,7 +131,7 @@ def _check_bulk_tree_data_definition(definition):
                 assert isinstance(node.func, ast.Attribute), "bulk data phase calls a dynamic factory"
 
 
-@pytest.mark.parametrize("name", ["_build_carto_cache_subtree", "_collect_carto_bulk_nodes"])
+@pytest.mark.parametrize("name", ["_build_carto_cache_subtree", "_collect_carto_bulk_nodes", "_build_carto_materialize_index"])
 def test_bulk_tree_offload_definitions_have_only_explicit_data_capabilities(name):
     import ast
     from pathlib import Path
@@ -143,6 +150,7 @@ def test_bulk_tree_offload_definitions_have_only_explicit_data_capabilities(name
     "def _build_carto_cache_subtree(all_nodes, root_uuid):\n    return publisher.capture()\n",
     "def _build_carto_cache_subtree(all_nodes, root_uuid):\n    return executor.submit(all_nodes)\n",
     "def _collect_carto_bulk_nodes(root, kind):\n    from workflowy_mcp.coherence.operation_cache import current_operation_cache\n    return current_operation_cache()\n",
+    "def _collect_carto_bulk_nodes(root, kind):\n    _carto_job_controls['job'] = root\n    return []\n",
 ])
 def test_bulk_tree_data_fence_rejects_authority_alias_async_and_thread_escapes(source):
     import ast
