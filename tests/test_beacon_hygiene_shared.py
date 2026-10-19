@@ -212,7 +212,9 @@ def test_hygiene_has_one_production_authority_and_retired_names_are_gone():
     tree = ast.parse(Path(nmc.__file__).read_text(encoding="utf-8"))
     funcs = {f.name: f for f in tree.body if isinstance(f, ast.FunctionDef)}
     retired = {"_parse_blocks", "_next_anchor_after", "_next_heading_anchor_after", "_block_extent",
-               "_is_numeric_suffix_beacon_id", "_looks_like_js_beacon_opener", "_strip_js_comment_sugar", "_commit_beacon_row_changes"}
+               "_is_numeric_suffix_beacon_id", "_looks_like_js_beacon_opener", "_strip_js_comment_sugar", "_commit_beacon_row_changes",
+               "_extract_prefixed_body", "_extract_hash_body", "_extract_dashdash_body", "_extract_slashslash_body",
+               "_extract_cblock_body", "_extract_plain_body", "_replace_comments_key"}
     assert not retired & {f.name for f in ast.walk(tree) if isinstance(f, ast.FunctionDef)}
     for suffix in ("python", "js_ts", "markdown"):
         fn = funcs["_normalize_duplicate_ast_beacons_" + suffix]
@@ -224,6 +226,13 @@ def test_hygiene_has_one_production_authority_and_retired_names_are_gone():
     for name in ("read_source_snapshot", "plan_beacon_hygiene", "beacon_attachment_index", "commit_beacon_edit_plan"):
         assert calls.count(name) == 1
     assert "plan_beacon_hygiene" not in __import__("test_beacon_check_engine")._FORBIDDEN
+    alias = funcs["normalize_beacon_comment_field_aliases_in_file"]
+    names = {n.id for n in ast.walk(alias) if isinstance(n, ast.Name)}
+    assert not names & {"mode", "pending_html_comment"}
+    calls = [ast.unparse(c.func) for c in ast.walk(alias) if isinstance(c, ast.Call)]
+    assert calls.count("plan_beacon_comment_aliases") == calls.count("read_source_snapshot") == calls.count("commit_beacon_edit_plan") == 1
+    assert "_beacon_edit_records" not in calls  # publication callback only; selection is the pure planner's
+    assert "plan_beacon_comment_aliases" not in __import__("test_beacon_check_engine")._FORBIDDEN
 
 
 def test_mixed_jsdoc_keeps_ordinary_comment_bytes(tmp_path):
@@ -286,3 +295,112 @@ def test_accepted_parsed_comment_decoration_is_not_dropped_or_a_merge_gate(tmp_p
     assert result["success"] and result["changed"] and not result["skipped_groups"], result
     assert path.read_bytes() == rows_bytes(last + declaration("python", "f")).replace(
         b"slice_labels=b,", b"slice_labels=a,b,").replace(b"comment=Second,", "comment=💎 First | Second,".encode())
+
+
+def alias_rows(bid="alias", text="Alias."):
+    return [r.replace("comment=", "comments=") for r in block(bid=bid, comment=text)]
+
+
+def test_alias_planner_is_pure_and_uses_occurrence_byte_ranges(tmp_path, monkeypatch):
+    """ab0653d has no pure alias selection; U05 must not invoke its publisher."""
+    raw = b"\xef\xbb\xbf" + rows_bytes(['TEXT = "π💎"', *alias_rows(), *declaration("python", "f")], "\r\n")
+    path = tmp_path / "pure_alias.py"
+    path.write_bytes(raw)
+    snapshot = read_source_snapshot(path)
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("alias planner performed IO or built an outline")
+    monkeypatch.setattr(nmc, "read_source_snapshot", forbidden)
+    monkeypatch.setattr(nmc, "commit_beacon_edit_plan", forbidden)
+    monkeypatch.setattr(nmc, "_beacon_attachment_outline", forbidden)
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    planned = nmc.plan_beacon_comment_aliases(snapshot, "python")
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+    assert len(planned["edits"]) == len(planned["applied_aliases"]) == 1
+    edit, row = planned["edits"][0], planned["applied_aliases"][0]
+    assert edit.start_byte == raw.index(b"comments=") + len("comment")
+    assert edit.end_byte == edit.start_byte + 1 and edit.replacement == b""
+    assert row["status"] == "planned" and row["id"] == "alias"
+    assert row["occurrence_range"][0] + len("comment") == edit.start_byte
+    assert nmc.verify_beacon_edit_plan(planned["edit_plan"], scanner=nmc._beacon_edit_records)["success"]
+
+
+@pytest.mark.parametrize("damage,reason", [
+    ("both", "canonical_and_alias"), ("inline", "ambiguous_keys"),
+    ("incomplete", "incomplete_record"), ("uncertain", "uncertain_record"),
+    ("conflicting_duplicate", "ambiguous_keys"),
+])
+def test_alias_refusals_are_per_record_with_safe_alias_neighbour(tmp_path, monkeypatch, damage, reason):
+    """ab0653d changes the collision or leaves U02 to reject the whole file."""
+    bad_rows = alias_rows("bad")
+    if damage == "both":
+        bad_rows.insert(-1, "# comment=Canonical continuation,")
+    elif damage == "inline":
+        bad_rows = ["# @beacon[id=bad, kind=ast, comments=Ambiguous, role=words] "]
+    elif damage == "incomplete":
+        bad_rows.pop()
+    elif damage == "conflicting_duplicate":
+        bad_rows.insert(-1, "# comments=Different,")
+    bad = rows_bytes(bad_rows + declaration("python", "bad"))
+    safe = rows_bytes(alias_rows("safe") + declaration("python", "safe"))
+    path = tmp_path / "alias_choices.py"
+    raw = bad + safe + b'ordinary_code = "comments=not metadata"\n'
+    path.write_bytes(raw)
+    if damage == "uncertain":
+        scan = nmc._beacon_edit_records
+        def locally_uncertain(snapshot, language):
+            records = scan(snapshot, language)
+            first = records[0]
+            first["literal_certainty"] = "uncertain"
+            first["write_ranges"] = None
+            first["diagnostics"].append({"code": "lexical_uncertainty", "line": first["line"]})
+            return records
+        monkeypatch.setattr(nmc, "_beacon_edit_records", locally_uncertain)
+    result = nmc.normalize_beacon_comment_field_aliases_in_file(str(path))
+    assert result["success"] and result["changed"], result
+    assert path.read_bytes() == bad + safe.replace(b"comments=", b"comment=") + b'ordinary_code = "comments=not metadata"\n'
+    assert len(result["skipped_aliases"]) == len(result["findings"]) == 1
+    choice = result["skipped_aliases"][0]
+    assert choice["reason"] == reason and choice["candidates"] == choice["members"]
+    assert choice["members"][0]["id"] == "bad" and not choice["edited_ranges"]
+    assert [e["id"] for e in result["events"]] == ["safe"]
+    assert_outside_edits(raw, path.read_bytes(), result)
+    json.dumps(result)
+
+
+@pytest.mark.parametrize("rows", [
+    ["# @beacon[id=a, kind=ast, comments=\"Quoted,] value\"]"],
+    alias_rows("a")[:-1] + ["# comments=Alias.,", "# ]"],
+    alias_rows("a")[:-1] + ["# owner=dan,", "# ]"],
+])
+def test_alias_safe_forms_keep_every_value_and_report_each_occurrence(tmp_path, rows):
+    """ab0653d misses inline aliases or has no per-occurrence outcome evidence."""
+    raw = rows_bytes(rows + declaration("python", "f"))
+    path = tmp_path / "alias_forms.py"
+    path.write_bytes(raw)
+    result = nmc.normalize_beacon_comment_field_aliases_in_file(str(path))
+    assert result["success"] and result["changed"], result
+    assert path.read_bytes() == raw.replace(b"comments=", b"comment=")
+    assert len(result["events"]) == raw.count(b"comments=")
+    assert not result["skipped_aliases"] and not result["findings"]
+    assert all(e["status"] == "committed" and e["retained_ids"] == ["a"] and not e["dropped_ids"] for e in result["events"])
+    assert_outside_edits(raw, path.read_bytes(), result)
+
+
+@pytest.mark.parametrize("error,kind", [(UnicodeDecodeError("utf-8", b"\xe9", 0, 1, "bad byte"), "not_utf8"),
+                                        (PermissionError("injected read failure"), "io_error")])
+def test_alias_read_failure_is_a_finding_and_independent_file_still_renames(tmp_path, monkeypatch, error, kind):
+    """ab0653d returns success:false without a finding or typed decode outcome."""
+    path = tmp_path / "read_error.py"
+    raw = rows_bytes(alias_rows() + declaration("python", "f"))
+    path.write_bytes(raw)
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    with monkeypatch.context() as patch:
+        def fail(_path):
+            raise error
+        patch.setattr(nmc, "read_source_snapshot", fail)
+        result = nmc.normalize_beacon_comment_field_aliases_in_file(str(path))
+    assert not result["success"] and not result["changed"] and result["error_kind"] == kind
+    assert result["findings"][0]["reason"] == kind and result["findings"][0]["candidates"] == []
+    assert not result["events"] and not result["edited_ranges"]
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+    assert nmc.normalize_beacon_comment_field_aliases_in_file(str(path))["changed"]

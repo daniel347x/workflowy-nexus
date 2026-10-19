@@ -260,6 +260,13 @@ def test_maintenance_failure_is_local_with_same_file_safe_neighbour(tmp_path, mo
     assert result["evidence"]["expected"] != result["evidence"]["actual"]
     assert (path.read_bytes(), path.stat().st_mtime_ns) == ((external, state["mtime"]) if fault == "external_save" else before)
     assert not list(tmp_path.glob(".beacon_atomic_*"))
+    if case == "alias":
+        assert not result["events"] and not result["edited_ranges"] and result["after_sha256"] is None
+        assert len(result["findings"]) == len(result["skipped_aliases"]) == 1
+        finding = result["findings"][0]
+        assert finding["operation"] == "rename_comment_alias" and finding["reason"] == expected_kind
+        assert finding["file_path"] == str(path) and finding["candidates"][0]["id"] == "target"
+        assert finding["commit_evidence"]["evidence"] == result["evidence"]
     good_before = path.read_bytes()
     good = legacy(path, language, bid="safe")
     assert good.get("success"), good

@@ -1473,7 +1473,7 @@ def _sanitize_markdown_lines(lines: list[str]) -> list[str]:
 #   id=carto-governance@claimed-markdown-c0-repair,
 #   slice_labels=carto-governance,ra-reconcile,ra-carto-jobs,carto-fwd-markdown,
 #   kind=ast,
-#   comment=Explicit claimed whole-Markdown C0 repair policy: one snapshot and pure transform, delegated binary publication with final hash and existing pre-publication cancellation; logs and returns per-file failure evidence or a zero-write noop without gating ordinary metadata edits.,
+#   comment=Explicit claimed whole-Markdown C0 repair: preserves BOM/CR with one snapshot and U02 publication; returns typed not_utf8/io_error read findings or commit evidence without stopping the independent map; claim and cancellation exceptions still propagate.,
 # ]
 def repair_markdown_c0_controls_on_disk(
     file_path: str,
@@ -1482,17 +1482,35 @@ def repair_markdown_c0_controls_on_disk(
     cancel_check: "Callable[[], bool] | None" = None,
     log_callback: "Callable[[str], Any] | None" = None,
 ) -> dict[str, Any]:
-    """Claimed whole-document C0 repair; delegate IO and preserve local outcomes.
+    """Repair whole Markdown, returning content/IO failures as per-file data.
 
-    Noop keeps mtime. Cancellation retains its existing exception contract;
-    publication failure returns expected/actual evidence and logs it so callers
-    can continue independently. Protected refresh result propagation is a later
-    integration hook, not a reason to reintroduce a private writer here.
+    Strict decode/read failures are not_utf8/io_error findings, never a lossy
+    repair. Noop keeps mtime; BOM and every CR survive the existing C0 policy.
+    Missing claim and cancellation retain their exception contracts. U02 alone
+    proves and publishes; protected result propagation remains U09/J's hook.
     """
     if not str(claim_id or "").strip():
         raise ValueError("A live CARTO claim_id is required for on-disk C0 repair.")
-    snapshot = read_source_snapshot(file_path)
+    abs_path = os.path.realpath(file_path)
+    try:
+        snapshot = read_source_snapshot(file_path)
+    except (UnicodeDecodeError, OSError) as error:
+        kind = "not_utf8" if isinstance(error, UnicodeDecodeError) else "io_error"
+        finding = {"operation": "repair_markdown_c0", "reason": kind, "file_path": abs_path,
+                   "error": str(error), "candidates": []}
+        message = f"Claimed Markdown C0 repair path={abs_path!r} claim={claim_id} counts={{}} failed: {kind}: {error}"
+        if log_callback is not None:
+            log_callback(message)
+        else:
+            logging.getLogger(__name__).info(message)
+        return {"success": False, "changed": False, "path": abs_path, "counts": {},
+                "error": str(error), "error_kind": kind,
+                "before_sha256": None, "after_sha256": None, "edited_ranges": [],
+                "events": [], "skipped_repairs": [finding], "findings": [finding], "diagnostics": []}
     abs_path = snapshot.canonical_path
+    result = {"success": True, "changed": False, "path": abs_path, "counts": {},
+              "before_sha256": snapshot.sha256, "after_sha256": snapshot.sha256,
+              "edited_ranges": [], "events": [], "skipped_repairs": [], "findings": [], "diagnostics": []}
     text = snapshot.parse_text
     repaired = _strip_disallowed_markdown_control_chars(text)
     counts: dict[str, int] = {}
@@ -1501,7 +1519,7 @@ def repair_markdown_c0_controls_on_disk(
         key = names.get(char, f"C0-{ord(char):02X}")
         counts[key] = counts.get(key, 0) + 1
     if repaired == text:
-        return {"success": True, "changed": False, "path": abs_path, "counts": {}}
+        return result
     def check_cancelled():
         if cancel_check is not None and cancel_check():
             raise RuntimeError("C0 repair cancelled before atomic commit; source unchanged.")
@@ -1510,6 +1528,18 @@ def repair_markdown_c0_controls_on_disk(
         BeaconEdit(snapshot.byte_offsets[0], len(snapshot.raw_bytes), repaired.encode("utf-8"), "document"),
     ), permitted_structural_effects=("whole_document",))
     committed = commit_beacon_edit_plan(plan, before_final_hash=check_cancelled)
+    result.update(committed, counts=counts)
+    evidence = {"operation": "repair_markdown_c0", "target": "document", "counts": counts,
+                "original_range": (snapshot.byte_offsets[0], len(snapshot.raw_bytes)),
+                "before_sha256": snapshot.sha256, "edited_ranges": _hygiene_edit_ranges(plan.edits),
+                "members": [], "retained_ids": [], "dropped_ids": []}
+    if committed["success"]:
+        result["events"] = [{**evidence, "status": "committed", "after_sha256": committed["after_sha256"]}]
+    else:
+        finding = {**evidence, "status": "skipped", "reason": committed.get("error_kind", "c0_failed"),
+                   "file_path": abs_path, "error": committed.get("error", "C0 repair failed"),
+                   "candidates": [evidence], "commit_evidence": committed}
+        result.update(after_sha256=None, edited_ranges=[], skipped_repairs=[finding], findings=[finding])
     message = f"Claimed Markdown C0 repair path={abs_path!r} claim={claim_id} " f"counts={counts}"
     if not committed["success"]:
         message += f" failed: {committed['error']} evidence={committed.get('evidence')}"
@@ -1517,7 +1547,7 @@ def repair_markdown_c0_controls_on_disk(
         log_callback(message)
     else:
         logging.getLogger(__name__).info(message)
-    return {**committed, "path": abs_path, "counts": counts}
+    return result
 
 
 # @beacon[
@@ -8124,266 +8154,118 @@ def split_name_and_tags(raw_name: str) -> tuple[str, list[str]]:
 
 
 # @beacon[
+#   id=beacon-hygiene@plan_beacon_comment_aliases,
+#   slice_labels=beacon-writeback,carto-fwd-source,
+#   kind=ast,
+#   comment=Pure alias planner consumes shared scanner occurrences from one snapshot and deletes only each unambiguous comments key's s; incomplete or uncertain records and canonical/alias collisions retain candidates while independent records proceed.,
+# ]
+def plan_beacon_comment_aliases(snapshot: SourceSnapshot, language: str) -> dict:
+    """Select field tokens only, without IO or a private block/prefix scanner.
+
+    Literal examples are invisible to U01. An empty scanner selection records
+    an informational no_recognized_alias skip, not an integrity finding or a
+    fabricated literal candidate. Refusals are per record, never per file.
+    """
+    records = _beacon_edit_records(snapshot, language)
+    edits, witnesses, intents, applied, skipped = [], [], [], [], []
+    diagnostics = [{"owner": r["opener_range"][0], **d} for r in records for d in r["diagnostics"]]
+    for record in records:
+        aliases = [o for o in record["occurrences"] if o["key"] == "comments"]
+        uncertain = record["literal_certainty"] != "comment"
+        if not aliases and record["complete"] and not uncertain:
+            continue
+        owner = record["opener_range"][0]
+        bid = record["fields"].get("id")
+        member = {"owner": owner, "line": record["line"], "id": bid,
+                  "fields": dict(record["fields"]), "occurrences": record["occurrences"],
+                  "opener_range": record["opener_range"], "field_ranges": record["field_ranges"],
+                  "read_range": (owner, record["read_end"]), "write_ranges": record["write_ranges"],
+                  "complete": record["complete"], "literal_certainty": record["literal_certainty"],
+                  "diagnostics": record["diagnostics"], "repair_candidates": record["repair_candidates"]}
+        evidence = {"operation": "rename_comment_alias", "status": "skipped", "owner": owner,
+                    "file_path": snapshot.canonical_path, "line": record["line"], "id": bid, "members": [member],
+                    "target": {"owner": owner, "section": record["section"]},
+                    "retained_ids": [bid] if bid else [], "dropped_ids": [],
+                    "before_sha256": snapshot.sha256, "edited_ranges": []}
+        ambiguity = [d for d in record["diagnostics"] if d["code"] == "inline_field_ambiguity" or
+                     d["code"] == "duplicate_field" and d["conflicting"]]
+        reason = ("uncertain_record" if uncertain else "incomplete_record" if not record["complete"] else
+                  "canonical_and_alias" if any(o["key"] == "comment" for o in record["occurrences"]) else
+                  "ambiguous_keys" if ambiguity or record["id_conflicting"] else None)
+        if reason:
+            skipped.append({**evidence, "reason": reason, "error": None, "candidates": [member]})
+            continue
+        witnesses.append(owner)
+        intents.append({"owner": owner, "operation": "present", "marker": record["marker"],
+                        "fields": {"comment": aliases[-1]["value"], "comments": None}})
+        for occurrence in aliases:
+            start = occurrence["byte_range"][0] + len("comment")
+            edit = BeaconEdit(start, start + 1, b"", owner)
+            edits.append(edit)
+            applied.append({**evidence, "status": "planned", "line": occurrence["line"],
+                            "occurrence_range": occurrence["byte_range"],
+                            "edited_ranges": _hygiene_edit_ranges([edit])})
+    if not records:
+        skipped.append({"operation": "rename_comment_alias", "status": "skipped",
+                        "reason": "no_recognized_alias", "candidates": [], "edited_ranges": []})
+    return {"edits": edits, "edit_plan": BeaconEditPlan(snapshot, language, tuple(edits), tuple(witnesses), tuple(intents)),
+            "applied_aliases": applied, "skipped_aliases": skipped, "diagnostics": diagnostics}
+
+
+# @beacon[
 #   id=auto-beacon@normalize_beacon_comment_field_aliases_in_file-9q2m,
 #   role=ƒ normalize_beacon_comment_field_aliases_in_file(file_path: str),
 #   slice_labels=ra-reconcile,carto-js-ts-beacons,carto-fwd-source,
 #   kind=ast,
-#   comment=Keeps the legacy comments= alias selection policy but changes only owned field bytes from one snapshot; delegates proof and final hash/atomic publication and returns file-local failure evidence.,
+#   comment=Optional alias normalization observes once and delegates selection to the pure shared-scanner planner; publishes one-byte key deletions through U02 and returns committed occurrences or local skips/findings without gating other repairs or mapping.,
 # ]
 def normalize_beacon_comment_field_aliases_in_file(file_path: str) -> Dict[str, Any]:
-    """Normalize legacy beacon key alias `comments=` -> `comment=` inside real beacon metadata blocks only.
+    """Rename only scanner-owned unambiguous comments field tokens.
 
-    This hygiene pass is used by F12 refresh/update flows so users can type
-    either field name and the source is silently canonicalized.
-
-    The existing selector is unchanged. Same-line field-key edits use one
-    snapshot's byte coordinates and the shared proof/publisher, so mistaken
-    ranges cannot authorize writes to unrelated source or normalize endings.
-
-    SAFETY PRINCIPLE
-    ----------------
-    We must never perform a whole-file `comments=` replacement, because real
-    source code can legitimately contain assignments such as:
-
-        comments = EXCLUDED.comments
-
-    Therefore we only rewrite lines that are inside a syntactically recognized
-    ``@beacon[...]`` metadata block for the file's language/comment style.
+    One snapshot feeds the pure planner and U02 publication. There is no open
+    line mode: code, literals and incomplete tails cannot select bytes. Old
+    keys/signature remain; structured findings await protected U09/J projection.
     """
+    result = {"success": True, "changed": False, "file_path": file_path,
+              "before_sha256": None, "after_sha256": None, "edited_ranges": [],
+              "events": [], "skipped_aliases": [], "findings": [], "diagnostics": []}
     try:
         snapshot = read_source_snapshot(file_path)
-    except Exception as e:  # noqa: BLE001
-        return {"success": False, "changed": False, "file_path": file_path, "error": str(e)}
-
-    ext = os.path.splitext(file_path)[1].lower()
-    lines = list(snapshot.physical_lines)
-    if not lines:
-        return {"success": True, "changed": False, "file_path": file_path}
-
-    # @beacon[
-    #   id=auto-beacon@normalize_beacon_comment_field_aliases_in_file._extract_prefixed_body-7i23,
-    #   role=normalize_beacon_comment_field_aliases_in_file._extract_prefixed_body,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _extract_prefixed_body(raw: str, markers: tuple[str, ...]) -> tuple[str, str] | None:
-        stripped = raw.lstrip()
-        indent_len = len(raw) - len(stripped)
-        for marker in markers:
-            if stripped.startswith(marker):
-                remainder = stripped[len(marker):]
-                ws_len = len(remainder) - len(remainder.lstrip())
-                prefix_len = indent_len + len(marker) + ws_len
-                return raw[:prefix_len], raw[prefix_len:]
-        return None
-
-    # @beacon[
-    #   id=auto-beacon@normalize_beacon_comment_field_aliases_in_file._extract_hash_body-tujh,
-    #   role=normalize_beacon_comment_field_aliases_in_file._extract_hash_body,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _extract_hash_body(raw: str) -> tuple[str, str] | None:
-        return _extract_prefixed_body(raw, ("#",))
-
-    # @beacon[
-    #   id=auto-beacon@normalize_beacon_comment_field_aliases_in_file._extract_dashdash_body-wke2,
-    #   role=normalize_beacon_comment_field_aliases_in_file._extract_dashdash_body,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _extract_dashdash_body(raw: str) -> tuple[str, str] | None:
-        return _extract_prefixed_body(raw, ("--",))
-
-    # @beacon[
-    #   id=auto-beacon@normalize_beacon_comment_field_aliases_in_file._extract_slashslash_body-l4zr,
-    #   role=normalize_beacon_comment_field_aliases_in_file._extract_slashslash_body,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _extract_slashslash_body(raw: str) -> tuple[str, str] | None:
-        return _extract_prefixed_body(raw, ("//",))
-
-    # @beacon[
-    #   id=auto-beacon@normalize_beacon_comment_field_aliases_in_file._extract_cblock_body-uuaa,
-    #   role=normalize_beacon_comment_field_aliases_in_file._extract_cblock_body,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _extract_cblock_body(raw: str) -> tuple[str, str]:
-        stripped = raw.lstrip()
-        indent_len = len(raw) - len(stripped)
-        if stripped.startswith("/*"):
-            remainder = stripped[2:]
-            ws_len = len(remainder) - len(remainder.lstrip())
-            prefix_len = indent_len + 2 + ws_len
-            return raw[:prefix_len], raw[prefix_len:]
-        if stripped.startswith("*/"):
-            remainder = stripped[2:]
-            ws_len = len(remainder) - len(remainder.lstrip())
-            prefix_len = indent_len + 2 + ws_len
-            return raw[:prefix_len], raw[prefix_len:]
-        if stripped.startswith("*"):
-            remainder = stripped[1:]
-            ws_len = len(remainder) - len(remainder.lstrip())
-            prefix_len = indent_len + 1 + ws_len
-            return raw[:prefix_len], raw[prefix_len:]
-        # For multiline /* ... */ beacon blocks, inner lines may be bare text.
-        return raw[:indent_len], raw[indent_len:]
-
-    # @beacon[
-    #   id=auto-beacon@normalize_beacon_comment_field_aliases_in_file._extract_plain_body-mi3n,
-    #   role=normalize_beacon_comment_field_aliases_in_file._extract_plain_body,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _extract_plain_body(raw: str) -> tuple[str, str]:
-        stripped = raw.lstrip()
-        indent_len = len(raw) - len(stripped)
-        return raw[:indent_len], raw[indent_len:]
-
-    # @beacon[
-    #   id=auto-beacon@normalize_beacon_comment_field_aliases_in_file._replace_comments_key-30xl,
-    #   role=normalize_beacon_comment_field_aliases_in_file._replace_comments_key,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _replace_comments_key(raw: str, extractor) -> tuple[str, bool]:
-        parts = extractor(raw)
-        if parts is None:
-            return raw, False
-        prefix, body = parts
-        new_body, n = re.subn(r"^comments(\s*=)", r"comment\1", body, count=1)
-        if n == 0:
-            return raw, False
-        return prefix + new_body, True
-
-    py_like_exts = {".py", ".sh", ".bash", ".yml", ".yaml"}
-    js_like_exts = {".js", ".jsx", ".ts", ".tsx", ".vue"}
-    html_comment_exts = {".md", ".markdown", ".vue"}
-
-    mode: str | None = None
-    pending_html_comment = False
-    changed = False
-
-    for idx, raw in enumerate(lines):
-        if mode is None:
-            if ext in py_like_exts:
-                parts = _extract_hash_body(raw)
-                if parts and parts[1].startswith("@beacon["):
-                    mode = "hash"
-                continue
-
-            if ext == ".sql":
-                parts = _extract_dashdash_body(raw)
-                if parts and parts[1].startswith("@beacon["):
-                    mode = "dashdash"
-                continue
-
-            if ext in js_like_exts:
-                parts = _extract_slashslash_body(raw)
-                if parts and parts[1].startswith("@beacon["):
-                    mode = "slashslash"
-                    continue
-                cblock_parts = _extract_cblock_body(raw)
-                if cblock_parts[1].startswith("@beacon["):
-                    mode = "cblock"
-                    continue
-
-            if ext in html_comment_exts:
-                stripped = raw.strip()
-                if pending_html_comment:
-                    pending_html_comment = False
-                    if stripped.startswith("@beacon["):
-                        mode = "html_comment"
-                    continue
-                if stripped.startswith("<!--"):
-                    after = stripped[len("<!--"):].lstrip()
-                    if after.startswith("@beacon["):
-                        mode = "html_comment"
-                    else:
-                        pending_html_comment = True
-                continue
-
-            continue
-
-        if mode == "hash":
-            new_raw, did_change = _replace_comments_key(raw, _extract_hash_body)
-            lines[idx] = new_raw
-            changed = changed or did_change
-            parts = _extract_hash_body(new_raw)
-            if parts and parts[1].strip().startswith("]"):
-                mode = None
-            continue
-
-        if mode == "dashdash":
-            new_raw, did_change = _replace_comments_key(raw, _extract_dashdash_body)
-            lines[idx] = new_raw
-            changed = changed or did_change
-            parts = _extract_dashdash_body(new_raw)
-            if parts and parts[1].strip().startswith("]"):
-                mode = None
-            continue
-
-        if mode == "slashslash":
-            new_raw, did_change = _replace_comments_key(raw, _extract_slashslash_body)
-            lines[idx] = new_raw
-            changed = changed or did_change
-            parts = _extract_slashslash_body(new_raw)
-            if parts and parts[1].strip().startswith("]"):
-                mode = None
-            continue
-
-        if mode == "cblock":
-            new_raw, did_change = _replace_comments_key(raw, _extract_cblock_body)
-            lines[idx] = new_raw
-            changed = changed or did_change
-            _prefix, body = _extract_cblock_body(new_raw)
-            if body.strip().startswith("]"):
-                mode = None
-            continue
-
-        if mode == "html_comment":
-            new_raw, did_change = _replace_comments_key(raw, _extract_plain_body)
-            lines[idx] = new_raw
-            changed = changed or did_change
-            _prefix, body = _extract_plain_body(new_raw)
-            if body.strip().startswith("]"):
-                mode = None
-            continue
-
-    if not changed:
-        return {"success": True, "changed": False, "file_path": file_path}
-
-    language = ("vue" if ext == ".vue" else "js_ts" if ext in js_like_exts else
-                "markdown" if ext in html_comment_exts else "sql" if ext == ".sql" else
-                "python" if ext == ".py" else "yaml" if ext in {".yaml", ".yml"} else "shell")
-    result = {"success": False, "changed": False, "file_path": file_path}
-    try:
-        records = _beacon_edit_records(snapshot, language)
-        edits, witnesses, intents = [], [], {}
-        for idx, (old, new) in enumerate(zip(snapshot.physical_lines, lines)):
-            if old == new:
-                continue
-            # The unchanged alias renderer removes exactly the 's' in the
-            # key. Keep comment sugar, value and line ending outside the edit.
-            column = next(i for i, (a, b) in enumerate(zip(old, new)) if a != b)
-            start = snapshot.byte_offset(idx + 1, column)
-            record = next((r for r in records if any(a <= start < b for a, b in r["field_ranges"])), None)
-            owner = record["opener_range"][0] if record else "unowned"
-            edits.append(BeaconEdit(start, start + 1, b"", owner))
-            witnesses.append(owner)
-            expected_comment = next((value["value"] for value in reversed(record["occurrences"])
-                if value["key"] == "comment" or (value["key"] == "comments" and
-                    lines[value["line"] - 1] != snapshot.physical_lines[value["line"] - 1])), None) if record else None
-            intents[owner] = {"owner": owner, "operation": "present", "fields": {
-                "comment": expected_comment,
-            }}
-        result.update(commit_beacon_edit_plan(BeaconEditPlan(
-            snapshot, language, tuple(edits), tuple(witnesses), tuple(intents.values()),
-        ), scanner=_beacon_edit_records))
-    except Exception as e:  # noqa: BLE001
-        result.update(error=str(e), error_kind="disk_write_failed")
+        result.update(before_sha256=snapshot.sha256, after_sha256=snapshot.sha256)
+        ext = os.path.splitext(file_path)[1].lower()
+        language = {".py": "python", ".sh": "shell", ".bash": "shell", ".yml": "yaml", ".yaml": "yaml",
+                    ".sql": "sql", ".js": "js_ts", ".jsx": "js_ts", ".ts": "js_ts", ".tsx": "js_ts",
+                    ".vue": "vue", ".md": "markdown", ".markdown": "markdown"}.get(ext)
+        if language is None:
+            return {**result, "reason": "unsupported_ext"}
+        planned = plan_beacon_comment_aliases(snapshot, language)
+        result.update(skipped_aliases=list(planned["skipped_aliases"]), diagnostics=planned["diagnostics"])
+        result["findings"] = [s for s in planned["skipped_aliases"] if s["reason"] != "no_recognized_alias"]
+        if not planned["edits"]:
+            return result
+        committed = commit_beacon_edit_plan(planned["edit_plan"], scanner=_beacon_edit_records)
+        result.update(committed)
+        if committed["success"]:
+            result["events"] = [{**row, "status": "committed", "after_sha256": committed["after_sha256"]}
+                                for row in planned["applied_aliases"]]
+        else:
+            result.update(after_sha256=None, edited_ranges=[])
+            # One skipped record, even if it had several identical aliases.
+            for owner in planned["edit_plan"].target_witness:
+                row = next(r for r in planned["applied_aliases"] if r["owner"] == owner)
+                finding = {**row, "status": "skipped", "reason": committed.get("error_kind", "alias_failed"),
+                           "file_path": file_path, "error": committed.get("error", "Alias repair failed"),
+                           "candidates": row["members"], "commit_evidence": committed}
+                result["skipped_aliases"].append(finding)
+                result["findings"].append(finding)
+    except Exception as error:  # noqa: BLE001
+        kind = "not_utf8" if isinstance(error, UnicodeDecodeError) else "io_error" if isinstance(error, OSError) else "alias_failed"
+        finding = {"operation": "rename_comment_alias", "reason": kind, "file_path": file_path,
+                   "error": str(error), "candidates": []}
+        result.update(success=False, changed=False, error=str(error), error_kind=kind, after_sha256=None,
+                      edited_ranges=[], events=[])
+        result["findings"].append(finding)
+        result["skipped_aliases"].append(finding)
     return result
 
 

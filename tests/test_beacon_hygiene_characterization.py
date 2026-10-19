@@ -4,6 +4,7 @@ Frozen inputs/outcomes are data, never executable live beacon examples. The
 original pairs all have distinct ids or unsafe/non-AST operands: none may be
 merged. Same-id twins below separately prove that coalescing still works.
 """
+import base64
 import hashlib
 import json
 from pathlib import Path
@@ -12,13 +13,14 @@ import pytest
 
 import nexus_map_codebase as nmc
 from beacon_source import read_source_snapshot
-from test_beacon_hygiene_shared import control, inputs, assert_outside_edits
+from test_beacon_hygiene_shared import block, control, declaration, inputs, rows_bytes, assert_outside_edits
 
 
 ROOT = Path(__file__).resolve().parents[1]
 AREA6 = ROOT / "tests/beacon_robustness_corpus/area6"
 CASES = json.loads((AREA6 / "area6_inputs.json").read_text(encoding="utf-8"))["fixture_module"]["cases"]
 OUTCOMES = {r["case"]: r for r in json.loads((AREA6 / "area6_outcomes.json").read_text(encoding="utf-8"))["matrix_full"]}
+OTHER = json.loads((AREA6 / "area6_inputs.json").read_text(encoding="utf-8"))["other_inputs"]
 
 # Exact expected local outcomes, not a permissive assertion accepting the old
 # destructive merge. None means the shared grammar/attachment excludes it.
@@ -178,3 +180,121 @@ def test_nexus_frozen_corpus_still_plans_zero_duplicate_edits():
         structures, index = inputs(snapshot, lang)
         plan = nmc.plan_beacon_hygiene(snapshot, structures, index)
         assert not plan["edits"], (str(path), plan["applied_groups"])
+
+
+ALIAS_RENAMED = {"A01", "A05", "A06", "A07", "A11", "A12"}
+ALIAS_SKIPPED = {"A02": "no_recognized_alias", "A03": "incomplete_record", "A04": "no_recognized_alias",
+                 "A08": "incomplete_record", "A09": "canonical_and_alias", "A10": "no_recognized_alias"}
+
+
+def alias_language(name):
+    return {"py": "python", "md": "markdown", "vue": "vue", "sql": "sql", "sh": "shell"}.get(name.rsplit(".", 1)[-1], "js_ts")
+
+
+@pytest.mark.parametrize("name,text", list(OTHER["alias_cases"].items()), ids=list(OTHER["alias_cases"]))
+def test_frozen_alias_bytes_and_outcomes(tmp_path, name, text):
+    """ab0653d has unsafe selection, misses A12 and lacks occurrence/skip data."""
+    key = name[:3]
+    raw = text.encode("utf-8")
+    path = tmp_path / name
+    path.write_bytes(raw)
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    result = nmc.normalize_beacon_comment_field_aliases_in_file(str(path))
+    assert result["success"] and result["changed"] == (key in ALIAS_RENAMED), result
+    if key in ALIAS_RENAMED:
+        assert path.read_bytes() == raw.replace(b"comments=", b"comment=")
+        assert len(result["events"]) == 1 and not result["skipped_aliases"]
+        event = result["events"][0]
+        assert event["status"] == "committed" and event["id"]
+        assert event["occurrence_range"][0] + len("comment") == event["edited_ranges"][0]["start_byte"]
+        assert event["retained_ids"] == [event["id"]] and event["dropped_ids"] == []
+        assert event["before_sha256"] == hashlib.sha256(raw).hexdigest()
+        assert event["after_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    else:
+        assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+        assert not result["events"] and not result["edited_ranges"]
+        assert [r["reason"] for r in result["skipped_aliases"]] == [ALIAS_SKIPPED[key]]
+        assert all("candidates" in r for r in result["skipped_aliases"])
+        if ALIAS_SKIPPED[key] == "no_recognized_alias":
+            assert not result["findings"]  # excluded literals are not invented integrity defects
+        else:
+            assert len(result["findings"]) == 1
+    assert path.read_bytes().count(b"\r") == raw.count(b"\r")
+    assert_outside_edits(raw, path.read_bytes(), result)
+    json.dumps(result)
+
+
+@pytest.mark.parametrize("name,text", list(OTHER["alias_cases"].items()), ids=list(OTHER["alias_cases"]))
+def test_every_frozen_alias_allows_same_file_safe_alias(tmp_path, name, text):
+    """A refused/excluded record never suppresses a separate owned alias."""
+    lang = alias_language(name)
+    metadata_lang = "markdown" if lang == "vue" else lang
+    safe_rows = [r.replace("comment=", "comments=") for r in block(metadata_lang, "safe", comment="Safe.")]
+    if lang == "sql":
+        safe_rows = [r.replace("#", "--", 1) for r in safe_rows]
+    safe = rows_bytes(safe_rows + (["<div/>"] if lang == "vue" else declaration(lang, "safe")))
+    safe_after = safe.replace(b"comments=", b"comment=")
+    raw = text.encode("utf-8")
+    expected = raw.replace(b"comments=", b"comment=") if name[:3] in ALIAS_RENAMED else raw
+    if lang == "vue":
+        before, after = raw.replace(b"</template>", safe + b"</template>"), expected.replace(b"</template>", safe_after + b"</template>")
+    else:
+        before, after = raw + b"\n" + safe, expected + b"\n" + safe_after
+    path = tmp_path / name
+    path.write_bytes(before)
+    result = nmc.normalize_beacon_comment_field_aliases_in_file(str(path))
+    assert result["success"] and result["changed"], result
+    assert path.read_bytes() == after
+    assert [e["id"] for e in result["events"]].count("safe") == 1
+    assert len(result["events"]) == 1 + (name[:3] in ALIAS_RENAMED)
+    assert_outside_edits(before, after, result)
+
+
+def c0_raw(name):
+    encoded = OTHER["c0_case_bytes_base64"].get(name)
+    return base64.b64decode(encoded) if encoded else OTHER["c0_cases"][name].encode("utf-8")
+
+
+@pytest.mark.parametrize("name", [n for n in OTHER["c0_cases"] if not n.startswith("C06")])
+def test_frozen_c0_bytes_and_outcomes(tmp_path, name):
+    """ab0653d throws C03 out of refresh and has no committed/finding rows."""
+    raw = c0_raw(name)
+    path = tmp_path / name
+    path.write_bytes(raw)
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    logs = []
+    result = nmc.repair_markdown_c0_controls_on_disk(str(path), claim_id="claimed", log_callback=logs.append)
+    if name.startswith("C03"):
+        assert not result["success"] and not result["changed"] and result["error_kind"] == "not_utf8"
+        assert result["counts"] == {} and not result["events"]
+        assert result["findings"][0]["reason"] == "not_utf8" and result["findings"][0]["candidates"] == []
+        assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+    else:
+        expected = raw.replace(b"\x07", b"\\a").replace(b"\x1b", b"").replace(b"\x0b", b"\\v").replace(b"\x00", b"")
+        assert result["success"] and result["changed"] and path.read_bytes() == expected
+        assert len(result["events"]) == 1 and not result["findings"]
+        event = result["events"][0]
+        assert event["operation"] == "repair_markdown_c0" and event["status"] == "committed"
+        assert event["counts"] == result["counts"] and event["target"] == "document"
+        assert event["before_sha256"] == hashlib.sha256(raw).hexdigest()
+        assert event["after_sha256"] == hashlib.sha256(expected).hexdigest()
+        assert expected.count(b"\r") == raw.count(b"\r")
+        assert expected.startswith(b"\xef\xbb\xbf") == raw.startswith(b"\xef\xbb\xbf")
+        assert_outside_edits(raw, expected, result)
+    assert logs and logs[0].startswith("Claimed Markdown C0 repair")
+    # Decode failure owns no writable part of that document. A separate file's
+    # whole-document repair remains independent, not vetoed by the bad file.
+    neighbour = tmp_path / "safe.md"
+    neighbour.write_bytes(c0_raw("C01_bel_prose.md"))
+    assert nmc.repair_markdown_c0_controls_on_disk(str(neighbour), claim_id="claimed")["changed"]
+    json.dumps(result)
+
+
+def test_frozen_c0_claim_absence_control(tmp_path):
+    """Control: C06's existing ValueError authority gate must not change."""
+    path = tmp_path / "C06_noclaim.md"
+    path.write_bytes(c0_raw(path.name))
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    with pytest.raises(ValueError):
+        nmc.repair_markdown_c0_controls_on_disk(str(path), **OTHER["c0_case_options"][path.name])
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before

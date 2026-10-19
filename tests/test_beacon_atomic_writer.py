@@ -115,12 +115,20 @@ def test_claimed_c0_commit_failure_is_local_and_structured(tmp_path, monkeypatch
     expected = (external, state["mtime"]) if fault == "external_save" else before
     assert (path.read_bytes(), path.stat().st_mtime_ns) == expected
     assert logs and expected_kind in logs[0]
+    assert logs[0].startswith("Claimed Markdown C0 repair")
+    assert not result["events"] and not result["edited_ranges"] and result["after_sha256"] is None
+    assert len(result["findings"]) == len(result["skipped_repairs"]) == 1
+    finding = result["findings"][0]
+    assert finding["operation"] == "repair_markdown_c0" and finding["reason"] == expected_kind
+    assert finding["file_path"] == str(path) and finding["candidates"]
+    assert finding["commit_evidence"]["evidence"] == result["evidence"]
     assert sorted(p.name for p in tmp_path.iterdir()) == [path.name]
     neighbour = tmp_path / "safe.md"
     neighbour.write_bytes(raw)
     safe = nmc.repair_markdown_c0_controls_on_disk(str(neighbour), claim_id="claimed")
     assert safe["success"] and safe["changed"]
     assert neighbour.read_bytes() == raw.replace(b"\x1b", b"").replace(b"\x0c", b"\\f")
+    assert safe["events"][0]["status"] == "committed" and not safe["findings"]
 
 
 @pytest.mark.parametrize("ending", [b"\n", b"\r\n", b"\r"])
@@ -136,6 +144,8 @@ def test_claimed_c0_repair_changes_only_explicit_controls(tmp_path, ending, unte
     assert result["success"], result
     assert path.read_bytes() == raw.replace(b"\x1b", b"").replace(b"\x0c", b"\\f").replace(b"\x0b", b"\\v")
     assert stat.S_IMODE(path.stat().st_mode) == 0o744
+    assert result["events"][0]["before_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert result["events"][0]["after_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
     mtime = path.stat().st_mtime_ns
     assert not nmc.repair_markdown_c0_controls_on_disk(str(path), claim_id="claimed")["changed"]
     assert path.stat().st_mtime_ns == mtime
@@ -159,6 +169,34 @@ def test_claimed_c0_keeps_claim_gate_and_cancels_after_temp_preparation(tmp_path
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
     assert sorted(p.name for p in tmp_path.iterdir()) == [path.name]
     assert nmc.repair_markdown_c0_controls_on_disk(str(path), claim_id="claimed")["success"]
+
+
+def test_claimed_c0_read_io_failure_is_local_finding_not_authority_or_cancel(tmp_path, monkeypatch):
+    """ab0653d raises read errors; content failures must not abort refresh."""
+    path = tmp_path / "read.md"
+    raw = b"# H\r\ntext\x07\r\n"
+    path.write_bytes(raw)
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    logs = []
+    with monkeypatch.context() as patch:
+        def fail(_path):
+            raise PermissionError("injected read failure")
+        patch.setattr(nmc, "read_source_snapshot", fail)
+        result = nmc.repair_markdown_c0_controls_on_disk(str(path), claim_id="claimed", log_callback=logs.append)
+        with pytest.raises(ValueError):
+            nmc.repair_markdown_c0_controls_on_disk(str(path), claim_id="")
+    assert not result["success"] and not result["changed"] and result["error_kind"] == "io_error"
+    assert result["path"] == str(path) and result["counts"] == {}
+    assert result["findings"][0] == {"operation": "repair_markdown_c0", "reason": "io_error", "file_path": str(path),
+                                     "error": "injected read failure", "candidates": []}
+    assert not result["events"] and not result["edited_ranges"]
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+    assert logs[0].startswith("Claimed Markdown C0 repair") and "io_error" in logs[0]
+    with pytest.raises(RuntimeError):
+        nmc.repair_markdown_c0_controls_on_disk(str(path), claim_id="claimed", cancel_check=lambda: True)
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+    safe = nmc.repair_markdown_c0_controls_on_disk(str(path), claim_id="claimed")
+    assert safe["success"] and safe["changed"] and path.read_bytes() == raw.replace(b"\x07", b"\\a")
 
 
 def test_atomic_writer_injected_failure_leaves_original_and_cleans_temp(
