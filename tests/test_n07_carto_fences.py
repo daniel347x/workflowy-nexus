@@ -102,3 +102,49 @@ def test_beacon_snapshot_permission_rejects_wrong_origin_and_store(source, metho
     assert any(violation.kind == "attr_access" for violation in violations), (
         "identity-only beacon permission admitted a wrong-class near-name nested or store access"
     )
+
+
+def _check_bulk_tree_data_definition(definition):
+    """Narrow E0VOGK X02 arm, not the complete unit-wide forbidden-edge census."""
+    import ast
+    arguments, calls = {
+        "_build_carto_cache_subtree": (("all_nodes", "root_uuid"), {"str", "_build"}),
+        "_collect_carto_bulk_nodes": (("root", "kind"), {"_collect_bulk_f12p3_markdown_file_nodes", "_collect_bulk_materialize_leaves"}),
+    }[definition.name]
+    assert isinstance(definition, ast.FunctionDef), "bulk data phase became an async client wrapper"
+    assert tuple(argument.arg for argument in definition.args.args) == arguments, "bulk data phase accepts an authority or callback"
+    for node in ast.walk(definition):
+        assert not isinstance(node, (ast.Import, ast.ImportFrom, ast.Await)), "bulk data phase gained an implicit authority"
+        if isinstance(node, ast.Attribute):
+            assert node.attr in {"get", "setdefault", "append"}, "bulk data phase reaches client publisher registry or executor state"
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                assert node.func.id in calls, "bulk data phase calls an undeclared authority or aliased callback"
+            else:
+                assert isinstance(node.func, ast.Attribute), "bulk data phase calls a dynamic factory"
+
+
+@pytest.mark.parametrize("name", ["_build_carto_cache_subtree", "_collect_carto_bulk_nodes"])
+def test_bulk_tree_offload_definitions_have_only_explicit_data_capabilities(name):
+    import ast
+    from pathlib import Path
+    source = Path(__file__).resolve().parents[1] / "src/workflowy_mcp/server.py"
+    tree = ast.parse(source.read_text())
+    definition = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
+    _check_bulk_tree_data_definition(definition)
+
+
+@pytest.mark.parametrize("source", [
+    "def _build_carto_cache_subtree(client, root_uuid):\n    return []\n",
+    "async def _build_carto_cache_subtree(all_nodes, root_uuid):\n    return []\n",
+    "def _build_carto_cache_subtree(all_nodes, root_uuid):\n    return get_client().export_nodes()\n",
+    "def _build_carto_cache_subtree(all_nodes, root_uuid):\n    callback = get_client\n    return callback()\n",
+    "def _build_carto_cache_subtree(all_nodes, root_uuid):\n    return registry_held_regions()\n",
+    "def _build_carto_cache_subtree(all_nodes, root_uuid):\n    return publisher.capture()\n",
+    "def _build_carto_cache_subtree(all_nodes, root_uuid):\n    return executor.submit(all_nodes)\n",
+    "def _collect_carto_bulk_nodes(root, kind):\n    from workflowy_mcp.coherence.operation_cache import current_operation_cache\n    return current_operation_cache()\n",
+])
+def test_bulk_tree_data_fence_rejects_authority_alias_async_and_thread_escapes(source):
+    import ast
+    with pytest.raises(AssertionError):
+        _check_bulk_tree_data_definition(ast.parse(source).body[0])

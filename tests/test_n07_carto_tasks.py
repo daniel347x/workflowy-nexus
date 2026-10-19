@@ -1842,6 +1842,223 @@ async def test_c07_witness_rejects_legacy_process_state(task_core_environment, m
         )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("front", ["markdown", "materialize"])
+@pytest.mark.parametrize("walk_mode", ["all", "visible"])
+async def test_bulk_ingress_collects_data_off_loop_with_original_front_order(task_core_environment, monkeypatch, front, walk_mode):
+    from types import SimpleNamespace
+    from coherence_harness import make_boundary_capable
+    from n05_region_harness import node_uuid
+    from workflowy_mcp import server
+    from workflowy_mcp import markdown_generate_pipeline as pipeline
+    from workflowy_mcp.client import api_client_nexus as nexus
+    from workflowy_mcp.coherence.operation_cache import current_operation_cache
+    from workflowy_mcp.mutation_locks import MUTATION_LOCK_STATE, mutation_region_locks, held_mutation_lock_regions
+    from workflowy_mcp.mutation_lease_governance import build_region_subtree
+    env, owner, loop_thread = task_core_environment, asyncio.current_task(), threading.get_ident()
+    root_id, file_id, leaf_id = (node_uuid(name) for name in ("ingress-root", "ingress-md", "ingress-leaf"))
+    rows = [{"id": root_id, "name": "Folder", "note": f"Root: {env.path}"},
+            {"id": file_id, "parentId": root_id, "name": "document.md", "note": "Path: document.md"},
+            {"id": leaf_id, "parent_id": file_id, "name": "Leaf", "note": "# Heading\n\nBody\n"}]
+    client = make_boundary_capable(SimpleNamespace(), nodes=rows)
+    events, replies, launches, getters = [], [], [], []
+    def getter():
+        assert threading.get_ident() == loop_thread and asyncio.current_task() is owner
+        assert current_operation_cache(required=False) is not None
+        getters.append(True)
+        return rows
+    client._get_nodes_export_cache_nodes = getter
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    original_tree, original_collect = server._build_carto_cache_subtree, server._collect_carto_bulk_nodes
+    original_write = pipeline._write_generated_markdown
+    def data():
+        assert threading.get_ident() != loop_thread, "bulk ingress traversal ran on loop"
+        assert runtime.current_carto_job_context() is None and current_operation_cache(required=False) is None
+        assert MUTATION_LOCK_STATE.get() is None
+    def tree(values, root):
+        data()
+        assert values is rows and root == root_id
+        events.append("tree")
+        return original_tree(values, root)
+    def collect(root, kind):
+        data()
+        assert kind == front
+        events.append("collect")
+        return original_collect(root, kind)
+    def write(*args, **kwargs):
+        data()
+        events.append("write")
+        return original_write(*args, **kwargs)
+    monkeypatch.setattr(server, "_build_carto_cache_subtree", tree)
+    monkeypatch.setattr(server, "_collect_carto_bulk_nodes", collect)
+    monkeypatch.setattr(pipeline, "_write_generated_markdown", write)
+    selection = {"snapshot_path": "diagnostic-only", "cache_by_id": client._cache_view_publisher.capture().nodes_by_id}
+    async def freshness(**kwargs):
+        assert asyncio.current_task() is owner
+        events.append("freshness")
+        return selection
+    async def markdown_start(*, root_uuid, selected_snapshot):
+        assert asyncio.current_task() is owner and selected_snapshot is selection
+        events.append("launch")
+        launches.append(root_uuid)
+        return {"success": True, "job_id": "fixture-md", "detached": False}
+    async def materialize_start(root_uuid, mode, extra=None, **kwargs):
+        assert asyncio.current_task() is owner and mode == "file"
+        assert kwargs["frozen_payload"]["note_to_write"].startswith("# Heading")
+        assert kwargs["source_regime"] == "temp_override"
+        events.append("launch")
+        launches.append(root_uuid)
+        control = runtime.CartoJobControl(task=owner)
+        context = job_context(env.path / "materialize-scope", control)
+        with runtime.carto_job_scope(context):
+            async with mutation_region_locks(client=client, operation_label="C06-materialize",
+                region_factory=lambda proof: (build_region_subtree(root_uuid, cache_by_id=proof.nodes_by_id),),
+                hold_mode="long_lived", expected_duration_seconds=None):
+                value = await kwargs["preparation"]({**kwargs["frozen_payload"], "_job_file": str(context.job_file)}, {})
+                assert kwargs["preparation_gate"](value) == {"proceed": True}
+                assert control.may_have_workflowy_effects and control.cpu_future is None
+        return {"success": True, "job_id": "fixture-materialize", "detached": False}
+    async def update(node_id, request):
+        assert asyncio.current_task() is owner and held_mutation_lock_regions()
+        assert node_id == leaf_id and request.note == ""
+        events.append("update")
+    def dirty(ids):
+        assert asyncio.current_task() is owner and held_mutation_lock_regions() and ids == [leaf_id]
+    client.update_node, client._mark_nodes_export_dirty = update, dirty
+    monkeypatch.setattr(server, "_carto_select_snapshot", freshness)
+    monkeypatch.setattr(server, "_start_carto_markdown_generate_job", markdown_start)
+    monkeypatch.setattr(server, "_start_carto_refresh_job", materialize_start)
+    monkeypatch.setattr(nexus, "resolve_new_markdown_dir_from_ancestors", lambda **kwargs: {"target_dir": str(env.path), "is_temporary": True})
+    class Socket:
+        async def send(self, text):
+            assert asyncio.current_task() is owner and threading.get_ident() == loop_thread
+            events.append("reply")
+            replies.append(json.loads(text))
+    payload = {"node_id": root_id, "walk_mode": walk_mode, "visible_tree": {
+        "root": rows[0], "children": [{**rows[1], "children": [rows[2]]}],
+    }}
+    handler = server._handle_bulk_generate_markdown if front == "markdown" else server._handle_bulk_materialize_markdown
+    await handler(payload, Socket())
+    assert launches == [file_id if front == "markdown" else leaf_id]
+    assert len(replies) == 1 and replies[0]["success"] is True and replies[0]["launched"] == 1
+    expected = (["freshness"] if front == "markdown" else []) + (["tree"] if walk_mode == "all" else []) + ["collect", "launch"] + (["write", "update"] if front == "materialize" else []) + ["reply"]
+    assert events == expected, "bulk selection/tree/collection/admission order changed"
+    assert len(getters) == (int(walk_mode == "all") + int(front == "materialize"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["aliases-order", "missing", "depth64"])
+async def test_bulk_cache_tree_keeps_original_alias_order_missing_and_depth(task_core_environment, monkeypatch, case):
+    from workflowy_mcp import server
+    loop_thread = threading.get_ident()
+    rows = [{"id": "root", "nm": "compact-root", "no": "compact-note"},
+            {"id": "later-priority", "parentId": "root", "name": "First in export", "priority": 99},
+            {"id": "earlier-priority", "parent_id": "root", "nm": "Second in export", "no": "alias", "priority": 0},
+            {"name": "ignored missing id"}]
+    if case == "depth64":
+        rows = [{"id": f"n{index}", "parent_id": f"n{index-1}" if index else None, "name": f"level{index}"}
+                for index in range(67)]
+    def getter():
+        assert threading.get_ident() == loop_thread
+        return rows
+    task_core_environment.client._get_nodes_export_cache_nodes = getter
+    original = server._build_carto_cache_subtree
+    def projected(*args):
+        assert threading.get_ident() != loop_thread, "bulk cache index/tree ran on loop"
+        return original(*args)
+    monkeypatch.setattr(server, "_build_carto_cache_subtree", projected)
+    result = await server._build_cache_subtree_for_bulk_materialize("absent" if case == "missing" else "n0" if case == "depth64" else "root")
+    if case == "missing":
+        assert result is None
+    elif case == "depth64":
+        for index in range(65):
+            assert result["id"] == f"n{index}"
+            assert len(result["children"]) == int(index < 64)
+            if index < 64:
+                result = result["children"][0]
+    else:
+        assert result == {"id": "root", "name": "compact-root", "note": "compact-note", "children": [
+            {"id": "later-priority", "name": "First in export", "note": "", "children": []},
+            {"id": "earlier-priority", "name": "Second in export", "note": "alias", "children": []},
+        ]}
+
+
+_C06_ENTRIES = (
+    "export", "file-python", "file-markdown-dry", "source-claimed", "folder", "folder-dry",
+    "beacon-python", "beacon-markdown", "markdown", "bulk-candidate", "bulk-artifacts",
+    "bulk-visible", "reconcile", "reconcile-dry", "markdown-all", "markdown-visible",
+    "materialize-all", "materialize-visible",
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", _C06_ENTRIES)
+async def test_all_proportional_phases_run_off_loop(claimed_task_environment, monkeypatch, entry):
+    """C06 table entry points reuse the real, separately asserted phase witnesses.
+
+    Each invoked witness checks worker thread/empty Contexts and literal data
+    results; sends/publication/registry stay in its owning loop. This is not the
+    serial large-repository responsiveness witness or a whole-job sleep mock.
+    """
+    env = claimed_task_environment
+    if entry == "export":
+        await test_cached_export_projection_is_off_loop_and_keeps_pinned_aliases(env, monkeypatch, "file")
+    elif entry.startswith("file-"):
+        await test_file_pipeline_runs_real_source_and_plan_under_one_loop_hold(
+            env, monkeypatch, entry.endswith("dry"), "python" if entry == "file-python" else "markdown",
+        )
+    elif entry == "source-claimed":
+        await test_source_preparation_keeps_hygiene_gates_order_and_owned_parse(env.path, monkeypatch, "py", False, "fixture-claim")
+    elif entry.startswith("folder"):
+        await test_folder_disk_pipeline_rechecks_ignore_and_owns_all_data_phases(env, monkeypatch, entry.endswith("dry"))
+    elif entry.startswith("beacon-"):
+        await test_disk_beacon_phase_uses_only_snapshot_data_off_loop(env, monkeypatch, entry.removeprefix("beacon-"))
+    elif entry == "markdown":
+        await test_markdown_pipeline_artifacts_are_joined_data_and_keep_phase_order(env, monkeypatch, "warnings")
+    elif entry == "bulk-candidate":
+        await test_bulk_candidate_decisions_are_data_work_with_original_loop_order(env, monkeypatch, "slow")
+    elif entry == "bulk-artifacts":
+        await test_bulk_job_artifacts_join_real_callback_counts_before_next_effect(env, monkeypatch, "success")
+    elif entry == "bulk-visible":
+        from workflowy_mcp import server
+        from workflowy_mcp.coherence.operation_cache import current_operation_cache
+        from workflowy_mcp.mutation_locks import MUTATION_LOCK_STATE
+        loop_thread, seen = threading.get_ident(), []
+        for module, name in ((server, "_build_bulk_visible_root_from_payload"),
+                             (server, "_collect_bulk_visible_apply_groups"), (runtime, "_freeze_job_payload")):
+            original = getattr(module, name)
+            def data(*args, _original=original, _name=name, **kwargs):
+                assert threading.get_ident() != loop_thread, "bulk visible collection ran on loop"
+                assert runtime.current_carto_job_context() is None and current_operation_cache(required=False) is None
+                assert MUTATION_LOCK_STATE.get() is None
+                seen.append(_name)
+                return _original(*args, **kwargs)
+            monkeypatch.setattr(module, name, data)
+        await test_claimed_public_launch_owns_task_grant_and_real_exit(env, monkeypatch, "bulk")
+        assert set(seen) == {"_build_bulk_visible_root_from_payload", "_collect_bulk_visible_apply_groups", "_freeze_job_payload"}
+    elif entry.startswith("reconcile"):
+        await test_reconcile_decisions_are_empty_context_data_work_even_when_unchanged(env.path, monkeypatch, entry.endswith("dry"))
+    else:
+        front, mode = entry.split("-")
+        await test_bulk_ingress_collects_data_off_loop_with_original_front_order(env, monkeypatch, front, mode)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", _C06_ENTRIES)
+async def test_c06_every_entry_rejects_inline_executor_neutralization(claimed_task_environment, monkeypatch, entry):
+    from workflowy_mcp import server, markdown_generate_pipeline as pipeline
+    from workflowy_mcp.client import api_client_nexus as nexus, api_client_etch as etch, workflowy_move_reconcile as driver
+    reached = []
+    async def inline(phase, function, *args, **kwargs):
+        reached.append(phase)
+        return function(*args, **kwargs)
+    for module in (runtime, server, pipeline, nexus, etch, driver):
+        monkeypatch.setattr(module, "run_carto_cpu", inline)
+    with pytest.raises(Exception):
+        await test_all_proportional_phases_run_off_loop(claimed_task_environment, monkeypatch, entry)
+    assert reached, "inline probe did not reach a data phase"
+
+
 def test_runtime_spec_freezes_intent_without_copying_view(scrubbed_runtime):
     from n05_region_harness import LookupOnlyMap
     selection = {"snapshot_lineage": {"epoch_id": "selected"}}

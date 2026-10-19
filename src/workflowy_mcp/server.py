@@ -4743,7 +4743,7 @@ def _collect_bulk_f12p3_markdown_file_nodes(
 #   role=⚡ _handle_bulk_generate_markdown(data, websocket),
 #   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-full,ra-carto-jobs,
 #   kind=ast,
-#   comment=Bulk F12+3 retains ONE gesture freshness selection and independent per-file admissions and status rows; each Markdown daemon task consumes the shared live-basis diagnostics and owns its FILE grant through inline phase8, never a detached child or a second per-file freshness request.,
+#   comment=Bulk F12+3 retains one gesture selection then joins cache-tree projection and pure Markdown collection off-loop; independent per-file daemon tasks consume that shared live basis and own FILE grants through inline phase8 without a worker or second freshness request.,
 # ]
 @_ws_cache_boundary("ws:bulk_generate_markdown")
 async def _handle_bulk_generate_markdown(data: dict[str, Any], websocket) -> None:
@@ -4811,11 +4811,7 @@ async def _handle_bulk_generate_markdown(data: dict[str, Any], websocket) -> Non
             return
 
     # --- Collect Markdown FILE nodes --------------------------------------
-    md_files = _collect_bulk_f12p3_markdown_file_nodes(
-        root=walk_root,
-        child_getter=lambda n: n.get("children") or [],
-        note_getter=lambda n: n.get("note") or n.get("no") or "",
-    )
+    md_files = await run_carto_cpu("bulk-markdown:collect", _collect_carto_bulk_nodes, walk_root, "markdown")
     if not md_files:
         await websocket.send(
             json.dumps(
@@ -4832,7 +4828,7 @@ async def _handle_bulk_generate_markdown(data: dict[str, Any], websocket) -> Non
         )
         return
 
-    # --- Fire one INDEPENDENT detached F12+3 job per Markdown file ----------
+    # --- Admit one independent daemon task per Markdown file ---------------
     launched = 0
     results: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
@@ -8254,6 +8250,19 @@ def _collect_bulk_materialize_leaves(
     return leaves
 
 
+def _collect_carto_bulk_nodes(root, kind):
+    """Invoke the unchanged collectors with data-only getters created in the worker."""
+    if kind == "markdown":
+        return _collect_bulk_f12p3_markdown_file_nodes(
+            root=root, child_getter=lambda node: node.get("children") or [],
+            note_getter=lambda node: node.get("note") or node.get("no") or "",
+        )
+    return _collect_bulk_materialize_leaves(
+        root=root, child_getter=lambda node: node.get("children") or [],
+        note_getter=lambda node: node.get("note") or node.get("no") or "",
+    )
+
+
 # @carto-group id=server-group-2 label="Server group two"
 
 # @beacon[
@@ -8261,7 +8270,7 @@ def _collect_bulk_materialize_leaves(
 #   role=⚡ _build_cache_subtree_for_bulk_materialize(root_uuid),
 #   slice_labels=nexus-md-header-path,ra-workflowy-cache,nexus-path-resolution-logic,carto-rev-markdown-materialize,
 #   kind=ast,
-#   comment=Bulk F12+4 (mode B, recurse-all-incl-hidden) tree source: build a nested {id,name,note,children[]} subtree rooted at root_uuid directly from the /nodes-export cache, ignoring Workflowy expansion state entirely (like F12+3's synthetic-tree path). Returns the root node dict, or None if root not in cache.,
+#   comment=Bulk Markdown and materialize all-mode tree source; captures rows through the unchanged loop-side cache getter then joins pure ID parent indexing and nested projection off-loop. Aliases document order missing roots and original depth64 behavior are unchanged and no client enters the worker.,
 # ]
 async def _build_cache_subtree_for_bulk_materialize(root_uuid: str) -> dict[str, Any] | None:
     """Build a nested subtree from the /nodes-export cache for the bulk walk.
@@ -8274,6 +8283,11 @@ async def _build_cache_subtree_for_bulk_materialize(root_uuid: str) -> dict[str,
     """
     client = get_client()
     all_nodes = client._get_nodes_export_cache_nodes()
+    return await run_carto_cpu("bulk-cache:tree", _build_carto_cache_subtree, all_nodes, root_uuid)
+
+
+def _build_carto_cache_subtree(all_nodes, root_uuid):
+    """The original owned tree/index projection; no implicit cache or loop capability."""
     nodes_by_id: dict[str, dict[str, Any]] = {}
     children_by_parent: dict[str, list[dict[str, Any]]] = {}
     for n in all_nodes:
@@ -8376,7 +8390,7 @@ def _assign_collision_safe_md_filenames(
 #   role=⚡ _handle_bulk_materialize_markdown(data, websocket),
 #   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,ra-carto-jobs,
 #   kind=ast,
-#   comment=Bulk materialization retains frozen leaves and collision-safe filenames then admits one independent prepared daemon task per leaf; each original-target grant covers joined note-to-disk output then the existing loop-side note/cache effects and refresh without a detached worker or parent coordinator.,
+#   comment=Bulk materialization joins its cache-tree and qualifying-leaf collection off-loop then retains collision-safe independent prepared tasks; original-target grants cover joined output then loop-side note/cache effects and refresh without a worker or parent coordinator.,
 # ]
 @_ws_cache_boundary("ws:bulk_materialize_markdown")
 async def _handle_bulk_materialize_markdown(data: dict[str, Any], websocket) -> None:
@@ -8433,11 +8447,7 @@ async def _handle_bulk_materialize_markdown(data: dict[str, Any], websocket) -> 
             )
             return
 
-    leaves = _collect_bulk_materialize_leaves(
-        root=walk_root,
-        child_getter=lambda node: node.get("children") or [],
-        note_getter=lambda node: node.get("note") or node.get("no") or "",
-    )
+    leaves = await run_carto_cpu("bulk-materialize:collect", _collect_carto_bulk_nodes, walk_root, "materialize")
     if not leaves:
         await websocket.send(
             json.dumps(
