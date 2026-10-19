@@ -11590,55 +11590,79 @@ def _merge_carto_task_status(job_file: str, updates: Mapping[str, Any]) -> None:
         raise OSError("Could not persist Cartographer task status")
 
 
-def _carto_task_terminal_payload(spec: CartoJobSpec, control: CartoJobControl, outcome: Mapping[str, Any]) -> dict[str, Any]:
-    """Loop-owned outcome normalization; no I/O, mutation authority or retry."""
+async def _carto_task_terminal_payload(spec: CartoJobSpec, control: CartoJobControl, outcome: Mapping[str, Any]) -> dict[str, Any]:
+    """Capture scalar/typed loop diagnostics; never send an exception or control."""
     exception = outcome.get("exception")
     if control.cpu_failure is not None:
         phase, cpu_exception = control.cpu_failure
         exception = exception or cpu_exception
     else:
         phase = control.phase
-    stopped = control.user_observed or control.restart_state["observed"]
-    result = outcome.get("result")
+    exception_data = None
+    if exception is not None:
+        kind = "scheduling_failed" if outcome.get("scheduling_failed") else "carto_job_exception"
+        typed_extra = {}
+        coherence_prefix = hasattr(exception, "refusal_extra")
+        if coherence_prefix:
+            kind, typed_extra = getattr(exception, "code", "coherence_barrier_active"), exception.refusal_extra()
+        elif isinstance(exception, (MutationRegionError, MutationSerializationConflictError, MutationSerializationTimeoutError)):
+            kind, typed_extra = exception.code, _mutation_refusal_extra(exception)
+        elif isinstance(exception, AdmissionRefusal):
+            kind, typed_extra = exception.kind, exception.details
+        exception_data = {"type": type(exception).__name__, "text": str(exception), "kind": kind,
+                          "extra": typed_extra, "coherence_prefix": coherence_prefix}
+    metadata = {"job_id": spec.job_id, "job_type": spec.job_type, "mode": spec.mode,
+                "root_uuid": spec.root_uuid, "claim_id": spec.claim_id, "pid": os.getpid(), "phase": phase,
+                "may_have_workflowy_effects": control.may_have_workflowy_effects,
+                "stopped": control.user_observed or control.restart_state["observed"],
+                "restart_observed": control.restart_state["observed"], "exception": exception_data,
+                "scheduling_failed": bool(outcome.get("scheduling_failed")), "updated_at": datetime.utcnow().isoformat()}
+    outcome_data = {key: outcome.get(key) for key in ("status", "error", "result_summary")}
+    return await run_carto_cpu("terminal-normalize", _carto_terminal_payload_data, metadata, outcome.get("result"), outcome_data)
+
+
+# @beacon[
+#   id=carto-runtime@terminal-payload-data,
+#   slice_labels=ra-carto-jobs,ra-logging,ra-workflowy-cache,
+#   kind=ast,
+#   comment=Formats owned result diagnostics and summaries off-loop from scalar task metadata and plain typed error fields; preserves failure warning cancellation restart and exact message precedence without an exception traceback client control publisher or registry in the worker.,
+# ]
+def _carto_terminal_payload_data(metadata, result, outcome):
+    """Data-only normalization, including arbitrarily large returned error lists."""
+    exception = metadata["exception"]
+    stopped = metadata["stopped"]
     result = dict(result) if isinstance(result, Mapping) else {}
     errors = result.get("refresh_errors") or result.get("errors") or (result.get("result_summary") or {}).get("errors")
     returned_failure = exception is None and (result.get("success") is False or result.get("status") == "failed" or errors)
     if returned_failure:
-        exception = RuntimeError(str(result.get("error") or errors or "Cartographer work returned failure"))
+        exception = {"type": "RuntimeError", "text": str(result.get("error") or errors or "Cartographer work returned failure"),
+                     "kind": "scheduling_failed" if metadata["scheduling_failed"] else "carto_job_exception",
+                     "extra": {}, "coherence_prefix": False}
+        if result.get("error_kind"):
+            exception.update(kind=result["error_kind"], extra=result.get("error_extra") or result.get("coherence_admission") or {})
     warnings = result.get("warnings") or (result.get("result_summary") or {}).get("warnings")
     status = ("cancelled" if stopped else "failed" if exception is not None else
               str(outcome.get("status") or ("completed_with_warnings" if warnings or result.get("completed_with_warnings") else "completed")))
-    extra = {"job_id": spec.job_id, "phase": phase,
-             "may_have_workflowy_effects": control.may_have_workflowy_effects}
-    payload = {"id": spec.job_id, "type": spec.job_type, "mode": spec.mode,
-               "root_uuid": spec.root_uuid, "claim_id": spec.claim_id,
+    extra = {"job_id": metadata["job_id"], "phase": metadata["phase"],
+             "may_have_workflowy_effects": metadata["may_have_workflowy_effects"]}
+    payload = {"id": metadata["job_id"], "type": metadata["job_type"], "mode": metadata["mode"],
+               "root_uuid": metadata["root_uuid"], "claim_id": metadata["claim_id"],
                "execution_model": "daemon_task", "execution_owner": "launcher",
-               "detached": False, "pid": os.getpid(), "status": status,
-               "updated_at": datetime.utcnow().isoformat(),
-               "cache_refresh_required": control.may_have_workflowy_effects,
+               "detached": False, "pid": metadata["pid"], "status": status,
+               "updated_at": metadata["updated_at"],
+               "cache_refresh_required": metadata["may_have_workflowy_effects"],
                "result_summary": dict(outcome.get("result_summary") or result.get("result_summary") or result),
                "error": outcome.get("error")}
     if exception is not None and not stopped:
-        extra["exception_type"] = type(exception).__name__
-        kind = "scheduling_failed" if outcome.get("scheduling_failed") else "carto_job_exception"
-        if hasattr(exception, "refusal_extra"):
-            kind = getattr(exception, "code", "coherence_barrier_active")
-            extra = {**exception.refusal_extra(), **extra}
-        elif isinstance(exception, (MutationRegionError, MutationSerializationConflictError, MutationSerializationTimeoutError)):
-            kind = exception.code
-            extra = {**_mutation_refusal_extra(exception), **extra}
-        elif isinstance(exception, AdmissionRefusal):
-            kind = exception.kind
-            extra = {**exception.details, **extra}
-        elif returned_failure and result.get("error_kind"):
-            kind = result["error_kind"]
-            extra = {**(result.get("error_extra") or result.get("coherence_admission") or {}), **extra}
+        extra["exception_type"] = exception["type"]
+        kind = exception["kind"]
+        extra = {**exception["extra"], **extra}
         payload.update(error_kind=kind, error_extra=extra, error=(
-            f"Cartographer job {spec.job_id} failed during {phase}: {type(exception).__name__}: {exception}. "
+            f"Cartographer job {metadata['job_id']} failed during {metadata['phase']}: {exception['type']}: {exception['text']}. "
             "The daemon is still serving; inspect the job result before retrying."
         ) if kind in {"carto_job_exception", "scheduling_failed"} else
-            f"coherence_barrier_active: {exception}" if hasattr(exception, "refusal_extra") else str(exception))
-    if control.restart_state["observed"]:
+            f"coherence_barrier_active: {exception['text']}" if exception["coherence_prefix"] else exception["text"])
+    if metadata["restart_observed"]:
         payload["result_summary"]["message"] = (
             "Stopped at a safe job boundary for daemon restart; completed work is retained. Re-run the job if needed."
         )
@@ -11649,14 +11673,14 @@ def _carto_task_terminal_payload(spec: CartoJobSpec, control: CartoJobControl, o
 #   id=carto-runtime@finalize-task,
 #   slice_labels=ra-carto-jobs,mci-lock-plane,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Normalizes outcomes and contains durable-status or cleanup failures inside the same grant; after exactly one token-safe finalizer it latches immutable terminal proof and possible-effects responsibility and hands delivery to an accounted child before release. Exit data futures join without another user-stop checkpoint.,
+#   comment=Joins data-only outcome normalization and contains status or cleanup failures inside the same grant; after exactly one token-safe finalizer it latches immutable terminal proof and hands delivery to an accounted child before release. All exit data futures join without another user-stop checkpoint.,
 # ]
 async def _finalize_carto_task(spec: CartoJobSpec, control: CartoJobControl, outcome: Mapping[str, Any]) -> None:
     """The one exit adapter; scheduling/acquisition failure needs no grant."""
     control.finalizing = True
     stopped = control.user_observed or control.restart_state["observed"]
     try:
-        payload = _carto_task_terminal_payload(spec, control, outcome)
+        payload = await _carto_task_terminal_payload(spec, control, outcome)
     except BaseException as normalization_error:
         # Malformed work results are job failures too; normalization cannot
         # bypass token-safe cleanup or make the runner call it a second time.

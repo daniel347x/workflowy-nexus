@@ -2092,7 +2092,7 @@ _C06_ENTRIES = (
     "export", "file-python", "file-markdown-dry", "source-claimed", "folder", "folder-dry",
     "beacon-python", "beacon-markdown", "markdown", "bulk-candidate", "bulk-artifacts",
     "bulk-visible", "reconcile", "reconcile-dry", "markdown-all", "markdown-visible",
-    "materialize-all", "materialize-visible", "materialize-single",
+    "materialize-all", "materialize-visible", "materialize-single", "terminal-normalize",
 )
 
 
@@ -2141,6 +2141,8 @@ async def test_all_proportional_phases_run_off_loop(claimed_task_environment, mo
             monkeypatch.setattr(module, name, data)
         await test_claimed_public_launch_owns_task_grant_and_real_exit(env, monkeypatch, "bulk")
         assert set(seen) == {"_build_bulk_visible_root_from_payload", "_collect_bulk_visible_apply_groups", "_freeze_job_payload"}
+    elif entry == "terminal-normalize":
+        await test_terminal_result_normalization_is_data_work_and_preserves_precedence(env, monkeypatch, "returned-errors")
     elif entry == "materialize-single":
         await test_single_materialize_ingress_keeps_data_phases_and_real_preparation_order(env, monkeypatch, "persistent")
     elif entry.startswith("reconcile"):
@@ -2306,6 +2308,88 @@ async def test_single_materialize_witness_rejects_each_inline_phase(task_core_en
     with pytest.raises(AssertionError, match="single materialize data phase ran on loop"):
         await test_single_materialize_ingress_keeps_data_phases_and_real_preparation_order(task_core_environment, monkeypatch, "persistent")
     assert reached == [phase]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["success", "returned-errors", "typed-return", "raised-typed", "raised", "warnings", "cancel", "restart", "malformed"])
+async def test_terminal_result_normalization_is_data_work_and_preserves_precedence(task_core_environment, monkeypatch, case):
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary, current_operation_cache
+    from workflowy_mcp.mutation_locks import mutation_region_locks, MUTATION_LOCK_STATE, held_mutation_lock_regions
+    from workflowy_mcp.carto_job_governance import AdmissionRefusal
+    env, owner, loop_thread = task_core_environment, asyncio.current_task(), threading.get_ident()
+    spec = _region_spec(env.path)
+    control = runtime.CartoJobControl(task=owner, phase="fixture-phase", finalizing=True, may_have_workflowy_effects=True)
+    outcome, result = {}, {"success": True, "nodes_updated": 42}
+    errors = [f"problem-{index:04}" for index in range(4096)]
+    if case == "returned-errors":
+        result["refresh_errors"] = errors
+    elif case == "typed-return":
+        result.update(success=False, error="typed base", error_kind="coherence_barrier_active", error_extra={"coherence_refresh_required": True})
+    elif case == "raised-typed":
+        outcome["exception"] = AdmissionRefusal("overlap_conflict", "typed claim refusal", retry_after=60)
+    elif case == "raised":
+        outcome["exception"] = RuntimeError("fixture exception")
+    elif case == "warnings":
+        result["warnings"] = [{"message": "known nonfatal"}]
+    elif case == "cancel":
+        control.user_observed = True
+        result.update(success=False, error="work failed before stop")
+    elif case == "restart":
+        control.restart_state["observed"] = True
+    elif case == "malformed":
+        result["result_summary"] = "bad summary"
+    outcome["result"] = result
+    original, seen = env.server._carto_terminal_payload_data, []
+    def pure(value):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                pure(key)
+                pure(item)
+        elif isinstance(value, (tuple, list)):
+            for item in value:
+                pure(item)
+        else:
+            assert value is None or type(value) in (str, bool, int, float), "normalizer received a live capability"
+    def data(metadata, values, outcome_values):
+        assert threading.get_ident() != loop_thread, "terminal result formatted on loop"
+        assert runtime.current_carto_job_context() is None and current_operation_cache(required=False) is None
+        assert MUTATION_LOCK_STATE.get() is None
+        pure((metadata, values, outcome_values))
+        seen.append(True)
+        return original(metadata, values, outcome_values)
+    monkeypatch.setattr(env.server, "_carto_terminal_payload_data", data)
+    context = job_context(env.path, control)
+    async with cache_operation_boundary(env.client, "terminal-data") as pin:
+        async with mutation_region_locks(client=env.client, operation_label="terminal-data",
+            region_factory=lambda proof: env.server._carto_job_regions(spec, proof), hold_mode="long_lived", expected_duration_seconds=None):
+            with runtime.carto_job_scope(context):
+                if case == "malformed":
+                    with pytest.raises(AttributeError):
+                        await env.server._carto_task_terminal_payload(spec, control, outcome)
+                    assert control.cpu_failure[0] == "terminal-normalize"
+                else:
+                    payload = await env.server._carto_task_terminal_payload(spec, control, outcome)
+                    expected = ("cancelled" if case in {"cancel", "restart"} else "completed_with_warnings" if case == "warnings"
+                                else "completed" if case == "success" else "failed")
+                    assert payload["status"] == expected and payload["cache_refresh_required"] is True
+                    assert payload["result_summary"]["nodes_updated"] == 42
+                    if case == "returned-errors":
+                        assert payload["error"] == f"Cartographer job {spec.job_id} failed during fixture-phase: RuntimeError: {errors!r}. The daemon is still serving; inspect the job result before retrying."
+                    elif case == "typed-return":
+                        assert payload["error_kind"] == "coherence_barrier_active" and payload["error"] == "typed base"
+                        assert payload["error_extra"]["coherence_refresh_required"] is True
+                    elif case == "raised-typed":
+                        assert payload["error_kind"] == "overlap_conflict" and payload["error"] == "typed claim refusal"
+                        assert payload["error_extra"]["retry_after"] == 60
+                    elif case == "raised":
+                        assert payload["error_kind"] == "carto_job_exception" and "RuntimeError: fixture exception." in payload["error"]
+                    if expected == "failed":
+                        assert payload["error_extra"]["phase"] == "fixture-phase" and payload["error_extra"]["job_id"] == spec.job_id
+                    if case == "restart":
+                        assert payload["result_summary"]["message"] == "Stopped at a safe job boundary for daemon restart; completed work is retained. Re-run the job if needed."
+                assert current_operation_cache() is pin and held_mutation_lock_regions()
+                assert runtime.current_carto_job_context() is context and control.cpu_future is None
+    assert seen == [True] and runtime.current_carto_job_context() is None
 
 
 def test_runtime_spec_freezes_intent_without_copying_view(scrubbed_runtime):
