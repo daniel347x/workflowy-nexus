@@ -283,6 +283,26 @@ def test_yaml_single_backslash_and_flow_quotes_do_not_disable_safe_comments():
     assert live_ids(records) == ["safe"] and records[0]["write_ranges"]
 
 
+@pytest.mark.parametrize("properties", ["!!str", "&capture", "!<tag:example.org,2026:literal> &capture"])
+def test_yaml_scalar_properties_do_not_turn_literal_bodies_into_live_comments(properties):
+    """Before this correction a tag/anchor before the quote or | hid its node position."""
+    for rows in [
+        ["sample: " + properties + " '", *block("#", "example"), "'", *block("#", "safe")],
+        ["sample: " + properties + " |2", *block("#", "example", "  "), "next: true", *block("#", "safe")],
+        ["items: [" + properties + " '", *block("#", "example"), "', 2]", *block("#", "safe")],
+    ]:
+        _, records = scan("yaml", rows)
+        assert live_ids(records) == ["safe"] and records[0]["write_ranges"]
+
+
+@pytest.mark.parametrize("header,delimiter", [(['cat <<"E\\\"F"'], 'E"F'), (["cat <<EO\\", "F"], "EOF")])
+def test_shell_heredoc_quote_removal_and_line_continuation_preserve_neighbour(header, delimiter):
+    """Before correction escaped quote/newline bytes were retained in the delimiter."""
+    rows = [*header, *block("#", "example"), delimiter, *block("#", "safe")]
+    _, records = scan("shell", rows)
+    assert live_ids(records) == ["safe"] and records[0]["write_ranges"]
+
+
 ATOMS = ["--", "#", "/*", "*/", "'", '"', "`", "$", "$$", "$tag$", "$((", "))", "$(", ")",
          "<<", "<<-", "<<<", "EOF", "PY", "|", ">", "|-", ": ", "- ", "  ", "\\", "\\'",
          "@beacon[", "@beacon-close[", "]", "id=x,", "kind=span,", "it's", "a$b$c",

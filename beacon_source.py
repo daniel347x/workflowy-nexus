@@ -916,7 +916,8 @@ def _shell_heredoc_header(text: str, index: int):
 
     A here-string (<<<) is not a here-document. Arithmetic shifts are excluded
     by the caller's arithmetic frame, not by forbidding legal delimiter words
-    such as 123 or $END. Quote removal follows shell single/double rules.
+    such as 123 or $END. Quote removal follows shell single/double rules,
+    including escaped quotes and physical line continuations in a word.
     """
     size = len(text)
     cursor = index + 2
@@ -939,10 +940,15 @@ def _shell_heredoc_header(text: str, index: int):
             end, complete = _lexical_quoted_end(text, cursor, char, multiline=True, backslash=char != "'")
             if not complete:
                 return None
-            pieces.append(text[cursor + 1:end - 1])
+            piece = text[cursor + 1:end - 1]
+            if char == '"':
+                piece = re.sub(r'\\([$`"\\\n])', lambda match: "" if match.group(1) == "\n" else match.group(1), piece)
+            pieces.append(piece)
             cursor = end
         elif char == "\\":
-            pieces.append(text[cursor + 1:cursor + 2])
+            escaped = text[cursor + 1:cursor + 2]
+            if escaped != "\n":
+                pieces.append(escaped)
             cursor += 2
         else:
             pieces.append(char)
@@ -1142,13 +1148,21 @@ def _yaml_dash_position(text: str, index: int) -> bool:
 def _yaml_node_position(text: str, index: int, flow: bool = False) -> bool:
     """True when a |, >, ' or " here begins a node value.
 
-    A line start, mapping colon or sequence dash opens a node. Brackets and
-    commas open a node only within an actual flow collection, not when they
-    are punctuation belonging to a plain scalar.
+    A line start, mapping colon or sequence dash opens a node, optionally
+    followed by tag/anchor properties. Flow punctuation opens a node only in
+    an actual collection, not when it belongs to a plain scalar.
     """
     before = index - 1
     while before >= 0 and text[before] in " \t":
         before -= 1
+    while before >= 0:
+        start = text.rfind("\n", 0, before + 1) + 1
+        prop = re.search(r"(?:![^\s]*|&[^\s]+)$", text[start:before + 1])
+        if prop is None:
+            break
+        before = start + prop.start() - 1
+        while before >= 0 and text[before] in " \t":
+            before -= 1
     return (before < 0 or text[before] in "\n:"
             or (flow and text[before] in "[{,?")
             or (text[before] == "-" and _yaml_dash_position(text, before)))
@@ -1192,7 +1206,7 @@ def _yaml_block_body(text: str, index: int, line_end: int, spans: list) -> int:
             break
         last_dash = base
         base += dash.end()
-    if last_dash is not None and ":" not in prefix[base:]:
+    if last_dash is not None and not re.search(r":(?:\s|$)", prefix[base:]):
         base = last_dash
     first = size if line_end >= size else line_end + 1
     cursor = first
@@ -1226,10 +1240,10 @@ def _yaml_block_body(text: str, index: int, line_end: int, spans: list) -> int:
 #   id=beacon-source@yaml_lexical_evidence,
 #   slice_labels=carto-fwd-source,agent-kit-vendor,
 #   kind=ast,
-#   comment=Lexes YAML comments before block/flow quoted scalars with their actual single/double escape rules and |/> block bodies with explicit or inferred indentation; plain-scalar punctuation stays text and unterminated quotes create only local uncertainty.,
+#   comment=Lexes YAML comments before tagged/anchored block or flow quoted scalars and |/> bodies with real escape/indentation rules; plain-scalar punctuation stays text and unresolved quotes create only local uncertainty.,
 # ]
 def yaml_lexical_evidence(snapshot: SourceSnapshot) -> list[dict]:
-    """Lexical scalar evidence with real indentation/escapes, not YAML syntax validation."""
+    """Scalar evidence honors tags/anchors, indentation and escapes without a syntax gate."""
     text = snapshot.normalized_text
     size = len(text)
     spans: list[tuple[int, int, str]] = []

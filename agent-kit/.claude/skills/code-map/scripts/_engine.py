@@ -1133,10 +1133,15 @@ def _shell_heredoc_header(text: str, index: int):
             end, complete = _lexical_quoted_end(text, cursor, char, multiline=True, backslash=char != "'")
             if not complete:
                 return None
-            pieces.append(text[cursor + 1:end - 1])
+            piece = text[cursor + 1:end - 1]
+            if char == '"':
+                piece = re.sub(r'\\([$`"\\\n])', lambda match: "" if match.group(1) == "\n" else match.group(1), piece)
+            pieces.append(piece)
             cursor = end
         elif char == "\\":
-            pieces.append(text[cursor + 1:cursor + 2])
+            escaped = text[cursor + 1:cursor + 2]
+            if escaped != "\n":
+                pieces.append(escaped)
             cursor += 2
         else:
             pieces.append(char)
@@ -1321,6 +1326,14 @@ def _yaml_node_position(text: str, index: int, flow: bool = False) -> bool:
     before = index - 1
     while before >= 0 and text[before] in " \t":
         before -= 1
+    while before >= 0:
+        start = text.rfind("\n", 0, before + 1) + 1
+        prop = re.search(r"(?:![^\s]*|&[^\s]+)$", text[start:before + 1])
+        if prop is None:
+            break
+        before = start + prop.start() - 1
+        while before >= 0 and text[before] in " \t":
+            before -= 1
     return (before < 0 or text[before] in "\n:"
             or (flow and text[before] in "[{,?")
             or (text[before] == "-" and _yaml_dash_position(text, before)))
@@ -1357,7 +1370,7 @@ def _yaml_block_body(text: str, index: int, line_end: int, spans: list) -> int:
             break
         last_dash = base
         base += dash.end()
-    if last_dash is not None and ":" not in prefix[base:]:
+    if last_dash is not None and not re.search(r":(?:\s|$)", prefix[base:]):
         base = last_dash
     first = size if line_end >= size else line_end + 1
     cursor = first
