@@ -360,9 +360,19 @@ async def launch_real_job(env, family):
             if family == "map":
                 return await server._beacon_map_refresh_impl(node_handle=ids["file"], mode="file", force=True)
             return await server.cartographer_refresh_async(root_uuid=ids["file"], mode="file")
-    elif family == "bulk":
+    elif family in {"bulk", "bulk-groups"}:
         from workflowy_mcp.coherence.operation_cache import cache_operation_boundary
         async with cache_operation_boundary(env.client, "n07:bulk-front"):
+            if family == "bulk-groups":
+                return await server._start_carto_bulk_visible_apply_job(root_uuid=ids["folder"], mode="folder", visible_tree_payload={
+                    "root": {"id": ids["folder"], "name": "repo", "note": f"Root: {env.repo}"},
+                    "children": [
+                        {"id": ids["file"], "name": "source.py", "note": "Path: source.py", "children": [
+                            {"id": ids["symbol"], "name": "ƒ existing() #n07", "note": "AST_QUALNAME: existing"}]},
+                        {"id": ids["other-file"], "name": "other.py", "note": "Path: other.py", "children": [
+                            {"id": ids["other-symbol"], "name": "ƒ other() #n07", "note": "AST_QUALNAME: other"}]},
+                    ],
+                })
             return await server._start_carto_bulk_visible_apply_job(root_uuid=ids["file"], mode="file", visible_tree_payload={
                 "root": {"id": ids["file"], "name": "source.py", "note": "Path: source.py"},
                 # Cached other-FILE parent intentionally disagrees with GUI nesting.

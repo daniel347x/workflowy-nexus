@@ -10,6 +10,176 @@ from n07_job_harness import ThreadGate, job_context, scrubbed_runtime, task_core
 from workflowy_mcp import carto_job_runtime as runtime
 
 
+_D01_POINTS = (
+    "before-freshness", "after-freshness", "preparation", "after-preparation", "body-complete",
+    "parse", "planning", *(f"reconcile-{phase}" for phase in range(6)),
+    "folder-between", "bulk-between", "phase-2-resolve-path", "phase-5-re-export",
+    "phase-6-write-markdown", "phase-7-reapply-beacons", "phase-7.5-deduplicate",
+    "phase8-refresh", "send", "publication",
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("point", _D01_POINTS)
+async def test_user_cancel_at_safe_points_never_interrupts_send(real_job_environment, monkeypatch, point):
+    """D01: real jobs, named phase/decision heads and an actual HTTP/COW await.
+
+    Inject the actual registered request delivery (with its real sentinel
+    prerequisite) at each point. D02/D07 separately exercise the public cancel
+    call. Nothing replaces parser/planner/reconcile/CRUD work with a sleep.
+    """
+    import json
+    from workflowy_mcp import carto_job_governance as gov, markdown_generate_pipeline as pipeline
+    from workflowy_mcp.client import api_client_nexus as nexus, workflowy_move_reconcile as driver
+    from workflowy_mcp.mutation_locks import registry_held_regions
+    env = real_job_environment
+    entered, release = asyncio.Event(), asyncio.Event()
+    requests, checkpoints = [], []
+    checkpoint = runtime.CartoJobControl.checkpoint
+    original_cpu = runtime.run_carto_cpu
+    def request():
+        if requests:
+            return
+        context = runtime.current_carto_job_context()
+        job_id = context.job_control.presentation["id"]
+        gov.create_cancellation_sentinel(job_id, "D01-fixture-delivery", env.jobs)
+        env.trace("user-request", point)
+        requests.append(job_id)
+        context.job_control.request_user_cancel()
+        entered.set()
+    def observed_checkpoint(control, phase, **kwargs):
+        checkpoints.append(phase)
+        selected = phase == point
+        if point == "folder-between":
+            selected = phase == "folder:file-head" and checkpoints.count(phase) == 2
+        if point == "bulk-between":
+            # Bulk also checks once during preflight, before its first group.
+            selected = phase == "bulk-file-group" and checkpoints.count(phase) == 3
+        if selected and not control.finalizing:
+            request()
+        return checkpoint(control, phase, **kwargs)
+    monkeypatch.setattr(runtime.CartoJobControl, "checkpoint", observed_checkpoint)
+    async def observed_cpu(phase, function, *args, **kwargs):
+        if (point == "parse" and phase == "file:source") or (point == "planning" and phase == "file:plan"):
+            request()
+        value = await original_cpu(phase, function, *args, **kwargs)
+        if phase == "reconcile:advance" and point.startswith("reconcile-") and not requests:
+            marker = f"[PHASE {point.rsplit('-', 1)[1]}]"
+            if any(kind == "log" and marker in str(text) for kind, text, _ in value.diagnostics):
+                request()
+        return value
+    for module in (env.server, nexus, pipeline, driver):
+        monkeypatch.setattr(module, "run_carto_cpu", observed_cpu)
+    async def send_gate(http_request):
+        if point == "send" and not requests:
+            request()
+            await release.wait()
+    env.send_gate = send_gate
+    if point == "publication":
+        env.patch_gate = lambda *args: request()
+    family = ("folder" if point == "folder-between" else "bulk-groups" if point == "bulk-between" else
+              "markdown" if point.startswith("phase") else
+              "ast" if point in {"before-freshness", "after-freshness", "preparation", "after-preparation"} else "file")
+    with reject_raw_job_cancel(env):
+        ack = await launch_real_job(env, family)
+        assert ack["success"], ack
+        job_id, task = ack["job_id"], env.tasks[ack["job_id"]]
+        control = env.controls[job_id]
+        try:
+            await wait_job_gate(env, entered, job_id=job_id)
+            if point == "send":
+                assert control.user_requested and not control.user_observed and not task.done()
+                assert not [event for event in env.events if event["job"] == job_id and event["kind"] in {"cache-after", "finalizer-enter"}]
+                await real_note_edit(env, "outside", "edit completed before cancelled send released")
+                assert not task.done()
+        finally:
+            release.set()
+            await task
+    assert requests == [job_id], f"required safe point was not reached: {point}"
+    assert control.user_observed and control.terminal_result["status"] == "cancelled", json.dumps(control.terminal_result, default=str)
+    assert json.loads(next(env.jobs.glob("*.json")).read_text())["status"] == "cancelled"
+    assert control.cpu_future is None and not registry_held_regions().regions
+    assert not env.probe.violations
+    events = [event for event in env.events if event["job"] == job_id]
+    stop = next(index for index, event in enumerate(events) if event["kind"] == "user-request")
+    assert not any(event["kind"] == "send" for event in events[stop + 1:]), "a send followed observed stop delivery"
+    assert len([event for event in events if event["kind"] == "finalizer-enter"]) == 1
+    if point == "before-freshness":
+        assert not any(event["kind"] == "freshness" for event in events), "B0 ran after its safe stop point"
+    if point in {"send", "publication"}:
+        assert any(event["kind"] == "cache-after" for event in events)
+        assert "LINE COUNT:" in env.client._cache_view_publisher.capture().nodes_by_id[env.ids["file"]]["note"]
+    if point in {"folder-between", "bulk-between"}:
+        assert control.terminal_result["result_summary"]["files_refreshed"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("family", ["file", "folder", "bulk-groups", "markdown", "phase8"])
+@pytest.mark.parametrize("abandon", [False, True])
+async def test_restart_stops_each_job_kind_at_registered_boundary(real_job_environment, monkeypatch, family, abandon):
+    """D03: real N06 registration, complete real work, no user sentinel/probe."""
+    import json
+    import threading
+    from workflowy_mcp import markdown_generate_pipeline as pipeline
+    env = real_job_environment
+    entered, release = asyncio.Event(), asyncio.Event()
+    disk_release = threading.Event()
+    loop = asyncio.get_running_loop()
+    if family == "markdown":
+        original = pipeline._write_generated_markdown
+        def write(path, text=None, **kwargs):
+            if kwargs.get("operation", "write") == "write":
+                loop.call_soon_threadsafe(entered.set)
+                assert disk_release.wait(10), "fixture did not release Markdown phase6"
+            return original(path, text, **kwargs)
+        monkeypatch.setattr(pipeline, "_write_generated_markdown", write)
+    else:
+        async def send_gate(request):
+            if not entered.is_set():
+                entered.set()
+                await release.wait()
+        env.send_gate = send_gate
+    with reject_raw_job_cancel(env):
+        ack = await launch_real_job(env, "markdown" if family == "phase8" else family)
+        assert ack["success"], ack
+        job_id, task = ack["job_id"], env.tasks[ack["job_id"]]
+        control = env.controls[job_id]
+        stop, registered = env.controller._job_stops[job_id]
+        assert registered is task
+        try:
+            await wait_job_gate(env, entered, job_id=job_id)
+            stop("D03-restart")
+            assert control.restart_state["restart_id"] == "D03-restart" and not control.restart_state["observed"]
+            assert control.user_cancel_requested() is False and not control.user_requested
+            assert not list(env.jobs.glob(".cancel_requests/*.cancel")), "restart created a user sentinel"
+            if abandon:
+                stop(None)
+                assert control.restart_state["restart_id"] is None
+        finally:
+            release.set()
+            disk_release.set()
+            await task
+    terminal = control.terminal_result
+    expected = {"completed", "completed_with_warnings"} if abandon else {"cancelled"}
+    assert terminal["status"] in expected, json.dumps(terminal, default=str)
+    assert control.restart_state["observed"] is (not abandon)
+    assert not control.user_requested and not control.user_observed and control.cpu_future is None
+    assert not list(env.jobs.glob(".cancel_requests/*.cancel")) and not env.probe.violations
+    if family == "markdown":
+        assert not env.probe.sends if not abandon else bool(env.probe.sends)
+    else:
+        assert env.probe.sends and any(event["kind"] == "cache-after" for event in env.events)
+    if family in {"folder", "bulk-groups"}:
+        assert terminal["result_summary"]["files_refreshed"] == (1 if not abandon else (2 if family == "bulk-groups" else 4))
+    events = [event for event in env.events if event["job"] == job_id]
+    assert events[-1]["kind"] == "grant-before-release" and events[-2]["kind"] == "finalizer-exit"
+    assert all(event["held"] for event in events if event["kind"].startswith("finalizer"))
+    if not abandon:
+        assert terminal["result_summary"]["message"] == "Stopped at a safe job boundary for daemon restart; completed work is retained. Re-run the job if needed."
+        stop(None)
+        assert control.restart_state["observed"] and task.done(), "abandonment resumed an observed stop"
+
+
 @pytest.mark.asyncio
 async def test_cancel_during_cpu_joins_before_releasing_grant(real_job_environment, monkeypatch):
     """D02: stop the real parser future, not a simulated job body."""
