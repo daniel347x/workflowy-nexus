@@ -142,6 +142,8 @@ def task_core_environment(scrubbed_runtime, monkeypatch):
     monkeypatch.setattr(server, "_carto_inprocess_tasks", {})
     monkeypatch.setattr(server, "_carto_job_controls", {})
     monkeypatch.setattr(server, "_carto_operation_jobs", {})
+    from types import MappingProxyType
+    monkeypatch.setattr(server, "_carto_startup_failed_jobs", MappingProxyType({}))
     monkeypatch.setattr(server, "_inprocess_restart_stops", {})
     controller = lifecycle.DaemonLifecycle(identity=SimpleNamespace(warnings=()))
     controller.start()  # Lifecycle state only; no daemon, server or transport starts.

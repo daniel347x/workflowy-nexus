@@ -119,6 +119,10 @@ class CartoJobControl:
     finalizing: bool = False
     terminal_result: dict[str, Any] | None = None
     scheduling_failure: BaseException | None = None
+    # Fixed-size loop presentation, not ownership or a second cache. The runner
+    # shares its own scalar progress mapping here; scans receive value copies.
+    presentation: Mapping[str, Any] = field(default_factory=dict)
+    progress: dict[str, Any] = field(default_factory=dict)
 
     def request_user_cancel(self) -> None:
         self.user_requested = True

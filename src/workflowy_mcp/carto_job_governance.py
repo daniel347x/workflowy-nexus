@@ -2579,11 +2579,27 @@ def _exact_job_file_in_cmdline(cmdline: Sequence[Any], job_file: Path) -> bool:
     )
 
 
+def _write_task_cancellation_request(path, root, job, requested_by):
+    """Same sentinel/status ordering, with only immutable identity data off-loop."""
+    create_cancellation_sentinel(str(job.get("id") or Path(path).stem), requested_by, root)
+    try:
+        cancelling = _read_job_payload(path)
+    except Exception:
+        cancelling = {}
+    progress = {**(cancelling.get("progress") or {}), **(job.get("progress") or {})}
+    cancelling.update(job)
+    if progress:
+        cancelling["progress"] = progress
+    cancelling["status"] = "cancelling"
+    cancelling["updated_at"] = utc_now_iso()
+    merge_write_carto_job_status(path, cancelling)
+
+
 # @beacon[
 #   id=carto-governance@cancellation-controller,
 #   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-workflowy-cache,
 #   kind=ast,
-#   comment=Sentinel-first cancellation uses the registered actual task completion and cooperative request before JSON or PID authority; a pending daemon task is never cancelled or killed. The retained foreign-worker branch keeps its existing claim identity verification and process-control algorithm for legacy primitives only.,
+#   comment=Sentinel-first cancellation uses actual task completion and an optional immutable loop identity before JSON or PID authority; task request artifacts are joined data I/O before cooperative loop delivery even when JSON is missing. The retained foreign-worker identity and process-control algorithm stays unchanged.,
 # ]
 async def cancel_carto_job(
     job_file: str | os.PathLike[str],
@@ -2592,6 +2608,7 @@ async def cancel_carto_job(
     jobs_root: str | os.PathLike[str] | None = None,
     task_cancel: Callable[[], Any] | None = None,
     task_done: Callable[[], bool] | None = None,
+    task_job: Mapping[str, Any] | None = None,
     cooperative_timeout_seconds: float = 5.0,
     poll_interval_seconds: float = 0.1,
     terminate_wait_seconds: float = 2.0,
@@ -2606,7 +2623,7 @@ async def cancel_carto_job(
 
     path = Path(job_file)
     root = governance_paths(jobs_root or path.parent).jobs_root
-    job = _read_job_payload(path)
+    job = dict(task_job) if task_done is not None and task_job is not None else _read_job_payload(path)
     job_id = str(job.get("id") or path.stem)
     if task_done is not None and task_done():
         return {"success": True, "job_id": job_id, "outcome": "already_terminal"}
@@ -2626,11 +2643,16 @@ async def cancel_carto_job(
                 diagnostic,
             )
 
-    create_cancellation_sentinel(job_id, requested_by, root)
-    cancelling = dict(job)
-    cancelling["status"] = "cancelling"
-    cancelling["updated_at"] = utc_now_iso()
-    merge_write_carto_job_status(path, cancelling)
+    if task_done is not None:
+        from .carto_job_runtime import run_carto_cpu
+        await run_carto_cpu("cancel-task-request", _write_task_cancellation_request,
+                            path, root, job, requested_by)
+    else:
+        create_cancellation_sentinel(job_id, requested_by, root)
+        cancelling = dict(job)
+        cancelling["status"] = "cancelling"
+        cancelling["updated_at"] = utc_now_iso()
+        merge_write_carto_job_status(path, cancelling)
 
     # Authority and presentation are durable before any in-process delivery.
     if task_cancel is not None:

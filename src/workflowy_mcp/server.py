@@ -478,6 +478,9 @@ _carto_inprocess_tasks: dict[str, asyncio.Task[Any]] = {}
 # only. Neither table is consulted to acquire or authorize a typed region.
 _carto_job_controls: dict[str, CartoJobControl] = {}
 _carto_operation_jobs: dict[str, str] = {}
+# W12 read-but-not-durably-marked rows remain truthful until this daemon exits.
+# Immutable status data only; neither task nor graph ownership is inferred here.
+_carto_startup_failed_jobs: Mapping[str, Mapping[str, Any]] = MappingProxyType({})
 # Restart-only safe-boundary requests for all registered Cartographer tasks. This
 # is not the user cancellation sentinel, job registry, or region authority.
 _inprocess_restart_stops: dict[asyncio.Task[Any], dict[str, Any]] = {}
@@ -1369,9 +1372,9 @@ def _read_carto_heartbeat_diagnostic(
 #   role=ƒ _scan_carto_job_files(base_dir_str),
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,
 #   kind=ast,
-#   comment=One admission-mutex serialized inventory; public readable rows remain a list, internal observations retain uncertainty and incarnation provenance.,
+#   comment=Off-loop serialized history inventory merges an immutable loop projection for daemon tasks; current task truth bypasses PID and heartbeat classification while legacy rows retain their original classifier and provenance.,
 # ]
-def _scan_carto_job_files(base_dir_str: str | None = None, *, include_inventory: bool = False):
+def _scan_carto_job_files(base_dir_str: str | None = None, *, include_inventory: bool = False, live_projection=None):
     """Read one conservative inventory off-loop; no status/publication writes."""
     base_dir = Path(base_dir_str or _get_carto_jobs_base_dir())
     paths = governance_paths(base_dir)
@@ -1380,18 +1383,13 @@ def _scan_carto_job_files(base_dir_str: str | None = None, *, include_inventory:
     except Exception:
         timeout = 10
     with os_lock(paths.admission_mutex, timeout_seconds=timeout):
-        inventory = _scan_carto_job_inventory_locked(base_dir)
+        inventory = (_scan_carto_job_inventory_locked(base_dir, live_projection=live_projection)
+                     if live_projection else _scan_carto_job_inventory_locked(base_dir))
     return inventory if include_inventory else inventory["rows"]
 
 
-def _scan_carto_job_inventory_locked(base_dir):
-    """Scan detached CARTO job JSON files for status/progress snapshots.
-
-    The JSON files are the machine-readable contract for detached CARTO jobs.
-    Human-readable .log files remain for debugging only and are intentionally
-    not parsed by the coordinator. Additive heartbeat identity/mtime diagnostics
-    are merged for widget triage but never influence lifecycle classification.
-    """
+def _scan_carto_job_inventory_locked(base_dir, *, live_projection=None):
+    """Data-only history merge; loop-owned tasks arrive as immutable values."""
     from pathlib import Path
     import json as json_module  # type: ignore[redefined-builtin]
 
@@ -1406,15 +1404,28 @@ def _scan_carto_job_inventory_locked(base_dir):
         uncertain.append(f"job inventory: {exc}")
         job_paths = []
 
+    from .carto_job_runtime import _thaw_job_data
+    projected = {str(value["path"]): value for value in (live_projection or {}).values()}
+    known_paths = {str(path) for path in job_paths}
+    job_paths.extend(Path(path) for path in projected if path not in known_paths)
     for job_path in job_paths:
+        overlay = projected.get(str(job_path))
         try:
             with job_path.open("r", encoding="utf-8") as jf:
                 job = json_module.load(jf)
             if not isinstance(job, dict):
                 raise ValueError("job record is not an object")
         except Exception as exc:
-            uncertain.append(f"{job_path}: {exc}")
-            continue
+            if overlay is None:
+                uncertain.append(f"{job_path}: {exc}")
+                continue
+            job = {}
+        if overlay is not None:
+            values = _thaw_job_data(overlay)
+            if "progress" in values:
+                values["progress"] = {**(job.get("progress") if isinstance(job.get("progress"), Mapping) else {}),
+                                      **values["progress"]}
+            job.update(values)
 
         job_type = job.get("type")
         if not isinstance(job_type, str) or not job_type:
@@ -1439,18 +1450,27 @@ def _scan_carto_job_inventory_locked(base_dir):
         except Exception:
             start_grace = 30.0
             spawn_grace = 60.0
+        daemon_task = job.get("execution_model") == "daemon_task"
         try:
-            liveness_view = inspect_carto_job_liveness(
-                job, job_path, jobs_root=base_dir,
-                start_grace_seconds=start_grace, spawn_grace_seconds=spawn_grace,
-            )
+            if daemon_task:
+                # W12 handles old nonterminal rows before launches. A direct
+                # history read cannot manufacture a live task from the PID.
+                if overlay is None and not is_carto_job_terminal(job.get("status")):
+                    job.update(_carto_abandoned_status(job))
+                liveness_view = {"status": job.get("status"), "error": job.get("error"),
+                                 "owner_pid": job.get("pid")}
+            else:
+                liveness_view = inspect_carto_job_liveness(
+                    job, job_path, jobs_root=base_dir,
+                    start_grace_seconds=start_grace, spawn_grace_seconds=spawn_grace,
+                )
         except Exception as exc:
             uncertain.append(f"{job_path}: liveness classification failed: {exc}")
             continue
         status = liveness_view["status"]
         error = liveness_view.get("error")
         pid = liveness_view.get("owner_pid")
-        detached_flag = bool(job.get("detached", True))
+        detached_flag = False if daemon_task else bool(job.get("detached", True))
         if liveness_view.get("diagnostic"):
             log_event(str(liveness_view["diagnostic"]), "CARTO")
             uncertain.append(f"{job_path}: {liveness_view['diagnostic']}")
@@ -1503,7 +1523,7 @@ def _scan_carto_job_inventory_locked(base_dir):
             warning_count = len(warnings_list)
 
         jid = job.get("id") or job_path.stem
-        heartbeat = _read_carto_heartbeat_diagnostic(
+        heartbeat = None if daemon_task else _read_carto_heartbeat_diagnostic(
             base_dir=base_dir,
             job=job,
             job_type=job_type,
@@ -1530,6 +1550,8 @@ def _scan_carto_job_inventory_locked(base_dir):
             "warning_count": warning_count,
             "heartbeat": heartbeat,
         }
+        if daemon_task:
+            row["execution_model"] = "daemon_task"
         # S04 Remediation Chain 5 (work-order item 1): forward the typed
         # refusal contract so system.job.status can machine-read it.  The
         # execution-side refusal paths (prepared task, detached worker,
@@ -1576,6 +1598,104 @@ def _scan_carto_job_inventory_locked(base_dir):
         inventory["complete"] = False
         uncertain.append(f"claim inventory: {exc}")
     return inventory
+
+
+def _carto_abandoned_status(job):
+    """W12's exact presentation, never a resumed task or a new obligation."""
+    return {"status": "failed", "error_kind": "daemon_restarted", "error": (
+        "The previous daemon ended before this job completed. The job was not resumed; "
+        "refresh the cache and re-run if needed."
+    ), "error_extra": {"job_id": job.get("id"), "restart_reason": "previous_daemon_ended",
+                        "may_have_workflowy_effects": bool(job.get("cache_refresh_required", True))},
+            "detached": False, "execution_model": "daemon_task"}
+
+
+def _read_and_mark_abandoned_carto_tasks(base):
+    """Joined disk-only W12 pass; every read/write failure is warning data."""
+    from .carto_job_runtime import _freeze_job_data
+    records, warnings = {}, []
+    directory = Path(base)
+    try:
+        paths = tuple(directory.iterdir())
+    except Exception as exc:
+        return MappingProxyType({}), [(None, str(directory), str(exc))]
+    for path in paths:
+        if not path.name.endswith(".json"):
+            continue
+        job_id = None
+        try:
+            with path.open("r", encoding="utf-8") as handle:
+                job = json.load(handle)
+            if not isinstance(job, dict):
+                raise ValueError("job record is not an object")
+            job_id = job.get("id")
+            if job.get("execution_model") != "daemon_task" or is_carto_job_terminal(job.get("status")):
+                continue
+            if not isinstance(job_id, str) or not job_id:
+                raise ValueError("daemon task has no job identity")
+            job.update(_carto_abandoned_status(job))
+            job["path"] = str(path)
+            # Keep the view even when the existing terminal-safe writer cannot
+            # persist it. A future start will try the same mark, never resume.
+            records[job_id] = _freeze_job_data(job)
+            if not merge_write_carto_job_status(path, job):
+                raise OSError("could not persist daemon_restarted status")
+        except Exception as exc:
+            warnings.append((job_id, str(path), str(exc)))
+    return MappingProxyType(records), warnings
+
+
+# @beacon[
+#   id=carto-runtime@mark-abandoned-tasks,
+#   slice_labels=ra-carto-jobs,ra-workflowy-cache,
+#   kind=ast,
+#   comment=Before scheduling jobs joins the W12 persisted failed mark for prior daemon tasks; read or write failures warn and serving continues with immutable startup status memory. Legacy adopted workers and terminal history are never rewritten and no job is resumed.,
+# ]
+async def _mark_abandoned_carto_tasks_at_startup():
+    global _carto_startup_failed_jobs
+    base = _get_carto_jobs_base_dir()
+    try:
+        records, warnings = await run_carto_cpu("startup-job-mark", _read_and_mark_abandoned_carto_tasks, base)
+    except Exception as exc:
+        records, warnings = MappingProxyType({}), [(None, str(base), str(exc))]
+    _carto_startup_failed_jobs = records
+    for job_id, path, error in warnings:
+        log_event(f"WARNING: Cartographer startup mark job={job_id or 'unknown'} path={path}: {error}", "CARTO")
+
+
+# @beacon[
+#   id=carto-runtime@live-job-projection,
+#   slice_labels=ra-carto-jobs,ra-workflowy-cache,
+#   kind=ast,
+#   comment=Captures fixed-size current task status scalar progress and terminal diagnostics on-loop as immutable scan input; an early terminal or missing JSON cannot hide live work and no task control or registry enters a scanning thread.,
+# ]
+def _carto_live_job_projection():
+    projected = dict(_carto_startup_failed_jobs)
+    for job_id, task in _carto_inprocess_tasks.items():
+        control = _carto_job_controls.get(job_id)
+        if control is None or not control.presentation:
+            continue
+        value = dict(control.presentation)
+        if task.done() and control.terminal_result is not None:
+            value.update(control.terminal_result)
+        else:
+            value["status"] = "cancelling" if control.user_requested or control.restart_state["observed"] else "running"
+            value["cache_refresh_required"] = control.may_have_workflowy_effects
+            value["progress"] = MappingProxyType({key: control.progress[key] for key in (
+                "nodes_created", "nodes_updated", "nodes_moved", "nodes_deleted", "files_refreshed",
+                "api_calls", "current_phase", "current_file", "files_done", "files_total",
+            ) if key in control.progress})
+        projected[job_id] = MappingProxyType(value)
+    return MappingProxyType(projected)
+
+
+async def _scan_carto_job_files_async(base_dir_str=None, *, include_inventory=False):
+    projection = _carto_live_job_projection()
+    kwargs = {"include_inventory": True} if include_inventory else {}
+    if projection:
+        kwargs["live_projection"] = projection
+    return await run_carto_cpu("job-inventory", _scan_carto_job_files,
+                               *((base_dir_str,) if base_dir_str is not None else ()), **kwargs)
 
 
 def _carto_job_incarnation(job, job_path):
@@ -2164,7 +2284,7 @@ async def _refresh_carto_job_tracker_once() -> None:
         await _recover_nodes_export_refresh_task(task)
     async with _carto_jobs_lock:
         try:
-            inventory = await asyncio.to_thread(_scan_carto_job_files, include_inventory=True)
+            inventory = await _scan_carto_job_files_async(include_inventory=True)
             observed = await asyncio.to_thread(_observe_carto_final_obligations, inventory)
         except Exception as exc:
             _carto_jobs_quiescent_event.clear()
@@ -8919,7 +9039,7 @@ def _carto_list_jobs_poll(websocket) -> bool:
 #   role=⚡ _handle_carto_list_jobs(websocket),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=WebSocket handler for the widget's once-a-second CARTO jobs poll (action=carto_list_jobs), spawned by the pump through _carto_list_jobs_poll (single-flight + 0.5 s spacing: the reply is untargeted, so the broker broadcasts it to every tab and a coalesced poll loses nothing). Scans the job JSONs in a worker thread (asyncio.to_thread(_scan_carto_job_files)) so the pump never stalls, and sends only the rows the widget shows (drops exactly completed/cancelled, the widget's own filter). APPLY-Timeout fix: the old inline clause (0.25 s scan + multi-MB send per poll per tab) backlogged the pump until APPLY's nested config read timed out. Cache-free (tests/coherence_s03b_registry.json); same carto_list_jobs_result wire shapes and error log line as before,
+#   comment=Answers the coalesced widget poll by capturing loop task truth then joining the immutable history scan off-loop; legacy rows retain diagnostics while daemon tasks have no heartbeat or PID liveness authority. Existing visible-status filter reply shapes and single-flight admission stay unchanged.,
 # ]
 async def _handle_carto_list_jobs(websocket) -> None:
     """Answer one coalesced carto_list_jobs poll off the pump (see above)."""
@@ -8927,7 +9047,7 @@ async def _handle_carto_list_jobs(websocket) -> None:
 
     try:
         try:
-            jobs = await asyncio.to_thread(_scan_carto_job_files)
+            jobs = await _scan_carto_job_files_async()
             visible = [
                 job
                 for job in jobs
@@ -10091,6 +10211,7 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
     # pre-governance JSON.  This never kills; verified-dead owners are finalized
     # through the same sweep used by admission and the watcher.
     await _sweep_carto_governance("startup sweep")
+    await _mark_abandoned_carto_tasks_at_startup()
 
     # Start WebSocket server in background task
     from .coherence.operation_cache import create_isolated_context_task
@@ -11217,7 +11338,13 @@ async def _schedule_carto_job(spec: CartoJobSpec) -> dict[str, Any]:
     """Register the actual lifetime before ack; execution cannot run mid-setup."""
     from .coherence.operation_cache import create_isolated_context_task
 
-    control = CartoJobControl()
+    control = CartoJobControl(presentation=MappingProxyType({
+        "id": spec.job_id, "type": spec.job_type, "mode": spec.mode, "root_uuid": spec.root_uuid,
+        "claim_id": spec.claim_id, "account_scope_id": spec.account_scope_id,
+        "path": str(spec.job_file), "logs_path": str(spec.log_file) if spec.log_file else None,
+        "execution_model": "daemon_task", "execution_owner": "launcher", "pid": os.getpid(),
+        "detached": False,
+    }))
     coroutine = _run_carto_job(spec, control)
     controller = daemon_lifecycle.active_lifecycle()
     try:
@@ -11294,6 +11421,7 @@ async def _run_carto_job(spec: CartoJobSpec, control: CartoJobControl) -> None:
     from .models.errors import OperationCancelledError
 
     context = CartoJobContext(spec.job_file, spec.job_file.parent, spec.log_file, control, claim_id=spec.claim_id)
+    control.progress = context.progress
     outcome: dict[str, Any] = {}
     finalized = False
     operation_id = None
@@ -13397,7 +13525,7 @@ async def _start_carto_bulk_visible_apply_job(
 #   role=⚡ mcp_job_status(job_id),
 #   slice_labels=ra-reconcile,ra-logging,ra-carto-jobs,nexus--mcp-api,
 #   kind=ast,
-#   comment=MCP job status front. Default list is bounded compact active jobs plus whole-inventory inactive counts, with status/kind/limit filters. Shared scan/liveness authority is unchanged; single job_id preserves full detail and typed refusal metadata. No cache/claim/history mutation.,
+#   comment=Captures loop task and startup-failure truth before joining the history scan off-loop; bounded active inventories and single-job typed diagnostics retain their shapes while daemon tasks bypass PID and heartbeat classification. Legacy history still uses its original classifier and no status read mutates cache claims or history.,
 # ]
 async def _system_job_status_impl(
     job_id: str | None = None, *, status: str | None = None,
@@ -13417,10 +13545,6 @@ async def _system_job_status_impl(
     # Validation precedes directory acquisition/scanning.
     carto_jobs_base = _get_carto_jobs_base_dir()
 
-    def _scan_carto_jobs(base_dir_str: str) -> list[dict[str, Any]]:
-        """Scan detached CARTO job JSON files via the shared contract helper."""
-        return _scan_carto_job_files(base_dir_str)
-
     # Default list is active-only; the shared scanner still supplies the same
     # authoritative records used by detail/widget paths. Never rewrite history.
     if job_id is None:
@@ -13429,7 +13553,7 @@ async def _system_job_status_impl(
             for key, job in _jobs.items()
         ]
         return summarize_job_inventory(
-            in_memory_jobs, _scan_carto_jobs(carto_jobs_base),
+            in_memory_jobs, await _scan_carto_job_files_async(carto_jobs_base),
             status=status, kind=kind, limit=limit,
         )
 
@@ -13441,7 +13565,7 @@ async def _system_job_status_impl(
         return {"success": True, **view}
 
     # Check CARTO_REFRESH jobs (JSON-based)
-    carto_map = {j["job_id"]: j for j in _scan_carto_jobs(carto_jobs_base)}
+    carto_map = {j["job_id"]: j for j in await _scan_carto_job_files_async(carto_jobs_base)}
     if job_id in carto_map:
         merged = dict(carto_map[job_id])
         merged["success"] = True
@@ -13456,43 +13580,42 @@ async def _system_job_status_impl(
 #   role=⚡ mcp_cancel_job(job_id: str),
 #   slice_labels=ra-carto-jobs,
 #   kind=ast,
-#   comment=Requests cooperative cancellation from the registered daemon job control and observes the actual task completion; never calls Task.cancel for Cartographer work. Retained legacy records still use their unchanged cancellation controller.,
+#   comment=Resolves registered daemon tasks from loop identity even with missing or forged JSON then requests their cooperative control and actual completion; startup failed tasks and terminal history never enter PID escalation or a transition healer. Only retained legacy foreign records use their unchanged controller.,
 # ]
 async def _system_job_cancel_impl(
     job_id: str,
     *,
     requested_by: str = "system.job.cancel",
 ) -> dict:
-    """Cancel a job; claimed CARTO jobs always use sentinel-first authority."""
+    """Actual daemon task first; legacy rows retain sentinel-first governance."""
 
     base_dir = Path(_get_carto_jobs_base_dir())
-    if base_dir.exists():
-        for job_path in base_dir.glob("*.json"):
-            try:
-                with job_path.open("r", encoding="utf-8") as handle:
-                    carto_job = json.load(handle)
-            except Exception:
-                continue
-            if not str(carto_job.get("type") or "").startswith("CARTO_"):
-                continue
-            jid = str(carto_job.get("id") or job_path.stem)
-            if jid != job_id:
-                continue
-            task = _carto_inprocess_tasks.get(job_id)
-            control = _carto_job_controls.get(job_id)
-            result = await cancel_carto_job(
-                job_path,
-                requested_by=requested_by,
-                jobs_root=base_dir,
-                task_cancel=control.request_user_cancel if control is not None else None,
-                task_done=task.done if task is not None and control is not None else None,
-                diagnostic=lambda message: log_event(message, "CARTO"),
-            )
-            return {
-                **result,
-                "kind": str(carto_job.get("type") or "CARTO_REFRESH"),
-                "carto_job_file": str(job_path),
-            }
+    task, control = _carto_inprocess_tasks.get(job_id), _carto_job_controls.get(job_id)
+    if task is not None and control is not None and control.presentation:
+        carto_job = _carto_live_job_projection()[job_id]
+        job_path = Path(carto_job["path"])
+        result = await cancel_carto_job(
+            job_path, requested_by=requested_by, jobs_root=base_dir,
+            task_cancel=control.request_user_cancel, task_done=task.done, task_job=carto_job,
+            diagnostic=lambda message: log_event(message, "CARTO"),
+        )
+        return {**result, "kind": carto_job["type"], "carto_job_file": str(job_path)}
+    startup = _carto_startup_failed_jobs.get(job_id)
+    candidate = ((Path(startup["path"]), startup) if startup is not None else
+                 await run_carto_cpu("cancel-job-lookup", _find_carto_job_on_disk, base_dir, job_id))
+    if candidate is not None:
+        job_path, carto_job = candidate
+        if carto_job.get("execution_model") == "daemon_task":
+            # There is no live task to stop or resume. Startup memory wins even
+            # if its durable mark failed; never pass the daemon PID to escalation.
+            return {"success": True, "job_id": job_id, "outcome": "already_terminal",
+                    "kind": carto_job["type"], "carto_job_file": str(job_path)}
+        result = await cancel_carto_job(
+            job_path, requested_by=requested_by, jobs_root=base_dir,
+            diagnostic=lambda message: log_event(message, "CARTO"),
+        )
+        return {**result, "kind": str(carto_job.get("type") or "CARTO_REFRESH"),
+                "carto_job_file": str(job_path)}
 
     # Non-CARTO in-memory jobs retain their existing asyncio cancellation
     # behavior; they own no region claim or cancellation sentinel.
@@ -13508,6 +13631,21 @@ async def _system_job_cancel_impl(
         return {"success": True, "job_id": job_id, "status": "cancelling"}
 
     return {"success": False, "error": f"Unknown job_id: {job_id}"}
+
+
+def _find_carto_job_on_disk(base_dir, job_id):
+    """Legacy cancellation lookup only; no task/control/registry in this worker."""
+    if Path(base_dir).exists():
+        for path in Path(base_dir).glob("*.json"):
+            try:
+                with path.open("r", encoding="utf-8") as handle:
+                    job = json.load(handle)
+                if (str(job.get("type") or "").startswith("CARTO_")
+                        and str(job.get("id") or path.stem) == job_id):
+                    return path, job
+            except Exception:
+                continue
+    return None
 
 
 # @beacon-close[
