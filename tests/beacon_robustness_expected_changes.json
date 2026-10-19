@@ -2,6 +2,16 @@
   "schema": 1,
   "base_rev": "a345dc780f0a6fed4b47a63b3fd13c914b15309f",
   "changes": [
+    {"test": "test_area5_duplicate_refresh_twice_keeps_every_uuid", "case": "U03-R/py_dup2ast.py", "old_result": "second same-level AST UUID recreated on both refreshes", "new_result": "all eligible UUIDs stable; zero CREATE/DELETE on both refreshes", "clause": "U03 §6.7 / A5-D5"},
+    {"test": "test_area5_duplicate_refresh_twice_keeps_every_uuid", "case": "U03-R/js_dup2ast.js", "old_result": "second same-level AST UUID recreated on both refreshes", "new_result": "all eligible UUIDs stable; zero CREATE/DELETE on both refreshes", "clause": "U03 §6.7 / A5-D5"},
+    {"test": "test_area5_duplicate_refresh_twice_keeps_every_uuid", "case": "U03-R/md_dup.md", "old_result": "second same-level heading UUID recreated on both refreshes", "new_result": "all eligible UUIDs stable; zero CREATE/DELETE on both refreshes", "clause": "U03 §6.7 / A5-D5"},
+    {"test": "test_area5_duplicate_refresh_twice_keeps_every_uuid", "case": "U03-R/sql_dup.sql", "old_result": "second same-level span UUID recreated on both refreshes", "new_result": "unique name evidence keeps both UUIDs with zero CREATE/DELETE", "clause": "U03 §6.7 / A5-D5"},
+    {"test": "test_introduced_duplicate_does_not_hijack_other_symbol_uuid", "case": "U03-R/Q2b", "old_result": "beta recreated after its id becomes alpha's id", "new_result": "each symbol keeps its own UUID on two refreshes", "clause": "U03 §6.7 / A5-D5"},
+    {"test": "test_introduced_duplicate_does_not_hijack_other_symbol_uuid", "case": "U03-R/P4e-hijack", "old_result": "alpha takes beta's UUID; alpha deleted and beta recreated", "new_result": "alpha and beta each keep their own UUID on two refreshes", "clause": "U03 §6.7 / A5-D5"},
+    {"test": "test_equal_named_shared_spans_are_ambiguity_not_order_and_neighbour_matches", "case": "U03-R/equal-spans", "old_result": "first equal-id span takes the first UUID by order and the second is unmatched", "new_result": "neither UUID guessed; both candidate lists returned while safe neighbour matches", "clause": "U03 §6.7 / §7"},
+    {"test": "test_shared_spans_use_unique_names_not_changed_order", "case": "U03-R/unique-span-name", "old_result": "reordered spans consume the first shared-id UUID and recreate another", "new_result": "unique raw names retain the correct UUID despite order change", "clause": "U03 §6.7"},
+    {"test": "test_shared_ast_twin_does_not_become_unique_after_consumption", "case": "U03-R/equal-ast-twins", "old_result": "first twin consumes UUID by first shared id", "new_result": "complete sibling cardinalities keep both unresolved with ambiguity data", "clause": "U03 §6.7"},
+    {"test": "test_nested_duplicate_ambiguity_reaches_root_without_preserve_ids", "case": "U03-R/nested-evidence", "old_result": "no shared-id ambiguity report", "new_result": "nested ambiguity reaches root without changing virtual-group preserve_ids", "clause": "U03 §6.7 / protected caller boundary"},
     {
       "test": "test_rehydrate_incomplete_claim_at_heading_is_not_absence_and_neighbour_runs",
       "case": "U03-V/rehydrate-incomplete-local-claim",

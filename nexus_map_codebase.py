@@ -2673,6 +2673,7 @@ def seed_cartographer_ids_by_identity_any_depth(
 #   role=reconcile_trees_cartographer,
 #   slice_labels=ra-snippet-range-ast-md,ra-reconcile,nexus-md-header-path,
 #   kind=ast,
+#   comment=Keeps unique-id refresh matching unchanged; shared ids resolve by unique composite or independent sibling anchors, never first-copy order, and retain unresolved ambiguity data without extending preservation.,
 # ]
 def reconcile_trees_cartographer(
     source_node: Dict[str, Any],
@@ -2690,6 +2691,12 @@ def reconcile_trees_cartographer(
       3. MD_PATH header sequence for Markdown headings (each line whitened via
          ``whiten_text_for_header_compare``).
       4. Fallback: raw name equality.
+
+    A shared sibling id is not an identity by itself. It resolves by a unique
+    id+structural anchor, then unique independent structural/name evidence on
+    BOTH sides. Unresolved copies remain unassigned, with candidates aggregated
+    on the file root as ``_beacon_reconcile_report``; this data never extends
+    the virtual-group seeder's ``preserve_ids`` or blocks another match.
 
     For nodes that are matched (i.e., share identity and thus an id), we then
     compare name and note using ``whiten_text_for_header_compare`` and, when
@@ -2734,7 +2741,7 @@ def reconcile_trees_cartographer(
         return
 
     # Build Ether maps by identity anchor.
-    ether_by_beacon: dict[str, dict[str, Any]] = {}
+    ether_by_beacon: dict[str, list[dict[str, Any]]] = {}
     ether_by_ast: dict[str, list[dict[str, Any]]] = {}
     ether_by_mdpath: dict[tuple[str, ...], list[dict[str, Any]]] = {}
     ether_by_vuekey: dict[str, dict[str, Any]] = {}
@@ -2790,6 +2797,71 @@ def reconcile_trees_cartographer(
             return candidate
         return None
 
+    def _sibling_keys(node: dict[str, Any]) -> list[tuple[Any, ...]]:
+        note = node.get("note") or ""
+        keys = []
+        qual = _extract_ast_qualname_from_note(note)
+        if qual:
+            keys.append(("ast", qual))
+        path = _extract_md_path_from_note(note)
+        if path:
+            key = tuple(whiten_text_for_header_compare(line) for line in path if line.strip())
+            if key:
+                keys.append(("md", key))
+        for kind, value in (("vue", _extract_vue_section_key_from_note(note)),
+                            ("group", _extract_carto_group_key_from_note(note))):
+            if value:
+                keys.append((kind, value))
+        name = node.get("name") or ""
+        if isinstance(name, str):
+            keys.append(("name", name))
+            stripped = _strip_tags_and_trident(name)
+            if stripped:
+                keys.append(("base_name", stripped))
+        return keys
+
+    source_by_beacon: dict[str, list[dict[str, Any]]] = {}
+    source_by_key: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    ether_by_key: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    for siblings, by_key in ((source_children, source_by_key), (ether_children, ether_by_key)):
+        for child in siblings:
+            for key in _sibling_keys(child):
+                by_key.setdefault(key, []).append(child)
+    for child in source_children:
+        bid = _extract_beacon_id_from_note(child.get("note") or "")
+        if bid:
+            source_by_beacon.setdefault(bid, []).append(child)
+    ambiguities = []
+
+    def _shared_beacon_match(source: dict[str, Any], bid: str) -> dict[str, Any] | None:
+        keys = _sibling_keys(source)
+        # Count the complete sibling observations, not just unmatched leftovers:
+        # consuming one twin cannot make the next twin uniquely identifiable.
+        for key in keys:
+            if key[0] not in {"ast", "md", "vue"}:
+                continue
+            sources = [n for n in source_by_key[key] if n in source_by_beacon[bid]]
+            ethers = [n for n in ether_by_key.get(key, []) if n in ether_by_beacon.get(bid, [])]
+            if len(sources) == len(ethers) == 1:
+                candidate = _candidate_if_unmatched(ethers[0])
+                if candidate is not None:
+                    return candidate
+        for key in keys:
+            sources, ethers = source_by_key[key], ether_by_key.get(key, [])
+            if len(sources) == len(ethers) == 1:
+                candidate = _candidate_if_unmatched(ethers[0])
+                if candidate is not None:
+                    return candidate
+        candidates = ether_by_beacon.get(bid, [])
+        ambiguities.append({
+            "beacon_id": bid, "source_name": source.get("name"),
+            "source_names": [n.get("name") for n in source_by_beacon[bid]],
+            "ether_ids": [n.get("id") for n in candidates if n.get("id")],
+            "candidates": [{"id": n.get("id"), "name": n.get("name"),
+                            "anchors": _sibling_keys(n)} for n in candidates],
+        })
+        return None
+
     # CARTO-DEBUG targeting is disabled by default; set this to a real
     # function name when focused instrumentation is needed.
     TARGET_FUNC = "__CARTO_DEBUG_TARGET_UNUSED__"
@@ -2800,8 +2872,8 @@ def reconcile_trees_cartographer(
         name_e = e.get("name") or ""
         # 1) Beacon id
         b_id = _extract_beacon_id_from_note(note_e)
-        if b_id and b_id not in ether_by_beacon:
-            ether_by_beacon[b_id] = e
+        if b_id:
+            ether_by_beacon.setdefault(b_id, []).append(e)
         # 2) AST_QUALNAME
         qual = _extract_ast_qualname_from_note(note_e)
         if qual:
@@ -2878,8 +2950,10 @@ def reconcile_trees_cartographer(
             )
 
         # 1) Beacon id
-        if b_id_s and b_id_s in ether_by_beacon:
-            match = _candidate_if_unmatched(ether_by_beacon[b_id_s])
+        if b_id_s and (len(source_by_beacon[b_id_s]) > 1 or len(ether_by_beacon.get(b_id_s, [])) > 1):
+            match = _shared_beacon_match(s, b_id_s)
+        elif b_id_s and b_id_s in ether_by_beacon:
+            match = _candidate_if_unmatched(ether_by_beacon[b_id_s][0])
             if debug_hit and match is not None:
                 print(
                     "[CARTO-DEBUG]   MATCH via BEACON id:",
@@ -3145,6 +3219,11 @@ def reconcile_trees_cartographer(
 
         # Recurse into children with the same Cartographer-aware logic.
         reconcile_trees_cartographer(s, match, _run_identity_seed=False)
+
+        ambiguities.extend((s.get("_beacon_reconcile_report") or {}).get("ambiguous", []))
+
+    if ambiguities:
+        source_node["_beacon_reconcile_report"] = {"ambiguous": ambiguities, "ambiguous_count": len(ambiguities)}
 
 
 # @beacon[

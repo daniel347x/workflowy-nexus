@@ -156,8 +156,11 @@ Remaining limits are separate from that structural contract:
   claim that every legacy writer already uses byte-local splices.
 - Planned and no-plan legacy tag mutations splice snapshot-owned bytes and use
   the shared binary atomic commit, preserving the BOM, physical endings,
-  literal controls and EOF outside the edit. Kit target/ordinary-field migration
-  and duplicate-id reconcile identity repair remain separate concerns.
+   literal controls and EOF outside the edit. Duplicate-id refresh reconciliation
+   uses unique composite or independent sibling identities rather than the first
+   copy; unresolved copies retain `_beacon_reconcile_report` candidates without
+   assigning UUIDs by order. Protected refresh projection of this new report and
+   kit target/ordinary-field migration remain integration concerns.
   A range crossing unowned code is refused for that node with `plan_mismatch` evidence,
   not repaired by the commit guard. Ordinary Markdown label edits never run a
   whole-document C0 cleanup; that remains an explicit claimed repair.
