@@ -1,4 +1,4 @@
-"""N07 control/offload safe points; scheduler/drain D01–D09 follow with wiring."""
+"""N07 real-job cancellation, failure isolation, token cleanup and drain witnesses."""
 
 from __future__ import annotations
 
@@ -8,6 +8,351 @@ import pytest
 
 from n07_job_harness import ThreadGate, job_context, scrubbed_runtime, task_core_environment, claimed_task_environment, real_job_environment, launch_real_job, real_note_edit, wait_job_gate, reject_raw_job_cancel
 from workflowy_mcp import carto_job_runtime as runtime
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("point", ["parse", "planning", "prepare", "send", "phase8", "system-exit", "keyboard-interrupt"])
+async def test_phase_exception_terminalizes_only_its_job(real_job_environment, monkeypatch, point):
+    """D05: fail actual phases, not a replacement scheduler/work/finalizer.
+
+    Keep the failing phase outstanding while a disjoint real FILE job and an
+    interactive read/edit complete on the same client. Then join its exact
+    future, inspect the terminal row/proof and observe the actual exit order.
+    The two BaseException cases are job-origin fake phase faults, not signals.
+    """
+    import json
+    import threading
+    from workflowy_mcp import carto_job_governance as gov, markdown_generate_pipeline as pipeline
+    from workflowy_mcp.client import api_client_nexus as nexus, workflowy_move_reconcile as driver
+    from workflowy_mcp.coherence.operation_cache import cache_operation_boundary, current_operation_cache
+    from workflowy_mcp.mutation_locks import registry_held_regions
+    env = real_job_environment
+    entered, release = asyncio.Event(), asyncio.Event()
+    disk_release, injected = threading.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    unhandled, faults = [], []
+    previous_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
+    marker = f"D05 {point} job-only failure"
+    exception_type = SystemExit if point == "system-exit" else KeyboardInterrupt if point == "keyboard-interrupt" else RuntimeError
+
+    def bad_data(function):
+        def wrapped(*args, **kwargs):
+            if not injected.is_set():
+                injected.set()
+                loop.call_soon_threadsafe(entered.set)
+                assert disk_release.wait(10), "fixture did not release failing data phase"
+                raise exception_type(marker)
+            return function(*args, **kwargs)
+        return wrapped
+    if point == "parse":
+        monkeypatch.setattr(nexus, "_prepare_carto_source_file", bad_data(nexus._prepare_carto_source_file))
+    elif point == "planning":
+        monkeypatch.setattr(nexus, "_advance_carto_file_plan", bad_data(nexus._advance_carto_file_plan))
+    elif point == "prepare":
+        monkeypatch.setattr(pipeline, "_write_generated_markdown", bad_data(pipeline._write_generated_markdown))
+    elif point == "phase8":
+        monkeypatch.setattr(driver, "_advance_reconcile_steps", bad_data(driver._advance_reconcile_steps))
+    elif point == "send":
+        async def failing_send(request):
+            if not injected.is_set():
+                injected.set()
+                env.trace("phase-fault", point)
+                faults.append(runtime.current_carto_job_context().job_control.phase)
+                entered.set()
+                await release.wait()
+                raise exception_type(marker)
+        env.send_gate = failing_send
+    else:
+        original_phase8 = pipeline._run_phase8_refresh_inline
+        async def failing_phase8(*args, **kwargs):
+            value = await original_phase8(*args, **kwargs)
+            assert value["status"] == "completed" and env.probe.sends, "phase8 did not first apply real work"
+            injected.set()
+            env.trace("phase-fault", point)
+            faults.append(runtime.current_carto_job_context().job_control.phase)
+            entered.set()
+            await release.wait()
+            raise exception_type(marker)
+        monkeypatch.setattr(pipeline, "_run_phase8_refresh_inline", failing_phase8)
+
+    try:
+        with reject_raw_job_cancel(env):
+            ack = await launch_real_job(env, "persistent_new" if point == "prepare" else
+                                        "markdown" if point in {"phase8", "system-exit", "keyboard-interrupt"} else "file")
+            assert ack["success"], ack
+            job_id, task = ack["job_id"], env.tasks[ack["job_id"]]
+            control = env.controls[job_id]
+            try:
+                await wait_job_gate(env, entered, job_id=job_id)
+                exact_future = control.cpu_future
+                if point in {"parse", "planning", "prepare", "phase8"}:
+                    assert exact_future is not None and not exact_future.done()
+                if point == "phase8":
+                    assert any(event["job"] == job_id and event["kind"] == "cache-after" for event in env.events)
+                assert not task.done() and registry_held_regions().regions
+                peer = await launch_real_job(env, "peer")
+                assert peer["success"], peer
+                await env.tasks[peer["job_id"]]
+                assert env.controls[peer["job_id"]].terminal_result["status"] == "completed"
+                async with cache_operation_boundary(env.client, "D05-unrelated-read"):
+                    read = await env.server._node_read_impl(env.ids["outside"])
+                assert read and not task.done()
+                edit = await real_note_edit(env, "outside", marker)
+                assert edit["id"] == env.ids["outside"] and env.probe.nodes[env.ids["outside"]]["note"] == marker
+                assert not task.done(), "peer progress depended on releasing the failed job's phase"
+            finally:
+                disk_release.set()
+                release.set()
+                await task
+                await asyncio.sleep(0)
+        terminal = control.terminal_result
+        assert terminal["status"] == "failed", terminal
+        assert terminal["error_kind"] == "carto_job_exception" and terminal["error_extra"]["job_id"] == job_id
+        extra = terminal["error_extra"]
+        expected_phase = {"parse": "file:source", "planning": "file:plan", "prepare": "materialize-write",
+                          "phase8": "reconcile:advance"}.get(point)
+        assert extra["phase"] == (expected_phase or faults[0]), terminal
+        # FILE's established public primitive wraps ordinary failures in a
+        # NetworkError. Preserve that actual escaping type, while separately
+        # checking the original CPU failure latch and its precise phase.
+        expected_type = "NetworkError" if point in {"parse", "planning", "send"} else exception_type.__name__
+        assert extra["exception_type"] == expected_type, terminal
+        assert extra["may_have_workflowy_effects"] is (point != "prepare")
+        assert terminal["cache_refresh_required"] is (point != "prepare")
+        assert terminal["error"].startswith(f"Cartographer job {job_id} failed during {extra['phase']}: {expected_type}: ")
+        assert terminal["error"].endswith(". The daemon is still serving; inspect the job result before retrying.")
+        if expected_type != "NetworkError":
+            assert marker in terminal["error"]
+        if expected_phase:
+            assert control.cpu_failure[0] == expected_phase and type(control.cpu_failure[1]) is RuntimeError
+            assert marker in str(control.cpu_failure[1])
+        assert control.cpu_future is None and (exact_future is None or exact_future.done())
+        persisted = json.loads(next(path for path in env.jobs.glob("*.json") if json.loads(path.read_text()).get("id") == job_id).read_text())
+        assert persisted["status"] == "failed" and persisted["error_extra"] == extra
+        events = [event for event in env.events if event["job"] == job_id]
+        assert [event["kind"] for event in events[-3:]] == ["finalizer-enter", "finalizer-exit", "grant-before-release"]
+        assert len([event for event in events if event["kind"] == "finalizer-enter"]) == 1
+        assert all(event["held"] and event["task"] is task for event in events if event["kind"].startswith("finalizer"))
+        assert not [claim for claim in gov.governance_paths(env.jobs).claims_dir.glob("*.json")
+                    if gov.read_claim(claim)["job_id"] == job_id]
+        assert not registry_held_regions().regions and not env.probe.violations
+        assert not env.server._carto_operation_jobs and not env.controller._busy()
+        assert runtime.current_carto_job_context() is None and current_operation_cache(required=False) is None
+        assert not unhandled, "job exception escaped into the daemon loop"
+        assert task.exception() is None, "job exception escaped the runner's BaseException boundary"
+    finally:
+        disk_release.set()
+        release.set()
+        loop.set_exception_handler(previous_handler)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["status-false", "status-raise", "tombstone", "delete", "absent",
+                                   "replaced-reread", "replaced-delete", "duplicate", "cancelled-finalizer"])
+async def test_finalization_failures_preserve_primary_and_cleanup_authority(real_job_environment, monkeypatch, failure):
+    """D06: original exact-token outcomes/supervisor under a real task's grant.
+
+    Fail the materialization disk phase, then inject at the original writer or
+    locked cleanup seam. The job never substitutes a new cleanup authority.
+    Persistent cases recover through the actual one-per-token supervisor after
+    an unrelated real edit has already proved the graph hold was released.
+    """
+    import json
+    import threading
+    from pathlib import Path
+    from workflowy_mcp import carto_job_governance as gov, markdown_generate_pipeline as pipeline
+    from workflowy_mcp.coherence.operation_cache import current_operation_cache
+    from workflowy_mcp.mutation_locks import held_mutation_lock_regions, registry_held_regions
+    env = real_job_environment
+    loop = asyncio.get_running_loop()
+    entered, supervisor_entered, supervisor_release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    disk_release = threading.Event()
+    unhandled, normalizations, cleanup_errors, cleanup_returns, outcomes, replacement_reads = [], [], [], [], [], []
+    old_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
+    for name in ("_CLEANUP_OBLIGATIONS", "_CLEANUP_TASKS", "_CLEANUP_WAKE_EVENTS"):
+        assert not getattr(gov, name), "another fixture left cleanup work outstanding"
+        monkeypatch.setattr(gov, name, {})
+    marker = "D06 original preparation failure"
+    blocked, in_outcome = True, False
+    job_file, claim_path = None, None
+    def failing_disk(*args, **kwargs):
+        loop.call_soon_threadsafe(entered.set)
+        assert disk_release.wait(10), "fixture did not release primary preparation failure"
+        raise RuntimeError(marker)
+    monkeypatch.setattr(pipeline, "_write_generated_markdown", failing_disk)
+    normalize = env.server._carto_task_terminal_payload
+    async def normalized(*args, **kwargs):
+        value = await normalize(*args, **kwargs)
+        normalizations.append(dict(value))
+        return value
+    monkeypatch.setattr(env.server, "_carto_task_terminal_payload", normalized)
+    original_retry = gov.retry_cleanup_obligations_async
+    async def supervised_retry(*args, **kwargs):
+        # The retained N01 isolated-child seam clears operation/lock state,
+        # not arbitrary ContextVars. This client-free legacy supervisor neither
+        # enters a job CPU phase nor consults the inherited artifact context.
+        assert current_operation_cache(required=False) is None
+        assert not held_mutation_lock_regions(), "cleanup supervisor inherited the job grant"
+        supervisor_entered.set()
+        await supervisor_release.wait()
+        return await original_retry(*args, **kwargs)
+    monkeypatch.setattr(gov, "retry_cleanup_obligations_async", supervised_retry)
+    cleanup = env.server.finalize_claim_async
+    original_outcome, original_read, original_writer = gov._finalize_claim_locked_outcome, gov.read_claim, env.server.merge_write_carto_job_status
+    def classified(*args, **kwargs):
+        nonlocal in_outcome
+        in_outcome = True
+        try:
+            value = original_outcome(*args, **kwargs)
+        finally:
+            in_outcome = False
+        outcomes.append(value)
+        return value
+    monkeypatch.setattr(gov, "_finalize_claim_locked_outcome", classified)
+    def read_claim(path):
+        if in_outcome and path == claim_path and failure.startswith("replaced-"):
+            replacement_reads.append(path)
+            if len(replacement_reads) == (2 if failure == "replaced-reread" else 3):
+                gov.atomic_write_json(path, replacement)
+        return original_read(path)
+    monkeypatch.setattr(gov, "read_claim", read_claim)
+    def terminal_writer(path, payload):
+        if str(path) == job_file and payload.get("status") == "failed":
+            if failure == "status-false":
+                return False
+            if failure == "status-raise":
+                raise OSError("D06 terminal row is read-only")
+        return original_writer(path, payload)
+    monkeypatch.setattr(env.server, "merge_write_carto_job_status", terminal_writer)
+    def tombstone_writer(path, payload):
+        if blocked:
+            raise PermissionError("D06 tombstone is read-only")
+        return gov.atomic_write_json(path, payload)
+    def unlink(path):
+        if blocked:
+            raise PermissionError("D06 claim delete is blocked")
+        return path.unlink()
+    def cancelled_wait():
+        raise asyncio.CancelledError("D06 finalizer wait cancelled")
+    async def finalizer(*args, **kwargs):
+        env.trace("cleanup-attempt")
+        if failure == "tombstone":
+            kwargs["atomic_writer"] = tombstone_writer
+        if failure == "delete":
+            kwargs["unlink_fn"] = unlink
+        if failure == "cancelled-finalizer":
+            kwargs["cancel_check"] = cancelled_wait
+        try:
+            value = await cleanup(*args, **kwargs)
+        except BaseException as exc:
+            cleanup_errors.append(exc)
+            env.trace("cleanup-failed")
+            raise
+        else:
+            cleanup_returns.append(value)
+            env.trace("cleanup-return")
+            return value
+    monkeypatch.setattr(env.server, "finalize_claim_async", finalizer)
+    key, task = None, None
+    try:
+        with reject_raw_job_cancel(env):
+            ack = await launch_real_job(env, "persistent_new")
+            assert ack["success"], ack
+            job_id, task = ack["job_id"], env.tasks[ack["job_id"]]
+            control = env.controls[job_id]
+            await wait_job_gate(env, entered, job_id=job_id)
+            claim_path = next(gov.governance_paths(env.jobs).claims_dir.glob("*.json"))
+            claim = original_read(claim_path)
+            assert claim["claim_id"] == control.presentation["claim_id"] and claim["handoff_state"] == "running"
+            key = f"claim:{claim['claim_id']}"
+            replacement = {**claim, "claim_id": "b" * 32}
+            job_file = control.presentation["path"]
+            if failure == "absent":
+                claim_path.unlink()
+            if failure == "duplicate":
+                duplicate_path = claim_path.parent / "duplicate.lock.json"
+                gov.atomic_write_json(duplicate_path, claim)
+            exact_future = control.cpu_future
+            assert exact_future is not None and not exact_future.done()
+            disk_release.set()
+            await task
+            await asyncio.sleep(0)
+        terminal = control.terminal_result
+        assert len(normalizations) == 1 and normalizations[0]["status"] == "failed"
+        primary = normalizations[0]["error"]
+        assert marker in primary and primary in terminal["error"], terminal
+        assert terminal["status"] == "failed" and terminal["error_kind"] == "carto_job_exception"
+        assert terminal["error_extra"] == normalizations[0]["error_extra"]
+        assert control.cpu_future is None and exact_future.done() and not exact_future.cancelled()
+        events = [event for event in env.events if event["job"] == job_id]
+        assert len([event for event in events if event["kind"] == "finalizer-enter"]) == 1
+        assert events[-1]["kind"] == "grant-before-release"
+        assert events[-2]["kind"] == ("cleanup-failed" if cleanup_errors else "cleanup-return")
+        assert all(event["held"] and event["task"] is task for event in events if event["kind"].startswith(("cleanup", "finalizer")))
+        assert not registry_held_regions().regions and not env.server._carto_operation_jobs
+        # Terminal memory overrides a failed durable write after control removal.
+        status = await env.server._system_job_status_impl(job_id=job_id)
+        assert status["status"] == "failed" and primary in status["error"], status
+        await real_note_edit(env, "persistent", "graph editable after failed cleanup")
+        await real_note_edit(env, "outside", "daemon still serves after cleanup failure")
+        assert env.probe.nodes[env.ids["persistent"]]["note"] == "graph editable after failed cleanup"
+        assert not env.probe.violations and not unhandled and task.exception() is None
+        persistent = failure in {"tombstone", "delete", "cancelled-finalizer"}
+        if persistent:
+            assert claim_path.exists() and key in gov._CLEANUP_OBLIGATIONS and key in gov._CLEANUP_TASKS
+            supervisor = gov._CLEANUP_TASKS[key]
+            obligation = gov._CLEANUP_OBLIGATIONS[key]
+            assert obligation["claim_id"] == claim["claim_id"] and obligation["artifact_paths"] == [str(claim_path)]
+            assert not supervisor.done() and len(gov._CLEANUP_TASKS) == 1
+            assert len(cleanup_errors) == 1 and not cleanup_returns
+            assert "Governance claim cleanup failed; the retained claim still blocks claim/Q3 admission. The daemon task has stopped." in terminal["error"]
+            if failure == "cancelled-finalizer":
+                assert isinstance(cleanup_errors[0], asyncio.CancelledError)
+                assert not outcomes and not terminal.get("governance_cleanup_required")
+            else:
+                assert isinstance(cleanup_errors[0], gov.GovernanceCleanupError)
+                assert terminal["governance_cleanup_required"] is True and terminal["blocking_artifacts"] == [str(claim_path)]
+                assert len(outcomes) == 3 and all(value.status == "blocked" for value in outcomes)
+            await asyncio.wait_for(supervisor_entered.wait(), 10)
+            assert gov._CLEANUP_TASKS[key] is supervisor and claim_path.exists()
+            blocked = False
+            supervisor_release.set()
+            await asyncio.wait_for(supervisor, 10)
+            await asyncio.sleep(0)
+            assert not claim_path.exists() and not gov._CLEANUP_OBLIGATIONS and not gov._CLEANUP_TASKS
+            assert outcomes[-1].status == "released", "recovery bypassed the original token-safe authority"
+        else:
+            assert not cleanup_errors and len(cleanup_returns) == len(outcomes) == 1
+            assert not gov._CLEANUP_OBLIGATIONS and not gov._CLEANUP_TASKS
+            if failure in {"replaced-reread", "replaced-delete", "duplicate"}:
+                assert cleanup_returns == [False] and outcomes[0].status == "token_mismatch_or_ambiguous"
+                assert claim_path.exists()
+                if failure == "duplicate":
+                    assert duplicate_path.exists() and original_read(claim_path) == claim
+                else:
+                    assert original_read(claim_path) == replacement
+            else:
+                assert cleanup_returns == [True] and not claim_path.exists()
+                assert outcomes[0].status == ("already_absent" if failure == "absent" else "released")
+            if failure.startswith("status-"):
+                assert terminal["status_write_error"]
+                assert json.loads(Path(job_file).read_text())["status"] != "failed"
+        tombstones = list(gov.governance_paths(env.jobs).tombstones_dir.glob("*.json"))
+        assert bool(tombstones) is (failure not in {"absent", "replaced-reread", "duplicate"})
+        assert not env.controller._busy() and not unhandled
+    finally:
+        disk_release.set()
+        blocked = False
+        supervisor_release.set()
+        if task is not None:
+            await task
+        for wake in list(gov._CLEANUP_WAKE_EVENTS.values()):
+            wake.set()
+        if gov._CLEANUP_TASKS:
+            await asyncio.wait_for(asyncio.gather(*list(gov._CLEANUP_TASKS.values())), 10)
+        loop.set_exception_handler(old_handler)
 
 
 _D01_POINTS = (
